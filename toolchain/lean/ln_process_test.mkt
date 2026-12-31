@@ -1,0 +1,184 @@
+// The process layer without Lean: limits, messages and regular files.
+use cert_text::List;
+use cert_text::copy;
+use cert_text::entry;
+use cert_text::put;
+use ln_process::Ran;
+use std::byte_index::compare;
+
+fn is(a: &[u8], b: &[u8]) -> bool { compare(&a,&b) == 0 }
+
+fn said(l: &List, i: usize, words: &[u8]) -> bool uses alloc { let line = entry(&l,i); is(&line,&words) }
+
+fn printed(out: &[u8]) -> Ran uses alloc {
+    let words = copy(&out);
+    Ran { problem: vec_new(), status: 1, out: words, err: vec_new(), next: 1 }
+}
+
+#[test]
+fn seconds_are_bounded_and_positive() {
+    assert ln_process::limit(b"1",b"") == 1000;
+    assert ln_process::limit(b"120",b"") == 120000;
+    assert ln_process::limit(b"600",b"") == 600000;
+    assert ln_process::limit(b"1800",b"") == 1800000;
+    assert ln_process::limit(b"",b"") == 120000;
+    assert ln_process::limit(b"0",b"") == 120000;
+    assert ln_process::limit(b"-1",b"") == 120000;
+    assert ln_process::limit(b"1801",b"") == 120000;
+    assert ln_process::limit(b"1.5",b"") == 120000;
+    assert ln_process::limit(b"18446744073709551616",b"") == 120000;
+}
+
+#[test]
+fn the_setting_of_a_test_can_only_shorten_the_limit() {
+    assert ln_process::limit(b"",b"1500") == 1500;
+    assert ln_process::limit(b"",b"999999999") == 120000;
+    assert ln_process::limit(b"1",b"1500") == 1000;
+    assert ln_process::limit(b"600",b"1500") == 1500;
+    assert ln_process::limit(b"600",b"soon") == 600000;
+}
+
+#[test]
+fn frontend_messages_have_a_place_in_the_generated_module() uses alloc {
+    let text = b"{\"column\":14,\"data\":\"could not establish a decrease\\ncase raw\\n\xe2\x8a\xa2 False\",\"kind\":\"message\",\"line\":10,\"severity\":\"error\"}\n{\"column\":4,\"data\":\"declaration uses 'sorry'\",\"kind\":\"message\",\"line\":7,\"severity\":\"warning\"}\nfrontend did not complete with an empty message log\n";
+    let all = ln_process::frontend_messages(b"MakotoPkg/Defs.lean",&text);
+    assert cert_text::entries(&all) == 2;
+    assert said(&all,0,b"MakotoPkg/Defs.lean:10:14: error: could not establish a decrease\ncase raw\n\xe2\x8a\xa2 False");
+    assert said(&all,1,b"MakotoPkg/Defs.lean:7:4: warning: declaration uses 'sorry'");
+    // Lean writes other characters as escapes, and the order is its own.
+    let escaped = ln_process::frontend_messages(b"MakotoPkg/Defs.lean",b"{\"severity\":\"error\", \"line\":1,\"kind\":\"message\",\"data\":\"\\u22a2 False\",\"column\":2}\n");
+    assert cert_text::entries(&escaped) == 1;
+    assert said(&escaped,0,b"MakotoPkg/Defs.lean:1:2: error: \xe2\x8a\xa2 False");
+    // Without such a message, its own lines.
+    let plain = ln_process::frontend_messages(b"MakotoPkg/Goals.lean",b"frontend did not complete with an empty message log\n");
+    assert cert_text::entries(&plain) == 1;
+    assert said(&plain,0,b"frontend did not complete with an empty message log");
+}
+
+#[test]
+fn messages_of_lean_keep_their_other_lines() uses alloc {
+    let lean = printed(b"Makoto/Proof/Auto.lean:3:0: error: unknown identifier 'x'\n  more context\n\nMakoto/Proof/Auto.lean:9:2: warning: unused\n");
+    let all = ln_process::cli_messages(b"Makoto/Proof/Auto.lean",&lean);
+    assert cert_text::entries(&all) == 2;
+    assert said(&all,0,b"Makoto/Proof/Auto.lean:3:0: error: unknown identifier 'x'\n  more context");
+    assert said(&all,1,b"Makoto/Proof/Auto.lean:9:2: warning: unused");
+    let lake = printed(b"\xe2\x9c\x96 [2/4] Building Frontend\ntrace: x\nerror: ./Frontend.lean:1:0: unknown\nerror: build failed\n");
+    let flagged = ln_process::lake_messages(&lake);
+    assert cert_text::entries(&flagged) == 2;
+    assert said(&flagged,0,b"error: ./Frontend.lean:1:0: unknown");
+    assert said(&flagged,1,b"error: build failed");
+}
+
+#[test]
+fn notes_are_bounded_in_number_and_length() uses alloc {
+    let mut long: Vec<u8> = vec_new();
+    for _i in 0usize..4096 { put(&mut long,b"\xc3\xa9"); }
+    let mut all = cert_text::list();
+    for _i in 0usize..15 { cert_text::push(&mut all,&long); }
+    let notes = ln_process::bounded(&all);
+    assert cert_text::entries(&notes) == 13;
+    let first = entry(&notes,0);
+    assert first.len() < 4196;
+    assert rc_base::ends(&first,b"of 8192 bytes]");
+    assert std::utf8::valid(&first);
+    assert said(&notes,12,b"3 further messages not shown");
+    let mut one = cert_text::list();
+    cert_text::push(&mut one,b"short");
+    let same = ln_process::bounded(&one);
+    assert cert_text::entries(&same) == 1;
+    assert said(&same,0,b"short");
+}
+
+fn place() -> Vec<u8> uses alloc,env,fs { let parent = ln_process::temporary(); ln_process::scratch(&parent) }
+
+// The file with these bytes, in place of an earlier one.
+fn written(path: &[u8], data: &[u8]) -> bool uses fs {
+    let _gone = os_unlink(&path,path.len());
+    host::write_mode(&path,&data,0o600) >= 0
+}
+
+fn read(path: &[u8], limit: usize, expected: &[u8]) -> bool uses alloc,fs {
+    let mut data: Vec<u8> = vec_new();
+    let why = ln_process::read_regular(&path,limit,&mut data);
+    why.len() == 0 && is(&data,&expected)
+}
+
+fn refused(path: &[u8], limit: usize, code: &[u8]) -> bool uses alloc,fs {
+    let mut data: Vec<u8> = vec_new();
+    let why = ln_process::read_regular(&path,limit,&mut data);
+    data.len() == 0 && ln_process::has_code(&why,&code)
+}
+
+#[test]
+fn only_regular_files_of_the_right_size_are_read() uses alloc,env,fs,time {
+    let folder = place();
+    assert folder.len() > 0;
+    let path = src_object::below(&folder,b"proof");
+    assert written(&path,b"");
+    assert read(&path,0,b"");
+    assert written(&path,b"abc");
+    assert read(&path,3,b"abc");
+    assert read(&path,1000000,b"abc");
+    assert refused(&path,2,b"W0101");
+    assert refused(&folder,100,b"W0009");
+    let missing = src_object::below(&folder,b"missing");
+    assert refused(&missing,100,b"W0009");
+    let link = src_object::below(&folder,b"link");
+    assert host_calls::sys_symlink(&path,&link) == 0;
+    assert refused(&link,100,b"W0009");
+    assert refused(b"/dev/null",100,b"W0009");
+    let pipe = src_object::below(&folder,b"pipe");
+    let mut c = host::command(b"/usr/bin/mkfifo");
+    host::arg(&mut c,&pipe);
+    let made = host::run(&c,b"",10000,1000);
+    if made.status == 0 { assert refused(&pipe,100,b"W0009"); }
+    ln_process::remove(&folder);
+}
+
+fn shell(folder: &[u8], script: &[u8]) -> host::Command uses alloc {
+    let mut c = ln_process::command(b"/bin/sh",&folder);
+    host::arg(&mut c,b"-c");
+    host::arg(&mut c,&script);
+    c
+}
+
+#[test]
+fn a_program_gets_only_two_settings_and_its_input() uses alloc,env,fs,time {
+    let folder = place();
+    let c = shell(&folder,b"/bin/cat; /bin/echo \"$LC_ALL $TZ [$HOME]\"; /bin/echo no >&2; exit 3");
+    let done = ln_process::run(&c,b"input ",0);
+    assert done.problem.len() == 0;
+    assert done.status == 3;
+    assert is(&done.out,b"input C UTC []\n");
+    assert is(&done.err,b"no\n");
+    assert !ln_process::is_good(&done);
+    let absent = src_object::below(&folder,b"absent");
+    let d = ln_process::command(&absent,&folder);
+    let none = ln_process::run(&d,b"",0);
+    assert ln_process::has_code(&none.problem,b"W0009") || none.status == 127;
+    ln_process::remove(&folder);
+}
+
+// A stop by the watchdog is inconclusive and has its own code.
+#[test]
+fn a_stalled_program_is_stopped() uses alloc,env,fs,time {
+    let folder = place();
+    let c = shell(&folder,b"exec /bin/sleep 600");
+    let start = os_steady_ms();
+    let done = ln_process::run(&c,b"",300);
+    assert ln_process::is_timeout(&done.problem);
+    assert is(&done.problem,b"W0012 the host watchdog stopped the producer after 300 ms of host time (inconclusive)");
+    assert os_steady_ms()-start < 300000;
+    ln_process::remove(&folder);
+}
+
+// The log of a job renews the limit once. Without one the program stops.
+#[test]
+fn each_finished_job_renews_the_limit() uses alloc,env,fs,time {
+    let folder = place();
+    let c = shell(&folder,b"/bin/sleep 1; : > 1.log; /bin/sleep 1; : > 2.log; exec /bin/sleep 600");
+    let done = ln_process::run_jobs(&c,20000,&folder,4);
+    assert ln_process::is_timeout(&done.problem);
+    assert done.next == 3;
+    ln_process::remove(&folder);
+}

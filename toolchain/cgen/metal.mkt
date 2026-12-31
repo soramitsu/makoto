@@ -1,0 +1,248 @@
+// `makotoc emit-metal` for a program that is checked and proved already: the
+// Metal source that runs one of its public functions.
+//   core-emit-metal CORE MODULE::FUNCTION [--device-function] [--unroll]
+//       [--items-per-thread 1|2|4] [--library-json] [--record-sink ROWSxWORDS]
+//       [--profile-generate | --profile-use FILE]
+//       [--schedule-arithmetic | --mixed-rotations]
+//       [--message-format human|json] [--policy NAME]
+// CORE is a file with canonical Core. The output is a kernel that maps the
+// function over a buffer, or with --device-function only the device
+// functions, where `mk_entry` is the way in. --library-json adds the
+// interface. --profile-generate prints every variant with its digest, and
+// --profile-use the one that the feedback file selects. --policy is for
+// tests: it selects how rotations are written or what is interleaved, see
+// cg_metal. A refusal has the exit status 1 and a wrong call 2.
+use std::file_args::path_argument;
+use std::bytes::equal;
+use cert_text::put;
+
+const LIMIT: usize = 4194304;
+
+fn present(i: usize) -> bool uses env {
+    let mut byte = [0u8;1];
+    os_arg(i,&mut byte) != -2
+}
+
+struct Options {
+    device: bool, unroll: bool, library: bool, generate: bool, json: bool,
+    // 0 for none, and for a format that is not named yet.
+    factor: u64, mode: u64, format: u64,
+    layout: cg_records::Layout,
+    feedback: Vec<u8>, policy: Vec<u8>
+}
+
+// 1 for a flag, the number of an option that takes the next word, or 0. A
+// flag may be repeated and an option not.
+fn named(o: &mut Options, word: &[u8]) -> u64 {
+    if equal(&word,b"--device-function") { o.device = true; return 1; }
+    if equal(&word,b"--unroll") { o.unroll = true; return 1; }
+    if equal(&word,b"--library-json") { o.library = true; return 1; }
+    if equal(&word,b"--profile-generate") { o.generate = true; return 1; }
+    if equal(&word,b"--schedule-arithmetic") && o.mode != cg_feedback::MIXED { o.mode = cg_feedback::SCHEDULE; return 1; }
+    if equal(&word,b"--mixed-rotations") && o.mode != cg_feedback::SCHEDULE { o.mode = cg_feedback::MIXED; return 1; }
+    if equal(&word,b"--items-per-thread") && o.factor == 0 { return 2; }
+    if equal(&word,b"--record-sink") && o.layout.rows == 0 { return 3; }
+    if equal(&word,b"--profile-use") && o.feedback.len() == 0 { return 4; }
+    if equal(&word,b"--message-format") && o.format == 0 { return 5; }
+    if equal(&word,b"--policy") && o.policy.len() == 0 { return 6; }
+    0
+}
+
+fn set(o: &mut Options, option: u64, word: &[u8]) -> bool uses alloc {
+    if word.len() == 0 { return false; }
+    if option == 2 {
+        if word.len() != 1 || (word[0] != 49 && word[0] != 50 && word[0] != 52) { return false; }
+        o.factor = (word[0]-48) as u64;
+        return true;
+    }
+    if option == 3 {
+        if !cg_records::valid(&word) { return false; }
+        match cg_records::parse(&word) { Some(l) => { o.layout = l; }, None => {}, }
+        return true;
+    }
+    if option == 4 { put(&mut o.feedback,&word); return true; }
+    if option == 5 {
+        o.json = equal(&word,b"json");
+        o.format = 1;
+        return o.json || equal(&word,b"human");
+    }
+    put(&mut o.policy,&word);
+    match cg_metal::policy(&word) { Some(_) => true, None => false, }
+}
+
+// What needs no program to be wrong. The words are those of the command.
+fn wrong(o: &Options) -> Vec<u8> uses alloc {
+    let profiled = o.generate || o.feedback.len() > 0;
+    let mut out: Vec<u8> = vec_new();
+    if o.layout.rows > 0 && !o.device { put(&mut out,b"--record-sink requires --device-function"); }
+    else if o.device && o.factor > 0 { put(&mut out,b"--items-per-thread is for standalone maps only"); }
+    else if o.mode != cg_feedback::UNIFORM && !profiled { put(&mut out,b"Metal policy selection requires --profile-generate or --profile-use"); }
+    else if o.generate && o.feedback.len() > 0 { put(&mut out,b"choose --profile-generate or --profile-use"); }
+    else if profiled && (o.unroll || o.factor > 0) { put(&mut out,b"Metal profiling controls --unroll and --items-per-thread"); }
+    else if profiled && o.policy.len() > 0 { put(&mut out,b"Metal profiling controls --policy"); }
+    out
+}
+
+fn options(problem: &mut Vec<u8>) -> Option<Options> uses env,alloc {
+    let none = cg_records::Layout { rows: 0, words: 0 };
+    let mut o = Options {
+        device: false, unroll: false, library: false, generate: false, json: false, factor: 0, mode: cg_feedback::UNIFORM, format: 0,
+        layout: none, feedback: vec_new(), policy: vec_new()
+    };
+    let mut i = 3usize;
+    while present(i) {
+        let word = path_argument(i)?;
+        let option = named(&mut o,&word);
+        if option == 0 { return None; }
+        i += 1;
+        if option == 1 { continue; }
+        let value = path_argument(i)?;
+        if !set(&mut o,option,&value) { return None; }
+        i += 1;
+    }
+    let why = wrong(&o);
+    put(&mut problem,&why);
+    if why.len() > 0 { return None; }
+    Some(o)
+}
+
+// What the function is translated to, or the words of a refusal.
+fn plain(p: &image::Image, id: u64, item: &[u8], o: &Options, problem: &mut Vec<u8>) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut name: Vec<u8> = vec_new();
+    if o.policy.len() == 0 { put(&mut name,b"default"); } else { put(&mut name,&o.policy); }
+    let choice = match cg_metal::policy(&name) { Some(c) => c, None => { return out; }, };
+    let mut m = cg_metal::module(id,o.unroll,choice);
+    if !cg_metal::lower(&p,&mut m) { put(&mut problem,&m.message); return out; }
+    let e = match cg_launch::emission(&p,&mut m,id) { Some(made) => made, None => { put(&mut problem,&m.message); return out; }, };
+    let factor = if o.factor == 0 { 1u64 } else { o.factor };
+    let mut stride = 0u64;
+    let mut source: Vec<u8> = vec_new();
+    let mut entry: Vec<u8> = vec_new();
+    if o.device { put(&mut source,&e.source); put(&mut entry,b"mk_entry"); }
+    else {
+        stride = cg_launch::map(&e,factor,false,&mut source,&mut problem);
+        if stride == 0 { return out; }
+        put(&mut entry,b"mk_map");
+    }
+    if o.layout.rows > 0 { cg_records::append(&mut source,o.layout); }
+    if !o.library { return source; }
+    let mut d = cert_value::new();
+    let t = cg_feedback::describe(&mut d,&e,&item,&entry,&source,stride,factor,o.unroll);
+    cert_value::put_canonical(&mut out,&d,t);
+    put(&mut out,b"\n");
+    out
+}
+
+// Append the feedback file, or say why there is none.
+fn feedback(path: &[u8], out: &mut Vec<u8>, problem: &mut Vec<u8>) uses alloc,env,fs {
+    let data = match std::fs::read(&path,LIMIT) {
+        Ok(all) => all,
+        Err(e) => {
+            if e == -27 { put(&mut problem,b"oversize Metal profile"); return; }
+            let why = host::message(e);
+            put(&mut problem,b"cannot read Metal profile: ");
+            put(&mut problem,&why);
+            return;
+        },
+    };
+    put(&mut out,&data);
+}
+
+fn profiled(p: &image::Image, id: u64, item: &[u8], core: &[u8], o: &Options, problem: &mut Vec<u8>) -> Vec<u8> uses alloc,env,fs {
+    let mut out: Vec<u8> = vec_new();
+    let name = cert_text::copy(&item);
+    let digest = cert_digest::of(b"core",&core);
+    let r = cg_feedback::Request { item: name, core: digest, device: o.device, layout: o.layout, mode: o.mode };
+    let b = cg_feedback::variants(&p,id,&r,&mut problem);
+    if !b.good { return out; }
+    if o.generate {
+        cert_value::put_canonical(&mut out,&b.d,b.root);
+        put(&mut out,b"\n");
+        return out;
+    }
+    let mut text: Vec<u8> = vec_new();
+    feedback(&o.feedback,&mut text,&mut problem);
+    if problem.len() > 0 { return out; }
+    let mut d = cert_value::new();
+    let mut wrong_text: Vec<u8> = vec_new();
+    let root = cert_json::any(&text,&mut d,&mut wrong_text);
+    if root == cert_value::NONE {
+        put(&mut problem,b"bad Metal profile: ");
+        put(&mut problem,&wrong_text);
+        return out;
+    }
+    let c = cg_feedback::chosen(&b,&d,root,&mut problem);
+    if !c.good { return out; }
+    if o.library {
+        cg_feedback::put_chosen(&mut out,&b,&d,root,&c);
+        put(&mut out,b"\n");
+    } else {
+        let source = cert_value::text(&b.d,cert_value::find(&b.d,cg_feedback::node(&b,&c),b"source"));
+        put(&mut out,&source);
+    }
+    out
+}
+
+fn refuse(o: &Options, message: &[u8], more: &[u8]) uses alloc,io {
+    let mut r = cmd_report::reporter(o.json,false);
+    r.json_on_errors = true;
+    let mut words = cert_text::copy(b"Metal emission: ");
+    put(&mut words,&message);
+    let mut list = diag::diagnostics();
+    let nowhere = diag::generated();
+    diag::error(&mut list,b"K0104",nowhere,&words);
+    if more.len() > 0 { diag::note(&mut list,&more); }
+    let files = diag::sources();
+    cmd_report::diagnostics(&mut r,&list,&files);
+}
+
+fn run(problem: &mut Vec<u8>) -> Option<u8> uses alloc,env,fs,io {
+    let path = path_argument(1)?;
+    let wanted = path_argument(2)?;
+    let o = options(&mut problem)?;
+    let input = match std::file_snapshot::read(&path,268435456) { Ok(data) => data, Err(_) => { return None; }, };
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let p = image::decode(&s,ty,&input)?;
+    let mut checks = val_types::start(&p);
+    val_items::validate(&p,&mut checks,val_items::PLAIN);
+    if !val_diag::clean(&checks) {
+        let text = val_diag::render(&p,&checks);
+        refuse(&o,b"malformed Core program",&text);
+        return Some(1);
+    }
+    let mut why: Vec<u8> = vec_new();
+    let id = cg_metal::find(&p,&wanted);
+    if id == 0 {
+        put(&mut why,b"unknown public Metal item ");
+        put(&mut why,&wanted);
+        refuse(&o,&why,b"");
+        return Some(1);
+    }
+    let mut out: Vec<u8> = vec_new();
+    if o.generate || o.feedback.len() > 0 {
+        // The digest of a program is over its canonical text, whatever the file has.
+        let core = image::encode(&s,ty,&p,p.root)?;
+        let made = profiled(&p,id-1,&wanted,&core,&o,&mut why);
+        put(&mut out,&made);
+    }
+    else { let made = plain(&p,id-1,&wanted,&o,&mut why); put(&mut out,&made); }
+    if why.len() > 0 { refuse(&o,&why,b""); return Some(1); }
+    print_bytes(&out);
+    Some(0)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mut problem: Vec<u8> = vec_new();
+    match run(&mut problem) {
+        Some(status) => status,
+        None => {
+            if problem.len() == 0 { put(&mut problem,b"cannot read the arguments or the program"); }
+            eprint_bytes(b"core-emit-metal: ");
+            eprint_bytes(&problem);
+            eprint_bytes(b"\n");
+            2
+        },
+    }
+}

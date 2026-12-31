@@ -1,0 +1,155 @@
+// Modules: keyed_lookup
+// Depth: 16384
+// Keyed replies against decisions and values of the original Rust witness
+// generator, in the binary case format of conformance/keyed_lookup. A zero
+// kind ends the input. Lengths are two bytes, least significant first.
+use keyed_lookup::Cut;
+use keyed_lookup::Requests;
+use payload::Span;
+
+fn next(data: &[u8], at: &mut usize) -> usize {
+    assert at < data.len();
+    let value: usize = data[at] as usize;
+    at += 1;
+    return value;
+}
+
+fn short(data: &[u8], at: &mut usize) -> usize {
+    let low: usize = next(&data, &mut at);
+    let high: usize = next(&data, &mut at);
+    return low + 256 * high;
+}
+
+fn blob(data: &[u8], at: &mut usize) -> Span {
+    let size: usize = short(&data, &mut at);
+    let start: usize = at;
+    assert size <= data.len() - start;
+    at += size;
+    return Span { start: start, end: start + size };
+}
+
+fn identity(data: &[u8], at: &mut usize) -> [u8; 32] {
+    assert at <= data.len() && data.len() - at >= 32;
+    let mut out: [u8; 32] = [0; 32];
+    let start: usize = at;
+    for i in 0usize..32 { out[i] = data[start + i]; }
+    at += 32;
+    return out;
+}
+
+fn cut(data: &[u8], batch: bool, at: &mut usize) -> Cut {
+    let schema: [u8; 32] = identity(&data, &mut at);
+    let profile: [u8; 32] = identity(&data, &mut at);
+    let block: [u8; 32] = identity(&data, &mut at);
+    let root: [u8; 32] = identity(&data, &mut at);
+    let mut height: usize = 2;
+    if !batch { height = next(&data, &mut at); }
+    return Cut { height: height as u64, block_hash: block, root: root, profile: profile, schema: schema };
+}
+
+// A present row names exactly the original value inside the frame.
+fn holds(data: &[u8], frame: Span, present: bool, found: bool, start: usize, end: usize, value: Span) -> bool {
+    return found == present && start <= end && end <= frame.end - frame.start
+        && trial::same(&data[frame.start + start..frame.start + end], &data[value.start..value.end]);
+}
+
+fn single(data: &[u8], index: usize, at: &mut usize) -> bool uses io {
+    let expected: usize = next(&data, &mut at);
+    assert expected <= 2;
+    let frame: Span = blob(&data, &mut at);
+    let directory: Span = blob(&data, &mut at);
+    let table: Span = blob(&data, &mut at);
+    let key: Span = blob(&data, &mut at);
+    let value: Span = blob(&data, &mut at);
+    let c: Cut = cut(&data, false, &mut at);
+    let mut good: bool = false;
+    match keyed_lookup::open(&data[frame.start..frame.end], frame.end - frame.start, c, &data[directory.start..directory.end],
+        directory.end - directory.start, &data[table.start..table.end], table.end - table.start,
+        &data[key.start..key.end], key.end - key.start) {
+        Some(row) => {
+            good = expected != 0 && holds(&data, frame, expected == 2, row.present, row.value.start, row.value.end, value);
+        }
+        None => { good = expected == 0; }
+    }
+    trial::agree(good, b"keyed_lookup::open", index);
+    return expected != 0;
+}
+
+fn several(data: &[u8], index: usize, at: &mut usize) -> bool uses io {
+    let expected: usize = next(&data, &mut at);
+    assert expected <= 1;
+    let frame: Span = blob(&data, &mut at);
+    let directory: Span = blob(&data, &mut at);
+    let count: usize = next(&data, &mut at);
+    let packed: Span = blob(&data, &mut at);
+    let mut r: Requests = Requests { count: count, table_ends: [0; 32], key_ends: [0; 32] };
+    for i in 0usize..32 {
+        if i < count {
+            let table: usize = short(&data, &mut at);
+            let key: usize = short(&data, &mut at);
+            r.table_ends[i] = table;
+            r.key_ends[i] = key;
+        }
+    }
+    let c: Cut = cut(&data, true, &mut at);
+    let mut present: [bool; 32] = [false; 32];
+    let mut starts: [usize; 32] = [0; 32];
+    let mut ends: [usize; 32] = [0; 32];
+    if expected == 1 {
+        assert count <= 32;
+        for i in 0..count {
+            let flag: usize = next(&data, &mut at);
+            assert flag <= 1;
+            let value: Span = blob(&data, &mut at);
+            present[i] = flag == 1;
+            starts[i] = value.start;
+            ends[i] = value.end;
+        }
+    }
+    let mut good: bool = false;
+    match keyed_lookup::open_batch(&data[frame.start..frame.end], frame.end - frame.start, c, &data[directory.start..directory.end],
+        directory.end - directory.start, &data[packed.start..packed.end], packed.end - packed.start, &r) {
+        Some(rows) => {
+            good = expected == 1 && rows.count == count;
+            let mut bits: u32 = rows.present;
+            for i in 0usize..32 {
+                if i < count {
+                    let value: Span = Span { start: starts[i], end: ends[i] };
+                    good = good && holds(&data, frame, present[i], bits % 2 == 1, rows.starts[i], rows.ends[i], value);
+                }
+                bits = bits / 2;
+            }
+        }
+        None => { good = expected == 0; }
+    }
+    trial::agree(good, b"keyed_lookup::open_batch", index);
+    return expected == 1;
+}
+
+pub fn run() uses io, alloc {
+    let mut data: Vec<u8> = vec_new();
+    trial::read_all(&mut data);
+    let mut singles: usize = 0;
+    let mut batches: usize = 0;
+    let mut accepted: usize = 0;
+    let mut at: usize = 0;
+    let mut kind: usize = next(&data, &mut at);
+    while kind != 0
+        decreases data.len() - at
+    {
+        let mut some: bool = false;
+        if kind == 1 {
+            some = single(&data, singles, &mut at);
+            singles += 1;
+        } else {
+            assert kind == 2;
+            some = several(&data, batches, &mut at);
+            batches += 1;
+        }
+        if some { accepted += 1; }
+        kind = next(&data, &mut at);
+    }
+    assert at == data.len();
+    assert singles == 1172 && batches == 60 && accepted == 6;
+    print_str("1172 single and 60 batch replies matched (6 accepted, 1232 with contracts)\n");
+}

@@ -326,7 +326,13 @@ not given any known graph. **It found no new graph.** Its 51 different
 43-vertex graph had fewer than two monochromatic 5-sets.
 
 **It reached 8 of the 48 graphs that the search above missed**, and 43 of
-the 280. Replacing single vertices in one of the 8 then gives all 48.
+the 280. The 8 were first recognised by their keys. Replacing single
+vertices, starting from one of them, reaches the other 7 and gives 48
+graphs with exactly the 48 recorded keys. Equal keys do not prove that two
+graphs are the same. The graph whose rows are in [shift.csv](shift.csv) was
+therefore compared exactly with every record of the public file. Up to
+vertex names and colours it is row 93, which lies in the group of 48, so
+the 8 are published graphs too.
 
 The baseline without symmetry reached none of them in the same number of
 runs. Its lowest count was 100 on 42 vertices and 138 on 43.
@@ -359,9 +365,11 @@ times.
 ### Limits
 
 The published graphs only name the results and never guide a run. The
-shifts and step limits were chosen on other seeds, partly by whether a
-trial reached the 48. The reported seeds are new, but the choice favours
-the kinds of graphs already known.
+shifts and step limits were chosen in trials, partly by whether a trial
+reached the 48, so the choice favours the kinds of graphs already known.
+Three of the 5,000 reported runs repeat a starting colouring from a trial.
+They ended at 42, 92 and 113, so no good graph comes from them. The other
+runs draw colourings that no trial used.
 
 The baseline has the same runs and step limits, but one of its steps
 recolours one edge and not a whole class. A good graph that is far from
@@ -396,11 +404,12 @@ The 62 zeroes give 51 distinct classes. Exact comparison recognized
 43 among the earlier 280. The remaining eight have keys from the
 [other component](catalog/result.txt). Closing them under single
 vertex replacements gave a connected collection with exactly the
-48 recorded keys. The runner checks all 48 reference keys against
-the catalog in order. A key match alone cannot certify isomorphism
-to an external representative. The two types found at count two
-on 43 vertices were already known. This recovery control improves
-coverage of known graphs and leaves the Ramsey bounds unchanged.
+48 recorded keys. The [study runner](../learn-prizes/check.sh)
+checks all 48 reference keys against the catalog in order. A key
+match alone cannot certify isomorphism to an external representative.
+The two types found at count two on 43 vertices were already known.
+This recovery control improves coverage of known graphs and leaves
+the Ramsey bounds unchanged.
 
 ## Reproduce
 
@@ -420,7 +429,9 @@ bit masks. The tests are silent and exit with status 0. Add `--diverse` or
 `--fresh` to reproduce [diverse.csv](diverse.csv) or [fresh.csv](fresh.csv).
 
 Use `--shift` for the seven additional trials. The complete run here
-took about 229 seconds of wall time on the shared machine.
+took about 229 seconds of wall time on the shared machine. CPU times above
+vary with load. The final check, on a busy machine, used 113 seconds for
+`--fresh`, 49 for `--diverse` and 19 to 22 for each `--pairs` graph.
 
 ## Scope
 

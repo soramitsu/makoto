@@ -1,0 +1,180 @@
+package ledger
+file 0 src/ledger.mkt
+file 1 src/ledger.proof.mkt
+file 2 src/ledger.spec.mkt
+file 3 src/main.mkt
+entry main::main (fn #5)
+
+spec fn #0 pub ledger::sum(s#0: Seq<u64>) -> int [recursive, sealed]
+  decreases s#0.len()
+  = (if (s#0.len() == 0) { 0 } else { (ledger::sum(s#0.subrange(0, (s#0.len() - 1))) + int(s#0[(s#0.len() - 1)])) })
+
+lemma #0 pub ledger::sum_update(s#0: Seq<u64>, i#1: int, v#2: u64)
+  locals
+    init#3: Seq<u64> ghost
+  requires (let chain$0: int = 0; (let chain$1: int = i#1; (let chain$2: int = s#0.len(); ((chain$0 <= chain$1) && (chain$1 < chain$2)))))
+  ensures (ledger::sum(s#0.update(i#1, v#2)) == ((ledger::sum(s#0) - int(s#0[i#1])) + int(v#2)))
+  decreases s#0.len()
+  {
+    s0: ghost let init#3 = s#0.subrange(0, (s#0.len() - 1))
+    s1: ghost if (i#1 == (s#0.len() - 1)) {
+      s2: ghost assert (s#0.update(i#1, v#2).subrange(0, (s#0.len() - 1)) == init#3)
+    } else {
+      s3: ghost ledger::sum_update(init#3, i#1, v#2)
+      s4: ghost assert (s#0.update(i#1, v#2).subrange(0, (s#0.len() - 1)) == init#3.update(i#1, v#2))
+    }
+  }
+
+fn #0 pub @builtin::print_int(x#0: i64) -> () [intrinsic PrintInt]
+  uses io
+
+fn #1 pub @builtin::print_uint(x#0: u64) -> () [intrinsic PrintUint]
+  uses io
+
+fn #2 pub @builtin::print_bool(x#0: bool) -> () [intrinsic PrintBool]
+  uses io
+
+fn #3 pub @builtin::print_str() -> () [intrinsic PrintStr]
+  uses io
+
+fn #4 pub @builtin::println() -> () [intrinsic Println]
+  uses io
+
+fn #5 main::main() -> u8
+  uses io
+  locals
+    accounts#0: [u64; 3] mut
+    %t0#1: bool
+    ok#2: bool
+    i#3: usize mut
+    %t1#4: usize
+    %t2#5: bool
+    %t3#6: usize
+    %t4#7: u64
+    %t5#8: usize
+    %t6#9: usize
+    %t7#10: bool
+    refused#11: bool
+    %t8#12: u8
+  {
+    s0: let accounts#0 = [100u64, 50u64, 0u64]
+    s1: let %t0#1 = call ledger::transfer(&mut accounts#0, 0usize, 2usize, 30u64)
+    s2: let ok#2 = %t0#1
+    s3: call @builtin::print_bool(ok#2)
+    s4: call @builtin::println()
+    s5: let i#3 = 0usize
+    s6: while {
+      s7: let %t1#4 = len(accounts#0)
+      s8: let %t2#5 = i#3 < %t1#4
+    } test %t2#5
+      invariant (int(i#3) <= view(accounts#0).len())
+      decreases (view(accounts#0).len() - int(i#3))
+    do {
+      s9: let %t3#6 = bounds_check(i#3 < len(accounts#0))
+      s10: let %t4#7 = load accounts#0[%t3#6]
+      s11: call @builtin::print_uint(%t4#7)
+      s12: call @builtin::println()
+      s13: let %t5#8 = load i#3
+      s14: let %t6#9 = %t5#8 + 1usize
+      s15: i#3 := %t6#9
+    }
+    s16: let %t7#10 = call ledger::transfer(&mut accounts#0, 1usize, 0usize, 51u64)
+    s17: let refused#11 = %t7#10
+    s18: call @builtin::print_bool(refused#11)
+    s19: call @builtin::println()
+    s20: if ok#2 {
+      s21: let %t8#12 = 0u8
+    } else {
+      s22: let %t8#12 = 1u8
+    }
+    s23: return %t8#12
+  }
+
+fn #6 main::transfer_leaves_other_slots() -> () [test]
+  locals
+    accounts#0: [u64; 3] mut
+    %t0#1: bool
+    ok#2: bool
+  {
+    s0: let accounts#0 = [5u64, 6u64, 7u64]
+    s1: let %t0#1 = call ledger::transfer(&mut accounts#0, 0usize, 1usize, 5u64)
+    s2: let ok#2 = %t0#1
+    s3: ghost assert ok#2
+    s4: ghost assert (view(accounts#0)[2] == 7u64)
+    s5: return
+  }
+
+fn #7 main::overflowing_credit_is_refused() -> () [test]
+  locals
+    accounts#0: [u64; 2] mut
+    %t0#1: bool
+    ok#2: bool
+  {
+    s0: let accounts#0 = [5u64, 18446744073709551615u64]
+    s1: let %t0#1 = call ledger::transfer(&mut accounts#0, 0usize, 1usize, 1u64)
+    s2: let ok#2 = %t0#1
+    s3: ghost assert !ok#2
+    s4: ghost assert (view(accounts#0)[0] == 5u64)
+    s5: return
+  }
+
+fn #8 pub ledger::transfer(&mut ledger#0: [u64], from#1: usize, to#2: usize, amount#3: u64) -> bool
+  requires [spec file] (((int(from#1) < view(ledger#0).len()) && (int(to#2) < view(ledger#0).len())) && (from#1 != to#2))
+  ensures [spec file] (result ==> (int(view(ledger#0)[int(from#1)]) == (int(old(view(ledger#0)[int(from#1)])) - int(amount#3))))
+  ensures [spec file] (result ==> (int(view(ledger#0)[int(to#2)]) == (int(old(view(ledger#0)[int(to#2)])) + int(amount#3))))
+  ensures [spec file] (!result ==> (view(ledger#0) == view(old(ledger#0))))
+  ensures [spec file] (result <==> ((int(old(view(ledger#0)[int(from#1)])) >= int(amount#3)) && ((int(old(view(ledger#0)[int(to#2)])) + int(amount#3)) <= int(u64::MAX))))
+  ensures [spec file] (forall |i$0 in 0..view(ledger#0).len()| (((i$0 != int(from#1)) && (i$0 != int(to#2))) ==> (view(ledger#0)[i$0] == old(view(ledger#0)[i$0]))))
+  ensures [spec file] (ledger::sum(view(ledger#0)) == ledger::sum(view(old(ledger#0))))
+  locals
+    %t0#4: usize
+    %t1#5: u64
+    %t2#6: bool
+    %t3#7: usize
+    %t4#8: u64
+    %t5#9: u64
+    %t6#10: bool
+    before#11: Seq<u64> ghost
+    %t7#12: usize
+    %t8#13: u64
+    %t9#14: u64
+    middle#15: Seq<u64> ghost
+    %t10#16: usize
+    %t11#17: u64
+    %t12#18: u64
+  {
+    s0: let %t0#4 = bounds_check(from#1 < len(ledger#0))
+    s1: let %t1#5 = load ledger#0[%t0#4]
+    s2: let %t2#6 = %t1#5 < amount#3
+    s3: if %t2#6 {
+      s4: return false
+    } else {
+    }
+    s5: let %t3#7 = bounds_check(to#2 < len(ledger#0))
+    s6: let %t4#8 = load ledger#0[%t3#7]
+    s7: let %t5#9 = 18446744073709551615u64 - amount#3
+    s8: let %t6#10 = %t4#8 > %t5#9
+    s9: if %t6#10 {
+      s10: return false
+    } else {
+    }
+    s11: ghost let before#11 = view(ledger#0)
+    s12: let %t7#12 = bounds_check(from#1 < len(ledger#0))
+    s13: let %t8#13 = load ledger#0[%t7#12]
+    s14: let %t9#14 = %t8#13 - amount#3
+    s15: ledger#0[%t7#12] := %t9#14
+    s16: ghost let middle#15 = view(ledger#0)
+    s17: let %t10#16 = bounds_check(to#2 < len(ledger#0))
+    s18: let %t11#17 = load ledger#0[%t10#16]
+    s19: let %t12#18 = %t11#17 + amount#3
+    s20: ledger#0[%t10#16] := %t12#18
+    s21: ghost ledger::sum_update(before#11, int(from#1), middle#15[int(from#1)])
+    s22: ghost ledger::sum_update(middle#15, int(to#2), view(ledger#0)[int(to#2)])
+    s23: return true
+  }
+
+example ledger::@example1: ledger::transfer([10u64, 0u64] => [7u64, 3u64], 0usize, 1usize, 3u64) == true
+
+example ledger::@example2: ledger::transfer([1u64, 0u64] => [1u64, 0u64], 0usize, 1usize, 3u64) == false
+
+example ledger::@example3: ledger::transfer([10u64, 0u64] => [7u64, 4u64], 0usize, 1usize, 3u64) != true

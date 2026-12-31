@@ -1,0 +1,263 @@
+// Search for native evidence. Each translation is tried in a fixed order
+// until every branch of one has weights. The evidence then goes through
+// np_check, the same replay that a verifier runs, and only its verdict
+// counts. The order is that of the reference, so the same program gives
+// the same evidence bytes.
+//
+//   search(k, w, r, o, b, i, evidence, why, replays)
+//   last(k, w, r, o, b, i, before, evidence, why, replays)
+//
+// A goal of version 4 is searched as it was generated, then as the rules of
+// version 4 prepare it, then once for every special preparation that has
+// something to do for it, each under a profile of its own. `last` has the
+// three that come after the receipt of a closed test, which the caller makes.
+use np_audited::ACCEPTED;
+use np_audited::Kernel;
+use np_audited::REJECTED;
+use np_base::Bindings;
+use np_cert::Certificate;
+use np_compute::Rules;
+use np_goal::Goal;
+use np_goal::copy_goal;
+use ns_witness::witness;
+use ob_items::Obligations;
+use ob_term::Terms;
+use ob_term::cat;
+use ob_term::push;
+use ob_world::World;
+
+// No evidence was found.
+pub const OPEN: u64 = 18446744073709551615;
+
+const GENERAL: [u64;37] = [0,10,13,14,1,2,3,4,29,30,38,16,33,47,48,49,34,35,36,39,40,17,18,19,20,21,22,23,24,25,26,27,5,6,15,11,12];
+// Integers of any size have a shorter list, with the products of rows.
+const BIG: [u64;10] = [0,13,2,3,16,50,48,33,49,17];
+const COMPOSITE: [u64;11] = [7,8,31,32,41,42,43,44,45,46,9];
+const BIG_COMPOSITE: [u64;2] = [7,41];
+const PART: [u64;31] = [10,13,14,0,5,6,16,33,47,48,49,35,36,17,18,19,20,21,22,23,24,25,26,27,29,30,34,3,15,11,12];
+
+// The special preparations by their numbers in np_prepare, in the order of the
+// search: contiguous, guarded push, host and crypto equality, closed
+// constructor, guarded data, finite collections, record cases, constructor
+// equality, record sequences, closed store, record paths, structural_wf, fold
+// step, map cancel, map updates, record concat, joined, branch and frame
+// reads, signed ranges, offset frames, symbolic models.
+const SPECIAL: [u64;23] = [1,24,25,26,5,16,27,8,6,13,7,15,10,9,11,12,14,17,18,19,21,20,4];
+// Vector slice, field slice, big integers.
+const LAST: [u64;3] = [22,23,28];
+
+// What the profile of a special preparation has after makoto-linear/4. The
+// check has its own table (np_prepare::preparation) and refuses another name.
+fn ending(how: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if how == np_prepare::CONTIGUOUS { cat(&mut out,b"-contiguous/1"); }
+    if how == np_prepare::FINITE_CONTRACTS { cat(&mut out,b"-finite-contracts/1"); }
+    if how == np_prepare::CONTRACT_MODELS { cat(&mut out,b"-contract-models/1"); }
+    if how == np_prepare::SYMBOLIC_MODELS { cat(&mut out,b"-symbolic-models/1"); }
+    if how == np_prepare::CLOSED_CONSTRUCTOR { cat(&mut out,b"-closed-constructor/1"); }
+    if how == np_prepare::CONSTRUCTOR_EQUALITY { cat(&mut out,b"-constructor-equality/1"); }
+    if how == np_prepare::CLOSED_STORE { cat(&mut out,b"-closed-store/1"); }
+    if how == np_prepare::RECORD_CASES { cat(&mut out,b"-record-cases/1"); }
+    if how == np_prepare::FOLD_STEP { cat(&mut out,b"-fold-step/1"); }
+    if how == np_prepare::STRUCTURAL_WF { cat(&mut out,b"-structural-wf/1"); }
+    if how == np_prepare::MAP_CANCEL { cat(&mut out,b"-map-cancel/1"); }
+    if how == np_prepare::MAP_UPDATES { cat(&mut out,b"-map-updates/1"); }
+    if how == np_prepare::RECORD_SEQUENCES { cat(&mut out,b"-record-sequences/1"); }
+    if how == np_prepare::RECORD_CONCAT { cat(&mut out,b"-record-concat/1"); }
+    if how == np_prepare::RECORD_PATHS { cat(&mut out,b"-record-paths/1"); }
+    if how == np_prepare::GUARDED_DATA { cat(&mut out,b"-guarded-data/1"); }
+    if how == np_prepare::JOINED_READS { cat(&mut out,b"-joined-reads/1"); }
+    if how == np_prepare::BRANCH_READS { cat(&mut out,b"-branch-reads/1"); }
+    if how == np_prepare::FRAME_READS { cat(&mut out,b"-frame-reads/1"); }
+    if how == np_prepare::OFFSET_FRAMES { cat(&mut out,b"-offset-frames/1"); }
+    if how == np_prepare::SIGNED_RANGES { cat(&mut out,b"-signed-ranges/1"); }
+    if how == np_prepare::VECTOR_SLICE { cat(&mut out,b"-vector-slice/1"); }
+    if how == np_prepare::FIELD_SLICE { cat(&mut out,b"-field-slice/1"); }
+    if how == np_prepare::GUARDED_PUSH { cat(&mut out,b"-guarded-push/1"); }
+    if how == np_prepare::HOST_EQUALITY { cat(&mut out,b"-host-equality/1"); }
+    if how == np_prepare::CRYPTO_EQUALITY { cat(&mut out,b"-crypto-equality/1"); }
+    if how == np_prepare::BIG_INTEGERS { cat(&mut out,b"-big-integers/1"); }
+    if how == np_prepare::FINITE_COLLECTIONS { cat(&mut out,b"-finite-collections/1"); }
+    out
+}
+
+fn named_alike(how: u64) -> bool uses alloc {
+    let mut name: Vec<u8> = vec_new();
+    cat(&mut name,b"makoto-linear/4");
+    let rest = ending(how);
+    if rest.len() == 0 { return false; }
+    cat(&mut name,&rest);
+    np_prepare::preparation(&name) == how
+}
+
+#[test]
+fn every_preparation_has_the_profile_that_the_check_reads() uses alloc {
+    for i in 0usize..23 { assert named_alike(SPECIAL[i]); }
+    for i in 0usize..3 { assert named_alike(LAST[i]); }
+    assert named_alike(np_prepare::FINITE_CONTRACTS);
+    assert named_alike(np_prepare::CONTRACT_MODELS);
+    assert !named_alike(np_prepare::ORDINARY);
+    // Every preparation that the check knows is tried exactly once.
+    assert np_prepare::CONTIGUOUS == 1 && np_prepare::BIG_INTEGERS == 28;
+    for how in 1u64..29 {
+        let mut n = 0u64;
+        for i in 0usize..23 { if SPECIAL[i] == how { n += 1; } }
+        for i in 0usize..3 { if LAST[i] == how { n += 1; } }
+        if how == np_prepare::FINITE_CONTRACTS || how == np_prepare::CONTRACT_MODELS { assert n == 0; } else { assert n == 1; }
+    }
+}
+
+// Prefix selections: at each split of the case analysis, whether the rows so
+// far already contradict each other. np_lower stops at one split after the
+// other, and at most 96 of them are tried.
+fn selections(r: &Rules, goal: &Goal, prepared: bool, c: &mut Certificate, t: &mut Terms) -> bool uses alloc {
+    let mut g = copy_goal(&goal);
+    if !np_abstract::prepare(&r.d,&mut g,&mut t) { return false; }
+    let mut chosen: Vec<u64> = vec_new();
+    let mut from = 1u64;
+    for probe in 0usize..96 {
+        let mut rows = np_rows::no_branches();
+        let at = np_lower::probe(&g,&chosen,from,&mut rows,&mut t);
+        if at == 0 && rows.why != 0 { return false; }
+        if at == 0 { break; }
+        let mut weights: Vec<u64> = vec_new();
+        if ns_eliminate::refute(&rows,0,false,&mut weights) { push(&mut chosen,at); }
+        from = at+1;
+    }
+    if chosen.len() == 0 { return false; }
+    let mut out = np_rows::no_branches();
+    if !np_lower::lower_cuts(&g,&chosen,&mut out,&mut t) { return false; }
+    if !ns_witness::weigh(&out,false,prepared,&mut c) { return false; }
+    for i in 0usize..chosen.len() { push(&mut c.cuts,chosen[i]); }
+    true
+}
+
+// Whether `s` holds `part`.
+fn holds(s: &[u8], part: &[u8]) -> bool {
+    if s.len() < part.len() { return false; }
+    for i in 0usize..s.len()-part.len()+1 { if np_cert::equal_bytes(&s[i..i+part.len()],&part) { return true; } }
+    false
+}
+
+// Evidence for a goal, with its translation, components and weights in `c`.
+// The answer is false when the search ends, with the reason in `why`: the
+// failure of the last simple translation that applies.
+fn goal_evidence(r: &Rules, goal: &Goal, prepared: bool, big: bool, c: &mut Certificate, why: &mut Vec<u8>, t: &mut Terms) -> bool uses alloc {
+    let mut reason: Vec<u8> = vec_new();
+    let simple = if big { 10usize } else { 37usize };
+    for i in 0usize..simple {
+        let code = if big { BIG[i] } else { GENERAL[i] };
+        let mut failure: Vec<u8> = vec_new();
+        if witness(&r,code,&goal,prepared,&mut c,&mut failure,&mut t) { c.translation = code; return true; }
+        if !holds(&failure,b"no observed recursive application") { reason = failure; }
+    }
+    if selections(&r,&goal,prepared,&mut c,&mut t) { c.translation = np_cert::PRUNED; return true; }
+    let composite = if big { 2usize } else { 11usize };
+    for i in 0usize..composite {
+        let rule = if big { BIG_COMPOSITE[i] } else { COMPOSITE[i] };
+        let mut whole = copy_goal(&goal);
+        let mut all = ob_induction::new_goals();
+        if !np_parts::goals(&r,rule,&mut whole,&mut all,&mut t) { continue; }
+        let mut done = true;
+        for j in 0usize..all.starts.len() {
+            if !done { continue; }
+            let part = ob_induction::goal_at(&all,j);
+            done = part_evidence(&r,&part,prepared,big,&mut c,&mut t);
+        }
+        if done { c.translation = rule; return true; }
+        clear(&mut c);
+    }
+    if !big && ns_tree::produce(&r,&goal,&mut c,&mut t) { c.translation = np_cert::TREE; return true; }
+    cat(&mut why,&reason);
+    false
+}
+
+// The first translation with weights for one part of a composite one.
+fn part_evidence(r: &Rules, part: &Goal, prepared: bool, big: bool, c: &mut Certificate, t: &mut Terms) -> bool uses alloc {
+    let choices = if big { 10usize } else { 31usize };
+    for i in 0usize..choices {
+        let code = if big { BIG[i] } else { PART[i] };
+        let mut failure: Vec<u8> = vec_new();
+        if witness(&r,code,&part,prepared,&mut c,&mut failure,&mut t) { push(&mut c.components,code); return true; }
+    }
+    false
+}
+
+fn clear(c: &mut Certificate) uses alloc {
+    let components: Vec<u64> = vec_new();
+    let weights: Vec<u64> = vec_new();
+    let ends: Vec<u64> = vec_new();
+    c.components = components;
+    c.weights = weights;
+    c.ends = ends;
+}
+
+fn same_values(a: &[u64], b: &[u64]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+
+// Search one form of the goal of obligation i, which the preparation `how`
+// made, and replay what was found. The answer replaces the reason of the form
+// before it. UNKNOWN stands for the goal as it was generated.
+fn attempt(k: &mut Kernel, w: &mut World, r: &Rules, o: &Obligations, b: &Bindings, i: usize, goal: &Goal, how: u64, evidence: &mut Vec<u8>, why: &mut Vec<u8>, replays: &mut usize) -> u64 uses alloc,io {
+    let named = np_check::expected(&w,&b,i);
+    let mut c = np_cert::blank();
+    if !np_cert::decode(&named,&mut c) { return REJECTED; }
+    let prepared = how != np_prepare::UNKNOWN;
+    c.prepared = prepared;
+    if prepared && how != np_prepare::ORDINARY { let rest = ending(how); cat(&mut c.profile,&rest); }
+    let _before: Vec<u8> = mem_replace(&mut why,vec_new());
+    if !goal_evidence(&r,&goal,prepared,how == np_prepare::BIG_INTEGERS,&mut c,&mut why,&mut w.t) { return OPEN; }
+    let bytes = np_cert::encode(&c);
+    replays += 1;
+    let verdict = np_check::check(&mut k,&mut w,&r,&o,&b,i,&bytes,&mut why);
+    if verdict == ACCEPTED { cat(&mut evidence,&bytes); }
+    verdict
+}
+
+// The same for a special preparation. `before` is the answer when it has
+// nothing to do for the goal.
+fn special(k: &mut Kernel, w: &mut World, r: &Rules, o: &Obligations, b: &Bindings, i: usize, how: u64, before: u64, evidence: &mut Vec<u8>, why: &mut Vec<u8>, replays: &mut usize) -> u64 uses alloc,io {
+    if how == np_prepare::SYMBOLIC_MODELS && !np_check::symbolic(&w,&o,i) { return before; }
+    let mut ready = np_check::goal_with(&w,&o,i,how == np_prepare::SYMBOLIC_MODELS);
+    if !np_guarded_data::prepare_as(&r,how,&mut ready,&mut w.t) { return before; }
+    attempt(&mut k,&mut w,&r,&o,&b,i,&ready,how,&mut evidence,&mut why,&mut replays)
+}
+
+// Search for the evidence of obligation i and replay it. ACCEPTED leaves
+// its bytes in `evidence`. Another answer has the reason in `why`. `replays`
+// counts how often evidence went through the check.
+pub fn search(k: &mut Kernel, w: &mut World, r: &Rules, o: &Obligations, b: &Bindings, i: usize, evidence: &mut Vec<u8>, why: &mut Vec<u8>, replays: &mut usize) -> u64 uses alloc,io {
+    // The states of a checked contract leave no other proof.
+    let decided = np_check::decided_by_contracts(&mut w,&r,&o,i);
+    if decided != np_prepare::ORDINARY {
+        let done = np_goal::new_goal(ob_term::yes(&mut w.t));
+        return attempt(&mut k,&mut w,&r,&o,&b,i,&done,decided,&mut evidence,&mut why,&mut replays);
+    }
+    let goal = np_check::goal_at(&w,&o,i);
+    let mut verdict = attempt(&mut k,&mut w,&r,&o,&b,i,&goal,np_prepare::UNKNOWN,&mut evidence,&mut why,&mut replays);
+    if verdict == ACCEPTED || w.rules != 2 { return verdict; }
+    let mut ready = copy_goal(&goal);
+    if np_prepare::prepare(&r.d,&mut ready,&mut w.t) && !(ready.claim == goal.claim && same_values(&ready.binders,&goal.binders) && same_values(&ready.hyps,&goal.hyps)) {
+        verdict = attempt(&mut k,&mut w,&r,&o,&b,i,&ready,np_prepare::ORDINARY,&mut evidence,&mut why,&mut replays);
+    }
+    for j in 0usize..23 {
+        if verdict == ACCEPTED { break; }
+        verdict = special(&mut k,&mut w,&r,&o,&b,i,SPECIAL[j],verdict,&mut evidence,&mut why,&mut replays);
+    }
+    verdict
+}
+
+// The rest of the search, for a goal that neither `search` nor the receipt of
+// a closed test proved. `before` is their answer.
+pub fn last(k: &mut Kernel, w: &mut World, r: &Rules, o: &Obligations, b: &Bindings, i: usize, before: u64, evidence: &mut Vec<u8>, why: &mut Vec<u8>, replays: &mut usize) -> u64 uses alloc,io {
+    let mut verdict = before;
+    if w.rules != 2 || np_check::decided_by_contracts(&mut w,&r,&o,i) != np_prepare::ORDINARY { return verdict; }
+    for j in 0usize..3 {
+        if verdict == ACCEPTED { break; }
+        verdict = special(&mut k,&mut w,&r,&o,&b,i,LAST[j],verdict,&mut evidence,&mut why,&mut replays);
+    }
+    verdict
+}

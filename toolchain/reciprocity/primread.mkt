@@ -1,0 +1,396 @@
+// Project the primitive path in kernel.mkt::synth through its common
+// return. The other arms and calls to node have separate obligations.
+mod prooflex;
+mod cpattern;
+use prooflex::Scan;
+use prooflex::same;
+use cpattern::Names;
+use cpattern::Shape;
+use cpattern::Spans;
+use cpattern::eat;
+use cpattern::function;
+use cpattern::gap;
+use cpattern::keep;
+use cpattern::lex;
+use cpattern::line;
+use cpattern::number;
+use cpattern::once;
+use cpattern::pass;
+use cpattern::shape;
+use cpattern::hygiene;
+
+struct Rule {
+    tag: usize, zero: usize, inclusive: bool, prev: usize, cache: usize,
+    depth_inclusive: bool, loose: usize, charge: usize,
+}
+struct Headers { proto: [usize;5], body: [usize;5] }
+// Numbered functions have one identity per translation unit. Bind
+// every occurrence, including calls outside the projected prefix.
+fn role(token: &[u8]) -> usize {
+    if function(&token,b"_tag") { return 0; }
+    if function(&token,b"_first") { return 1; }
+    if function(&token,b"_second") { return 2; }
+    if function(&token,b"_node") { return 3; }
+    if function(&token,b"_synth") { return 4; }
+    5
+}
+fn reference(s: &[u8], p: &mut Scan, n: &Names, k: usize) -> bool {
+    match lex(&s,&mut p) {
+        Some(i) => { return n.end[k] != 0 && same(&s[i..p.at],&s[n.at[k]..n.end[k]]); },
+        None => { return false; },
+    }
+}
+fn locate(s: &[u8], n: &mut Names, h: &mut Headers) -> Option<()> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut cond = 0usize;
+    let mut start = 0usize;
+    let mut fresh = true;
+    while true {
+        gap(&s,&mut p)?;
+        if p.at == s.len() { break; }
+        if s[p.at] == 35 {
+            let mut w = Scan { at: p.at };
+            if eat(&s,&mut w,&mut n,b"#endif") {
+                if cond == 0 { return None; }
+                cond -= 1;
+            } else if eat(&s,&mut w,&mut n,b"#if") || eat(&s,&mut w,&mut n,b"#ifdef")
+                || eat(&s,&mut w,&mut n,b"#ifndef") { cond += 1; }
+            pass(&s,&mut p)?;
+        } else {
+            let i = lex(&s,&mut p)?;
+            if fresh { start = i; }
+            let r = role(&s[i..p.at]);
+            if r < 5 {
+                let k = 250+r;
+                if n.end[k] == 0 {
+                    n.at[k] = i;
+                    n.end[k] = p.at;
+                } else if !same(&s[i..p.at],&s[n.at[k]..n.end[k]]) { return None; }
+                if depth == 0 {
+                    if cond != 0 || start == 0 { return None; }
+                    if h.proto[r] == 0 { h.proto[r] = start; }
+                    else if h.body[r] == 0 { h.body[r] = start; }
+                    else { return None; }
+                }
+            }
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+            fresh = depth == 0 && (s[i] == 59 || s[i] == 125);
+        }
+    }
+    if depth != 0 || cond != 0 { return None; }
+    Some(())
+}
+fn signature(s: &[u8], n: &mut Names, a: &mut Spans, i: usize, start: usize, proto: bool) -> Option<usize> {
+    let mut p = Scan { at: start };
+    if i < 3 {
+        if !eat(&s,&mut p,&mut n,b"m_usize") { return None; }
+    } else if !eat(&s,&mut p,&mut n,b"m_opt_usize") { return None; }
+    if !reference(&s,&mut p,&n,250+i) { return None; }
+    if i < 3 {
+        if !eat(&s,&mut p,&mut n,b"(const Rarena *v_a,m_usize v_t)") { return None; }
+    } else if i == 3 {
+        if !eat(&s,&mut p,&mut n,b"(Rarena *v_a,m_usize v_k,m_usize v_x,m_usize v_y)") { return None; }
+    } else if !eat(&s,&mut p,&mut n,b"(Rarena *v_a,m_usize v_t,m_usize v_depth)") { return None; }
+    if proto {
+        if !eat(&s,&mut p,&mut n,b";") { return None; }
+    } else if !eat(&s,&mut p,&mut n,b"{") { return None; }
+    keep(&mut a,start,p.at)?;
+    Some(p.at)
+}
+fn runtime(s: &[u8], n: &mut Names, a: &mut Spans) -> Option<()> {
+    once(&s,&mut n,&mut a,b"typedef _Bool m_bool;")?;
+    once(&s,&mut n,&mut a,b"typedef uint64_t m_u64, m_usize;")?;
+    once(&s,&mut n,&mut a,b"typedef __int128 m_int;")?;
+    once(&s,&mut n,&mut a,b"typedef struct {m_bool some; m_usize value;} m_opt_usize;")?;
+    once(&s,&mut n,&mut a,b"typedef struct {m_usize *data; m_usize len,cap;} m_slots;")?;
+    once(&s,&mut n,&mut a,b"typedef struct {const m_u64 *data; m_usize len;} m_words;")?;
+    once(&s,&mut n,&mut a,b"typedef struct {m_slots field_data; m_slots field_buckets; m_slots field_rules; m_usize field_fresh; m_usize field_budget; m_usize field_want; m_usize field_got; m_usize field_site;} Rarena;")?;
+    once(&s,&mut n,&mut a,b"static void check(m_bool b){if(!b){fputs(\"Makoto runtime check failed\\n\",stderr);exit(101);}}")?;
+    once(&s,&mut n,&mut a,b"static m_u64 add(m_u64 a,m_u64 b,m_u64 max){check(b<=max && a<=max-b);return a+b;}")?;
+    once(&s,&mut n,&mut a,b"static m_u64 sub(m_u64 a,m_u64 b,m_u64 max){check(a<=max && b<=a);return a-b;}")?;
+    once(&s,&mut n,&mut a,b"static m_u64 word(m_words s,m_usize i){check(i<s.len);return s.data[i];}")?;
+    Some(())
+}
+fn field(s: &[u8], n: &mut Names, a: &mut Spans, j: usize, start: usize) -> Option<()> {
+    for i in 0usize..240 { n.end[i] = 0; }
+    let mut p = Scan { at: start };
+    if !eat(&s,&mut p,&mut n,b"Rarena prior_v_a = *v_a; m_usize D1 = v_t;") { return None; }
+    if j == 0 {
+        if !eat(&s,&mut p,&mut n,b"m_usize D2 = word(WORDS(v_a->field_data),T1); return T2; }") { return None; }
+    } else {
+        if !eat(&s,&mut p,&mut n,b"m_usize D2 =") || number(&s,&mut p,b"ULL")? != j
+            || !eat(&s,&mut p,&mut n,b"; m_usize D3 = add(T1,T2,UINT64_MAX);")
+            || !eat(&s,&mut p,&mut n,b"m_usize D4 = word(WORDS(v_a->field_data),T3); return T4; }") { return None; }
+    }
+    keep(&mut a,start,p.at)
+}
+fn guards(s: &[u8], p: &mut Scan, n: &mut Names, r: &mut Rule) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"Rarena prior_v_a = *v_a; m_usize D1 = v_depth; m_usize D2 = 2048ULL;")
+        || !eat(&s,&mut p,&mut n,b"m_bool D3 = (m_int)T1") { return None; }
+    // Project the condition for continuing past the early failure.
+    r.depth_inclusive = eat(&s,&mut p,&mut n,b">");
+    if !r.depth_inclusive && !eat(&s,&mut p,&mut n,b">=") { return None; }
+    if !eat(&s,&mut p,&mut n,b"(m_int)T2; m_bool D4 = T3; if (!T4) {")
+        || !eat(&s,&mut p,&mut n,b"m_usize D5 = v_a->field_budget; m_usize D6 = 0ULL; m_bool D7 = (m_int)T5==(m_int)T6; T4 = T7; }")
+        || !eat(&s,&mut p,&mut n,b"m_bool D8 = T4; if (!T8) { m_usize D9 = v_t; m_usize D10 =") { return None; }
+    r.loose = literal(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_usize D11 = add(T9,T10,UINT64_MAX); m_usize D12 = word(WORDS(v_a->field_data),T11);")
+        || !eat(&s,&mut p,&mut n,b"m_usize D13 = 0ULL; m_bool D14 = (m_int)T12!=(m_int)T13; T8 = T14; }")
+        || !eat(&s,&mut p,&mut n,b"if (T8) { m_opt_usize D15 = (m_opt_usize){0}; return T15; } else { }")
+        || !eat(&s,&mut p,&mut n,b"m_usize D16 = v_a->field_budget; m_usize D17 =") { return None; }
+    r.charge = literal(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; v_a->field_budget = sub(T16,T17,UINT64_MAX);")
+        || !eat(&s,&mut p,&mut n,b"m_usize D18 = v_t; m_usize D19 = 6ULL; m_usize D20 = add(T18,T19,UINT64_MAX);")
+        || !eat(&s,&mut p,&mut n,b"m_usize D21 = word(WORDS(v_a->field_data),T20); m_usize D22 = 0ULL;")
+        || !eat(&s,&mut p,&mut n,b"m_bool D23 = (m_int)T21!=(m_int)T22; if (T23) { m_usize D24 = v_t; m_usize D25 = 6ULL;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D26 = add(T24,T25,UINT64_MAX); m_usize D27 = word(WORDS(v_a->field_data),T26);")
+        || !eat(&s,&mut p,&mut n,b"m_opt_usize D28 = (m_opt_usize){1,T27}; return T28; } else { }") { return None; }
+    Some(())
+}
+fn dispatch(s: &[u8], p: &mut Scan, n: &mut Names) -> bool {
+    eat(&s,&mut p,&mut n,b"const Rarena *D29 = v_a; m_usize D30 = v_t; m_usize D31 =") && reference(&s,&mut p,&n,250)
+        && eat(&s,&mut p,&mut n,b"(T29,T30); m_usize v_k = T31; const Rarena *D32 = v_a; m_usize D33 = v_t; m_usize D34 =")
+        && reference(&s,&mut p,&n,251)
+        && eat(&s,&mut p,&mut n,b"(T32,T33); m_usize v_x = T34; const Rarena *D35 = v_a; m_usize D36 = v_t; m_usize D37 =")
+        && reference(&s,&mut p,&n,252)
+        && eat(&s,&mut p,&mut n,b"(T35,T36); m_usize v_y = T37; m_usize D38 = 0ULL; m_usize v_out = T38;")
+        && eat(&s,&mut p,&mut n,b"m_usize D39 = v_k; m_usize D40 = 1ULL; m_bool D41 = (m_int)T39==(m_int)T40; if (T41) {")
+        && eat(&s,&mut p,&mut n,b"m_usize D42 = v_x; m_usize D43 = 128ULL; m_bool D44 = (m_int)T42>=(m_int)T43;")
+        && eat(&s,&mut p,&mut n,b"if (T44) { m_opt_usize D45 = (m_opt_usize){0}; return T45; } else { }")
+        && eat(&s,&mut p,&mut n,b"Rarena *D46 = v_a; m_usize D47 = 1ULL; m_usize D48 = v_x; m_usize D49 = 1ULL;")
+        && eat(&s,&mut p,&mut n,b"m_usize D50 = add(T48,T49,UINT64_MAX); m_usize D51 = 0ULL; m_opt_usize D52 =")
+        && reference(&s,&mut p,&n,253)
+        && eat(&s,&mut p,&mut n,b"(T46,T47,T50,T51); if(!T52.some){return (m_opt_usize){0};} m_usize v_s = T52.value;")
+        && eat(&s,&mut p,&mut n,b"m_usize D53 = v_s; v_out = T53; } else { m_usize D54 = v_k; m_usize D55 = 3ULL;")
+        && eat(&s,&mut p,&mut n,b"m_bool D56 = (m_int)T54==(m_int)T55; m_bool D57 = T56; if (!T57) {")
+        && eat(&s,&mut p,&mut n,b"m_usize D58 = v_k; m_usize D59 = 12ULL; m_bool D60 = (m_int)T58==(m_int)T59; T57 = T60; }")
+        && eat(&s,&mut p,&mut n,b"if (T57) { m_usize D61 = v_y; v_out = T61; } else {")
+}
+fn literal(s: &[u8], p: &mut Scan) -> Option<usize> {
+    let v = number(&s,&mut p,b"ULL")?;
+    if v > 15 { return None; }
+    Some(v)
+}
+fn lookup(s: &[u8], p: &mut Scan, n: &mut Names, r: &mut Rule) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"m_usize D62 = v_k; m_usize D63 =") { return None; }
+    r.tag = literal(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D64 = (m_int)T62==(m_int)T63; if (T64) { m_usize D65 = v_x; m_usize D66 =") {
+        return None;
+    }
+    r.zero = literal(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D67 = (m_int)T65==(m_int)T66; m_bool D68 = T67; if (!T68) {")
+        || !eat(&s,&mut p,&mut n,b"m_usize D69 = v_x; m_usize D70 = v_a->field_rules.len; m_bool D71 = (m_int)T69") {
+        return None;
+    }
+    r.inclusive = eat(&s,&mut p,&mut n,b">");
+    if !r.inclusive && !eat(&s,&mut p,&mut n,b">=") { return None; }
+    if !eat(&s,&mut p,&mut n,b"(m_int)T70; T68 = T71; } if (T68) { m_opt_usize D72 = (m_opt_usize){0}; return T72; } else { }")
+        || !eat(&s,&mut p,&mut n,b"m_usize D73 = v_x; m_usize D74 =") { return None; }
+    r.prev = literal(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_usize D75 = sub(T73,T74,UINT64_MAX); m_usize D76 = word(WORDS(v_a->field_rules),T75);")
+        || !eat(&s,&mut p,&mut n,b"v_out = T76; } else {") { return None; }
+    Some(())
+}
+// The PRIM branch has assigned v_out. Its untaken else is a compound
+// statement. Tokens in strings and comments cannot end this block.
+// Keep the whole block inside the macro hygiene check.
+fn untaken(s: &[u8], p: &mut Scan) -> Option<()> {
+    let mut depth = 1usize;
+    while depth != 0 {
+        let i = lex(&s,&mut p)?;
+        // No directive or macro exempt from the general hygiene scan
+        // is needed in the generated alternative.
+        if s[i] == 35 || same(&s[i..p.at],b"WORDS") || same(&s[i..p.at],b"LIT")
+            || same(&s[i..p.at],b"f_main") { return None; }
+        if s[i] == 123 { depth += 1; }
+        if s[i] == 125 { depth -= 1; }
+    }
+    Some(())
+}
+fn finish(s: &[u8], p: &mut Scan, n: &mut Names, r: &mut Rule) -> Option<()> {
+    untaken(&s,&mut p)?;
+    // Close the LOCAL/SEALED and SORT alternatives. No assignment
+    // may intervene before checking v_out at function scope.
+    if !eat(&s,&mut p,&mut n,b"} } m_usize D77 = v_out; m_usize D78 = 0ULL;")
+        || !eat(&s,&mut p,&mut n,b"m_bool D79 = (m_int)T77==(m_int)T78; m_bool D80 = T79; if (!T80) {")
+        || !eat(&s,&mut p,&mut n,b"m_usize D81 = v_out; m_usize D82 = 3ULL; m_usize D83 = add(T81,T82,UINT64_MAX);")
+        || !eat(&s,&mut p,&mut n,b"m_usize D84 = word(WORDS(v_a->field_data),T83); m_usize D85 = 0ULL;")
+        || !eat(&s,&mut p,&mut n,b"m_bool D86 = (m_int)T84!=(m_int)T85; T80 = T86; }")
+        || !eat(&s,&mut p,&mut n,b"if (T80) { m_opt_usize D87 = (m_opt_usize){0}; return T87; } else { }")
+        || !eat(&s,&mut p,&mut n,b"m_usize D88 = v_t; m_usize D89 =") { return None; }
+    r.cache = literal(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_usize D90 = add(T88,T89,UINT64_MAX); check(T90<v_a->field_data.len);")
+        || !eat(&s,&mut p,&mut n,b"m_usize D91 = v_out; check(T90<v_a->field_data.len);")
+        || !eat(&s,&mut p,&mut n,b"v_a->field_data.data[T90] = T91; m_usize D92 = v_out;")
+        || !eat(&s,&mut p,&mut n,b"m_opt_usize D93 = (m_opt_usize){1,T92}; return T93; }") { return None; }
+    Some(())
+}
+fn read(s: &[u8], r: &mut Rule) -> Option<()> {
+    let mut n = Names { at: [0usize;256], end: [0usize;256] };
+    let mut a = Spans { from: [0usize;64], to: [0usize;64], count: 0 };
+    let mut file = Shape { depth: 0, cond: 0, stack: [0usize;8], literal: 0, words: 0, rename: 0, entries: 0 };
+    shape(&s,&mut n,&mut file)?;
+    let mut h = Headers { proto: [0usize;5], body: [0usize;5] };
+    locate(&s,&mut n,&mut h)?;
+    keep(&mut a,file.literal,line(&s,file.literal))?;
+    keep(&mut a,file.words,line(&s,file.words))?;
+    for j in 0usize..5 {
+        if h.proto[j] == 0 || h.proto[j] >= h.body[j] { return None; }
+        signature(&s,&mut n,&mut a,j,h.proto[j],true)?;
+        let body = signature(&s,&mut n,&mut a,j,h.body[j],false)?;
+        h.body[j] = body;
+    }
+    runtime(&s,&mut n,&mut a)?;
+    for j in 0usize..3 { field(&s,&mut n,&mut a,j,h.body[j])?; }
+    for j in 0usize..a.count { if a.to[j] > h.body[4] { return None; } }
+    for i in 0usize..240 { n.end[i] = 0; }
+    let mut p = Scan { at: h.body[4] };
+    guards(&s,&mut p,&mut n,&mut r)?;
+    if !dispatch(&s,&mut p,&mut n) { return None; }
+    lookup(&s,&mut p,&mut n,&mut r)?;
+    finish(&s,&mut p,&mut n,&mut r)?;
+    keep(&mut a,h.body[4],p.at)?;
+    hygiene(&s,&mut n,&a)
+}
+fn numeral(v: usize) uses io {
+    if v >= 8 { print_str("(BlP8 "); }
+    let k = v%8;
+    if k == 0 { print_str("BiZ"); }
+    else if k == 7 { print_str("(BiS Pk6)"); }
+    else { print_str("Pk"); print_uint(k as u64); }
+    if v >= 8 { print_str(")"); }
+}
+fn value(name: &[u8], v: usize) uses io {
+    print_str("(def Lu"); print_bytes(&name); print_str(" BiI ");
+    numeral(v);
+    print_str(")\n");
+}
+// Emit the failing comparison itself. The lookup projection below
+// emits the complementary relation on successful inputs.
+fn comparison(inclusive: bool) uses io {
+    if inclusive { print_str("BiLt"); } else { print_str("BiLe"); }
+}
+// The matcher fixes the control flow and binds the numbered locals.
+// Carry all varying immediates and comparisons into the instruction
+// terms. Other tag arms are opaque and may have any behavior.
+fn program(r: &Rule) uses io {
+    print_str("(def CpTail (-> CxMux JwIndex PdUnary BiI BiI BiI MsWord CxCmd)\n");
+    print_str("  (fn pick CxMux idx JwIndex ptr PdUnary len BiI max BiI a BiI z MsWord\n");
+    print_str("    (CxIf (McWordEq z McZero) CxNone\n");
+    print_str("      (CxAdd max (idx z) Pk3 (fn c BiI\n");
+    print_str("        (CxGet ptr len c (fn loose MsWord\n");
+    print_str("          (CxIf (McWordEq loose McZero)\n");
+    print_str("            (CxAdd max a "); numeral(r.cache); print_str(" (fn q BiI\n");
+    print_str("              (CxCheck (BiLt q len) (CxCheck (BiLt q len)\n");
+    print_str("                (CxSet pick ptr q z (CxSome z)))))) CxNone))))))))\n");
+    print_str("(def CpRule (-> PdUnary BiI BiI BiI (-> MsWord CxCmd) CxCmd)\n");
+    print_str("  (fn rp PdUnary n BiI max BiI x BiI tail (-> MsWord CxCmd)\n");
+    print_str("    (CxIf (BiEq x "); numeral(r.zero); print_str(") CxNone\n");
+    print_str("      (CxIf ("); comparison(r.inclusive); print_str(" n x) CxNone\n");
+    print_str("        (CxSub max x "); numeral(r.prev); print_str(" (fn j BiI (CxGet rp n j tail)))))))\n");
+    print_str("(def CpTags (-> RwAddr MsWord CxCmd CxCmd CxCmd)\n");
+    print_str("  (fn word RwAddr k MsWord other CxCmd arm CxCmd\n");
+    print_str("    (CxIf (McWordEq k (word Pk1)) other\n");
+    print_str("      (CxIf (McWordEq k (word Pk3)) other\n");
+    print_str("        (CxIf (McWordEq k (word (BiS Pk11))) other\n");
+    print_str("          (CxIf (McWordEq k (word "); numeral(r.tag); print_str(")) arm other))))))\n");
+    print_str("(def CpFields (-> PdUnary BiI BiI BiI (-> MsWord MsWord CxCmd) CxCmd)\n");
+    print_str("  (fn ptr PdUnary len BiI max BiI a BiI choose (-> MsWord MsWord CxCmd)\n");
+    print_str("    (CxGet ptr len a (fn k MsWord\n");
+    print_str("      (CxAdd max a Pk1 (fn f BiI (CxGet ptr len f (fn x MsWord\n");
+    print_str("        (CxAdd max a Pk2 (fn s BiI (CxGet ptr len s (fn y MsWord\n");
+    print_str("          (choose k x)))))))))))))\n");
+    print_str("(def CpMemo (-> PdUnary BiI BiI BiI CxCmd CxCmd)\n");
+    print_str("  (fn ptr PdUnary len BiI max BiI a BiI miss CxCmd\n");
+    print_str("    (CxAdd max a Pk6 (fn p BiI (CxGet ptr len p (fn saved MsWord\n");
+    print_str("      (CxIf (McWordEq saved McZero) miss\n");
+    print_str("        (CxAdd max a Pk6 (fn r BiI (CxGet ptr len r CxSome))))))))))\n");
+    print_str("(def CpGuard (-> PdUnary BiI BiI BiI BiI CxCmd CxCmd)\n");
+    print_str("  (fn ptr PdUnary len BiI max BiI a BiI depth BiI body CxCmd\n");
+    print_str("    (CxIf ("); comparison(r.depth_inclusive); print_str(" FgLimit depth) CxNone\n");
+    print_str("      (CxBudget (fn b BiI (CxIf (BiEq b BiZ) CxNone\n");
+    print_str("        (CxAdd max a "); numeral(r.loose); print_str(" (fn c BiI (CxGet ptr len c (fn loose MsWord\n");
+    print_str("          (CxIf (McWordEq loose McZero)\n");
+    print_str("            (CxBudget (fn before BiI\n");
+    print_str("              (CxSub max before "); numeral(r.charge); print_str(" (fn mid BiI (CxPay mid body))))) CxNone)))))))))))\n");
+    print_str("(def CpSynth (-> CxMux RwAddr JwIndex PdUnary PdUnary BiI BiI BiI BiI BiI CxCmd CxCmd)\n");
+    print_str("  (fn pick CxMux word RwAddr idx JwIndex ptr PdUnary rp PdUnary len BiI n BiI max BiI a BiI\n");
+    print_str("      depth BiI other CxCmd\n");
+    print_str("    (CpGuard ptr len max a depth\n");
+    print_str("      (CpMemo ptr len max a\n");
+    print_str("        (CpFields ptr len max a (fn k MsWord x MsWord\n");
+    print_str("          (CpTags word k other\n");
+    print_str("            (CpRule rp n max (idx x) (CpTail pick idx ptr len max a)))))))))\n");
+}
+fn main() -> u8 uses io, alloc, env {
+    let mut option = [0u8;8];
+    let len = os_arg(1,&mut option);
+    let ops = len == 3 && same(&option[0..3],b"ops");
+    if (!ops && len != -2) || os_arg(2,&mut option) != -2 { return 2; }
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                // The C lexer ends a line comment at LF. Refuse a
+                // bare CR that a compiler could read as a newline.
+                if c == 13 || s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    let mut r = Rule { tag: 0, zero: 0, inclusive: false, prev: 0, cache: 0,
+        depth_inclusive: false, loose: 0, charge: 0 };
+    if read(&s,&mut r) == None { return 1; }
+    if ops {
+        program(&r);
+        return 0;
+    }
+    value(b"Tag",r.tag);
+    value(b"Zero",r.zero);
+    print_str("(def LuBound (-> BiI BiI Prop) ");
+    if r.inclusive { print_str("BiLe)\n"); } else { print_str("BiLt)\n"); }
+    value(b"Prev",r.prev);
+    value(b"Cache",r.cache);
+    print_str("(def LuDepth (-> BiI BiI Prop) ");
+    if r.depth_inclusive { print_str("BiLe)\n"); } else { print_str("BiLt)\n"); }
+    value(b"Loose",r.loose);
+    value(b"Charge",r.charge);
+    0
+}
+
+#[test]
+fn nested_alternative() {
+    let mut p = Scan { at: 0 };
+    let s = b"{ '}' /* } */ } } next";
+    assert untaken(&s,&mut p) == Some(());
+    assert same(&s[p.at..s.len()],b" next");
+    p.at = 0;
+    assert untaken(b"{ } // }",&mut p) == None;
+    p.at = 0;
+    assert untaken(b"#if 0\n}\n#endif\n}",&mut p) == None;
+    p.at = 0;
+    assert untaken(b"WORDS(v_a->field_data); }",&mut p) == None;
+}
+#[test]
+fn numbers() {
+    let mut p = Scan { at: 0 };
+    assert literal(b"13ULL",&mut p) == Some(13usize);
+    p.at = 0;
+    assert literal(b"013ULL",&mut p) == None;
+    p.at = 0;
+    assert literal(b"16ULL",&mut p) == None;
+}
+#[test]
+fn identities() {
+    assert role(b"f_1_tag") == 0 && role(b"f_2_first") == 1 && role(b"f_3_second") == 2;
+    assert role(b"f_4_node") == 3 && role(b"f_5_synth") == 4;
+    let mut n = Names { at: [0usize;256], end: [0usize;256] };
+    let mut h = Headers { proto: [0usize;5], body: [0usize;5] };
+    assert locate(b" m_usize f_1_tag(void); void f_2_x(void){f_2_tag();}",&mut n,&mut h) == None;
+}

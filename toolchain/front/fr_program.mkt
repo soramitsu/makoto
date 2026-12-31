@@ -168,6 +168,7 @@ fn starts(text: &[u8], head: &[u8]) -> bool {
     while i < head.len() { if text[i] != head[i] { return false; } i += 1; }
     true
 }
+fn word_starts(tree: &syn_ast::Ast, id: usize, head: &[u8]) -> bool { starts(&tree.texts[id], &head) }
 // The variants with their payload types. An enum without payloads has no
 // list of them.
 fn enum_def(e: &mut Env, id: u64, name: u64, origin: u64, place: u64) -> u64 uses alloc {
@@ -202,8 +203,8 @@ fn source_type(e: &mut Env, id: u64) -> u64 uses alloc {
     let called = h(&e, row, fr_state::TYPE_NAME);
     let module = fr_state::module_name(&e, h(&e, src, fr_state::SRC_MODULE));
     let name = fr_state::core_name(&mut e, module, called);
-    let value = syn_ast::span(&e.tree, n);
-    let place = fr_state::core_span(&mut e, value);
+    let whole = syn_ast::span(&e.tree, n);
+    let place = fr_state::core_span(&mut e, whole);
     let form = h(&e, row, fr_state::TYPE_FORM);
     if form == fr_state::FORM_STRUCT {
         let origin = if node(&e, n, syn_ast::ITEM_GENERICS) != 0 { core_ids::TYPEORIGIN_INSTANCE + 1 } else { 0 };
@@ -214,7 +215,7 @@ fn source_type(e: &mut Env, id: u64) -> u64 uses alloc {
         return struct_def(&mut e, copy, fields, linear, name, origin, place);
     }
     if form == fr_state::FORM_ENUM {
-        let origin = if starts(&e.tree.texts[called], b"{fn#") { core_ids::TYPEORIGIN_FNTYPE + 1 } else { 0 };
+        let origin = if word_starts(&e.tree, called, b"{fn#") { core_ids::TYPEORIGIN_FNTYPE + 1 } else { 0 };
         return enum_def(&mut e, id, name, origin, place);
     }
     let base = fr_sema::refine_base(&mut e, id);
@@ -244,6 +245,7 @@ fn const_def(e: &mut Env, name: u64, public: bool, place: u64, ty: u64, value: u
     let row = [name, flag(public), place, ty, value];
     fr_state::node(&mut e, &row)
 }
+fn size_of(tree: &syn_ast::Ast, id: usize) -> u64 { tree.texts[id].len() as u64 }
 fn constants(e: &mut Env) -> u64 uses alloc {
     let mut out: Vec<u64> = vec_new();
     let mut i = 0usize;
@@ -258,8 +260,8 @@ fn constants(e: &mut Env) -> u64 uses alloc {
         let module = fr_state::module_name(&e, h(&e, src, fr_state::SRC_MODULE));
         let the_name = h(&e, row, fr_state::CONST_NAME);
         let name = fr_state::core_name(&mut e, module, the_name);
-        let value = syn_ast::span(&e.tree, n);
-        let place = fr_state::core_span(&mut e, value);
+        let whole = syn_ast::span(&e.tree, n);
+        let place = fr_state::core_span(&mut e, whole);
         let public = fr_state::item_pub(&e, n);
         let d = const_def(&mut e, name, public, place, ty, value);
         word(&mut out, d);
@@ -270,10 +272,10 @@ fn constants(e: &mut Env) -> u64 uses alloc {
     while i < e.literals.len() {
         let bytes = e.literals[i];
         let byte = fr_state::ty1(&mut e, core_ids::TY_INT, core_ids::INTTY_U8);
-        let length = e.tree.texts[bytes].len() as u64;
+        let length = size_of(&e.tree, bytes);
         let ty = fr_state::ty_array(&mut e, byte, length);
-        let v = fr_sema::byte_array(&mut e, bytes);
-        let value = fr_sema::literal_tree(&mut e, v as usize, ty, diag::generated());
+        let v = fr_sema::byte_values(&mut e, bytes);
+        let value = fr_sema::literal_tree(&mut e, v, ty, diag::generated());
         let mut text: Vec<u8> = vec_new();
         fr_state::put(&mut text, b"{str#");
         fr_state::put_number(&mut text, i);
@@ -401,12 +403,13 @@ fn method_text(e: &mut Env, row: usize, imp: usize) -> usize uses alloc {
 
 // ---- The program -----------------------------------------------------------
 
+fn path_of(out: &mut Vec<u8>, src: &diag::Sources, i: usize) uses alloc { fr_state::put(&mut out, &src.paths[i]); }
 fn files(e: &mut Env) -> u64 uses alloc {
     let mut out: Vec<u64> = vec_new();
     let mut i = 0usize;
     while i < diag::source_count(&e.src) {
         let mut path: Vec<u8> = vec_new();
-        fr_state::put(&mut path, &e.src.paths[i]);
+        path_of(&mut path, &e.src, i);
         let id = fr_state::text(&mut e, &path);
         let s = fr_state::string(&mut e, id);
         word(&mut out, s);
@@ -770,6 +773,8 @@ fn whole(e: &mut Env, package: &[u8]) -> bool uses alloc {
 // std/intrinsics.spec.mkt that the program carries, never a file of the
 // package or of its dependencies.
 pub fn check(e: &mut Env, package: &[u8], contracts: &[u8]) -> bool uses alloc {
+    // Nothing is resolved in a package with an error in its files.
+    if diag::error_count(&e.diags) != 0 { return false; }
     fr_state::put(&mut e.contracts, &contracts);
     let good = whole(&mut e, &package);
     if good && diag::error_count(&e.diags) == 0 { return true; }

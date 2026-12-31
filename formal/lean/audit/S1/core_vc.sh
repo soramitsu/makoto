@@ -9,7 +9,7 @@ usage() {
 usage: bash core_vc.sh [--controls | --widths | --calls | --rec | --loop]
                        [--release] [--jobs N] [--kamotsu PATH] [--report FILE]
 --controls     Include three edits to the sample program
---release      Build the Rust observer in release mode
+--release      Optimize the observer
 --jobs N       Maximum concurrent Lean and leanchecker pairs
 --kamotsu PATH Verify native releases, locked rebuilds and refusals
 --report FILE  Write the program identities and proof inventory after replay

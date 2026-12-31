@@ -89,27 +89,39 @@ fn isolated(c: &mut Cache, w: usize, rows: &[u64], code: &[Step]) -> bool uses a
     neighbors(&mut c,w,&code,limit)
 }
 
-// Guided search has already spent some of its proposal budget on
-// combinations. The remaining allowance counts even cache hits.
-pub fn neighbors(c: &mut Cache, w: usize, code: &[Step], limit: usize) -> bool uses alloc {
-    if c.count == 0 || c.count > 4 || limit > queries::remaining(&c) { return false; }
-    let max = probes::mask(w);
-    let mut left = limit;
+// Carry earlier misses into the same typed stream that checks proposed
+// values. Neighbors consume allowance even on cache hits. Their answers
+// can disqualify a repair but cannot grow the set of proposed points.
+pub fn suggest(c: &mut Cache, w: usize, code: &[Step], values: &[u64], limit: usize) -> bool uses alloc {
+    if c.count > 4 || limit > queries::remaining(&c) { return false; }
+    let widths = [w,w];
+    let mut misses = [0u64;8];
     for i in 0usize..c.count {
         let p = queries::row(&c,c.hits[i]);
-        for k in 0usize..9 {
-            if k == 4 { continue; }
-            let dx = (k%3) as u64;
-            let dy = (k/3) as u64;
-            if (dx == 0 && p.x == 0) || (dx == 2 && p.x == max)
-                || (dy == 0 && p.y == 0) || (dy == 2 && p.y == max) { continue; }
-            if left == 0 { return false; }
-            left -= 1;
-            let id = queries::get(&mut c,p.x -% 1 +% dx,p.y -% 1 +% dy);
-            if queries::wrong(&code,queries::row(&c,id)) { return false; }
-        }
+        misses[2*i] = p.x;
+        misses[2*i+1] = p.y;
     }
-    true
+    let mut stream = hints::isolated(&widths,&misses[0..2*c.count],limit);
+    if values.len() != 0 {
+        stream = hints::combinations(&widths,&values,limit,&misses[0..2*c.count]);
+    }
+    let mut row = [0u64;2];
+    while hints::next(&mut stream,&mut row) {
+        let mut wrong = false;
+        if hints::crossing(&stream) {
+            wrong = queries::visit(&mut c,&code,row[0],row[1],0);
+        } else {
+            let id = queries::get(&mut c,row[0],row[1]);
+            wrong = queries::wrong(&code,queries::row(&c,id));
+        }
+        assert hints::answer(&mut stream,wrong);
+    }
+    hints::complete(&stream)
+}
+
+pub fn neighbors(c: &mut Cache, w: usize, code: &[Step], limit: usize) -> bool uses alloc {
+    let empty = [0u64];
+    suggest(&mut c,w,&code,&empty[0..0],limit)
 }
 
 fn apart(x: u64, y: u64) -> bool {

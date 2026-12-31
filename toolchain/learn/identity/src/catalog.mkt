@@ -31,6 +31,45 @@ fn names(d: &[u8], fns: &[usize], text: &mut Vec<u8>) -> Option<Vec<Key>> uses a
     Some(keys)
 }
 
+// Resolve both names in this image. Function ordinals can change when the
+// package is compiled again, so the only value carried forward is the pin.
+pub fn pair(d: &[u8], g: &mut ids::Graph, teacher: &[u8], target: &[u8], expected: &[u8])
+    -> Option<Vec<u8>> uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    let keys = names(&d,&g.functions.offsets,&mut text)?;
+    let left = std::byte_index::lookup(&text,&keys,&teacher)?;
+    let right = std::byte_index::lookup(&text,&keys,&target)?;
+    if left == right { return None; }
+    let target_offset = g.functions.offsets[right];
+    let a = field(&d,g.functions.offsets[left],b"name");
+    let b = field(&d,target_offset,b"name");
+    let owner = string(&d,field(&d,a,b"module"))?;
+    let other = string(&d,field(&d,b,b"module"))?;
+    if !std::bytes::equal(&owner,&other) { return None; }
+
+    let original = graph::model(&d,left,false,&mut g)?;
+    // The encounter table contains document offsets. Inspect the live
+    // prefix before projecting the target resets it. This also catches a
+    // call hidden behind another function or a never-taken branch.
+    for i in 0usize..g.functions.used {
+        if g.functions.order[i] == target_offset { return None; }
+    }
+    let hash = graph::digest(&original)?;
+    let pin = std::bytes::concat(b"sha256:",&hash)?;
+    if expected.len() > 0 && !std::bytes::equal(&pin,&expected) { return None; }
+    // Both roots must have a pure executable closure even on the first pass.
+    let candidate = graph::model(&d,right,false,&mut g)?;
+    if expected.len() == 0 { return std::bytes::concat(&pin,b"\n"); }
+    let current = graph::digest(&candidate)?;
+    let mut out = writer();
+    put(&mut out,b"\"teacher_model\":\"");
+    put(&mut out,&pin);
+    put(&mut out,b"\",\"candidate_model\":\"sha256:");
+    put(&mut out,&current);
+    put(&mut out,b"\"");
+    finish(out)
+}
+
 // As in the inspector, ignore names absent from this package, accept
 // CRLF, and report each match once in sorted order.
 fn select(text: &[u8], keys: &[Key]) -> Option<Vec<u8>> uses alloc, io {

@@ -1,0 +1,552 @@
+// Rule R14 (kotowari/05, 3.2). A package with `strict_dependencies = true`
+// names only packages that it declares, and its public surface shows only
+// packages that it declares with `visibility = "public"`.
+//
+// Both parts read the references that the front end recorded while it checked
+// the package (fr_facts). A module belongs to the package whose manifest
+// lists it. The carried standard library has no manifest in the graph and is
+// always allowed.
+//
+// Interface
+//   check(...) -> count   the findings of one accepted package. Their places
+//                         are files of e.src
+//   measured(...) -> count
+//                         the same findings as tables for a report
+//   logical(...)          the same files under paths that name their package
+use cert_text::List;
+use cert_text::entry;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cert_value::text;
+use diag::Diagnostics;
+use diag::Sources;
+use diag::Span;
+use fr_state::Env;
+use fr_state::cell;
+use src_graph::Graph;
+
+const UNDECLARED: usize = 0;
+const EXPOSURE: usize = 1;
+
+// One name that breaks the rule. Texts are entries of Found.names, packages
+// entries of Found.packages, where 0 is the package itself.
+const RULE: usize = 0;
+const MODULE: usize = 1;
+const TARGET: usize = 2;
+const ITEM: usize = 3;
+const AT: usize = 4; // file, first and end
+const VIA: usize = 7; // the written name that leads to the item
+const HAS_VIA: usize = 10;
+const DECLARATION: usize = 11;
+const ROUTE: usize = 12;
+const HOPS: usize = 13;
+const CELLS: usize = 14;
+
+struct Found { rows: Vec<usize>, names: List, packages: List }
+
+fn name_of(l: &mut List, words: &[u8]) -> usize uses alloc { cert_text::push(&mut l, &words); cert_text::entries(&l) - 1 }
+
+fn package(f: &mut Found, name: &[u8]) -> usize uses alloc {
+    let mut i = 0usize;
+    while i < cert_text::entries(&f.packages) {
+        if cert_text::compare_entry(&f.packages, i, &name) == 0 { return i; }
+        i += 1;
+    }
+    name_of(&mut f.packages, &name)
+}
+
+// The package whose manifest lists a module, or nothing.
+fn listed(g: &Graph, module: &[u8]) -> Vec<u8> uses alloc {
+    let mut n = first(&g.d, g.nodes);
+    while n != NONE {
+        if cert_value::has_text(&g.d, find(&g.d, find(&g.d, n, b"manifest"), b"library"), &module) { return text(&g.d, find(&g.d, n, b"name")); }
+        n = next(&g.d, n);
+    }
+    cert_text::copy(b"")
+}
+
+fn logical_path(g: &Graph, name: &[u8], path: &[u8]) -> Vec<u8> uses alloc {
+    let root = src_graph::root_name(&g);
+    let module = src_graph::source_module(&path);
+    let mut owner = cert_text::copy(b"");
+    if std::byte_index::compare(&module, b"main") != 0 { let known = listed(&g, &module); put(&mut owner, &known); }
+    if owner.len() == 0 { put(&mut owner, &name); }
+    let mut shown: Vec<u8> = vec_new();
+    if std::byte_index::compare(&owner, &root) != 0 { let head = fill(b"dependencies/{}/", &owner, b"", b""); put(&mut shown, &head); }
+    put(&mut shown, &path);
+    shown
+}
+
+pub fn logical(g: &Graph, name: &[u8], src: &Sources) -> Sources uses alloc {
+    let mut out = diag::sources();
+    let mut i = 0usize;
+    while i < diag::source_count(&src) {
+        let shown = logical_path(&g, &name, &src.paths[i]);
+        let f = diag::add_source(&mut out, &shown, &src.texts[i]);
+        i += 1;
+    }
+    out
+}
+
+// The shortest way from one package to another over declared dependencies.
+fn way(g: &Graph, from: &[u8], to: &[u8]) -> Vec<u8> uses alloc {
+    let mut seen = cert_text::list();
+    let mut parents: Vec<usize> = vec_new();
+    cert_text::push(&mut seen, &from);
+    cell(&mut parents, 0);
+    let mut i = 0usize;
+    while i < cert_text::entries(&seen) {
+        if cert_text::compare_entry(&seen, i, &to) == 0 { break; }
+        let name = entry(&seen, i);
+        let mut c = first(&g.d, find(&g.d, src_graph::node(&g, &name), b"edges"));
+        while c != NONE {
+            let other = text(&g.d, find(&g.d, c, b"package"));
+            c = next(&g.d, c);
+            let mut known = false;
+            let mut k = 0usize;
+            while k < cert_text::entries(&seen) { if cert_text::compare_entry(&seen, k, &other) == 0 { known = true; } k += 1; }
+            if !known { cert_text::push(&mut seen, &other); cell(&mut parents, i); }
+        }
+        i += 1;
+    }
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, &from);
+    if i == cert_text::entries(&seen) { put(&mut out, b" \xe2\x86\x92 "); put(&mut out, &to); return out; }
+    let mut steps: Vec<usize> = vec_new();
+    while i != 0 { cell(&mut steps, i); i = parents[i]; }
+    let mut k = steps.len();
+    while k > 0 {
+        k -= 1;
+        let name = entry(&seen, steps[k]);
+        put(&mut out, b" \xe2\x86\x92 ");
+        put(&mut out, &name);
+    }
+    out
+}
+
+fn add(f: &mut Found, rule: usize, module: usize, target: usize, item: usize, at: Span) uses alloc {
+    cell(&mut f.rows, rule);
+    cell(&mut f.rows, module);
+    cell(&mut f.rows, target);
+    cell(&mut f.rows, item);
+    cell(&mut f.rows, at.file);
+    cell(&mut f.rows, at.lo);
+    cell(&mut f.rows, at.hi);
+    let mut i = VIA;
+    while i < CELLS { cell(&mut f.rows, 0); i += 1; }
+}
+fn last(f: &mut Found, field: usize, value: usize) { let at = f.rows.len() - CELLS + field; f.rows[at] = value; }
+
+fn def_text(e: &mut Env, d: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    fr_facts::put_name(&mut e, d, &mut out);
+    out
+}
+fn module_text(e: &Env, m: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    fr_state::put_text(&mut out, &e.tree, fr_state::module_name(&e, m));
+    out
+}
+
+// Whether the package itself, entry 0, or a declared one.
+fn allowed(g: &Graph, n: usize, f: &Found, target: usize, list: &[u8]) -> bool uses alloc {
+    if target == 0 { return true; }
+    let name = entry(&f.packages, target);
+    if std::byte_index::compare(&list, b"edges") != 0 { return cert_value::has_text(&g.d, find(&g.d, find(&g.d, n, b"manifest"), &list), &name); }
+    let mut c = first(&g.d, find(&g.d, n, b"edges"));
+    while c != NONE {
+        if cert_value::text_is(&g.d, find(&g.d, c, b"package"), &name) { return true; }
+        c = next(&g.d, c);
+    }
+    false
+}
+
+fn is_alias(e: &Env, d: usize) -> bool {
+    if fr_state::def_kind(d) != fr_state::DEF_TYPE { return false; }
+    let row = e.types[fr_state::def_index(d)];
+    if fr_state::h(&e, row, fr_state::TYPE_FORM) != fr_state::FORM_ALIAS { return false; }
+    let item = fr_state::h(&e, fr_state::h(&e, row, fr_state::TYPE_SRC), fr_state::SRC_ITEM);
+    syn_ast::get(&e.tree, item, syn_ast::ALIAS_WHERE) == 0
+}
+// A function and a lemma show no more than their own declaration.
+fn opens(d: usize) -> bool {
+    let k = fr_state::def_kind(d);
+    k == fr_state::DEF_TYPE || k == fr_state::DEF_CONST || k == fr_state::DEF_SPEC || k == fr_state::DEF_TRAIT
+}
+
+// The state of the walk over one public surface. A definition is its own
+// index in `opened` and `heads`, see fr_state::def.
+struct Walk {
+    owners: Vec<usize>, // of each module
+    opened: Vec<usize>,
+    heads: Vec<usize>, // the last reference in each declaration + 1
+    links: Vec<usize>, // the one before it
+    seen: Vec<usize>, // file, first, end and definition of a foreign item
+}
+
+fn first_time(w: &mut Walk, via: Span, d: usize) -> bool uses alloc {
+    let mut i = 0usize;
+    while i < w.seen.len() {
+        if w.seen[i] == via.file && w.seen[i + 1] == via.lo && w.seen[i + 2] == via.hi && w.seen[i + 3] == d { return false; }
+        i += 4;
+    }
+    cell(&mut w.seen, via.file);
+    cell(&mut w.seen, via.lo);
+    cell(&mut w.seen, via.hi);
+    cell(&mut w.seen, d);
+    true
+}
+fn wait(pending: &mut Vec<usize>, d: usize, via: Span, depth: usize) uses alloc {
+    cell(&mut pending, d);
+    cell(&mut pending, via.file);
+    cell(&mut pending, via.lo);
+    cell(&mut pending, via.hi);
+    cell(&mut pending, depth);
+}
+fn written(refs: &[usize], r: usize) -> Span {
+    diag::span(refs[r + fr_facts::REF_FILE], refs[r + fr_facts::REF_LO], refs[r + fr_facts::REF_HI])
+}
+
+// Follow what one reference in the public surface leads to. Children wait in
+// reverse, so a shared declaration is opened on the first way in the order of
+// the source.
+fn visit(e: &mut Env, g: &Graph, n: usize, f: &mut Found, w: &mut Walk, refs: &[usize], from: usize, declaration: &[u8]) uses alloc {
+    let at = diag::span(refs[from + fr_facts::REF_FILE], refs[from + fr_facts::REF_ITEM_LO], refs[from + fr_facts::REF_ITEM_HI]);
+    let mut route: Vec<usize> = vec_new();
+    let mut pending: Vec<usize> = vec_new();
+    let start = written(&refs, from);
+    wait(&mut pending, refs[from + fr_facts::REF_TARGET], start, 0);
+    while pending.len() > 0 {
+        let top = pending.len() - 5;
+        let d = pending[top];
+        let via = diag::span(pending[top + 1], pending[top + 2], pending[top + 3]);
+        let depth = pending[top + 4];
+        fr_state::cut(&mut pending, top);
+        fr_state::cut(&mut route, depth);
+        cell(&mut route, d);
+        let owner = w.owners[fr_state::def_module(&e, d)];
+        if owner == 0 {
+            if !opens(d) || w.opened[d] != 0 { continue; }
+            w.opened[d] = 1;
+        } else {
+            let alias = is_alias(&e, d);
+            let shown = !allowed(&g, n, &f, owner, b"public_dependencies");
+            if !shown && !alias { continue; }
+            let fresh = first_time(&mut w, via, d);
+            if !fresh { continue; }
+            if shown {
+                let mut ways: Vec<u8> = vec_new();
+                put(&mut ways, &declaration);
+                let mut k = 0usize;
+                while k < route.len() {
+                    let step = def_text(&mut e, route[k]);
+                    put(&mut ways, b" \xe2\x86\x92 ");
+                    put(&mut ways, &step);
+                    k += 1;
+                }
+                let module = module_text(&e, refs[from + fr_facts::REF_MODULE]);
+                let item = def_text(&mut e, d);
+                let a = name_of(&mut f.names, &module);
+                let b = name_of(&mut f.names, &item);
+                let c = name_of(&mut f.names, &declaration);
+                let r = name_of(&mut f.names, &ways);
+                add(&mut f, EXPOSURE, a, owner, b, at);
+                last(&mut f, VIA, via.file);
+                last(&mut f, VIA + 1, via.lo);
+                last(&mut f, VIA + 2, via.hi);
+                last(&mut f, HAS_VIA, 1);
+                last(&mut f, DECLARATION, c);
+                last(&mut f, ROUTE, r);
+                last(&mut f, HOPS, route.len() + 1);
+            }
+            if !alias { continue; }
+        }
+        let next_depth = route.len();
+        let mut i = w.heads[d];
+        while i != 0 {
+            let r = (i - 1) * fr_facts::REF_CELLS;
+            let place = if owner == 0 { written(&refs, r) } else { via };
+            wait(&mut pending, refs[r + fr_facts::REF_TARGET], place, next_depth);
+            i = w.links[i - 1];
+        }
+    }
+}
+
+// How the message names the place in the public surface that a reference is
+// written in, or nothing for a reference outside of it.
+fn surface(e: &mut Env, refs: &[usize], r: usize) -> Vec<u8> uses alloc {
+    let site = refs[r + fr_facts::REF_SITE];
+    let whose = refs[r + fr_facts::REF_OWNER];
+    let in_spec = refs[r + fr_facts::REF_ROLE] == syn_ast::ROLE_SPEC;
+    let module = module_text(&e, refs[r + fr_facts::REF_MODULE]);
+    if site == fr_facts::SITE_DECLARATION && (in_spec || fr_state::def_public(&e, whose)) { return def_text(&mut e, whose); }
+    if !in_spec { return cert_text::copy(b""); }
+    if site == fr_facts::SITE_BODY { return def_text(&mut e, whose); }
+    if site == fr_facts::SITE_USE { let item = def_text(&mut e, refs[r + fr_facts::REF_TARGET]); return fill(b"use {}", &item, b"", b""); }
+    if site == fr_facts::SITE_EXAMPLE { return fill(b"an example in the spec file of `{}`", &module, b"", b""); }
+    fill(b"the spec file of `{}`", &module, b"", b"")
+}
+
+fn zeros(count: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < count { cell(&mut out, 0); i += 1; }
+    out
+}
+
+// -1, 0 or 1 as two rows order by rule, module and package.
+fn group_order(f: &Found, a: usize, b: usize) -> i32 uses alloc {
+    if f.rows[a + RULE] != f.rows[b + RULE] { return if f.rows[a + RULE] < f.rows[b + RULE] { -1i32 } else { 1i32 }; }
+    let module = entry(&f.names, f.rows[b + MODULE]);
+    let c = cert_text::compare_entry(&f.names, f.rows[a + MODULE], &module);
+    if c != 0 { return c; }
+    let target = entry(&f.packages, f.rows[b + TARGET]);
+    cert_text::compare_entry(&f.packages, f.rows[a + TARGET], &target)
+}
+fn comes_first(f: &Found, a: usize, b: usize) -> bool {
+    let mut i = 0usize;
+    while i < 7 {
+        let mut field = AT + i;
+        if i == 3 { field = HAS_VIA; }
+        if i > 3 { field = VIA + i - 4; }
+        let x = f.rows[a + field];
+        let y = f.rows[b + field];
+        if x != y { return x < y; }
+        i += 1;
+    }
+    false
+}
+
+fn row_span(f: &Found, r: usize, field: usize) -> Span { diag::span(f.rows[r + field], f.rows[r + field + 1], f.rows[r + field + 2]) }
+
+fn manifest_file(g: &Graph, n: usize) -> Vec<u8> uses alloc {
+    let directory = text(&g.d, find(&g.d, n, b"directory"));
+    src_object::below(&directory, b"Kamotsu.toml")
+}
+// Where to correct a manifest. One that was read from a pinned object cannot
+// be edited in place.
+fn manifest_place(g: &Graph, n: usize, name: &[u8], pinned: bool) -> Vec<u8> uses alloc {
+    let file = manifest_file(&g, n);
+    if !pinned { return file; }
+    fill(b"a release of `{}` (its pinned manifest {} cannot be edited in place)", &name, &file, b"")
+}
+
+fn report(g: &Graph, f: &Found, name: &[u8], place: &[u8], r: usize, count: usize, list: &mut Diagnostics) uses alloc {
+    let target = entry(&f.packages, f.rows[r + TARGET]);
+    let item = entry(&f.names, f.rows[r + ITEM]);
+    let at = row_span(&f, r, AT);
+    let mut words: Vec<u8> = vec_new();
+    let mut what: Vec<u8> = vec_new();
+    if f.rows[r + RULE] == UNDECLARED {
+        let ways = way(&g, &name, &target);
+        let a = fill(b"`{}` is owned by package `{}`, which `{}` does not declare: ", &item, &target, &name);
+        let b = fill(b"add `{}` to [dependencies] in {} (today it is linked only through {})", &target, &place, &ways);
+        put(&mut words, &a);
+        put(&mut words, &b);
+        diag::error(&mut list, b"K0008", at, &words);
+        put(&mut what, b"references name items");
+    } else {
+        let declaration = entry(&f.names, f.rows[r + DECLARATION]);
+        let a = fill(b"`{}`, in the public surface of `{}`, exposes `{}`", &declaration, &name, &item);
+        put(&mut words, &a);
+        if f.rows[r + HOPS] > 2 { let ways = entry(&f.names, f.rows[r + ROUTE]); put(&mut words, b" through "); put(&mut words, &ways); }
+        let b = fill(b", owned by package `{}`: declare `{}` with `visibility = \"public\"` in [dependencies] of {}, ", &target, &target, &place);
+        put(&mut words, &b);
+        let c = fill(b"or take `{}` out of the public declaration", &item, b"", b"");
+        put(&mut words, &c);
+        diag::error(&mut list, b"K0009", at, &words);
+        let via = row_span(&f, r, VIA);
+        if f.rows[r + HAS_VIA] == 1 && (via.file != at.file || via.lo != at.lo || via.hi != at.hi) { diag::label(&mut list, via, b"exposed here"); }
+        put(&mut what, b"public declarations expose items");
+    }
+    if count > 1 {
+        let module = entry(&f.names, f.rows[r + MODULE]);
+        let mut said: Vec<u8> = vec_new();
+        cert_text::number(&mut said, count as u64);
+        let rest = fill(b" {} of `{}` in module `{}`; the first is shown", &what, &target, &module);
+        put(&mut said, &rest);
+        diag::note(&mut list, &said);
+    }
+}
+
+// Every name in node n, accepted in `e`, that breaks the rule.
+fn collect(g: &Graph, n: usize, e: &mut Env) -> Found uses alloc {
+    let name = text(&g.d, find(&g.d, n, b"name"));
+    let mut f = Found { rows: vec_new(), names: cert_text::list(), packages: cert_text::list() };
+    cert_text::push(&mut f.packages, &name);
+    let refs = fr_facts::references(&e);
+    let mut most = e.fn_count;
+    if e.spec_count > most { most = e.spec_count; }
+    if e.lemma_count > most { most = e.lemma_count; }
+    if e.types.len() > most { most = e.types.len(); }
+    if e.consts.len() > most { most = e.consts.len(); }
+    if e.const_fns.len() > most { most = e.const_fns.len(); }
+    if e.traits.len() > most { most = e.traits.len(); }
+    let count = refs.len() / fr_facts::REF_CELLS;
+    let opened = zeros(8 * most + 8);
+    let heads = zeros(8 * most + 8);
+    let links = zeros(count);
+    let mut w = Walk { owners: vec_new(), opened: opened, heads: heads, links: links, seen: vec_new() };
+    let mut i = 0usize;
+    while i < e.mods.len() {
+        let module = module_text(&e, i);
+        let mut owner = 0usize;
+        if std::byte_index::compare(&module, b"main") != 0 {
+            let known = listed(&g, &module);
+            if known.len() > 0 { owner = package(&mut f, &known); }
+        }
+        cell(&mut w.owners, owner);
+        i += 1;
+    }
+    i = 0;
+    while i < count {
+        let r = i * fr_facts::REF_CELLS;
+        let whose = refs[r + fr_facts::REF_OWNER];
+        if refs[r + fr_facts::REF_SITE] == fr_facts::SITE_DECLARATION { w.links[i] = w.heads[whose]; w.heads[whose] = i + 1; }
+        i += 1;
+        let module = refs[r + fr_facts::REF_MODULE];
+        if w.owners[module] != 0 { continue; }
+        let d = refs[r + fr_facts::REF_TARGET];
+        let target = w.owners[fr_state::def_module(&e, d)];
+        if allowed(&g, n, &f, target, b"edges") { continue; }
+        let from = module_text(&e, module);
+        let item = def_text(&mut e, d);
+        let a = name_of(&mut f.names, &from);
+        let b = name_of(&mut f.names, &item);
+        let place = written(&refs, r);
+        add(&mut f, UNDECLARED, a, target, b, place);
+    }
+    // `mod name;` of a program.
+    i = 0;
+    while i < e.mods.len() {
+        let target = w.owners[i];
+        let place = fr_state::h_span(&e, e.mods[i], fr_state::MOD_DECL);
+        i += 1;
+        if diag::is_generated(place) || allowed(&g, n, &f, target, b"edges") { continue; }
+        let module = module_text(&e, i - 1);
+        let item = fill(b"module {}", &module, b"", b"");
+        let a = name_of(&mut f.names, b"main");
+        let b = name_of(&mut f.names, &item);
+        add(&mut f, UNDECLARED, a, target, b, place);
+    }
+    i = 0;
+    while i < count {
+        let r = i * fr_facts::REF_CELLS;
+        i += 1;
+        if w.owners[refs[r + fr_facts::REF_MODULE]] != 0 { continue; }
+        let declaration = surface(&mut e, &refs, r);
+        if declaration.len() > 0 { visit(&mut e, &g, n, &mut f, &mut w, &refs, r, &declaration); }
+    }
+    f
+}
+
+// The first row and the size of each group of one rule, module and package.
+fn groups(f: &Found) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let total = f.rows.len() / CELLS;
+    let mut taken = zeros(total);
+    let mut more = true;
+    while more {
+        let mut best = total;
+        let mut size = 0usize;
+        let mut i = 0usize;
+        while i < total {
+            if taken[i] == 0 {
+                let mut c = -1i32;
+                if best != total { c = group_order(&f, i * CELLS, best * CELLS); }
+                if c < 0 { best = i; size = 1; }
+                else if c == 0 { size += 1; if comes_first(&f, i * CELLS, best * CELLS) { best = i; } }
+            }
+            i += 1;
+        }
+        more = best != total;
+        if !more { break; }
+        cell(&mut out, best * CELLS);
+        cell(&mut out, size);
+        i = 0;
+        while i < total { if taken[i] == 0 && i != best && group_order(&f, i * CELLS, best * CELLS) == 0 { taken[i] = 1; } i += 1; }
+        taken[best] = 1;
+    }
+    out
+}
+
+// Add the findings for node n, accepted in `e`, to `list`. Return how many
+// there are.
+pub fn check(g: &Graph, n: usize, pinned: bool, e: &mut Env, list: &mut Diagnostics) -> usize uses alloc {
+    let name = text(&g.d, find(&g.d, n, b"name"));
+    let f = collect(&g, n, &mut e);
+    let place = manifest_place(&g, n, &name, pinned);
+    let all = groups(&f);
+    let mut i = 0usize;
+    while i < all.len() { report(&g, &f, &name, &place, all[i], all[i + 1], &mut list); i += 2; }
+    all.len() / 2
+}
+
+// The parts of a way are separated by arrows.
+fn put_steps(d: &mut Doc, list: usize, words: &[u8]) uses alloc {
+    let arrow = b" \xe2\x86\x92 ";
+    let mut from = 0usize;
+    let mut i = 0usize;
+    while i + arrow.len() <= words.len() {
+        if std::byte_index::compare(&words[i..i + arrow.len()], &arrow) == 0 {
+            cert_value::push_text(&mut d, list, &words[from..i]);
+            i += arrow.len();
+            from = i;
+        } else { i += 1; }
+    }
+    cert_value::push_text(&mut d, list, &words[from..words.len()]);
+}
+
+fn file_path(files: &Sources, file: usize) -> Vec<u8> uses alloc { cert_text::copy(&files.paths[file]) }
+
+// Add a table for each finding to the array `list`: rule, package, module,
+// target, item, route, file, line, column, occurrences, manifest and, for a
+// public surface, declaration. Return how many there are.
+pub fn measured(g: &Graph, n: usize, e: &mut Env, d: &mut Doc, list: usize) -> usize uses alloc {
+    let name = text(&g.d, find(&g.d, n, b"name"));
+    let manifest = manifest_file(&g, n);
+    let f = collect(&g, n, &mut e);
+    let all = groups(&f);
+    let mut i = 0usize;
+    while i < all.len() {
+        let r = all[i];
+        let shown = f.rows[r + RULE] == EXPOSURE;
+        let at = row_span(&f, r, AT);
+        let place = diag::position(&e.src, at.file, at.lo);
+        let own = file_path(&e.src, at.file);
+        let path = logical_path(&g, &name, &own);
+        let module = entry(&f.names, f.rows[r + MODULE]);
+        let target = entry(&f.packages, f.rows[r + TARGET]);
+        let item = entry(&f.names, f.rows[r + ITEM]);
+        let row = cert_value::table(&mut d);
+        cert_value::push(&mut d, list, row);
+        if shown { cert_value::put_text(&mut d, row, b"rule", b"private-exposure"); }
+        else { cert_value::put_text(&mut d, row, b"rule", b"undeclared-reference"); }
+        cert_value::put_text(&mut d, row, b"package", &name);
+        cert_value::put_text(&mut d, row, b"module", &module);
+        cert_value::put_text(&mut d, row, b"target", &target);
+        cert_value::put_text(&mut d, row, b"item", &item);
+        cert_value::put_text(&mut d, row, b"file", &path);
+        cert_value::put_integer(&mut d, row, b"line", place.line as i64);
+        cert_value::put_integer(&mut d, row, b"column", place.column as i64);
+        cert_value::put_integer(&mut d, row, b"occurrences", all[i + 1] as i64);
+        cert_value::put_text(&mut d, row, b"manifest", &manifest);
+        let route = cert_value::put_array(&mut d, row, b"route");
+        if shown {
+            let declaration = entry(&f.names, f.rows[r + DECLARATION]);
+            cert_value::put_text(&mut d, row, b"declaration", &declaration);
+            let ways = entry(&f.names, f.rows[r + ROUTE]);
+            put_steps(&mut d, route, &ways);
+        } else {
+            let ways = way(&g, &name, &target);
+            put_steps(&mut d, route, &ways);
+        }
+        i += 2;
+    }
+    all.len() / 2
+}

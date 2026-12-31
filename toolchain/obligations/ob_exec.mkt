@@ -25,7 +25,10 @@ use core_ids::CLAUSEORIGIN_REFINEMENT;
 use core_ids::CLAUSE_ORIGIN;
 use core_ids::CLAUSE_PROP;
 use core_ids::CLAUSE_SPAN;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_CONTRACT_CASES;
 use core_ids::FUNC_ENSURES;
+use core_ids::FUNC_LOCALS;
 use core_ids::FUNC_PARAMS;
 use core_ids::FUNC_RET;
 use core_ids::GHOSTARM_PATTERN;
@@ -180,6 +183,7 @@ use core_ids::TY_ENUM;
 use core_ids::TY_OPTION;
 use core_ids::TY_SLICE;
 use core_ids::TY_STRUCT;
+use core_ids::TY_UNIT;
 use core_ids::UNOP_BITNOT;
 use core_ids::UNOP_NOT;
 use image::get;
@@ -187,6 +191,7 @@ use image::item;
 use image::len;
 use image::payload;
 use image::tag;
+use ob_call::Call;
 use ob_place::int_ty;
 use ob_place::moved;
 use ob_place::operand;
@@ -219,6 +224,7 @@ use ob_render::word_value;
 use ob_class::ASSERT;
 use ob_class::BOUNDS;
 use ob_class::DIV_ZERO;
+use ob_state::CASE_STATES;
 use ob_state::Exec;
 use ob_class::INVARIANT_ENTRY;
 use ob_class::INVARIANT_PRESERVED;
@@ -226,6 +232,8 @@ use ob_class::OVERFLOW;
 use ob_class::POSTCONDITION;
 use ob_class::REFINEMENT;
 use ob_class::SHIFT;
+use ob_state::MODEL_STATES;
+use ob_state::SYMBOLIC_MODEL;
 use ob_state::State;
 use ob_class::TERMINATION;
 use ob_state::THIS_FN;
@@ -240,6 +248,7 @@ use ob_state::fact;
 use ob_state::fork;
 use ob_state::is_partial;
 use ob_state::local_ty;
+use ob_state::new_exec;
 use ob_state::raise;
 use ob_state::raise_hint;
 use ob_state::say0;
@@ -249,6 +258,7 @@ use ob_state::say3;
 use ob_state::this_func;
 use ob_state::wf_fact;
 use ob_term::ADD;
+use ob_term::AND;
 use ob_term::BFALSE;
 use ob_term::BNOT;
 use ob_term::BTRUE;
@@ -261,8 +271,10 @@ use ob_term::MUL;
 use ob_term::NE;
 use ob_term::NEG;
 use ob_term::NONE;
+use ob_term::OR;
 use ob_term::STRUCT;
 use ob_term::SUB;
+use ob_term::Terms;
 use ob_term::binder_named;
 use ob_term::call1;
 use ob_term::conj_keep;
@@ -271,6 +283,7 @@ use ob_term::eq;
 use ob_term::imp;
 use ob_term::infix;
 use ob_term::int_text;
+use ob_term::is_true;
 use ob_term::le;
 use ob_term::leaf;
 use ob_term::lt;
@@ -329,6 +342,7 @@ fn become(st: &mut State, from: &State) {
     st.facts = from.facts;
     st.cur = from.cur;
     st.bound = from.bound;
+    st.seen = from.seen;
 }
 
 // Merge ascending lists of binder cells and drop repeated binders.
@@ -399,6 +413,7 @@ fn join(w: &mut World, x: &mut Exec, from: &State, arms: &[u64], selector: u64, 
     while k < arms.len() { push(&mut guards,arms[k]); k += ARM; }
     let some_arm = disj(&guards,&mut w.t);
     let normal = say1(&mut w,&x,b"%n: an arm completed normally",at);
+    let model = say0(&mut w,&SYMBOLIC_MODEL);
     fact(&mut w,&mut out,some_arm,normal);
     k = 0;
     while k < arms.len() {
@@ -412,7 +427,9 @@ fn join(w: &mut World, x: &mut Exec, from: &State, arms: &[u64], selector: u64, 
             let term = w.heap[c+1];
             let origin = w.heap[c+2];
             let guarded = imp(arms[k],term,&mut w.t);
-            let text = say2(&mut w,&x,b"%n, guarded by its arm: %n",at,origin);
+            // The origin of a model fact stays, so that it can be dropped.
+            let mut text = origin;
+            if origin != model { text = say2(&mut w,&x,b"%n, guarded by its arm: %n",at,origin); }
             fact(&mut w,&mut out,guarded,text);
         }
         k += ARM;
@@ -454,6 +471,321 @@ fn checked(w: &mut World, x: &mut Exec, st: &mut State, dst: u64, v: u64, why: u
     let ty = local_ty(&mut w,&x,dst,span)?;
     wf_fact(&mut w,&mut st,ty,d,origin,span)?;
     Some(d)
+}
+
+// ---- Checked contract models ----------------------------------------------------------
+//
+// At a call of a function with a checked model the body is executed at the
+// arguments of the call. Every returning path, with its result and its final
+// referents, becomes a fact about the call. A function that is too large,
+// recursive or not supported adds nothing, and never a part of its returns.
+const MODEL_DEPTH: usize = 8;
+const MODEL_STATEMENTS: u64 = 256;
+const MODEL_NODES: u64 = 8192;
+const MODEL_RETURNS: usize = 16;
+const MODEL_CALLS: usize = 16;
+const MODEL_PARAMS: usize = 64;
+const RETURN: usize = 4;
+
+pub fn enable_models(x: &mut Exec) {
+    x.models = true;
+    x.statements = MODEL_STATEMENTS;
+    x.nodes = MODEL_NODES;
+    x.compared = MODEL_NODES;
+}
+
+// Take the nodes of a term from `left`, each occurrence once. Without enough
+// of them nothing is left.
+fn charge(t: &Terms, term: u64, left: &mut u64) -> bool uses alloc {
+    let mut todo: Vec<u64> = vec_new();
+    push(&mut todo,term);
+    while todo.len() > 0 {
+        let end = todo.len()-1;
+        let a = vec_remove(&mut todo,end);
+        if left == 0 { return false; }
+        left = left-1;
+        ob_term::children(&t,a,&mut todo);
+    }
+    true
+}
+
+fn equalities(a: &[u64], b: &[u64], t: &mut Terms) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..a.len() {
+        if a[i] == b[i] { continue; }
+        let e = eq(a[i],b[i],&mut t);
+        push(&mut out,e);
+    }
+    out
+}
+
+// A balanced conjunction or disjunction. The empty one is `True` or `False`.
+fn balanced(op: u64, xs: &[u64], t: &mut Terms) -> u64 uses alloc {
+    if xs.len() == 0 && op == AND { return ob_term::yes(&mut t); }
+    if xs.len() == 0 { return no(&mut t); }
+    halves(op,&xs,0,xs.len(),&mut t,64)
+}
+fn halves(op: u64, xs: &[u64], from: usize, to: usize, t: &mut Terms, fuel: usize) -> u64 uses alloc decreases fuel {
+    // The halving of a length of 64 bits ends before the fuel does.
+    if to-from == 1 || fuel == 0 { return xs[from]; }
+    let half = from+(to-from)/2;
+    let a = halves(op,&xs,from,half,&mut t,fuel-1);
+    let b = halves(op,&xs,half,to,&mut t,fuel-1);
+    infix(op,a,b,&mut t)
+}
+
+// The cells of a list, the oldest first.
+fn oldest(w: &World, newest: u64) -> Vec<u64> uses alloc {
+    let mut rev: Vec<u64> = vec_new();
+    let mut at = newest;
+    while at != 0 { push(&mut rev,at); at = w.heap[at as usize]; }
+    let mut out: Vec<u64> = vec_new();
+    let mut i = rev.len();
+    while i > 0 { i -= 1; push(&mut out,rev[i]); }
+    out
+}
+fn table_of(w: &mut World, xs: &[u64]) -> u64 uses alloc {
+    let at = table(&mut w,xs.len());
+    for i in 0usize..xs.len() { w.heap[at+i] = xs[i]; }
+    at as u64
+}
+fn table_at(w: &World, at: u64, n: u64) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..(n as usize) { push(&mut out,w.heap[(at as usize)+i]); }
+    out
+}
+
+// At the boundary only a model authorizes the expansion. Within it the model
+// covers the functions that it calls.
+fn has_model(w: &World, f: u64) -> bool {
+    let list = get(&w.p,f,FUNC_CONTRACT_CASES);
+    if len(&w.p,list) != 1 { return false; }
+    let text = item(&w.p,list,0) as usize;
+    let a = w.p.starts[text];
+    let b = w.p.starts[text+1];
+    if b-a < 6 { return false; }
+    std::byte_index::compare(&w.p.bytes[a..a+6],b"model:") == 0
+}
+
+fn apply_model(w: &mut World, x: &mut Exec, st: &mut State, c: &Call, fuel: usize) uses alloc decreases fuel {
+    if fuel == 0 { return; }
+    let root = x.inside.len() == 0;
+    if root && !has_model(&w,c.f) { return; }
+    let mut outputs: Vec<u64> = vec_new();
+    if c.answer != 0 { push(&mut outputs,c.answer); }
+    for i in 0usize..c.finals.len() { push(&mut outputs,c.finals[i]); }
+    if outputs.len() == 0 || len(&w.p,get(&w.p,c.f,FUNC_PARAMS)) > MODEL_PARAMS { return; }
+    if root { observe(&mut w,&mut x,&mut st,&c,&outputs); }
+    // Without a complete set of returns the ordinary summary is all there is.
+    let _known = expand(&mut w,&mut x,&mut st,&c,&outputs,fuel-1);
+}
+
+// Equal arguments give equal results, also for a model that is too large to
+// expand. Only the calls that completed on every path to this one count.
+fn observe(w: &mut World, x: &mut Exec, st: &mut State, c: &Call, outputs: &[u64]) uses alloc {
+    let params = get(&w.p,c.f,FUNC_PARAMS);
+    let mut inputs: Vec<u64> = vec_new();
+    for i in 0usize..len(&w.p,params) {
+        let v = w.heap[c.snap+(get(&w.p,item(&w.p,params,i),PARAM_LOCAL) as usize)];
+        if v == 0 { return; }
+        push(&mut inputs,v);
+    }
+    let mut left = x.compared;
+    let mut good = true;
+    for i in 0usize..inputs.len() { if good { good = charge(&w.t,inputs[i],&mut left); } }
+    x.compared = left;
+    if !good { return; }
+    let origin = say0(&mut w,&SYMBOLIC_MODEL);
+    let known = oldest(&w,st.seen);
+    for i in 0usize..known.len() {
+        let k = known[i] as usize;
+        if w.heap[k+1] != c.id { continue; }
+        let before = table_at(&w,w.heap[k+2],w.heap[k+4]);
+        let after = table_at(&w,w.heap[k+3],w.heap[k+5]);
+        let premises = equalities(&before,&inputs,&mut w.t);
+        let results = equalities(&after,&outputs,&mut w.t);
+        let mut term = conj_keep(&results,&mut w.t);
+        if premises.len() > 0 {
+            let guard = conj_keep(&premises,&mut w.t);
+            term = imp(guard,term,&mut w.t);
+        }
+        good = charge(&w.t,term,&mut left);
+        x.compared = left;
+        if !good { break; }
+        fact(&mut w,&mut st,term,origin);
+    }
+    if known.len() >= MODEL_CALLS { return; }
+    let a = table_of(&mut w,&inputs);
+    let b = table_of(&mut w,&outputs);
+    let row = [st.seen, c.id, a, b, inputs.len() as u64, outputs.len() as u64];
+    st.seen = cell(&mut w,&row);
+}
+
+// Take the statements of a body, in every branch, from what is left.
+fn take_statements(w: &World, x: &mut Exec, body: u64) -> bool uses alloc {
+    let mut blocks: Vec<u64> = vec_new();
+    push(&mut blocks,body);
+    while blocks.len() > 0 {
+        let end = blocks.len()-1;
+        let b = vec_remove(&mut blocks,end);
+        let n = len(&w.p,b);
+        if n as u64 > x.statements { return false; }
+        x.statements -= n as u64;
+        for i in 0usize..n {
+            let node = get(&w.p,item(&w.p,b,i),STMT_KIND);
+            let k = tag(&w.p,node);
+            let v = payload(&w.p,node);
+            if k == STMTKIND_IF { push(&mut blocks,get(&w.p,v,STMTIF_THEN_BLOCK)); push(&mut blocks,get(&w.p,v,STMTIF_ELSE_BLOCK)); }
+            if k == STMTKIND_WHILE { push(&mut blocks,get(&w.p,v,STMTWHILE_HEAD)); push(&mut blocks,get(&w.p,v,STMTWHILE_BODY)); }
+            if k == STMTKIND_SWITCH {
+                let arms = get(&w.p,v,STMTSWITCH_ARMS);
+                for j in 0usize..len(&w.p,arms) { push(&mut blocks,get(&w.p,item(&w.p,arms,j),SWITCHARM_BODY)); }
+            }
+        }
+    }
+    true
+}
+
+// Execute a body within a model. A refusal only ends the expansion.
+fn returns_always(w: &mut World, x: &mut Exec, st: &mut State, body: u64, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    let open = w.expanding.len();
+    let mut good = false;
+    match block(&mut w,&mut x,&mut st,body,fuel-1) { Some(live) => { good = !live; } None => {} }
+    if !good {
+        w.failed = false;
+        w.code = 0;
+        w.message = 0;
+        w.span = 0;
+        while w.expanding.len() > open { let end = w.expanding.len()-1; let _gone = vec_remove(&mut w.expanding,end); }
+    }
+    good
+}
+
+fn expand(w: &mut World, x: &mut Exec, st: &mut State, c: &Call, outputs: &[u64], fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 || x.inside.len() >= MODEL_DEPTH { return false; }
+    for i in 0usize..x.inside.len() { if x.inside[i] == c.id { return false; } }
+    let locals = get(&w.p,c.f,FUNC_LOCALS);
+    let size = len(&w.p,locals);
+    let body = get(&w.p,c.f,FUNC_BODY);
+    if size as u64 > MODEL_STATEMENTS || x.nodes == 0 || body == 0 { return false; }
+    if !take_statements(&w,&mut x,body-1) { return false; }
+    let mut inner = new_exec(&mut w,locals,THIS_FN,c.id);
+    for i in 0usize..x.inside.len() { push(&mut inner.inside,x.inside[i]); }
+    push(&mut inner.inside,c.id);
+    inner.models = true;
+    inner.statements = x.statements;
+    inner.nodes = x.nodes;
+    inner.entry = c.snap;
+    let mut entry = ob_state::new_state(&mut w,size);
+    entry.cur = copy_table(&mut w,c.snap,size);
+    let good = returns_always(&mut w,&mut inner,&mut entry,body-1,fuel-1);
+    x.statements = inner.statements;
+    x.nodes = inner.nodes;
+    let n = inner.returns.len()/RETURN;
+    if !good || n == 0 { return false; }
+    // Equal prefixes of two paths have the same binders. A variable of
+    // another path stays without a premise on this one.
+    let mut merged: Vec<u64> = vec_new();
+    let mut paths: Vec<u64> = vec_new();
+    let mut only: Vec<u64> = vec_new();
+    for r in 0usize..n {
+        let at = RETURN*r;
+        if inner.returns[at+3] != outputs.len() as u64 { return false; }
+        let mut own: Vec<u64> = vec_new();
+        let mut b = inner.returns[at];
+        while b != 0 { push(&mut own,b); b = w.heap[b as usize]; }
+        let next = merge(&w,&merged,&own);
+        merged = next;
+        let mut facts: Vec<u64> = vec_new();
+        let cells = oldest(&w,inner.returns[at+1]);
+        for i in 0usize..cells.len() { push(&mut facts,w.heap[(cells[i] as usize)+1]); }
+        let actual = table_at(&w,inner.returns[at+2],inner.returns[at+3]);
+        let same_values = equalities(&outputs,&actual,&mut w.t);
+        for i in 0usize..same_values.len() { push(&mut facts,same_values[i]); }
+        if n == 1 { for i in 0usize..facts.len() { push(&mut only,facts[i]); } }
+        else { let all = balanced(AND,&facts,&mut w.t); push(&mut paths,all); }
+    }
+    if n > 1 { let any = disj(&paths,&mut w.t); push(&mut only,any); }
+    let origin = say0(&mut w,&SYMBOLIC_MODEL);
+    for i in 0usize..merged.len() {
+        let k = merged[i] as usize;
+        let row = [st.binders, w.heap[k+1], w.heap[k+2], origin];
+        st.binders = cell(&mut w,&row);
+    }
+    for i in 0usize..only.len() { fact(&mut w,&mut st,only[i],origin); }
+    true
+}
+
+// Keep a return of a model.
+fn model_return(w: &mut World, x: &mut Exec, st: &State, v: u64, span: u64) -> Option<()> uses alloc {
+    let f = this_func(&w,&x);
+    let mut outputs: Vec<u64> = vec_new();
+    if tag(&w.p,get(&w.p,f,FUNC_RET)) != TY_UNIT {
+        if v == 0 { shape(&mut w,span,b"missing model result"); return None; }
+        push(&mut outputs,v);
+    }
+    let params = get(&w.p,f,FUNC_PARAMS);
+    for i in 0usize..len(&w.p,params) {
+        let a = item(&w.p,params,i);
+        if get(&w.p,a,PARAM_MODE) != PARAMMODE_REFMUT { continue; }
+        let cur = w.heap[st.cur+(get(&w.p,a,PARAM_LOCAL) as usize)];
+        if cur == 0 { shape(&mut w,span,b"missing model output"); return None; }
+        push(&mut outputs,cur);
+    }
+    let binders = oldest(&w,st.binders);
+    let facts = oldest(&w,st.facts);
+    let mut good = x.returns.len()/RETURN < MODEL_RETURNS && binders.len() as u64 <= 2*MODEL_STATEMENTS;
+    let mut left = x.nodes;
+    for i in 0usize..facts.len() { let one = w.heap[(facts[i] as usize)+1]; if good { good = charge(&w.t,one,&mut left); } }
+    for i in 0usize..outputs.len() { if good { good = charge(&w.t,outputs[i],&mut left); } }
+    x.nodes = left;
+    // The equations of the outputs and the connectives between the facts.
+    let more = (3*outputs.len()+facts.len()) as u64;
+    if !good || x.nodes < more { shape(&mut w,span,b"symbolic model expansion limit"); return None; }
+    x.nodes -= more;
+    let values = table_of(&mut w,&outputs);
+    let row = [st.binders, st.facts, values, outputs.len() as u64];
+    for i in 0usize..RETURN { push(&mut x.returns,row[i]); }
+    Some(())
+}
+
+// ---- States of closed tests from checked contracts -------------------------------------
+//
+// ob_contract runs a closed test on the contracts of the functions that it
+// calls. Every reached state of an assertion is one alternative of a fact
+// before it, and an assertion that is never reached has the fact `False`.
+
+// An entry of the projected states: its size, the function, the site, whether
+// a model took part, the numbers of states and of locals, the locals, and the
+// value of each local in every state.
+pub const STATES: usize = 6;
+
+fn projection(w: &mut World, x: &Exec, st: &mut State, site: u64, span: u64) -> Option<()> uses alloc {
+    if x.this != THIS_FN { return Some(()); }
+    let mut at = 0usize;
+    while at < w.projected.len() && (w.projected[at+1] != x.id || w.projected[at+2] != site) { at += w.projected[at] as usize; }
+    if at >= w.projected.len() { return Some(()); }
+    let states = w.projected[at+4] as usize;
+    let n = w.projected[at+5] as usize;
+    let mut alternatives: Vec<u64> = vec_new();
+    for k in 0usize..states {
+        let mut parts: Vec<u64> = vec_new();
+        for i in 0usize..n {
+            let now = w.heap[st.cur+(w.projected[at+STATES+i] as usize)];
+            if now == 0 { shape(&mut w,span,b"unbound contract case local"); return None; }
+            let value = w.projected[at+STATES+n+k*n+i];
+            let e = eq(now,value,&mut w.t);
+            push(&mut parts,e);
+        }
+        let all = conj_keep(&parts,&mut w.t);
+        push(&mut alternatives,all);
+    }
+    let term = balanced(OR,&alternatives,&mut w.t);
+    if is_true(&w.t,term) { return Some(()); }
+    let origin = if w.projected[at+3] != 0 { say0(&mut w,&MODEL_STATES) } else { say0(&mut w,&CASE_STATES) };
+    fact(&mut w,&mut st,term,origin);
+    Some(())
 }
 
 fn stmt(w: &mut World, x: &mut Exec, st: &mut State, s: u64, fuel: usize) -> Option<bool> uses alloc decreases fuel {
@@ -507,7 +839,12 @@ fn stmt(w: &mut World, x: &mut Exec, st: &mut State, s: u64, fuel: usize) -> Opt
         wf_fact(&mut w,&mut st,ty,d,origin,span)?;
         return Some(true);
     }
-    if k == STMTKIND_CALL { ob_call::apply(&mut w,&mut x,&mut st,v,site,span)?; return Some(true); }
+    if k == STMTKIND_CALL {
+        let mut c = ob_call::begin(&mut w,&mut x,&mut st,v,site,span)?;
+        if x.models { apply_model(&mut w,&mut x,&mut st,&c,fuel-1); }
+        ob_call::finish(&mut w,&x,&mut st,&mut c)?;
+        return Some(true);
+    }
     if k == STMTKIND_IF {
         let cond = get(&w.p,v,STMTIF_COND);
         let ct = operand(&mut w,&x,&st,cond,span)?;
@@ -528,13 +865,14 @@ fn stmt(w: &mut World, x: &mut Exec, st: &mut State, s: u64, fuel: usize) -> Opt
     }
     if k == STMTKIND_SWITCH { return switch(&mut w,&mut x,&mut st,v,site,span,fuel-1); }
     if k == STMTKIND_WHILE { return while_loop(&mut w,&mut x,&mut st,v,site,span,fuel-1); }
-    if k == STMTKIND_RETURN { leave(&mut w,&x,&st,v,site,span)?; return Some(false); }
+    if k == STMTKIND_RETURN { leave(&mut w,&mut x,&st,v,site,span)?; return Some(false); }
     if k == STMTKIND_UNREACHABLE {
         let what = say0(&mut w,b"this statement is unreachable");
         let claim = no(&mut w.t);
         raise(&mut w,&x,&st,key,UNREACHABLE,span,what,claim);
         return Some(false);
     }
+    if k == STMTKIND_GHOST && x.inside.len() > 0 { return Some(true); }
     if k == STMTKIND_GHOST { ghost_step(&mut w,&mut x,&mut st,v,site,span,fuel-1)?; return Some(true); }
     if k == STMTKIND_BREAK || k == STMTKIND_CONTINUE {
         let depth = get(&w.p,v,LOOPJUMP_DEPTH);
@@ -1235,13 +1573,14 @@ fn back_edge(w: &mut World, x: &Exec, st: &mut State, f: usize, key: u64, span: 
     Some(())
 }
 
-fn leave(w: &mut World, x: &Exec, st: &State, stmt_value: u64, site: u64, span: u64) -> Option<()> uses alloc {
+fn leave(w: &mut World, x: &mut Exec, st: &State, stmt_value: u64, site: u64, span: u64) -> Option<()> uses alloc {
     let key = site+1;
     if x.this != THIS_FN { shape(&mut w,span,b"`return` outside a function"); return None; }
     let f = this_func(&w,&x);
     let slot = get(&w.p,stmt_value,STMTRETURN_VALUE);
     let mut v = 0u64;
     if slot != 0 { v = operand(&mut w,&x,&st,slot-1,span)?; }
+    if x.inside.len() > 0 { return model_return(&mut w,&mut x,&st,v,span); }
     let params = get(&w.p,f,FUNC_PARAMS);
     let gives = get(&w.p,f,FUNC_ENSURES);
     let ret = get(&w.p,f,FUNC_RET);
@@ -1320,7 +1659,10 @@ fn ghost_step(w: &mut World, x: &mut Exec, st: &mut State, node: u64, site: u64,
         if k == GHOSTKIND_ASSERT {
             let what = say1(&mut w,&x,b"assertion `%e`",prop);
             let hint = get(&w.p,v,GHOSTASSERT_HINT);
+            let before = st.facts;
+            projection(&mut w,&x,&mut st,site,span)?;
             raise_hint(&mut w,&x,&st,key,ASSERT,span,what,hint,claim);
+            st.facts = before;
             origin = say1(&mut w,&x,b"s%d: assertion",site);
         } else {
             origin = say1(&mut w,&x,b"s%d: assume (assumption ledger)",site);

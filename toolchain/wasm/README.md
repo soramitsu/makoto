@@ -26,8 +26,10 @@ target/wasm-tools/makoto-wasm run TOOL.wasm ROOT OUTPUT_ROOT OUTPUT,... [INPUT,.
 A package driver fills a `wasm_generator::Recipe` from the checked manifest.
 To replay a package whose bytes it already holds, it calls
 `wasm_generator::execute`. For a package on disk it calls
-`wasm_files::generate` and then `check` or `publish`. A function that
-returns text returns nothing on success and the reason otherwise.
+`wasm_files::lock`, passes the open directory to `generate_in` and then to
+`check_in` or `publish_in`, and closes it. The functions without `_in` take
+a path, which is only safe for a single step. A function that returns text
+returns nothing on success and the reason otherwise.
 
 ## What is accepted
 
@@ -67,10 +69,10 @@ Outputs are staged in `src/.kamotsu-generate-PID-N` and renamed into place,
 and a failure puts the old files back. `generate` holds the same lock on the
 package directory as the former host.
 
-The former host also worked relative to open directories and flushed new
-files to disk. [toolchain/host](../host/host_calls.mkt) has no calls for
-these. A directory that another program replaces during a run is only
-noticed because each file is looked at again after it was read.
+`wasm_files::lock` opens the package directory once and returns the handle.
+Every later name is looked up in an open directory, so nothing is read from
+or written to a directory that takes the place of one in use. New files are
+flushed to disk before they are renamed.
 
 ## Tests
 

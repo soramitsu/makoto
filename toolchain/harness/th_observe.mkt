@@ -1,0 +1,567 @@
+// Statements that print the value at a place in the text of th_text. They
+// read every tag, length and value from the compiled program.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use core_types::append;
+use int_heap::Heap;
+use int_heap::V;
+use th_build::Gen;
+use th_build::arm;
+use th_build::binary;
+use th_build::bind;
+use th_build::cast;
+use th_build::choose;
+use th_build::copied;
+use th_build::fresh;
+use th_build::inside;
+use th_build::integer;
+use th_build::local;
+use th_build::node;
+use th_build::pair;
+use th_build::print;
+use th_build::push;
+use th_build::refuse;
+use th_build::text;
+use core_ids::ARG_SHARED;
+use core_ids::BINOP_ADD;
+use core_ids::BINOP_DIV;
+use core_ids::BINOP_LT;
+use core_ids::BINOP_NE;
+use core_ids::BINOP_REM;
+use core_ids::HEAPOP_SHAREDCLONE;
+use core_ids::INTRINSIC_PRINTBIGINT;
+use core_ids::INTRINSIC_PRINTBIGUINT;
+use core_ids::INTRINSIC_PRINTBOOL;
+use core_ids::INTRINSIC_PRINTINT;
+use core_ids::INTRINSIC_PRINTUINT;
+use core_ids::INTTY_I128;
+use core_ids::INTTY_I64;
+use core_ids::INTTY_U128;
+use core_ids::INTTY_U32;
+use core_ids::INTTY_U64;
+use core_ids::INTTY_USIZE;
+use core_ids::PATTERN_INT;
+use core_ids::PATTERN_NONE;
+use core_ids::PATTERN_SOME;
+use core_ids::PATTERN_VARIANT;
+use core_ids::PATTERN_WILDCARD;
+use core_ids::PLACE_PROJ;
+use core_ids::PROJ_DEREF;
+use core_ids::PROJ_FIELD;
+use core_ids::PROJ_INDEX;
+use core_ids::PROJ_VARIANT;
+use core_ids::RVALUE_COERCE;
+use core_ids::RVALUE_LEN;
+use core_ids::RVALUE_LOAD;
+use core_ids::RVALUE_TAG;
+use core_ids::RVALUE_UNARY;
+use core_ids::RVALUE_USE;
+use core_ids::SPECBINOP_SUB;
+use core_ids::SPECKIND_BINARY;
+use core_ids::SPECKIND_INT;
+use core_ids::SPECKIND_LIFT;
+use core_ids::SPECKIND_LOCAL;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_DROP;
+use core_ids::STMTKIND_VARIANTCHECK;
+use core_ids::STMTKIND_WHILE;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BIGINT;
+use core_ids::TY_BIGUINT;
+use core_ids::TY_BOOL;
+use core_ids::TY_BOX;
+use core_ids::TY_ENUM;
+use core_ids::TY_INT;
+use core_ids::TY_MATHINT;
+use core_ids::TY_MUTEX;
+use core_ids::TY_OPTION;
+use core_ids::TY_REFINED;
+use core_ids::TY_SHARED;
+use core_ids::TY_STRUCT;
+use core_ids::TY_UNIT;
+use core_ids::TY_VEC;
+use core_ids::UNOP_NEG;
+
+// More levels than a function in Core text can have (th_build::number).
+pub const DEPTH: usize = 1024;
+
+const DEEP: [u8; 52] = b"its observations are nested too deeply for Core text";
+
+// Whether a value of the interpreter has a Box at the end of a path. An
+// index stands for every element.
+fn box_at(p: &Image, h: &Heap, v: V, path: u64, from: usize, fuel: usize) -> bool
+    decreases fuel
+{
+    if fuel == 0 { return false; }
+    let k = v.t & 31;
+    if from == len(&p,path) { return k == int_heap::BOXED; }
+    let step = item(&p,path,from);
+    let s = tag(&p,step);
+    let i = payload(&p,step);
+    if s == PROJ_DEREF { return k == int_heap::BOXED && box_at(&p,&h,int_heap::at(&h,v.d,0),path,from+1,fuel-1); }
+    if s == PROJ_FIELD {
+        if k != int_heap::STRUCT || i >= int_heap::len(&h,v.d) as u64 { return false; }
+        return box_at(&p,&h,int_heap::at(&h,v.d,i as usize),path,from+1,fuel-1);
+    }
+    if s == PROJ_INDEX {
+        if k != int_heap::ARRAY && k != int_heap::VECTOR { return false; }
+        for j in 0usize..int_heap::len(&h,v.d) {
+            if box_at(&p,&h,int_heap::at(&h,v.d,j),path,from+1,fuel-1) { return true; }
+        }
+        return false;
+    }
+    // A variant is always followed by one of its fields.
+    if s != PROJ_VARIANT || from+1 >= len(&p,path) { return false; }
+    let field = item(&p,path,from+1);
+    if tag(&p,field) != PROJ_FIELD || k != int_heap::SOME && k != int_heap::VARIANT || int_eval::tag_of(&h,v) != i { return false; }
+    let j = payload(&p,field);
+    if j >= int_heap::len(&h,v.d) as u64 { return false; }
+    box_at(&p,&h,int_heap::at(&h,v.d,j as usize),path,from+2,fuel-1)
+}
+
+// A list's static type alone would expand without end. The harness follows a
+// Box only where some observed output has one, and prints a word that no
+// value has where the compiled program reaches a further one.
+fn observe_box(g: &mut Gen, p: &mut Image, h: &Heap, out: &mut Vec<u64>, at: u64, elem: u64, fuel: usize) -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { let gone = refuse(&mut g,&DEEP); return None; }
+    if !g.observed { let gone = refuse(&mut g,b"missing output shape for a Box"); return None; }
+    let path = get(&p,at,PLACE_PROJ);
+    let mut reached = false;
+    let mut k = 0usize;
+    while k < g.outputs.len() {
+        let v = V { t: g.outputs[k], d: g.outputs[k+1] };
+        if v.t != 0 && !reached { reached = box_at(&p,&h,v,path,0,DEPTH); }
+        k += 2;
+    }
+    if !reached { text(&g,&mut p,&mut out,b"<unexpected-box>"); return Some(()); }
+    let content = inside(&mut p,at,PROJ_DEREF,0);
+    observe(&mut g,&mut p,&h,&mut out,content,elem,fuel-1)
+}
+
+fn load(g: &mut Gen, p: &mut Image, out: &mut Vec<u64>, at: u64, ty: u64) -> u64 uses alloc {
+    let rv = pair(&mut p,RVALUE_LOAD,at);
+    fresh(&mut g,&mut p,&mut out,ty,rv)
+}
+
+// The value of a refined local in a local of the type below.
+fn erase(g: &mut Gen, p: &mut Image, out: &mut Vec<u64>, l: u64, base: u64) -> u64 uses alloc {
+    let x = copied(&mut p,l);
+    let rv = pair(&mut p,RVALUE_COERCE,x);
+    fresh(&mut g,&mut p,&mut out,base,rv)
+}
+
+fn print_local(g: &Gen, p: &mut Image, out: &mut Vec<u64>, f: u64, l: u64) uses alloc {
+    let x = copied(&mut p,l);
+    print(&g,&mut p,&mut out,f,x);
+}
+
+fn variant_text(g: &Gen, p: &mut Image, out: &mut Vec<u64>, k: u64) uses alloc {
+    let mut name: Vec<u8> = vec_new();
+    core_types::put(&mut name,b"v");
+    core_types::put_number(k,&mut name);
+    text(&g,&mut p,&mut out,&name);
+}
+
+fn check_variant(g: &Gen, p: &mut Image, out: &mut Vec<u64>, at: u64, k: u64) uses alloc {
+    let s = pair(&mut p,at,k);
+    push(&g,&mut p,&mut out,STMTKIND_VARIANTCHECK,s);
+}
+
+fn field_of(p: &mut Image, at: u64, variant: u64, i: u64) -> u64 uses alloc {
+    let whole = inside(&mut p,at,PROJ_VARIANT,variant);
+    inside(&mut p,whole,PROJ_FIELD,i)
+}
+
+fn read_tag(g: &mut Gen, p: &mut Image, out: &mut Vec<u64>, at: u64) -> u64 uses alloc {
+    let ty = core_types::ty_int(&mut p,INTTY_U32);
+    let rv = pair(&mut p,RVALUE_TAG,at);
+    fresh(&mut g,&mut p,&mut out,ty,rv)
+}
+
+fn observe_int(g: &mut Gen, p: &mut Image, out: &mut Vec<u64>, at: u64, t: u64, it: u64) uses alloc {
+    let mut l = load(&mut g,&mut p,&mut out,at,t);
+    if tag(&p,t) == TY_REFINED {
+        let plain = core_types::ty_int(&mut p,it);
+        l = erase(&mut g,&mut p,&mut out,l,plain);
+    }
+    // The console prints at most 64 bits, and a checked cast of a larger
+    // value would fault.
+    if it == INTTY_U128 { print_u128(&mut g,&mut p,&mut out,l); return; }
+    if it == INTTY_I128 { print_i128(&mut g,&mut p,&mut out,l); return; }
+    let signed = core_types::int_signed(it);
+    let to = if signed { INTTY_I64 } else { INTTY_U64 };
+    if it != to {
+        let wide = core_types::ty_int(&mut p,to);
+        let rv = cast(&mut p,l,to);
+        l = fresh(&mut g,&mut p,&mut out,wide,rv);
+    }
+    print_local(&g,&mut p,&mut out,if signed { INTRINSIC_PRINTINT } else { INTRINSIC_PRINTUINT },l);
+}
+
+// An enum without payloads is loaded whole.
+fn observe_names(g: &mut Gen, p: &mut Image, out: &mut Vec<u64>, at: u64, t: u64, id: u64) uses alloc {
+    let l = load(&mut g,&mut p,&mut out,at,t);
+    let mut arms: Vec<u64> = vec_new();
+    for k in 0usize..int_types::variant_count(&p,id) {
+        let mut body: Vec<u64> = vec_new();
+        variant_text(&g,&mut p,&mut body,k as u64);
+        arm(&mut p,&mut arms,PATTERN_VARIANT,k as u64,&body);
+    }
+    let x = copied(&mut p,l);
+    choose(&g,&mut p,&mut out,x,&arms);
+}
+
+// An enum with payloads stays in place. Only the fields of the live variant
+// are visited, and a tag out of range faults: the back end emits the last
+// arm without a test, so it must not print the name of a variant.
+fn observe_variants(g: &mut Gen, p: &mut Image, h: &Heap, out: &mut Vec<u64>, at: u64, id: u64, fuel: usize) -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { let gone = refuse(&mut g,&DEEP); return None; }
+    let which = read_tag(&mut g,&mut p,&mut out,at);
+    let mut arms: Vec<u64> = vec_new();
+    for k in 0usize..int_types::variant_count(&p,id) {
+        let row = int_types::variant_types(&p,id,k as u64);
+        let mut body: Vec<u64> = vec_new();
+        variant_text(&g,&mut p,&mut body,k as u64);
+        if len(&p,row) != 0 {
+            check_variant(&g,&mut p,&mut body,at,k as u64);
+            text(&g,&mut p,&mut body,b"(");
+            for i in 0usize..len(&p,row) {
+                if i != 0 { text(&g,&mut p,&mut body,b","); }
+                let field = field_of(&mut p,at,k as u64,i as u64);
+                let ty = item(&p,row,i);
+                observe(&mut g,&mut p,&h,&mut body,field,ty,fuel-1)?;
+            }
+            text(&g,&mut p,&mut body,b")");
+        }
+        let mut name: Vec<u8> = vec_new();
+        core_types::put_number(k as u64,&mut name);
+        let number = th_build::name_of(&mut p,&name);
+        arm(&mut p,&mut arms,PATTERN_INT,number,&body);
+    }
+    let mut last: Vec<u64> = vec_new();
+    th_build::dead_end(&g,&mut p,&mut last);
+    arm(&mut p,&mut arms,PATTERN_WILDCARD,0,&last);
+    let x = copied(&mut p,which);
+    choose(&g,&mut p,&mut out,x,&arms);
+    Some(())
+}
+
+fn observe_option(g: &mut Gen, p: &mut Image, h: &Heap, out: &mut Vec<u64>, at: u64, t: u64, elem: u64, fuel: usize) -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { let gone = refuse(&mut g,&DEEP); return None; }
+    let mut none: Vec<u64> = vec_new();
+    let mut some: Vec<u64> = vec_new();
+    let mut arms: Vec<u64> = vec_new();
+    if val_types::is_copy(&p,&g.kinds,elem) {
+        let l = load(&mut g,&mut p,&mut out,at,t);
+        let part = local(&mut g,&mut p,elem,false);
+        text(&g,&mut p,&mut some,b"Some(");
+        let content = th_build::place(&mut p,part);
+        observe(&mut g,&mut p,&h,&mut some,content,elem,fuel-1)?;
+        text(&g,&mut p,&mut some,b")");
+        text(&g,&mut p,&mut none,b"None");
+        arm(&mut p,&mut arms,PATTERN_SOME,part+1,&some);
+        arm(&mut p,&mut arms,PATTERN_NONE,0,&none);
+        let x = copied(&mut p,l);
+        choose(&g,&mut p,&mut out,x,&arms);
+        return Some(());
+    }
+    let which = read_tag(&mut g,&mut p,&mut out,at);
+    text(&g,&mut p,&mut none,b"None");
+    check_variant(&g,&mut p,&mut some,at,1);
+    text(&g,&mut p,&mut some,b"Some(");
+    let content = field_of(&mut p,at,1,0);
+    observe(&mut g,&mut p,&h,&mut some,content,elem,fuel-1)?;
+    text(&g,&mut p,&mut some,b")");
+    let zero = th_build::name_of(&mut p,b"0");
+    arm(&mut p,&mut arms,PATTERN_INT,zero,&none);
+    arm(&mut p,&mut arms,PATTERN_WILDCARD,0,&some);
+    let x = copied(&mut p,which);
+    choose(&g,&mut p,&mut out,x,&arms);
+    Some(())
+}
+
+fn expression(p: &mut Image, kind: u64, value: u64, ty: u64) -> u64 uses alloc {
+    let row = [th_build::DUMMY_FILE,0u64,0u64];
+    let span = node(&mut p,&row);
+    let k = pair(&mut p,kind,value);
+    let e = [k,span,ty];
+    node(&mut p,&e)
+}
+
+// A local of type usize as a mathematical integer.
+fn lifted(p: &mut Image, l: u64, whole: u64) -> u64 uses alloc {
+    let usize_type = core_types::ty_int(&mut p,INTTY_USIZE);
+    let x = expression(&mut p,SPECKIND_LOCAL,l,usize_type);
+    expression(&mut p,SPECKIND_LIFT,x,whole)
+}
+
+// A loop keeps the code as long as the type is deep, whatever the length.
+fn observe_sequence(g: &mut Gen, p: &mut Image, h: &Heap, out: &mut Vec<u64>, at: u64, base: u64, fuel: usize) -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { let gone = refuse(&mut g,&DEEP); return None; }
+    let fixed = tag(&p,base) == TY_ARRAY;
+    let elem = if fixed { get(&p,payload(&p,base),0) } else { payload(&p,base) };
+    text(&g,&mut p,&mut out,b"[");
+    let word = core_types::ty_int(&mut p,INTTY_USIZE);
+    let boolean = core_types::ty_unit(&mut p,TY_BOOL);
+    let i = local(&mut g,&mut p,word,true);
+    let more = local(&mut g,&mut p,boolean,false);
+    let comma = local(&mut g,&mut p,boolean,false);
+    let checked = local(&mut g,&mut p,word,false);
+    let next = local(&mut g,&mut p,word,false);
+    let zero = integer(&mut p,0,INTTY_USIZE);
+    let start = pair(&mut p,RVALUE_USE,zero);
+    bind(&g,&mut p,&mut out,i,start);
+    let whole = core_types::ty_unit(&mut p,TY_MATHINT);
+    let mut bound = 0u64;
+    let mut measure = 0u64;
+    if fixed {
+        let n = get(&p,payload(&p,base),1);
+        bound = integer(&mut p,n,INTTY_USIZE);
+        let digits = th_build::numbered(&mut p,b"",n);
+        measure = expression(&mut p,SPECKIND_INT,digits,whole);
+    } else {
+        let rv = pair(&mut p,RVALUE_LEN,at);
+        let length = fresh(&mut g,&mut p,&mut out,word,rv);
+        bound = copied(&mut p,length);
+        measure = lifted(&mut p,length,whole);
+    }
+    let index = copied(&mut p,i);
+    let below = binary(&mut p,BINOP_LT,index,bound);
+    let mut head: Vec<u64> = vec_new();
+    bind(&g,&mut p,&mut head,more,below);
+    let mut separator: Vec<u64> = vec_new();
+    text(&g,&mut p,&mut separator,b",");
+    let mut body: Vec<u64> = vec_new();
+    let later = binary(&mut p,BINOP_NE,index,zero);
+    bind(&g,&mut p,&mut body,comma,later);
+    let none: Vec<u64> = vec_new();
+    th_build::branch(&g,&mut p,&mut body,comma,&separator,&none);
+    let row = [checked,index,at];
+    let check = node(&mut p,&row);
+    push(&g,&mut p,&mut body,STMTKIND_BOUNDSCHECK,check);
+    let element = inside(&mut p,at,PROJ_INDEX,checked);
+    observe(&mut g,&mut p,&h,&mut body,element,elem,fuel-1)?;
+    let one = integer(&mut p,1,INTTY_USIZE);
+    let after = binary(&mut p,BINOP_ADD,index,one);
+    bind(&g,&mut p,&mut body,next,after);
+    let counter = th_build::place(&mut p,i);
+    let value = copied(&mut p,next);
+    let assign = pair(&mut p,counter,value);
+    push(&g,&mut p,&mut body,STMTKIND_ASSIGN,assign);
+    let done = lifted(&mut p,i,whole);
+    let both = [SPECBINOP_SUB,measure,done];
+    let difference = node(&mut p,&both);
+    let left = expression(&mut p,SPECKIND_BINARY,difference,whole);
+    let measures = [left];
+    let decreasing = th_build::list(&mut p,&measures);
+    let inner = th_build::list(&mut p,&body);
+    let cond = copied(&mut p,more);
+    let first = th_build::list(&mut p,&head);
+    let parts = [inner,cond,decreasing,first,0u64,0u64];
+    let s = node(&mut p,&parts);
+    push(&g,&mut p,&mut out,STMTKIND_WHILE,s);
+    text(&g,&mut p,&mut out,b"]");
+    Some(())
+}
+
+// A shared mutex prints as an opaque cell. The harness takes and releases a
+// handle of its own, without a lock or a look at the content.
+fn observe_shared(g: &mut Gen, p: &mut Image, out: &mut Vec<u64>, at: u64, base: u64) -> Option<()> uses alloc {
+    if tag(&p,payload(&p,base)) != TY_MUTEX {
+        // Where the interpreter saw None, a compiled Some has to disagree.
+        text(&g,&mut p,&mut out,b"<unexpected-shared>");
+        return Some(());
+    }
+    let held = local(&mut g,&mut p,base,false);
+    let elem = payload(&p,base);
+    let retain = th_build::heap_record(&mut g,&mut p,HEAPOP_SHAREDCLONE,elem)?;
+    let lent = pair(&mut p,ARG_SHARED,at);
+    let args = [lent];
+    let none: Vec<u64> = vec_new();
+    th_build::call(&g,&mut p,&mut out,held+1,retain,&args,&none);
+    let whole = th_build::place(&mut p,held);
+    let row = [whole];
+    let s = node(&mut p,&row);
+    push(&g,&mut p,&mut out,STMTKIND_DROP,s);
+    text(&g,&mut p,&mut out,b"<mutex>");
+    Some(())
+}
+
+// Print the value at `at`, which has type `t`.
+pub fn observe(g: &mut Gen, p: &mut Image, h: &Heap, out: &mut Vec<u64>, at: u64, t: u64, fuel: usize) -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { let gone = refuse(&mut g,&DEEP); return None; }
+    let base = core_types::base(&p,t);
+    let k = tag(&p,base);
+    let a = payload(&p,base);
+    if k == TY_UNIT { text(&g,&mut p,&mut out,b"()"); return Some(()); }
+    if k == TY_BOX { return observe_box(&mut g,&mut p,&h,&mut out,at,a,fuel-1); }
+    if k == TY_BOOL {
+        let boolean = core_types::ty_unit(&mut p,TY_BOOL);
+        let l = load(&mut g,&mut p,&mut out,at,boolean);
+        print_local(&g,&mut p,&mut out,INTRINSIC_PRINTBOOL,l);
+        return Some(());
+    }
+    if k == TY_BIGINT || k == TY_BIGUINT {
+        let mut l = load(&mut g,&mut p,&mut out,at,t);
+        if tag(&p,t) == TY_REFINED { l = erase(&mut g,&mut p,&mut out,l,base); }
+        let which = pair(&mut p,if k == TY_BIGUINT { INTRINSIC_PRINTBIGUINT } else { INTRINSIC_PRINTBIGINT },0);
+        let f = th_build::record(&mut g,&mut p,which,0)?;
+        print_local(&g,&mut p,&mut out,f,l);
+        return Some(());
+    }
+    if k == TY_INT { observe_int(&mut g,&mut p,&mut out,at,t,a); return Some(()); }
+    if k == TY_ENUM {
+        if int_types::enum_has_payloads(&p,a) { return observe_variants(&mut g,&mut p,&h,&mut out,at,a,fuel-1); }
+        observe_names(&mut g,&mut p,&mut out,at,t,a);
+        return Some(());
+    }
+    if k == TY_OPTION { return observe_option(&mut g,&mut p,&h,&mut out,at,t,a,fuel-1); }
+    if k == TY_ARRAY || k == TY_VEC { return observe_sequence(&mut g,&mut p,&h,&mut out,at,base,fuel-1); }
+    if k == TY_SHARED && g.observed { return observe_shared(&mut g,&mut p,&mut out,at,base); }
+    if k == TY_STRUCT {
+        if th_owner::declared_linear(&p,a) {
+            if !g.observed { let gone = refuse(&mut g,b"a linear result needs an explicit consumer"); return None; }
+            // A nested linear value is only admitted in a variant that the
+            // interpreter did not produce.
+            if get(&p,at,PLACE_PROJ) != 0 { text(&g,&mut p,&mut out,b"<unexpected-linear>"); return Some(()); }
+        }
+        let fields = int_types::struct_fields(&p,a);
+        text(&g,&mut p,&mut out,b"{");
+        for i in 0usize..len(&p,fields) {
+            if i > 0 { text(&g,&mut p,&mut out,b","); }
+            let field = inside(&mut p,at,PROJ_FIELD,i as u64);
+            let ty = int_types::field_type(&p,fields,i);
+            observe(&mut g,&mut p,&h,&mut out,field,ty,fuel-1)?;
+        }
+        text(&g,&mut p,&mut out,b"}");
+        return Some(());
+    }
+    let gone = th_build::refuse_type(&mut g,&p,b"cannot observe a value of type ",base);
+    None
+}
+
+// ---- 128-bit integers --------------------------------------------------------------
+// An optional sign, then the magnitude without leading zeros. No operation
+// can go out of range.
+
+fn compare_zero(g: &mut Gen, p: &mut Image, out: &mut Vec<u64>, op: u64, l: u64, ty: u64) -> u64 uses alloc {
+    let boolean = core_types::ty_unit(&mut p,TY_BOOL);
+    let x = copied(&mut p,l);
+    let zero = integer(&mut p,0,ty);
+    let rv = binary(&mut p,op,x,zero);
+    fresh(&mut g,&mut p,&mut out,boolean,rv)
+}
+
+// The magnitude of a negative x is -(x+1)+1, where the last step is unsigned.
+fn print_i128(g: &mut Gen, p: &mut Image, out: &mut Vec<u64>, l: u64) uses alloc {
+    let wide = core_types::ty_int(&mut p,INTTY_U128);
+    let signed = core_types::ty_int(&mut p,INTTY_I128);
+    let negative = compare_zero(&mut g,&mut p,&mut out,BINOP_LT,l,INTTY_I128);
+    let mut minus: Vec<u64> = vec_new();
+    text(&g,&mut p,&mut minus,b"-");
+    let x = copied(&mut p,l);
+    let one = integer(&mut p,1,INTTY_I128);
+    let above = binary(&mut p,BINOP_ADD,x,one);
+    let up = fresh(&mut g,&mut p,&mut minus,signed,above);
+    let y = copied(&mut p,up);
+    let negation = pair(&mut p,y,UNOP_NEG);
+    let flip = pair(&mut p,RVALUE_UNARY,negation);
+    let flipped = fresh(&mut g,&mut p,&mut minus,signed,flip);
+    let unsigned = cast(&mut p,flipped,INTTY_U128);
+    let short = fresh(&mut g,&mut p,&mut minus,wide,unsigned);
+    let z = copied(&mut p,short);
+    let unit = integer(&mut p,1,INTTY_U128);
+    let sum = binary(&mut p,BINOP_ADD,z,unit);
+    let magnitude = fresh(&mut g,&mut p,&mut minus,wide,sum);
+    print_u128(&mut g,&mut p,&mut minus,magnitude);
+    let mut plus: Vec<u64> = vec_new();
+    let as_is = cast(&mut p,l,INTTY_U128);
+    let same = fresh(&mut g,&mut p,&mut plus,wide,as_is);
+    print_u128(&mut g,&mut p,&mut plus,same);
+    th_build::branch(&g,&mut p,&mut out,negative,&minus,&plus);
+}
+
+// 10^19, so that a digit in this base fits the u64 that print_uint takes.
+const BASE: u64 = 10000000000000000000;
+
+fn digit(g: &mut Gen, p: &mut Image, out: &mut Vec<u64>, op: u64, l: u64, wide: u64) -> u64 uses alloc {
+    let x = copied(&mut p,l);
+    let base = integer(&mut p,BASE,INTTY_U128);
+    let rv = binary(&mut p,op,x,base);
+    fresh(&mut g,&mut p,&mut out,wide,rv)
+}
+
+fn narrow(g: &mut Gen, p: &mut Image, out: &mut Vec<u64>, l: u64) -> u64 uses alloc {
+    let ty = core_types::ty_int(&mut p,INTTY_U64);
+    let rv = cast(&mut p,l,INTTY_U64);
+    fresh(&mut g,&mut p,&mut out,ty,rv)
+}
+
+// One flag for each zero that pads a digit to 19 places: whether it is below
+// 10^k, for k from 1 to 18. The flags have consecutive numbers.
+fn padding(g: &mut Gen, p: &mut Image, out: &mut Vec<u64>, l: u64) -> u64 uses alloc {
+    let first = g.types.len() as u64;
+    let boolean = core_types::ty_unit(&mut p,TY_BOOL);
+    let mut power = 10u64;
+    for k in 0usize..18 {
+        let x = copied(&mut p,l);
+        let limit = integer(&mut p,power,INTTY_U64);
+        let rv = binary(&mut p,BINOP_LT,x,limit);
+        let flag = fresh(&mut g,&mut p,&mut out,boolean,rv);
+        if k < 17 { power = power*10; }
+    }
+    first
+}
+
+fn padded(g: &Gen, p: &mut Image, out: &mut Vec<u64>, flags: u64, l: u64) uses alloc {
+    let none: Vec<u64> = vec_new();
+    for k in 0u64..18 {
+        let mut zero: Vec<u64> = vec_new();
+        text(&g,&mut p,&mut zero,b"0");
+        th_build::branch(&g,&mut p,&mut out,flags+k,&zero,&none);
+    }
+    print_local(&g,&mut p,&mut out,INTRINSIC_PRINTUINT,l);
+}
+
+// Three digits in base 10^19. All but the first that is printed are padded.
+fn print_u128(g: &mut Gen, p: &mut Image, out: &mut Vec<u64>, l: u64) uses alloc {
+    let wide = core_types::ty_int(&mut p,INTTY_U128);
+    let last = digit(&mut g,&mut p,&mut out,BINOP_REM,l,wide);
+    let rest = digit(&mut g,&mut p,&mut out,BINOP_DIV,l,wide);
+    let second = digit(&mut g,&mut p,&mut out,BINOP_REM,rest,wide);
+    let first = digit(&mut g,&mut p,&mut out,BINOP_DIV,rest,wide);
+    let high = narrow(&mut g,&mut p,&mut out,first);
+    let middle = narrow(&mut g,&mut p,&mut out,second);
+    let low = narrow(&mut g,&mut p,&mut out,last);
+    let middle_zeros = padding(&mut g,&mut p,&mut out,middle);
+    let low_zeros = padding(&mut g,&mut p,&mut out,low);
+    let has_high = compare_zero(&mut g,&mut p,&mut out,BINOP_NE,high,INTTY_U64);
+    let has_middle = compare_zero(&mut g,&mut p,&mut out,BINOP_NE,middle,INTTY_U64);
+    let mut three: Vec<u64> = vec_new();
+    print_local(&g,&mut p,&mut three,INTRINSIC_PRINTUINT,high);
+    padded(&g,&mut p,&mut three,middle_zeros,middle);
+    padded(&g,&mut p,&mut three,low_zeros,low);
+    let mut two: Vec<u64> = vec_new();
+    print_local(&g,&mut p,&mut two,INTRINSIC_PRINTUINT,middle);
+    padded(&g,&mut p,&mut two,low_zeros,low);
+    let mut one: Vec<u64> = vec_new();
+    print_local(&g,&mut p,&mut one,INTRINSIC_PRINTUINT,low);
+    let mut shorter: Vec<u64> = vec_new();
+    th_build::branch(&g,&mut p,&mut shorter,has_middle,&two,&one);
+    th_build::branch(&g,&mut p,&mut out,has_high,&three,&shorter);
+}

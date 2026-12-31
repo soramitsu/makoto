@@ -13,6 +13,8 @@
 # overwrites released memory, so a use after an early release still shows.
 # generated: the same, but a program that the seed refuses is left out.
 # refused: the file starts with the expected reason, which may be empty.
+# taken: the lowering and the backend take what the Core compiler takes, and
+# refuse the rest in the same way.
 # REFERENCES keeps the seed's executables for another set of tools.
 kind=$1 seed=$2 tools=$3 references=$4
 shift 4
@@ -73,6 +75,20 @@ check() {
         "$tools/flow" < "$work/source" > "$work/flow" 2> "$work/flow.err" || status=$?
         refusal "$status" || { echo "status $status: $(cat "$work/flow.err")"; return 1; }
         [ -z "$reason" ] || grep -q ": $reason\$" "$work/flow.err" || { echo "another reason: $(cat "$work/flow.err")"; return 1; }
+        return 0
+    fi
+    if [ "$kind" = taken ]; then
+        core=0 status=0
+        "$tools/core" < "$file" > /dev/null 2> "$work/core.err" || core=$?
+        "$tools/flow" < "$file" > "$work/flow" 2> "$work/flow.err" || status=$?
+        [ "$status" -eq "$core" ] || { echo "status $status and not $core: $(cat "$work/flow.err")"; return 1; }
+        if [ "$status" -ne 0 ]; then
+            refusal "$status" || { echo "status $status: $(cat "$work/flow.err")"; return 1; }
+            [ "$(sed 's/^native//' "$work/flow.err")" = "$(sed 's/^core//' "$work/core.err")" ] || { echo "another reason: $(cat "$work/flow.err")"; return 1; }
+            verb=skip
+            return 0
+        fi
+        "$tools/arm64" < "$work/flow" > "$work/program.o" 2> "$work/arm64.err" || { echo "backend: $(cat "$work/arm64.err")"; return 1; }
         return 0
     fi
     input=/dev/null order=

@@ -10,7 +10,7 @@ cd "$root"
 compiler=${1:-target/toolchain/makoto-seed}
 [ "$#" -eq 0 ] || shift
 here=toolchain/certify
-parts="names toml manifest lock ofuda compare inventory evidence json policy files"
+parts="names toml manifest lock ofuda compare inventory snapshot evidence json policy files"
 if [ "$#" -eq 0 ]; then
     # shellcheck disable=SC2086
     printf '%s\n' $parts | xargs -n 1 -P "${JOBS:-2}" sh "$here/check.sh" "$compiler"
@@ -81,7 +81,19 @@ files() {
     stored
 }
 
+# The reader of sources with its private functions.
+snapshot() {
+    cat std/file_snapshot.mkt "$here/tests/snapshot.mkt" > "$tmp/measured.mkt"
+    cp std/file_snapshot.spec.mkt "$tmp/measured.spec.mkt"
+    echo 'fn main() {}' > "$tmp/main.mkt"
+    sh toolchain/build-tool.sh "$compiler" "$tmp/main.mkt" "$tmp/snapshot" --tests "$tmp/snapshot.tests" \
+        --std "bytes byte_index little_endian directory file_buffer sha256 path fs" --host -- "$tmp/measured"
+    mkdir "$tmp/snapshot.work"
+    (cd "$tmp/snapshot.work" && "$tmp/snapshot.tests") > "$tmp/snapshot.out" 2>&1 || { cat "$tmp/snapshot.out" >&2; fail snapshot; }
+    echo "certify snapshot: $(grep -c '^#\[test\]' "$here/tests/snapshot.mkt") tests"
+}
+
 for part do
     case " $parts " in *" $part "*) ;; *) fail "no part $part" ;; esac
-    if [ "$part" = files ]; then files; else tests "$part"; fi
+    case $part in files|snapshot) "$part" ;; *) tests "$part" ;; esac
 done

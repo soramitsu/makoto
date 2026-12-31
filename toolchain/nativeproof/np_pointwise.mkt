@@ -1,0 +1,283 @@
+// Extend a pointwise invariant over one checked store. The goal says that
+// every place before `end` holds a value given by its index. A premise says
+// the same for the places before `index`, the sequence of the goal is the
+// one of the premise with one store at `index`, and end = index + 1.
+//
+// Every variable stands for the value that its equation gives. Terms are
+// shared, so a composed definition does not grow by its uses.
+use np_compute::Rules;
+use np_goal::Goal;
+use np_map::Table;
+use np_map::get;
+use np_map::new_table;
+use np_map::pop;
+use np_map::set;
+use np_term::F_GET;
+use np_term::F_UPDATE;
+use np_term::applies;
+use np_term::is_op;
+use np_term::is_var;
+use np_term::left;
+use np_term::right;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BTRUE;
+use ob_term::CONST;
+use ob_term::EQ;
+use ob_term::FORALL;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LE;
+use ob_term::LET;
+use ob_term::LT;
+use ob_term::NAT;
+use ob_term::SPECFN;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::mk;
+use ob_term::push;
+use ob_term::var;
+
+const MAX_NODES: usize = 4096;
+const MAX_DEPTH: usize = 64;
+const MAX_ARGUMENTS: usize = 8;
+// A store: the new sequence, the old one, the index and the word.
+const STORE: usize = 4;
+
+struct Values {
+    // The values seen so far and their number.
+    nodes: Table,
+    size: usize,
+    // The value of each variable of the goal.
+    vars: Table,
+    // The values of the bounds among the premises.
+    facts: Table,
+    stores: Vec<u64>,
+    fuel: usize,
+    calls: usize,
+}
+
+// Count a value. Answer 0 when there is no room for another one.
+fn intern(s: &mut Values, a: u64) -> u64 uses alloc {
+    if s.size >= MAX_NODES { return 0; }
+    if get(&s.nodes,a) == 0 { set(&mut s.nodes,a,1); s.size += 1; }
+    a
+}
+
+// The value of a call by its own equation. New variables stand for the
+// arguments, and the equation keeps a precondition with its default.
+fn opened(s: &mut Values, r: &Rules, f: u64, args: &[u64], depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if s.calls == 0 { return 0; }
+    s.calls -= 1;
+    let mut outer = new_table();
+    let mut env: Vec<u64> = vec_new();
+    let mut call: Vec<u64> = vec_new();
+    push(&mut call,f);
+    for i in 0usize..args.len() {
+        let b = ob_term::binder(b"pointwise_arg",&mut t);
+        set(&mut outer,b,1);
+        push(&mut env,b);
+        push(&mut env,args[i]);
+        push(&mut call,var(b,&mut t));
+    }
+    let whole = mk(APP,&call,&mut t);
+    let body = ob_copy::observed_body(&r.d.bodies,whole,&outer,&mut t);
+    if body == 0 { return 0; }
+    value(&mut s,&r,body,&mut env,true,depth+1,&mut t)
+}
+
+// The value of a term, or 0. `env` has pairs of a local name and its value.
+fn value(s: &mut Values, r: &Rules, a: u64, env: &mut Vec<u64>, expand: bool, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if depth > MAX_DEPTH || s.fuel == 0 { return 0; }
+    s.fuel -= 1;
+    let k = kind(&t,a);
+    if k == VAR {
+        let id = arg(&t,a,0);
+        let mut i = env.len();
+        while i > 0 { i -= 2; if env[i] == id { return env[i+1]; } }
+        return get(&s.vars,id);
+    }
+    if k == INT || k == NAT || k == BTRUE || k == BFALSE || k == CONST || k == SPECFN { return intern(&mut s,a); }
+    if k == INFIX {
+        let op = arg(&t,a,0);
+        let first = left(&t,a);
+        let second = right(&t,a);
+        let x = value(&mut s,&r,first,&mut env,expand,depth+1,&mut t);
+        if x == 0 { return 0; }
+        let y = value(&mut s,&r,second,&mut env,expand,depth+1,&mut t);
+        if y == 0 { return 0; }
+        let b = infix(op,x,y,&mut t);
+        return intern(&mut s,b);
+    }
+    if k == LET {
+        let id = arg(&t,a,0);
+        let own = arg(&t,a,2);
+        let body = arg(&t,a,3);
+        let x = value(&mut s,&r,own,&mut env,expand,depth+1,&mut t);
+        if x == 0 { return 0; }
+        push(&mut env,id);
+        push(&mut env,x);
+        let y = value(&mut s,&r,body,&mut env,expand,depth+1,&mut t);
+        let gone = pop(&mut env);
+        let last = pop(&mut env);
+        return y;
+    }
+    if k != APP || count(&t,a)-1 > MAX_ARGUMENTS { return 0; }
+    let mut args: Vec<u64> = vec_new();
+    for i in 1usize..count(&t,a) {
+        let part = arg(&t,a,i);
+        let x = value(&mut s,&r,part,&mut env,expand,depth+1,&mut t);
+        if x == 0 { return 0; }
+        push(&mut args,x);
+    }
+    let f = arg(&t,a,0);
+    if expand && kind(&t,f) == SPECFN { return opened(&mut s,&r,f,&args,depth,&mut t); }
+    let h = value(&mut s,&r,f,&mut env,expand,depth+1,&mut t);
+    if h == 0 { return 0; }
+    let mut xs: Vec<u64> = vec_new();
+    push(&mut xs,h);
+    np_map::append(&mut xs,&args);
+    let b = mk(APP,&xs,&mut t);
+    intern(&mut s,b)
+}
+fn value_of(s: &mut Values, r: &Rules, a: u64, t: &mut Terms) -> u64 uses alloc {
+    let mut env: Vec<u64> = vec_new();
+    value(&mut s,&r,a,&mut env,false,0,&mut t)
+}
+fn value_at(s: &mut Values, r: &Rules, a: u64, id: u64, x: u64, expand: bool, t: &mut Terms) -> u64 uses alloc {
+    let mut env: Vec<u64> = vec_new();
+    push(&mut env,id);
+    push(&mut env,x);
+    value(&mut s,&r,a,&mut env,expand,0,&mut t)
+}
+
+// Only the parts of a conjunction give equations and bounds.
+fn premise(s: &mut Values, r: &Rules, a: u64, depth: usize, t: &mut Terms) -> bool uses alloc {
+    if depth > MAX_DEPTH || s.fuel == 0 { return false; }
+    s.fuel -= 1;
+    if kind(&t,a) != INFIX { return true; }
+    let op = arg(&t,a,0);
+    let x = left(&t,a);
+    let y = right(&t,a);
+    if op == AND {
+        if !premise(&mut s,&r,x,depth+1,&mut t) { return false; }
+        return premise(&mut s,&r,y,depth+1,&mut t);
+    }
+    if op == LE || op == LT {
+        let bound = value_of(&mut s,&r,a,&mut t);
+        if bound != 0 { set(&mut s.facts,bound,1); }
+        return true;
+    }
+    if op != EQ || kind(&t,x) != VAR { return true; }
+    let id = arg(&t,x,0);
+    if get(&s.vars,id) == 0 { return true; }
+    let own = value_of(&mut s,&r,y,&mut t);
+    if own == 0 { return true; }
+    set(&mut s.vars,id,own);
+    if applies(&t,y,3) != F_UPDATE { return true; }
+    push(&mut s.stores,own);
+    for i in 1usize..STORE {
+        let part = arg(&t,y,i);
+        let v = value_of(&mut s,&r,part,&mut t);
+        if v == 0 { return false; }
+        push(&mut s.stores,v);
+    }
+    true
+}
+
+// all k, 0 <= k & k < end -> seq[k] = value
+#[derive(Copy)]
+struct Prefix { good: bool, k: u64, end: u64, seq: u64, value: u64 }
+
+fn prefix(a: u64, t: &Terms) -> Prefix {
+    let mut p = Prefix { good: false, k: 0, end: 0, seq: 0, value: 0 };
+    if kind(&t,a) != FORALL { return p; }
+    if kind(&t,arg(&t,a,1)) != INT_C { return p; }
+    p.k = arg(&t,a,0);
+    let body = arg(&t,a,2);
+    if !is_op(&t,body,IMP) { return p; }
+    let guard = left(&t,body);
+    let same = right(&t,body);
+    if !is_op(&t,guard,AND) || !is_op(&t,same,EQ) { return p; }
+    let low = left(&t,guard);
+    let high = right(&t,guard);
+    if !is_op(&t,low,LE) || !is_op(&t,high,LT) { return p; }
+    if !np_num::is_int(&t,left(&t,low),0) || !is_var(&t,right(&t,low),p.k) || !is_var(&t,left(&t,high),p.k) { return p; }
+    p.end = right(&t,high);
+    for i in 0usize..2 {
+        let read = if i == 0 { left(&t,same) } else { right(&t,same) };
+        if applies(&t,read,2) != F_GET { continue; }
+        if !is_var(&t,arg(&t,read,2),p.k) { continue; }
+        p.seq = arg(&t,read,1);
+        p.value = if i == 0 { right(&t,same) } else { left(&t,same) };
+        p.good = true;
+        return p;
+    }
+    p
+}
+
+pub fn establish(r: &Rules, g: &Goal, t: &mut Terms) -> bool uses alloc {
+    let post = prefix(g.claim,&t);
+    if !post.good || g.hyps.len() > 256 || np_goal::binder_count(&g) > 256 || np_goal::repeats_binder(&g) { return false; }
+    let mut s = Values { nodes: new_table(), size: 0, vars: new_table(), facts: new_table(), stores: vec_new(), fuel: 16384, calls: 32 };
+    for i in 0usize..np_goal::binder_count(&g) {
+        let id = g.binders[np_goal::BIND*i];
+        let v = var(id,&mut t);
+        let own = intern(&mut s,v);
+        if own == 0 { return false; }
+        set(&mut s.vars,id,own);
+    }
+    if get(&s.vars,post.k) != 0 { return false; }
+    for i in 0usize..g.hyps.len() { if !premise(&mut s,&r,g.hyps[i],0,&mut t) { return false; } }
+    let output = value_of(&mut s,&r,post.seq,&mut t);
+    if output == 0 { return false; }
+    let end = value_of(&mut s,&r,post.end,&mut t);
+    if end == 0 { return false; }
+    // One index that no premise mentions.
+    let b = ob_term::binder(b"pointwise_probe",&mut t);
+    let free = var(b,&mut t);
+    let probe = intern(&mut s,free);
+    if probe == 0 { return false; }
+    let target = value_at(&mut s,&r,post.value,post.k,probe,false,&mut t);
+    if target == 0 { return false; }
+    let literal = ob_term::num(1,&mut t);
+    let one = value_of(&mut s,&r,literal,&mut t);
+    if one == 0 { return false; }
+    for i in 0usize..s.stores.len()/STORE {
+        if s.stores[STORE*i] != output { continue; }
+        let source = s.stores[STORE*i+1];
+        let index = s.stores[STORE*i+2];
+        let word = s.stores[STORE*i+3];
+        let next = infix(ADD,index,one,&mut t);
+        if intern(&mut s,next) == 0 { return false; }
+        if end != next { continue; }
+        let length = ob_term::cst(b"Makoto.Seq.len",&mut t);
+        if intern(&mut s,length) == 0 { return false; }
+        let parts = [length,source];
+        let size = mk(APP,&parts,&mut t);
+        if intern(&mut s,size) == 0 { return false; }
+        let inside = infix(LT,index,size,&mut t);
+        if intern(&mut s,inside) == 0 { return false; }
+        if get(&s.facts,inside) == 0 { continue; }
+        for j in 0usize..g.hyps.len() {
+            let known = prefix(g.hyps[j],&t);
+            if !known.good || get(&s.vars,known.k) != 0 { continue; }
+            if value_of(&mut s,&r,known.seq,&mut t) != source { continue; }
+            if value_of(&mut s,&r,known.end,&mut t) != index { continue; }
+            if value_at(&mut s,&r,known.value,known.k,probe,false,&mut t) != target { continue; }
+            // At k = index the guard of the goal gives 0 <= index, and with
+            // the bound above the store is seen. Any other k before
+            // index + 1 is in the range of the premise.
+            if value_at(&mut s,&r,post.value,post.k,index,true,&mut t) == word { return true; }
+        }
+    }
+    false
+}

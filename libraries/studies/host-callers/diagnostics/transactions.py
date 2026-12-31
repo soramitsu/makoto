@@ -43,7 +43,7 @@ def cases():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
-    parser.add_argument("--driver", type=Path, help="previously built transactions.rs")
+    parser.add_argument("--driver", type=Path, help="program built by driver.sh with transactions.mkt")
     args = parser.parse_args()
     source = args.export.resolve()
     name, _, tree = inventory(source)
@@ -51,7 +51,7 @@ def main():
     print(f"Source tree {tree}", flush=True)
     run_comparisons("transactions", args.driver, source / name, tree, "".join(cases()).encode(), {
         "fee_receipt::source_matches": 84, "certified_outputs::same_executed_wire": 84,
-    })
+    }, cases=(21, 51))
 
 
 if __name__ == "__main__":

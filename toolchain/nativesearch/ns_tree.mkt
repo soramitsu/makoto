@@ -1,0 +1,351 @@
+// The search for a proof tree. It tries the translations of a leaf first,
+// and then each step that can apply to the goal, in the order of the
+// reference. np_tree makes the goals that a step leaves, for the search and
+// for the replay, so the steps found here can prove nothing by themselves.
+//
+//   produce(r, goal, c, t)         steps and weights in `c`
+use np_cert::BY;
+use np_cert::CALL;
+use np_cert::CODEC;
+use np_cert::CONDITION;
+use np_cert::CONTRACTS;
+use np_cert::Certificate;
+use np_cert::EXISTS_VALUE;
+use np_cert::GUARDS;
+use np_cert::INTRO;
+use np_cert::INVERT;
+use np_cert::LEFT;
+use np_cert::PREMISE;
+use np_cert::RECORDS;
+use np_cert::RECURRENCE;
+use np_cert::REFUTE;
+use np_cert::RIGHT;
+use np_cert::SPECIALIZE;
+use np_cert::SPLIT;
+use np_cert::STEP;
+use np_cert::WITNESS_VAR;
+use np_compute::Rules;
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::copy_goal;
+use np_term::F_LEN;
+use np_term::applies;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use np_tree::MAX_STEPS;
+use ns_witness::shorten;
+use ns_witness::witness;
+use ob_term::APP;
+use ob_term::EQ;
+use ob_term::EXISTS;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::IMP;
+use ob_term::INT_C;
+use ob_term::NAMED_C;
+use ob_term::NOT;
+use ob_term::OPTION_C;
+use ob_term::OR;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::kind;
+use ob_term::push;
+
+const LEAVES: [u64;24] = [10,13,14,0,6,33,18,19,20,21,22,23,24,26,27,17,11,12,35,39,48,3,38,29];
+const COST: usize = 24;
+const DEPTH: usize = 8;
+
+// Steps that are used once on the way to a leaf, one bit each.
+const F_CONTRACTS: u64 = 1;
+const F_RECORDS: u64 = 2;
+const F_RECURRENCE: u64 = 4;
+const F_CALL: u64 = 8;
+const F_CONDITION: u64 = 16;
+const F_CODEC: u64 = 32;
+const F_REFUTE: u64 = 64;
+const F_SPECIALIZE: u64 = 128;
+const F_INVERT: u64 = 256;
+
+struct Search {
+    cost: usize,
+    // Whether to open a claim whose quantifier also occurs in a premise. The
+    // premise can prove the closed claim directly, and the opened goal can
+    // use up the whole cost.
+    copies: bool,
+    // Whether the search left such a claim closed.
+    closed: bool,
+}
+
+fn flag(code: u64) -> u64 {
+    if code == CODEC { return F_CODEC; }
+    if code == REFUTE { return F_REFUTE; }
+    if code == INVERT { return F_INVERT; }
+    if code == SPECIALIZE { return F_SPECIALIZE; }
+    if code == CALL { return F_CALL; }
+    if code == CONDITION { return F_CONDITION; }
+    if code == CONTRACTS { return F_CONTRACTS; }
+    if code == RECORDS { return F_RECORDS; }
+    if code == RECURRENCE { return F_RECURRENCE; }
+    0
+}
+
+fn act(to: &mut Vec<u64>, code: u64, x: u64, y: u64) uses alloc { push(&mut to,code); push(&mut to,x); push(&mut to,y); }
+
+fn same_values(a: &[u64], b: &[u64]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+fn same_goal(a: &Goal, b: &Goal) -> bool { a.claim == b.claim && same_values(&a.binders,&b.binders) && same_values(&a.hyps,&b.hyps) }
+
+// Whether a premise has a copy of a quantifier that INTRO opens.
+fn opens_a_copy(g: &Goal, t: &mut Terms) -> bool uses alloc {
+    let mut checked = copy_goal(&g);
+    if !np_open::open_frames(&mut checked,&mut t) { return false; }
+    let mut p = copy_goal(&g);
+    let mut a = g.claim;
+    while kind(&t,a) == FORALL || is_op(&t,a,IMP) {
+        if kind(&t,a) == FORALL { np_goal::add_binder(&mut p,arg(&t,a,0),arg(&t,a,1),0); a = arg(&t,a,2); continue; }
+        push(&mut p.hyps,left(&t,a));
+        a = right(&t,a);
+    }
+    p.claim = a;
+    np_goal::repeats_identity(&p,&t)
+}
+
+fn conclusion(t: &Terms, a: u64) -> u64 { if is_op(&t,a,IMP) { right(&t,a) } else { a } }
+
+// The universal premises to use at one of the last two variables. A premise
+// whose conclusion is the claim comes first. The match is for the search
+// only: the step keeps the whole implication.
+fn specializations(g: &Goal, out: &mut Vec<u64>, t: &mut Terms) uses alloc {
+    let n = g.binders.len()/BIND;
+    for k in 0usize..2 {
+        if k >= n { continue; }
+        let j = n-1-k;
+        let x = g.binders[BIND*j];
+        let c = g.binders[BIND*j+1];
+        if kind(&t,c) == NAMED_C && is_op(&t,g.claim,EQ) {
+            let mut done = false;
+            for m in 0usize..32 {
+                if done || m >= g.hyps.len() { continue; }
+                let i = g.hyps.len()-1-m;
+                let h = g.hyps[i];
+                if kind(&t,h) != FORALL { continue; }
+                let body = conclusion(&t,arg(&t,h,2));
+                if arg(&t,h,1) != c || !is_op(&t,body,EQ) { continue; }
+                let mut f = ob_copy::new_fuel(8192);
+                let b = arg(&t,h,0);
+                let made = ob_equations::instantiate_scoped(&g,b,c,body,x,&mut f,&mut t);
+                if made == 0 || made != g.claim { continue; }
+                if i < 65536 && j < 65536 { act(&mut out,SPECIALIZE,i as u64,j as u64); }
+                done = true;
+            }
+        }
+        let mut taken = 0usize;
+        for m in 0usize..g.hyps.len() {
+            let i = g.hyps.len()-1-m;
+            let h = g.hyps[i];
+            if taken == 2 || kind(&t,h) != FORALL { continue; }
+            if arg(&t,h,1) != c || kind(&t,arg(&t,h,2)) != NOT { continue; }
+            taken += 1;
+            if i < 65536 && j < 65536 { act(&mut out,SPECIALIZE,i as u64,j as u64); }
+        }
+    }
+}
+
+// The steps to try on a goal, in order.
+fn actions(r: &Rules, g: &Goal, parted: &[u64], done: u64, t: &mut Terms) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    act(&mut out,INTRO,0,0);
+    let k = kind(&t,g.claim);
+    if k == EXISTS {
+        let c = arg(&t,g.claim,1);
+        let n = g.binders.len()/BIND;
+        let mut taken = 0usize;
+        for m in 0usize..n {
+            let i = n-1-m;
+            if taken == 3 || g.binders[BIND*i+1] != c { continue; }
+            taken += 1;
+            if i < 65536 { act(&mut out,WITNESS_VAR,i as u64,0); }
+        }
+        if kind(&t,c) == INT_C { for v in 0u64..11 { act(&mut out,EXISTS_VALUE,v,0); } }
+    }
+    let either = is_op(&t,g.claim,OR);
+    if either { act(&mut out,LEFT,0,0); act(&mut out,RIGHT,0,0); }
+    if done&F_REFUTE == 0 && (either || k == NOT) { act(&mut out,REFUTE,0,0); }
+    if done&F_SPECIALIZE == 0 { specializations(&g,&mut out,&mut t); }
+    if done&F_CODEC == 0 { act(&mut out,CODEC,0,0); }
+    let mut taken = 0usize;
+    for m in 0usize..g.hyps.len() {
+        let i = g.hyps.len()-1-m;
+        if taken == 3 || kind(&t,g.hyps[i]) != EXISTS && !is_op(&t,g.hyps[i],OR) { continue; }
+        taken += 1;
+        if i < 65536 { act(&mut out,PREMISE,i as u64,0); }
+    }
+    let places = np_tree::split_candidates(&r,&g,&t);
+    taken = 0;
+    for i in 0usize..places.len() {
+        if taken == 2 || np_map::contains(&parted,places[i]) { continue; }
+        taken += 1;
+        act(&mut out,SPLIT,places[i],0);
+    }
+    if done&F_CALL == 0 { let calls = np_observed::collect(&g,true,&t); if calls.len() > 0 { act(&mut out,CALL,0,0); } }
+    if done&F_CONDITION == 0 { let tests = np_observed::collect(&g,false,&t); if tests.len() > 0 { act(&mut out,CONDITION,0,0); } }
+    if done&F_CONTRACTS == 0 { act(&mut out,CONTRACTS,0,0); }
+    if done&F_RECORDS == 0 { act(&mut out,RECORDS,0,0); }
+    if done&F_RECURRENCE == 0 { act(&mut out,RECURRENCE,0,0); }
+    // A general refutation can expand many contracts, so it comes last.
+    if done&F_INVERT == 0 && (k == NOT || k == FALSE || k == APP) { act(&mut out,INVERT,0,0); }
+    out
+}
+
+// Steps for a goal and all goals that they leave, added to `c`. `parted` has
+// the positions of the variables that are split already.
+fn solve(s: &mut Search, r: &Rules, g: &Goal, depth: usize, parted: &[u64], done: u64, c: &mut Certificate, t: &mut Terms) -> bool uses alloc {
+    if depth > DEPTH || c.steps.len()/STEP >= MAX_STEPS || s.cost == 0 { return false; }
+    s.cost -= 1;
+    for i in 0usize..24 {
+        let mut why: Vec<u8> = vec_new();
+        if witness(&r,LEAVES[i],&g,false,&mut c,&mut why,&mut t) { act(&mut c.steps,BY,LEAVES[i],0); return true; }
+    }
+    let steps = actions(&r,&g,&parted,done,&mut t);
+    let mut at = 0usize;
+    while at < steps.len() && s.cost > 0 {
+        let code = steps[at];
+        let x = steps[at+1];
+        let y = steps[at+2];
+        at += STEP;
+        if !s.copies && code == INTRO { if opens_a_copy(&g,&mut t) { s.closed = true; continue; } }
+        let mut work = copy_goal(&g);
+        let mut parts = ob_induction::new_goals();
+        if !np_tree::expand(&r,code,x,y,&mut work,&mut parts,&mut t) { continue; }
+        let n = parts.starts.len();
+        if n == 0 { continue; }
+        if n == 1 { let only = ob_induction::goal_at(&parts,0); if same_goal(&only,&g) { continue; } }
+        let before = c.steps.len();
+        let weights = c.weights.len();
+        let ends = c.ends.len();
+        act(&mut c.steps,code,x,y);
+        let mut next = np_goal::duplicate(&parted);
+        if code == SPLIT { push(&mut next,x); }
+        let now = done|flag(code);
+        let mut all = true;
+        for j in 0usize..n {
+            if !all { continue; }
+            let p = ob_induction::goal_at(&parts,j);
+            all = solve(&mut s,&r,&p,depth+1,&next,now,&mut c,&mut t);
+        }
+        if all { return true; }
+        shorten(&mut c.steps,before);
+        shorten(&mut c.weights,weights);
+        shorten(&mut c.ends,ends);
+    }
+    false
+}
+
+// The variable whose length a term is, or 0.
+fn measured(t: &Terms, a: u64) -> u64 {
+    if applies(&t,a,1) != F_LEN { return 0; }
+    let x = arg(&t,a,1);
+    if kind(&t,x) == VAR { x } else { 0 }
+}
+
+// The disjunction that guards the assignment of a returned list whose length
+// the claim is about, or OPEN.
+const OPEN: usize = 18446744073709551615;
+fn outer(g: &Goal, t: &Terms) -> usize {
+    if !is_op(&t,g.claim,EQ) { return OPEN; }
+    let mut x = measured(&t,left(&t,g.claim));
+    if x == 0 { x = measured(&t,right(&t,g.claim)); }
+    if x == 0 { return OPEN; }
+    let mut guard = 0u64;
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        if guard != 0 || !is_op(&t,h,IMP) { continue; }
+        if is_op(&t,right(&t,h),EQ) && left(&t,right(&t,h)) == x { guard = left(&t,h); }
+    }
+    if guard == 0 { return OPEN; }
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        if is_op(&t,h,OR) && (left(&t,h) == guard || right(&t,h) == guard) { return if i < 65536 { i } else { OPEN }; }
+    }
+    OPEN
+}
+
+fn option_split(r: &Rules, g: &Goal, t: &Terms) -> usize uses alloc {
+    let places = np_tree::split_candidates(&r,&g,&t);
+    for i in 0usize..places.len() {
+        let at = places[i] as usize;
+        if kind(&t,g.binders[BIND*at+1]) == OPTION_C { return at; }
+    }
+    OPEN
+}
+
+// The length of a list after a join of control flow. The disjunction that
+// guards the returned version comes first. Each arm then shows the matches
+// of options in it, and bounds close them without a search.
+fn joined_lengths(r: &Rules, start: &Goal, c: &mut Certificate, t: &mut Terms) -> bool uses alloc {
+    let first = outer(&start,&t);
+    if first == OPEN { return false; }
+    let mut options = false;
+    for i in 0usize..start.binders.len()/BIND { if kind(&t,start.binders[BIND*i+1]) == OPTION_C { options = true; } }
+    if !options { return false; }
+    let mut all = ob_induction::new_goals();
+    ob_induction::add_goal(&mut all,&start);
+    let mut todo: Vec<u64> = vec_new();
+    let mut depths: Vec<u64> = vec_new();
+    push(&mut todo,0);
+    push(&mut depths,0);
+    while todo.len() > 0 {
+        let p = ob_induction::goal_at(&all,np_map::pop(&mut todo) as usize);
+        let depth = np_map::pop(&mut depths);
+        if c.steps.len()/STEP+todo.len() >= MAX_STEPS || depth > 8 { return false; }
+        let mut code = PREMISE;
+        let mut x = first;
+        if depth > 0 {
+            let mut why: Vec<u8> = vec_new();
+            if witness(&r,np_cert::BOUNDS,&p,false,&mut c,&mut why,&mut t) { act(&mut c.steps,BY,np_cert::BOUNDS,0); continue; }
+            code = SPLIT;
+            x = option_split(&r,&p,&t);
+            if x == OPEN { return false; }
+        }
+        act(&mut c.steps,code,x as u64,0);
+        let from = all.starts.len();
+        let mut work = copy_goal(&p);
+        if !np_tree::expand(&r,code,x as u64,0,&mut work,&mut all,&mut t) { return false; }
+        let made = all.starts.len()-from;
+        for i in 0usize..made { push(&mut todo,(from+made-1-i) as u64); push(&mut depths,depth+1); }
+    }
+    true
+}
+
+fn clear(c: &mut Certificate) { shorten(&mut c.steps,0); shorten(&mut c.weights,0); shorten(&mut c.ends,0); }
+
+pub fn produce(r: &Rules, goal: &Goal, c: &mut Certificate, t: &mut Terms) -> bool uses alloc {
+    let none: Vec<u64> = vec_new();
+    if goal.hyps.len() <= 256 && np_steps::joined_option(&goal,&t) != 0 {
+        let mut work = copy_goal(&goal);
+        let mut parts = ob_induction::new_goals();
+        if np_tree::expand(&r,GUARDS,0,0,&mut work,&mut parts,&mut t) && parts.starts.len() == 1 {
+            let start = ob_induction::goal_at(&parts,0);
+            let mut s = Search { cost: COST, copies: false, closed: false };
+            act(&mut c.steps,GUARDS,0,0);
+            if solve(&mut s,&r,&start,1,&none,0,&mut c,&mut t) { return true; }
+            clear(&mut c);
+        }
+    }
+    let mut start = copy_goal(&goal);
+    if !np_cases::normalize(&mut start,&mut t) { return false; }
+    for round in 0usize..2 {
+        let mut s = Search { cost: COST, copies: round == 1, closed: false };
+        if solve(&mut s,&r,&start,0,&none,0,&mut c,&mut t) { return true; }
+        clear(&mut c);
+        if !s.closed { break; }
+    }
+    if joined_lengths(&r,&start,&mut c,&mut t) { return true; }
+    clear(&mut c);
+    false
+}

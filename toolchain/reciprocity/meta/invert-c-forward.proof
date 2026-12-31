@@ -1,0 +1,57 @@
+; Build a successful instruction from the outcome of the selected
+; branch. The heap, budget and observation are shared throughout.
+(thm CxOkYes
+  (Pi test Prop yes CxCmd alt CxCmd h RwAddr b BiI ok CxEnd
+    (-> test (CxOk yes h b ok) (CxOk (CxIf test yes alt) h b ok)))
+  (fn test Prop yes CxCmd alt CxCmd h RwAddr b BiI ok CxEnd
+      true test run (CxOk yes h b ok)
+    (inl (And test (CxOk yes h b ok)) (And (Not test) (CxOk alt h b ok))
+      (pair test (CxOk yes h b ok) true run))))
+(thm CxOkNo
+  (Pi test Prop yes CxCmd alt CxCmd h RwAddr b BiI ok CxEnd
+    (-> (Not test) (CxOk alt h b ok) (CxOk (CxIf test yes alt) h b ok)))
+  (fn test Prop yes CxCmd alt CxCmd h RwAddr b BiI ok CxEnd
+      false (Not test) run (CxOk alt h b ok)
+    (inr (And test (CxOk yes h b ok)) (And (Not test) (CxOk alt h b ok))
+      (pair (Not test) (CxOk alt h b ok) false run))))
+(thm CxOkGet
+  (Pi ptr PdUnary len BiI i BiI use (-> MsWord CxCmd) h RwAddr b BiI ok CxEnd
+    (-> (BiLt i len) (CxOk (use (h (ptr i))) h b ok)
+        (CxOk (CxGet ptr len i use) h b ok)))
+  (fn ptr PdUnary len BiI i BiI use (-> MsWord CxCmd) h RwAddr b BiI ok CxEnd
+    (CxOkYes (BiLt i len) (fn mem RwAddr (use (mem (ptr i)) mem)) CxTrap h b ok)))
+(thm CxOkCalc
+  (Pi op CxArith x BiI y BiI z BiI k (-> BiI CxCmd) h RwAddr b BiI ok CxEnd
+    (-> (op x y z) (CxOk (k z) h b ok) (CxOk (CxCalc op x y k) h b ok)))
+  (fn op CxArith x BiI y BiI z BiI k (-> BiI CxCmd) h RwAddr b BiI ok CxEnd
+      fact (op x y z) run (CxOk (k z) h b ok)
+      p Prop give (Pi a BiI (-> (op x y a) (CxOk (k a) h b ok) p))
+    (give z fact run)))
+
+; Addition checks x against the actual difference max - y.
+(thm CxOkAdd
+  (Pi max BiI x BiI y BiI room BiI z BiI k (-> BiI CxCmd) h RwAddr b BiI ok CxEnd
+    (-> (BiLe y max) (CxDiff max y room) (BiLe x room) (PdPlus x y z)
+        (CxOk (k z) h b ok) (CxOk (CxAdd max x y k) h b ok)))
+  (fn max BiI x BiI y BiI room BiI z BiI k (-> BiI CxCmd) h RwAddr b BiI ok CxEnd
+      bound (BiLe y max) diff (CxDiff max y room) fits (BiLe x room) sum (PdPlus x y z)
+      run (CxOk (k z) h b ok)
+    (let add (CxCalc PdPlus x y k)
+    (let test (fn r BiI (CxCheck (BiLe x r) add))
+      (CxOkYes (BiLe y max) (CxCalc CxDiff max y test) CxTrap h b ok bound
+        (CxOkCalc CxDiff max y room test h b ok diff
+          (CxOkYes (BiLe x room) add CxTrap h b ok fits
+            (CxOkCalc PdPlus x y z k h b ok sum run))))))))
+
+; The addition witness for subtraction identifies its result. Both
+; numeric guards still have to hold before the instruction may run.
+(thm CxOkSub
+  (Pi max BiI x BiI y BiI z BiI k (-> BiI CxCmd) h RwAddr b BiI ok CxEnd
+    (-> (BiLe x max) (BiLe y x) (PdPlus z y x)
+        (CxOk (k z) h b ok) (CxOk (CxSub max x y k) h b ok)))
+  (fn max BiI x BiI y BiI z BiI k (-> BiI CxCmd) h RwAddr b BiI ok CxEnd
+      bound (BiLe x max) fits (BiLe y x) sum (PdPlus z y x) run (CxOk (k z) h b ok)
+    (let sub (CxCalc CxDiff x y k)
+      (CxOkYes (BiLe x max) (CxCheck (BiLe y x) sub) CxTrap h b ok bound
+        (CxOkYes (BiLe y x) sub CxTrap h b ok fits
+          (CxOkCalc CxDiff x y z k h b ok (CxSubtractBack x y z sum) run))))))

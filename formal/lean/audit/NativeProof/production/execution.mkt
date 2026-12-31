@@ -1,0 +1,1036 @@
+// Runs of the production interpreter on Core supplied by the audit, with all
+// contract checks on.
+//   execution compare CORE        main::compare for seven pairs of i32
+//   execution countdown CORE      main::countdown for five u32
+//   execution demo CORE           the entry point of the store, with none and
+//                                 with each of the first 28 allocations
+//                                 refused, as one JSON object
+//   execution wide CORE           15 store operations with every refusal,
+//                                 against the list model below
+//   execution retries CORE        83 store calls, each denied allocation first
+//   execution retries CORE --clean the 23 calls without a denial
+//   execution table CORE          35 calls of the table operations
+// The first two print one line for each run: the arguments, the number of
+// checks that held and that failed, and the identities of the failed ones.
+// Their expected lines are computed in ../execution/src/events.mkt. `retries`
+// and `table` print one JSON array of the state after every call, which
+// ../retry_ledger and ../table_replay compare with the C program. A call that
+// ends in another way than its row states is an error of the observation.
+use core_ids::FUNC_PARAMS;
+use core_ids::INTTY_U64;
+use core_ids::INTTY_U8;
+use core_ids::PARAM_MODE;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PROGRAM_ENTRY;
+use core_ids::PROGRAM_FNS;
+use core_types::put;
+use image::Image;
+use int_heap::Heap;
+use int_heap::V;
+use int_heap::ARRAY;
+use int_heap::BOXED;
+use int_heap::NONE;
+use int_heap::SOME;
+use int_heap::STRUCT;
+use int_heap::UNIT;
+use int_heap::VARIANT;
+use int_heap::VECTOR;
+use int_state::Exec;
+use std::file_args::path_argument;
+
+const NOTHING: V = V { t: 0, d: 0 };
+// Type ids of the linked store.
+const NODE: u64 = 0;
+const STORE: u64 = 2;
+const TABLE: u64 = 4;
+const STRING: u64 = 5;
+const ENTRY: u64 = 6;
+const REFUSED: u64 = 7;
+const INSERTED: u64 = 8;
+const PUT_REPLY: u64 = 9;
+const REPLY: u64 = 10;
+
+const PUT: u64 = 0;
+const DELETE: u64 = 1;
+const UNDO: u64 = 2;
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a, &b) == 0 }
+
+fn load(path: &[u8]) -> Option<Image> uses alloc, fs {
+    let input = match std::file_snapshot::read(&path, 268435456) { Ok(data) => data, Err(_) => { return None; }, };
+    let s = image::schema()?;
+    let ty = wire::named(&s, b"Program")?;
+    let p = image::decode(&s, ty, &input)?;
+    // The bytes must be the canonical form of the program that runs. The
+    // compiler ends it with a line feed.
+    let again = image::encode(&s, ty, &p, p.root)?;
+    let mut n = input.len();
+    if n > 0 && input[n - 1] == 10 { n -= 1; }
+    if !is(&again, &input[0..n]) { return None; }
+    Some(p)
+}
+
+fn function(p: &Image, wanted: &[u8]) -> Option<u64> uses alloc {
+    let fns = image::get(&p, p.root, PROGRAM_FNS);
+    for i in 0usize..image::len(&p, fns) {
+        let mut name: Vec<u8> = vec_new();
+        int_state::item_name(&p, image::item(&p, fns, i), &mut name);
+        if is(&name, &wanted) { return Some(i as u64); }
+    }
+    None
+}
+
+// ---- Scalar runs ---------------------------------------------------------
+
+// Run a function that returns unit. A fault, an undecided or ill-defined
+// check and a lost record are errors of the observation.
+fn observe(x: &mut Exec, p: &Image, fid: u64, args: &[u64], numbers: &[u8]) -> Option<()> uses alloc, io {
+    int_state::reset(&mut x);
+    let ghosts: Vec<u64> = vec_new();
+    let mut message: Vec<u8> = vec_new();
+    let frame = int_run::prepare(&mut x, &p, fid, &args, &ghosts, &mut message);
+    if frame == 0 { eprint_bytes(&message); return None; }
+    let returned = int_run::call(&mut x, &p, frame, true);
+    if !returned || x.returned.t != UNIT || x.unknown + x.ill_defined + x.dropped != 0 || x.domain.len() != 0 ||
+        x.violations.len() != int_state::RECORD * (x.failed as usize) { return None; }
+    let mut line: Vec<u8> = vec_new();
+    put(&mut line, b"[");
+    put(&mut line, &numbers);
+    int_heap::put_word(&mut line, x.held);
+    put(&mut line, b",");
+    int_heap::put_word(&mut line, x.failed);
+    put(&mut line, b",[");
+    let mut k = 0usize;
+    while k < x.violations.len() {
+        if k > 0 { put(&mut line, b","); }
+        let mut id: Vec<u8> = vec_new();
+        int_run::put_check(&p, &x.violations[k..k + int_state::RECORD], &mut id);
+        int_report::put_string(&mut line, &id);
+        k += int_state::RECORD;
+    }
+    put(&mut line, b"]]\n");
+    print_bytes(&line);
+    Some(())
+}
+
+fn compare(x: &mut Exec, p: &Image) -> Option<()> uses alloc, io {
+    let fid = function(&p, b"main::compare")?;
+    let min = -2147483648i64;
+    let max = 2147483647i64;
+    let xs = [-1i64, 7i64, 9i64, min, max, min, max];
+    let ys = [7i64, 7i64, 2i64, max, min, min, max];
+    for i in 0usize..7 {
+        let a = int_heap::integer(&mut x.h, core_ids::INTTY_I32, xs[i] as i128);
+        let b = int_heap::integer(&mut x.h, core_ids::INTTY_I32, ys[i] as i128);
+        let mut numbers: Vec<u8> = vec_new();
+        int_heap::put_int(&mut x.h, a, &mut numbers);
+        put(&mut numbers, b",");
+        int_heap::put_int(&mut x.h, b, &mut numbers);
+        put(&mut numbers, b",");
+        let args = [a.t, a.d, b.t, b.d];
+        observe(&mut x, &p, fid, &args, &numbers)?;
+    }
+    Some(())
+}
+
+fn countdown(x: &mut Exec, p: &Image) -> Option<()> uses alloc, io {
+    let fid = function(&p, b"main::countdown")?;
+    let starts = [0u64, 1u64, 2u64, 17u64, 128u64];
+    for i in 0usize..5 {
+        let mut numbers: Vec<u8> = vec_new();
+        int_heap::put_word(&mut numbers, starts[i]);
+        put(&mut numbers, b",");
+        let n = int_heap::number(core_ids::INTTY_U32, starts[i]);
+        let args = [n.t, n.d];
+        observe(&mut x, &p, fid, &args, &numbers)?;
+    }
+    Some(())
+}
+
+// ---- The demonstration of the store -----------------------------------------
+
+fn put_bytes(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    put(&mut out, b"[");
+    for i in 0usize..data.len() {
+        if i > 0 { put(&mut out, b","); }
+        int_heap::put_word(&mut out, data[i] as u64);
+    }
+    put(&mut out, b"]");
+}
+
+// Run the entry point without a refused allocation and with each of the
+// first 28 refused. No check may fail or stay undecided.
+fn demo(x: &mut Exec, p: &Image) -> Option<()> uses alloc, io {
+    let entry = image::get(&p, p.root, PROGRAM_ENTRY);
+    if entry == 0 { return None; }
+    let schema = image::schema()?;
+    let ty = wire::named(&schema, b"Program")?;
+    let core = image::encode(&schema, ty, &p, p.root)?;
+    let digest = cert_digest::of(b"core", &core);
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, b"{\"core\":\"");
+    put(&mut out, &digest);
+    put(&mut out, b"\",\"runs\":[");
+    for fault in 0u64..29 {
+        x.alloc_mode = int_state::NEVER_FAILS;
+        if fault > 0 {
+            x.alloc_mode = int_state::FAILS_AT;
+            x.alloc_number = fault - 1;
+        }
+        int_state::reset(&mut x);
+        let frame = int_state::new_frame(&mut x, &p, entry - 1);
+        let returned = int_run::call(&mut x, &p, frame, false);
+        let good = int_run::contracts_ok(&x);
+        if !returned || !good || x.unknown + x.dropped != 0 || x.conformance.len() != 0 { return failed(fault as usize, b"unexpected run"); }
+        if fault > 0 { put(&mut out, b","); }
+        put(&mut out, b"{\"allocations\":");
+        int_heap::put_word(&mut out, x.allocations);
+        put(&mut out, b",\"fail_at\":");
+        if fault == 0 { put(&mut out, b"null"); } else { int_heap::put_word(&mut out, fault); }
+        put(&mut out, b",\"status\":");
+        let status = int_run::exit_status(&x);
+        int_heap::put_word(&mut out, status);
+        put(&mut out, b",\"stderr\":");
+        put_bytes(&mut out, &x.err);
+        put(&mut out, b",\"stdout\":");
+        put_bytes(&mut out, &x.out);
+        put(&mut out, b"}");
+    }
+    put(&mut out, b"]}");
+    print_bytes(&out);
+    Some(())
+}
+
+// ---- Values --------------------------------------------------------------
+
+fn extra(h: &Heap, v: V) -> u64 { h.cells[(v.d as usize) + int_heap::EXTRA] }
+
+fn push(list: &mut Vec<u64>, v: V) uses alloc {
+    let room = vec_try_reserve(&mut list, 2);
+    assert room;
+    vec_push(&mut list, v.t);
+    vec_push(&mut list, v.d);
+}
+
+// Whether two values are the same in every part, capacities and machine
+// types included.
+fn equal(h: &Heap, first: V, second: V) -> bool uses alloc {
+    let flags = int_state::LENT | int_heap::GHOST;
+    let mut left: Vec<u64> = vec_new();
+    let mut right: Vec<u64> = vec_new();
+    push(&mut left, first);
+    push(&mut right, second);
+    let mut done = 0usize;
+    while done < left.len() {
+        let a = V { t: left[done] & !flags, d: left[done + 1] };
+        let b = V { t: right[done] & !flags, d: right[done + 1] };
+        done += 2;
+        if a.t != b.t { return false; }
+        if !int_heap::is_block(a) {
+            if a.d != b.d { return false; }
+            continue;
+        }
+        let k = int_heap::kind(a);
+        if k != ARRAY && k != VECTOR && k != STRUCT && k != VARIANT && k != SOME && k != BOXED { return false; }
+        if (k == VECTOR || k == VARIANT) && extra(&h, a) != extra(&h, b) { return false; }
+        let n = int_heap::len(&h, a.d);
+        if n != int_heap::len(&h, b.d) { return false; }
+        for i in 0usize..n {
+            push(&mut left, int_heap::at(&h, a.d, i));
+            push(&mut right, int_heap::at(&h, b.d, i));
+        }
+    }
+    true
+}
+
+// A value of the parts, whose references pass to it.
+fn made(h: &mut Heap, t: u64, parts: &[u64]) -> V uses alloc {
+    let n = parts.len() / 2;
+    let d = int_heap::block(&mut h, 2 * n, n as u64);
+    for i in 0usize..n { int_heap::set(&mut h, d, i, V { t: parts[2 * i], d: parts[2 * i + 1] }); }
+    V { t: t, d: d }
+}
+
+fn record(h: &mut Heap, id: u64, parts: &[u64]) -> V uses alloc { made(&mut h, STRUCT | (id << 32), &parts) }
+
+fn byte_values(h: &mut Heap, kind: u64, data: &[u8], capacity: u64) -> V uses alloc {
+    let d = int_heap::block(&mut h, 2 * data.len(), data.len() as u64);
+    for i in 0usize..data.len() { int_heap::set(&mut h, d, i, int_heap::number(INTTY_U8, data[i] as u64)); }
+    h.cells[(d as usize) + int_heap::EXTRA] = capacity;
+    V { t: kind, d: d }
+}
+
+fn array(h: &mut Heap, data: &[u8]) -> V uses alloc { byte_values(&mut h, ARRAY, &data, 0) }
+fn vector(h: &mut Heap, data: &[u8]) -> V uses alloc { byte_values(&mut h, VECTOR, &data, data.len() as u64) }
+
+fn string(h: &mut Heap, data: &[u8]) -> V uses alloc {
+    let bytes = vector(&mut h, &data);
+    let parts = [bytes.t, bytes.d];
+    record(&mut h, STRING, &parts)
+}
+
+fn power_of_two(n: usize) -> u64 {
+    let mut p = 1usize;
+    while p < n { p = 2 * p; }
+    p as u64
+}
+
+// Byte-at-a-time construction grows in powers of two. Cloning a whole slice
+// in one operation reserves its exact length instead.
+fn grown(n: usize) -> u64 { if n == 0 { 0u64 } else { power_of_two(n) } }
+
+// ---- Calls of the linked store ---------------------------------------------
+
+struct Call { good: bool, returned: V, next: V, allocations: u64 }
+
+// Call a function whose only &mut parameter is the first. `fault` is the
+// one-based allocation to deny, or 0. The results stay the caller's. No
+// contract may fail or stay undecided and nothing may be printed.
+fn call(x: &mut Exec, p: &Image, name: &[u8], args: &[u64], fault: u64) -> Call uses alloc, io {
+    let mut out = Call { good: false, returned: NOTHING, next: NOTHING, allocations: 0 };
+    let fid = match function(&p, &name) { Some(f) => f, None => { return out; }, };
+    let params = image::get(&p, image::item(&p, image::get(&p, p.root, PROGRAM_FNS), fid as usize), FUNC_PARAMS);
+    for k in 0usize..image::len(&p, params) {
+        let edited = image::get(&p, image::item(&p, params, k), PARAM_MODE) == PARAMMODE_REFMUT;
+        if edited != (k == 0) { return out; }
+    }
+    int_state::reset(&mut x);
+    x.alloc_mode = if fault == 0 { int_state::NEVER_FAILS } else { int_state::FAILS_AT };
+    x.alloc_number = if fault == 0 { 0u64 } else { fault - 1 };
+    let ghosts: Vec<u64> = vec_new();
+    let mut message: Vec<u8> = vec_new();
+    let frame = int_run::prepare(&mut x, &p, fid, &args, &ghosts, &mut message);
+    if frame == 0 { eprint_bytes(&message); return out; }
+    let returned = int_run::call(&mut x, &p, frame, true);
+    let clean = returned && int_run::contracts_ok(&x) && x.undecided.len() == 0 && x.unknown == 0 && x.unexplored == 0 &&
+        x.held > 0 && x.conformance.len() == 0 && x.dropped == 0 && x.out.len() == 0 && x.err.len() == 0;
+    if !clean { return out; }
+    out.returned = x.returned;
+    int_heap::retain(&mut x.h, out.returned);
+    if image::len(&p, params) > 0 {
+        out.next = int_run::referent(&x, &p, 0);
+        int_heap::retain(&mut x.h, out.next);
+    }
+    out.allocations = x.allocations;
+    out.good = true;
+    out
+}
+
+fn failed(step: usize, what: &[u8]) -> Option<()> uses alloc, io {
+    let mut line: Vec<u8> = vec_new();
+    put(&mut line, &what);
+    put(&mut line, b" at step ");
+    int_heap::put_word(&mut line, step as u64);
+    put(&mut line, b"\n");
+    eprint_bytes(&line);
+    None
+}
+
+// Whether a reply is variant `tag` of the enum with one field.
+fn replies(h: &mut Heap, reply: V, id: u64, tag: u64, field: V) -> bool uses alloc {
+    if reply.t != (VARIANT | (id << 32)) || extra(&h, reply) != tag || int_heap::len(&h, reply.d) != 1 { return false; }
+    equal(&h, int_heap::at(&h, reply.d, 0), field)
+}
+
+fn refusal(h: &mut Heap) -> V uses alloc { let none: Vec<u64> = vec_new(); record(&mut h, REFUSED, &none) }
+
+// ---- The list model ----------------------------------------------------------
+
+// All five keys collide in chain 1. The last column counts the allocations
+// on success, including history nodes and table growth. A value is its
+// middle byte, between 0 and 255, or 0 for the empty one.
+const WIDE: [u64; 60] = [
+    0, 97, 65, 7,
+    0, 101, 69, 7,
+    0, 105, 73, 7,
+    0, 109, 0, 3,
+    0, 113, 81, 7,
+    0, 101, 66, 7,
+    1, 101, 0, 3,
+    2, 0, 0, 4,
+    2, 0, 0, 4,
+    2, 0, 0, 1,
+    2, 0, 0, 1,
+    2, 0, 0, 1,
+    2, 0, 0, 1,
+    2, 0, 0, 1,
+    2, 0, 0, 0];
+
+const ABSENT: u64 = 256;
+
+struct Model {
+    keys: Vec<u64>,
+    values: Vec<u64>,
+    capacity: u64,
+    // Key, earlier value or ABSENT, and the capacity of its storage.
+    history: Vec<u64>,
+}
+
+fn spelled(value: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if value == 0 { return out; }
+    let bytes = [0u8, value as u8, 255u8];
+    put(&mut out, &bytes);
+    out
+}
+
+fn one(list: &mut Vec<u64>, n: u64) uses alloc {
+    let room = vec_try_reserve(&mut list, 1);
+    assert room;
+    vec_push(&mut list, n);
+}
+
+fn assign(m: &mut Model, key: u64, value: u64) -> u64 uses alloc {
+    assert key % 4 == 1;
+    let n = m.keys.len();
+    let mut i = 0usize;
+    while i < n && m.keys[i] != key { i += 1; }
+    if i < n {
+        let before = m.values[i];
+        if value != ABSENT { m.values[i] = value; return before; }
+        let gone = vec_remove(&mut m.keys, i);
+        let lost = vec_remove(&mut m.values, i);
+        return before;
+    }
+    if value != ABSENT {
+        one(&mut m.keys, key);
+        one(&mut m.values, value);
+        let wanted = power_of_two(n + 1);
+        if wanted > m.capacity { m.capacity = wanted; }
+    }
+    ABSENT
+}
+
+fn length_of(value: u64) -> usize { if value == 0 { 0 } else { 3 } }
+
+// The payload of a successful reply.
+fn apply(m: &mut Model, op: u64, key: u64, value: u64) -> V uses alloc {
+    if op == UNDO {
+        let n = m.history.len();
+        if n == 0 { return int_heap::boolean(false); }
+        let k = m.history[n - 3];
+        let earlier = m.history[n - 2];
+        let a = vec_remove(&mut m.history, n - 1);
+        let b = vec_remove(&mut m.history, n - 2);
+        let c = vec_remove(&mut m.history, n - 3);
+        let replaced = assign(&mut m, k, earlier);
+        return int_heap::boolean(true);
+    }
+    let earlier = assign(&mut m, key, if op == PUT { value } else { ABSENT });
+    one(&mut m.history, key);
+    one(&mut m.history, earlier);
+    if earlier == ABSENT { one(&mut m.history, 0); }
+    // A put clones the earlier value, a delete keeps its storage.
+    else if op == PUT { one(&mut m.history, length_of(earlier) as u64); }
+    else { one(&mut m.history, grown(length_of(earlier))); }
+    if op == PUT { int_heap::plain(UNIT) } else { int_heap::boolean(earlier != ABSENT) }
+}
+
+// The store that the model stands for, with the base ids of refined types.
+fn value_of(h: &mut Heap, m: &Model) -> V uses alloc {
+    let mut entries: Vec<u64> = vec_new();
+    for i in 0usize..m.keys.len() {
+        let name = [m.keys[i] as u8];
+        let key = string(&mut h, &name);
+        let bytes = spelled(m.values[i]);
+        let data = byte_values(&mut h, VECTOR, &bytes, grown(bytes.len()));
+        let parts = [key.t, key.d, data.t, data.d];
+        push(&mut entries, record(&mut h, ENTRY, &parts));
+    }
+    let chain = made(&mut h, VECTOR, &entries);
+    h.cells[(chain.d as usize) + int_heap::EXTRA] = m.capacity;
+    let mut buckets: Vec<u64> = vec_new();
+    for i in 0usize..4 {
+        if i == 1 { push(&mut buckets, chain); } else { push(&mut buckets, int_heap::plain(VECTOR)); }
+    }
+    let list = made(&mut h, ARRAY, &buckets);
+    let table_parts = [list.t, list.d];
+    let table = record(&mut h, TABLE, &table_parts);
+    let mut tail = int_heap::plain(NONE);
+    for depth in 0usize..m.history.len() / 3 {
+        let name = [m.history[3 * depth] as u8];
+        let key = string(&mut h, &name);
+        let mut saved = int_heap::plain(NONE);
+        let earlier = m.history[3 * depth + 1];
+        if earlier != ABSENT {
+            let bytes = spelled(earlier);
+            let data = byte_values(&mut h, VECTOR, &bytes, m.history[3 * depth + 2]);
+            saved = int_heap::wrap_one(&mut h, SOME, data);
+        }
+        let index = int_heap::number(INTTY_U64, depth as u64);
+        let parts = [key.t, key.d, saved.t, saved.d, tail.t, tail.d, index.t, index.d];
+        let node = record(&mut h, NODE, &parts);
+        let boxed = int_heap::wrap_one(&mut h, BOXED, node);
+        tail = int_heap::wrap_one(&mut h, SOME, boxed);
+    }
+    let parts = [table.t, table.d, tail.t, tail.d];
+    record(&mut h, STORE, &parts)
+}
+
+fn agrees(h: &mut Heap, m: &Model, state: V) -> bool uses alloc {
+    let expected = value_of(&mut h, &m);
+    let good = equal(&h, state, expected);
+    int_heap::release(&mut h, expected);
+    good
+}
+
+fn wide(x: &mut Exec, p: &Image) -> Option<()> uses alloc, io {
+    let mut m = Model { keys: vec_new(), values: vec_new(), capacity: 0, history: vec_new() };
+    let none: Vec<u64> = vec_new();
+    let first = create(&mut x, &p, b"kvstore::new")?;
+    let mut state = first;
+    let empty = agrees(&mut x.h, &m, state);
+    if !empty { eprint_bytes(b"unexpected new store\n"); return None; }
+    let mut refusals = 0u64;
+    for step in 0usize..15 {
+        let op = WIDE[4 * step];
+        let key = WIDE[4 * step + 1];
+        let value = WIDE[4 * step + 2];
+        let count = WIDE[4 * step + 3];
+        let name = [key as u8];
+        let bytes = spelled(value);
+        let id = if op == PUT { PUT_REPLY } else { REPLY };
+        for attempt in 1u64..count + 1 {
+            let r = store_call(&mut x, &p, op, state, &name, &bytes, attempt);
+            if !r.good || r.allocations != attempt { return failed(step, b"unexpected refused call"); }
+            let error = refusal(&mut x.h);
+            let refused = replies(&mut x.h, r.returned, id, 1, error);
+            int_heap::release(&mut x.h, error);
+            if !refused { return failed(step, b"unexpected reply to a denied allocation"); }
+            if !equal(&x.h, r.next, state) { return failed(step, b"a refusal changed the store"); }
+            int_heap::release(&mut x.h, r.returned);
+            int_heap::release(&mut x.h, state);
+            state = r.next;
+            refusals += 1;
+        }
+        let r = store_call(&mut x, &p, op, state, &name, &bytes, 0);
+        if !r.good || r.allocations != count { return failed(step, b"unexpected call"); }
+        let payload = apply(&mut m, op, key, value);
+        let right = replies(&mut x.h, r.returned, id, 0, payload);
+        if !right { return failed(step, b"unexpected reply"); }
+        let reached = agrees(&mut x.h, &m, r.next);
+        if !reached { return failed(step, b"unexpected store state"); }
+        int_heap::release(&mut x.h, r.returned);
+        int_heap::release(&mut x.h, state);
+        state = r.next;
+    }
+    if refusals != 54 { eprint_bytes(b"unexpected number of refusals\n"); return None; }
+    print_bytes(b"Core matched all 15 store operations and 54 refusal states, including capacities and undo history.\n");
+    Some(())
+}
+
+fn create(x: &mut Exec, p: &Image, name: &[u8]) -> Option<V> uses alloc, io {
+    let none: Vec<u64> = vec_new();
+    let r = call(&mut x, &p, &name, &none, 0);
+    if !r.good || r.allocations != 0 { eprint_bytes(b"the constructor did not return\n"); return None; }
+    Some(r.returned)
+}
+
+// Call put, delete or undo on a store with byte-slice arguments.
+fn store_call(x: &mut Exec, p: &Image, op: u64, state: V, key: &[u8], value: &[u8], fault: u64) -> Call uses alloc, io {
+    let mut args: Vec<u64> = vec_new();
+    push(&mut args, state);
+    if op != UNDO { push(&mut args, array(&mut x.h, &key)); }
+    if op == PUT { push(&mut args, array(&mut x.h, &value)); }
+    let mut r = Call { good: false, returned: NOTHING, next: NOTHING, allocations: 0 };
+    if op == PUT { r = call(&mut x, &p, b"kvstore::put", &args, fault); }
+    else if op == DELETE { r = call(&mut x, &p, b"kvstore::delete", &args, fault); }
+    else { r = call(&mut x, &p, b"kvstore::undo", &args, fault); }
+    let mut k = 2usize;
+    while k < args.len() { int_heap::release(&mut x.h, V { t: args[k], d: args[k + 1] }); k += 2; }
+    r
+}
+
+// ---- Snapshots -----------------------------------------------------------------
+
+fn fields(h: &Heap, v: V, id: u64, n: usize) -> bool { v.t == (STRUCT | (id << 32)) && int_heap::len(&h, v.d) == n }
+
+fn put_list(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    put(&mut out, b"[");
+    for i in 0usize..data.len() {
+        if i > 0 { put(&mut out, b","); }
+        int_heap::put_word(&mut out, data[i] as u64);
+    }
+    put(&mut out, b"]");
+}
+
+// Print the bytes of a vector whose capacity must be as given: exact for a
+// bulk clone, otherwise that of growth by doubling.
+fn put_payload(h: &Heap, v: V, bulk: bool, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    if v.t != VECTOR { return None; }
+    let n = int_heap::len(&h, v.d);
+    if extra(&h, v) != (if bulk { n as u64 } else { grown(n) }) { return None; }
+    let byte_type = int_heap::number(INTTY_U8, 0);
+    put(&mut out, b"[");
+    for i in 0usize..n {
+        let b = int_heap::at(&h, v.d, i);
+        if b.t != byte_type.t || b.d > 255 { return None; }
+        if i > 0 { put(&mut out, b","); }
+        int_heap::put_word(&mut out, b.d);
+    }
+    put(&mut out, b"]");
+    Some(())
+}
+
+fn put_key(h: &Heap, v: V, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    if !fields(&h, v, STRING, 1) { return None; }
+    put_payload(&h, int_heap::at(&h, v.d, 0), true, &mut out)
+}
+
+// The members "buckets" and "capacity" of a table. The values of a store
+// grow byte by byte, those of the table operations are given whole.
+fn put_table(h: &Heap, table: V, bulk: bool, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    if !fields(&h, table, TABLE, 1) { return None; }
+    let chains = int_heap::at(&h, table.d, 0);
+    if chains.t != ARRAY || int_heap::len(&h, chains.d) != 4 { return None; }
+    let mut capacity: Vec<u8> = vec_new();
+    put(&mut out, b"\"buckets\":[");
+    for i in 0usize..4 {
+        let chain = int_heap::at(&h, chains.d, i);
+        if chain.t != VECTOR { return None; }
+        let n = int_heap::len(&h, chain.d);
+        if n as u64 > extra(&h, chain) { return None; }
+        if i > 0 { put(&mut capacity, b","); put(&mut out, b","); }
+        int_heap::put_word(&mut capacity, extra(&h, chain));
+        put(&mut out, b"[");
+        for j in 0usize..n {
+            let entry = int_heap::at(&h, chain.d, j);
+            if !fields(&h, entry, ENTRY, 2) { return None; }
+            if j > 0 { put(&mut out, b",["); } else { put(&mut out, b"["); }
+            put_key(&h, int_heap::at(&h, entry.d, 0), &mut out)?;
+            put(&mut out, b",");
+            put_payload(&h, int_heap::at(&h, entry.d, 1), bulk, &mut out)?;
+            put(&mut out, b"]");
+        }
+        put(&mut out, b"]");
+    }
+    put(&mut out, b"],\"capacity\":[");
+    put(&mut out, &capacity);
+    put(&mut out, b"]");
+    Some(())
+}
+
+// The history of a store, newest first. The operations that are still to be
+// undone only tell the two storage conventions of a saved value apart: a put
+// clones it, a delete keeps the removed vector.
+fn put_history(h: &Heap, undo: V, ops: &[u64], out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let mut head = undo;
+    let mut depth = ops.len();
+    let index_type = int_heap::number(INTTY_U64, 0);
+    put(&mut out, b",\"history\":[");
+    while depth > 0 {
+        depth -= 1;
+        if head.t != SOME { return None; }
+        let boxed = int_heap::at(&h, head.d, 0);
+        if boxed.t != BOXED { return None; }
+        let node = int_heap::at(&h, boxed.d, 0);
+        if !fields(&h, node, NODE, 4) { return None; }
+        let index = int_heap::at(&h, node.d, 3);
+        if index.t != index_type.t || index.d != depth as u64 { return None; }
+        if depth + 1 < ops.len() { put(&mut out, b",["); } else { put(&mut out, b"["); }
+        put_key(&h, int_heap::at(&h, node.d, 0), &mut out)?;
+        put(&mut out, b",");
+        let saved = int_heap::at(&h, node.d, 1);
+        if saved.t == NONE { put(&mut out, b"null"); }
+        else {
+            if saved.t != SOME { return None; }
+            put_payload(&h, int_heap::at(&h, saved.d, 0), ops[depth] == PUT, &mut out)?;
+        }
+        put(&mut out, b",");
+        int_heap::put_word(&mut out, index.d);
+        put(&mut out, b"]");
+        head = int_heap::at(&h, node.d, 2);
+    }
+    if head.t != NONE { return None; }
+    put(&mut out, b"]");
+    Some(())
+}
+
+fn is_snapshot(h: &Heap, state: V, ops: &[u64], expected: &[u8]) -> bool uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    match put_store(&h, state, &ops, &mut out) { Some(_) => is(&out, &expected), None => false, }
+}
+
+fn put_store(h: &Heap, state: V, ops: &[u64], out: &mut Vec<u8>) -> Option<()> uses alloc {
+    if !fields(&h, state, STORE, 2) { return None; }
+    put_table(&h, int_heap::at(&h, state.d, 0), false, &mut out)?;
+    put_history(&h, int_heap::at(&h, state.d, 1), &ops, &mut out)
+}
+
+// ---- Retries -----------------------------------------------------------------
+
+// The empty key uses bucket 0. The keys a, e and a\0d collide in bucket 1,
+// the two-byte UTF-8 key and c use 2 and 3.
+fn words(i: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if i == 1 { put(&mut out, b"a"); }
+    if i == 2 { put(&mut out, b"e"); }
+    if i == 3 { put(&mut out, b"a\0d"); }
+    if i == 4 { put(&mut out, b"\xc3\xa9"); }
+    if i == 5 { put(&mut out, b"c"); }
+    if i == 6 { put(&mut out, b"m"); }
+    if i == 7 { put(&mut out, b"i"); }
+    if i == 8 { put(&mut out, b"q"); }
+    if i == 10 { put(&mut out, b"\x00\x80\xff"); }
+    if i == 11 { put(&mut out, b"abcde"); }
+    if i == 12 { put(&mut out, b"B"); }
+    if i == 13 { put(&mut out, b"CC"); }
+    if i == 14 { put(&mut out, b"x"); }
+    if i == 20 { put(&mut out, b"ok"); }
+    if i == 21 { put(&mut out, b"\x00\xff"); }
+    if i == 22 { put(&mut out, b"A"); }
+    if i == 23 { put(&mut out, b"xyz"); }
+    if i == 24 { put(&mut out, b"M"); }
+    if i == 25 { put(&mut out, b"Q"); }
+    if i == 26 { put(&mut out, b"E"); }
+    if i == 27 { put(&mut out, b"\xff"); }
+    if i == 28 { put(&mut out, b"last"); }
+    if i == 29 { put(&mut out, b"again"); }
+    out
+}
+
+// Operation, key, value and the number of allocations of the successful
+// call. Every one is denied in turn before the operation is granted.
+const RETRIES: [u64; 92] = [
+    0, 0, 0, 2,
+    1, 0, 0, 1,
+    2, 0, 0, 0,
+    0, 1, 10, 7,
+    0, 2, 0, 4,
+    0, 3, 11, 8,
+    0, 4, 12, 5,
+    0, 5, 13, 6,
+    0, 2, 14, 4,
+    0, 1, 0, 4,
+    1, 2, 0, 3,
+    1, 6, 0, 3,
+    2, 0, 0, 1, // A missing delete still recorded a node.
+    2, 0, 0, 2, // Restoring e appends after a\0d.
+    2, 0, 0, 4, // Rebuild the earlier three-byte value of a.
+    2, 0, 0, 1, // Restore a present but empty value.
+    2, 0, 0, 1,
+    2, 0, 0, 1,
+    2, 0, 0, 1,
+    2, 0, 0, 1,
+    2, 0, 0, 1,
+    2, 0, 0, 0, // Remove the empty key.
+    2, 0, 0, 0]; // Empty history.
+
+// The newest node of a store, or NOTHING.
+fn newest(h: &Heap, state: V) -> V {
+    if !fields(&h, state, STORE, 2) { return NOTHING; }
+    let head = int_heap::at(&h, state.d, 1);
+    if head.t != SOME { return NOTHING; }
+    let boxed = int_heap::at(&h, head.d, 0);
+    if boxed.t != BOXED { return NOTHING; }
+    let node = int_heap::at(&h, boxed.d, 0);
+    if fields(&h, node, NODE, 4) { node } else { NOTHING }
+}
+
+fn has_depth(h: &Heap, state: V, depth: u64) -> bool {
+    let node = newest(&h, state);
+    if node.t == 0 { return false; }
+    let index = int_heap::at(&h, node.d, 3);
+    index.t == int_heap::number(INTTY_U64, 0).t && index.d == depth
+}
+
+// The same store with another depth in its newest node.
+fn with_depth(h: &mut Heap, state: V, depth: u64) -> V uses alloc {
+    let node = newest(&h, state);
+    assert node.t != 0;
+    let mut parts: Vec<u64> = vec_new();
+    for i in 0usize..3 { push(&mut parts, int_heap::copy_at(&mut h, node.d, i)); }
+    push(&mut parts, int_heap::number(INTTY_U64, depth));
+    let changed = record(&mut h, NODE, &parts);
+    let boxed = int_heap::wrap_one(&mut h, BOXED, changed);
+    let head = int_heap::wrap_one(&mut h, SOME, boxed);
+    let table = int_heap::copy_at(&mut h, state.d, 0);
+    let both = [table.t, table.d, head.t, head.d];
+    record(&mut h, STORE, &both)
+}
+
+// A call with its expected reply: a payload, or NOTHING for a refusal that
+// keeps the store. Gives the next store, which is NOTHING after an error.
+fn invoke(x: &mut Exec, p: &Image, op: u64, state: V, key: &[u8], value: &[u8], fault: u64, count: u64, expected: V) -> V uses alloc, io {
+    let r = store_call(&mut x, &p, op, state, &key, &value, fault);
+    if !r.good || r.allocations != count { return NOTHING; }
+    let id = if op == PUT { PUT_REPLY } else { REPLY };
+    let mut right = false;
+    if expected.t == 0 {
+        let error = refusal(&mut x.h);
+        right = replies(&mut x.h, r.returned, id, 1, error);
+        right = right && equal(&x.h, r.next, state);
+    } else { right = replies(&mut x.h, r.returned, id, 0, expected); }
+    int_heap::release(&mut x.h, r.returned);
+    if right { r.next } else { NOTHING }
+}
+
+// The public invariant orders each node strictly above its tail. A store
+// with one node admits any u64 depth, even though new() starts at zero.
+// Change only that field of a real store to test the boundary.
+fn depth_limit(x: &mut Exec, p: &Image, initial: V) -> Option<()> uses alloc, io {
+    let max = 18446744073709551615u64;
+    let unit = int_heap::plain(UNIT);
+    let yes = int_heap::boolean(true);
+    let started = invoke(&mut x, &p, PUT, initial, b"a", b"x", 0, 5, unit);
+    if started.t == 0 || !has_depth(&x.h, started, 0) { return failed(0, b"unexpected single node"); }
+    let singleton = with_depth(&mut x.h, started, max - 1);
+    let full = with_depth(&mut x.h, singleton, max);
+    let replaced = invoke(&mut x, &p, PUT, singleton, b"a", b"y", 0, 5, unit);
+    let removed = invoke(&mut x, &p, DELETE, singleton, b"a", b"", 0, 3, yes);
+    if replaced.t == 0 || removed.t == 0 { return failed(1, b"unexpected second node"); }
+    let ops: Vec<u64> = vec_new();
+    for i in 0usize..3 {
+        let mut state = if i == 0 { full } else if i == 1 { replaced } else { removed };
+        let count = if i == 0 { 1u64 } else { 2u64 };
+        if !has_depth(&x.h, state, max) { return failed(i, b"unexpected depth"); }
+        state = invoke(&mut x, &p, PUT, state, b"a", b"x", 0, 0, NOTHING);
+        if state.t == 0 { return failed(i, b"a put passed the depth limit"); }
+        state = invoke(&mut x, &p, DELETE, state, b"a", b"", 0, 0, NOTHING);
+        if state.t == 0 { return failed(i, b"a delete passed the depth limit"); }
+        for n in 1u64..count + 1 {
+            state = invoke(&mut x, &p, UNDO, state, b"", b"", n, n, NOTHING);
+            if state.t == 0 { return failed(i, b"unexpected refused undo"); }
+        }
+        state = invoke(&mut x, &p, UNDO, state, b"", b"", 0, count, yes);
+        if state.t == 0 { return failed(i, b"unexpected undo"); }
+        if i == 0 {
+            if !is_snapshot(&x.h, state, &ops, b"\"buckets\":[[],[],[],[]],\"capacity\":[0,1,0,0],\"history\":[]") {
+                return failed(i, b"unexpected store after the undo");
+            }
+        } else if !equal(&x.h, state, singleton) { return failed(i, b"the undo did not restore the store"); }
+    }
+    Some(())
+}
+
+fn retries(x: &mut Exec, p: &Image, clean: bool) -> Option<()> uses alloc, io {
+    let mut state = create(&mut x, &p, b"kvstore::new")?;
+    let mut ops: Vec<u64> = vec_new();
+    if !is_snapshot(&x.h, state, &ops, b"\"buckets\":[[],[],[],[]],\"capacity\":[0,0,0,0],\"history\":[]") {
+        eprint_bytes(b"unexpected new store\n");
+        return None;
+    }
+    // The controls of the greatest depth deny allocations, so they run only
+    // beside the retry trace.
+    if !clean { depth_limit(&mut x, &p, state)?; }
+    let mut rows = 0u64;
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, b"[");
+    for step in 0usize..23 {
+        let op = RETRIES[4 * step];
+        let key = words(RETRIES[4 * step + 1]);
+        let value = words(RETRIES[4 * step + 2]);
+        let count = RETRIES[4 * step + 3];
+        let id = if op == PUT { PUT_REPLY } else { REPLY };
+        let refusals = if clean { 0u64 } else { count };
+        for turn in 1u64..refusals + 2 {
+            let fault = if turn > refusals { 0u64 } else { turn };
+            let r = store_call(&mut x, &p, op, state, &key, &value, fault);
+            if !r.good || r.allocations != (if fault == 0 { count } else { fault }) { return failed(step, b"unexpected call"); }
+            let mut reply: Vec<u8> = vec_new();
+            if fault != 0 {
+                let error = refusal(&mut x.h);
+                let refused = replies(&mut x.h, r.returned, id, 1, error);
+                if !refused { return failed(step, b"unexpected reply to a denied allocation"); }
+                if !equal(&x.h, r.next, state) { return failed(step, b"a refusal changed the store"); }
+                put(&mut reply, b"error");
+            } else if op == PUT {
+                let done = replies(&mut x.h, r.returned, id, 0, int_heap::plain(UNIT));
+                if !done { return failed(step, b"unexpected reply"); }
+                one(&mut ops, op);
+                put(&mut reply, b"put");
+            } else {
+                let yes = replies(&mut x.h, r.returned, id, 0, int_heap::boolean(true));
+                let no = replies(&mut x.h, r.returned, id, 0, int_heap::boolean(false));
+                if yes == no { return failed(step, b"unexpected reply"); }
+                if op == DELETE { one(&mut ops, op); }
+                else {
+                    let depth = ops.len();
+                    if yes != (depth > 0) { return failed(step, b"unexpected reply to an undo"); }
+                    if depth > 0 { let undone = vec_remove(&mut ops, depth - 1); }
+                }
+                if yes { put(&mut reply, b"yes"); } else { put(&mut reply, b"no"); }
+            }
+            if rows > 0 { put(&mut out, b","); }
+            put(&mut out, b"{\"attempts\":");
+            int_heap::put_word(&mut out, r.allocations);
+            put(&mut out, b",");
+            match put_store(&x.h, r.next, &ops, &mut out) { Some(_) => {}, None => { return failed(step, b"unexpected store"); }, }
+            // The members of a row are in the order of their names. "fail_at"
+            // stands between "capacity" and "history" there, but the readers
+            // look every member up.
+            put(&mut out, b",\"fail_at\":");
+            int_heap::put_word(&mut out, fault);
+            put(&mut out, b",\"key\":");
+            put_list(&mut out, &key);
+            put(&mut out, b",\"op\":");
+            if op == PUT { put(&mut out, b"\"put\""); }
+            else if op == DELETE { put(&mut out, b"\"delete\""); }
+            else { put(&mut out, b"\"undo\""); }
+            put(&mut out, b",\"reply\":\"");
+            put(&mut out, &reply);
+            put(&mut out, b"\",\"value\":");
+            put_list(&mut out, &value);
+            put(&mut out, b"}");
+            rows += 1;
+            int_heap::release(&mut x.h, r.returned);
+            int_heap::release(&mut x.h, state);
+            state = r.next;
+        }
+    }
+    if rows != (if clean { 23u64 } else { 83u64 }) || ops.len() != 0 { return failed(23, b"unexpected number of calls"); }
+    if !is_snapshot(&x.h, state, &ops, b"\"buckets\":[[],[],[],[]],\"capacity\":[1,4,1,1],\"history\":[]") {
+        return failed(23, b"unexpected last store");
+    }
+    put(&mut out, b"]\n");
+    print_bytes(&out);
+    Some(())
+}
+
+// ---- Table operations --------------------------------------------------------
+
+// Insert or remove, key, value and the one-based allocation to deny. Empty
+// and nonempty keys fill all four buckets. The second bucket grows through
+// capacities 1, 2, 4 and 8, with a refusal at each boundary. Insertions into
+// spare slots must survive a denied first allocation.
+const EDITS: [u64; 140] = [
+    1, 1, 0, 1,
+    0, 0, 0, 1,
+    0, 0, 0, 2,
+    0, 0, 20, 1,
+    0, 4, 21, 0,
+    0, 5, 0, 0,
+    0, 1, 22, 1,
+    0, 1, 22, 0,
+    0, 2, 0, 1,
+    0, 2, 0, 2,
+    0, 3, 23, 1,
+    0, 3, 23, 0,
+    0, 6, 24, 1,
+    0, 8, 25, 1,
+    0, 8, 25, 2,
+    // Replace each position in one chain. An empty earlier value must stay
+    // distinct from an absent one.
+    0, 1, 0, 1,
+    0, 2, 26, 1,
+    0, 3, 0, 2,
+    0, 6, 27, 0,
+    0, 8, 28, 1,
+    // Miss, middle, last and first. Insert again after shifting the suffix.
+    1, 7, 0, 1,
+    1, 3, 0, 2,
+    1, 8, 0, 0,
+    1, 1, 0, 1,
+    0, 3, 29, 1,
+    1, 6, 0, 1,
+    1, 2, 0, 0,
+    1, 3, 0, 1,
+    1, 3, 0, 0,
+    // Emptying a bucket keeps its reservation usable.
+    0, 8, 0, 1,
+    1, 8, 0, 0,
+    1, 0, 0, 1,
+    1, 5, 0, 0,
+    1, 4, 0, 1,
+    1, 0, 0, 2];
+
+// Print an optional earlier value.
+fn put_previous(h: &Heap, v: V, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    if v.t == NONE { put(&mut out, b"null"); return Some(()); }
+    if v.t != SOME { return None; }
+    put_payload(&h, int_heap::at(&h, v.d, 0), true, &mut out)
+}
+
+fn edits(x: &mut Exec, p: &Image) -> Option<()> uses alloc, io {
+    let mut table = create(&mut x, &p, b"collections::collections::HashMap<string::String,Vec<u8>>::new")?;
+    let mut first: Vec<u8> = vec_new();
+    put_table(&x.h, table, true, &mut first)?;
+    if !is(&first, b"\"buckets\":[[],[],[],[]],\"capacity\":[0,0,0,0]") { eprint_bytes(b"unexpected new table\n"); return None; }
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, b"[");
+    for step in 0usize..35 {
+        let inserts = EDITS[4 * step] == 0;
+        let key = words(EDITS[4 * step + 1]);
+        let value = words(EDITS[4 * step + 2]);
+        let fault = EDITS[4 * step + 3];
+        let mut args: Vec<u64> = vec_new();
+        push(&mut args, table);
+        push(&mut args, string(&mut x.h, &key));
+        if inserts { push(&mut args, vector(&mut x.h, &value)); }
+        let mut r = Call { good: false, returned: NOTHING, next: NOTHING, allocations: 0 };
+        if inserts { r = call(&mut x, &p, b"collections::collections::HashMap<string::String,Vec<u8>>::try_insert", &args, fault); }
+        else { r = call(&mut x, &p, b"collections::collections::HashMap<string::String,Vec<u8>>::remove", &args, fault); }
+        if !r.good { return failed(step, b"unexpected call"); }
+        let mut previous: Vec<u8> = vec_new();
+        let mut kept = true;
+        if inserts {
+            let v = r.returned;
+            if v.t != (VARIANT | (INSERTED << 32)) || int_heap::len(&x.h, v.d) != 1 { return failed(step, b"unexpected reply"); }
+            let field = int_heap::at(&x.h, v.d, 0);
+            if extra(&x.h, v) == 0 {
+                match put_previous(&x.h, field, &mut previous) { Some(_) => {}, None => { return failed(step, b"unexpected earlier value"); }, }
+            } else {
+                let error = refusal(&mut x.h);
+                let refused = replies(&mut x.h, v, INSERTED, 1, error);
+                if !refused { return failed(step, b"unexpected reply"); }
+                if !equal(&x.h, r.next, table) { return failed(step, b"a failed edit changed the table"); }
+                kept = false;
+                put(&mut previous, b"null");
+            }
+        } else {
+            match put_previous(&x.h, r.returned, &mut previous) { Some(_) => {}, None => { return failed(step, b"unexpected earlier value"); }, }
+        }
+        if step > 0 { put(&mut out, b","); }
+        put(&mut out, b"{\"attempts\":");
+        int_heap::put_word(&mut out, r.allocations);
+        put(&mut out, b",");
+        match put_table(&x.h, r.next, true, &mut out) { Some(_) => {}, None => { return failed(step, b"unexpected table"); }, }
+        put(&mut out, b",\"fail_at\":");
+        int_heap::put_word(&mut out, fault);
+        put(&mut out, b",\"key\":");
+        put_list(&mut out, &key);
+        if inserts { put(&mut out, b",\"op\":\"insert\""); } else { put(&mut out, b",\"op\":\"remove\""); }
+        put(&mut out, b",\"previous\":");
+        put(&mut out, &previous);
+        if kept { put(&mut out, b",\"reply\":\"ok\""); } else { put(&mut out, b",\"reply\":\"error\""); }
+        put(&mut out, b",\"value\":");
+        if inserts { put_list(&mut out, &value); } else { put(&mut out, b"null"); }
+        put(&mut out, b"}");
+        table = r.next;
+    }
+    put(&mut out, b"]\n");
+    print_bytes(&out);
+    Some(())
+}
+
+fn run() -> Option<()> uses alloc, env, fs, io {
+    let mode = path_argument(1)?;
+    let path = path_argument(2)?;
+    let extra = path_argument(3);
+    let flagged = match extra { Some(_) => true, None => false, };
+    let mut clean = false;
+    if flagged {
+        let flag = path_argument(3)?;
+        clean = is(&mode, b"retries") && is(&flag, b"--clean");
+        if !clean { return None; }
+    }
+    let p = match load(&path) { Some(q) => q, None => { eprint_bytes(b"execution: the program is not canonical Core\n"); return None; }, };
+    let mut message: Vec<u8> = vec_new();
+    let good = int_admit::admitted(&p, &mut message);
+    if !good { eprint_bytes(&message); return None; }
+    let mut x = int_state::exec(&p);
+    if is(&mode, b"compare") { return compare(&mut x, &p); }
+    if is(&mode, b"countdown") { return countdown(&mut x, &p); }
+    if is(&mode, b"demo") { return demo(&mut x, &p); }
+    if is(&mode, b"wide") { return wide(&mut x, &p); }
+    if is(&mode, b"retries") { return retries(&mut x, &p, clean); }
+    if is(&mode, b"table") { return edits(&mut x, &p); }
+    None
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"execution: no observation of the interpreter\n"); 1 },
+    }
+}

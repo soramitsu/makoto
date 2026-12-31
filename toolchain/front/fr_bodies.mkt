@@ -1,52 +1,10 @@
 // The entry points of executable code that fr_items and fr_program call.
-//
-// The modules fr_exec* take their place one by one. Until then an empty body
-// is the only one with a meaning here and everything else is refused.
 use diag::Span;
 use fr_body::Body;
 use fr_state::Env;
 
-fn refuse(e: &mut Env, place: Span) -> bool uses alloc {
-    fr_state::err(&mut e, fr_codes::INTERNAL, place, b"internal compiler error: this front end does not lower executable code yet");
-    false
-}
-
-// Lower the statements of a function into the open block of b.
-pub fn fn_body(e: &mut Env, b: &mut Body, block: usize, end: Span) -> bool uses alloc {
-    let full = syn_ast::len(&e.tree, syn_ast::get(&e.tree, block, syn_ast::BLOCK_STATEMENTS)) != 0 || syn_ast::get(&e.tree, block, syn_ast::BLOCK_TAIL) != 0;
-    if full || fr_state::tag(&e, b.ret) != core_ids::TY_UNIT { let place = syn_ast::span(&e.tree, block); return refuse(&mut e, place); }
-    let s = fr_core::return_stmt(&mut e, 0, end);
-    fr_body::emit(&mut b, s);
-    true
-}
-// Whether an argument for `&str` is valid text.
-pub fn require_utf8(e: &mut Env, b: &mut Body, x: usize) -> bool uses alloc { let place = syn_ast::span(&e.tree, x); refuse(&mut e, place) }
-
-// The passes over a finished program, the root of the image.
-pub fn check_component_contracts(e: &mut Env) -> bool uses alloc { refuse(&mut e, diag::generated()) }
-// Whether a value of this type certainly needs no release.
-fn plain(e: &Env, ty: u64) -> bool {
-    let t = fr_state::tag(&e, ty);
-    if t == core_ids::TY_ARRAY || t == core_ids::TY_OPTION || t == core_ids::TY_SLICE { return plain(&e, fr_state::part(&e, ty)); }
-    t == core_ids::TY_UNIT || t == core_ids::TY_BOOL || t == core_ids::TY_INT
-}
-pub fn insert_drops(e: &mut Env) -> bool uses alloc {
-    if !e.v02 { return true; }
-    let fns = fr_core::at(&e, e.img.root, core_ids::PROGRAM_FNS);
-    let mut i = 0usize;
-    while i < fr_core::size(&e, fns) {
-        let f = fr_core::item(&e, fns, i);
-        let locals = fr_core::at(&e, f, core_ids::FUNC_LOCALS);
-        let mut j = 0usize;
-        while j < fr_core::size(&e, locals) {
-            if fr_core::at(&e, f, core_ids::FUNC_INTRINSIC) == 0 && !plain(&e, fr_core::at(&e, fr_core::item(&e, locals, j), core_ids::LOCALDECL_TY)) {
-                let place = fr_core::place_of(&e, fr_core::at(&e, f, core_ids::FUNC_SPAN));
-                return refuse(&mut e, place);
-            }
-            j += 1;
-        }
-        i += 1;
-    }
-    true
-}
-pub fn always_ok(e: &mut Env, f: u64) -> bool uses alloc { refuse(&mut e, diag::generated()) }
+pub fn fn_body(e: &mut Env, b: &mut Body, block: usize, end: Span) -> bool uses alloc { fr_exec::fn_body(&mut e, &mut b, block, end) }
+pub fn require_utf8(e: &mut Env, b: &mut Body, x: usize) -> bool uses alloc { fr_exec_loans::require_utf8(&mut e, &mut b, x) }
+pub fn check_component_contracts(e: &mut Env) -> bool uses alloc { fr_exec_loans::check_component_contracts(&mut e) }
+pub fn insert_drops(e: &mut Env) -> bool uses alloc { if e.v02 { fr_exec_drops::insert_drops(&mut e) } else { true } }
+pub fn always_ok(e: &mut Env, f: u64) -> bool uses alloc { fr_exec_alloc::always_ok(&mut e, f) }

@@ -1,0 +1,102 @@
+; Eliminate the nonzero modes before exposing the local
+; information from the three possible mode-zero return paths.
+(def IxAtomArm (-> ByteStream BiI PaLeaf BiI PaCtx BiI BiI KT Prop Prop)
+  (fn s ByteStream z BiI A PaLeaf d BiI L PaCtx i BiI j BiI x KT p Prop
+    (Pi k BiI u BiI a BiI n MdName (-> (PsEntry s z d i k) (BlReject s z k BlOpen u)
+           (BlWord s z u a j) (BnSlice s a j n) (A L n x) p))))
+(def IxKeyArm (-> ByteStream BiI PsKeywords PsTree BiI PaCtx BiI BiI KT Prop Prop)
+  (fn s ByteStream z BiI K PsKeywords R PsTree d BiI L PaCtx i BiI j BiI x KT p Prop
+    (Pi k BiI u BiI v BiI a BiI b BiI n MdName tag BiI w BiI
+          (-> (PsEntry s z d i k) (BlAccept s z k BlOpen u) (BlSkip s z u v) (BiLt v z)
+              (BiNe (s v) BlOpen) (BlWord s z v a b) (BnSlice s a b n) (K n tag)
+              (R (BiS d) L tag b w x) (BlAccept s z w BlClose j) p))))
+(def IxApplyArm (-> ByteStream BiI PsKeywords PsTree BiI PaCtx BiI BiI KT Prop Prop)
+  (fn s ByteStream z BiI K PsKeywords R PsTree d BiI L PaCtx i BiI j BiI x KT p Prop
+    (Pi k BiI u BiI v BiI f BiI w BiI y KT
+          (-> (PsEntry s z d i k) (BlAccept s z k BlOpen u) (BlSkip s z u v) (BiLt v z)
+              (PsHead s z K v f) (R (BiS d) L BiZ f w y) (PsArgs s z R d L BiZ w y j x) p))))
+(def IxPlain (-> ByteStream BiI PsKeywords PaLeaf PsTree PsTree)
+  (fn s ByteStream z BiI K PsKeywords A PaLeaf R PsTree d BiI L PaCtx m BiI i BiI j BiI x KT
+    (-> (BiEq m BiZ)
+      (Pi p Prop (-> (IxAtomArm s z A d L i j x p)
+        (IxKeyArm s z K R d L i j x p)
+        (IxApplyArm s z K R d L i j x p) p)))))
+(thm IxBindNZ
+  (-> BiSep (Pi m BiI (-> (BpBind m) (BiNe m BiZ))))
+  (fn sep BiSep m BiI bind (BpBind m) eq (BiEq m BiZ)
+    (eq BpBind bind False
+      (fn pi (BiEq BiZ BpPi) (sep (BiS (BiS (BiS (BiS (BiS (BiS (BiS BiZ)))))))
+        (BiSym BiZ BpPi pi)))
+      (fn rest (Or (BiEq BiZ BpLam) (BiEq BiZ BpLet))
+        (rest False
+          (fn lam (BiEq BiZ BpLam) (sep BpPi (BiSym BiZ BpLam lam)))
+          (fn val (BiEq BiZ BpLet) (sep (BiS BpLam) (BiSym BiZ BpLet val))))))))
+(thm IxImpossible
+  (Pi s ByteStream z BiI K PsKeywords A PaLeaf R PsTree d BiI L PaCtx m BiI i BiI j BiI x KT
+    (-> (BiNe m BiZ) (IxPlain s z K A R d L m i j x)))
+  (fn s ByteStream z BiI K PsKeywords A PaLeaf R PsTree d BiI L PaCtx m BiI i BiI j BiI x KT
+      ne (BiNe m BiZ) zero (BiEq m BiZ) p Prop (ne zero (-> (IxAtomArm s z A d L i j x p)
+        (IxKeyArm s z K R d L i j x p)
+        (IxApplyArm s z K R d L i j x p) p))))
+(thm IxOrdinary
+  (-> BiSep (Pi s ByteStream z BiI K PsKeywords A PaLeaf d BiI L PaCtx i BiI j BiI x KT
+    (-> (PsSyntax s z K A d L BiZ i j x) (Pi p Prop
+      (-> (IxAtomArm s z A d L i j x p)
+        (IxKeyArm s z K (PsSyntax s z K A) d L i j x p)
+        (IxApplyArm s z K (PsSyntax s z K A) d L i j x p) p)))))
+  (fn sep BiSep s ByteStream z BiI K PsKeywords A PaLeaf depth BiI scope PaCtx
+      begin BiI end BiI term KT parse (PsSyntax s z K A depth scope BiZ begin end term)
+    (let R (PsSyntax s z K A)
+    (let X (IxPlain s z K A R)
+    (let noTail (sep (BiS (BlP64 BlSpace)))
+      (IxUnroll s z K A depth scope BiZ begin end term parse X
+        (fn g Prop build (-> (PsAtom s z A X) (IxKey s z K R X) (IxApply s z K R X)
+          (IxFinal s z R X) (IxMore s z R X) (IxNamed s z R X) g)
+        (build
+          (fn d BiI L PaCtx i BiI k0 BiI u0 BiI a0 BiI j BiI n0 MdName x KT
+              start (PsEntry s z d i k0) miss (BlReject s z k0 BlOpen u0)
+              word (BlWord s z u0 a0 j) text (BnSlice s a0 j n0) leaf (A L n0 x)
+              zero (BiEq BiZ BiZ) p Prop
+              atom (IxAtomArm s z A d L i j x p)
+              key (IxKeyArm s z K R d L i j x p)
+              app (IxApplyArm s z K R d L i j x p)
+            (atom k0 u0 a0 n0 start miss word text leaf))
+          (fn d BiI L PaCtx i BiI k0 BiI u0 BiI v0 BiI a0 BiI b0 BiI n0 MdName t BiI w0 BiI j BiI x KT
+              start (PsEntry s z d i k0) open (BlAccept s z k0 BlOpen u0) skip (BlSkip s z u0 v0)
+              lt (BiLt v0 z) bare (BiNe (s v0) BlOpen) word (BlWord s z v0 a0 b0)
+              text (BnSlice s a0 b0 n0) hit (K n0 t) body (R (BiS d) L t b0 w0 x)
+              close (BlAccept s z w0 BlClose j) zero (BiEq BiZ BiZ) p Prop
+              atom (IxAtomArm s z A d L i j x p)
+              key (IxKeyArm s z K R d L i j x p)
+              app (IxApplyArm s z K R d L i j x p)
+            (key k0 u0 v0 a0 b0 n0 t w0 start open skip lt bare word text hit body close))
+          (fn d BiI L PaCtx i BiI k0 BiI u0 BiI v0 BiI f0 BiI w0 BiI j BiI h KT x KT
+              start (PsEntry s z d i k0) open (BlAccept s z k0 BlOpen u0)
+              skip (BlSkip s z u0 v0) lt (BiLt v0 z) first (PsHead s z K v0 f0)
+              child (R (BiS d) L BiZ f0 w0 h) args (PsArgs s z R d L BiZ w0 h j x)
+              zero (BiEq BiZ BiZ) p Prop
+              atom (IxAtomArm s z A d L i j x p)
+              key (IxKeyArm s z K R d L i j x p)
+              app (IxApplyArm s z K R d L i j x p)
+            (app k0 u0 v0 f0 w0 h start open skip lt first child args))
+          (fn d BiI L PaCtx i BiI k BiI u BiI j BiI x KT
+              start (PsEntry s z d i k) child (R (BiS d) L BiZ k u x)
+              skip (BlSkip s z u j) hit (BpHit s z j BlClose)
+            (IxImpossible s z K A R d L BpTail i j x noTail))
+          (fn d BiI L PaCtx m BiI i BiI k BiI u BiI v BiI j BiI x KT y KT
+              start (PsEntry s z d i k) child (R (BiS d) L BiZ k u x) skip (BlSkip s z u v)
+              again (PsContinue s z m v) body (R (BiS d) (PaPush L BnNil) BpTail v j y)
+            (IxImpossible s z K A R d L m i j (KPi x y)
+              (again (BiNe m BiZ)
+                (fn arrow (BiEq m BpArrow) eq (BiEq m BiZ)
+                  (sep BpTail (arrow (fn t BiI (BiEq t BiZ)) eq)))
+                (fn h (And (BiEq m BpTail) (BpMiss s z v BlClose))
+                  (let tail (left (BiEq m BpTail) (BpMiss s z v BlClose) h)
+                    (fn eq (BiEq m BiZ) (noTail (tail (fn t BiI (BiEq t BiZ)) eq))))))))
+          (fn d BiI L PaCtx m BiI i BiI k BiI a BiI b BiI n MdName u BiI v BiI next BiI j BiI
+              F PaCtor x KT y KT start (PsEntry s z d i k) bind (BpBind m)
+              word (BlWord s z k a b) text (BnSlice s a b n) child (R (BiS d) L BiZ b u x)
+              skip (BlSkip s z u v) lt (BiLt v z) mode (BpNext s z m v next)
+              body (R (BiS d) (PaPush L n) next v j y) kind (PaKind m F)
+            (IxImpossible s z K A R d L m i j (F x y) (IxBindNZ sep m bind)))))
+        (BiRefl BiZ)))))))

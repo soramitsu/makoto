@@ -28,10 +28,12 @@ if (( proofs )); then
         > "$work/rejections" || { cat "$work/rejections" >&2; exit 1; }
     cat "$work/summary"
 fi
-artifacts -p makoto-front
-bash "$here/interpreter_driver.sh" --ground-stock "$work/cargo.jsonl" "$here/ground_cases.rs" "$work/cases"
-"$work/cases" > "$work/stock"
-if (( mutations )); then probe ground; fi
+ground_observer cases
+observe_ground cases > "$work/stock"
+if (( mutations )); then
+    changed_grounds cases "$work/stock" 12
+    echo 'Twelve changed evaluators altered or invalidated concrete results.'
+fi
 "$GROUND_EVAL" cases "$work/stock" > "$work/GroundCases.lean"
 publish GroundSource.lean
 publish GroundCases.lean

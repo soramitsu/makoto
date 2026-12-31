@@ -1,0 +1,400 @@
+// Read the emitted kernel.mkt::run in the same C translation unit as
+// mainread and hostread. Every return, including diagnostic and cleanup
+// paths, must match before any definition is written. cpattern binds the
+// numbered functions, both record types and each temporary by use.
+mod prooflex;
+mod cpattern;
+use prooflex::Scan;
+use cpattern::Names;
+use cpattern::Shape;
+use cpattern::Spans;
+use cpattern::eat;
+use cpattern::number;
+use cpattern::shape;
+use cpattern::keep;
+use cpattern::once;
+use cpattern::mentions;
+use cpattern::hygiene;
+use cpattern::line;
+
+struct Run {
+    limit: usize, fill: bool, init: usize, start: usize, byte: usize, mark: bool,
+    max: usize, position: bool, increment: usize, count: usize,
+    cursor: usize, used: usize, proofs: usize, checks: usize, segment: usize,
+    at: bool, stop: bool, last: bool, next: usize, resume: usize,
+    route: usize, strict: bool, no_proofs: usize, no_checks: usize, bad: usize, ok: usize,
+}
+fn empty() -> Run {
+    Run { limit: 0, fill: false, init: 0, start: 0, byte: 0, mark: false,
+        max: 0, position: false, increment: 0, count: 0,
+        cursor: 0, used: 0, proofs: 0, checks: 0, segment: 0,
+        at: false, stop: false, last: false, next: 0, resume: 0,
+        route: 0, strict: false, no_proofs: 0, no_checks: 0, bad: 0, ok: 0 }
+}
+// The only alternatives accepted here are represented in the output.
+// Restrict small constants to the existing numeral vocabulary.
+fn constant(s: &[u8], p: &mut Scan) -> Option<usize> {
+    let k = number(&s,&mut p,b"ULL")?;
+    if k > 6 { return None; }
+    Some(k)
+}
+fn choice(s: &[u8], p: &mut Scan, n: &mut Names, x: &[u8], y: &[u8]) -> Option<bool> {
+    if eat(&s,&mut p,&mut n,&x) { return Some(true); }
+    if eat(&s,&mut p,&mut n,&y) { return Some(false); }
+    None
+}
+fn markers(s: &[u8], p: &mut Scan, n: &mut Names, r: &mut Run) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"m_usize L1[3] = {0}; m_mut T1 = {L1,3}; m_usize D2 = 0ULL;")
+        || !eat(&s,&mut p,&mut n,b"for(m_usize i=0;i<3;++i)L1[i]=T2; m_usize buf_stops[3];")
+        || !eat(&s,&mut p,&mut n,b"memcpy(buf_stops,T1.data,sizeof(*T1.data)*3); m_mut v_stops = {buf_stops,3};")
+        || !eat(&s,&mut p,&mut n,b"{ m_usize D3 = 0ULL; m_usize D4 =") { return None; }
+    r.limit = constant(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; for(m_usize v_j=T3;;v_j++){ if(v_j>=T4)break; m_usize D5 = v_j;")
+        || !eat(&s,&mut p,&mut n,b"check(T5<v_stops.len); m_usize D6 =") { return None; }
+    r.fill = choice(&s,&mut p,&mut n,b"v_s.len",b"0ULL")?;
+    if !eat(&s,&mut p,&mut n,b"; v_stops.data[T5] = T6; } } m_usize D7 =") { return None; }
+    r.init = constant(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_usize v_markers = T7; { m_usize D8 =") { return None; }
+    r.start = constant(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_usize D9 = v_s.len; for(m_usize v_i=T8;;v_i++){ if(v_i>=T9)break;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D10 = v_i; m_u8 D11 = get(v_s,T10); m_u8 D12 =") { return None; }
+    r.byte = constant(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D13 = (m_int)T11==(m_int)T12; if (T13) { m_bool D14 = v_cert; m_bool D15 =") {
+        return None;
+    }
+    r.mark = choice(&s,&mut p,&mut n,b"!T14",b"T14")?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D16 = T15; if (!T16) { m_usize D17 = v_markers; m_usize D18 =") { return None; }
+    r.max = constant(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D19 = (m_int)T17>=(m_int)T18; T16 = T19; } if (T16) { m_u8 D20 =") { return None; }
+    r.bad = constant(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; return T20; } else { } m_usize D21 = v_markers; check(T21<v_stops.len); m_usize D22 =") {
+        return None;
+    }
+    r.position = choice(&s,&mut p,&mut n,b"v_i",b"0ULL")?;
+    if !eat(&s,&mut p,&mut n,b"; v_stops.data[T21] = T22; m_usize D23 = v_markers; m_usize D24 =") { return None; }
+    r.increment = constant(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; v_markers = add(T23,T24,UINT64_MAX); } else { } } }")
+        || !eat(&s,&mut p,&mut n,b"m_bool D25 = v_cert; m_bool D26 = T25; if (T26) { m_usize D27 = v_markers; m_usize D28 =") {
+        return None;
+    }
+    r.count = constant(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D29 = (m_int)T27!=(m_int)T28; T26 = T29; } if (T26) { m_u8 D30 =")
+        || constant(&s,&mut p)? != r.bad || !eat(&s,&mut p,&mut n,b"; return T30; } else { }") { return None; }
+    Some(())
+}
+fn arena(s: &[u8], p: &mut Scan, n: &mut Names, bad: usize) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"Rarena D31 = (Rarena){0}; m_slots D32 = {0}; T31.field_data = T32;")
+        || !eat(&s,&mut p,&mut n,b"m_slots D33 = {0}; T31.field_buckets = T33; m_slots D34 = {0}; T31.field_rules = T34;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D35 = 0ULL; T31.field_fresh = T35; m_usize D36 = 200000000ULL; T31.field_budget = T36;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D37 = 0ULL; T31.field_want = T37; m_usize D38 = 0ULL; T31.field_got = T38;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D39 = 0ULL; T31.field_site = T39; Rarena v_a = T31; Rarena *D40 = &v_a;")
+        || !eat(&s,&mut p,&mut n,b"m_opt_unit D41 = Xinitialize(T40); m_opt_unit D42 = (m_opt_unit){0};")
+        || !eat(&s,&mut p,&mut n,b"m_bool D43 = (T41.some == T42.some && (!T41.some || T41.value == T42.value));")
+        || !eat(&s,&mut p,&mut n,b"m_bool D44 = T43; if (!T44) { Rarena *D45 = &v_a; m_opt_unit D46 = Xprimitives(T45);")
+        || !eat(&s,&mut p,&mut n,b"m_opt_unit D47 = (m_opt_unit){0};")
+        || !eat(&s,&mut p,&mut n,b"m_bool D48 = (T46.some == T47.some && (!T46.some || T46.value == T47.value));")
+        || !eat(&s,&mut p,&mut n,b"T44 = T48; } if (T44) { m_u8 D49 =")
+        || constant(&s,&mut p)? != bad || !eat(&s,&mut p,&mut n,b"; Xstorage(&v_a,0); return T49; } else { }") {
+        return None;
+    }
+    Some(())
+}
+fn reader(s: &[u8], p: &mut Scan, n: &mut Names, r: &mut Run) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"Rreader D50 = (Rreader){0}; m_usize D51 =") { return None; }
+    r.cursor = constant(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; T50.field_cursor = T51; m_slots D52 = {0}; T50.field_names = T52; m_usize D53 =") {
+        return None;
+    }
+    r.used = constant(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; T50.field_used = T53; m_usize D54 = 0ULL; T50.field_globals = T54;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D55 = 0ULL; T50.field_declarations = T55; m_usize D56 =") { return None; }
+    r.proofs = constant(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; T50.field_proofs = T56; m_usize D57 =") { return None; }
+    r.checks = constant(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; T50.field_checks = T57; m_usize D58 = 0ULL; T50.field_offset = T58;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D59 = 0ULL; T50.field_limit = T59; Rreader v_p = T50; m_usize D60 =") {
+        return None;
+    }
+    r.segment = constant(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_usize v_segment = T60;") { return None; }
+    Some(())
+}
+fn advance(s: &[u8], p: &mut Scan, n: &mut Names, r: &mut Run) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"{ m_bool entered = 0; m_z previous = {0}; for (;;) { m_bool D61 = 1; if (!T61) break; m_usize D62 =") {
+        return None;
+    }
+    r.at = choice(&s,&mut p,&mut n,b"v_segment",b"0ULL")?;
+    if !eat(&s,&mut p,&mut n,b"; m_usize D63 = word(WORDS(v_stops),T62); m_usize v_stop = T63;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D64 = 0ULL; m_usize D65 = v_stop; m_slice D66 = range(v_s,T64,T65);")
+        || !eat(&s,&mut p,&mut n,b"Rreader *D67 = &v_p; Xskip(T66,T67); m_usize D68 = v_p.field_cursor;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D69 = v_stop; m_bool D70 = (m_int)T68") { return None; }
+    r.stop = choice(&s,&mut p,&mut n,b"==",b"!=")?;
+    if !eat(&s,&mut p,&mut n,b"(m_int)T69; if (T70) { m_usize D71 = v_segment; m_usize D72 = v_markers; m_bool D73 = (m_int)T71") {
+        return None;
+    }
+    r.last = choice(&s,&mut p,&mut n,b"==",b"!=")?;
+    if !eat(&s,&mut p,&mut n,b"(m_int)T72; if (T73) { break; } else { } m_usize D74 = v_segment; m_usize D75 =") { return None; }
+    r.next = constant(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; v_segment = add(T74,T75,UINT64_MAX); m_usize D76 = v_p.field_cursor; m_usize D77 =") {
+        return None;
+    }
+    r.resume = constant(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; v_p.field_cursor = add(T76,T77,UINT64_MAX); continue; } else { }")
+        || !eat(&s,&mut p,&mut n,b"m_usize D78 = v_p.field_checks; m_usize v_checks = T78; m_usize D79 = 0ULL;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D80 = v_stop; m_slice D81 = range(v_s,T79,T80); Rreader *D82 = &v_p;")
+        || !eat(&s,&mut p,&mut n,b"Rarena *D83 = &v_a; m_opt_unit D84 = Xdeclaration(T81,T82,T83); m_opt_unit D85 = (m_opt_unit){0};")
+        || !eat(&s,&mut p,&mut n,b"m_bool D86 = (T84.some == T85.some && (!T84.some || T84.value == T85.value)); if (T86) {") {
+        return None;
+    }
+    Some(())
+}
+fn diagnosis(s: &[u8], p: &mut Scan, n: &mut Names) -> bool {
+    eat(&s,&mut p,&mut n,b"m_usize D87 = 1ULL; m_usize v_line = T87; { m_usize D88 = 0ULL; m_usize D89 = v_p.field_cursor;")
+        && eat(&s,&mut p,&mut n,b"for(m_usize v_i=T88;;v_i++){ if(v_i>=T89)break; m_usize D90 = v_i; m_u8 D91 = get(v_s,T90);")
+        && eat(&s,&mut p,&mut n,b"m_u8 D92 = 10ULL; m_bool D93 = (m_int)T91==(m_int)T92; if (T93) { m_usize D94 = v_line;")
+        && eat(&s,&mut p,&mut n,b"m_usize D95 = 1ULL; v_line = add(T94,T95,UINT64_MAX); } else { } } }")
+        && eat(&s,&mut p,&mut n,b"m_slice D96 = LIT(\"open dependent obligation \"); f_eprint_bytes(T96);")
+        && eat(&s,&mut p,&mut n,b"m_usize D97 = v_p.field_offset; m_usize D98 = v_p.field_limit; m_slice D99 = range(v_s,T97,T98);")
+        && eat(&s,&mut p,&mut n,b"f_eprint_bytes(T99); m_slice D100 = LIT(\" at line \"); f_eprint_bytes(T100);")
+        && eat(&s,&mut p,&mut n,b"m_usize D101 = v_line; Xdecimal(T101); m_slice D102 = LIT(\" after \"); f_eprint_bytes(T102);")
+        && eat(&s,&mut p,&mut n,b"m_usize D103 = v_a.field_data.len; m_usize D104 = 8ULL; m_usize D105 = quot(T103,T104,UINT64_MAX);")
+        && eat(&s,&mut p,&mut n,b"Xdecimal(T105); m_slice D106 = LIT(\" nodes\\012\"); f_eprint_bytes(T106);")
+        && eat(&s,&mut p,&mut n,b"m_usize D107 = v_a.field_site; m_usize D108 = 0ULL; m_bool D109 = (m_int)T107!=(m_int)T108;")
+        && eat(&s,&mut p,&mut n,b"if (T109) { m_slice D110 = LIT(\"application \"); f_eprint_bytes(T110); m_slice D111 = v_s;")
+        && eat(&s,&mut p,&mut n,b"const Rreader *D112 = &v_p; const Rarena *D113 = &v_a; m_usize D114 = v_a.field_site;")
+        && eat(&s,&mut p,&mut n,b"m_usize D115 = 10ULL; Xdescribe(T111,T112,T113,T114,T115); m_slice D116 = LIT(\"\\012\");")
+        && eat(&s,&mut p,&mut n,b"f_eprint_bytes(T116); } else { } m_usize D117 = v_a.field_want; m_usize D118 = 0ULL;")
+        && eat(&s,&mut p,&mut n,b"m_bool D119 = (m_int)T117!=(m_int)T118; if (T119) { m_slice D120 = LIT(\"expected \");")
+        && eat(&s,&mut p,&mut n,b"f_eprint_bytes(T120); m_slice D121 = v_s; const Rreader *D122 = &v_p; const Rarena *D123 = &v_a;")
+        && eat(&s,&mut p,&mut n,b"m_usize D124 = v_a.field_want; m_usize D125 = 10ULL; Xdescribe(T121,T122,T123,T124,T125);")
+        && eat(&s,&mut p,&mut n,b"m_slice D126 = LIT(\"\\012\"); f_eprint_bytes(T126); } else { } m_usize D127 = v_a.field_got;")
+        && eat(&s,&mut p,&mut n,b"m_usize D128 = 0ULL; m_bool D129 = (m_int)T127!=(m_int)T128; if (T129) {")
+        && eat(&s,&mut p,&mut n,b"m_slice D130 = LIT(\"inferred \"); f_eprint_bytes(T130); m_slice D131 = v_s;")
+        && eat(&s,&mut p,&mut n,b"const Rreader *D132 = &v_p; const Rarena *D133 = &v_a; m_usize D134 = v_a.field_got;")
+        && eat(&s,&mut p,&mut n,b"m_usize D135 = 10ULL; Xdescribe(T131,T132,T133,T134,T135); m_slice D136 = LIT(\"\\012\");")
+        && eat(&s,&mut p,&mut n,b"f_eprint_bytes(T136); } else { } m_u8 D137 =")
+}
+// All six failure exits have the very same projected status. Resources
+// live at the point of return determine which storage calls are required.
+fn route(s: &[u8], p: &mut Scan, n: &mut Names, r: &mut Run) -> Option<()> {
+    if constant(&s,&mut p)? != r.bad || !eat(&s,&mut p,&mut n,b"; Xstorage(&v_a,0); Xclear(&v_p,0); return T137; } else { }")
+        || !eat(&s,&mut p,&mut n,b"m_bool D138 = v_cert; m_bool D139 = T138; if (T139) { m_usize D140 = v_segment; m_usize D141 =") {
+        return None;
+    }
+    r.route = constant(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D142 = (m_int)T140==(m_int)T141; m_bool D143 = T142;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D144 = v_p.field_checks; m_usize D145 = v_checks; m_bool D146 = (m_int)T144") {
+        return None;
+    }
+    r.strict = choice(&s,&mut p,&mut n,b">",b">=")?;
+    if !eat(&s,&mut p,&mut n,b"(m_int)T145; m_bool D147 = T146; m_bool D148 = (m_int)T143!=(m_int)T147; T139 = T148; }")
+        || !eat(&s,&mut p,&mut n,b"if (T139) { m_u8 D149 =") || constant(&s,&mut p)? != r.bad
+        || !eat(&s,&mut p,&mut n,b"; Xstorage(&v_a,0); Xclear(&v_p,0); return T149; } else { } } }") { return None; }
+    Some(())
+}
+fn status(s: &[u8], p: &mut Scan, n: &mut Names, r: &mut Run) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"m_usize D150 = v_p.field_proofs; m_usize D151 =") { return None; }
+    r.no_proofs = constant(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D152 = (m_int)T150==(m_int)T151; m_bool D153 = T152; if (!T153) {")
+        || !eat(&s,&mut p,&mut n,b"m_bool D154 = v_cert; m_bool D155 = T154; if (T155) { m_usize D156 = v_p.field_checks; m_usize D157 =") {
+        return None;
+    }
+    r.no_checks = constant(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D158 = (m_int)T156==(m_int)T157; T155 = T158; } m_bool D159 = T155; T153 = T159; }")
+        || !eat(&s,&mut p,&mut n,b"if (T153) { m_u8 D160 =") || constant(&s,&mut p)? != r.bad
+        || !eat(&s,&mut p,&mut n,b"; Xstorage(&v_a,0); Xclear(&v_p,0); return T160; } else { }")
+        || !eat(&s,&mut p,&mut n,b"m_slice D161 = LIT(\"makoto-dependent/1: \"); f_print_str(T161); m_usize D162 = v_p.field_proofs;")
+        || !eat(&s,&mut p,&mut n,b"m_u64 D163 = fit(T162,UINT64_MAX); f_print_uint(T163); m_slice D164 = LIT(\" theorems, \");")
+        || !eat(&s,&mut p,&mut n,b"f_print_str(T164); m_usize D165 = v_p.field_declarations; m_usize D166 = v_p.field_proofs;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D167 = sub(T165,T166,UINT64_MAX); m_usize D168 = T167; m_u64 D169 = fit(T168,UINT64_MAX);")
+        || !eat(&s,&mut p,&mut n,b"f_print_uint(T169); m_slice D170 = LIT(\" definitions, \"); f_print_str(T170);")
+        || !eat(&s,&mut p,&mut n,b"m_usize D171 = v_p.field_checks; m_u64 D172 = fit(T171,UINT64_MAX); f_print_uint(T172);")
+        || !eat(&s,&mut p,&mut n,b"m_slice D173 = LIT(\" checked conclusions\\012\"); f_print_str(T173); m_u8 D174 =") { return None; }
+    r.ok = constant(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; Xstorage(&v_a,0); Xclear(&v_p,0); return T174; }") { return None; }
+    Some(())
+}
+
+// The records here are the same types seen at the calls and returns in
+// run. In particular storage_<number> is tied to m_record_<number>.
+fn storage(s: &[u8], n: &mut Names, a: &mut Spans) -> Option<()> {
+    once(&s,&mut n,&mut a,b"typedef struct {m_slots field_data; m_slots field_buckets; m_slots field_rules; m_usize field_fresh; m_usize field_budget; m_usize field_want; m_usize field_got; m_usize field_site;} Rarena;")?;
+    once(&s,&mut n,&mut a,b"typedef struct {m_usize field_cursor; m_slots field_names; m_usize field_used; m_usize field_globals; m_usize field_declarations; m_usize field_proofs; m_usize field_checks; m_usize field_offset; m_usize field_limit;} Rreader;")?;
+    let first = once(&s,&mut n,&mut a,b"static void Xstorage(Rarena *p,m_bool capture){")?;
+    let mut p = Scan { at: first };
+    let handle = b"if(capture){m_words copy=saved64(WORDS(*v));v->data=(m_u64 *)copy.data;v->cap=v->len;}else{free(v->data);*v=(m_slots){0};}}";
+    if !eat(&s,&mut p,&mut n,b"{m_slots *v=&p->field_data;") || !eat(&s,&mut p,&mut n,&handle)
+        || !eat(&s,&mut p,&mut n,b"{m_slots *v=&p->field_buckets;") || !eat(&s,&mut p,&mut n,&handle)
+        || !eat(&s,&mut p,&mut n,b"{m_slots *v=&p->field_rules;") || !eat(&s,&mut p,&mut n,&handle)
+        || !eat(&s,&mut p,&mut n,b"}") { return None; }
+    keep(&mut a,first,p.at)?;
+    let second = once(&s,&mut n,&mut a,b"static void Xclear(Rreader *p,m_bool capture){")?;
+    p.at = second;
+    if !eat(&s,&mut p,&mut n,b"{m_slots *v=&p->field_names;") || !eat(&s,&mut p,&mut n,&handle)
+        || !eat(&s,&mut p,&mut n,b"}") { return None; }
+    keep(&mut a,second,p.at)
+}
+fn runtime(s: &[u8], n: &mut Names, a: &mut Spans) -> Option<()> {
+    once(&s,&mut n,&mut a,b"typedef _Bool m_bool;")?;
+    once(&s,&mut n,&mut a,b"typedef uint8_t m_u8;")?;
+    once(&s,&mut n,&mut a,b"typedef uint64_t m_u64, m_usize;")?;
+    once(&s,&mut n,&mut a,b"typedef __int128 m_int;")?;
+    once(&s,&mut n,&mut a,b"typedef struct { m_u128 mag; m_bool neg; const zstore *big; } m_z;")?;
+    once(&s,&mut n,&mut a,b"typedef struct { const m_u8 *data; m_usize len; } m_slice;")?;
+    once(&s,&mut n,&mut a,b"typedef struct { const m_u64 *data; m_usize len; } m_words;")?;
+    once(&s,&mut n,&mut a,b"typedef struct { m_u64 *data; m_usize len; } m_mut;")?;
+    once(&s,&mut n,&mut a,b"typedef struct { m_usize *data; m_usize len,cap; } m_slots;")?;
+    once(&s,&mut n,&mut a,b"typedef struct { m_bool some; m_u8 value; } m_opt_unit;")?;
+    once(&s,&mut n,&mut a,b"static void check(m_bool b){if(!b){fputs(\"Makoto runtime check failed\\n\",stderr);exit(101);}}")?;
+    once(&s,&mut n,&mut a,b"static m_u64 fit(m_u64 n,m_u64 max){check(n<=max);return n;}")?;
+    once(&s,&mut n,&mut a,b"static m_u64 add(m_u64 a,m_u64 b,m_u64 max){check(b<=max && a<=max-b);return a+b;}")?;
+    once(&s,&mut n,&mut a,b"static m_u64 sub(m_u64 a,m_u64 b,m_u64 max){check(a<=max && b<=a);return a-b;}")?;
+    once(&s,&mut n,&mut a,b"static m_u64 quot(m_u64 a,m_u64 b,m_u64 max){check(a<=max && b && b<=max);return a/b;}")?;
+    once(&s,&mut n,&mut a,b"static m_slice range(m_slice s,m_usize a,m_usize b){check(a<=b && b<=s.len);return (m_slice){s.data+a,b-a};}")?;
+    once(&s,&mut n,&mut a,b"static m_u8 get(m_slice s,m_usize i){check(i<s.len);return s.data[i];}")?;
+    once(&s,&mut n,&mut a,b"static m_u64 word(m_words s,m_usize i){check(i<s.len);return s.data[i];}")?;
+    once(&s,&mut n,&mut a,b"static void f_print_bytes(m_slice s){check(fwrite(s.data,1,s.len,stdout)==s.len);}")?;
+    once(&s,&mut n,&mut a,b"static void f_eprint_bytes(m_slice s){check(fwrite(s.data,1,s.len,stderr)==s.len);}")?;
+    once(&s,&mut n,&mut a,b"static void f_print_str(m_slice s){f_print_bytes(s);}")?;
+    once(&s,&mut n,&mut a,b"static void f_print_uint(m_u64 n){check(printf(\"%llu\",(unsigned long long)n)>=0);}")?;
+    storage(&s,&mut n,&mut a)
+}
+// The six numbered callees remain separate proof obligations. Bind their
+// signatures, including the parameter order and mutability, to this call
+// graph. A declaration without a definition (or vice versa) cannot match.
+fn pair(s: &[u8], n: &mut Names, a: &mut Spans, proto: &[u8], header: &[u8]) -> Option<()> {
+    let start = once(&s,&mut n,&mut a,&proto)?;
+    let body = once(&s,&mut n,&mut a,&header)?;
+    if start >= body { return None; }
+    Some(())
+}
+fn callees(s: &[u8], n: &mut Names, a: &mut Spans) -> Option<()> {
+    pair(&s,&mut n,&mut a,b"m_opt_unit Xinitialize(Rarena *v_a);",b"m_opt_unit Xinitialize(Rarena *v_a){")?;
+    pair(&s,&mut n,&mut a,b"m_opt_unit Xprimitives(Rarena *v_a);",b"m_opt_unit Xprimitives(Rarena *v_a){")?;
+    pair(&s,&mut n,&mut a,b"void Xskip(m_slice v_s,Rreader *v_p);",b"void Xskip(m_slice v_s,Rreader *v_p){")?;
+    pair(&s,&mut n,&mut a,b"m_opt_unit Xdeclaration(m_slice v_s,Rreader *v_p,Rarena *v_a);",
+        b"m_opt_unit Xdeclaration(m_slice v_s,Rreader *v_p,Rarena *v_a){")?;
+    pair(&s,&mut n,&mut a,b"void Xdecimal(m_usize v_n);",b"void Xdecimal(m_usize v_n){")?;
+    pair(&s,&mut n,&mut a,b"void Xdescribe(m_slice v_s,const Rreader *v_p,const Rarena *v_a,m_usize v_t,m_usize v_depth);",
+        b"void Xdescribe(m_slice v_s,const Rreader *v_p,const Rarena *v_a,m_usize v_t,m_usize v_depth){")?;
+    for k in 241usize..248 {
+        if n.end[k] == 0 || mentions(&s,n.at[k],n.end[k])? != 2 { return None; }
+    }
+    Some(())
+}
+fn read(s: &[u8], r: &mut Run) -> Option<()> {
+    let mut n = Names { at: [0usize;256], end: [0usize;256] };
+    let mut a = Spans { from: [0usize;64], to: [0usize;64], count: 0 };
+    let mut file = Shape { depth: 0, cond: 0, stack: [0usize;8], literal: 0, words: 0, rename: 0, entries: 0 };
+    shape(&s,&mut n,&mut file)?;
+    keep(&mut a,file.literal,line(&s,file.literal))?;
+    keep(&mut a,file.words,line(&s,file.words))?;
+    once(&s,&mut n,&mut a,b"m_u8 Xrun(m_slice v_s,m_bool v_cert);")?;
+    let body = once(&s,&mut n,&mut a,b"m_u8 Xrun(m_slice v_s,m_bool v_cert){")?;
+    let mut p = Scan { at: body };
+    markers(&s,&mut p,&mut n,&mut r)?;
+    arena(&s,&mut p,&mut n,r.bad)?;
+    reader(&s,&mut p,&mut n,&mut r)?;
+    advance(&s,&mut p,&mut n,&mut r)?;
+    if !diagnosis(&s,&mut p,&mut n) { return None; }
+    route(&s,&mut p,&mut n,&mut r)?;
+    status(&s,&mut p,&mut n,&mut r)?;
+    runtime(&s,&mut n,&mut a)?;
+    callees(&s,&mut n,&mut a)?;
+    for i in 0usize..a.count { if a.to[i] > body { return None; } }
+    keep(&mut a,body,p.at)?;
+    hygiene(&s,&mut n,&a)
+}
+
+fn numeral(k: usize) uses io {
+    if k == 0 { print_str("BiZ"); }
+    else { print_str("Pk"); print_uint(k as u64); }
+}
+fn value(name: &[u8], k: usize) uses io {
+    print_str("(def Dr"); print_bytes(&name); print_str(" BiI "); numeral(k); print_str(")\n");
+}
+fn step(name: &[u8], k: usize) uses io {
+    print_str("(def Dr"); print_bytes(&name); print_str(" (-> BiI BiI) ");
+    if k == 1 { print_str("BiS"); }
+    else {
+        print_str("(fn i BiI ");
+        for j in 0usize..k { print_str("(BiS "); }
+        print_str("i");
+        for j in 0usize..k { print_str(")"); }
+        print_str(")");
+    }
+    print_str(")\n");
+}
+fn test_op(equal: bool) uses io {
+    if equal { print_str("BiEq)\n"); } else { print_str("BiNe)\n"); }
+}
+fn emit(r: &Run) uses io {
+    value(b"Limit",r.limit);
+    print_str("(def DrFill (-> BiI BiI) (fn len BiI ");
+    if r.fill { print_str("len))\n"); } else { print_str("BiZ))\n"); }
+    value(b"Init",r.init);
+    value(b"Start",r.start);
+    value(b"Byte",r.byte);
+    print_str("(def DrMark (-> Prop Prop) (fn mode Prop ");
+    if r.mark { print_str("mode))\n"); } else { print_str("(Not mode)))\n"); }
+    value(b"Max",r.max);
+    print_str("(def DrPosition (-> BiI BiI) (fn i BiI ");
+    if r.position { print_str("i))\n"); } else { print_str("BiZ))\n"); }
+    step(b"Increment",r.increment);
+    print_str("(def DrCount (-> Prop BiI Prop) (fn mode Prop m BiI (-> mode (BiEq m ");
+    numeral(r.count); print_str("))))\n");
+    value(b"Cursor",r.cursor);
+    value(b"Used",r.used);
+    value(b"Proofs",r.proofs);
+    value(b"Checks",r.checks);
+    value(b"Segment",r.segment);
+    print_str("(def DrAt (-> BiI BiI) (fn k BiI ");
+    if r.at { print_str("k))\n"); } else { print_str("BiZ))\n"); }
+    print_str("(def DrBreak (-> BiI BiI Prop) "); test_op(r.stop);
+    print_str("(def DrLast (-> BiI BiI Prop) "); test_op(r.last);
+    step(b"Next",r.next);
+    step(b"Resume",r.resume);
+    print_str("(def DrRoute (-> Prop BiI BiI BiI Prop) (fn mode Prop k BiI old BiI new BiI (-> mode (Iff (BiEq k ");
+    numeral(r.route);
+    if r.strict { print_str(") (BiLt old new)))))\n"); } else { print_str(") (BiLe old new)))))\n"); }
+    print_str("(def DrExit (-> Prop BiI BiI Prop) (fn mode Prop p BiI c BiI (And (BiNe p ");
+    numeral(r.no_proofs); print_str(") (-> mode (BiNe c "); numeral(r.no_checks); print_str(")))))\n");
+    value(b"Bad",r.bad);
+    value(b"OK",r.ok);
+}
+fn main() -> u8 uses io, alloc {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    let mut r = empty();
+    if read(&s,&mut r) == None { return 1; }
+    emit(&r);
+    0
+}
+
+#[test]
+fn constants() {
+    let mut p = Scan { at: 0 };
+    assert constant(b"6ULL",&mut p) == Some(6usize);
+    p.at = 0;
+    assert constant(b"7ULL",&mut p) == None;
+    p.at = 0;
+    assert constant(b"00ULL",&mut p) == None;
+}
+#[test]
+fn bindings() {
+    let mut n = Names { at: [0usize;256], end: [0usize;256] };
+    let mut p = Scan { at: 0 };
+    let s = b"list_t12_34 t12_34 list_t12_34 t12_34 t99_100 t99_100 m_record_21 storage_21 storage_22";
+    assert eat(&s,&mut p,&mut n,b"L1 T1 L1");
+    assert !eat(&s,&mut p,&mut n,b"D174");
+    assert eat(&s,&mut p,&mut n,b"T1 D174 T174 Rarena Xstorage");
+    assert !eat(&s,&mut p,&mut n,b"Xstorage");
+}

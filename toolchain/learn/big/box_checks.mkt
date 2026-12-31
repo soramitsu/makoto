@@ -1,0 +1,48 @@
+use domain::Axis;
+
+pub fn open() -> Axis {
+    Axis { lo: 0, hi: 0, lower: false, upper: false }
+}
+
+pub fn closed(lo: BigInt, hi: BigInt) -> Axis {
+    Axis { lo: lo, hi: hi, lower: true, upper: true }
+}
+
+// Every accepted row must have been measured once, without guide scores
+// entering either the observation log or the budget.
+pub fn exercise(s: score::Source, bounds: &[Axis], budget: usize,
+                target: Option<BigInt>, floor: Option<BigInt>, obs: &mut Vec<BigInt>)
+    -> run::Run uses alloc, time, io {
+    assert obs.len() == 0;
+    let r = boxes::minimize(s,&bounds,budget,target,floor,&mut obs);
+    assert r.stop != run::ACTIVE && r.stop != run::INVALID && r.stop != run::FAILED;
+    assert r.calls > 0 && r.calls <= budget && r.calls == r.source.calls;
+    assert r.reused == 0 && r.journal.measurements == r.calls;
+    assert obs.len() == r.calls*(bounds.len()+1);
+    let mut winner = 0usize;
+    for i in 1usize..r.calls {
+        if run::value(&r,&obs,i) < run::value(&r,&obs,winner) { winner = i; }
+    }
+    assert r.best == winner;
+    r
+}
+
+#[test]
+fn the_objective_prefix_is_separate_from_the_history() uses alloc, time, io {
+    let bounds = [closed(-4,4)];
+    let mut s = score::new(score::DISTANCE);
+    s.a = 2;
+    s.c = 1;
+    s.prefix = 2;
+    let mut data: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut data,2);
+    vec_push(&mut data,91BigInt);
+    let bad = boxes::minimize(s,&bounds,8,Some(0BigInt),None,&mut data);
+    assert bad.stop == run::INVALID && bad.source.calls == 0;
+    assert data.len() == 1 && data[0] == 91;
+    vec_push(&mut data,-35BigInt);
+    let r = boxes::minimize(s,&bounds,8,Some(0BigInt),None,&mut data);
+    assert r.stop == run::TARGET && r.calls == r.source.calls;
+    assert data.len() == 2+2*r.calls && data[0] == 91 && data[1] == -35;
+    assert run::input(&r,&data,r.best,0) == 2 && run::value(&r,&data,r.best) == 0;
+}

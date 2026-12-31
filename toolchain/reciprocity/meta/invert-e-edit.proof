@@ -1,0 +1,67 @@
+; The compact key reads exactly columns zero through two. Column
+; seven is the collision link. Leave all other columns unrestricted.
+(def EzKept (-> RwRow RwRow Prop)
+  (fn a RwRow b RwRow
+    (Pi P Prop
+      (-> (-> (McWordEq (a Rw0) (b Rw0)) (McWordEq (a Rw1) (b Rw1))
+              (McWordEq (a Rw2) (b Rw2)) (McWordEq (a Rw7) (b Rw7)) P) P))))
+(def EzEdit (-> RwMemory RwKey MsState MsState Prop)
+  (fn m RwMemory key RwKey S MsState U MsState
+    (Pi R Prop
+      (-> (-> (IcDomain S U) (RwView m (RwCompact key) S) (RwView m (RwCompact key) U)
+              (Pi x MsWord (-> (McLive S x) (EzKept (m S x) (m U x)))) R) R))))
+(thm EzEdited
+  (Pi m RwMemory key RwKey S MsState U MsState
+    (-> (EzEdit m key S U) (RwLinks m Rw7 S)
+        (And (McPrefix S U)
+          (And (Pi x MsWord (-> (McLive U x) (McLive S x))) (RwLinks m Rw7 U)))))
+  (fn m RwMemory key RwKey S MsState U MsState edit (EzEdit m key S U) links (RwLinks m Rw7 S)
+    (let reverse (Pi x MsWord (-> (McLive U x) (McLive S x)))
+    (let goal (And (McPrefix S U) (And reverse (RwLinks m Rw7 U)))
+    (let code (RwCompact key)
+      (edit goal
+        (fn domain (IcDomain S U) before (RwView m code S) after (RwView m code U)
+            keep (Pi x MsWord (-> (McLive S x) (EzKept (m S x) (m U x))))
+          (let forward (fn x MsWord (mp (McLive S x) (McLive U x) (domain x)))
+          (let back (fn x MsWord (mpr (McLive S x) (McLive U x) (domain x)))
+            (pair (McPrefix S U) (And reverse (RwLinks m Rw7 U))
+              (fn x MsWord live (McLive S x)
+                (let now (forward x live)
+                (let a (m S x) (let b (m U x)
+                (let eq (RwEqual (McRow U x) (McRow S x))
+                  (pair (McLive U x) eq now
+                    (keep x live eq
+                      (fn tag (McWordEq (a Rw0) (b Rw0)) first (McWordEq (a Rw1) (b Rw1))
+                          second (McWordEq (a Rw2) (b Rw2)) link (McWordEq (a Rw7) (b Rw7))
+                        (let same (RwComplete key (b Rw0) (b Rw1) (b Rw2) McZero
+                              (a Rw0) (a Rw1) (a Rw2) McZero tag first second (RwId McZero))
+                          (RwAcross (McRow U x) (code b) (McRow S x) (after x now)
+                            (RwBack (McRow S x) (code b)
+                              (RwAcross (McRow S x) (code a) (code b) (before x live) same))))))))))))
+              (pair reverse (RwLinks m Rw7 U) back
+                (fn x MsWord live (McLive U x) nz (Not (McWordEq x McZero))
+                  (let old (back x live)
+                  (let a (m S x) (let b (m U x)
+                    (keep x old (RwPointer U (b Rw7))
+                      (fn tag (McWordEq (a Rw0) (b Rw0)) first (McWordEq (a Rw1) (b Rw1))
+                          second (McWordEq (a Rw2) (b Rw2)) link (McWordEq (a Rw7) (b Rw7))
+                        (link (RwPointer U)
+                          (fn valid (Not (McWordEq (a Rw7) McZero))
+                            (forward (a Rw7) (links x old nz valid)))))))))))))))))))))
+; Updating the type memo in column six leaves all four projections intact.
+(thm EzMemo
+  (Pi m RwMemory key RwKey S MsState U MsState t MsWord v MsWord
+    (-> (IcDomain S U) (RwView m (RwCompact key) S) (RwView m (RwCompact key) U)
+        (IcWrite m S U t v) (EzEdit m key S U)))
+  (fn m RwMemory key RwKey S MsState U MsState t MsWord v MsWord
+      domain (IcDomain S U) before (RwView m (RwCompact key) S) after (RwView m (RwCompact key) U)
+      write (IcWrite m S U t v)
+      R Prop give (-> (IcDomain S U) (RwView m (RwCompact key) S) (RwView m (RwCompact key) U)
+                     (Pi x MsWord (-> (McLive S x) (EzKept (m S x) (m U x)))) R)
+    (give domain before after
+      (fn x MsWord live (McLive S x)
+        (let a (m S x)
+        (let kept (fn P Prop use (-> (McWordEq (a Rw0) (a Rw0)) (McWordEq (a Rw1) (a Rw1))
+                                 (McWordEq (a Rw2) (a Rw2)) (McWordEq (a Rw7) (a Rw7)) P)
+              (use (RwId (a Rw0)) (RwId (a Rw1)) (RwId (a Rw2)) (RwId (a Rw7))))
+          (IcRow m S U t v x write live (EzKept a) kept (fn eq (McWordEq t x) kept))))))))

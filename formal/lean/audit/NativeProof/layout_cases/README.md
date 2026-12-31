@@ -16,14 +16,15 @@ three additional changes to the checked, release and store translations.
 
 ## What runs
 
-- `corpus.mkt` generates 160 vector element cases. The independent
-  [Rust observer](../layout_cases.rs) checks this program, emits checked
-  and release C, and verifies each release translation against its Core.
+- `corpus.mkt` generates 160 vector element cases. The compiler front end
+  checks this program, the C emitter translates it for checked and release
+  builds, and each release translation is compared with its Core's emission.
 - `inventory.mkt` reads the ordered reserve calls and checks the identities
   of their elements. It also checks the 14 nominal store types, both
   reservation specializations and the six sites in their owning functions.
   The C probes measure the actual emitted names with `sizeof` and `_Alignof`.
-  The Rust probe derives alignment independently by comparing wrapper strides.
+  The [layout observer](../production/layouts.mkt) of the interpreter derives
+  alignment independently by comparing wrapper strides.
 - `layout_graph.mkt` follows by-value dependencies and records references to
   earlier nodes. It keeps the refined atomic payload in the graph and stops
   at pointer boundaries. The [cache observer](../layout_cache.rs) checks the
@@ -37,8 +38,9 @@ three additional changes to the checked, release and store translations.
 
 Set `KAMOTSU` to a compiler from this checkout. The script builds in a
 temporary copy. `--release` selects release-mode Cargo libraries for the
-Rust observers. The parent store audit uses `--models DIR` to reuse the
+cache observer, which still inspects the Rust interpreter. The parent store audit uses `--models DIR` to reuse the
 five Lean models it has just compiled and replayed. For repeated runs
 with frozen tools, `LAYOUT_CASES` and `RESERVE_AUDIT` select previously
-built Makoto executables. `LAYOUT_OBSERVER` and `LAYOUT_CACHE` may be
-set together to matching Rust executables. Use absolute paths.
+built Makoto executables. `MAKOTOC`, `CORE_EMIT_C` and `LAYOUT_OBSERVER`
+select built production programs, and `LAYOUT_CACHE` a built cache observer.
+Use absolute paths.

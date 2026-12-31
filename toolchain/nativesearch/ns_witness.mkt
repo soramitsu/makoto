@@ -1,0 +1,48 @@
+// Weights for one translation of a goal, which every search starts from.
+//
+//   witness(r, code, goal, prepared, c, why, t)   weights for every branch of
+//                                  the goal under a translation, added to the
+//                                  evidence `c`
+//   weigh(out, lifted, prepared, c)  the same for branches that exist
+//   shorten(v, n)                  drop the values after the first n
+//
+// On a failure the evidence is unchanged and `why` has the reason.
+use np_cert::Certificate;
+use np_compute::Rules;
+use np_goal::Goal;
+use np_goal::copy_goal;
+use np_rows::Branches;
+use ob_term::Terms;
+use ob_term::cat;
+use ob_term::push;
+
+pub fn shorten(v: &mut Vec<u64>, n: usize) { while v.len() > n decreases v.len()-n { let _last = np_map::pop(&mut v); } }
+
+fn text(out: &mut Vec<u8>, t: &Terms, id: u64) uses alloc {
+    let i = id as usize;
+    cat(&mut out,&t.names.bytes[t.names.starts[i]..t.names.starts[i+1]]);
+}
+
+pub fn weigh(out: &Branches, lifted: bool, prepared: bool, c: &mut Certificate) -> bool uses alloc {
+    let mut weights: Vec<u64> = vec_new();
+    let mut ends: Vec<u64> = vec_new();
+    for i in 0usize..np_rows::branch_count(&out) {
+        let found = if lifted { ns_simplex::refute(&out,i,&mut weights) } else { ns_eliminate::refute(&out,i,prepared,&mut weights) };
+        if !found { return false; }
+        push(&mut ends,weights.len() as u64);
+    }
+    let before = c.weights.len() as u64;
+    for i in 0usize..weights.len() { push(&mut c.weights,weights[i]); }
+    for i in 0usize..ends.len() { push(&mut c.ends,before+ends[i]); }
+    true
+}
+
+pub fn witness(r: &Rules, code: u64, goal: &Goal, prepared: bool, c: &mut Certificate, why: &mut Vec<u8>, t: &mut Terms) -> bool uses alloc {
+    let mut g = copy_goal(&goal);
+    let mut out = np_rows::no_branches();
+    if !np_translate::matrices(&r,code,&mut g,&mut out,&mut t) { text(&mut why,&t,out.why); return false; }
+    if weigh(&out,code == np_cert::LIFTED_PRODUCTS,prepared,&mut c) { return true; }
+    cat(&mut why,b"no bounded linear refutation");
+    if out.note != 0 { cat(&mut why,b"; omitted premise: "); text(&mut why,&t,out.note); }
+    false
+}

@@ -1,0 +1,400 @@
+// Choosing among translations of one Metal function by measurements. The
+// caller runs every variant and records its times. A record can only name a
+// variant: it adds no code, changes no program and proves nothing.
+//
+// Interface
+//   variants(p, id, r, problem)       all variants with their digests
+//   chosen(b, data, root, problem)    the variant that a feedback file selects
+//   put_chosen(out, b, data, c)       this variant as an object
+//   problem                           why there is none, one line
+use cert_text::List;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use image::Image;
+
+pub const UNIFORM: u64 = 0;
+pub const SCHEDULE: u64 = 1;
+pub const MIXED: u64 = 2;
+
+// The first policy is ordinary release lowering. The order is a part of the
+// digest of the set.
+const UNIFORM_POLICIES: [u8; 29] = b"default swizzle scalar native";
+const SCHEDULE_POLICIES: [u8; 45] = b"default interleave2 interleave4 calls2 calls4";
+const MIXED_POLICIES: [u8; 184] = b"default funnel_single funnel_half funnel_other funnel_single_half funnel_single_other funnel_half_other funnel_all shuffle_half shuffle_half_single shuffle_half_other shuffle_half_both";
+
+// What the caller asks for. A layout without rows adds no record writer.
+pub struct Request { pub item: Vec<u8>, pub core: Vec<u8>, pub device: bool, pub layout: cg_records::Layout, pub mode: u64 }
+
+pub struct Bundle { pub good: bool, pub d: Doc, pub root: usize, pub list: usize }
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::bytes::equal(&a,&b) }
+
+fn policies(mode: u64, i: usize) -> Vec<u8> uses alloc {
+    if mode == SCHEDULE { return cert_text::word(&SCHEDULE_POLICIES,i); }
+    if mode == MIXED { return cert_text::word(&MIXED_POLICIES,i); }
+    cert_text::word(&UNIFORM_POLICIES,i)
+}
+
+// The members that describe the function and how it was written. A map has
+// the words of its record, and stride is 0 for a device function.
+pub fn describe(d: &mut Doc, e: &cg_launch::Emission, item: &[u8], entry: &[u8], source: &[u8], stride: u64, factor: u64, unroll: bool) -> usize uses alloc {
+    let t = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,t,b"format",b"makoto-metal-1");
+    cert_value::put_text(&mut d,t,b"item",&item);
+    cert_value::put_text(&mut d,t,b"source",&source);
+    cert_value::put_text(&mut d,t,b"entry",&entry);
+    let params = cg_launch::parameters(&e,&mut d);
+    cert_value::member(&mut d,t,b"params",params);
+    let ret = cg_launch::returned(&e,&mut d);
+    cert_value::member(&mut d,t,b"result",ret);
+    cert_value::put_integer(&mut d,t,b"ops",e.ops as i64);
+    if stride == 0 {
+        let words = cert_value::null(&mut d);
+        cert_value::member(&mut d,t,b"input_words",words);
+        let items = cert_value::null(&mut d);
+        cert_value::member(&mut d,t,b"items_per_thread",items);
+    } else {
+        cert_value::put_integer(&mut d,t,b"input_words",stride as i64);
+        cert_value::put_integer(&mut d,t,b"items_per_thread",factor as i64);
+    }
+    cert_value::put_flag(&mut d,t,b"unroll",unroll);
+    t
+}
+
+// Whether a list in any order has a text.
+fn has_text(l: &List, words: &[u8]) -> bool {
+    let n = cert_text::entries(&l);
+    let mut i = 0usize;
+    while i < n {
+        if cert_text::compare_entry(&l,i,&words) == 0 { return true; }
+        i += 1;
+    }
+    false
+}
+
+// Add one way to start the function, unless its source is there already.
+fn variant(b: &mut Bundle, seen: &mut List, e: &cg_launch::Emission, r: &Request, policy: &[u8], unroll: bool, flat: bool, factor: u64, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut source: Vec<u8> = vec_new();
+    let mut entry: Vec<u8> = vec_new();
+    let mut stride = 0u64;
+    if !r.device {
+        stride = cg_launch::map(&e,factor,flat,&mut source,&mut problem);
+        if stride == 0 { return false; }
+        put(&mut entry,b"mk_map");
+    } else if flat {
+        if !cg_launch::constant_entry(&e,&mut source) { return true; }
+        put(&mut entry,b"mk_constant");
+    } else {
+        put(&mut source,&e.source);
+        put(&mut entry,b"mk_entry");
+    }
+    if r.layout.rows > 0 { cg_records::append(&mut source,r.layout); }
+    let digest = cert_digest::of(b"artifact",&source);
+    let id = cert_text::copy(&digest[7..digest.len()]);
+    if has_text(&seen,&id) { return true; }
+    cert_text::push(&mut seen,&id);
+    let t = describe(&mut b.d,&e,&r.item,&entry,&source,stride,factor,unroll);
+    cert_value::put_text(&mut b.d,t,b"id",&id);
+    cert_value::put_text(&mut b.d,t,b"policy",&policy);
+    cert_value::put_flag(&mut b.d,t,b"flat",flat);
+    cert_value::push(&mut b.d,b.list,t);
+    true
+}
+
+fn written(b: &mut Bundle, seen: &mut List, e: &cg_launch::Emission, r: &Request, policy: &[u8], unroll: bool, problem: &mut Vec<u8>) -> bool uses alloc {
+    for k in 0usize..2 {
+        if !variant(&mut b,&mut seen,&e,&r,&policy,unroll,k == 1,1,&mut problem) { return false; }
+        if r.device { continue; }
+        if !variant(&mut b,&mut seen,&e,&r,&policy,unroll,k == 1,2,&mut problem) { return false; }
+        if !variant(&mut b,&mut seen,&e,&r,&policy,unroll,k == 1,4,&mut problem) { return false; }
+    }
+    true
+}
+
+fn lowered(p: &Image, id: u64, policy: &[u8], unroll: bool, problem: &mut Vec<u8>) -> Option<cg_launch::Emission> uses alloc {
+    let choice = cg_metal::policy(&policy)?;
+    let mut m = cg_metal::module(id,unroll,choice);
+    if !cg_metal::lower(&p,&mut m) { put(&mut problem,&m.message); return None; }
+    cg_launch::emission(&p,&mut m,id)
+}
+
+pub fn variants(p: &Image, id: u64, r: &Request, problem: &mut Vec<u8>) -> Bundle uses alloc {
+    let mut d = cert_value::new();
+    let root = cert_value::table(&mut d);
+    let list = cert_value::array(&mut d);
+    let mut b = Bundle { good: false, d: d, root: root, list: list };
+    let mut seen = cert_text::list();
+    let mut i = 0usize;
+    while true {
+        let policy = policies(r.mode,i);
+        if policy.len() == 0 { break; }
+        for k in 0usize..2 {
+            let e = match lowered(&p,id,&policy,k == 1,&mut problem) { Some(made) => made, None => { return b; }, };
+            if !written(&mut b,&mut seen,&e,&r,&policy,k == 1,&mut problem) { return b; }
+        }
+        i += 1;
+    }
+    let text = cert_value::canonical(&b.d,list);
+    let set = cert_digest::of(b"recipe",&text);
+    cert_value::put_text(&mut b.d,root,b"format",b"makoto-metal-variants-1");
+    cert_value::put_text(&mut b.d,root,b"core",&r.core);
+    cert_value::put_text(&mut b.d,root,b"item",&r.item);
+    cert_value::put_flag(&mut b.d,root,b"device_function",r.device);
+    cert_value::put_text(&mut b.d,root,b"set",&set[7..set.len()]);
+    cert_value::member(&mut b.d,root,b"variants",list);
+    b.good = true;
+    b
+}
+
+// The value of a key, or NONE. Of repeated keys the last one counts.
+fn field(d: &Doc, n: usize, name: &[u8]) -> usize {
+    if n == NONE || cert_value::kind(&d,n) != cert_value::TABLE { return NONE; }
+    let mut found = NONE;
+    let mut c = cert_value::first(&d,n);
+    while c != NONE {
+        if cert_value::key_is(&d,c,&name) { found = c; }
+        c = cert_value::next(&d,c);
+    }
+    found
+}
+
+fn is_text(d: &Doc, n: usize) -> bool { n != NONE && cert_value::kind(&d,n) == cert_value::STRING }
+
+fn is_list(d: &Doc, n: usize) -> bool { n != NONE && cert_value::kind(&d,n) == cert_value::ARRAY }
+
+// 64 hexadecimal digits of either case.
+fn is_hex(d: &Doc, n: usize) -> bool uses alloc {
+    if !is_text(&d,n) { return false; }
+    let s = cert_value::text(&d,n);
+    if s.len() != 64 { return false; }
+    for i in 0usize..64 {
+        let c = s[i];
+        if !cert_text::is_digit(c) && !(c >= 97 && c <= 102) && !(c >= 65 && c <= 70) { return false; }
+    }
+    true
+}
+
+// An integer from 1 to 2^64-1, or 0. The reader keeps one above 2^63-1 as
+// its digits.
+fn positive(d: &Doc, n: usize) -> u64 uses alloc {
+    if n == NONE { return 0; }
+    let kind = cert_value::kind(&d,n);
+    if kind == cert_value::INTEGER {
+        let v = cert_value::value(&d,n);
+        if v > 0 { return v as u64; }
+        return 0;
+    }
+    if kind != cert_value::FLOAT { return 0; }
+    let s = cert_value::text(&d,n);
+    let mut v = 0u64;
+    for i in 0usize..s.len() {
+        if !cert_text::is_digit(s[i]) { return 0; }
+        v = v*10+((s[i]-48) as u64);
+    }
+    v
+}
+
+fn all_hex(d: &Doc, list: usize) -> bool uses alloc {
+    let mut c = cert_value::first(&d,list);
+    while c != NONE {
+        if !is_hex(&d,c) { return false; }
+        c = cert_value::next(&d,c);
+    }
+    true
+}
+
+// Two lists of the same texts. b has only texts.
+fn same_texts(d: &Doc, a: usize, b: usize) -> bool uses alloc {
+    if !is_list(&d,a) || cert_value::size(&d,a) != cert_value::size(&d,b) { return false; }
+    let mut x = cert_value::first(&d,a);
+    let mut y = cert_value::first(&d,b);
+    while x != NONE && y != NONE {
+        if !is_text(&d,x) || cert_value::compare_text(&d,x,&d,y) != 0 { return false; }
+        x = cert_value::next(&d,x);
+        y = cert_value::next(&d,y);
+    }
+    true
+}
+
+// A selected record: its place, its variant and twice its median time as
+// two halves that do not overflow.
+#[derive(Copy)]
+pub struct Choice { pub good: bool, record: usize, node: usize, variant: usize, low: u64, high: u64 }
+
+fn nothing() -> Choice { Choice { good: false, record: 0, node: NONE, variant: 0, low: 0, high: 0 } }
+
+// The two middle times in ascending order. The sum of both is twice the
+// median. The words of a problem, or none.
+fn middle(d: &Doc, list: usize, n: usize, c: &mut Choice, problem: &mut Vec<u8>) -> bool uses alloc {
+    if !is_list(&d,list) || cert_value::size(&d,list) != n { put(&mut problem,b"incomplete timing"); return false; }
+    let mut times = [0u64; 256];
+    let mut at = cert_value::first(&d,list);
+    for i in 0usize..n {
+        let t = positive(&d,at);
+        if t == 0 { put(&mut problem,b"invalid duration"); return false; }
+        let mut j = i;
+        while j > 0 && times[j-1] > t decreases j { times[j] = times[j-1]; j -= 1; }
+        times[j] = t;
+        at = cert_value::next(&d,at);
+    }
+    c.low = times[(n-1)/2];
+    c.high = times[n/2];
+    true
+}
+
+fn is_faster(a: &Choice, b: &Choice) -> bool {
+    if !b.good { return true; }
+    (a.low as u128)+(a.high as u128) < (b.low as u128)+(b.high as u128)
+}
+
+// The node of the variant with this id, and its number in k.
+fn variant_of(b: &Bundle, id: &[u8], k: &mut Choice) -> bool {
+    let mut c = cert_value::first(&b.d,b.list);
+    let mut n = 0usize;
+    while c != NONE {
+        if cert_value::text_is(&b.d,cert_value::find(&b.d,c,b"id"),&id) { k.variant = n; return true; }
+        n += 1;
+        c = cert_value::next(&b.d,c);
+    }
+    false
+}
+
+// A feedback file belongs to one set of variants of one program.
+fn is_current(b: &Bundle, d: &Doc, root: usize) -> bool uses alloc {
+    let format = field(&d,root,b"format");
+    if !is_text(&d,format) || !cert_value::text_is(&d,format,b"makoto-metal-pgo-1") { return false; }
+    for i in 0usize..3 {
+        let name = cert_text::word(b"item core set",i);
+        let own = field(&d,root,&name);
+        if !is_text(&d,own) || cert_value::compare_text(&d,own,&b.d,cert_value::find(&b.d,b.root,&name)) != 0 { return false; }
+    }
+    let device = field(&d,root,b"device_function");
+    if device == NONE || cert_value::kind(&d,device) != cert_value::BOOL { return false; }
+    if cert_value::is_true(&d,device) != cert_value::is_true(&b.d,cert_value::find(&b.d,b.root,b"device_function")) { return false; }
+    if !is_hex(&d,field(&d,root,b"workload")) { return false; }
+    let registry = field(&d,field(&d,root,b"device"),b"registry_id");
+    if !is_text(&d,registry) { return false; }
+    let words = cert_value::text(&d,registry);
+    words.len() > 0
+}
+
+fn measured(b: &Bundle, d: &Doc, r: usize, checks: usize, seen: &mut List, c: &mut Choice, problem: &mut Vec<u8>) -> bool uses alloc {
+    let id = field(&d,r,b"id");
+    if !is_text(&d,id) { put(&mut problem,b"missing variant"); return false; }
+    let name = cert_value::text(&d,id);
+    if !variant_of(&b,&name,&mut c) { put(&mut problem,b"unknown variant"); return false; }
+    let width = positive(&d,field(&d,r,b"width"));
+    if width == 0 || width > 1024 { put(&mut problem,b"bad width"); return false; }
+    let mut pair: Vec<u8> = vec_new();
+    cert_text::number(&mut pair,c.variant as u64);
+    put(&mut pair,b" ");
+    cert_text::number(&mut pair,width);
+    let mut again = false;
+    if has_text(&seen,&pair) { again = true; }
+    cert_text::push(&mut seen,&pair);
+    let work = positive(&d,field(&d,field(&d,r,b"air"),b"instructions"));
+    if again || !same_texts(&d,field(&d,r,b"checks"),checks) || !is_hex(&d,field(&d,r,b"library")) || work == 0 {
+        put(&mut problem,b"invalid or unmatched Metal measurements");
+        return false;
+    }
+    middle(&d,field(&d,r,b"ns"),cert_value::size(&d,checks),&mut c,&mut problem)
+}
+
+/// The fastest record, and of equal ones the first.
+pub fn chosen(b: &Bundle, d: &Doc, root: usize, problem: &mut Vec<u8>) -> Choice uses alloc {
+    let mut best = nothing();
+    if !is_current(&b,&d,root) { put(&mut problem,b"stale or incompatible Metal profile"); return best; }
+    let records = field(&d,root,b"records");
+    if !is_list(&d,records) || cert_value::size(&d,records) == 0 || cert_value::size(&d,records) > 512 {
+        put(&mut problem,b"invalid record count");
+        return best;
+    }
+    let checks = field(&d,root,b"checks");
+    if !is_list(&d,checks) || cert_value::size(&d,checks) < 3 || cert_value::size(&d,checks) > 256 || !all_hex(&d,checks) {
+        put(&mut problem,b"missing reference checks");
+        return best;
+    }
+    let mut seen = cert_text::list();
+    let mut baseline = false;
+    let mut r = cert_value::first(&d,records);
+    let mut i = 0usize;
+    while r != NONE {
+        let mut one = nothing();
+        if !measured(&b,&d,r,checks,&mut seen,&mut one,&mut problem) { return nothing(); }
+        if one.variant == 0 { baseline = true; }
+        one.record = i;
+        one.node = r;
+        if is_faster(&one,&best) { best = one; best.good = true; }
+        i += 1;
+        r = cert_value::next(&d,r);
+    }
+    if !baseline { put(&mut problem,b"profile lacks baseline"); return nothing(); }
+    best
+}
+
+// A value of the feedback file. Its numbers keep the text of the reader, and
+// of repeated keys the last one counts.
+fn put_value(out: &mut Vec<u8>, d: &Doc, n: usize, depth: usize) uses alloc decreases depth {
+    assert depth > 0;
+    let k = cert_value::kind(&d,n);
+    if k == cert_value::FLOAT { let words = cert_value::text(&d,n); put(&mut out,&words); return; }
+    if k != cert_value::ARRAY && k != cert_value::TABLE { cert_value::put_canonical(&mut out,&d,n); return; }
+    let all = cert_value::last_members(&d,n);
+    if k == cert_value::ARRAY { put(&mut out,b"["); } else { put(&mut out,b"{"); }
+    for i in 0usize..all.len() {
+        if i > 0 { put(&mut out,b","); }
+        if k == cert_value::TABLE {
+            let name = cert_value::key(&d,all[i]);
+            diag::put_json_string(&mut out,&name);
+            put(&mut out,b":");
+        }
+        put_value(&mut out,&d,all[i],depth-1);
+    }
+    if k == cert_value::ARRAY { put(&mut out,b"]"); } else { put(&mut out,b"}"); }
+}
+
+// Half of a+b as the nearest binary64, in the fewest digits that read back
+// equal. A lost bit below 2^64 only has to be known, for it is far below the
+// last digit.
+fn put_half(out: &mut Vec<u8>, a: u64, b: u64) uses alloc {
+    let sum = (a as u128)+(b as u128);
+    let mut bits = 0u64;
+    if sum < 18446744073709551616 { bits = std::binary64::from_u64(sum as u64)-4503599627370496; }
+    else { bits = std::binary64::from_u64((sum/2) as u64 | (sum%2) as u64); }
+    let words = match std::float_shortest::shortest(bits) { Some(all) => all, None => { assert false; return; }, };
+    put(&mut out,&words);
+}
+
+fn put_profile(out: &mut Vec<u8>, d: &Doc, root: usize, c: &Choice) uses alloc {
+    put(&mut out,b"\"profile\":{\"device\":");
+    put_value(&mut out,&d,field(&d,root,b"device"),256);
+    put(&mut out,b",\"library\":");
+    put_value(&mut out,&d,field(&d,c.node,b"library"),256);
+    put(&mut out,b",\"median_ns\":");
+    put_half(&mut out,c.low,c.high);
+    put(&mut out,b",\"record\":");
+    cert_text::number(&mut out,c.record as u64);
+    put(&mut out,b",\"width\":");
+    put_value(&mut out,&d,field(&d,c.node,b"width"),256);
+    put(&mut out,b",\"workload\":");
+    put_value(&mut out,&d,field(&d,root,b"workload"),256);
+    put(&mut out,b"}");
+}
+
+pub fn node(b: &Bundle, c: &Choice) -> usize { cert_value::nth(&b.d,b.list,c.variant) }
+
+/// The selected variant with the record that selected it. Its members have
+/// ascending names, and `profile` stands before `result`.
+pub fn put_chosen(out: &mut Vec<u8>, b: &Bundle, d: &Doc, root: usize, c: &Choice) uses alloc {
+    let all = cert_value::members(&b.d,node(&b,&c));
+    for i in 0usize..all.len() {
+        if i == 0 { put(&mut out,b"{"); } else { put(&mut out,b","); }
+        let name = cert_value::key(&b.d,all[i]);
+        if is(&name,b"result") { put_profile(&mut out,&d,root,&c); put(&mut out,b","); }
+        diag::put_json_string(&mut out,&name);
+        put(&mut out,b":");
+        cert_value::put_canonical(&mut out,&b.d,all[i]);
+    }
+    put(&mut out,b"}");
+}

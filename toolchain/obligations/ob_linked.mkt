@@ -319,94 +319,121 @@ fn two_arms(t: &Terms, a: u64, first: u64, second: u64) -> bool {
     second != P_SOME || arg(&t,y,0) != 0
 }
 
-pub fn recognize(w: &mut World, id: u64, params: &[u64], d: Pair, steps: &[u64]) -> Option<Linked> uses alloc {
+// What the source of an accepted function selects, with the emitted
+// definition of its measure function.
+pub struct Site { pub own: u64, pub measure: u64, pub tail: u64, pub depth: u64, pub params: Vec<u64>, pub rank: u64, pub sort: u64 }
+
+// The site has no function when the source has another form.
+pub fn site(w: &mut World, id: u64) -> Option<Site> uses alloc {
     let f = spec_fn(&mut w,id,0)?;
-    let mut no = missing();
+    let mut ranked: Vec<u64> = vec_new();
     let mut s = Source { helper: 0, record: 0, tail: 0, depth: 0 };
-    match source(&w.p,f) { Some(x) => { s = x; }, None => { return Some(no); }, }
+    let mut found = false;
+    match source(&w.p,f) { Some(x) => { s = x; found = true; }, None => {}, }
+    if !found {
+        let mut empty: Vec<u64> = vec_new();
+        let mut none = Site { own: 0, measure: 0, tail: 0, depth: 0, params: empty, rank: 0, sort: 0 };
+        return Some(none);
+    }
     let span = get(&w.p,f,SPECFN_SPAN);
     let tail = field_name(&mut w,s.record,s.tail as usize,span)?;
     let depth = field_name(&mut w,s.record,s.depth as usize,span)?;
     let helper = spec_fn(&mut w,s.helper,span)?;
     let mut env = new_env();
-    let mut ranked: Vec<u64> = vec_new();
     let rank = ob_spec::definition(&mut w,helper,&mut env,&mut ranked)?;
     let own = spec_fn_term(&mut w,id,span)?;
     let measure = spec_fn_term(&mut w,s.helper,span)?;
-    if params.len() != 6 || ranked.len() != 3 || steps.len() != 1 { return Some(no); }
+    let mut out = Site { own: own, measure: measure, tail: tail, depth: depth, params: ranked, rank: rank.b, sort: rank.a };
+    Some(out)
+}
+
+pub fn recognize(w: &mut World, id: u64, params: &[u64], d: Pair, steps: &[u64]) -> Option<Linked> uses alloc {
+    let s = site(&mut w,id)?;
+    emitted(&s,&params,d,&steps,&mut w.t)
+}
+
+// The emitted definition `d` of the function has the accepted form too.
+pub fn emitted(s: &Site, params: &[u64], d: Pair, steps: &[u64], t: &mut Terms) -> Option<Linked> uses alloc {
+    let mut no = missing();
+    if s.own == 0 { return Some(no); }
+    let own = s.own;
+    let measure = s.measure;
+    let tail = s.tail;
+    let depth = s.depth;
+    if params.len() != 6 || s.params.len() != 3 || steps.len() != 1 { return Some(no); }
     let acc = params[0];
     let output = params[1];
     let history = params[3];
     let option = params[4];
-    let input = ranked[0];
-    if kind(&w.t,option) != OPTION_C || kind(&w.t,d.b) != CDITE { return Some(no); }
-    let record = arg(&w.t,option,0);
-    let guard = arg(&w.t,d.b,1);
-    let domain = arg(&w.t,d.b,2);
-    let body = arg(&w.t,d.b,3);
+    let input = s.params[0];
+    if kind(&t,option) != OPTION_C || kind(&t,d.b) != CDITE { return Some(no); }
+    let record = arg(&t,option,0);
+    let guard = arg(&t,d.b,1);
+    let domain = arg(&t,d.b,2);
+    let body = arg(&t,d.b,3);
     let mut b = Budget { left: MAX_NODES-1 };
     let mut a = 1u64;
     let mut own_calls = 0u64;
     let mut c = 1u64;
-    match calls(&w.t,domain,0,&mut b,1,256) { Some(n) => { a = n; }, None => {}, }
+    match calls(&t,domain,0,&mut b,1,256) { Some(n) => { a = n; }, None => {}, }
     if a != 0 { return Some(no); }
-    match calls(&w.t,body,own,&mut b,1,256) { Some(n) => { own_calls = n; }, None => {}, }
+    match calls(&t,body,own,&mut b,1,256) { Some(n) => { own_calls = n; }, None => {}, }
     if own_calls != 1 { return Some(no); }
-    match calls(&w.t,arg(&w.t,d.b,4),0,&mut b,1,256) { Some(n) => { c = n; }, None => {}, }
+    match calls(&t,arg(&t,d.b,4),0,&mut b,1,256) { Some(n) => { c = n; }, None => {}, }
     if c != 0 { return Some(no); }
-    if arg(&w.t,d.b,0) != output || ranked[1] != option || kind(&w.t,record) != NAMED_C
-        || kind(&w.t,rank.a) != INT_C || d.a != output || acc == history { return Some(no); }
+    if arg(&t,d.b,0) != output || s.params[1] != option || kind(&t,record) != NAMED_C
+        || kind(&t,s.sort) != INT_C || d.a != output || acc == history { return Some(no); }
 
-    let h = var(history,&mut w.t);
-    let expected = t2(b"(. (+ ($0 $1) 1) toNat)",measure,h,&mut w.t);
-    if steps[0] != expected || !two_arms(&w.t,rank.b,P_SOME,P_NONE) { return Some(no); }
-    let n = arg(&w.t,arg(&w.t,rank.b,1),0)-1;
-    let nv = var(n,&mut w.t);
-    let nd = proj(nv,depth,&mut w.t);
-    let add = t1(b"(+ $0 1)",nd,&mut w.t);
-    let zero = num(0,&mut w.t);
-    let iv = var(input,&mut w.t);
-    if arg(&w.t,rank.b,0) != iv || n == input || arg(&w.t,rank.b,2) != add || arg(&w.t,rank.b,4) != zero { return Some(no); }
+    let h = var(history,&mut t);
+    let expected = t2(b"(. (+ ($0 $1) 1) toNat)",measure,h,&mut t);
+    if steps[0] != expected || !two_arms(&t,s.rank,P_SOME,P_NONE) { return Some(no); }
+    let n = arg(&t,arg(&t,s.rank,1),0)-1;
+    let nv = var(n,&mut t);
+    let nd = proj(nv,depth,&mut t);
+    let add = t1(b"(+ $0 1)",nd,&mut t);
+    let zero = num(0,&mut t);
+    let iv = var(input,&mut t);
+    if arg(&t,s.rank,0) != iv || n == input || arg(&t,s.rank,2) != add || arg(&t,s.rank,4) != zero { return Some(no); }
 
     let mut premise = domain;
-    let second = is_infix(&w.t,domain,AND);
-    if second { premise = arg(&w.t,domain,2); }
-    if kind(&w.t,premise) != FORALL { return Some(no); }
-    let link = arg(&w.t,premise,0);
-    let implication = arg(&w.t,premise,2);
-    if !is_infix(&w.t,implication,IMP) { return Some(no); }
-    let facts = arg(&w.t,implication,2);
-    if !is_infix(&w.t,facts,AND) { return Some(no); }
-    let kept_claim = arg(&w.t,facts,2);
-    let lv = var(link,&mut w.t);
-    let holds = t2(b"(= $0 (some $1))",h,lv,&mut w.t);
-    if arg(&w.t,premise,1) != record || arg(&w.t,implication,1) != holds { return Some(no); }
-    let ld = proj(lv,depth,&mut w.t);
-    let target = le(zero,ld,&mut w.t);
+    let second = is_infix(&t,domain,AND);
+    if second { premise = arg(&t,domain,2); }
+    if kind(&t,premise) != FORALL { return Some(no); }
+    let link = arg(&t,premise,0);
+    let implication = arg(&t,premise,2);
+    if !is_infix(&t,implication,IMP) { return Some(no); }
+    let facts = arg(&t,implication,2);
+    if !is_infix(&t,facts,AND) { return Some(no); }
+    let kept_claim = arg(&t,facts,2);
+    let lv = var(link,&mut t);
+    let holds = t2(b"(= $0 (some $1))",h,lv,&mut t);
+    if arg(&t,premise,1) != record || arg(&t,implication,1) != holds { return Some(no); }
+    let ld = proj(lv,depth,&mut t);
+    let target = le(zero,ld,&mut t);
     let mut bound: Vec<u8> = vec_new();
     cat(&mut bound,b".1");
-    if !path(&w.t,arg(&w.t,facts,1),target,&mut bound,256) || !two_arms(&w.t,kept_claim,P_SOME,P_NONE) { return Some(no); }
-    let child = arg(&w.t,arg(&w.t,kept_claim,1),0)-1;
-    let cv = var(child,&mut w.t);
-    let cd = proj(cv,depth,&mut w.t);
-    let strict = lt(cd,ld,&mut w.t);
-    let lt_tail = proj(lv,tail,&mut w.t);
-    if arg(&w.t,kept_claim,0) != lt_tail || arg(&w.t,kept_claim,2) != strict || !is_true(&w.t,arg(&w.t,kept_claim,4)) { return Some(no); }
+    if !path(&t,arg(&t,facts,1),target,&mut bound,256) || !two_arms(&t,kept_claim,P_SOME,P_NONE) { return Some(no); }
+    let child = arg(&t,arg(&t,kept_claim,1),0)-1;
+    let cv = var(child,&mut t);
+    let cd = proj(cv,depth,&mut t);
+    let strict = lt(cd,ld,&mut t);
+    let lt_tail = proj(lv,tail,&mut t);
+    if arg(&t,kept_claim,0) != lt_tail || arg(&t,kept_claim,2) != strict || !is_true(&t,arg(&t,kept_claim,4)) { return Some(no); }
 
-    if kind(&w.t,body) != LET || !two_arms(&w.t,arg(&w.t,body,3),P_NONE,P_SOME) { return Some(no); }
-    let m = arg(&w.t,body,0);
-    let arms = arg(&w.t,body,3);
-    let node = arg(&w.t,arg(&w.t,arms,3),0)-1;
-    let call = arg(&w.t,arms,4);
-    let av = var(acc,&mut w.t);
-    let mv = var(m,&mut w.t);
-    let node_v = var(node,&mut w.t);
-    let node_tail = proj(node_v,tail,&mut w.t);
-    if kind(&w.t,call) != APP || count(&w.t,call) != 3 { return Some(no); }
+    if kind(&t,body) != LET || !two_arms(&t,arg(&t,body,3),P_NONE,P_SOME) { return Some(no); }
+    let m = arg(&t,body,0);
+    let arms = arg(&t,body,3);
+    let node = arg(&t,arg(&t,arms,3),0)-1;
+    let call = arg(&t,arms,4);
+    let av = var(acc,&mut t);
+    let mv = var(m,&mut t);
+    let node_v = var(node,&mut t);
+    let node_tail = proj(node_v,tail,&mut t);
+    if kind(&t,call) != APP || count(&t,call) != 3 { return Some(no); }
     let ids = [acc, history, guard, m, node, link, child];
     for i in 0usize..7 { for k in 0usize..i { if ids[k] == ids[i] { return Some(no); } } }
-    if arg(&w.t,body,1) != option || arg(&w.t,body,2) != h || arg(&w.t,arms,0) != mv || arg(&w.t,arms,2) != av
-        || arg(&w.t,call,0) != own || arg(&w.t,call,2) != node_tail { return Some(no); }
+    if arg(&t,body,1) != option || arg(&t,body,2) != h || arg(&t,arms,0) != mv || arg(&t,arms,2) != av
+        || arg(&t,call,0) != own || arg(&t,call,2) != node_tail { return Some(no); }
     let mut l = Linked { found: true, measure: measure, component: expected, tail: tail, depth: depth, second: second, bound: bound };
     Some(l)
 }

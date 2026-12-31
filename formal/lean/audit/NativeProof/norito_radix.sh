@@ -1,35 +1,23 @@
 #!/bin/sh
-# Regenerate the payload equations from Ukehi and locate all five refusals.
+# Regenerate the payload equations with the production modules and locate
+# all five refusals.
 set -eu
 usage() {
     echo "usage: $0 --package PATH" >&2
     exit "$1"
 }
-adapter=
 case ${1-} in
     --package) [ "$#" -eq 2 ] || usage 2; package=$2 ;;
     --package=*) [ "$#" -eq 1 ] || usage 2; package=${1#*=} ;;
-    --build-observer) [ "$#" -eq 2 ] || usage 2; adapter=$(CDPATH='' cd "$2" && pwd -P) ;;
     --help|-h) usage 0 ;;
     *) usage 2 ;;
 esac
-if [ -z "$adapter" ]; then
-    [ -n "$package" ] || usage 2
-    package=$(CDPATH='' cd "$package" && pwd -P)
-fi
+[ -n "$package" ] || usage 2
+package=$(CDPATH='' cd "$package" && pwd -P)
 . "$(dirname "$0")/probe.sh"
-native=$root/crates/kamotsu/src/native_proof
-"$probe" classifier "$native/radix_equations.rs" > "$work/classify.rs"
-"$probe" interval "$native/instances.rs" > "$work/interval.rs"
-cp "$here/radix_adapter.rs" "$work/main.rs"
-cp "$here/radix_publication.rs" "$work/publication.rs"
-sh "$here/compile_observer.sh" "$work" "$work/main.rs" radix-adapter
-if [ -n "$adapter" ]; then
-    cp "$work/radix-adapter" "$adapter/"
-    exit 0
-fi
+. "$here/production/tools.sh"
 mkdir "$work/MakotoPkg"
-(cd "$root" && "$work/radix-adapter" "$package" "$work/MakotoPkg/Defs.lean")
+production_radix "$package" payload "$work/MakotoPkg/Defs.lean"
 cd "$work"
 cp MakotoPkg/Defs.lean original
 cp "$here/NoritoRadix.lean.inc" Checked.lean

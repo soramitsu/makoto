@@ -14,6 +14,8 @@
 //              by the path the compiler reports, by a name that does not
 //              depend on the host, and the staged copies of library headers
 //   provider   {target, lock, qualified} when OpenSSL is the static provider
+//   windows    {headers, services} on Windows, whose programs read only
+//              headers that the toolchain carries, see rc_windows
 use cert_text::List;
 use cert_text::byte;
 use cert_text::fill;
@@ -266,6 +268,21 @@ pub fn extend(d: &mut Doc, h: usize, more: u64, list: &mut Diagnostics) -> bool 
 // library was not measured.
 pub fn restricted(d: &mut Doc, h: usize, part: u64, target: usize) -> usize uses alloc {
     if !covers(needs(&d,h),part) { return NONE; }
+    let windows = find(&d,h,b"windows");
+    if windows != NONE {
+        if !has(part,rc_target::RUNTIME) { return empty(&mut d); }
+        let mut own = copied(&mut d,h);
+        if part == rc_target::RUNTIME {
+            // The services alone, without a provider measured for others.
+            own = empty(&mut d);
+            let headers = member(&d,windows,b"services");
+            let table = cert_value::put_table(&mut d,own,b"windows");
+            cert_value::put_text(&mut d,table,b"headers",&headers);
+            cert_value::put_text(&mut d,table,b"services",&headers);
+        }
+        set_needs(&mut d,own,part);
+        return own;
+    }
     let out = empty(&mut d);
     set_needs(&mut d,out,part);
     let from = cert_value::members(&d,find(&d,h,b"libraries"));
@@ -308,6 +325,7 @@ fn copied(d: &mut Doc, n: usize) -> usize uses alloc {
 }
 
 pub fn binds_runtime(d: &Doc, h: usize, target: usize) -> bool uses alloc {
+    if find(&d,h,b"windows") != NONE { return true; }
     let units = rc_units::reachable(needs(&d,h),target);
     let table = find(&d,h,b"units");
     for i in 0usize..units.len() { let name = rc_units::name(units[i],target); if find(&d,table,&name) == NONE { return false; } }
@@ -317,6 +335,8 @@ pub fn binds_runtime(d: &Doc, h: usize, target: usize) -> bool uses alloc {
 // The digest of what the runtime's units read, or nothing when no unit is
 // needed or one is not inventoried. Each unit has its own list.
 pub fn runtime_headers(d: &Doc, h: usize, target: usize) -> Vec<u8> uses alloc {
+    let windows = find(&d,h,b"windows");
+    if windows != NONE { return member(&d,windows,b"headers"); }
     let units = rc_units::reachable(needs(&d,h),target);
     if units.len() == 0 { return cert_text::copy(b""); }
     let mut text = cert_text::copy(b"makoto.host-runtime.headers.v1\n");
@@ -368,6 +388,8 @@ pub fn components(d: &Doc, h: usize, carried: &Object, target: usize, out: &mut 
         let name = cert_value::key(&d,all[i]);
         if provider != NONE && is(&name,b"openssl") { continue; }
         let headers = member(&d,all[i],b"headers");
+        // The lock of a Windows provider names every file already.
+        if find(&d,h,b"windows") != NONE { cert_value::put_text(&mut out,table,&name,&headers); continue; }
         let mut text = fill(b"makoto.runtime-component.v1\n{}\nheaders {}\n",&name,&headers,b"");
         put_rows(&mut text,&d,find(&d,all[i],b"archives"));
         let made = rc_base::text_digest(&text);

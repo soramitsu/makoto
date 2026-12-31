@@ -17,7 +17,9 @@ selections live alongside the package names in the source. The checked
 inventory includes the [checked replay driver](../checked_replay/),
 both checksum observers, the UTF-8 machine and the
 [Saniwa entry readers](../saniwa/native_entries/README.md), their entry
-selections and the drivers for mutations and archive replay. The release inventory adds the linked
+selections, the [program that makes and replays their
+evidence](../saniwa/linked_proofs/main.mkt) and the drivers for mutations
+and archive replay. The release inventory adds the linked
 CRC memory driver, [stack checks](../release/slot_stack/README.md),
 [scalar proof drivers](../release/slot_claims/README.md),
 [array checks](../release/array_entries/README.md),

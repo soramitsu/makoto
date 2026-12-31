@@ -42,13 +42,17 @@ use ob_induction::add_goal;
 use ob_induction::goal_at;
 use ob_induction::new_goals;
 use ob_term::AND;
+use ob_term::BOOL_C;
 use ob_term::EXISTS;
 use ob_term::FALSE;
 use ob_term::IFF;
 use ob_term::INT_C;
+use ob_term::MATCH;
 use ob_term::NOT;
+use ob_term::OPTION_C;
 use ob_term::OR;
 use ob_term::Terms;
+use ob_term::VAR;
 use ob_term::arg;
 use ob_term::imp;
 use ob_term::kind;
@@ -56,7 +60,7 @@ use ob_term::leaf;
 use ob_term::not;
 use ob_term::push;
 
-const MAX_STEPS: usize = 128;
+pub const MAX_STEPS: usize = 128;
 const MAX_DEPTH: u64 = 12;
 
 fn limit(g: &mut Goal, t: &mut Terms) -> bool uses alloc { fail(&mut g,b"native proof limit: derivation tree",&mut t) }
@@ -170,8 +174,10 @@ fn apply(r: &Rules, code: u64, x: u64, y: u64, g: &mut Goal, out: &mut Goals, t:
     ok
 }
 
-// Append the simplified goals that a step leaves.
-fn expand(r: &Rules, code: u64, x: u64, y: u64, g: &mut Goal, out: &mut Goals, t: &mut Terms) -> bool uses alloc {
+// Append the simplified goals that a step leaves. `g` serves as the working
+// copy. On a refusal it has the reason, and nothing in `out` counts. BY is no
+// step of this kind. A search can call this, and `replay` calls nothing else.
+pub fn expand(r: &Rules, code: u64, x: u64, y: u64, g: &mut Goal, out: &mut Goals, t: &mut Terms) -> bool uses alloc {
     if !single_scope(&mut g,&mut t) { return false; }
     if code == SPLIT { return np_steps::split_at(&r,&mut g,x as usize,&mut out,&mut t); }
     let mut parts = new_goals();
@@ -182,6 +188,46 @@ fn expand(r: &Rules, code: u64, x: u64, y: u64, g: &mut Goal, out: &mut Goals, t
         add_goal(&mut out,&p);
     }
     true
+}
+
+// The positions of the goal variables that a search may split, in the order
+// of their use: first the variables of the claim and the subjects of its
+// matches, then the subjects of matches in the premises.
+pub fn split_candidates(r: &Rules, g: &Goal, t: &Terms) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut ids: Vec<u64> = vec_new();
+    let joined = np_steps::joined_option(&g,&t);
+    if joined != 0 { push(&mut ids,joined); }
+    let mut work = 3000usize;
+    let mut todo: Vec<u64> = vec_new();
+    push(&mut todo,g.claim);
+    for phase in 0usize..2 {
+        while todo.len() > 0 && work > 0 {
+            work -= 1;
+            let a = pop(&mut todo);
+            let k = kind(&t,a);
+            if k == VAR && phase == 0 { push(&mut ids,arg(&t,a,0)); }
+            if k == MATCH {
+                let s = arg(&t,a,0);
+                if kind(&t,s) == VAR { push(&mut ids,arg(&t,s,0)); }
+                let mut i = 2usize;
+                while i < ob_term::count(&t,a) { push(&mut todo,arg(&t,a,i)); i += 2; }
+                push(&mut todo,s);
+                continue;
+            }
+            let parts = np_cases::children(a,&t);
+            np_map::append(&mut todo,&parts);
+        }
+        for i in 0usize..g.hyps.len() { push(&mut todo,g.hyps[i]); }
+    }
+    let places = np_goal::outer_table(&g);
+    for i in 0usize..ids.len() {
+        let at = np_map::get(&places,ids[i]);
+        if at == 0 || at > 65536 || np_map::contains(&out,at-1) { continue; }
+        let c = g.binders[BIND*((at-1) as usize)+1];
+        if kind(&t,c) == BOOL_C || kind(&t,c) == OPTION_C || ob_datatypes::variants(&r.d.bodies.types,c) != 0 { push(&mut out,at-1); }
+    }
+    out
 }
 
 // Add the branches of all leaves. `most` is the number of weight vectors.

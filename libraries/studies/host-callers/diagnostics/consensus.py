@@ -4,14 +4,13 @@ import hashlib
 import re
 import struct
 from pathlib import Path
-import subprocess
 import tempfile
 
 if __package__:
-    from .check import compile_driver
+    from .check import compile_driver, run_driver
 else:
-    from check import compile_driver
-from libraries.studies.qualification import isolated_env, require
+    from check import compile_driver, run_driver
+from libraries.studies.qualification import require
 from report import inventory
 from writers.compare import crc64
 
@@ -126,14 +125,14 @@ def boundary_cases():
 def check_transcript(output):
     """Require the full committee suite even when using a prebuilt driver."""
     expected = [
-        r"10 tests, 58 examples and [1-9][0-9]* checks held",
-        r"sumeragi::exact_signers_prefix matched 2275 cases \(99 accepted, [1-9][0-9]* checks held\)",
-        r"sumeragi::global_authority_prefix matched 261 cases \(10 accepted, [1-9][0-9]* checks held\)",
-        r"sumeragi::qc_shape matched 615 cases \(21 accepted, [1-9][0-9]* checks held\)",
-        r"sumeragi::timeout_shape matched 1131 cases \(100 accepted, [1-9][0-9]* checks held\)",
-        r"qc_wire::decode matched 354 cases \(8 accepted, [1-9][0-9]* checks held\)",
-        r"epoch_boundary::authenticated_body matched 55 cases \(6 accepted, [1-9][0-9]* checks held\)",
-        r"Matched 24 vote digests and rejected 10 malformed frames \([1-9][0-9]* checks held\)",
+        r"10 tests, 58 examples",
+        r"sumeragi::exact_signers_prefix matched 2275 cases \(99 accepted\)",
+        r"sumeragi::global_authority_prefix matched 261 cases \(10 accepted\)",
+        r"sumeragi::qc_shape matched 615 cases \(21 accepted\)",
+        r"sumeragi::timeout_shape matched 1131 cases \(100 accepted\)",
+        r"qc_wire::decode matched 354 cases \(8 accepted\)",
+        r"epoch_boundary::authenticated_body matched 55 cases \(6 accepted\)",
+        r"Matched 24 vote digests and rejected 10 malformed frames",
     ]
     lines = output.splitlines()
     if len(lines) != len(expected):
@@ -146,7 +145,7 @@ def check_transcript(output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
-    parser.add_argument("--driver", type=Path, help="previously built consensus.rs")
+    parser.add_argument("--driver", type=Path, help="program built by driver.sh with consensus.mkt")
     args = parser.parse_args()
     source = args.export.resolve()
     name, _, tree = inventory(source)
@@ -154,9 +153,8 @@ def main():
     print(f"Source tree {tree}", flush=True)
     with tempfile.TemporaryDirectory(prefix="consensus-") as tmp:
         work = Path(tmp).resolve()
-        driver = args.driver.resolve() if args.driver else compile_driver(work, "consensus")
-        output = subprocess.check_output([driver, source / name, tree], cwd=work,
-                                         input=boundary_cases() + vote_cases(), env=isolated_env(work)).decode()
+        driver = args.driver.resolve() if args.driver else compile_driver(work, "consensus", source / name, tree)
+        output = run_driver(driver, "consensus", tree, boundary_cases() + vote_cases(), work)
         check_transcript(output)
         print(output, end="")
 

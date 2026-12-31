@@ -42,28 +42,40 @@ verify_source() (
     "$release" source "$family" "$work" >"$work/source"
 )
 
-rebuild_image() {
-    local image tool arg
-    local -a command
+# The archived caller is a Rust program and nothing here can link it again.
+# Rebuild the C object that went into it. Then read the archived image as
+# data and tie it to the recorded digests of the image and its sources.
+check_image() {
+    local image arg
+    local -a command=()
     image=${MACHO_IMAGE:-$(build_reader image)}
     mkdir "$work/build"
-    cp "$work/archive/"{main.rs,selfcheck.rs,oracles.rs,timing.rs,kernel.c} "$work/build/"
-    for tool in clang rustc; do
-        "$release" "$tool" "$family" "$work" >"$work/argv"
-        command=()
-        while IFS= read -r -d '' arg; do command+=("$arg"); done <"$work/argv"
-        [[ ${command[0]} == "$tool" ]]
-        (cd "$work/build"; "${command[@]}" >&2)
-    done
+    cp "$work/archive/kernel.c" "$work/build/"
+    "$release" clang "$family" "$work" >"$work/argv"
+    while IFS= read -r -d '' arg; do command+=("$arg"); done <"$work/argv"
+    [[ ${command[0]} == clang ]]
+    (cd "$work/build"; "${command[@]}" >&2)
     cmp "$work/build/kernel.o" "$work/archive/kernel.o" >&2
     echo '["*_4main6corpus3ffi12record_batch","_makoto_23niue_fee_reconciliation_14reconciliation_record_batch"]' >"$work/selectors"
-    "$image" relink "$work/archive/measure" "$work/build/measure" "$work/selectors" >"$work/comparison"
-    "$release" rebuild "$family" "$work" >"$work/rebuild"
+    "$image" relink "$work/archive/measure" "$work/archive/measure" "$work/selectors" >"$work/comparison"
+    "$release" image "$family" "$work" >"$work/image"
+}
+
+# Record the exact files of a threaded caller that the benchmark accepted.
+caller_record() {
+    local name sum comma=''
+    printf '{"thread_cpu":true,"files":{'
+    for name in main.rs oracles.rs selfcheck.rs timing.rs kernel.c kernel.o measure; do
+        sum=$(shasum -a 256 <"$1/$name")
+        printf '%s"%s":"%s"' "$comma" "$name" "${sum%% *}"
+        comma=,
+    done
+    printf '}}\n'
 }
 
 replay_release() {
     verify_source
-    rebuild_image
+    check_image
     release_inputs "$work/archive" "$1" >"$work/rechecked"
     cmp "$work/manifest" "$work/rechecked" >&2
 }

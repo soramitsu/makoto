@@ -1,7 +1,7 @@
 """Compare keyed_lookup::open and open_batch in the linked trial with Rust witnesses.
 
 Run with EXPORT --deps /path/to/iroha/target/debug/deps using the Rust toolchain
-that built Iroha. Supply --driver FILE to reuse a compiled lookup.rs, or
+that built Iroha. Supply --driver FILE to reuse a driver.sh build, or
 --vectors DIR instead of --deps to replay a retained cases.bin offline.
 """
 
@@ -12,8 +12,8 @@ import subprocess
 import sys
 import tempfile
 
-from check import check_record_comparisons, compile_driver
-from libraries.studies.qualification import isolated_env, require
+from check import check_record_comparisons, compile_driver, run_driver
+from libraries.studies.qualification import require
 from report import inventory
 
 # Bind the expected presence bits, original values, pins and all rejection cases
@@ -40,7 +40,7 @@ def main():
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--deps", type=Path, help="Iroha target/debug/deps built with the active rustc")
     inputs.add_argument("--vectors", type=Path, help="directory with previously generated cases.bin")
-    parser.add_argument("--driver", type=Path, help="previously built lookup.rs")
+    parser.add_argument("--driver", type=Path, help="program built by driver.sh with lookup.mkt")
     args = parser.parse_args()
     source = args.export.resolve()
     name, _, tree = inventory(source)
@@ -53,10 +53,9 @@ def main():
             generate(source, args.deps.resolve(), work)
         data = (vectors / "cases.bin").read_bytes()
         require(hashlib.sha256(data).hexdigest() == CASES_SHA256, "Review the keyed lookup vectors")
-        driver = args.driver.resolve() if args.driver else compile_driver(work, "lookup")
-        output = subprocess.check_output([driver, source / name, tree], cwd=work, input=data,
-                                         env=isolated_env(work)).decode()
-        check_record_comparisons(output, "1172 single and 60 batch replies matched (6 accepted, 1232 with contracts, ")
+        driver = args.driver.resolve() if args.driver else compile_driver(work, "lookup", source / name, tree)
+        output = run_driver(driver, "lookup", tree, data, work)
+        check_record_comparisons(output, "1172 single and 60 batch replies matched (6 accepted, 1232 with contracts)")
         print(output, end="")
 
 

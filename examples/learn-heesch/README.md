@@ -11,6 +11,11 @@ tile a fundamental domain, ruling it out as a finite example. The
 [search beyond twelve cells](BEYOND.md) found two more shapes with seven
 coronas, and both also tile.
 
+The [newest modes](MATCHED.md) start from small tiles with matching rules on
+their edges, turn the best ones into plain shapes, and search those from
+scratch. They also sample plain shapes of 18 to 24 cells. They found no
+candidate either.
+
 ## Run
 
 ```sh
@@ -23,6 +28,11 @@ sh examples/learn-prizes/build.sh heesch "$work/study"
 "$work/study" --survivors
 "$work/study" --larger
 "$work/study" --beyond
+"$work/study" --matched
+"$work/study" --matched-more
+"$work/study" --plain
+"$work/study" --plain-more
+"$work/study" --sample
 ```
 
 ## What a result means
@@ -112,10 +122,12 @@ on 8 and 12 with `--deep`.
 ## Limits
 
 - Only polyhexes through eight cells are covered completely. The
-  additional samples reach sixteen cells. The target allows 200.
+  additional samples reach sixteen cells, and 18 to 127 cells in the
+  [newest modes](MATCHED.md). The target allows 200.
+- The first five modes hold a shape in one 16-cell key and a period in 127
+  cells. The newest modes take 200 cells, bounding spans that sum to 29, and
+  up to 16 copies of 200 cells per period.
 - The census does not try tilings with more than six copies per period,
   and each lattice gets 60 cover steps. The `--survivors`, `--larger`
   and `--beyond` runs go further.
-- A useful next step is a larger or edge-matched family with the stronger
-  searches. All 187 small shapes resolved so far stop at two coronas or
-  fewer.
+- All 187 small shapes resolved so far stop at two coronas or fewer.

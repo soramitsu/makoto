@@ -178,6 +178,25 @@ pub fn values(t: &Teacher, out: &mut [u64]) -> usize {
 
 struct Frame { x: u64, y: u64, trace: u64, shift: u32 }
 
+// Only the first 32 reached comparisons contribute, in execution order.
+// Zero denotes an unused slot. Less, equal and greater use 1, 2 and 3.
+fn record(frame: &mut Frame, order: u64) {
+    if frame.shift < 64 {
+        frame.trace = frame.trace | (order << frame.shift);
+        frame.shift += 2;
+    }
+}
+
+pub fn comparison_bit(trace: u64) -> bool {
+    let mut bits = trace;
+    let mut parity = false;
+    while bits != 0 {
+        if (bits & 3) == 1 { parity = !parity; }
+        bits = bits >> 2;
+    }
+    parity
+}
+
 fn execute(t: &Teacher, id: usize, frame: &mut Frame) -> u64 {
     let op = t.op[id];
     if op == program::FIELD {
@@ -198,11 +217,31 @@ fn execute(t: &Teacher, id: usize, frame: &mut Frame) -> u64 {
     if op == program::GE { return if a >= b { 1 } else { 0 }; }
     if op == program::LE { return if a <= b { 1 } else { 0 }; }
     let order = if a < b { 1u64 } else if a == b { 2u64 } else { 3u64 };
-    if frame.shift < 64 {
-        frame.trace = frame.trace | (order << frame.shift);
-        frame.shift += 2;
-    }
+    record(&mut frame,order);
     if a == b { 1 } else { 0 }
+}
+
+fn prefix(orders: &[u64]) -> bool {
+    let mut frame = Frame { x: 0, y: 0, trace: 0, shift: 0 };
+    for i in 0usize..orders.len() { record(&mut frame,orders[i]); }
+    comparison_bit(frame.trace)
+}
+
+#[test]
+fn comparison_bit_is_one_parity_over_the_bounded_prefix() {
+    let less = 1u64;
+    let equal = 2u64;
+    let greater = 3u64;
+    let pair = [greater,equal];
+    let once = [greater,less,equal];
+    let twice = [less,greater,less];
+    let mut repeated = [less;33];
+    assert !prefix(&pair[0..0]) && !prefix(&pair);
+    assert prefix(&once) && !prefix(&twice);
+    assert prefix(&repeated[0..31]) && !prefix(&repeated);
+    // Distinguish dropping the last comparison from dropping the first.
+    repeated[0] = equal;
+    assert prefix(&repeated);
 }
 
 pub fn run(t: &Teacher, x: u64, y: u64, trace: &mut u64) -> u64 {

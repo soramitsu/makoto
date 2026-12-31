@@ -7,6 +7,7 @@ use core_ids::FUNC_BODY;
 use core_ids::FUNC_EFFECTS;
 use core_ids::FUNC_INTRINSIC;
 use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
 use core_ids::FUNC_PARAMS;
 use core_ids::FUNC_PARTIAL;
 use core_ids::FUNC_REQUIRES;
@@ -15,6 +16,8 @@ use core_ids::FUNC_TEST;
 use core_ids::GHOSTKIND_ASSERT;
 use core_ids::LOCALDECL_GHOST;
 use core_ids::PROGRAM_FNS;
+use core_ids::QNAME_MODULE;
+use core_ids::QNAME_NAME;
 use core_ids::STMTCALL_ARGS;
 use core_ids::STMTCALL_CALLEE;
 use core_ids::STMTIF_ELSE_BLOCK;
@@ -43,11 +46,23 @@ use np_map::pop;
 use np_map::sort;
 use ob_goals::goal_digest;
 use ob_goals::quoted;
+use ob_items::OB;
+use ob_items::OB_CLASS;
+use ob_items::OB_ID;
+use ob_items::OB_SITE;
+use ob_items::Obligations;
 use ob_term::cat;
+use ob_term::cat_number;
 use ob_term::push;
+use ob_world::World;
+use ob_world::program_text;
 
 // The rule version of a closed-test statement.
 pub const RULES: u64 = 3;
+
+// Cells per obligation in `rows`: the function plus one, or 0 for an
+// obligation without such a goal, and the site of the assertion.
+pub const ROW: usize = 2;
 
 fn add_block(blocks: &mut Vec<u64>, p: &Image, b: u64) uses alloc { if len(&p,b) > 0 { push(&mut blocks,b); } }
 
@@ -127,6 +142,67 @@ pub fn assertions(p: &Image, id: u64) -> Option<Vec<u64>> uses alloc {
 pub fn pure_call_closure(p: &Image, id: u64) -> bool uses alloc {
     let mut sites: Vec<u64> = vec_new();
     scan(&p,id,false,&mut sites)
+}
+
+// The digest of the program with its prefix. It names the canonical form,
+// whatever the spacing of the input was.
+pub fn program(w: &World) -> Option<Vec<u8>> uses alloc {
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let bytes = image::encode(&s,ty,&w.p,w.p.root)?;
+    let digest = image::core_digest(&bytes)?;
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"sha256:");
+    cat(&mut out,&digest);
+    Some(out)
+}
+
+// The identity of the assertion at a site: MODULE::NAME#sSITE.assert.1.
+fn identity(w: &World, id: u64, at: u64) -> Vec<u8> uses alloc {
+    let label = get(&w.p,item(&w.p,get(&w.p,w.p.root,PROGRAM_FNS),id as usize),FUNC_NAME);
+    let mut out = program_text(&w,get(&w.p,label,QNAME_MODULE));
+    let own = program_text(&w,get(&w.p,label,QNAME_NAME));
+    cat(&mut out,b"::");
+    cat(&mut out,&own);
+    cat(&mut out,b"#s");
+    cat_number(&mut out,at);
+    cat(&mut out,b".assert.1");
+    out
+}
+
+// Add the sites of the assertions of a closed test. None for another function.
+fn eligible(w: &World, f: u64, sites: &mut Vec<u64>) -> Option<u64> uses alloc {
+    let found = assertions(&w.p,f)?;
+    for i in 0usize..found.len() { push(&mut sites,found[i]); }
+    Some(f)
+}
+
+// ROW cells for every obligation. None outside rules 2, or when an assertion
+// of a closed test does not have exactly one obligation.
+pub fn rows(w: &mut World, o: &Obligations) -> Option<Vec<u64>> uses alloc {
+    if w.rules != 2 { return None; }
+    let n = o.list.len()/OB;
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..n { push(&mut out,0); push(&mut out,0); }
+    for f in 0usize..len(&w.p,get(&w.p,w.p.root,PROGRAM_FNS)) {
+        if get(&w.p,item(&w.p,get(&w.p,w.p.root,PROGRAM_FNS),f),FUNC_TEST) == 0 { continue; }
+        let mut sites: Vec<u64> = vec_new();
+        let _test = eligible(&w,f as u64,&mut sites);
+        for k in 0usize..sites.len() {
+            let words = identity(&w,f as u64,sites[k]);
+            let label = ob_term::name(&words,&mut w.t);
+            let mut met = 0u64;
+            for i in 0usize..n {
+                if o.list[OB*i+OB_ID] != label { continue; }
+                if o.list[OB*i+OB_CLASS] != ob_class::ASSERT || o.list[OB*i+OB_SITE] != sites[k]+1 { return None; }
+                out[ROW*i] = (f as u64)+1;
+                out[ROW*i+1] = sites[k];
+                met += 1;
+            }
+            if met != 1 { return None; }
+        }
+    }
+    Some(out)
 }
 
 // The statement for the assertion `id`. `core` is the digest of the program

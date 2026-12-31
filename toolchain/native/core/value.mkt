@@ -64,7 +64,25 @@ pub fn take(c: &mut Core, b: &Scope, l: usize) -> usize uses alloc {
 // calls the function that releases a struct without storage, unless the
 // source marks the struct as Copy.
 pub fn frees(c: &Core, ty: usize) -> bool {
-    return core::owned(&c, ty) || (core::shape(&c, ty) == core::STRUCT && !items::copied(&c, ty));
+    return core::owned(&c, ty) || (core::shape(&c, ty) == core::STRUCT && !items::copied(&c, ty)) || holds(&c, ty);
+}
+
+// Whether this is an option of a struct that the seed takes for one with
+// storage: not Copy, and with a field that is not a scalar.
+pub fn holds(c: &Core, ty: usize) -> bool {
+    if core::shape(&c, ty) != core::OPTION { return false; }
+    let inner = core::element(&c, ty);
+    if core::shape(&c, inner) != core::STRUCT || items::copied(&c, inner) { return false; }
+    let d = core::definition(&c, inner);
+    let count = core::member_count(&c, d);
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        if core::composite(core::field_type(&c, d, i)) { return true; }
+        i += 1;
+    }
+    return false;
 }
 
 pub fn bind(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], l: usize, operand: usize, first: usize, limit: usize) -> usize uses alloc {
@@ -461,6 +479,14 @@ pub fn variant_index(c: &Core, s: &[u8], ty: usize, p: usize) -> usize {
     return n - 1;
 }
 
+// Whether this is an option of a vector other than Vec<u8>. The seed binds
+// one to a name, but has no way to give it up again.
+pub fn slots(c: &Core, ty: usize) -> bool {
+    if core::shape(&c, ty) != core::OPTION { return false; }
+    let inner = core::element(&c, ty);
+    return core::shape(&c, inner) == core::VEC && core::element(&c, inner) != core::U8;
+}
+
 // The visible name that [first, stop) consists of, if its local can give
 // up a value of type ty, or NONE. A refusal is left in b.
 fn movable(c: &Core, b: &mut Scope, s: &[u8], first: usize, stop: usize, ty: usize) -> usize {
@@ -471,7 +497,7 @@ fn movable(c: &Core, b: &mut Scope, s: &[u8], first: usize, stop: usize, ty: usi
     let own = core::local_type(&c, b.owner, l);
     let reference = l < core::param_count(&c, b.owner) && core::param_mode(&c, b.owner, l) != core::VALUE;
     if own != ty { let _ = refuse(&mut b, first, scope::MISMATCH); }
-    else if scope::name_gone(&b, i) || scope::name_lent(&b, i) || reference { let _ = refuse(&mut b, first, scope::OWNED); }
+    else if scope::name_gone(&b, i) || scope::name_lent(&b, i) || reference || slots(&c, ty) { let _ = refuse(&mut b, first, scope::OWNED); }
     return i;
 }
 
@@ -1263,7 +1289,7 @@ pub fn declared_type(c: &mut Core, b: &mut Scope, s: &[u8], name: usize, init: u
     let sign = next(&s, name);
     if at(&s, sign, b":") {
         let ty = items::value_type(&mut c, &b, &s, next(&s, sign));
-        if ty == 0 { return refuse(&mut b, next(&s, sign), scope::TYPE); }
+        if ty == 0 || ty == core::UNIT { return refuse(&mut b, next(&s, sign), scope::TYPE); }
         return ty;
     }
     let mut own = natural(&mut c, &mut b, &s, init, init, stop, DEEP);

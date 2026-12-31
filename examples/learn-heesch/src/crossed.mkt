@@ -436,3 +436,147 @@ fn a_long_period_is_found_and_converts() uses alloc {
     blocks[0] += 1;
     assert !check::covered_periodic(&shape, &blocks, 5*c.a, 5*c.b, 5*c.d);
 }
+
+// A block of 14 by 13 cells. The upper side has a bump and a dent nine apart,
+// the lower side three apart. Each side only fits its own half turn, so one
+// copy per period is never enough and two are.
+fn notched() -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut out, 364);
+    vec_push(&mut out, 5usize);
+    vec_push(&mut out, 0usize);
+    for r in 1usize..14 {
+        for q in 0usize..14 {
+            if (q == 8 && r == 1) || (q == 11 && r == 13) { continue; }
+            vec_push(&mut out, q);
+            vec_push(&mut out, r);
+        }
+    }
+    vec_push(&mut out, 2usize);
+    vec_push(&mut out, 14usize);
+    out
+}
+
+// The largest shapes the limits allow: 200 cells with spans of 29, and a bar
+// as long as the spans permit. Seven coronas have to fit both grids.
+#[test]
+fn seven_coronas_of_the_largest_shapes_fit() uses alloc {
+    let most = block(16, 200);
+    let long = block(28, 28);
+    assert wide::allowed(&most) && wide::spans(&most) == 29 && wide::spans(&long) == 29;
+    let mut s = wide::new(&most);
+    assert wide::run(&mut s, 7, 2000) == corona::REACHED;
+    let cells = wide::placed(&s.patch[0..s.kept]);
+    assert check::covered(&most, &cells, 7) && !check::covered(&most, &cells, 6);
+    let mut q = level::new(&most, 7, 2000, true);
+    assert level::run(&mut q) == corona::REACHED && q.deep == 7;
+    let other = wide::placed(&q.patch[0..q.kept]);
+    assert check::covered(&most, &other, 7) && !check::covered(&most, &other, 8);
+    let mut b = wide::new(&long);
+    assert wide::run(&mut b, 7, 2000) == corona::REACHED;
+    let bars = wide::placed(&b.patch[0..b.kept]);
+    assert check::covered(&long, &bars, 7) && !check::covered(&long, &bars, 8);
+    // A grid that could be too small is a limit. Ten coronas still fit.
+    assert wide::run(&mut b, 11, 1) == corona::LIMIT && b.steps == 0;
+    assert wide::run(&mut b, 10, 1) == corona::LIMIT && b.steps == 1;
+}
+
+// Sixteen copies of 200 cells are the longest period of the second round.
+#[test]
+fn the_largest_periods_fit() uses alloc {
+    let most = block(16, 200);
+    let s = wide::new(&most);
+    let mut c = wide::cycles(&s, 200);
+    assert cycle::find(&mut c, 16);
+    let place = cycle::tiles(&c);
+    let mut tiles = wide::repeated(&s, &place);
+    assert tiles.len() == 6400 && check::covered_periodic(&most, &tiles, c.a, c.b, c.d);
+    tiles[6399] += 1;
+    assert !check::covered_periodic(&most, &tiles, c.a, c.b, c.d);
+    let shape = notched();
+    assert shape.len() == 364 && wide::allowed(&shape) && wide::spans(&shape) == 29;
+    let t = wide::new(&shape);
+    let mut d = wide::cycles(&t, 200);
+    assert !cycle::find(&mut d, 1) && d.cut == 0 && d.tried == 336;
+    assert cycle::find(&mut d, 2);
+    let pair = cycle::tiles(&d);
+    let both = wide::repeated(&t, &pair);
+    assert both.len() == 728 && check::covered_periodic(&shape, &both, d.a, d.b, d.d);
+}
+
+// A lead needs both searches and no tiling. A tiler has the first only, a
+// shape with a finite number neither, and a step limit confirms nothing.
+#[test]
+fn leads_need_both_searches_and_no_tiling() uses alloc {
+    let half = block(4, 18);
+    let r = plain::confirm(&half, 7, 3000, 2, 200);
+    assert r.free == corona::REACHED && r.levels == corona::REACHED && r.copies == 1;
+    let cut = plain::confirm(&half, 7, 1, 1, 1);
+    assert cut.free == corona::LIMIT && cut.levels == corona::LIMIT;
+    let shapes = larger::complete(7);
+    let mut finite = 0usize;
+    for i in 0usize..shapes.len()/2 {
+        let key = point::get(&shapes, i);
+        if finite == 3 || !hex::hole_free(key, 7) || survey::tiling(key, 7, 1, 2) != 0 { continue; }
+        let v = survey::classify(key, 7, 3000);
+        if v.kind != survey::EXACT { continue; }
+        finite += 1;
+        let cells = list(key, 7);
+        let no = plain::confirm(&cells, v.coronas+1, 5000, 4, 200);
+        assert no.free == corona::EXHAUSTED && no.levels == corona::EXHAUSTED && no.copies == 0;
+        if v.coronas == 0 { continue; }
+        let yes = plain::confirm(&cells, v.coronas, 5000, 1, 200);
+        assert yes.free == corona::REACHED && yes.levels == corona::REACHED && yes.copies == 0;
+    }
+    assert finite == 3;
+}
+
+// With holes allowed, both searches must agree on whether a cover exists. The
+// any-order one reports a cover with holes and goes on to look for a disk.
+#[test]
+fn covers_with_holes_agree() uses alloc {
+    let shapes = larger::complete(7);
+    let mut holes = 0usize;
+    let mut none = 0usize;
+    for i in 0usize..shapes.len()/2 {
+        let key = point::get(&shapes, i);
+        if !hex::hole_free(key, 7) || survey::tiling(key, 7, 1, 2) != 0 { continue; }
+        let cells = list(key, 7);
+        let mut a = wide::new(&cells);
+        for target in 1usize..3 {
+            let code = wide::run(&mut a, target, 2000);
+            if code == corona::LIMIT { break; }
+            let mut b = level::new(&cells, target, 2000, false);
+            let other = level::run(&mut b);
+            if other != corona::LIMIT {
+                assert (other == corona::REACHED) == (code == corona::REACHED || a.loose);
+                if code == corona::EXHAUSTED { if a.loose { holes += 1; } else { none += 1; } }
+            }
+            if code != corona::REACHED { break; }
+        }
+    }
+    assert holes > 0 && none > 0;
+}
+
+// The row of five hexagons from --matched-more has three coronas and two more
+// dents than bumps, and exchanging them changes neither. A marked edge inside
+// the tile or a plain one outside would make it another tile.
+#[test]
+fn the_row_of_five_has_three_coronas() uses alloc {
+    let mut marks = [0usize; 60];
+    let key = row::listed(&mut marks);
+    let mut edges = [0usize; 60];
+    let outer = edges::outer(key, 5, &mut edges);
+    assert outer == 22 && hex::hole_free(key, 5) && edges::excess(&marks, 5) == -2;
+    let mut seen = 0usize;
+    for e in 0usize..30 { if marks[e] != marked::INNER { seen += 1; } }
+    for i in 0usize..outer { assert marks[edges[i]] <= marked::DENT; }
+    assert seen == outer;
+    let mut f = marked::new();
+    let mut other = [0usize; 60];
+    for swap in 0usize..2 {
+        for e in 0usize..30 { other[e] = if swap == 1 { plain::swapped(marks[e]) } else { marks[e] }; }
+        let p = edges::probe(&mut f, key, 5, &other, edges::PAIRS, 100000, 7);
+        assert p.depth == 3 && p.outcome == corona::EXHAUSTED;
+    }
+}

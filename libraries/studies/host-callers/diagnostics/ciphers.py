@@ -93,7 +93,7 @@ def argon(reference):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
-    parser.add_argument("--driver", type=Path, help="previously built ciphers.rs")
+    parser.add_argument("--driver", type=Path, help="program built by driver.sh with ciphers.mkt")
     parser.add_argument("--rust-reference", type=Path, help="argon2/conformance Rust reference executable")
     args = parser.parse_args()
     source = args.export.resolve()
@@ -102,8 +102,8 @@ def main():
     print(f"Source tree {tree}", flush=True)
     data = "\n".join([*streams(), *argon(args.rust_reference)]) + "\n"
     run_comparisons("ciphers", args.driver, source / name, tree, data.encode(), {
-        "total": 1248, "peer scratch (10000000 spec steps)": 1,
-    })
+        "total": 1248, "peer scratch": 1,
+    }, cases=(5, 14))
 
 
 if __name__ == "__main__":

@@ -213,9 +213,10 @@ fn fill(x: &mut Exec, c: usize, k: usize, data: &[u8]) -> bool uses alloc {
 
 // ---- Vectors ------------------------------------------------------------------------
 
-// The storage of one element, by the emitted C representation: size in bits
-// 0..56 and the exponent of the alignment above, or 0 when it overflows.
-fn layout(p: &Image, ty: u64, fuel: usize) -> u64 uses alloc
+// The storage of one element, by the emitted C representation: twice the size
+// plus the alignment, which divides the size and so is the lowest bit. 0 when
+// it exceeds the byte budget or needs a type that is still missing.
+fn layout(p: &Image, m: &mut int_types::Layouts, ty: u64, fuel: usize) -> u64 uses alloc
     decreases fuel
 {
     if fuel == 0 { return 0; }
@@ -226,26 +227,38 @@ fn layout(p: &Image, ty: u64, fuel: usize) -> u64 uses alloc
     if k == TY_INT { return scalar((int_bits(a)/8) as u64); }
     if k == TY_VEC { return pack(24,8); }
     if k == TY_BOX || k == TY_SHARED || k == TY_TASK { return scalar(8); }
-    if k == TY_ATOMIC { return layout(&p,a,fuel-1); }
+    if k == TY_ATOMIC { return layout(&p,&mut m,a,fuel-1); }
     if k == TY_ARRAY {
-        let e = layout(&p,ty_child(&p,ty),fuel-1);
-        if e == 0 || size_of(e) > MAX_SIZE/ty_ordinal(&p,ty) { return 0; }
+        let e = layout(&p,&mut m,ty_child(&p,ty),fuel-1);
+        if e == 0 || size_of(e) > RESERVE_LIMIT/ty_ordinal(&p,ty) { return 0; }
         return pack(size_of(e)*ty_ordinal(&p,ty),align_of(e));
     }
-    if k == TY_MUTEX { return after(scalar(4),layout(&p,a,fuel-1)); }
+    if k == TY_MUTEX { return after(scalar(4),layout(&p,&mut m,a,fuel-1)); }
     if k == TY_OPTION {
         let inner = tag(&p,int_types::strip(&p,a));
         if inner == TY_BOX || inner == TY_SHARED { return scalar(8); }
-        return after(scalar(1),layout(&p,a,fuel-1));
+        return after(scalar(1),layout(&p,&mut m,a,fuel-1));
     }
-    if k == TY_REFINED { return layout(&p,int_types::strip(&p,ty),fuel-1); }
-    if k == TY_STRUCT {
+    if k == TY_REFINED { return layout(&p,&mut m,int_types::strip(&p,ty),fuel-1); }
+    if k == TY_STRUCT || k == TY_ENUM {
+        let found = m.known[a as usize];
+        if found == 0 { m.missing = a+1; }
+        return if found < 2 { 0 } else { found };
+    }
+    0
+}
+
+// The layout of a named type, 0 when it lacks another one.
+fn record(p: &Image, m: &mut int_types::Layouts, a: u64) -> u64 uses alloc {
+    let kind = tag(&p,core_types::type_def(&p,a));
+    let fuel = 512usize;
+    if kind == core_ids::TYPEDEF_STRUCT {
         let fields = int_types::struct_fields(&p,a);
         let mut r = Record { size: 0, align: 1, fine: true };
-        for i in 0usize..len(&p,fields) { extend(&mut r,layout(&p,int_types::field_type(&p,fields,i),fuel-1)); }
+        for i in 0usize..len(&p,fields) { extend(&mut r,layout(&p,&mut m,int_types::field_type(&p,fields,i),fuel-1)); }
         return close(&r);
     }
-    if k == TY_ENUM {
+    if kind == core_ids::TYPEDEF_ENUM {
         if !int_types::enum_has_payloads(&p,a) { return scalar(4); }
         // Each variant is a struct. The union of all follows the tag.
         let mut size = 1u64;
@@ -253,7 +266,7 @@ fn layout(p: &Image, ty: u64, fuel: usize) -> u64 uses alloc
         for v in 0usize..int_types::variant_count(&p,a) {
             let types = int_types::variant_types(&p,a,v as u64);
             let mut r = Record { size: 0, align: 1, fine: true };
-            for i in 0usize..len(&p,types) { extend(&mut r,layout(&p,item(&p,types,i),fuel-1)); }
+            for i in 0usize..len(&p,types) { extend(&mut r,layout(&p,&mut m,item(&p,types,i),fuel-1)); }
             let arm = close(&r);
             if arm == 0 { return 0; }
             if size_of(arm) > size { size = size_of(arm); }
@@ -269,21 +282,16 @@ fn layout(p: &Image, ty: u64, fuel: usize) -> u64 uses alloc
 
 pub struct Record { size: u64, align: u64, fine: bool }
 
-// No element larger than the budget can be stored, so sizes above it need
-// no exact value.
-const MAX_SIZE: u64 = 9223372036854775807;
-
-fn log(n: u64) -> u64 { if n == 1 { 0 } else if n == 2 { 1 } else if n == 4 { 2 } else if n == 8 { 3 } else { 4 } }
-fn pack(size: u64, align: u64) -> u64 { if size >= RESERVE_LIMIT/4 { 0 } else { size | (log(align) << 61) } }
+fn pack(size: u64, align: u64) -> u64 { if size > RESERVE_LIMIT { 0 } else { 2*size+align } }
 fn scalar(n: u64) -> u64 { pack(n,n) }
-fn size_of(e: u64) -> u64 { e & 2305843009213693951 }
-fn align_of(e: u64) -> u64 { let one = 1u64; one << ((e >> 61) as u32) }
+fn align_of(e: u64) -> u64 { e & (0u64 -% e) }
+fn size_of(e: u64) -> u64 { if e == 0 { 0 } else { (e-align_of(e))/2 } }
 
 fn extend(r: &mut Record, e: u64) {
     if e == 0 || !r.fine { r.fine = false; return; }
     let a = align_of(e);
     let at = (r.size+a-1)/a*a+size_of(e);
-    if at >= RESERVE_LIMIT/4 { r.fine = false; return; }
+    if at > RESERVE_LIMIT { r.fine = false; return; }
     r.size = at;
     if a > r.align { r.align = a; }
 }
@@ -303,7 +311,25 @@ fn after(first: u64, second: u64) -> u64 {
 
 // The size of an array element or vector element in the emitted C, 0 when
 // it exceeds what the heap can hold.
-pub fn stride(p: &Image, ty: u64) -> u64 uses alloc { size_of(layout(&p,ty,512)) }
+pub fn stride(p: &Image, m: &mut int_types::Layouts, ty: u64) -> u64 uses alloc {
+    // The named types under way, each needed by the one before it.
+    let mut wait: Vec<u64> = vec_new();
+    let mut top = 0usize;
+    while top <= m.known.len() {
+        m.missing = 0;
+        let e = if top == 0 { layout(&p,&mut m,ty,512) } else { record(&p,&mut m,wait[top-1]) };
+        if m.missing != 0 {
+            int_heap::widen(&mut wait,top+1);
+            wait[top] = m.missing-1;
+            top += 1;
+        } else {
+            if top == 0 { return size_of(e); }
+            top -= 1;
+            m.known[wait[top] as usize] = if e == 0 { 1u64 } else { e };
+        }
+    }
+    0
+}
 
 fn reserve(x: &mut Exec, p: &Image, c: usize, func: u64) -> u64 uses alloc {
     let first = get(&p,item(&p,get(&p,func,FUNC_LOCALS),0),LOCALDECL_TY);
@@ -318,7 +344,7 @@ fn reserve(x: &mut Exec, p: &Image, c: usize, func: u64) -> u64 uses alloc {
     let want = length+n;
     if want <= capacity { return finish(&mut x,int_heap::boolean(true)); }
     // A refusal for the size must not consume an answer of the oracle.
-    let bytes = stride(&p,ty_child(&p,whole));
+    let bytes = stride(&p,&mut x.layouts,ty_child(&p,whole));
     let most = if bytes == 0 { 0u64 } else { RESERVE_LIMIT/bytes };
     if want > most { return finish(&mut x,int_heap::boolean(false)); }
     if !int_state::allocate(&mut x) { return finish(&mut x,int_heap::boolean(false)); }

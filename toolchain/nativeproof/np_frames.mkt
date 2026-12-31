@@ -1,0 +1,832 @@
+// The translation of goals about whole lists and frames. A few universal
+// premises are used at the indices of the conclusion. Premises about numbers
+// are chosen apart from them, so many ranges of other lists cannot displace
+// the premise about the list in question.
+use np_compute::Rules;
+use np_frame_parts::footprints;
+use np_frame_parts::int_list;
+use np_frame_parts::is_spec;
+use np_frame_parts::nodes;
+use np_frame_parts::sliced_calls;
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::binder_count;
+use np_goal::carriers;
+use np_goal::copy_goal;
+use np_goal::fail;
+use np_map::Table;
+use np_map::append;
+use np_map::contains;
+use np_map::get;
+use np_map::new_table;
+use np_map::pop;
+use np_map::set;
+use np_num::Num;
+use np_num::int_value;
+use np_num::lit;
+use np_rows::Branches;
+use np_rows::branch_count;
+use np_rows::refuse_with;
+use np_rows::settled;
+use np_term::F_DECIDE;
+use np_term::F_GET;
+use np_term::F_LEN;
+use np_term::F_REPLICATE;
+use np_term::F_SOME;
+use np_term::F_SUBRANGE;
+use np_term::F_TOBOOL;
+use np_term::F_UPDATE;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::choice;
+use np_term::head;
+use np_term::is_op;
+use np_term::left;
+use np_term::operands;
+use np_term::right;
+use np_term::slot;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BOOL_C;
+use ob_term::BTRUE;
+use ob_term::EQ;
+use ob_term::EXISTS;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::IFF;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LE;
+use ob_term::LIST;
+use ob_term::LIST_C;
+use ob_term::LT;
+use ob_term::MATCH;
+use ob_term::MUL;
+use ob_term::NAT;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NONE;
+use ob_term::NOT;
+use ob_term::OR;
+use ob_term::PROJ;
+use ob_term::PROP_C;
+use ob_term::SPECFN;
+use ob_term::SUB;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::conj;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk;
+use ob_term::mk1;
+use ob_term::mk3;
+use ob_term::num;
+use ob_term::push;
+use ob_term::seq_get;
+use ob_term::seq_len;
+use ob_unfold::Definitions;
+
+const MAX_PREMISES: usize = 4096;
+const MAX_NODES: usize = 131072;
+const MAX_BRANCHES: usize = 1024;
+
+// ---- Terms --------------------------------------------------------------------------------------
+
+// The proposition of a test that has a known result, or 0.
+pub fn tested(a: u64, t: &mut Terms) -> u64 uses alloc {
+    if !is_op(&t,a,EQ) { return 0; }
+    for side in 1usize..3 {
+        let call = arg(&t,a,side);
+        let value = kind(&t,arg(&t,a,3-side));
+        if applies(&t,call,1) != F_DECIDE && applies(&t,call,1) != F_TOBOOL { continue; }
+        let p = arg(&t,call,1);
+        if value == BTRUE { return p; }
+        if value == BFALSE { return ob_term::not(p,&mut t); }
+    }
+    0
+}
+
+fn carrier_kind(vars: &Table, a: u64, t: &Terms) -> u64 {
+    let c = get(&vars,arg(&t,a,0));
+    if c == 0 { 0 } else { kind(&t,c) }
+}
+
+fn scalar(a: u64, vars: &Table, room: &mut usize, t: &Terms) -> bool {
+    if room == 0 { return false; }
+    room -= 1;
+    let k = kind(&t,a);
+    if k == INT || k == TRUE || k == FALSE { return true; }
+    if k == VAR { let c = carrier_kind(&vars,a,&t); return c == INT_C || c == PROP_C; }
+    if k == NEG || k == NOT { return scalar(arg(&t,a,0),&vars,&mut room,&t); }
+    if k == INFIX {
+        let op = arg(&t,a,0);
+        if op != ADD && op != SUB && op != MUL && op != LT && op != LE && op != GT && op != GE && op != EQ && op != NE { return false; }
+        if !scalar(left(&t,a),&vars,&mut room,&t) { return false; }
+        return scalar(right(&t,a),&vars,&mut room,&t);
+    }
+    if k != APP || applies(&t,a,1) != F_LEN { return false; }
+    if kind(&t,arg(&t,a,1)) != VAR { return false; }
+    carrier_kind(&vars,arg(&t,a,1),&t) == LIST_C
+}
+fn is_scalar(a: u64, vars: &Table, most: usize, t: &Terms) -> bool { let mut room = most; scalar(a,&vars,&mut room,&t) }
+
+pub fn scalar_logic(a: u64, vars: &Table, room: &mut usize, t: &Terms) -> bool {
+    if room == 0 { return false; }
+    room -= 1;
+    let k = kind(&t,a);
+    if k == BTRUE || k == BFALSE || k == TRUE || k == FALSE { return true; }
+    if k == VAR { let c = carrier_kind(&vars,a,&t); if c == BOOL_C || c == PROP_C { return true; } }
+    if k == INFIX {
+        let op = arg(&t,a,0);
+        if op == EQ || op == NE || op == IFF || op == AND || op == OR || op == IMP {
+            if !scalar_logic(left(&t,a),&vars,&mut room,&t) { return false; }
+            return scalar_logic(right(&t,a),&vars,&mut room,&t);
+        }
+    }
+    if k == NOT || k == BNOT { return scalar_logic(arg(&t,a,0),&vars,&mut room,&t); }
+    let f = applies(&t,a,1);
+    if f == F_DECIDE || f == F_TOBOOL { return scalar_logic(arg(&t,a,1),&vars,&mut room,&t); }
+    scalar(a,&vars,&mut room,&t)
+}
+
+// Bound a goal before any copy of it, with the bodies of its local scopes.
+pub fn bounded(a: u64, room: &mut usize, depth: usize, t: &Terms) -> bool {
+    if room == 0 || depth > 192 { return false; }
+    room -= 1;
+    let k = kind(&t,a);
+    let n = count(&t,a);
+    let mut i = 0usize;
+    let mut at = slot(k,n,0);
+    while at != NO_SLOT {
+        if !bounded(arg(&t,a,at),&mut room,depth+1,&t) { return false; }
+        i += 1;
+        at = slot(k,n,i);
+    }
+    true
+}
+
+pub fn conclusion(a: u64, t: &Terms) -> u64 {
+    let mut x = a;
+    while is_op(&t,x,IMP) { x = right(&t,x); }
+    x
+}
+
+// A read of a list without the writes to it.
+fn frame_key(a: u64, t: &mut Terms) -> u64 uses alloc {
+    if applies(&t,a,2) != F_GET { return a; }
+    let mut base = arg(&t,a,1);
+    while applies(&t,base,3) == F_UPDATE { base = arg(&t,base,1); }
+    let i = arg(&t,a,2);
+    seq_get(base,i,&mut t)
+}
+
+// ---- What a conclusion is about ---------------------------------------------------------------
+
+struct Interests {
+    seqs: Table,
+    calls: Table,
+    // Reads and calls, and whether there are any.
+    atoms: Table,
+    some: bool,
+    stores: Table,
+    // Calls as they were before a write to an argument.
+    prior: Table,
+    indices: Vec<u64>,
+    // Both sides of an equation, or 0.
+    x: u64,
+    y: u64,
+}
+
+fn candidate(out: &mut Interests, a: u64) uses alloc {
+    if out.indices.len() < 10 && !contains(&out.indices,a) { push(&mut out.indices,a); }
+}
+
+fn scan(a: u64, vars: &Table, t: &mut Terms) -> Interests uses alloc {
+    let s1 = new_table();
+    let s2 = new_table();
+    let s3 = new_table();
+    let s4 = new_table();
+    let s5 = new_table();
+    let mut out = Interests { seqs: s1, calls: s2, atoms: s3, some: false, stores: s4, prior: s5, indices: vec_new(), x: 0, y: 0 };
+    if is_op(&t,a,EQ) {
+        let u = left(&t,a);
+        let v = right(&t,a);
+        out.x = frame_key(u,&mut t);
+        out.y = frame_key(v,&mut t);
+    }
+    let mut all: Vec<u64> = vec_new();
+    let complete = nodes(a,2048,&mut all,&t);
+    for i in 0usize..all.len() {
+        let b = all[i];
+        if applies(&t,b,3) == F_UPDATE { set(&mut out.stores,arg(&t,b,3),1); }
+        if applies(&t,b,2) == F_GET {
+            set(&mut out.atoms,b,1);
+            out.some = true;
+            let mut parts: Vec<u64> = vec_new();
+            let whole = nodes(arg(&t,b,1),256,&mut parts,&t);
+            for j in 0usize..parts.len() {
+                if kind(&t,parts[j]) != VAR { continue; }
+                if carrier_kind(&vars,parts[j],&t) == LIST_C { set(&mut out.seqs,arg(&t,parts[j],0),1); }
+            }
+            if is_scalar(arg(&t,b,2),&vars,32,&t) { candidate(&mut out,arg(&t,b,2)); }
+        }
+        if !is_spec(b,&t) { continue; }
+        for j in 1usize..count(&t,b) {
+            if applies(&t,arg(&t,b,j),3) != F_UPDATE { continue; }
+            let mut xs = operands(&t,b);
+            xs[j] = arg(&t,arg(&t,b,j),1);
+            let before = mk(APP,&xs,&mut t);
+            set(&mut out.prior,before,1);
+        }
+        set(&mut out.calls,arg(&t,b,0),1);
+        set(&mut out.atoms,b,1);
+        out.some = true;
+    }
+    for i in 0usize..all.len() {
+        if kind(&t,all[i]) != VAR { continue; }
+        if carrier_kind(&vars,all[i],&t) == INT_C { candidate(&mut out,all[i]); }
+    }
+    out
+}
+
+fn score(a: u64, c: &Interests, t: &mut Terms) -> u64 uses alloc {
+    let mut out = 0u64;
+    if is_op(&t,a,EQ) { if get(&c.stores,left(&t,a)) != 0 || get(&c.stores,right(&t,a)) != 0 { out += 512; } }
+    let end = conclusion(a,&t);
+    if c.x != 0 && is_op(&t,end,EQ) {
+        let u = left(&t,end);
+        let v = right(&t,end);
+        let x = frame_key(u,&mut t);
+        let y = frame_key(v,&mut t);
+        if (x == c.x && y == c.y) || (x == c.y && y == c.x) { out += 2048; }
+    }
+    let mut all: Vec<u64> = vec_new();
+    let complete = nodes(a,1024,&mut all,&t);
+    for i in 0usize..all.len() {
+        let b = all[i];
+        if applies(&t,b,2) == F_GET {
+            let s = arg(&t,b,1);
+            if kind(&t,s) == VAR { if get(&c.seqs,arg(&t,s,0)) != 0 { out += 1; } }
+            if get(&c.atoms,b) != 0 { out += 8; }
+        }
+        if !is_spec(b,&t) { continue; }
+        if get(&c.prior,b) != 0 { out += 4096; }
+        if get(&c.calls,arg(&t,b,0)) != 0 { out += 2; }
+        if get(&c.atoms,b) != 0 { out += 8; }
+    }
+    out
+}
+
+// ---- Affine sums and lengths ---------------------------------------------------------------------
+
+// The coefficient of each atom in the order of its first occurrence, as a
+// low and a high word, and the constant.
+struct Sum { atoms: Vec<u64>, low: Vec<u64>, high: Vec<u64>, c: i128, room: usize }
+
+fn collect(a: u64, sign: i128, s: &mut Sum, t: &Terms) -> bool uses alloc {
+    if s.room == 0 { return false; }
+    s.room -= 1;
+    let k = kind(&t,a);
+    if k == INT {
+        let v = int_value(&t,a);
+        if !v.good { return false; }
+        let m = np_num::mul(sign,v.v);
+        if !m.good { return false; }
+        let n = np_num::add(s.c,m.v);
+        if !n.good { return false; }
+        s.c = n.v;
+        return true;
+    }
+    if is_op(&t,a,ADD) || is_op(&t,a,SUB) {
+        if !collect(left(&t,a),sign,&mut s,&t) { return false; }
+        let other = if is_op(&t,a,SUB) { np_num::neg(sign) } else { np_num::some(sign) };
+        if !other.good { return false; }
+        return collect(right(&t,a),other.v,&mut s,&t);
+    }
+    if k == NEG {
+        let other = np_num::neg(sign);
+        if !other.good { return false; }
+        return collect(arg(&t,a,0),other.v,&mut s,&t);
+    }
+    if k != VAR {
+        if applies(&t,a,1) != F_LEN { return false; }
+        if kind(&t,arg(&t,a,1)) != VAR { return false; }
+    }
+    for i in 0usize..s.atoms.len() {
+        if s.atoms[i] != a { continue; }
+        let n = np_num::add(np_num::join(s.low[i],s.high[i]),sign);
+        if !n.good { return false; }
+        s.low[i] = np_num::low(n.v);
+        s.high[i] = np_num::high(n.v);
+        return true;
+    }
+    push(&mut s.atoms,a);
+    push(&mut s.low,np_num::low(sign));
+    push(&mut s.high,np_num::high(sign));
+    true
+}
+
+// A sum with one constant and one term for each atom, or 0.
+pub fn affine(a: u64, t: &mut Terms) -> u64 uses alloc {
+    if !is_op(&t,a,ADD) && !is_op(&t,a,SUB) && kind(&t,a) != NEG { return 0; }
+    let mut s = Sum { atoms: vec_new(), low: vec_new(), high: vec_new(), c: 0, room: 48 };
+    if !collect(a,1,&mut s,&t) { return 0; }
+    let mut out = 0u64;
+    for i in 0usize..s.atoms.len() {
+        let n = np_num::join(s.low[i],s.high[i]);
+        if n == 0 { continue; }
+        let mut x = s.atoms[i];
+        if n == -1 { x = mk1(NEG,x,&mut t); }
+        else if n != 1 { let m = lit(n,&mut t); x = infix(MUL,m,x,&mut t); }
+        out = if out == 0 { x } else { infix(ADD,out,x,&mut t) };
+    }
+    if out == 0 { return lit(s.c,&mut t); }
+    if s.c == 0 { return out; }
+    let c = lit(s.c,&mut t);
+    infix(ADD,out,c,&mut t)
+}
+
+// A write keeps the length of a list, also outside of it. Simplify every
+// length, whole subrange and sum of a term. 0 at a limit.
+pub fn lengths(a: u64, room: &mut usize, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if room == 0 || depth > 192 { return 0; }
+    room -= 1;
+    let k = kind(&t,a);
+    let mut b = a;
+    if k == INFIX || k == NEG || k == NOT || k == BNOT || k == FORALL || k == EXISTS || k == APP {
+        let mut xs = operands(&t,a);
+        let mut i = 0usize;
+        while slot(k,xs.len(),i) != NO_SLOT {
+            let at = slot(k,xs.len(),i);
+            i += 1;
+            if k == APP && at == 0 { continue; }
+            let x = lengths(xs[at],&mut room,depth+1,&mut t);
+            if x == 0 { return 0; }
+            xs[at] = x;
+        }
+        b = mk(k,&xs,&mut t);
+    }
+    if applies(&t,b,1) == F_LEN {
+        let mut s = arg(&t,b,1);
+        while applies(&t,s,3) == F_UPDATE { s = arg(&t,s,1); }
+        b = seq_len(s,&mut t);
+        if kind(&t,s) == LIST { let n = count(&t,s)-1; b = num(n as u64,&mut t); }
+        else if applies(&t,s,2) == F_REPLICATE { if kind(&t,arg(&t,s,1)) == NAT { let n = arg(&t,arg(&t,s,1),0); b = mk1(INT,n,&mut t); } }
+    }
+    if applies(&t,b,3) == F_SUBRANGE {
+        let end = arg(&t,b,3);
+        if np_num::is_int(&t,arg(&t,b,2),0) && applies(&t,end,1) == F_LEN { if arg(&t,end,1) == arg(&t,b,1) { b = arg(&t,b,1); } }
+    }
+    if is_op(&t,b,SUB) {
+        let sum = left(&t,b);
+        let offset = right(&t,b);
+        if is_op(&t,sum,ADD) {
+            if right(&t,sum) == offset { b = left(&t,sum); }
+            else if left(&t,sum) == offset { b = right(&t,sum); }
+        }
+    }
+    let v = affine(b,&mut t);
+    if v == 0 { b } else { v }
+}
+
+fn all_lengths(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let mut room = MAX_NODES;
+    for i in 0usize..g.hyps.len() {
+        let x = lengths(g.hyps[i],&mut room,0,&mut t);
+        if x == 0 { return fail(&mut g,b"native proof limit: frame traversal",&mut t); }
+        g.hyps[i] = x;
+    }
+    let x = lengths(g.claim,&mut room,0,&mut t);
+    if x == 0 { return fail(&mut g,b"native proof limit: frame traversal",&mut t); }
+    g.claim = x;
+    true
+}
+
+// ---- Definitions ------------------------------------------------------------------------------
+
+// A conjunction or a universal behind a short chain of predicates, or 0.
+pub fn predicate_body(d: &Definitions, a: u64, t: &mut Terms) -> u64 uses alloc {
+    let mut why = 0u64;
+    let mut body = ob_unfold::unfold_head(&d,a,&mut why,&mut t);
+    for i in 0usize..3 {
+        if body == 0 || why != 0 { return 0; }
+        if is_op(&t,body,AND) || kind(&t,body) == FORALL { return body; }
+        body = ob_unfold::unfold_head(&d,body,&mut why,&mut t);
+    }
+    0
+}
+
+pub fn expose_premises(d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if g.hyps.len() > 1024 { return false; }
+    let mut more: Vec<u64> = vec_new();
+    for i in 0usize..g.hyps.len() {
+        let body = predicate_body(&d,g.hyps[i],&mut t);
+        if body == 0 { continue; }
+        if !contains(&more,body) { push(&mut more,body); }
+        if more.len() >= 16 { break; }
+    }
+    append(&mut g.hyps,&more);
+    more.len() > 0
+}
+
+// ---- One conclusion --------------------------------------------------------------------------------
+
+// The premises that a proof of the conclusion can use, with a weight each.
+struct Chosen { weights: Vec<u64>, terms: Vec<u64>, known: Table, first: Table, kept: Vec<u64> }
+
+fn choose(c: &mut Chosen, weight: u64, a: u64) uses alloc {
+    if weight == 0 || get(&c.known,a) != 0 { return; }
+    set(&mut c.known,a,1);
+    push(&mut c.weights,weight);
+    push(&mut c.terms,a);
+}
+
+fn is_int_list(vars: &Table, a: u64, t: &Terms) -> bool {
+    if kind(&t,a) != VAR { return false; }
+    let c = get(&vars,arg(&t,a,0));
+    if c == 0 { return false; }
+    kind(&t,c) == LIST_C && kind(&t,arg(&t,c,0)) == INT_C
+}
+fn interesting(vars: &Table, q: &Interests, a: u64, t: &Terms) -> bool { if is_int_list(&vars,a,&t) { get(&q.seqs,arg(&t,a,0)) != 0 } else { false } }
+
+// Use one premise. False when an instance fails, which `w` records.
+fn weigh(h: u64, negative: bool, q: &Interests, vars: &Table, c: &mut Chosen, w: &mut np_instantiate::Work, t: &mut Terms) -> bool uses alloc {
+    let p = tested(h,&mut t);
+    let mut a = if p != 0 { p } else { h };
+    if kind(&t,a) == NOT {
+        let inner = arg(&t,a,0);
+        if is_op(&t,inner,EQ) || is_op(&t,inner,NE) {
+            let other = if is_op(&t,inner,EQ) { NE } else { EQ };
+            let x = left(&t,inner);
+            let y = right(&t,inner);
+            a = infix(other,x,y,&mut t);
+        }
+    }
+    if is_op(&t,a,EQ) {
+        let x = left(&t,a);
+        if kind(&t,x) == VAR { if !is_scalar(right(&t,a),&vars,80,&t) && get(&c.first,arg(&t,x,0)) == 0 { set(&mut c.first,arg(&t,x,0),a); } }
+    }
+    if get(&c.known,a) != 0 { return true; }
+    set(&mut c.known,a,1);
+    let mut plain = is_scalar(a,&vars,80,&t);
+    if !plain && negative && !q.some { let mut room = 80usize; plain = scalar_logic(a,&vars,&mut room,&t); }
+    if plain { push(&mut c.kept,a); return true; }
+    if kind(&t,a) == FORALL && kind(&t,arg(&t,a,1)) == INT_C {
+        let b = arg(&t,a,0);
+        let body = arg(&t,a,2);
+        if get(&vars,b) != 0 || score(body,&q,&mut t) == 0 { return true; }
+        for i in 0usize..q.indices.len() {
+            let v = np_instantiate::one(b,q.indices[i]);
+            let x = np_instantiate::instance(body,v,&vars,0,&mut w,&mut t);
+            if x == 0 { if np_instantiate::stopped(&w) { return false; } continue; }
+            let mut weight = score(x,&q,&mut t);
+            let end = conclusion(x,&t);
+            if is_op(&t,end,EQ) || is_op(&t,end,IFF) { weight *= 4; }
+            choose(&mut c,weight,x);
+        }
+        return true;
+    }
+    if is_op(&t,a,EQ) {
+        let x = left(&t,a);
+        let y = right(&t,a);
+        if interesting(&vars,&q,x,&t) || interesting(&vars,&q,y,&t) {
+            for i in 0usize..q.indices.len() {
+                if i == 4 { break; }
+                let u = seq_get(x,q.indices[i],&mut t);
+                let v = seq_get(y,q.indices[i],&mut t);
+                let same = eq(u,v,&mut t);
+                let weight = score(same,&q,&mut t);
+                choose(&mut c,4*weight,same);
+            }
+        }
+    }
+    let mut weight = score(a,&q,&mut t);
+    if weight > 0 && p != 0 { weight += 1024; }
+    if weight > 0 && (is_op(&t,a,EQ) || is_op(&t,a,NE) || is_op(&t,a,IFF) || kind(&t,a) == NOT || kind(&t,a) == APP) { push(&mut c.weights,weight); push(&mut c.terms,a); }
+    true
+}
+
+// The best premises, at most six, or four when some are about exactly the
+// conclusion. Equal ones keep their order.
+fn best(c: &Chosen) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut used: Vec<u64> = vec_new();
+    for i in 0usize..c.terms.len() { push(&mut used,0); }
+    let mut most = 6usize;
+    let mut least = 0u64;
+    while out.len() < most {
+        let mut at = c.terms.len();
+        let mut weight = 0u64;
+        for i in 0usize..c.terms.len() { if used[i] == 0 && (at == c.terms.len() || c.weights[i] > weight) { at = i; weight = c.weights[i]; } }
+        if at == c.terms.len() || weight < least { break; }
+        if out.len() == 0 && weight >= 2048 { most = 4; least = 512; }
+        used[at] = 1;
+        push(&mut out,c.terms[at]);
+    }
+    out
+}
+
+// Follow the first equation of each variable, at most twelve.
+fn assignments(c: &Chosen, claim: u64, framed: &mut Vec<u64>, t: &Terms) uses alloc {
+    let mut pending: Vec<u64> = vec_new();
+    let mut seen = new_table();
+    let mut added = 0usize;
+    let n = framed.len();
+    for i in 0usize..n+1 {
+        let mut all: Vec<u64> = vec_new();
+        let complete = nodes(if i == 0 { claim } else { framed[i-1] },2048,&mut all,&t);
+        for j in 0usize..all.len() {
+            if kind(&t,all[j]) != VAR { continue; }
+            let id = arg(&t,all[j],0);
+            if get(&seen,id) == 0 { set(&mut seen,id,1); push(&mut pending,id); }
+        }
+    }
+    while pending.len() > 0 {
+        let id = pop(&mut pending);
+        if added >= 12 { return; }
+        let a = get(&c.first,id);
+        if a == 0 || contains(&framed,a) { continue; }
+        push(&mut framed,a);
+        added += 1;
+        let mut all: Vec<u64> = vec_new();
+        let complete = nodes(a,256,&mut all,&t);
+        for j in 0usize..all.len() {
+            if kind(&t,all[j]) != VAR { continue; }
+            let x = arg(&t,all[j],0);
+            if get(&seen,x) == 0 { set(&mut seen,x,1); push(&mut pending,x); }
+        }
+    }
+}
+
+// Lists with bounds on all their elements, for the calls with a write.
+fn known_ranges(g: &Goal, vars: &Table, t: &mut Terms) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..g.hyps.len() {
+        if out.len() == 3*128 { break; }
+        let mut own: Vec<u64> = vec_new();
+        let list = ob_footprint::element_range(g.hyps[i],&mut own,&mut t);
+        if list == 0 { continue; }
+        if kind(&t,list) != VAR { continue; }
+        if get(&vars,arg(&t,list,0)) == 0 { continue; }
+        push(&mut out,list);
+        append(&mut out,&own);
+    }
+    out
+}
+
+fn prepare(r: &Rules, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if g.hyps.len() > MAX_PREMISES { return fail(&mut g,b"native proof limit: frame context",&mut t); }
+    if !np_open::open_frames(&mut g,&mut t) { return false; }
+    let negative = np_frame_parts::negative_return(&r.d,&mut g,&mut t);
+    if g.why != 0 { return false; }
+    np_guards::simplify(&mut g,&mut t);
+    if !np_context::simplify(&mut g,&mut t) { return false; }
+    if expose_premises(&r.d,&mut g,&mut t) { if !np_context::simplify(&mut g,&mut t) { return false; } }
+    // The conclusion comes first here. The traversal has one bound.
+    let mut room = MAX_NODES;
+    let claim = lengths(g.claim,&mut room,0,&mut t);
+    if claim == 0 { return fail(&mut g,b"native proof limit: frame traversal",&mut t); }
+    g.claim = claim;
+    for i in 0usize..g.hyps.len() {
+        let x = lengths(g.hyps[i],&mut room,0,&mut t);
+        if x == 0 { return fail(&mut g,b"native proof limit: frame traversal",&mut t); }
+        g.hyps[i] = x;
+    }
+    let vars = carriers(&g);
+    let known = known_ranges(&g,&vars,&mut t);
+    let mut about = g.claim;
+    if negative != 0 {
+        // A byte that differs can be the witness against a universal.
+        let mut i = g.hyps.len();
+        while i > 0 {
+            i -= 1;
+            let p = tested(g.hyps[i],&mut t);
+            let a = if p != 0 { p } else { g.hyps[i] };
+            if !is_op(&t,a,NE) && kind(&t,a) != NOT { continue; }
+            let q = scan(a,&vars,&mut t);
+            if q.some { about = a; break; }
+        }
+    }
+    let q = scan(about,&vars,&mut t);
+    let k1 = new_table();
+    let k2 = new_table();
+    let mut c = Chosen { weights: vec_new(), terms: vec_new(), known: k1, first: k2, kept: vec_new() };
+    let mut w = np_instantiate::work_of(65536);
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        if !weigh(h,negative != 0,&q,&vars,&mut c,&mut w,&mut t) { return np_instantiate::refuse(&mut g,&w,&mut t); }
+    }
+    let mut framed = best(&c);
+    assignments(&c,g.claim,&mut framed,&t);
+    // The chosen premises decide which numbers count. The conclusion itself
+    // stays as it is.
+    let mut inspect = copy_goal(&g);
+    let mut terms = np_goal::duplicate(&framed);
+    push(&mut terms,g.claim);
+    if negative != 0 { push(&mut terms,negative); }
+    inspect.claim = conj(&terms,&mut t);
+    let kept = np_goal::duplicate(&c.kept);
+    inspect.hyps = kept;
+    let most = if q.some { 40usize } else { 64usize };
+    if !np_premises::select(&mut inspect,most,most,&mut t) { g.why = inspect.why; return false; }
+    let picked = np_goal::duplicate(&inspect.hyps);
+    g.hyps = picked;
+    append(&mut g.hyps,&framed);
+    let mut retained: Vec<u64> = vec_new();
+    let mut attempts = 24usize;
+    let n = g.hyps.len();
+    for i in 0usize..n+1 { let a = if i == 0 { g.claim } else { g.hyps[i-1] }; sliced_calls(&r.d,a,&mut retained,&mut t); }
+    for i in 0usize..n+1 { let a = if i == 0 { g.claim } else { g.hyps[i-1] }; footprints(&r.d,a,&known,&mut retained,&mut attempts,&mut t); }
+    append(&mut g.hyps,&retained);
+    if !np_records::normalize(&mut g,&r.d,false,false,&mut t) { return false; }
+    if !np_closed::simplify(&mut g,&mut t) { return false; }
+    if !np_frame_parts::copied_integers(&mut g,&mut t) { return false; }
+    if !np_reads::normalize(&mut g,true,&mut t) { return false; }
+    np_conditionals::normalize(&mut g,&mut t)
+}
+
+pub fn case(r: &Rules, g: &mut Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if !prepare(&r,&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+    np_lower::lower(&g,&mut out,&mut t)
+}
+
+// ---- The parts of a conclusion ----------------------------------------------------------------------
+
+fn is_frame_field(a: u64, t: &Terms) -> bool {
+    if kind(&t,a) != PROJ { return false; }
+    let id = arg(&t,a,1) as usize;
+    let from = t.names.starts[id];
+    let to = t.names.starts[id+1];
+    if to-from < 2 { return false; }
+    t.names.bytes[from] == 102 && t.names.bytes[from+1] == 95
+}
+
+fn gives_option(a: u64, t: &Terms) -> bool {
+    if !is_op(&t,a,EQ) { return false; }
+    let x = left(&t,a);
+    let y = right(&t,a);
+    head(&t,x) == F_SOME || head(&t,y) == F_SOME || kind(&t,x) == NONE || kind(&t,y) == NONE
+}
+
+fn project(r: &Rules, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let mut matches = false;
+    for i in 0usize..g.hyps.len() { if kind(&t,g.hyps[i]) == MATCH { matches = true; } }
+    if g.hyps.len() <= 128 && matches {
+        // The premises that give a constructor come before the contracts.
+        let mut sorted: Vec<u64> = vec_new();
+        for i in 0usize..g.hyps.len() { if gives_option(g.hyps[i],&t) { push(&mut sorted,g.hyps[i]); } }
+        for i in 0usize..g.hyps.len() { if !gives_option(g.hyps[i],&t) { push(&mut sorted,g.hyps[i]); } }
+        for i in 0usize..sorted.len() { g.hyps[i] = sorted[i]; }
+        if !np_options::simplify(&mut g,&mut t) { return false; }
+        if !np_context::simplify(&mut g,&mut t) { return false; }
+    }
+    if !np_records::normalize(&mut g,&r.d,false,true,&mut t) { return false; }
+    if !np_closed::simplify(&mut g,&mut t) { return false; }
+    if !np_conditionals::normalize(&mut g,&mut t) { return false; }
+    np_context::simplify(&mut g,&mut t)
+}
+
+fn equal_premise(g: &Goal, a: u64, b: u64, t: &Terms) -> bool {
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        if !is_op(&t,h,EQ) { continue; }
+        let x = left(&t,h);
+        let y = right(&t,h);
+        if (x == a && y == b) || (x == b && y == a) { return true; }
+    }
+    false
+}
+
+// The parts still to do are a term and two marks each: whether a definition
+// may be opened, and whether equal lists may be compared by element.
+fn later(todo: &mut Vec<u64>, a: u64, unfold: bool, lists: bool) uses alloc {
+    push(&mut todo,a);
+    push(&mut todo,if unfold { 1 } else { 0 });
+    push(&mut todo,if lists { 1 } else { 0 });
+}
+
+// The conclusions that together give the claim. False at a limit.
+fn leaves(r: &Rules, g: &mut Goal, out: &mut Vec<u64>, t: &mut Terms) -> bool uses alloc {
+    let vars = carriers(&g);
+    let yes = leaf(TRUE,&mut t);
+    let mut todo: Vec<u64> = vec_new();
+    later(&mut todo,g.claim,true,true);
+    while todo.len() > 0 {
+        let lists = pop(&mut todo) == 1;
+        let unfold = pop(&mut todo) == 1;
+        let a = pop(&mut todo);
+        if todo.len()/3+out.len() > 32 { return fail(&mut g,b"native proof limit: frame components",&mut t); }
+        if a == yes { push(&mut out,yes); continue; }
+        if is_op(&t,a,IMP) {
+            let k = kind(&t,left(&t,a));
+            if k == TRUE { later(&mut todo,right(&t,a),unfold,lists); continue; }
+            if k == FALSE { push(&mut out,yes); continue; }
+        }
+        if is_op(&t,a,AND) {
+            later(&mut todo,right(&t,a),unfold,lists);
+            later(&mut todo,left(&t,a),unfold,lists);
+            continue;
+        }
+        if is_op(&t,a,EQ) && lists {
+            let x = left(&t,a);
+            let y = right(&t,a);
+            if int_list(x,&vars,0,&t) && int_list(y,&vars,0,&t) {
+                if x == y || equal_premise(&g,x,y,&t) { push(&mut out,yes); continue; }
+                let mut parts: Vec<u64> = vec_new();
+                np_frame_parts::subrange_parts(x,y,&mut parts,&mut t);
+                if parts.len() > 0 {
+                    let mut i = parts.len();
+                    while i > 0 { i -= 1; later(&mut todo,parts[i],false,false); }
+                    continue;
+                }
+                let b = ob_term::binder(b"pointwise",&mut t);
+                let i = ob_term::var(b,&mut t);
+                let zero = num(0,&mut t);
+                let n = seq_len(x,&mut t);
+                let m = seq_len(y,&mut t);
+                let low = ob_term::le(zero,i,&mut t);
+                let high = ob_term::lt(i,n,&mut t);
+                let bounds = ob_term::and(low,high,&mut t);
+                let u = seq_get(x,i,&mut t);
+                let v = seq_get(y,i,&mut t);
+                let same = eq(u,v,&mut t);
+                let body = ob_term::imp(bounds,same,&mut t);
+                let c = leaf(INT_C,&mut t);
+                let all = mk3(FORALL,b,c,body,&mut t);
+                later(&mut todo,all,false,false);
+                let size = eq(n,m,&mut t);
+                later(&mut todo,size,false,false);
+                continue;
+            }
+        }
+        let mut next = np_encoding::chain(&r.d,&g,a,&mut t);
+        if next == 0 && unfold { next = np_encoding::call(&r.d,&g,a,&mut t); }
+        if next != 0 { later(&mut todo,next,false,false); continue; }
+        let mut writes = false;
+        if is_spec(a,&t) { for i in 1usize..count(&t,a) { if head(&t,arg(&t,a,i)) == F_UPDATE { writes = true; } } }
+        if unfold && !writes {
+            let body = predicate_body(&r.d,a,&mut t);
+            if body != 0 { later(&mut todo,body,false,lists); continue; }
+        }
+        push(&mut out,a);
+    }
+    true
+}
+
+pub fn matrices(r: &Rules, g: &mut Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let mut room = MAX_NODES;
+    let mut small = g.hyps.len() <= MAX_PREMISES && binder_count(&g) <= 4096;
+    if small { small = bounded(g.claim,&mut room,0,&t); }
+    for i in 0usize..g.hyps.len() { if small { small = bounded(g.hyps[i],&mut room,0,&t); } }
+    if !small { let failed = fail(&mut g,b"native proof limit: frame context",&mut t); return refuse_with(&mut out,g.why); }
+    let selected = np_frame_parts::selected_some(&g,&mut t);
+    let mut all: Vec<u64> = vec_new();
+    let complete = nodes(g.claim,1024,&mut all,&t);
+    let mut reads = false;
+    let mut projected = false;
+    for i in 0usize..all.len() {
+        if is_frame_field(all[i],&t) { projected = true; }
+        if head(&t,all[i]) == F_GET || is_spec(all[i],&t) { reads = true; }
+    }
+    let mut predicate = np_encoding::call(&r.d,&g,g.claim,&mut t);
+    if predicate == 0 { predicate = np_encoding::chain(&r.d,&g,g.claim,&mut t); }
+    if predicate == 0 { predicate = predicate_body(&r.d,g.claim,&mut t); }
+    let mut whole = false;
+    if is_op(&t,g.claim,EQ) {
+        let vars = carriers(&g);
+        whole = int_list(left(&t,g.claim),&vars,0,&t) && int_list(right(&t,g.claim),&vars,0,&t);
+    }
+    let split = selected != 0 || predicate != 0 || whole || ((reads || projected) && is_op(&t,g.claim,AND)) || (projected && is_op(&t,g.claim,OR));
+    if !split { return case(&r,&mut g,&mut out,&mut t); }
+    if selected != 0 { g.claim = selected; }
+    if !np_open::open_frames(&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+    if predicate != 0 { g.claim = predicate; }
+    np_guards::simplify(&mut g,&mut t);
+    if !np_context::simplify(&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+    if projected { if !project(&r,&mut g,&mut t) { return refuse_with(&mut out,g.why); } }
+    // Equal ends of slices look the same before their elements are compared.
+    if !all_lengths(&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+    let mut parts: Vec<u64> = vec_new();
+    if !leaves(&r,&mut g,&mut parts,&mut t) { return refuse_with(&mut out,g.why); }
+    let before = branch_count(&out);
+    for i in 0usize..parts.len() {
+        let mut own = copy_goal(&g);
+        own.claim = parts[i];
+        if np_congruence::establish(&own,&mut t) { let done = settled(&mut out); }
+        else if !case(&r,&mut own,&mut out,&mut t) { return false; }
+        if branch_count(&out)-before > MAX_BRANCHES { let failed = fail(&mut g,b"native proof limit: frame components",&mut t); return refuse_with(&mut out,g.why); }
+    }
+    true
+}

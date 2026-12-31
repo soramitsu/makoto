@@ -1,0 +1,150 @@
+; The loop cursor n shrinks, but falling through returns the initial
+; length used. Preserve that distinction throughout the induction.
+(type NsTest (-> BiI Prop))
+(def NsEmpty (-> NsTest BiI Prop)
+  (fn test NsTest n BiI (Pi j BiI (-> (BiLt j n) (Not (test j))))))
+(def NsAbove (-> NsTest BiI BiI Prop)
+  (fn test NsTest n BiI x BiI (Pi j BiI (-> (BiLt x j) (BiLt j n) (Not (test j))))))
+(def NsNone (-> NsTest BiI BiI BiI Prop)
+  (fn test NsTest used BiI n BiI x BiI (And (BiEq x used) (NsEmpty test n))))
+(def NsBest (-> NsTest BiI BiI Prop)
+  (fn test NsTest n BiI x BiI (And (BiLt x n) (And (test x) (NsAbove test n x)))))
+(def NsInv (-> NsTest BiI BiI BiI Prop)
+  (fn test NsTest used BiI n BiI x BiI
+    (-> (BiNat n) (Or (NsNone test used n x) (NsBest test n x)))))
+(thm NsPred
+  (-> BiInj BiSep (Pi n BiI (-> (BiNat (BiS n)) (BiNat n))))
+  (fn inj BiInj sep BiSep n BiI sn (BiNat (BiS n))
+    (RwSplit BiZ (BiS n) sn (BiNat n)
+      (fn eq (BiEq BiZ (BiS n)) (sep n (BiSym BiZ (BiS n) eq) (BiNat n)))
+      (BiDown inj BiZ n))))
+(thm NsLast
+  (-> BiInj (Pi test NsTest n BiI j BiI
+    (-> (Not (test n)) (BiLt j (BiS n)) (-> (BiLt j n) (Not (test j))) (Not (test j)))))
+  (fn inj BiInj test NsTest n BiI j BiI miss (Not (test n)) lt (BiLt j (BiS n))
+      prev (-> (BiLt j n) (Not (test j)))
+    (RwSplit j n (BiDown inj j n lt) (Not (test j))
+      (fn eq (BiEq j n) hit (test j) (miss (eq test hit)))
+      prev)))
+(thm NsEnd
+  (-> BiSep (Pi test NsTest used BiI (NsInv test used BiZ used)))
+  (fn sep BiSep test NsTest used BiI nz (BiNat BiZ)
+    (inl (NsNone test used BiZ used) (NsBest test BiZ used)
+      (pair (BiEq used used) (NsEmpty test BiZ)
+        (BiRefl used)
+        (fn j BiI lt (BiLt j BiZ) hit (test j)
+          (sep j (BiZeroOnly sep (BiS j) lt)))))))
+(thm NsHit
+  (-> BiInj BiSep (Pi test NsTest used BiI n BiI
+    (-> (test n) (NsInv test used (BiS n) n))))
+  (fn inj BiInj sep BiSep test NsTest used BiI n BiI hit (test n) sn (BiNat (BiS n))
+    (inr (NsNone test used (BiS n) n) (NsBest test (BiS n) n)
+      (pair (BiLt n (BiS n)) (And (test n) (NsAbove test (BiS n) n))
+        (BiSelf (BiS n))
+        (pair (test n) (NsAbove test (BiS n) n) hit
+          (fn j BiI after (BiLt n j) lt (BiLt j (BiS n)) more (test j)
+            (BiStrict inj sep n (NsPred inj sep n sn)
+              (BiTrans (BiS n) j n after (BiDown inj j n lt)))))))))
+(thm NsMiss
+  (-> BiInj BiSep (Pi test NsTest used BiI n BiI x BiI
+    (-> (Not (test n)) (NsInv test used n x) (NsInv test used (BiS n) x))))
+  (fn inj BiInj sep BiSep test NsTest used BiI n BiI x BiI
+      miss (Not (test n)) ih (NsInv test used n x) sn (BiNat (BiS n))
+    (let none (NsNone test used (BiS n) x)
+    (let best (NsBest test (BiS n) x)
+      (ih (NsPred inj sep n sn) (Or none best)
+        (fn absent (NsNone test used n x)
+          (absent (Or none best) (fn out (BiEq x used) all (NsEmpty test n)
+            (inl none best (pair (BiEq x used) (NsEmpty test (BiS n)) out
+              (fn j BiI lt (BiLt j (BiS n)) (NsLast inj test n j miss lt (all j))))))))
+        (fn found (NsBest test n x)
+          (found (Or none best) (fn bound (BiLt x n) ok (And (test x) (NsAbove test n x))
+            (ok (Or none best) (fn hit (test x) later (NsAbove test n x)
+              (inr none best
+                (pair (BiLt x (BiS n)) (And (test x) (NsAbove test (BiS n) x))
+                  (BiNext (BiS x) n bound)
+                  (pair (test x) (NsAbove test (BiS n) x) hit
+                    (fn j BiI after (BiLt x j) lt (BiLt j (BiS n))
+                      (NsLast inj test n j miss lt (later j after))))))))))))))))
+
+(thm NsSmallResult
+  (-> BiInj BiSep (Pi idx JwIndex at JfAddr F RwAddr s ByteStream t ByteStream i BiI j BiI used BiI id BiI
+    (-> (BiNat used) (NsSmallFind idx at F s t i j used id)
+        (NrResult (NrMatch PlSmallTest idx at F s t i j) used id))))
+  (fn inj BiInj sep BiSep idx JwIndex at JfAddr F RwAddr s ByteStream t ByteStream i BiI j BiI used BiI id BiI
+      nu (BiNat used) run (NsSmallFind idx at F s t i j used id)
+    (let test (NrMatch PlSmallTest idx at F s t i j)
+      (run (NsInv test used) (NsEnd sep test used)
+        (NsHit inj sep test used) (NsMiss inj sep test used) nu))))
+(thm NsJointResult
+  (-> BiInj BiSep (Pi idx JwIndex at JfAddr F RwAddr s ByteStream t ByteStream i BiI j BiI used BiI id BiI
+    (-> (BiNat used) (NsJointFind idx at F s t i j used id)
+        (NrResult (NrMatch PlJointTest idx at F s t i j) used id))))
+  (fn inj BiInj sep BiSep idx JwIndex at JfAddr F RwAddr s ByteStream t ByteStream i BiI j BiI used BiI id BiI
+      nu (BiNat used) run (NsJointFind idx at F s t i j used id)
+    (let test (NrMatch PlJointTest idx at F s t i j)
+      (run (NsInv test used) (NsEnd sep test used)
+        (NsHit inj sep test used) (NsMiss inj sep test used) nu))))
+
+; Local payloads use the two checked operations (used - 1) - id.
+; Lift id by one under addition to recover the distance equation.
+(thm NsShift
+  (Pi id BiI d BiI k BiI (-> (PdPlus id d k) (PdPlus (BiS id) d (BiS k))))
+  (fn id BiI d BiI k BiI sum (PdPlus id d k)
+    (sum (fn i BiI x BiI (PdPlus (BiS id) i (BiS x)))
+      (PdBase BiS (BiS id))
+      (fn i BiI x BiI ih (PdPlus (BiS id) i (BiS x))
+        (PdNext BiS (BiS id) i (BiS x) ih)))))
+(def NsDistance (-> BiI BiI BiI Prop)
+  (fn used BiI id BiI d BiI
+    (Pi p Prop (-> (Pi k BiI (-> (BiEq used (BiS k)) (PdPlus id d k) p)) p))))
+(thm NsLocal
+  (Pi used BiI globals BiI id BiI d BiI
+    (-> (And (BiLt id used) (And (Not (BiLt id globals)) (NsDistance used id d)))
+        (And (BiLt id used) (And (Not (BiLt id globals)) (PdPlus (BiS id) d used)))))
+  (fn used BiI globals BiI id BiI d BiI
+      local (And (BiLt id used) (And (Not (BiLt id globals)) (NsDistance used id d)))
+    (let plain (Not (BiLt id globals))
+    (let dist (NsDistance used id d)
+    (let both (right (BiLt id used) (And plain dist) local)
+      (pair (BiLt id used) (And plain (PdPlus (BiS id) d used))
+        (left (BiLt id used) (And plain dist) local)
+        (pair plain (PdPlus (BiS id) d used) (left plain dist both)
+          (right plain dist both (PdPlus (BiS id) d used)
+            (fn k BiI prev (BiEq used (BiS k)) sum (PdPlus id d k)
+              (BiSym used (BiS k) prev (PdPlus (BiS id) d) (NsShift id d k sum)))))))))))
+
+(thm NsSmallLocalRead
+  (Pi used BiI globals BiI id BiI d BiI
+    (-> (NsSmallLocal used globals id d)
+        (And (BiLt id used) (And (Not (BiLt id globals)) (PdPlus (BiS id) d used)))))
+  (fn used BiI globals BiI id BiI d BiI (NsLocal used globals id d)))
+(thm NsSmallGlobalRead
+  (Pi at JfAddr F RwAddr used BiI globals BiI id BiI value MsWord
+    (-> (NsSmallGlobal at F used globals id value)
+        (And (BiLt id used) (And (BiLt id globals) (McWordEq value (F (at id Pk2)))))))
+  (fn at JfAddr F RwAddr used BiI globals BiI id BiI value MsWord
+      run (NsSmallGlobal at F used globals id value) run))
+(thm NsJointLocalRead
+  (Pi used BiI globals BiI id BiI d BiI
+    (-> (NsJointLocal used globals id d)
+        (And (BiLt id used) (And (Not (BiLt id globals)) (PdPlus (BiS id) d used)))))
+  (fn used BiI globals BiI id BiI d BiI (NsLocal used globals id d)))
+(thm NsJointGlobalRead
+  (Pi at JfAddr F RwAddr used BiI globals BiI id BiI value MsWord
+    (-> (NsJointGlobal at F used globals id value)
+        (And (BiLt id used) (And (BiLt id globals) (McWordEq value (F (at id Pk2)))))))
+  (fn at JfAddr F RwAddr used BiI globals BiI id BiI value MsWord
+      run (NsJointGlobal at F used globals id value) run))
+; F here is the vector after parsing the requested type. The graph
+; keeps the declaration tag separately. Only the small reader has a bit.
+(thm NsSmallCheckRead
+  (Pi idx JwIndex at JfAddr F RwAddr id BiI value MsWord
+    (-> (NsSmallCheck idx at F id value)
+        (And (BiEq (idx (F (at id MaThree))) MaOne) (McWordEq value (F (at id Pk2))))))
+  (fn idx JwIndex at JfAddr F RwAddr id BiI value MsWord
+      run (NsSmallCheck idx at F id value) run))
+(thm NsJointCheckRead
+  (Pi at JfAddr F RwAddr id BiI value MsWord
+    (-> (NsJointCheck at F id value) (McWordEq value (F (at id Pk2)))))
+  (fn at JfAddr F RwAddr id BiI value MsWord run (NsJointCheck at F id value) run))

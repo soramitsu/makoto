@@ -1,0 +1,237 @@
+// Every way out of a function: early returns from loops, matches and `?`,
+// with owned values alive, in functions that check a clause or a measure
+// of their own after the result is known.
+struct Pair { low: u64, high: u64, tag: u8 }
+struct Bag { items: Vec<u64>, name: Vec<u8>, count: usize }
+
+// The clause is checked for each of the four results.
+fn first(s: &[u64], limit: u64) -> usize
+    ensures result <= s.len()
+{
+    let mut i: usize = 0;
+    while i < s.len()
+        decreases s.len() - i
+    {
+        let mut k: u64 = 0;
+        while k < 3
+            decreases 3 - k
+        {
+            if s[i] == limit + k { return i; }
+            if s[i] == 1000 + k {
+                if k == 1 { return s.len(); }
+                break;
+            }
+            k += 1;
+        }
+        if s[i] == 0 { return 0; }
+        i += 1;
+    }
+    return s.len();
+}
+
+// The same with a measure of the function, and calls between the exits.
+fn digits(n: u64, base: u64) -> u32
+    requires base > 1
+    decreases n
+{
+    let mut left: u32 = 3;
+    while left > 0
+        decreases left
+    {
+        if n < left as u64 { return left; }
+        left -= 1;
+    }
+    if n < base { return 1; }
+    if n % 7 == 6 { return 1 + digits(n / base, base); }
+    return digits(n / base, base) + 1;
+}
+
+// A signed and a boolean result.
+fn sign(n: i32) -> i32
+    ensures result >= -1
+    ensures result <= 1
+{
+    for i in 0..3 {
+        if n < 0 && i == 1 { return -1; }
+        if n > 0 && i == 2 { return 1; }
+    }
+    0
+}
+
+fn odd(n: u32) -> bool
+    decreases n
+{
+    if n == 0 { return false; }
+    if n == 1 { return true; }
+    return odd(n - 2);
+}
+
+// No result.
+fn halve(s: &mut [u64], floor: u64)
+    requires s.len() > 0
+    ensures floor < 5000
+{
+    let mut left = 9u32;
+    while left > 0
+        decreases left
+    {
+        if s[0] / 2 < floor { return; }
+        s[0] /= 2;
+        left -= 1;
+    }
+    s[0] += 1;
+}
+
+// The result is written through a pointer before the clause is checked.
+fn split(n: u64, step: u64) -> Pair
+    requires step > 0
+    ensures n < 100
+{
+    let mut high: u64 = 0;
+    let mut low = n;
+    while low >= step
+        decreases low
+    {
+        if high > 5 { return Pair { low: 0, high: high, tag: 2 }; }
+        low -= step;
+        high += 1;
+    }
+    if high == 0 { return Pair { low: low, high: 0, tag: 1 }; }
+    Pair { low: low, high: high, tag: 0 }
+}
+
+// A struct that comes back through two calls, and an option.
+fn half(n: u64, tag: u8) -> Pair
+    decreases n
+{
+    while n > 8 {
+        if n % 2 == 1 { return Pair { low: n, high: 1, tag: tag }; }
+        return half(n / 2, tag);
+    }
+    return Pair { low: 1, high: n, tag: tag };
+}
+
+fn find(s: &[u64], want: u64) -> Option<u64>
+    requires s.len() > 0
+    ensures want < 100
+{
+    for i in 0..s.len() {
+        if s[i] == want { return Some((i * 10) as u64); }
+        if s[i] > 1000 { return None; }
+    }
+    None
+}
+
+fn fill(n: usize) -> Bag uses alloc {
+    let mut b = Bag { items: vec_new(), name: vec_new(), count: n };
+    if vec_try_reserve(&mut b.items, n) {
+        for i in 0..n { vec_push(&mut b.items, (i * 3) as u64); }
+    }
+    if vec_try_reserve(&mut b.name, 4) { vec_extend_from_slice(&mut b.name, b"bag!"); }
+    return b;
+}
+
+// Two buffers and a struct are alive at each return, and one of them more
+// in the inner loop.
+fn search(n: usize, want: u64) -> usize uses alloc
+    ensures result <= 100
+{
+    let mut spare: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut spare, 5) { return 97; }
+    let bag = fill(n);
+    if bag.items.len() < n { return 98; }
+    for i in 0..n {
+        let mut inner: Vec<u64> = vec_new();
+        if !vec_try_reserve(&mut inner, i + 1) { return 99; }
+        vec_push(&mut inner, bag.items[i]);
+        if inner[0] == want { return i; }
+        if inner[0] > want {
+            let mut last: Vec<u8> = vec_new();
+            if !vec_try_reserve(&mut last, 2) { break; }
+            vec_push(&mut last, 40);
+            return last[0] as usize;
+        }
+    }
+    return 100;
+}
+
+fn grow(n: usize) -> Option<Bag> uses alloc {
+    let mut kept: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut kept, 3) { return None; }
+    let b = fill(n);
+    if n == 2 { return None; }
+    if b.name.len() == 0 { return None; }
+    return Some(b);
+}
+
+// `?` leaves from three depths and releases what is alive there.
+fn sum(n: usize) -> Option<u64> uses alloc {
+    let one = grow(n)?;
+    let mut total: u64 = one.items.len() as u64;
+    for i in 0..n {
+        let two = grow(i)?;
+        if two.items.len() == 1 {
+            let three = grow(n + i)?;
+            total += three.items.len() as u64;
+        }
+        total += two.count as u64;
+    }
+    return Some(total);
+}
+
+// Every arm leaves, and the arm for a value releases it.
+fn weigh(n: usize) -> u64 uses alloc
+    ensures result < 500
+{
+    let spare = fill(1);
+    let got = grow(n);
+    match got {
+        Some(b) => {
+            if b.items.len() == 0 { return 7; }
+            return b.items[b.items.len() - 1] + spare.items.len() as u64;
+        }
+        None => { return 400; }
+    }
+}
+
+fn say(name: &[u8], n: u64) uses io { print_bytes(&name); print_uint(n); println(); }
+
+fn main() -> u8 uses io, alloc {
+    let row: [u64; 6] = [9, 8, 1001, 20, 0, 5];
+    say(b"first ", first(&row, 7) as u64);
+    say(b"last ", first(&row[0..1], 1) as u64);
+    say(b"stop ", first(&row, 100) as u64);
+    say(b"zero ", first(&row[3..6], 100) as u64);
+    for i in 0..3 { say(b"digits ", digits((i * i * 1234567) as u64, 10) as u64); }
+    print_int(sign(-4) as i64); print_int(sign(0) as i64); print_int(sign(9) as i64);
+    print_bool(odd(7)); print_bool(odd(8));
+    println();
+    let mut cell: [u64; 1] = [1000];
+    halve(&mut cell, 300);
+    say(b"cell ", cell[0]);
+    cell[0] = 4096;
+    halve(&mut cell, 1);
+    say(b"cell ", cell[0]);
+    for n in 0..5 {
+        let p = split((n * 9) as u64, 4);
+        say(b"low ", p.low); say(b"high ", p.high); say(b"tag ", p.tag as u64);
+    }
+    let even = half(24, 5);
+    say(b"even ", even.low); say(b"even ", even.high);
+    let plain = half(26, 6);
+    say(b"plain ", plain.low); say(b"plain ", plain.tag as u64);
+    match find(&row, 8) { Some(v) => { say(b"found ", v); } None => { say(b"lost ", 0); } }
+    match find(&row, 20) { Some(v) => { say(b"found ", v); } None => { say(b"lost ", 1); } }
+    match find(&row[3..6], 7) { Some(v) => { say(b"found ", v); } None => { say(b"lost ", 2); } }
+    say(b"search ", search(4, 6) as u64);
+    say(b"search ", search(4, 7) as u64);
+    say(b"search ", search(3, 70) as u64);
+    for n in 0..5 {
+        match sum(n) {
+            Some(v) => { say(b"sum ", v); }
+            None => { say(b"none ", n as u64); }
+        }
+        say(b"weigh ", weigh(n));
+    }
+    return first(&row, 7) as u8 + 3;
+}

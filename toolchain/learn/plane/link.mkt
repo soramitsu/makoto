@@ -4,6 +4,7 @@
 //   link check TEACHER TARGET RUNNER LIMITS < source
 //   link write TEACHER TARGET MODEL LIMITS < module
 //   link known TEACHER TARGET - LIMITS < source
+//   link route TEACHER TARGET - LIMITS < source
 //   link types TEACHER TARGET - LIMITS < source
 //   link stub TEACHER TARGET - LIMITS < source
 //   link contract TEACHER TARGET ROWS LIMITS ERROR [GOOD BAD] < source
@@ -14,7 +15,8 @@
 // `write` replaces the target's body in one module file with the learned
 // model. Its input ends with the module's specification, if there is one.
 //
-// The last four serve tables and a target that may not exist yet. `known`
+// `route` recognizes borrowed sequences and recursive records before finite-domain linking.
+// The other modes serve tables and a target that may not exist yet. `known`
 // says whether it does and `types` prints the types of its features and
 // results, such as `u8,bool>u16`. For a new target, `stub` prints a function
 // with the teacher's signature and `contract` prints its specification,
@@ -155,6 +157,34 @@ fn declared(s: &[u8], from: usize, to: usize, word: &[u8], name: &[u8]) -> usize
         p = step(&s, p);
     }
     found
+}
+
+// This is only a routing hint. The interpreter requires the actual types
+// and modes of every parameter in both checked Core definitions.
+fn dynamic_input(s: &[u8], scope: Scope, name: &[u8]) -> bool {
+    let at_name = declared(&s,scope.from,scope.to,b"fn",&name);
+    if at_name == s.len() { return false; }
+    let open = next(&s,at_name);
+    if !at(&s,open,b"(") { return false; }
+    let colon = next(&s,next(&s,open));
+    let mode = next(&s,colon);
+    if !at(&s,colon,b":") || !at(&s,mode,b"&") { return false; }
+    let ty = next(&s,mode);
+    if at(&s,ty,b"Vec") || at(&s,ty,b"Box") || at(&s,ty,b"Option") {
+        return at(&s,next(&s,ty),b"<");
+    }
+    if at(&s,ty,b"[") { return at(&s,next(&s,next(&s,ty)),b"]"); }
+    let body = record(&s,&scope,ty);
+    if body == s.len() { return false; }
+    let end = tokens::closing(&s,body);
+    let mut p = next(&s,body);
+    while p < end {
+        if at(&s,p,b"Option") && at(&s,next(&s,p),b"<") && at(&s,next(&s,next(&s,p)),b"Box") {
+            return true;
+        }
+        p = next(&s,p);
+    }
+    false
 }
 
 // The length of an array, or zero when it is no small number.
@@ -916,6 +946,14 @@ fn bounds(s: &[u8], f: &Function, k: usize) -> Box {
     Box { count: f.features, lows: lows, highs: highs, low: lowest(&s, f.results[k]), high: highest(&s, f.results[k]) }
 }
 
+// The scalar channel model needs only a division. With d >= 256 even
+// 65535/d fits u8. Keep the general writer for any bias or other weight.
+fn channel(s: &[u8], f: &Function, m: &[u64]) -> bool {
+    f.count == 1 && f.borrowed[0] == 0 && at(&s, f.types[0], b"u16") && at(&s, f.output, b"u8")
+        && m.len() == 6 && signed(m[0]) == model::NETWORK && m[1] == 1
+        && m[2] >= 256 && m[2] <= 65535 && m[3] == 0 && m[4] == 0 && m[5] == 1
+}
+
 // One model for each output, over names for the features that they use.
 fn general(out: &mut Writer, s: &[u8], f: &Function, all: &Models) -> Option<usize> uses alloc {
     let v = prefix(&s, &f);
@@ -926,6 +964,14 @@ fn general(out: &mut Writer, s: &[u8], f: &Function, all: &Models) -> Option<usi
         let from = model::first(&all, k);
         if !model::complete(&all.cells[from..all.ends[k]], f.features) { return None; }
         model::mark(&all.cells[from..all.ends[k]], &mut used);
+    }
+    if channel(&s, &f, &all.cells) {
+        put(&mut out, b"{\n    (");
+        type_name(&mut out, &s, f.names[0]);
+        put(&mut out, b" / ");
+        number(&mut out, all.cells[2]);
+        put(&mut out, b") as u8\n}");
+        return Some(1);
     }
     put(&mut out, b"{");
     let mut names: Vec<u8> = vec_new();
@@ -1293,7 +1339,10 @@ fn work(mode: &[u8], teacher: &[u8], target: &[u8], file: &[u8], limits: usize, 
     let companion = frame(&s, b"spec", &teacher[0..a.owner]);
     let inside = if companion == s.len() { companion } else { next(&s, next(&s, next(&s, companion))) };
     let scope = Scope { from: from, to: to, first: inside, last: frame_end(&s, inside) };
-    if is(&mode, b"known") {
+    if is(&mode,b"route") && dynamic_input(&s,scope,&teacher[a.item..a.size]) {
+        return std::bytes::copy(b"dynamic\n");
+    }
+    if is(&mode, b"known") || is(&mode,b"route") {
         let mut answer = writer();
         if declared(&s, scope.from, scope.to, b"fn", &target[b.item..b.size]) == s.len() { put(&mut answer, b"no\n"); } else { put(&mut answer, b"yes\n"); }
         return finish(answer);
@@ -1370,7 +1419,7 @@ fn allowed(text: &[u8]) -> i64 {
 }
 
 fn named(mode: &[u8]) -> bool {
-    is(&mode, b"learn") || is(&mode, b"check") || is(&mode, b"write") || is(&mode, b"known") || is(&mode, b"types") || is(&mode, b"stub") || is(&mode, b"contract")
+    is(&mode, b"learn") || is(&mode, b"check") || is(&mode, b"write") || is(&mode, b"known") || is(&mode,b"route") || is(&mode, b"types") || is(&mode, b"stub") || is(&mode, b"contract")
 }
 
 fn limit_kind(name: &[u8]) -> usize {
@@ -1407,7 +1456,7 @@ fn main() -> u8 uses io, env, fs, alloc {
         }
     } else if f != -2 { terms.error = -1; }
     if kind == UNFIT || terms.error < 0 {
-        eprint_bytes(b"usage: link learn|check|write|known|types|stub|contract TEACHER TARGET FILE 2|narrow|wide [ERROR [GOOD BAD]] < source\n");
+        eprint_bytes(b"usage: link learn|check|write|known|route|types|stub|contract TEACHER TARGET FILE 2|narrow|wide [ERROR [GOOD BAD]] < source\n");
         return 2;
     }
     match run(&mode[0..a as usize], &teacher[0..b as usize], &target[0..c as usize], &file[0..d as usize], kind, &terms) {

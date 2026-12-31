@@ -490,7 +490,8 @@ fn branches(p: &mut Pass, d: &Definitions, g: Target, term: u64, path: &mut Vec<
             if !compared(&mut p,&d,guard,g.sort,term,if l == g.value { r } else { l },&mut t) { return false; }
         }
     }
-    push(&mut p.facts,if kind(&t,guard) == TRUE { relation } else { imp(guard,relation,&mut t) });
+    let fact = if kind(&t,guard) == TRUE { relation } else { imp(guard,relation,&mut t) };
+    push(&mut p.facts,fact);
     true
 }
 
@@ -903,3 +904,92 @@ pub fn open_existential(g: &mut Goal, index: usize, t: &mut Terms) -> bool uses 
     g.hyps[index] = inner;
     true
 }
+
+// ---- Tests ------------------------------------------------------------------------
+
+fn cancel_cases() -> Option<()> uses alloc {
+    let mut t = ob_term::new_terms()?;
+    let x_id = ob_term::binder(b"x",&mut t);
+    let y_id = ob_term::binder(b"y",&mut t);
+    let x = ob_term::var(x_id,&mut t);
+    let y = ob_term::var(y_id,&mut t);
+    let xs = [x, y];
+    // Only equal integer numerals cancel.
+    let a = ob_term::tm(b"(+ (- $0 3) 3)",&xs,&mut t);
+    assert cancel_shift(a,&mut t) == x;
+    let b = ob_term::tm(b"(- (+ $0 3) 3)",&xs,&mut t);
+    assert cancel_shift(b,&mut t) == x;
+    let c = ob_term::tm(b"(+ (- $0 2) 3)",&xs,&mut t);
+    assert cancel_shift(c,&mut t) == c;
+    let e = ob_term::tm(b"(- (+ $0 2) 3)",&xs,&mut t);
+    assert cancel_shift(e,&mut t) == e;
+    let n = ob_term::tm(b"(+ (- $0 #3) #3)",&xs,&mut t);
+    assert cancel_shift(n,&mut t) == n;
+    let m = ob_term::tm(b"(- (+ $0 #3) #3)",&xs,&mut t);
+    assert cancel_shift(m,&mut t) == m;
+    let inner = ob_term::tm(b"(- (+ $0 (+ $1 1)) 1)",&xs,&mut t);
+    let sum = ob_term::tm(b"(+ $0 $1)",&xs,&mut t);
+    assert cancel_shift(inner,&mut t) == sum;
+    let other = ob_term::tm(b"(- (+ $0 (+ $1 2)) 1)",&xs,&mut t);
+    assert cancel_shift(other,&mut t) == other;
+    let up = ob_term::tm(b"(= (+ $0 1) 64)",&xs,&mut t);
+    let up_to = ob_term::tm(b"(= $0 63)",&xs,&mut t);
+    assert cancel_shift(up,&mut t) == up_to;
+    let down = ob_term::tm(b"(= (- $0 1) 64)",&xs,&mut t);
+    let down_to = ob_term::tm(b"(= $0 65)",&xs,&mut t);
+    assert cancel_shift(down,&mut t) == down_to;
+    // An inner reduction by the same modulus is dropped.
+    let m1 = ob_term::tm(b"(% (+ $0 (% $1 7)) 7)",&xs,&mut t);
+    let r1 = ob_term::tm(b"(% (+ $0 $1) 7)",&xs,&mut t);
+    assert cancel_mod(m1,&mut t) == r1;
+    let m2 = ob_term::tm(b"(% (- $0 (% $1 7)) 7)",&xs,&mut t);
+    let r2 = ob_term::tm(b"(% (- $0 $1) 7)",&xs,&mut t);
+    assert cancel_mod(m2,&mut t) == r2;
+    let m3 = ob_term::tm(b"(% (* $0 (% $1 7)) 7)",&xs,&mut t);
+    let r3 = ob_term::tm(b"(% (* $0 $1) 7)",&xs,&mut t);
+    assert cancel_mod(m3,&mut t) == r3;
+    let m4 = ob_term::tm(b"(% (+ $0 (% $1 5)) 7)",&xs,&mut t);
+    assert cancel_mod(m4,&mut t) == m4;
+    let m5 = ob_term::tm(b"(% (- $0 (% $1 5)) 7)",&xs,&mut t);
+    assert cancel_mod(m5,&mut t) == m5;
+    let m6 = ob_term::tm(b"(% (* $0 (% $1 5)) 7)",&xs,&mut t);
+    assert cancel_mod(m6,&mut t) == m6;
+    Some(())
+}
+#[test]
+fn cancel_test() uses alloc { match cancel_cases() { Some(_) => {}, None => { assert false; }, } }
+
+fn cell_cases() -> Option<()> uses alloc {
+    let mut t = ob_term::new_terms()?;
+    let ints = ob_term::leaf(INT_C,&mut t);
+    let base = ob_term::binder(b"base",&mut t);
+    let v = ob_term::var(base,&mut t);
+    let seven = num(7,&mut t);
+    let nine = num(9,&mut t);
+    let cells = [ints, seven, nine];
+    let list = ob_term::mk(LIST,&cells,&mut t);
+    let available = eq(list,v,&mut t);
+    let unit = ob_term::leaf(ob_term::UNIT,&mut t);
+    let truth = ob_term::leaf(TRUE,&mut t);
+    let g = np_goal::new_goal(truth);
+    let mut p = new_pass(&g,0,false,false,&t);
+    push(&mut p.registry,unit);
+    push(&mut p.registry,v);
+    // An equality below a condition gives no cell.
+    let guarded = ob_term::t1(b"(-> False $0)",available,&mut t);
+    push(&mut p.known,guarded);
+    literal_cells(&mut p,&mut t);
+    assert p.facts.len() == 0;
+    push(&mut p.known,available);
+    literal_cells(&mut p,&mut t);
+    let zero = num(0,&mut t);
+    let one = num(1,&mut t);
+    let first = seq_get(v,zero,&mut t);
+    let second = seq_get(v,one,&mut t);
+    assert p.facts.len() == 2;
+    assert p.facts[0] == eq(first,seven,&mut t);
+    assert p.facts[1] == eq(second,nine,&mut t);
+    Some(())
+}
+#[test]
+fn cell_test() uses alloc { match cell_cases() { Some(_) => {}, None => { assert false; }, } }

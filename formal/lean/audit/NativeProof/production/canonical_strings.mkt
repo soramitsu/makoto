@@ -1,0 +1,151 @@
+// The production writer of canonical JSON, one Unicode scalar value at a time.
+//   canonical_strings            print the escapes that the writer produces
+//   canonical_strings digest TEXT  print the digest of TEXT as the canonical
+//                                JSON string of a certificate field
+//   canonical_strings value FILE print the canonical form of a JSON value
+// canonical_strings.sh compares the escapes with the reviewed table, the
+// digest with another SHA-256 program and a value with its known spelling.
+// An ordinary character must be copied as it is, earlier output and both
+// quotes must be kept, and a key and an array element must have the spelling
+// of a string alone.
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+// The UTF-8 bytes of a scalar value.
+fn encoded(n: u32) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out, 4);
+    assert room;
+    if n < 0x80 { vec_push(&mut out, n as u8); return out; }
+    if n < 0x800 { vec_push(&mut out, (0xc0 + n / 64) as u8); }
+    else {
+        if n < 0x10000 { vec_push(&mut out, (0xe0 + n / 4096) as u8); }
+        else {
+            vec_push(&mut out, (0xf0 + n / 262144) as u8);
+            vec_push(&mut out, (0x80 + n / 4096 % 64) as u8);
+        }
+        vec_push(&mut out, (0x80 + n / 64 % 64) as u8);
+    }
+    vec_push(&mut out, (0x80 + n % 64) as u8);
+    out
+}
+
+fn written(input: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out, 4);
+    assert room;
+    vec_extend_from_slice(&mut out, b"seed");
+    diag::put_json_string(&mut out, &input);
+    out
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+
+// {"C":["C"]} for the character C, through the whole writer of values.
+fn nested(d: &mut cert_value::Doc, input: &[u8]) -> Vec<u8> uses alloc {
+    let root = cert_value::table(&mut d);
+    let list = cert_value::put_array(&mut d, root, &input);
+    cert_value::push_text(&mut d, list, &input);
+    cert_value::canonical(&d, root)
+}
+
+fn holds(whole: &[u8], quoted: &[u8]) -> bool {
+    let n = quoted.len();
+    if whole.len() != 2 * n + 5 { return false; }
+    whole[0] == 123 && same(&whole[1..n + 1], &quoted) && same(&whole[n + 1..n + 3], b":[") &&
+        same(&whole[n + 3..2 * n + 3], &quoted) && same(&whole[2 * n + 3..2 * n + 5], b"]}")
+}
+
+fn digest(text: &[u8]) -> u8 uses alloc, io {
+    let name = cert_digest::of(b"goal", &text);
+    if !cert_digest::is_digest(&name) { eprint_bytes(b"the digest is not in the form it must have\n"); return 1; }
+    let mut d = cert_value::new();
+    let node = cert_value::string(&mut d, &name);
+    let out = cert_value::canonical(&d, node);
+    print_bytes(&out);
+    print_bytes(b"\n");
+    0
+}
+
+fn value() -> Option<()> uses alloc, env, fs, io {
+    let input = read_argument(2, 65536)?;
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let root = cert_json::parse(&input, &mut d, &mut problem);
+    if root == cert_value::NONE { eprint_bytes(&problem); eprint_bytes(b"\n"); return None; }
+    let out = cert_value::canonical(&d, root);
+    print_bytes(&out);
+    print_bytes(b"\n");
+    Some(())
+}
+
+fn usage() -> u8 uses io {
+    eprint_bytes(b"usage: canonical_strings [digest TEXT | value FILE]\n");
+    2
+}
+
+fn selected(mode: &[u8]) -> u8 uses alloc, env, fs, io {
+    if same(&mode, b"value") {
+        let done = value();
+        return match done { Some(_) => 0u8, None => 1u8, };
+    }
+    if !same(&mode, b"digest") { return usage(); }
+    let text = path_argument(2);
+    match text { Some(t) => digest(&t), None => usage(), }
+}
+
+fn unexpected(what: &[u8], n: u32) -> u8 uses io {
+    eprint_bytes(&what);
+    eprint_bytes(b" at scalar value ");
+    let mut digits = [48u8; 8];
+    let mut rest = n;
+    for i in 0usize..7 {
+        digits[6 - i] = 48 + (rest % 10) as u8;
+        rest = rest / 10;
+    }
+    digits[7] = 10;
+    eprint_bytes(&digits);
+    1
+}
+
+fn alphabet() -> u8 uses alloc, io {
+    let mut count = 0u64;
+    for n in 0u32..0x110000 {
+        if n >= 0xd800 && n < 0xe000 { continue; }
+        let input = encoded(n);
+        let out = written(&input);
+        if out.len() < 6 || !same(&out[0..5], b"seed\"") || out[out.len() - 1] != 34 {
+            return unexpected(b"the writer changed earlier output or a quote", n);
+        }
+        let mut d = cert_value::new();
+        let whole = nested(&mut d, &input);
+        if !holds(&whole, &out[4..out.len()]) { return unexpected(b"a key or an element differs from a string alone", n); }
+        let end = out.len() - 1;
+        if n < 32 || n == 34 || n == 92 {
+            print_uint(n as u64);
+            print_bytes(b" ");
+            for i in 5usize..end {
+                let digits = b"0123456789abcdef";
+                let pair = [digits[(out[i] >> 4) as usize], digits[(out[i] & 15) as usize]];
+                print_bytes(&pair);
+            }
+            print_bytes(b"\n");
+        } else if !same(&out[5..end], &input) {
+            return unexpected(b"another spelling", n);
+        }
+        count += 1;
+    }
+    print_bytes(b"count ");
+    print_uint(count);
+    print_bytes(b"\n");
+    0
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    let mode = path_argument(1);
+    match mode { Some(name) => selected(&name), None => alphabet(), }
+}

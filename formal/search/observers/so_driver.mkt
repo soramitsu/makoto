@@ -1,0 +1,205 @@
+// The C program that makes the same calls as the interpreter.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_RET;
+use core_ids::LOCALDECL_TY;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PROGRAM_FNS;
+use core_ids::TY_SLICE;
+use core_types::base;
+use core_types::put;
+use core_types::ty_child;
+use int_heap::Heap;
+use int_heap::V;
+use so_input::FUEL;
+use so_input::owns;
+use so_input::push;
+use so_text::Helpers;
+use so_text::fill;
+use so_text::helper;
+use so_text::name_of;
+use so_text::num;
+
+// The calls to make: CELLS words for each in `rows`, its arguments as two
+// words each in `values`, and what the interpreter printed in `text`.
+pub struct Cases { pub rows: Vec<u64>, pub values: Vec<u64>, pub text: Vec<u8> }
+pub const CELLS: usize = 9;
+pub const FUNCTION: usize = 0;
+pub const VALUES: usize = 1;
+pub const TEXT: usize = 2;
+pub const TEXT_END: usize = 3;
+// Whether every contract held, so that a release may run it.
+pub const CONTRACTS: usize = 4;
+pub const FAULT: usize = 5;
+// One plus the parameter whose slice contains the one of parameter SECOND
+// from element AT on, or 0.
+pub const FIRST: usize = 6;
+pub const SECOND: usize = 7;
+pub const AT: usize = 8;
+
+pub fn cases() -> Cases uses alloc { Cases { rows: vec_new(), values: vec_new(), text: vec_new() } }
+
+pub fn parameter_type(p: &Image, f: u64, k: usize) -> u64 {
+    let local = get(&p,item(&p,get(&p,f,FUNC_PARAMS),k),PARAM_LOCAL) as usize;
+    get(&p,item(&p,get(&p,f,FUNC_LOCALS),local),LOCALDECL_TY)
+}
+
+pub fn parameter_mode(p: &Image, f: u64, k: usize) -> u64 { get(&p,item(&p,get(&p,f,FUNC_PARAMS),k),PARAM_MODE) }
+
+pub fn function(p: &Image, id: u64) -> u64 { item(&p,get(&p,p.root,PROGRAM_FNS),id as usize) }
+
+pub fn is_slice(p: &Image, ty: u64) -> bool { tag(&p,base(&p,ty)) == TY_SLICE }
+
+// The parts of one call: what comes before it, its arguments and what
+// follows it.
+struct Parts { data: Vec<u8>, before: Vec<u8>, args: Vec<u8>, after: Vec<u8> }
+
+// A slice in storage of exactly its size, so that the sanitizer sees every
+// access past it. `n` is the number of the call and `k` of the argument.
+fn slice(s: &mut Parts, help: &mut Helpers, p: &Image, h: &Heap, ty: u64, v: V, n: u64, k: u64) uses alloc {
+    let one = ty_child(&p,base(&p,ty));
+    let size = int_heap::len(&h,v.d);
+    let element = name_of(&p,one);
+    let name = name_of(&p,ty);
+    let at = [n, k, size as u64];
+    fill(&mut s.before,b" %t *m%1 = malloc(%2 * sizeof(%t));",&element,&at);
+    if owns(&p,one,FUEL) {
+        let mut to: Vec<u8> = vec_new();
+        fill(&mut to,b"m%1",b"",&at);
+        put(&mut s.before,b" {");
+        so_text::stores(&p,&h,one,v.d,&to,&mut s.before,FUEL);
+        put(&mut s.before,b" }");
+        let own = helper(&mut help,&p,ty,FUEL);
+        let both = [own, k];
+        fill(&mut s.after,b" cd_d%0(&a%1);",b"",&both);
+    } else {
+        if size > 0 {
+            fill(&mut s.data,b"static const %t cd_%0_%1[] = {",&element,&at);
+            so_text::inits(&p,&h,v.d,one,0,false,&mut s.data,FUEL);
+            put(&mut s.data,b"};\n");
+            fill(&mut s.before,b" memcpy(m%1, cd_%0_%1, sizeof cd_%0_%1);",b"",&at);
+        }
+        fill(&mut s.after,b" free(m%1);",b"",&at);
+    }
+    fill(&mut s.before,b" %t a%1 = {m%1, %2};",&name,&at);
+}
+
+fn argument(s: &mut Parts, help: &mut Helpers, p: &Image, h: &Heap, ty: u64, by_value: bool, v: V, n: u64, k: u64) uses alloc {
+    let name = name_of(&p,ty);
+    let at = [n, k];
+    fill(&mut s.before,b" %t *a%1 = malloc(sizeof *a%1); *a%1 = ",&name,&at);
+    if owns(&p,ty,FUEL) {
+        fill(&mut s.before,b"(%t)",&name,&at);
+        so_text::init(&p,&h,ty,v,&mut s.before,FUEL);
+        put(&mut s.before,b";");
+        // A value argument belongs to the called function.
+        if !by_value {
+            let own = helper(&mut help,&p,ty,FUEL);
+            let both = [own, k];
+            fill(&mut s.after,b" cd_d%0(a%1);",b"",&both);
+        }
+    } else {
+        fill(&mut s.data,b"static const %t cd_%0_%1 = ",&name,&at);
+        so_text::init(&p,&h,ty,v,&mut s.data,FUEL);
+        put(&mut s.data,b";\n");
+        fill(&mut s.before,b"cd_%0_%1;",b"",&at);
+    }
+    fill(&mut s.after,b" free(a%1);",b"",&at);
+}
+
+// The function cd_c`n` that makes one call and prints its result, each final
+// value behind an exclusive reference, and the storage that is still in use.
+fn one(data: &mut Vec<u8>, help: &mut Helpers, p: &Image, h: &Heap, c: &Cases, row: usize, n: u64) uses alloc {
+    let id = c.rows[row+FUNCTION];
+    let f = function(&p,id);
+    let mut s = Parts { data: vec_new(), before: vec_new(), args: vec_new(), after: vec_new() };
+    let count = len(&p,get(&p,f,FUNC_PARAMS));
+    for k in 0usize..count {
+        let ty = parameter_type(&p,f,k);
+        let by_value = parameter_mode(&p,f,k) == PARAMMODE_VALUE;
+        let whole = is_slice(&p,ty);
+        let from = (c.rows[row+VALUES] as usize)+2*k;
+        let v = V { t: c.values[from], d: c.values[from+1] };
+        if k > 0 { put(&mut s.args,b", "); }
+        if by_value { put(&mut s.args,b"*"); } else if whole { put(&mut s.args,b"&"); }
+        put(&mut s.args,b"a");
+        num(&mut s.args,k as u64);
+        if whole && c.rows[row+FIRST] > 0 && c.rows[row+SECOND] == k as u64 {
+            let name = name_of(&p,ty);
+            let at = [k as u64, c.rows[row+FIRST]-1, c.rows[row+AT], int_heap::len(&h,v.d) as u64];
+            fill(&mut s.before,b" %t a%0 = {a%1.data + %2, %3};",&name,&at);
+        }
+        else if whole { slice(&mut s,&mut help,&p,&h,ty,v,n,k as u64); }
+        else { argument(&mut s,&mut help,&p,&h,ty,by_value,v,n,k as u64); }
+    }
+    let ret = get(&p,f,FUNC_RET);
+    let own = helper(&mut help,&p,ret,FUEL);
+    let mut shown: Vec<u8> = vec_new();
+    let mut at = [own, 0u64];
+    fill(&mut shown,b" cd_p%0(&r);",b"",&at);
+    for k in 0usize..count {
+        if parameter_mode(&p,f,k) != PARAMMODE_REFMUT { continue; }
+        let ty = parameter_type(&p,f,k);
+        let printer = helper(&mut help,&p,ty,FUEL);
+        let both = [printer, k as u64];
+        if is_slice(&p,ty) { fill(&mut shown,b" putchar('|'); cd_p%0(&a%1);",b"",&both); }
+        else { fill(&mut shown,b" putchar('|'); cd_p%0(a%1);",b"",&both); }
+    }
+    if owns(&p,ret,FUEL) { fill(&mut s.after,b" cd_d%0(&r);",b"",&at); }
+    put(&mut s.after,b" if (cd_live) printf(\"leak%ld\", cd_live);");
+    put(&mut data,&s.data);
+    let fault = c.rows[row+FAULT] != 0;
+    let result_type = name_of(&p,ret);
+    at[0] = n;
+    at[1] = id;
+    fill(&mut data,b"CD_CALLER void cd_c%0(void) { cd_live = 0; ",b"",&at);
+    if fault { put(&mut data,b"int cd_s = setjmp(cd_back); if (!cd_s) {"); }
+    put(&mut data,&s.before);
+    fill(&mut data,b" %t r = cd_f%1(",&result_type,&at);
+    put(&mut data,&s.args);
+    put(&mut data,b");");
+    put(&mut data,&shown);
+    put(&mut data,&s.after);
+    if fault { put(&mut data,b" } printf(\"!%d\", cd_s);"); }
+    put(&mut data,b" putchar('\\n'); fflush(stdout); }\n");
+}
+
+// Append the driver of one emission mode. A release makes no call that
+// faults or breaks a contract. `order` gets the place in `rows` of each call.
+pub fn driver(out: &mut Vec<u8>, order: &mut Vec<u64>, p: &Image, h: &Heap, c: &Cases, release: bool) uses alloc {
+    let mut help = so_text::helpers();
+    let mut data: Vec<u8> = vec_new();
+    let mut calls: Vec<u8> = vec_new();
+    let mut row = 0usize;
+    let mut last = 18446744073709551615u64;
+    while row < c.rows.len() {
+        let id = c.rows[row+FUNCTION];
+        let own = [id];
+        // The pointer keeps the function from being inlined again for every call.
+        if id != last { fill(&mut data,b"static __typeof__(&mk_fn%0) volatile cd_f%0 = mk_fn%0;\n",b"",&own); }
+        last = id;
+        if !release || (c.rows[row+FAULT] == 0 && c.rows[row+CONTRACTS] != 0) {
+            let n = [order.len() as u64];
+            push(&mut order,row as u64);
+            one(&mut data,&mut help,&p,&h,&c,row,n[0]);
+            fill(&mut calls,b"    cd_c%0();\n",b"",&n);
+        }
+        row += CELLS;
+    }
+    put(&mut out,b"\n#include <inttypes.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n");
+    put(&mut out,b"/* Only the tested functions need optimization. */\n#define CD_CALLER static __attribute__((optnone, noinline))\n");
+    put(&mut out,&help.declared);
+    put(&mut out,&help.text);
+    put(&mut out,&data);
+    put(&mut out,b"__attribute__((optnone)) void CD_RUN(void) {\n");
+    put(&mut out,&calls);
+    put(&mut out,b"}\n");
+}

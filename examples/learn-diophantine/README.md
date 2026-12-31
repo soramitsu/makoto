@@ -2833,3 +2833,8 @@ retained 129,609 through the modular filters and found 175,214
 signed edges. All 27 sets with score 20 matched the published
 references. Their presence in the last row is a positive control.
 The three earlier matches also occur among those references.
+
+The [catalog replay](CATALOG.md) compares the descending traversal,
+checks every reported set with integer witnesses and extends the
+height bound for the only five without a sixth in the full pool
+to 10¹². No sixth appeared within that bound.

@@ -1,0 +1,27 @@
+// Soundness fixture S2-25 (kotowari/09-services.md §4; ch. 01 §8.9 linear values, D-175):
+// a linear `TcpStream` that goes out of scope on an error path. `std`'s OS handle types
+// are linear and are consumed only by `close`; the `?` exit leaves `s` initialised.
+//
+// An unsound implementation that checked linearity only at the function's normal exit
+// (or that inserted an implicit drop for a linear value) would accept it, and every
+// failed receive would leak a socket until the process runs out of handles.
+//
+// Required: the front end refuses it with `E0665` (the `?` marked `<-` is the exit that
+// leaves `s` unconsumed).
+//
+// SPEC-QUESTION: the `std::net` API is not specified. This fixture assumes
+// `TcpStream::recv(&mut self, out: &mut [u8], deadline_ms: u64) -> Result<usize, i64>`
+// and `TcpStream::close(self)`.
+
+use std::net;
+
+fn first_byte(s: net::TcpStream) -> Result<u8, i64>
+    uses net
+{
+    let mut buf: [u8; 1] = [0u8; 1];
+    let n: usize = s.recv(&mut buf, u64::MAX)?; // <- E0665
+    s.close();
+    Ok(buf[0])
+}
+
+fn main() {}

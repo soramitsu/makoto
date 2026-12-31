@@ -17,7 +17,6 @@ use wire::Layout;
 use wire::Type;
 use wire::Rule;
 use wire::child;
-use std::json_object::index;
 use std::byte_index::compare;
 
 pub struct Image {
@@ -182,107 +181,282 @@ fn variant(s: &Layout, r: Rule, label: &[u8], loaded: bool) -> Option<usize> {
     None
 }
 
-fn read(s: &Layout, plain: &[u8], ty: Type, d: &[u8], at: usize, img: &mut Image, fuel: usize) -> Option<u64>
-    uses alloc
-    decreases fuel
-{
-    if fuel == 0 || at >= d.len() { return None; }
-    let r = s.rules[ty.id];
-    if (ty.wrappers & 3) == wire::OPTIONAL {
-        if std::json::is_value(&d,at,b"null") { return Some(0); }
-        let v = read(&s,&plain,inner(ty),&d,at,&mut img,fuel-1)?;
-        return Some(v+1);
+// The reader and the writer keep their open values in a list, not in calls,
+// so no nesting is too deep for them.
+#[derive(Copy)]
+struct Open { ty: Type, base: usize, next: usize, end: usize }
+
+// Put a value into the list at `depth`. The places after it are free.
+fn enter(open: &mut Vec<Open>, depth: usize, one: Open) -> Option<()> uses alloc {
+    if depth < open.len() { open[depth] = one; return Some(()); }
+    if !vec_try_reserve(&mut open,1) { return None; }
+    vec_push(&mut open,one);
+    Some(())
+}
+
+fn blank(d: &[u8], from: usize) -> usize {
+    let mut p = from;
+    while p < d.len() && (d[p] == 32 || d[p] == 9 || d[p] == 10 || d[p] == 13) { p += 1; }
+    p
+}
+
+fn starts_with(d: &[u8], p: usize, word: &[u8]) -> bool {
+    p <= d.len() && word.len() <= d.len()-p && compare(&d[p..p+word.len()],&word) == 0
+}
+
+// The end of the string that starts at `p`, or `p` without one.
+fn string_end(d: &[u8], p: usize) -> usize {
+    if p >= d.len() || d[p] != 34 { return p; }
+    let mut i = p+1;
+    while i < d.len() {
+        if d[i] == 34 { return i+1; }
+        i += if d[i] == 92 { 2usize } else { 1usize };
     }
-    if (ty.wrappers & 3) == wire::LIST {
-        let rows = std::json_value::array_offsets(&d,at)?;
-        if rows.len() == 0 { return Some(0); }
-        let base = block(&mut img,rows.len()+1)?;
-        img.cells[base] = rows.len() as u64;
-        for i in 0usize..rows.len() {
-            let v = read(&s,&plain,inner(ty),&d,rows[i],&mut img,fuel-1)?;
-            img.cells[base+1+i] = v;
-        }
-        return Some(base as u64);
-    }
-    if r.form == wire::NUMBER {
-        let n = std::json_value::unsigned(&d,at)?;
-        if n > r.max { return None; }
-        return Some(n);
-    }
-    if r.form == wire::BOOLEAN {
-        let b = std::json_value::boolean(&d,at)?;
-        return Some(if b { 1u64 } else { 0u64 });
-    }
-    if r.form == wire::STRING {
-        let text = std::json_value::string(&d,at)?;
-        return intern(&mut img,&text);
-    }
-    if r.form == wire::CHOICE {
-        if d[at] == 34 {
-            let label = std::json_value::string(&d,at)?;
-            let k = variant(&s,r,&label,false)?;
-            if plain[ty.id] == 1 { return Some(k as u64); }
-            let base = block(&mut img,2)?;
-            img.cells[base] = k as u64;
-            return Some(base as u64);
-        }
-        let table = index(&d,at)?;
-        if table.keys.len() != 1 { return None; }
-        let k = variant(&s,r,&table.names,true)?;
-        let base = block(&mut img,2)?;
-        img.cells[base] = k as u64;
-        let v = read(&s,&plain,child(s.slots[r.first+k]),&d,table.keys[0].value,&mut img,fuel-1)?;
-        img.cells[base+1] = v;
-        return Some(base as u64);
-    }
-    let base = block(&mut img,r.end-r.first)?;
-    if r.form == wire::TUPLE {
-        let parts = std::json_value::array_offsets(&d,at)?;
-        if parts.len() > r.end-r.first { return None; }
-        for i in r.first..r.end {
-            if i-r.first < parts.len() {
-                let v = read(&s,&plain,child(s.slots[i]),&d,parts[i-r.first],&mut img,fuel-1)?;
-                img.cells[base+(i-r.first)] = v;
-            } else if !s.slots[i].omit { return None; }
-        }
-        return Some(base as u64);
-    }
-    if r.form != wire::RECORD { return None; }
-    let table = index(&d,at)?;
-    let mut next = 0usize;
-    for i in r.first..r.end {
-        let slot = s.slots[i];
-        let mut present = false;
-        if next < table.keys.len() {
-            let a = table.keys[next].start;
-            let b = table.keys[next].end;
-            present = compare(&table.names[a..b],&s.text[slot.start..slot.end]) == 0;
-        }
-        if !present {
-            if !slot.omit { return None; }
+    p
+}
+
+// The number of elements of every array, in the order of their first bytes.
+fn array_sizes(d: &[u8]) -> Option<Vec<usize>> uses alloc {
+    let mut sizes: Vec<usize> = vec_new();
+    let mut open: Vec<usize> = vec_new();
+    let mut depth = 0usize;
+    let mut p = 0usize;
+    while p < d.len() {
+        let c = d[p];
+        let stop = string_end(&d,p);
+        if c == 34 && stop == p { return None; }
+        p = if c == 34 { stop } else { p+1 };
+        if c == 32 || c == 9 || c == 10 || c == 13 { continue; }
+        if c == 93 || c == 125 {
+            if depth == 0 { return None; }
+            depth -= 1;
             continue;
         }
-        let mut v = read(&s,&plain,child(slot),&d,table.keys[next].value,&mut img,fuel-1)?;
-        next += 1;
-        // An enum whose arms are all fieldless has no payload table.
-        if slot.omit && child(slot).wrappers == wire::LIST + (wire::LIST << 2) {
-            let mut bare = true;
-            for j in 0usize..len(&img,v) { if item(&img,v,j) != 0 { bare = false; } }
-            if bare { v = 0; }
+        let top = if depth > 0 { open[depth-1] } else { 0usize };
+        if c == 44 {
+            if top > 0 { sizes[top-1] += 1; }
+            continue;
         }
-        img.cells[base+(i-r.first)] = v;
+        if top > 0 && sizes[top-1] == 0 { sizes[top-1] = 1; }
+        if c != 91 && c != 123 { continue; }
+        if c == 91 {
+            if !vec_try_reserve(&mut sizes,1) { return None; }
+            vec_push(&mut sizes,0usize);
+        }
+        if depth == open.len() {
+            if !vec_try_reserve(&mut open,1) { return None; }
+            vec_push(&mut open,0usize);
+        }
+        open[depth] = if c == 91 { sizes.len() } else { 0usize };
+        depth += 1;
     }
-    if next != table.keys.len() { return None; }
-    Some(base as u64)
+    Some(sizes)
+}
+
+// A number as JSON writes it, without a sign, a fraction or an exponent.
+fn number_end(d: &[u8], p: usize) -> usize {
+    let mut i = p;
+    while i < d.len() && 48 <= d[i] && d[i] <= 57 { i += 1; }
+    if i > p+1 && d[p] == 48 { return p; }
+    i
+}
+
+// Whether the slots `from..to` can all be absent.
+fn omitted(s: &Layout, from: usize, to: usize) -> bool {
+    for i in from..to { if !s.slots[i].omit { return false; } }
+    true
+}
+
+// The slot of a record for the key `text`, a JSON string. The slots before
+// it are absent.
+fn field(s: &Layout, from: usize, to: usize, text: &[u8]) -> Option<usize> uses alloc {
+    let name = std::json_string::decode(&text)?;
+    for i in from..to {
+        let slot = s.slots[i];
+        if compare(&name,&s.text[slot.start..slot.end]) == 0 { return Some(i); }
+        if !slot.omit { return None; }
+    }
+    None
+}
+
+fn read(s: &Layout, plain: &[u8], root: Type, d: &[u8], img: &mut Image) -> Option<u64> uses alloc {
+    let sizes = array_sizes(&d)?;
+    let mut arrays = 0usize;
+    let mut open: Vec<Open> = vec_new();
+    let mut depth = 0usize;
+    let mut ty = root;
+    let mut p = 0usize;
+    while true {
+        // A value of the type `ty` starts here.
+        p = blank(&d,p);
+        if p >= d.len() { return None; }
+        let r = s.rules[ty.id];
+        let wrapper = ty.wrappers & 3;
+        let mut v = 0u64;
+        let mut ended = true;
+        if wrapper == wire::OPTIONAL {
+            if starts_with(&d,p,b"null") { p += 4; } else {
+                enter(&mut open,depth,Open { ty: ty, base: 0, next: 0, end: 0 })?;
+                depth += 1;
+                ty = inner(ty);
+                continue;
+            }
+        } else if wrapper == wire::LIST {
+            if d[p] != 91 || arrays >= sizes.len() { return None; }
+            let count = sizes[arrays];
+            arrays += 1;
+            p += 1;
+            if count > 0 {
+                let base = block(&mut img,count+1)?;
+                img.cells[base] = count as u64;
+                enter(&mut open,depth,Open { ty: ty, base: base, next: 0, end: count })?;
+                depth += 1;
+                ty = inner(ty);
+                continue;
+            }
+            p = blank(&d,p);
+            if p >= d.len() || d[p] != 93 { return None; }
+            p += 1;
+        } else if r.form == wire::NUMBER {
+            let stop = number_end(&d,p);
+            if stop == p { return None; }
+            v = std::decimal::parse_u64(&d[p..stop])?;
+            if v > r.max { return None; }
+            p = stop;
+        } else if r.form == wire::BOOLEAN {
+            if starts_with(&d,p,b"true") { v = 1; p += 4; }
+            else if starts_with(&d,p,b"false") { p += 5; }
+            else { return None; }
+        } else if r.form == wire::STRING {
+            let stop = string_end(&d,p);
+            let text = std::json_string::decode(&d[p..stop])?;
+            v = intern(&mut img,&text)?;
+            p = stop;
+        } else if r.form == wire::CHOICE {
+            let bare = d[p] == 34;
+            if !bare {
+                if d[p] != 123 { return None; }
+                p = blank(&d,p+1);
+            }
+            let stop = string_end(&d,p);
+            let label = std::json_string::decode(&d[p..stop])?;
+            p = stop;
+            let k = variant(&s,r,&label,!bare)?;
+            if bare && plain[ty.id] == 1 { v = k as u64; } else {
+                let base = block(&mut img,2)?;
+                img.cells[base] = k as u64;
+                v = base as u64;
+                if !bare {
+                    p = blank(&d,p);
+                    if p >= d.len() || d[p] != 58 { return None; }
+                    p += 1;
+                    enter(&mut open,depth,Open { ty: ty, base: base, next: 0, end: 0 })?;
+                    depth += 1;
+                    ty = child(s.slots[r.first+k]);
+                    continue;
+                }
+            }
+        } else {
+            let array = r.form == wire::TUPLE;
+            if !array && r.form != wire::RECORD { return None; }
+            let first = if array { 91u8 } else { 123u8 };
+            if d[p] != first { return None; }
+            if array { arrays += 1; }
+            p += 1;
+            let base = block(&mut img,r.end-r.first)?;
+            enter(&mut open,depth,Open { ty: ty, base: base, next: r.first, end: r.first })?;
+            depth += 1;
+            ended = false;
+        }
+        // Give a complete value to the one around it, until another starts.
+        // `ended` is false right after the first byte of a record or tuple.
+        let mut inside = false;
+        while !inside {
+            if depth == 0 {
+                if blank(&d,p) != d.len() { return None; }
+                return Some(v);
+            }
+            let last = depth-1;
+            let one = open[last];
+            let around = one.ty.wrappers & 3;
+            let r = s.rules[one.ty.id];
+            p = blank(&d,p);
+            if around == wire::OPTIONAL {
+                v += 1;
+                depth = last;
+                continue;
+            }
+            if p >= d.len() { return None; }
+            let c = d[p];
+            p += 1;
+            if around == wire::LIST {
+                img.cells[one.base+1+one.next] = v;
+                open[last] = Open { ty: one.ty, base: one.base, next: one.next+1, end: one.end };
+                if c == 44 {
+                    if one.next+1 >= one.end { return None; }
+                    ty = inner(one.ty);
+                    inside = true;
+                    continue;
+                }
+                if c != 93 || one.next+1 != one.end { return None; }
+                v = one.base as u64;
+                depth = last;
+                continue;
+            }
+            if r.form == wire::CHOICE {
+                if c != 125 { return None; }
+                img.cells[one.base+1] = v;
+                v = one.base as u64;
+                depth = last;
+                continue;
+            }
+            let array = r.form == wire::TUPLE;
+            let mut next = one.next;
+            if ended {
+                let slot = s.slots[next];
+                // An enum whose arms are all fieldless has no payload table.
+                if !array && slot.omit && child(slot).wrappers == wire::LIST + (wire::LIST << 2) {
+                    let mut bare = true;
+                    for j in 0usize..len(&img,v) { if item(&img,v,j) != 0 { bare = false; } }
+                    if bare { v = 0; }
+                }
+                img.cells[one.base+(next-r.first)] = v;
+                next += 1;
+            }
+            let close = if array { 93u8 } else { 125u8 };
+            if c == close {
+                if !omitted(&s,next,r.end) { return None; }
+                v = one.base as u64;
+                ended = true;
+                depth = last;
+                continue;
+            }
+            // Only the first member has no comma before it.
+            if ended { if c != 44 { return None; } } else { p -= 1; }
+            if array {
+                if next >= r.end { return None; }
+            } else {
+                p = blank(&d,p);
+                let stop = string_end(&d,p);
+                next = field(&s,next,r.end,&d[p..stop])?;
+                p = blank(&d,stop);
+                if p >= d.len() || d[p] != 58 { return None; }
+                p += 1;
+            }
+            open[last] = Open { ty: one.ty, base: one.base, next: next, end: one.end };
+            ty = child(s.slots[next]);
+            inside = true;
+        }
+    }
+    None
 }
 
 // Read one value of type `root` from JSON text. Unknown keys, misplaced
 // keys, wrong arities and values out of range are refused.
 pub fn decode(s: &Layout, root: Type, input: &[u8]) -> Option<Image> uses alloc {
-    let d = std::json_text::compact(&input)?;
     let plain = plain_choices(&s)?;
     let mut img = empty()?;
-    let v = read(&s,&plain,root,&d,0,&mut img,256)?;
+    let v = read(&s,&plain,root,&input,&mut img)?;
     img.root = v;
     Some(img)
 }
@@ -299,69 +473,87 @@ fn quote(out: &mut Vec<u8>, text: &[u8]) -> Option<()> uses alloc {
     put(&mut out,b"\"")
 }
 
-fn write(s: &Layout, plain: &[u8], ty: Type, img: &Image, v: u64, out: &mut Vec<u8>, fuel: usize) -> Option<()>
-    uses alloc
-    decreases fuel
-{
-    if fuel == 0 { return None; }
-    let r = s.rules[ty.id];
-    if (ty.wrappers & 3) == wire::OPTIONAL {
-        if v == 0 { return put(&mut out,b"null"); }
-        return write(&s,&plain,inner(ty),&img,v-1,&mut out,fuel-1);
-    }
-    if (ty.wrappers & 3) == wire::LIST {
-        put(&mut out,b"[")?;
-        for i in 0usize..len(&img,v) {
-            if i > 0 { put(&mut out,b",")?; }
-            write(&s,&plain,inner(ty),&img,item(&img,v,i),&mut out,fuel-1)?;
+// `base` of an open value is its cell, and `end` counts what is written.
+fn write(s: &Layout, plain: &[u8], root: Type, img: &Image, value: u64, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let mut open: Vec<Open> = vec_new();
+    enter(&mut open,0,Open { ty: root, base: value as usize, next: 0, end: 0 })?;
+    let mut depth = 1usize;
+    while depth > 0 {
+        let last = depth-1;
+        let one = open[last];
+        let v = one.base as u64;
+        let r = s.rules[one.ty.id];
+        let wrapper = one.ty.wrappers & 3;
+        if wrapper == wire::OPTIONAL {
+            if v == 0 {
+                put(&mut out,b"null")?;
+                depth = last;
+            } else { open[last] = Open { ty: inner(one.ty), base: one.base-1, next: 0, end: 0 }; }
+            continue;
         }
-        return put(&mut out,b"]");
-    }
-    if r.form == wire::NUMBER {
-        if v > r.max { return None; }
-        let digits = std::decimal::digits(v)?;
-        return put(&mut out,&digits);
-    }
-    if r.form == wire::BOOLEAN {
-        if v > 1 { return None; }
-        if v == 1 { return put(&mut out,b"true"); }
-        return put(&mut out,b"false");
-    }
-    if r.form == wire::STRING {
-        if v >= (img.starts.len()-1) as u64 { return None; }
-        let a = img.starts[v as usize];
-        let b = img.starts[(v as usize)+1];
-        let text = std::json_string::encode(&img.bytes[a..b])?;
-        return put(&mut out,&text);
-    }
-    if r.form == wire::CHOICE {
-        let k = if plain[ty.id] == 1 { v } else { tag(&img,v) };
-        if k >= (r.end-r.first) as u64 { return None; }
-        let slot = s.slots[r.first+k as usize];
-        if slot.id == 0 { return quote(&mut out,&s.text[slot.start..slot.end]); }
-        put(&mut out,b"{")?;
-        quote(&mut out,&s.text[slot.start..slot.end])?;
-        put(&mut out,b":")?;
-        write(&s,&plain,child(slot),&img,payload(&img,v),&mut out,fuel-1)?;
-        return put(&mut out,b"}");
-    }
-    let record = r.form == wire::RECORD;
-    if !record && r.form != wire::TUPLE { return None; }
-    if record { put(&mut out,b"{")?; } else { put(&mut out,b"[")?; }
-    let mut comma = false;
-    for i in r.first..r.end {
-        let slot = s.slots[i];
-        let field = get(&img,v,i-r.first);
-        if slot.omit && field == 0 { continue; }
-        if comma { put(&mut out,b",")?; }
-        comma = true;
-        if record {
-            quote(&mut out,&s.text[slot.start..slot.end])?;
-            put(&mut out,b":")?;
+        if wrapper == wire::LIST {
+            if one.next == 0 { put(&mut out,b"[")?; }
+            if one.next == len(&img,v) {
+                put(&mut out,b"]")?;
+                depth = last;
+                continue;
+            }
+            if one.next > 0 { put(&mut out,b",")?; }
+            open[last] = Open { ty: one.ty, base: one.base, next: one.next+1, end: one.end };
+            enter(&mut open,depth,Open { ty: inner(one.ty), base: item(&img,v,one.next) as usize, next: 0, end: 0 })?;
+            depth += 1;
+            continue;
         }
-        write(&s,&plain,child(slot),&img,field,&mut out,fuel-1)?;
+        if r.form == wire::NUMBER {
+            if v > r.max { return None; }
+            let digits = std::decimal::digits(v)?;
+            put(&mut out,&digits)?;
+        } else if r.form == wire::BOOLEAN {
+            if v > 1 { return None; }
+            if v == 1 { put(&mut out,b"true")?; } else { put(&mut out,b"false")?; }
+        } else if r.form == wire::STRING {
+            if v >= (img.starts.len()-1) as u64 { return None; }
+            let a = img.starts[v as usize];
+            let b = img.starts[(v as usize)+1];
+            let text = std::json_string::encode(&img.bytes[a..b])?;
+            put(&mut out,&text)?;
+        } else if r.form == wire::CHOICE {
+            if one.next == 0 {
+                let k = if plain[one.ty.id] == 1 { v } else { tag(&img,v) };
+                if k >= (r.end-r.first) as u64 { return None; }
+                let slot = s.slots[r.first+k as usize];
+                if slot.id == 0 { quote(&mut out,&s.text[slot.start..slot.end])?; } else {
+                    put(&mut out,b"{")?;
+                    quote(&mut out,&s.text[slot.start..slot.end])?;
+                    put(&mut out,b":")?;
+                    open[last] = Open { ty: one.ty, base: one.base, next: 1, end: one.end };
+                    enter(&mut open,depth,Open { ty: child(slot), base: payload(&img,v) as usize, next: 0, end: 0 })?;
+                    depth += 1;
+                    continue;
+                }
+            } else { put(&mut out,b"}")?; }
+        } else {
+            let record = r.form == wire::RECORD;
+            if !record && r.form != wire::TUPLE { return None; }
+            if one.next == 0 { if record { put(&mut out,b"{")?; } else { put(&mut out,b"[")?; } }
+            let mut i = one.next;
+            while r.first+i < r.end && s.slots[r.first+i].omit && get(&img,v,i) == 0 { i += 1; }
+            if r.first+i < r.end {
+                let slot = s.slots[r.first+i];
+                if one.end > 0 { put(&mut out,b",")?; }
+                if record {
+                    quote(&mut out,&s.text[slot.start..slot.end])?;
+                    put(&mut out,b":")?;
+                }
+                open[last] = Open { ty: one.ty, base: one.base, next: i+1, end: 1 };
+                enter(&mut open,depth,Open { ty: child(slot), base: get(&img,v,i) as usize, next: 0, end: 0 })?;
+                depth += 1;
+                continue;
+            }
+            if record { put(&mut out,b"}")?; } else { put(&mut out,b"]")?; }
+        }
+        depth = last;
     }
-    if record { put(&mut out,b"}")?; } else { put(&mut out,b"]")?; }
     Some(())
 }
 
@@ -370,7 +562,7 @@ fn write(s: &Layout, plain: &[u8], ty: Type, img: &Image, v: u64, out: &mut Vec<
 pub fn encode(s: &Layout, ty: Type, img: &Image, v: u64) -> Option<Vec<u8>> uses alloc {
     let plain = plain_choices(&s)?;
     let mut out: Vec<u8> = vec_new();
-    write(&s,&plain,ty,&img,v,&mut out,256)?;
+    write(&s,&plain,ty,&img,v,&mut out)?;
     Some(out)
 }
 

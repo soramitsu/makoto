@@ -43,6 +43,9 @@ jq -e -s '.[0] as $a | .[1] as $b | .[2] as $c |
   ($a["formal/native/saniwa/counterexamples/check.sh"] != null) and
   ($a["formal/native/saniwa/scalar_checks/check.sh"] != null) and
   ($a["formal/native/saniwa/span_checks/replay.sh"] != null) and
+  ($a["formal/native/saniwa/linked_proofs/main.mkt"] != null) and
+  ($a["formal/native/saniwa/linked_proofs/claims.mkt"] != null) and
+  ($a["formal/native/saniwa/linked_proofs/build.sh"] != null) and
   ($a["formal/native/release/guard_observer/src/reference.mkt"] != null) and
   ($a["formal/native/release/guard_observer/compile.sh"] != null) and
   ($a["formal/native/utf8.sh"] != null) and

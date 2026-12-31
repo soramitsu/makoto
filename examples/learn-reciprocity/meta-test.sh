@@ -53,7 +53,7 @@ cmp parser-state.def joint-state.tmp
 ./limitread < "$src/../graph.mkt" > graph-bounds.def
 ./entryread < "$src/../kernel.mkt" > entry.def
 ./appendread < "$src/../joint.mkt" > append.def
-for part in scope atoms construct numerals; do
+for part in scope atoms construct numerals name-ops name-seek; do
     : > "$part.def"
 done
 for source in kernel joint; do
@@ -61,9 +61,24 @@ for source in kernel joint; do
     ./atomread < "$src/../$source.mkt" >> atoms.def
     ./noderead < "$src/../$source.mkt" >> construct.def
     ./digitsread < "$src/../$source.mkt" >> numerals.def
+    ./nameread < "$src/../$source.mkt" >> name-ops.def
+    ./seekread < "$src/../$source.mkt" >> name-seek.def
 done
 ./archiveread < "$src/../terms.mkt" > archive.def
 ./graphread < "$src/../graph.mkt" > graph.def
+./hostread < dependent.c > host-vector.def
+./mainread < dependent.c > host-input.def
+./runread < dependent.c > driver-scan.def
+./skipread < dependent.c > driver-skip.def
+./initread < dependent.c > driver-fill.def
+./telread < dependent.c > loader-read.def
+./primread < dependent.c > loader-lookup.def
+./primread ops < dependent.c > invert-c-code.def
+./nodestore < dependent.c > invert-e-code.def
+./telescopes rows < "$src/../kernel.mkt" > source.rows
+./telread rows < dependent.c > emitted.rows
+cmp source.rows emitted.rows
+./telescopes text < "$src/../kernel.mkt" > loader-batch.def
 for part in logic sets trace pairs telescopes naturals reductions quotient inductive propositional arithmetic evaluate \
     levels binders calculus hierarchy levelgraph interpretation conversion soundness model \
     substitution quotation recursor flow paths guards admission evaluator cache rows environment \
@@ -77,7 +92,89 @@ for part in logic sets trace pairs telescopes naturals reductions quotient induc
     installed plain-check plain-loop plain-sound \
     graph-store graph-bounds graph-flat graph-link graph-record graph-walk graph-archive \
     graph-fold graph-join graph-queries graph-decls graph-joint graph-sound \
-    plain-run entry append; do
+    plain-run entry append cert-route kernel-entry \
+    arena-flow arena-run arena-parse arena-pass arena-atoms arena-sound \
+    name-base name-fields name-ops name-seek name-view name-install name-lookup name-use \
+    name-push name-frame name-history name-resolve name-check \
+    name-balance name-path name-observe name-report name-length name-storage \
+    name-vector name-nesting name-coherent name-combined name-selected \
+    name-growth name-preserve name-stable \
+    reader-path reader-slice reader-pass reader-frame reader-atom reader-loop \
+    reader-parse reader-binder reader-leaf reader-intro reader-replay reader-result reader-profiles \
+    reader-top reader-install reader-request reader-small reader-joint \
+    reader-state reader-decl reader-ask reader-segment reader-run reader-sound \
+    reader-memory reader-block reader-fields reader-compact reader-probe \
+    reader-consistency reader-plain reader-cert reader-entry \
+    host-vector host-input host-args host-main host-sound \
+    host-reserve host-reach host-witness \
+    driver-scan driver-index driver-skip driver-step driver-bounds driver-loop \
+    driver-plain driver-cert driver-map driver-call driver-sound \
+    driver-fill driver-zero driver-arena driver-start \
+    loader-read loader-chain loader-store loader-kind loader-call loader-step loader-batch loader-lookup \
+    loader-access loader-startup loader-host loader-sound loader-schema loader-canonical \
+    loader-agreement loader-words loader-forms loader-reduction \
+    loader-prefix loader-sequence loader-during loader-entry \
+    invert-layer invert-unroll invert-plain invert-skip invert-word invert-bytes \
+    invert-spell invert-names invert-focus invert-token invert-atom invert-extent \
+    invert-render invert-term invert-wrap invert-key invert-local invert-env \
+    invert-fixed-index invert-fixed-table invert-fixed invert-class invert-modes invert-tail \
+    invert-arrow invert-args invert-spine invert-open invert-frame invert-group \
+    invert-keyword invert-arrow-class invert-spine-class invert-intro invert-next invert-bind \
+    invert-binder-class \
+    invert-forms invert-grammar invert-lookup invert-stable invert-batch invert-sound \
+    invert-fields invert-unique invert-dictionary invert-concrete invert-answer invert-ready \
+    invert-infer invert-resolved invert-range invert-node invert-created invert-direct \
+    invert-offset invert-finite invert-pack invert-keep invert-physical invert-address \
+    invert-flat \
+    invert-hit invert-early invert-cached \
+    invert-repeat invert-reload invert-emitted invert-again invert-twice \
+    invert-add invert-buffer invert-bounds invert-access invert-backing \
+    invert-closure invert-fuel invert-physical-write invert-rule-buffer invert-operands invert-entered \
+    invert-cache-guard invert-loose-preserved invert-fuel-pair \
+    invert-commit invert-rule-index invert-hit-result invert-recheck invert-checked-entry invert-branches \
+    invert-effect invert-filled invert-call invert-synth \
+    invert-fresh-cache invert-priority invert-fixed-sum invert-dispatch invert-executed invert-forced \
+    invert-fresh \
+    invert-slice-offset invert-slice-frame invert-slice-neighbor invert-slice-assign invert-slice-edit invert-slice-tail \
+    invert-slice-branches invert-slice-run invert-slice-fresh \
+    invert-c-order invert-c-limit invert-c-diff invert-c-write invert-c-machine invert-c-fail \
+    invert-c-forward invert-c-ops \
+    invert-c-code invert-c-tags invert-c-fields invert-c-memo invert-c-enter invert-c-tail \
+    invert-c-cold invert-c-after invert-c-trace invert-c-fresh invert-c-boundary invert-c-endpoints \
+    invert-c-offsets invert-c-go invert-c-probe invert-c-fetch invert-c-choose invert-c-store \
+    invert-c-warm invert-c-start invert-c-twice invert-c-typed \
+    invert-c-primitive invert-c-argument invert-c-loose invert-c-live invert-c-prepare invert-c-reuse \
+    invert-c-registered invert-c-hit \
+    invert-c-resume invert-c-pair invert-c-persist invert-c-both \
+    invert-d-agree invert-d-closed invert-d-fold invert-d-advance invert-d-chain invert-d-complete \
+    invert-d-initial invert-d-unique invert-d-emit \
+    invert-d-flat invert-d-slice invert-d-row invert-d-fields invert-d-handles invert-d-write \
+    invert-d-image invert-d-heap \
+    invert-d-origin invert-d-mask invert-d-frame invert-d-pushed invert-d-return invert-d-invariant \
+    invert-d-prepare invert-d-preserve \
+    invert-d-primitive invert-d-resolved invert-d-both \
+    invert-d-live invert-d-start invert-d-registered invert-d-source invert-d-transport invert-d-access \
+    invert-d-select \
+    invert-d-computed \
+    invert-d-trace invert-d-blank invert-d-cold invert-d-observed \
+    invert-e-base invert-e-declared invert-e-wrap invert-e-prior invert-e-write invert-e-reserve \
+    invert-e-undo invert-e-block invert-e-aligned invert-e-append \
+    invert-e-code invert-e-insert invert-e-added invert-e-edit invert-e-growth invert-e-change \
+    invert-e-bridge invert-e-lookup \
+    invert-e-open invert-e-trace invert-e-next invert-e-walk invert-e-node invert-e-follow \
+    invert-e-realize invert-e-before invert-e-present \
+    invert-e-resume invert-e-select invert-e-carry invert-e-observed invert-e-computed \
+    invert-e-bucket invert-e-scan invert-e-larger invert-e-log invert-e-followed invert-e-boot \
+    invert-e-route invert-e-ready invert-e-end invert-e-verified invert-e-twice \
+    invert-f-seed invert-f-empty invert-f-one invert-f-fields invert-f-blank invert-f-clear \
+    invert-f-initial invert-f-join invert-f-advance invert-f-only invert-f-quiet invert-f-segment \
+    invert-f-walk \
+    invert-f-begin invert-f-renew invert-f-parse invert-f-facts invert-f-push invert-f-thread \
+    invert-f-self invert-f-headhit invert-f-headedit invert-f-five invert-f-pair invert-f-conserve \
+    invert-f-probe invert-f-after invert-f-store invert-f-change invert-f-cold invert-f-stop \
+    invert-f-return invert-f-run invert-f-step invert-f-boot invert-f-loaded \
+    invert-f-observed invert-f-computed \
+    invert-f-visible invert-f-later invert-f-final invert-f-sound; do
     if [ -f "$part.def" ]; then
         printf '; begin %s\n' "$part" >> derivations
         cat "$part.def" >> derivations
@@ -284,6 +381,624 @@ mutate plain-request-count 's/(P k z slot p (BiS c) (PoAdd/(P k z slot p c (PoAd
 mutate plain-while-advance 's/(PyBreak j z) (Not (OuLast k count))/(PyBreak j z) (OuLast k count)/' OuNever
 mutate plain-exit-count 's/(PyExit False (BiNe p BiZ) (BiNe c BiZ)) g/(PyExit False (BiNe c BiZ) (BiNe p BiZ)) g/' OuMeasured
 mutate plain-while-end 's/(BlSkip s z u j) (PyBreak j z) (OuLast k count)/(BlSkip s z u u) (PyBreak j z) (OuLast k count)/' OuMeasured
+mutate cert-first-stop '/^(def CeIndex /,/^(def CeVec /s/(P BiZ l MjLibrary)/(P BiZ r MjLibrary)/' CeStep
+mutate cert-theorem-increment '/^(def CeThm /,/^(def CeAsk /s/(BiS p) i Q base/p i Q base/' CeEarlyThm
+mutate cert-command-gate '/^(def CeAsk /,/^(def CeContinue /s/(BiLt i (BiS i))/(BiLt i i)/' CeEarlyAsk
+mutate cert-request-order '/^(def CeAsk /,/^(def CeContinue /s/(MtAdd Q i n role/(MtAdd Q (BiS i) n role/' CeEarlyAsk
+mutate cert-request-arena '/^(def CeContinue /,/^(def CeBody /s/size S T N p i Q S/size S T N p i Q base/' CeNextEarly
+mutate cert-skip-segment '/^(def CeBody /,/^(def CeDone /s/(P (PyAdvanceSegment seg))/(P seg)/' CeStep
+mutate cert-wrong-last '/^(def CeDone /,/^(def CeCycle /s/(OuLast seg count)/(OuLast seg MjLibrary)/' CeFinish
+mutate cert-check-exit '/^(def CeDone /,/^(def CeCycle /s/(BiNe i BiZ)/(BiNe p BiZ)/' CeFinish
+mutate kernel-marker-order '/^(def KuCall /,/^(def KuPlain /s/word s len l r/word s len r l/' KuSound
+mutate kernel-sections '/^(def KuCert /,/^(thm KuMarkers$/s/(PqPlace s (BiS r)/(PqPlace s r/' KuSound
+mutate arena-payload-source 's/(McKeep U W tail a /(McKeep U W tail x /' GaChain
+mutate arena-payload-prefix 's/(McPrefixes S W Y prefix tail)/(McPrefixes S W S prefix tail)/' GaBack
+mutate arena-exit-counter 's/(JaPost F nf G rf Y u A n D r C size S cnt)/(JaPost F nf G rf Y u A n D r C size S BiZ)/' GaEndRun
+mutate arena-apply-arg 's/(nodes PaApp h x T y U apply)/(nodes PaApp x h T y U apply)/' GpaStep
+mutate arena-arrow-output 's/(nodes BpPi x y U h V make)/(nodes BpPi x y U x V make)/' GpaMore
+mutate arena-body-state 's/(nodes m x y U h V make)/(nodes m x y T h V make)/' GpaNamed
+mutate arena-key-tag 's/(nodes PnLet x y S a W)/(nodes MaFour x y S a W)/' GpaDispatch
+mutate arena-decl-state '/^(def GiDecl /,/^(def GiAsk /s/(JyNext used) W cnt/(JyNext used) S cnt/' GaLastDecl
+mutate arena-ask-state '/^(def GiAsk /,/^(def GiEach /s/(PzCst graph id U x W)/(PzCst graph id S x W)/' GaLastAsk
+mutate arena-keep 's/(prior earlier keep p (fn origin/(prior earlier tail p (fn origin/' GiBeforeDecl
+mutate arena-exit 's/(JaAdvance end) F nf G rf X sizef Z checks next/(JaAdvance end) F nf G rf X sizef S0 checks next/' GiLift
+mutate arena-phase 's/(GiLift s idx word cap d Y atom graph MjProof r/(GiLift s idx word cap d Y atom graph MjProof l/' GiPass
+mutate arena-old-row 's/(RwPreserved m S U a row write j old)/(RwPreserved m S U a row write a old)/' GaLength
+mutate arena-cst-id 's/(PzOld term S (inert id) zero)/(PzOld term S (inert McZero) zero)/' GaGraphCst
+mutate arena-external-fields 's/(GaEmit inj sep d m key (PxCst (word Pk3) id (word first) (word count))/(GaEmit inj sep d m key (PxCst (word Pk3) id (word count) (word first))/' GaExternal
+mutate arena-pool-order 's/(nodes Pk9 (word a) (word len)/(nodes Pk9 (word len) (word a)/' GaPool
+mutate arena-lookup-tag 's/(nodes Pk3 id McZero S x W)/(nodes Pk2 id McZero S x W)/' GaLookup
+mutate arena-graph-end 's/(let final (GaFinal s len l r idx/(let final (GaFinal s len l l idx/' GaReplay
+mutate arena-graph-start 's/(let actual (GaReplay inj sep s len l r idx/(let actual (GaReplay inj sep s len r l idx/' GaSound
+mutate name-joint-offset '/^(def NrWrite3 /,/^(def NrWrite4 /s/(JfPush I (at n Pk2) x G)/(JfPush I (at n MaOne) x G)/' NfThree
+mutate name-kernel-flag '/^(def NrWrite4 /,/^(def NrKeep /s/(JfPush J (at n MaThree) flag G)/(JfPush J (at n Pk2) flag G)/' NfFour
+mutate name-prior-row '/^(def NrKeep /,/^(def NrFields /s/(BiLt i n)/(BiLe i n)/' NfPrior
+mutate name-install-mark '/^(thm NiBit$/,/^(thm NiRetain$/s/(BiEq (idx flag) MaOne)/(BiEq (idx flag) BiZ)/' NiBit
+mutate name-install-value 's/(carry Pk2 x keep bound hx)/(carry MaOne x keep bound hx)/' NiPack
+mutate name-install-joint 's/(NfThree inj sep at F n (word a) (word b)/(NfThree inj sep at F n (word b) (word a)/' NiJoint
+mutate name-backwards '/^(def NrHit /,/^(thm NrPresent$/s/(BiLt id k)/(BiLt k id)/' NrPresent
+mutate name-distance-unique '/^(thm NrCancel$/,/^  (fn inj /s/(NrCancelAt a)/(NrCancelAt (BiS a))/' NrCancel
+mutate name-stale-height 's/(NrChain at w F n H n G (BiSelf n) keep more)/(NrChain at w F (BiS n) H n G (BiSelf n) keep more)/' NrPop
+mutate name-last-hit 's/(NrLast inj M n id hit B/(NrLast inj M n n hit B/' NrLayer
+mutate name-slice-start 's/(start (fn l BiI (Q l (idx (G (at n MaOne)))))/(start (fn l BiI (Q l (idx (G (at n BiZ)))))/' NrAdvance
+mutate name-bind-distance 's/(bound (BiS d) outer (PdNext BiS/(bound d outer (PdNext BiS/' NrPush
+mutate name-decl-value 's/(free role (BiSelf (BiS n)) flag)/(free False (BiSelf (BiS n)) flag)/' NrDeclare
+mutate name-physical-decl 's/(NrDeclare inj sep test small idx at w s F n A V a b x role H view step)/(NrDeclare inj sep test small idx at w s F n A V b a x role H view step)/' NpDeclareOk
+mutate name-physical-bind 's/(NrPush inj sep test small idx at w s F g n A V a b x role H view step)/(NrPush inj sep test small idx at w s F n n A V a b x role H view step)/' NpPushOk
+mutate name-physical-pop 's/(NrPop inj sep test small idx at w s F g n A V H B view updates keep)/(NrPop inj sep test small idx at w s F g n A V F B view updates keep)/' NpBackOk
+mutate name-local-index '/^(thm NlLocal$/,/^  (fn inj /s/(PlLocal V t i j d)/(PlLocal V t i j (BiS d))/' NlLocal
+mutate name-global-slot '/^(thm NlGlobal$/,/^  (fn inj /s/(at id Pk2)/(at id MaOne)/' NlGlobal
+mutate name-global-role '/^(thm NlGlobal$/,/^  (fn inj /s/(MdWrite role)/(MdWrite False)/' NlGlobal
+mutate name-miss-found '/^(thm NlMiss$/,/^  (fn inj /s/McZero False False False/McZero False False MdTrue/' NlMiss
+mutate name-frame-compose '/^(def NpSequence /,/^(def NpScope /s/(R H k C G m B)/(R F k C G m B)/' NpThen
+mutate name-frame-table '/^(def NpScope /,/^(def NpCalls /s/(PlWrite A n /(PlWrite A next /' NpUnder
+mutate name-frame-pop '/^(def NpScope /,/^(def NpCalls /s/(PtDrop (fn i BiI i) k m)/(PtDrop (fn i BiI i) n m)/' NpUnder
+mutate name-frame-extent '/^(thm NpFrame$/,/^  (fn inj /s/(NrKeep at w F n G)/(NrKeep at w F (BiS n) G)/' NpFrame
+mutate names-local-depth 's/(NsUseBound local outer t i j name A n V S x U d rows/(NsUseBound local outer t i j name A n V S x U id rows/' NsSmallBound
+mutate names-global-payload '/^(thm NsJointOuter$/,/^(thm NsInside$/s/U value role rows found call/U x role rows found call/' NsJointOuter
+mutate names-bit-position 's/(keep id MaThree lt (BiSelf MaFour))/(keep id Pk2 lt (BiSelf MaThree))/' NsFlag
+mutate names-check-post 's/(NsSmallCheckRead idx at G id value read p/(NsSmallCheckRead idx at F id value read p/' NsSmallTheorem
+mutate names-joint-lookup 's/(NsJointResult inj sep idx at F s s i j n id/(NsJointResult inj sep idx at G s s i j n id/' NsJointTheorem
+mutate names-joint-miss 's/(NlMiss inj sep PlJointTest False idx at MaThree s F n n A V s i j view/(NlMiss inj sep PlJointTest False idx at MaThree s F n n A V s j i view/' NsJointAbsent
+mutate names-scan-index '/^(def NqSmallBranch /,/^(thm NqSmallScan$/s/(local d S x U)/(local id S x U)/' NqSmallScan
+mutate names-scan-outer '/^(def NqJointBranch /,/^(thm NqJointScan$/s/(outer value S x U)/(outer x S x U)/' NqJointScan
+mutate names-handle-map '/^(thm NqSmallResolve$/,/^(thm NqJointResolve$/s/(PkLookup (PzGlobals N (d base))/(PkLookup (PzGlobals N (d U))/' NqSmallResolve
+mutate names-joint-shadow '/^(thm NqJointResolve$/,$s/(PzGlobalMap key word)) L name/(PzGlobalMap key word)) PaEmpty name/' NqJointResolve
+mutate name-decl-fresh '/^(thm NcSmallFresh$/,/^  (fn inj /s/(MdAbsent N name)/(MdAbsent MdEmpty name)/' NcSmallFresh
+mutate name-joint-fresh '/^(thm NcJointFresh$/,/^  (fn inj /s/(BnSlice s i j name)/(BnSlice s j i name)/' NcJointFresh
+mutate name-decl-post '/^(thm NcSmallCheck$/,/^  (fn inj /s/(NsSmallCheck idx at G id value)/(NsSmallCheck idx at F id value)/' NcSmallCheck
+mutate name-joint-role '/^(thm NcJointCheck$/,/^  (fn inj /s/(N name value r (MdWrite r)) p/(N name value r (MdWrite r)) r p/' NcJointCheck
+mutate name-balance-count '/^(def NbScope /,/^(def NbCalls /s/(R H next G k)/(R H n G k)/' NbUnder
+mutate name-balance-table '/^(thm NbLift$/,/^        A)/s/(PlWrite C i (NrBind test s a b))/(PlWrite C next (NrBind test s a b))/' NbLift
+mutate name-global-spelling 's/(NtDeclare put test s G k A V N a b name x role H next/(NtDeclare put test s G k A V N b a name x role H next/' NtGlobalLift
+mutate name-live-scope '/^(thm NtLift$/,/^(thm NtSmallObserve$/s/(c V) N (PaPush L name)/(c V) N L/' NtLift
+mutate names-observe-context '/^(thm NtSmallObserve$/,/^(thm NtJointObserve$/s/(use A V N L trace/(use A V N PaEmpty trace/' NtSmallObserve
+mutate names-observe-query '/^(thm NtJointObserve$/,/^(thm NtSmallRequests$/s/N L t i j name id S x U inert/N L t j i name id S x U inert/' NtJointObserve
+mutate names-check-index 's/id G m B value f0 f1 trace ni slice found ne calls field/n G m B value f0 f1 trace ni slice found ne calls field/' NtSmallRequests
+mutate names-joint-call 's/(NbLift put PlJointTest s F n G m A balance/(NbLift put PlJointTest s G n G m A balance/' NtJointRequests
+mutate name-length-column '/^(def NyReads /,/^(def NySafe /s/(BiLt j w)/(BiLe j w)/' NyRead
+mutate name-length-growth '/^(def NyChange /,/^(thm NyAppend$/s/(PdPlus len w after)/(PdPlus len (BiS w) after)/' NyStep
+mutate name-storage-drop '/^(def NyShrink /,/^(def NyHistory /s/(R len m)/(R (BiS len) m)/' NyCountDown
+mutate name-storage-size '/^(thm NyCapacity$/,/^  (fn inj /s/(BiLt (at i j) len)/(BiLt (at i j) n)/' NyCapacity
+mutate name-storage-sentinel '/^(thm NySmallBounds$/,/^  (fn inj /s/(BiNe id n)/(BiEq id n)/' NySmallBounds
+mutate name-storage-index '/^(thm NyJointBounds$/,/^  (fn inj /s/(at id col)/(at n col)/' NyJointBounds
+mutate name-vector-width '/^(def NvSmall /,/^(def NvJoint /s/len MaFour after/len MaThree after/' NvSmallOk
+mutate name-vector-input '/^(def NvJoint /,/^(def NvGood /s/(NwJoint word at F len n/(NwJoint word at F after n/' NvJointOk
+mutate name-nesting-input '/^(def NvScope /,/^(def NvBalanced /s/(R H mid next G after k)/(R H len next G after k)/' NvUnder
+mutate name-nesting-output '/^(thm NvErase$/,/^  (fn op /s/(NyHistory at w after m)/(NyHistory at w len m)/' NvErase
+mutate names-combined-size '/^(thm NxSmallCombined$/,/^(def NxJointQueries /s/(NyCapacity inj sep at MaFour len n stride/(NyCapacity inj sep at MaFour n n stride/' NxSmallCombined
+mutate names-combined-hit '/^(thm NxJointCombined$/,$s/(NxJointField at F len n g id/(NxJointField at F len n g n/' NxJointCombined
+mutate name-prefix-coherent '/^(thm NvPrefixOk$/,/^(def NvCurrent /s/(NvAdvance op put at w G before k a b x role H after next good lengths write out/(NvAdvance op put at w G before k a b x role H before next good lengths write out/' NvPrefixOk
+mutate name-path-return 's/(NvErase op put at w G before k H after m good lengths calls out/(NvErase op put at w G before k H before m good lengths calls out/' NvPathOk
+mutate name-saved-index '/^(def NvSaved /,/^(thm NvSafeIndex$/s/(at id j) after/(at m j) after/' NvSafeIndex
+mutate name-selected-value '/^(thm NvSmallSelected$/,/^  (fn inj /s/(NsSmallCheck idx at G id value)/(NsSmallCheck idx at F id value)/' NvSmallSelected
+mutate name-selected-output '/^(thm NvJointSelected$/,/^  (fn inj /s/(NsJointCheck at G id value)/(NsJointCheck at F id value)/' NvJointSelected
+mutate name-selected-size '/^(thm NvJointSelected$/,/^  (fn inj /s/(NvSaved at MaThree len n after m id)/(NvSaved at MaThree len n len m id)/' NvJointSelected
+mutate name-growth-length '/^(thm NvGrow$/,/^  (fn op /s/(BiLe len after)/(BiLe after len)/' NvGrow
+mutate name-preserve-overreach '/^(thm NvPreserve$/,/^  (fn inj /s/(NrKeep at w F n G)/(NrKeep at w F (BiS n) G)/' NvPreserve
+mutate name-stable-row '/^(def NvFieldsSafe /,/^(thm NvUnchanged$/s/(G (at i j))/(G (at n j))/' NvUnchanged
+mutate name-stable-read '/^(thm NvStable$/,/^  (fn inj /s/(BiLt (at i j) after)/(BiLt (at i j) m)/' NvStable
+mutate reader-prefix-counter 's/(top F len n prefix)/(top F n n prefix)/' NeEnter
+mutate reader-return-count 's/(skip F len g n H after m (prior/(skip F len g n H after n (prior/' NeReturn
+mutate reader-word-limit 's/(PtNatural inj sep z nat a (BiTrans a b z le bz))/(PtNatural inj sep z nat b (BiTrans a b z le bz))/' NeWord
+mutate reader-witness-table 's/(give A V N L B track)/(give A V N L A track)/' NeWitness
+mutate reader-chain-table 's/(second B V N L returned p/(second A V N L returned p/' NeChain
+mutate reader-binder-pop 's/G after v r raw run pop/G after v v raw run pop/' NeUnder
+mutate reader-atom-needle '/^(def NeSmallLookup /,/^(thm NeSmallLookupOk$/s/(NsSmallFind idx at F s s i j n id)/(NsSmallFind idx at F s s i i n id)/' NeSmallLookupOk
+mutate reader-atom-counter '/^(def NeJointLookup /,/^(thm NeJointLookupOk$/s/(NqJointBranch at F n g id/(NqJointBranch at F n n id/' NeJointLookupOk
+mutate reader-loop-length '/^(def NeLoopStep /,/^(def NeArgs /s/(P (BiS n) b y H mid v U/(P (BiS n) b y H len v U/' NeArgument
+mutate reader-loop-head '/^(def NeApply /,/^(def NeSpine /s/(NeArgs s z node R d BiZ b x H mid v T/(NeArgs s z node R d BiZ b x F mid v T/' NeApplication
+mutate reader-active-child '/^(def NeMore /,/^(def NeNamedArm /s/BpTail f j K inner count T/BpTail f j K inner v T/' NeArrow
+mutate reader-return-length '/^(def NeNamedArm /,/^(def NeRules /s/h G after r V/h G mid r V/' NeBinder
+mutate reader-entry-count '/^(thm NeCount$/,/^  (fn op /s/(PtEnter u)/u/' NeCount
+mutate reader-leaf-active '/^(thm NeLeaf$/,/^(thm NeKeyword$/s/(bridge s a j n F g u A V S x T view read)/(bridge s a j n F g g A V S x T view read)/' NeLeaf
+mutate reader-keyword-table '/^(thm NeKeyword$/,/^(thm NeTail$/s/(rule d i k f h a b n tag e j A u S x B v T/(rule d i k f h a b n tag e j A u S x A v T/' NeKeyword
+mutate reader-tail-cursor '/^(thm NeTail$/,$s/(rule d i k e j A u S x B v T entry value skip close)/(rule d i k e e A u S x B v T entry value skip close)/' NeTail
+mutate reader-argument-count 's/(step t i fnval D l W/(step (BiS t) i fnval D l W/' NeReindex
+mutate reader-binder-resume 's/d m i k a b n e f next resume j A u S x B v T y C w U r h V/d m i k a b n e f next f j A u S x B v T y C w U r h V/' NeIntro
+mutate reader-replay-depth '/^(thm NeReplay$/,/^  (fn inj /s/          d m i j F len/          (BiS d) m i j F len/' NeReplay
+mutate reader-result-sync '/^(def NeSolved /,/^(thm NeVector$/s/(NpTrack put test s F g u A V N L)/(NpTrack put test s G g u A V N L)/' NeSolve
+mutate reader-result-decode '/^(def NeSolved /,/^(thm NeVector$/s/(D U x)/(D S x)/' NeSolve
+mutate reader-compact-bit '/^(thm NeCompactResult$/,/^(thm NeGraphResult$/s/(NpSmallWrites inj sep word idx at f0 f1)/(NpSmallWrites inj sep word idx at f1 f0)/' NeCompactResult
+mutate reader-graph-array 's/(NeGraphOk inj sep idx at D memory key word sorts pool table arity levels)/(NeGraphOk inj sep idx at D memory key word levels pool table arity sorts)/' NeGraphResult
+mutate reader-start-depth '/^(thm NeStart$/,/^(thm NeView$/s/(NeAt op put test s F BiZ BiZ A/(NeAt op put test s F BiZ MaOne A/' NeStart
+mutate reader-top-length 's/(NeBack op put test s F len n A V N G after v B here/(NeBack op put test s F len n A V N G len v B here/' NeTop
+mutate reader-install-count '/^(thm NeDeclare$/,/^(thm NeSmallInstall$/s/(NtDeclare put test s F n A V N a b name x role G next/(NtDeclare put test s F n A V N a b name x role G n/' NeDeclare
+mutate reader-install-offset '/^(thm NeSmallInstall$/,/^(thm NeJointInstall$/s/(PyLo a b) (PyHi a b)/(PyLo a b) (PyLo a b)/' NeSmallInstall
+mutate reader-install-id '/^(thm NeJointInstall$/,$s/(JyIndex x id)/(JyIndex id x)/' NeJointInstall
+mutate reader-request-old-slot '/^(thm NeSmallRequest$/,/^(thm NeJointRequest$/s/(NsSmallCheck idx at G id value)/(NsSmallCheck idx at F id value)/' NeSmallRequest
+mutate reader-request-stale-table '/^(thm NeJointRequest$/,$s/(use B role rows hit typed eq keep end)/(use A role rows hit typed eq keep end)/' NeJointRequest
+mutate reader-small-probe '/^(def NeSmallRaw /,/^(thm NeSmallParses$/s/(raw V) node/(raw U) node/' NeSmallCommand
+mutate reader-small-install '/^(def NeSmallRaw /,/^(thm NeSmallParses$/s/at J jlen used (PyLo/at H hlen used (PyLo/' NeSmallCommand
+mutate reader-joint-body '/^(def NeJointRaw /,/^(thm NeJointCommand$/s/JyBodyMode e f H mid count U/JyBodyMode e f F mid count U/' NeJointCommand
+mutate reader-joint-id '/^(def NeJointRaw /,/^(thm NeJointCommand$/s/(JyIndex x id)/(JyIndex x x)/' NeJointCommand
+mutate reader-state-count '/^(def NgTrack /,/^(thm NgStart$/s/(R u A n D r C size S cnt)/(R u A n D r C size S size)/' NgStart
+mutate reader-decl-id '/^(def NgDecl /,/^(thm NgDeclStep$/s/(JwId word n r)/(JwId word r n)/' NgDeclStep
+mutate reader-decl-count '/^(def NgDecl /,/^(thm NgDeclStep$/s/G after next W cnt/G after used W cnt/' NgDeclStep
+mutate reader-ask-row '/^(def NgAsk /,/^(thm NgAskStep$/s/(NsJointCheck at G row id)/(NsJointCheck at G size id)/' NgAskStep
+mutate reader-ask-tag '/^(def NgAsk /,/^(thm NgAskStep$/s/(BiEq (JgTags idx A D id) MaFive)/(BiEq (JgTags idx A D id) MaThree)/' NgAskStep
+mutate reader-ask-count '/^(def NgAsk /,/^(thm NgAskStep$/s/G after used W (BiS cnt)/G after used W cnt/' NgAskStep
+mutate reader-segment-reset '/^(def NgEach /,/^(def NgRefines /s/G after v W checks) p/G BiZ v W checks) p/' NgSegment
+mutate reader-boundary '/^(def NgFor /,/^(def NgRun /s/MjProof r/MjProof l/' NgSegments
+mutate reader-initial-size '/^(def NgRun /,/^(thm NgExit$/s/H BiZ JaUsed/H len JaUsed/' NgReplay
+mutate reader-sound-stride '/^(thm NgSound$/,/^  (fn th /s/(JfStride at MaThree)/(JfStride at MaFour)/' NgSound
+mutate reader-sound-request '/^(thm NgSound$/,/^  (fn th /s/(PjLocated s (BiS r) len/(PjLocated s (BiS l) len/' NgSound
+mutate reader-memory-neighbor '/^(def NwVDifferent /,/^(def NwVWrite /s/(out i)/(out pos)/' NwVUpdate
+mutate reader-memory-live '/^(thm NwVPush$/,/^(thm NwVAssign$/s/(NwVWrite F len len x G (BiS len))/(NwVWrite F len len x G len)/' NwVPush
+mutate reader-memory-copy '/^(thm NwVReserve$/,/^  (fn buf /s/(moved i)/(moved len)/' NwVReserve
+mutate reader-memory-overwrite '/^(def NwVReplace /,/^(def NwVCellOk /s/(NwVWrite F len i x G len)/(NwVWrite F len i x G (BiS len))/' NwVSet
+mutate reader-memory-field '/^(def NwVFour /,/^(def NwVBlock /s/flag G) p/x G) p/' NwVQuad
+mutate reader-memory-append '/^(def NwVBranch /,/^(thm NwVBranchOk$/s/(BiEq stop after)/(BiEq len after)/' NwVBranchOk
+mutate reader-memory-triple '/^(thm NwVJoint$/,/^  (fn inj /s/(word b) (word c)/(word b) (word b)/' NwVJoint
+mutate reader-memory-flag '/^(thm NwVSmall$/,/^  (fn inj /s/(NwSmallRole word role flag)/(NwSmallRole word role x)/' NwVSmall
+mutate reader-compact-one '/^(thm NoTurns$/,/^  (fn inj /s/(JwFits word idx MaOne)/(JwFits word idx BiZ)/' NoTurns
+mutate reader-probe-handle '/^(def NoQuery /,/^(thm NoCheck$/s/(NsSmallCheck idx at G id x)/(NsSmallCheck idx at G id a)/' NoCheck
+mutate reader-probe-state '/^(def NoQuery /,/^(thm NoCheck$/s/(MdCall (KsLookup T) d x a w t)/(MdCall (KsLookup T) d x a U t)/' NoCheck
+mutate reader-probe-bit '/^(thm NoCheck$/,$s/(give h b c e U (MdWrite role) ty V/(give h b c e U MdTrue ty V/' NoCheck
+mutate reader-claim-value '/^(thm NuClaim$/,/^  (fn th /s/(McSame a KAbsurd)/(McSame x KAbsurd)/' NuClaim
+mutate reader-log-state '/^(def NuSafe /,/^(thm NuEach$/s/(d w a)/(d S a)/' NuEach
+mutate reader-log-count '/^(def NuRequests /,/^(thm NuCertSafe$/s/(Q i n role e x a w t)/(Q i n role e x a t w)/' NuCertSafe
+mutate reader-plain-table '/^(def NoDefine /,/^(def NoSeal /s/(KsInsert T (d w x) (d w a))/(KsInsert T (d w a) (d w x))/' NoTrackDefine
+mutate reader-plain-opaque '/^(def NoSeal /,/^(def NoAsk /s/(PyValue x opaque)/(PyValue opaque x)/' NoTrackSeal
+mutate reader-plain-checks '/^(def NoAsk /,/^(def NoWhile /s/(P p (BiS c) v G after used t T)/(P p c v G after used t T)/' NoTrackCheck
+mutate reader-plain-empty '/^(def NoWhile /,/^(def NoRun /s/F BiZ PyUsed/F MaOne PyUsed/' NoReplay
+mutate reader-plain-log '/^(thm NoReplay$/,/^  (fn inj /s/T N proofs count log/T N count proofs log/' NoReplay
+mutate reader-cert-definition '/^(def NcDef /,/^(def NcThm /s/(P v G after next t/(P v G len next t/' NcDefStep
+mutate reader-cert-opaque '/^(def NcThm /,/^(def NcAsk /s/(PyValue x opaque) MdTrue/(PyValue x opaque) False/' NcThmStep
+mutate reader-cert-base '/^(def NcAsk /,/^(def NcContinue /s/(raw base)/(raw S)/' NcAskStep
+mutate reader-cert-cursor '/^(def NcContinue /,/^(def NcBody /s/(PyAdvanceCursor j)/(PyAdvanceCursor u)/' NcNextStep
+mutate reader-cert-ends '/^(def NcRun /,/^(def NcTrack /s/(PyDispatch MdTrue s len count l r)/(PyDispatch MdTrue s len count r l)/' NcReplay
+mutate reader-cert-initial '/^(def NcCycle /,/^(def NcRun /s/PyCursor F BiZ PyUsed/PyCursor F len PyUsed/' NcReplay
+mutate reader-cert-log '/^(thm NcReplay$/,/^  (fn inj /s/base first T N count Q/base first T N BiZ Q/' NcReplay
+mutate reader-entry-flag '/^(def NuCall /,/^(def NuPlain /s/(Not mode)/mode/' NuSound
+mutate reader-entry-plain '/^(def NuPlain /,/^(def NuCert /s/(BfNone input len)/(BfNone input used)/' NuSound
+mutate reader-entry-request '/^(def NuCert /,/^(thm NuSound$/s/(BfExact input len l r)/(BfExact input len r l)/' NuSound
+mutate reader-entry-source '/^(thm NuSound$/,/^  (fn th /s/(EcBytes input s len)/(EcBytes input s cap)/' NuSound
+mutate reader-entry-proof '/^(thm NuSound$/,/^  (fn th /s/(EcAbsent second)/(EcAbsent first)/' NuSound
+mutate host-copy '/^(def HvCopy /,/^(type HvReady /s/(moved i)/(moved n)/' HvReadyAfter
+mutate host-write '/^(def HvWrite /,/^(type HvCont /s/(C pos)/(C size)/' HvStored
+mutate host-overflow '/^(def HvReserve /,/^(thm HvReadyAfter$/s/(BiLt n max)/(BiLe n max)/' HvReadyAfter
+mutate host-new-size '/^(def HvGrow /,/^(def HvReserve /s/(HvPick (BiS n)/(HvPick n/' HvReadyAfter
+mutate host-read-error '/^(def HiInput /,/^(thm HiError$/s/(HcEnd err)/(HcEnd eof)/' HiError
+mutate host-end '/^(def HiChar /,/^(def HiInput /s/(BiEq i len)/(BiEq i BiZ)/' HiByte
+mutate host-eof '/^(thm HiEOF$/,/^  (fn input /s/(BiEq i len)/(BiEq i BiZ)/' HiEOF
+mutate host-fail '/^(def HiFail /,/^(def HiLoop /s/(BiEq code MaOne)/(BiEq code BiZ)/' HiRefuse
+mutate host-start '/^(def HkLoop /,/^(thm HkDrain$/s/code BiZ B BiZ BiZ/code BiZ B BiZ MaOne/' HkDrain
+mutate host-return '/^(def HkReturn /,/^(def HkLoop /s/(BiNe code BiZ)/(BiNe code MaOne)/' HkDrain
+mutate host-mode '/^(def HkSelect /,/^(def HkPass /s/(arm MdTrue)/(arm False)/' HkDispatch
+mutate host-second '/^(def HkGate /,/^(def HkSelect /s/HmSecond argc m other b/HmSecond argc m other a/' HkSecond
+mutate host-argc '/^(thm HkSound$/,/^  (fn th /s/(BiLe argc Pk1)/(BiLe argc BiZ)/' HkSound
+mutate host-bytes '/^(thm HkSound$/,/^  (fn th /s/(EcBytes input s len)/(EcBytes input s cap)/' HkSound
+mutate host-argv '/^(thm HkSound$/,/^  (fn th /s/(HkArgs argc n arg)/(HkArgs argc n other)/' HkSound
+mutate loader-copy '/^(def IlCopy /,/^(type IlReady /s/(moved j)/(moved n)/' IlReadyAfter
+mutate loader-cap '/^(def IlReserve /,/^(thm IlReadyAfter$/s/(BiLt n max)/(BiLe n max)/' IlReadyAfter
+mutate loader-offset '/^(def IlStore /,/^(thm IlStored$/s/(B (IaAt n))/(B size)/' IlStored
+mutate loader-join '/^(thm IlJoin$/,/^  (fn d /s/(IaLoad d m key flag s u)/(IaLoad d m key flag u s)/' IlJoin
+mutate loader-retain '/^(thm IlRetain$/,/^  (fn inj /s/(McLive t x)/(McLive t McZero)/' IlRetain
+mutate loader-decode '/^(def IlParse /,/^(def IlTree /s/LtCursor j F/BiZ z F/' IlRead
+mutate loader-meaning '/^(def IlKind /,/^(thm IlLevel$/s/(KsMember h x (KSort i))/(KsMember h x x)/' IlTyped
+mutate loader-infer '/^(def IlCall /,/^(def IlResult /s/MmInfer D KNil d a/MmInfer D KNil d b/' IlRegistered
+mutate loader-sort '/^(def IlCall /,/^(def IlResult /s/((m W top) Rw0)/((m W top) Rw1)/' IlRegistered
+mutate loader-start '/^(def IlBatch /,/^(def IlR1 /s/start A0 BiZ BiZ/start A0 Pk1 BiZ/' IlEleven
+mutate loader-order '/^(def IlBatch /,/^(def IlR1 /s/op IlLit7 /op IlLit8 /' IlEleven
+mutate loader-omit '/^(def IlBatch /,/^(def IlR1 /s/(op IlLit11 .* c11) p/MdTrue p/' IlEleven
+mutate loader-stale '/^(def IlBatch /,/^(def IlR1 /s/S10 A10 Pk10/S10 A9 Pk10/' IlEleven
+mutate loader-access '/^(def IlAccess /,/^(thm IlSelect$/s/IlFound IlR11 i t/IlFound IlR11 BiZ t/' IlSelect
+mutate loader-entry '/^(thm IhSplit$/,/^  (fn inj /s/(IhWith P run)/run/' IhSplit
+mutate loader-result '/^(thm IlSound$/,/^  (fn th /s/(IlTable h d init A)/(IlTable h d base A)/' IlSound
+mutate signature-id '/^(def Is6 /,/^(def Is7 /s/P Pk6 IlLit6/P Pk5 IlLit6/' IsPosition
+mutate signature-value '/^(def Is10 /,/^(def Is11 /s/VPLast/VPFirst/' IsPosition
+mutate signature-row '/^(thm IsSelected$/,/^  (fn th /s/(KsMember h c a)/(KsMember h c c)/' IsSelected
+mutate signature-grammar '/^(def IsAgreement /,/^(thm IsResolved$/s/(McSame a y)/(McSame a a)/' IsResolved
+mutate signature-byte '/^(def IbWval /,/^(def IbWpack /s/IlByte Pk118/IlByte Pk117/' IbInspect
+mutate signature-space '/^(def IbSpace /,/^(def IbParen /s/IlByte BlSpace/IlByte BlOpen/' IbInspect
+mutate signature-anon '/^(def IbAnon /s/(IbLift (E k))/(E k)/' IbInspect
+mutate signature-spine '/^(def IbApply /,/^(def IbBind /s/KApp x y/KApp y x/' IbInspect
+mutate signature-binder '/^(def IbAddQ /,/^(def IbAddx /s/IbHere/(up IbKQ)/' IbInspect
+mutate signature-parse '/^(def IbParses /,/^(def IbGrammar /s/(McSame a y)/(McSame y y)/' IbAgreement
+mutate prefix-future '/^(def IpAccess /,/^(def IpPart /s/IlLookup A n/IlLookup A (BiS n)/' IpRead
+mutate prefix-state '/^(def IpAccess /,/^(def IpPart /s/IlCell h d W/IlCell h d S/' IpRead
+mutate prefix-premise '/^(def IpAssisted /,/^(thm IpSequence$/s/IpAccess h d m key flag S A n/IpAccess h d m key flag S B n/' IpSequence
+mutate prefix-grammar '/^(thm IpDuring$/,/^  (fn inj /s/(IbGrammar (KsType h))/MdTrue/' IpDuring
+mutate prefix-return '/^(thm IpEntry$/,/^  (fn th /s/(IpStartup h d m key flag word idx at init A)/MdTrue/' IpEntry
+mutate invert-arg '/^(thm IxArgsMap$/,/^(def IxKey /s/(sub (BiS d) L BiZ u v a child)/(sub (BiS d) L BiZ u v h child)/' IxArgsMap
+mutate invert-context '/^(def IxNamed /,/^(def IxCases /s/(PaPush L n)/L/' IxPull
+mutate invert-step '/^(thm IxUnroll$/,/^  (fn s /s/(IxView s z K A)/(IxView s z K (fn L PaCtx n MdName x KT False))/' IxUnroll
+mutate invert-atom-arm '/^(def IxAtomArm /,/^(def IxKeyArm /s/(A L n x)/(A L BnNil x)/' IxOrdinary
+mutate invert-gap '/^(thm IzGap$/,/^  (fn inj /s/(BiEq (BiS i) k)/(BiEq i k)/' IzGap
+mutate invert-stop '/^(thm IwEnd$/,/^  (fn inj /s/(BlEnd s z j BlDelimiter)/(BlEnd s z j BlVisible)/' IwEnd
+mutate invert-byte-mark '/^(thm Iy45 /s/IyLetter Pk45/IyLetter BlMark/' Iy45
+mutate invert-byte-pair '/^(thm IyDiff /s/BiNe BlOpen BlClose/BiNe BlOpen BlOpen/' IyDiff
+mutate invert-snoc '/^(def ItSnoc /s/(w (IlByte c t))/(IlByte c (w t))/' ItAdd
+mutate invert-name '/^(thm ItMake /s/IbWmkPair PkMake/IbWmkPair PkProd/' ItMake
+mutate invert-keyword '/^(thm ItArrow /s/IbWArrow PkArrow/IbWArrow PkPi/' ItArrow
+mutate invert-consume '/^(thm ItAccept$/,/^  (fn s /s/(BiEq (BiS k) j)/(BiEq k j)/' ItAccept
+mutate invert-token '/^(def ItScan /,/^(def ItToken /s/(BiEq j b)/(BiEq i b)/' ItScanned
+mutate invert-leaf '/^(thm ItAtom$/,/^  (fn sep /s/(A L n x)/(A PaEmpty n x)/' ItAtom
+mutate invert-split '/^(def IrPair /,/^(thm IrJoin$/s/(E s z (BiS k) j)/(E s z k j)/' IrJoin
+mutate invert-group '/^(def IrWrap /,/^(thm IrGroup$/s/(BiEq (BiS b) j)/(BiEq b j)/' IrGroup
+mutate invert-read '/^(def ImRead /,/^(def ImBare /s/(McSame x y)/(McSame x KTop)/' ImAtom
+mutate invert-pi '/^(thm IkPi$/,/^  (fn inj /s/(BiEq BpPi tag)/(BiEq BpLam tag)/' IkPi
+mutate invert-lift '/^(thm IvWeaken$/,/^  (fn L /s/(KUp x)/x/' IvWeaken
+mutate invert-number '/^(thm IvRead$/,/^  (fn inj /s/(BiLt Pk64 c)/(BiLt Pk48 c)/' IvRead
+mutate invert-index '/^(thm IvRead$/,/^  (fn inj /s/(McSame x y)/(McSame KTop y)/' IvRead
+mutate invert-anon '/^(thm IeAnon$/,/^  (fn inj /s/(PaPush L BnNil)/L/' IeAnon
+mutate invert-rebind '/^(thm IeAddA$/,/^  (fn inj /s/(IeName IeCA)/(IeName IeCB)/' IeAddA
+mutate invert-shadow '/^(thm IeAddh$/,/^  (fn inj /s/(IbAddh E)/(IbAddu E)/' IeAddh
+mutate invert-slot '/^(thm Iex$/,/^  (fn E /s/IbKx/IbKy/' Iex
+mutate interpret-sorts '/^(thm IfType$/,/^  (fn inj /s/(KSort (UvSucc UvZero))/(KSort UvZero)/' IfType
+mutate interpret-constant '/^(thm IfCodes$/,/^(thm IfRows$/s/IfD13 IfD7 prod/IfD13 IfD7 make/' IfCodes
+mutate interpret-atoms '/^(def IgLeaves /,/^(thm IgAtoms$/s/(IbVar IbKA IbWA)/(IbVar IbKB IbWA)/' IgAtoms
+mutate interpret-next '/^(def IoPiUse /,/^(def IoArrowUse /s/(PaPush L n)/L/' IoPi
+mutate interpret-end '/^(thm IqFinal$/,/^  (fn inj /s/(IqTail A L x)/(IqArrow A L x)/' IqFinal
+mutate interpret-arrow '/^(thm IqMore$/,/^  (fn inj /s/(PaPush L BnNil)/L/' IqMore
+mutate interpret-args '/^(thm IjStop$/,/^  (fn inj /s/(BiEq (BiS j) e)/(BiEq j e)/' IjStop
+mutate interpret-order '/^(thm IjApply$/,/^  (fn inj /s/(KApp x y)/(KApp y x)/' IjApply
+mutate interpret-open '/^(thm IuEnter$/,/^  (fn inj /s/(BiEq l (BiS v))/(BiEq l v)/' IuEnter
+mutate interpret-frame '/^(def IuResult /,/^(def IuInner /s/(BiEq (BiS j) e)/(BiEq j e)/' IuOut
+mutate interpret-head '/^(thm IuOther$/,/^  (fn s /s/(ImHead s z i j)/(ImHead s z j i)/' IuOther
+mutate interpret-mode '/^(thm IuBodyRead$/,/^  (fn s /s/(ImRead A L m x/(ImRead A L BiZ x/' IuBodyRead
+mutate interpret-scope '/^(thm IqForm$/,/^  (fn inj /s/(IbArrow a b)/(IbArrow b a)/' IqForm
+mutate interpret-spine '/^(thm IjForm$/,/^  (fn inj /s/(IbApply a b)/(IbApply b a)/' IjForm
+mutate interpret-key '/^(thm IuIntro$/,/^  (fn inj /s/(IbIntro name a)/(IbIntro IbWPi a)/' IuIntro
+mutate grammar-next '/^(def InBody /,/^(def InNamed /s/(BpNext s z BpPi i next)/(BpNext s z BpLam i next)/' InLast
+mutate grammar-domain '/^(def InPrefix /,/^(thm InDomain$/s/(PsSyntax s z PkKey A (BiS d) L BiZ b u t)/(PsSyntax s z PkKey A (BiS d) L BiZ a u t)/' InDomain
+mutate grammar-binder '/^(thm IgBind$/,/^  (fn inj /s/(IbBind name put a b)/(IbBind name put b a)/' IgBind
+mutate grammar-form '/^(thm IgPi$/,/^  (fn inj /s/IbIntro IbWPi/IbIntro IbWArrow/' IgPi
+mutate grammar-slot '/^(thm IgRules$/,/^(thm IgGrammar$/s/(IeAddx inj sep keys)/(IeAddy inj sep keys)/' IgRules
+mutate grammar-tree '/^(thm IgAgreement$/,/^  (fn inj /s/(IsAgreement U)/(IsAgreement VEmpty)/' IgAgreement
+mutate grammar-state '/^(def IgPrefix /,/^(thm IgDuring$/s/(d W v)/(d S v)/' IgDuring
+mutate grammar-reachable '/^(def IgFull /,/^(thm IgResolved$/s/(MrReach (MbSmall (KsType h)) T)/MdTrue/' IgResolved
+mutate grammar-stored '/^(def IgFull /,/^(thm IgResolved$/s/(KsMember h c (d S v))/(KsMember h c c)/' IgResolved
+mutate grammar-callback '/^(thm IgSound$/,/^  (fn th /s/(IgStartup h d m key flag word idx at init A)/MdTrue/' IgSound
+mutate grammar-preserve '/^(thm IgAccess$/,/^  (fn h /s/(McPrefix S W)/(McPrefix W S)/' IgAccess
+mutate grammar-future '/^(thm IgBatch$/,/^(def IgStartup /s/(read S10 A10 Pk10 a)/(read S10 A10 Pk11 a)/' IgBatch
+mutate decoded-select '/^(thm IcUnique$/,/^  (fn inj /s/(PkCodesAt U tag x b)/(PkCodesAt U tag Pk1 b)/' IcUnique
+mutate decoded-id '/^(thm IdCode$/,/^  (fn inj /s/(word x)/(word i)/g' IdCode
+mutate decoded-zero '/^(def IcFields /,/^(thm IcCompact$/s/(r Rw2) McZero/(r Rw2) (word x)/' IcCompact
+mutate decoded-input '/^(thm IcDecoded$/,/^  (fn inj /s/(d S t)/(d S v)/' IcDecoded
+mutate decoded-result '/^(thm IcDeclared$/,/^  (fn inj /s/(d S v)/(d S t)/' IcDeclared
+mutate decoded-prefix '/^(def IcReady /,/^(thm IcLater$/s/(McPrefix S W)/(McPrefix W S)/' IcLater
+mutate decoded-callback '/^(thm IcEntry$/,/^  (fn th /s/(IcRun h d m key flag word idx at init A run)/run/' IcEntry
+mutate decoded-missing-store '/^(def IcPut /,/^(def IcWrite /s/(r Rw5) v (r Rw7)/(r Rw5) (r Rw6) (r Rw7)/' IcMemo
+mutate decoded-reversed-row '/^(thm IcOpen$/,/^(thm IcInfer$/s/(MbInfer D (d S t) (d S v) hit)/(MbInfer D (d S v) (d S t) hit)/' IcOpen
+mutate decoded-post '/^(def IcClaim /,/^(thm IcResolved$/s/(d U v)/(d U t)/g' IcResolved
+mutate decoded-reach '/^(thm IcSynth$/,/^  (fn th /s/(MrReach (MbSmall (KsType h)) T)/MdTrue/' IcSynth
+mutate decoded-upper '/^(thm IcFixed$/,/^(def IcGrew /s/(rule Pk10 b11)/(rule Pk9 b10)/' IcFixed
+mutate decoded-growth '/^(def IcGrew /,/^(thm IcNode$/s/(McPrefix B S)/(McPrefix S B)/' IcNode
+mutate decoded-hit '/^(thm IcCreated$/,/^(thm IcEmitted$/s/RwGateAt RwSGate k a McZero McZero/RwGateAt RwSGate k a a McZero/' IcCreated
+mutate decoded-payload '/^(thm IcAppend$/,/^(thm IcCreated$/s/(RwSStore k a McZero McZero loose/(RwSStore k k McZero McZero loose/' IcAppend
+mutate decoded-slot '/^(def IcSelection /,/^(thm IcDirect$/s/(IcAnswer h d S t (A i))/(IcAnswer h d S t (A x))/' IcDirect
+mutate decoded-store '/^(def IcAfter /,/^(def IcSelection /s/(IcWrite m S U t v)/(IcWrite m S U v t)/' IcDirect
+mutate finite-offset '/^(thm FaSix$/,/^(thm FaValid$/s/(PdPlus base Pk6 pos)/(PdPlus base Pk5 pos)/' FaSix
+mutate finite-width '/^(thm FaValid$/,/^  (fn n /s/(JfValid IaEight n Pk6)/(JfValid Pk6 n Pk6)/' FaValid
+mutate finite-changed '/^(def FvStore /,/^(def FvSlice /s/(McWordEq (G pos) v)/(McWordEq (F pos) v)/' FvFinite
+mutate finite-apart '/^(def FvRest /,/^(def FvUpdate /s/(JwApart i n j Pk6)/(JwApart i n j Pk5)/' FvFinite
+mutate finite-packed '/^(def FwPack /,/^(def FwRow /s/(F Pk5) (F Pk6)/(F Pk6) (F Pk5)/' FwSame
+mutate finite-link '/^(thm FwSix$/,/^  (fn F /s/(McWordEq (F Pk7) (G Pk7))/(McWordEq (F Pk7) v)/' FwSix
+mutate finite-across '/^(thm FvKeep$/,/^  (fn at /s/(BiNe i n)/(BiEq i n)/' FvKeep
+mutate finite-row '/^(thm FvWrite$/,/^  (fn inj /s/(IcWrite m S U (addr n) v)/(IcWrite m S U (addr N) v)/' FvWrite
+mutate finite-handle '/^(def FvAddr /,/^(def FvView /s/(word (at i BiZ))/(word (at i Pk1))/' FvPointer
+mutate finite-decoder '/^(thm FvEdit$/,/^  (fn inj /s/(PdPlus (idx t) Pk6 pos)/(PdPlus (idx v) Pk6 pos)/' FvEdit
+mutate finite-vector '/^(def FvAfter /,/^(thm FvTransfer$/s/(FvStore F (at N BiZ) pos v G)/(FvStore F (at N BiZ) pos t G)/' FvTransfer
+mutate finite-return '/^(thm FvDirect$/,/^  (fn th /s/(FvAfter h d m key flag word idx S t (A i))/(FvAfter h d m key flag word idx S t (A x))/' FvDirect
+mutate early-reversed '/^(thm FhCached$/,/^(thm FhCell$/s/(McTypeLookup S t v ptr)/(McTypeLookup S v t ptr)/' FhCached
+mutate early-test '/^(thm FhPointer$/,/^  (fn m /s/(PdPlus (idx t) Pk6 p)/(PdPlus (idx t) Pk5 p)/' FhPointer
+mutate early-reload '/^(thm FhPointer$/,/^  (fn m /s/(PdPlus (idx t) Pk6 q)/(PdPlus (idx t) Pk7 q)/' FhPointer
+mutate early-nonzero '/^(thm FhPointer$/,/^  (fn m /s/(Not (McWordEq (F p) McZero))/(McWordEq (F p) McZero)/' FhPointer
+mutate early-result '/^(thm FhPointer$/,/^  (fn m /s/(McWordEq (F q) v)/(McWordEq (F q) t)/' FhPointer
+mutate early-reachable '/^(def FhResult /,/^(thm FhReturn$/s/(MmReach (KsLookup T) KNil d S)/(McDecode d S)/' FhReturn
+mutate again-state '/^(thm FhStable$/,/^(thm FhAgain$/s/(PnStable d S reach)/(PnStable d B reach)/' FhStable
+mutate again-transport '/^(thm FhRepeat$/,/^(thm FhReload$/s/(same valid known)/known/' FhRepeat
+mutate again-stale '/^(thm FhReload$/,/^  (fn m /s/(McWordEq (G p) v)/(McWordEq (F p) v)/' FhReload
+mutate again-guard '/^(thm FhAgain$/,/^  (fn h /s/(Not (McWordEq v McZero))/(Not (McWordEq t McZero))/' FhAgain
+mutate again-result '/^(def FhBoth /,/^(thm FhThen$/s/(McWordEq (G q) v)/(McWordEq (G q) t)/' FhThen
+mutate backing-offset '/^(thm FsPlus$/,/^  (fn a /s/(PdPlus a Pk6/(PdPlus a Pk5/' FsPlus
+mutate backing-max '/^(thm FsGuards$/,/^  (fn inj /s/(BiLe Pk6 /(BiLe Pk7 /' FsGuards
+mutate backing-room '/^(thm FsGuards$/,/^  (fn inj /s/(BiLe a room)/(BiLe room a)/' FsGuards
+mutate backing-read '/^(thm FsRead$/,/^  (fn out /s/(BiLt pos len)/(BiLe pos len)/' FsRead
+mutate backing-frame '/^(thm FsStore$/,/^  (fn buf /s/(NwVDifferent buf len pos out)//' FsStore
+mutate backing-write '/^(thm FsStore$/,/^  (fn buf /s/(McWordEq (out pos) v)/(McWordEq (buf pos) v)/' FsStore
+mutate backing-codec '/^(def FsSafe /,/^(thm FsBounds$/s/(JwFits word idx (FsSix a))/(JwFits word idx len)/' FsBounds
+mutate backing-view '/^(def FsAccess /,/^(thm FsAccessFrom$/s/(NwVView out len G)/(NwVView buf len G)/' FsAccessFrom
+mutate backing-result '/^(def FsAccess /,/^(thm FsAccessFrom$/s/(IcClaim h d T U U t (out pos))/(IcClaim h d T U U t (buf pos))/' FsAccessFrom
+mutate backing-base '/^(thm FsDirect$/,/^  (fn th /s/(FsAccess h d m key flag word idx S t (A i))/(FsAccess h d m key flag word idx S t (A x))/' FsDirect
+mutate synth-loose '/^(thm FgCell$/,/^  (fn m /s/(m S t Rw3)/(m S t Rw2)/' FgCell
+mutate synth-fuel '/^(thm FgSpend$/,/^  (fn inj /s/(BiLt after b)/(BiLt b after)/' FgSpend
+mutate synth-alias '/^(def FgAssign /,/^(thm FgAssigned$/s/(word pos)/(word i)/g' FgAssigned
+mutate synth-rules 's/(NwVRead rules Pk11 A j view bound)/(NwVRead A Pk11 rules j view bound)/' FgRule
+mutate synth-operand '/^(thm FgOperands$/,/^  (fn m /s/(buf (idx t)) (word tag)/(buf (idx t)) (word x)/' FgOperands
+mutate synth-closed '/^(thm FgEntered$/,/^  (fn inj /s/(m S t Rw3)/(m S t Rw6)/' FgEntered
+mutate synth-slot '/^(thm FgReadMemo$/,/^  (fn m /s/(m S t Rw6)/(m S t Rw5)/' FgReadMemo
+mutate synth-miss '/^(thm FgMiss$/,/^  (fn m /s/(buf (FsSix (idx t)))/(buf (idx t))/' FgMiss
+mutate synth-overlap '/^(def FgThird /,/^(thm FgKeep$/s/(BiS (BiS (BiS a)))/(FsSix a)/' FgKeep
+mutate synth-pair '/^(thm FgPairCost$/,/^  (fn inj /s/(BiEq b (BiS (BiS end)))/(BiEq b (BiS end))/' FgPairCost
+mutate primitive-post '/^(def FgImage /,/^(def FgStored /s/(NwVView out (at N BiZ) G)/(NwVView out (at N BiZ) out)/' FgStore
+mutate primitive-code '/^(thm FgIndex$/,/^(thm FgHit$/s/(let raw (buf (BiS a))/(let raw (buf a)/' FgIndex
+mutate primitive-hit '/^(thm FgHit$/,/^  (fn h /s/(McSyntax (McRow S t)) //' FgHit
+mutate primitive-charge '/^(thm FgRecheck$/,/^  (fn inj /s/(BiEq b (BiS (BiS end)))/(BiEq b (BiS end))/' FgRecheck
+mutate primitive-first '/^(def FgBegin /,/^(thm FgBeginOk$/s/(FgThird a)/(BiS (FgThird a))/' FgBeginOk
+mutate primitive-output '/^(def FgBranches /,/^(def FgCall /s/(P (rules j) W)/(P t W)/' FgRun
+mutate primitive-initial '/^(thm FgWrite$/,/^  (fn inj /s/(buf (FsSix (idx t)))/(out (FsSix (idx t)))/' FgWrite
+mutate primitive-closure '/^(thm FgFill$/,/^  (fn inj /s/(buf (FgThird (idx (rules j))))/(buf (FgThird (idx t)))/' FgFill
+mutate primitive-state '/^(def FgVerdict /,/^(thm FgFirst$/s/(IcClaim h d T S U t v)/(IcClaim h d T S S t v)/' FgRun
+mutate primitive-handle '/^(thm FgPrimitive$/,/^  (fn th /s/(FgVerdict h d T m S t depth b mid v U)/(FgVerdict h d T m S v depth b mid t U)/' FgPrimitive
+mutate execution-cache '/^(thm FgFreshCell$/,/^  (fn d /s/(Not (McLive B t))/(McLive B t)/' FgFreshCell
+mutate execution-priority '/^(thm FgPriority$/,/^  (fn inj /s/(word Pk1)/(word Pk13)/' FgPriority
+mutate execution-offset '/^(thm FgSumSix$/,/^  (fn inj /s/(FsSix a)/(FgThird a)/' FgSumSix
+mutate execution-read '/^(def FzRest /,/^(def FzExec /s/(PdPlus a Pk6 r)/(PdPlus a Pk5 r)/' FzRestored
+mutate execution-sealed '/^(def FzRest /,/^(def FzExec /s/(word (BiS Pk11))/(word Pk13)/' FzRestored
+mutate execution-return '/^(def FzRest /,/^(def FzExec /s/(P z W)/(P t W)/' FzRestored
+mutate execution-debit '/^(def FzExec /,/^(thm FzRestored$/s/(PdPlus mid LuCharge b)/(PdPlus b LuCharge mid)/' FzReduce
+mutate execution-state '/^(thm FzPrimitive$/,/^  (fn th /s/(FgVerdict h d T m S t depth b mid v U)/(FgVerdict h d T m S t depth b mid v S)/' FzPrimitive
+mutate execution-store '/^(def FzStore /,/^(thm FzForced$/s/(post out U)/(post out S)/' FzForced
+mutate execution-miss '/^(thm FzFresh$/,/^  (fn th /s/(McWordEq (buf (FsSix (idx t))) McZero)/(McWordEq (buf (idx t)) McZero)/' FzFresh
+mutate heap-step '/^(thm FbSeparate$/,/^  (fn inj /s/(ptr (BiS k)) (BiS (ptr k))/(ptr (BiS k)) (ptr k)/' FbSeparate
+mutate heap-old '/^(thm FbLoad$/,/^(thm FbFrame$/s/(FbSlice ptr next len out)/(FbSlice ptr heap len out)/' FbLoad
+mutate heap-index '/^(thm FbFrame$/,/^  (fn ptr /s/(BiNe (ptr i) (ptr pos))/(BiNe i pos)/' FbFrame
+mutate heap-neighbor '/^(thm FbNeighbor$/,/^  (fn ptr /s/(BiNe (ptr i) addr)/(BiNe i addr)/' FbNeighbor
+mutate heap-target '/^(thm FbAssign$/,/^  (fn inj /s/(JfPush heap (ptr pos) v next)/(JfPush heap pos v next)/' FbAssign
+mutate heap-rules '/^(thm FbEdit$/,/^  (fn inj /s/(FbAt rp next)/(FbAt ptr next)/' FbEdit
+mutate heap-store '/^(def FbTail /,/^(thm FbReturn$/s/(JfPush heap (ptr q) z next)/(JfPush heap (ptr c) z next)/' FbReturn
+mutate heap-view '/^(def FbTail /,/^(thm FbReturn$/s/(post (FbAt ptr next) U)/(post (FbAt ptr heap) U)/' FbReturn
+mutate heap-load '/^(def FbDispatch /,/^(def FbAfter /s/(heap (rp j))/(heap (ptr j))/' FbBranches
+mutate heap-reuse '/^(def FbAfter /,/^(thm FbBranches$/s/(P (heap (ptr r)) S)/(P (heap (ptr a)) S)/' FbBranches
+mutate heap-budget '/^(def FbRun /,/^(thm FbTrace$/s/(BiLe b max)/(BiLe mid max)/' FbTrace
+mutate heap-fresh '/^(thm FbFresh$/,/^  (fn th /s/(NwVView (FbAt rp heap) Pk11 A)/(NwVView (FbAt ptr heap) Pk11 A)/' FbFresh
+mutate instruction-test '/^(thm CxCompare$/,/^  (fn inj /s/(Not (BiLt b a))/(Not (BiLt a b))/' CxCompare
+mutate instruction-depth '/^(thm CxLimit /,/^(thm CxEleven /s/(BiNat FgLimit)/(BiNat (BiS FgLimit))/' CxLimit
+mutate instruction-diff '/^(def CxDiff /,/^(thm CxSubtract$/s/(D (BiS m) (BiS n) r)/(D m (BiS n) r)/' CxSubtract
+mutate instruction-match '/^(def CxPut /,/^(thm CxReadNow$/s/(pick i q z (heap i))/(pick i q (heap i) z)/' CxReadNow
+mutate instruction-other '/^(def CxPut /,/^(thm CxReadNow$/s/(heap i)/(heap q)/' CxReadOther
+mutate instruction-none '/^(def CxNone /,/^(def CxTrap /s/(no h b)/trap/' CxGuardNone
+mutate instruction-read '/^(def CxGet /,/^(def CxSet /s/(BiLt i len)/(BiLe i len)/' CxGetPast
+mutate instruction-sub '/^(def CxSub /,/^(def CxOk /s/(BiLe x max)/(BiLe y max)/' CxSubMax
+mutate instruction-underflow '/^(thm CxSubUnderflow$/,/^(thm CxSubReject$/s/(Not (BiLe y x))/(Not (BiLe x y))/' CxSubUnderflow
+mutate instruction-add '/^(thm CxOkAdd$/,/^  (fn max /s/(BiLe x room)/(BiLe x max)/' CxOkAdd
+mutate instruction-reverse '/^(thm CxOkSub$/,/^  (fn max /s/(PdPlus z y x)/(PdPlus x y z)/' CxOkSub
+mutate instruction-delta '/^(thm CxMinus$/,/^  (fn max /s/(PdPlus z y x)/(PdPlus y z x)/' CxMinus
+mutate operation-fields '/^(def CpFields /,/^(def CpMemo /s/(choose k x)/(choose k y)/' CxFields
+mutate operation-second '/^(def CpFields /,/^(def CpMemo /s/(CxGet ptr len s /(CxGet ptr len a /' CxFields
+mutate operation-test '/^(def CpTags /,/^(def CpFields /s/ arm other)/ other arm)/' CxTags
+mutate operation-reload '/^(def CpMemo /,/^(def CpGuard /s/(CxGet ptr len r CxSome)/(CxGet ptr len p CxSome)/' CxMemo
+mutate operation-debit '/^(def CxPay /,/^(type CxArith /s/(body h n)/(body h b)/' CxEnter
+mutate operation-set '/^(def CpTail /,/^(def CpRule /s/(CxSet pick ptr q z/(CxSet pick ptr c z/' CxTail
+mutate operation-budget '/^(thm CxExecuted$/,/^  (fn inj /s/max depth b mid/max depth mid b/' CxExecuted
+mutate operation-output '/^(thm CxFresh$/,/^  (fn th /s/(CxExit next mid v)/(CxExit next mid t)/' CxFresh
+mutate operation-limit '/^(thm CxBoundaryExample$/,/^(thm CxOkRule$/s/(BiEq b BiZ)/(BiEq b Pk1)/' CxBoundaryExample
+mutate operation-last '/^(thm CxLastRule$/,/^  (fn inj /s/(rp Pk10)/(rp Pk11)/' CxLastRule
+mutate forward-offset '/^(thm CyThree$/,/^  (fn len /s/(BiLt (FgThird a) len)/(BiLt len (FgThird a))/' CyThree
+mutate forward-fuel '/^(thm CxGo$/,/^  (fn inj /s/(BiLe (BiS n) max)/(BiLe n max)/' CxGo
+mutate forward-probe '/^(thm CyProbe$/,/^  (fn inj /s/(ok h n (h (ptr (FsSix a))))/(ok h n (h (ptr a)))/' CyProbe
+mutate forward-fields '/^(thm CxFetch$/,/^  (fn inj /s/(h (ptr (BiS a)))/(h (ptr a))/' CxFetch
+mutate forward-index '/^(thm CxSelect$/,/^  (fn inj /s/(BiEq (idx x) (BiS j))/(BiEq (idx x) j)/' CxSelect
+mutate forward-write '/^(def CyStore /,/^(thm CyReturn$/s/(ptr (FsSix a))/(ptr (FgThird a))/' CyReturn
+mutate forward-warm '/^(thm CyWarm$/,/^  (fn inj /s/(CxExit h n z)/(CxExit h (BiS n) z)/' CyWarm
+mutate forward-tag '/^(def CyInput /,/^(thm CyCold$/s/(McWordEq (h (ptr a)) (word Pk13))/(McWordEq (h (ptr a)) (word Pk3))/' CyCold
+mutate forward-round '/^(thm CyRound$/,/^  (fn inj /s/(CxOk code next /(CxOk code h /' CyRound
+mutate forward-typed '/^(thm CyTyped$/,/^  (fn th /s/(IcClaim h d T (view heap) (view next) t v)/(IcClaim h d T (view heap) (view next) v t)/' CyTyped
+mutate interned-image '/^(thm CyPrimitive$/,/^  (fn th /s/(FbAt ptr next)/(FbAt ptr heap)/' CyPrimitive
+mutate interned-cache '/^(thm CyPrimitive$/,/^  (fn th /s/(ptr (FsSix (idx t)))/(ptr (FgThird (idx t)))/' CyPrimitive
+mutate interned-slot '/^(thm CyArgument$/,/^  (fn inj /s/(idx (buf (BiS (idx t)))) (BiS i)/(idx (buf (BiS (idx t)))) i/' CyArgument
+mutate interned-loose '/^(thm CyLoose$/,/^  (fn m /s/(m S t Rw3)/(m S t Rw6)/' CyLoose
+mutate interned-live '/^(thm CyFit$/,/^  (fn inj /s/(CyRoom (at N BiZ) room (idx t))/(CyRoom (at N BiZ) room (BiS (idx t)))/' CyFit
+mutate interned-storage '/^(thm CyPrepared$/,/^  (fn inj /s/(FbAt rp heap)/(FbAt ptr heap)/' CyPrepared
+mutate interned-result '/^(thm CyReuse$/,/^  (fn th /s/(heap (rp j))/(heap (ptr j))/' CyReuse
+mutate interned-registration '/^(thm CyRegistered$/,/^  (fn th /s/(IlLookup A Pk11 Pk13 x j (A j))/(IlLookup A Pk11 Pk13 x j (A x))/' CyRegistered
+mutate interned-return '/^(thm CyHit$/,/^  (fn inj /s/(CxExit heap n z)/(CxExit heap n t)/' CyHit
+mutate interned-reach '/^(thm CyHit$/,/^  (fn inj /s/(MmReach (KsLookup T) KNil d S)/MdTrue/' CyHit
+mutate resumed-frame '/^(thm CyResume$/,/^(thm CyStored$/s/range view backing nat bound/range view old nat bound/' CyResume
+mutate resumed-value '/^(thm CyStored$/,/^  (fn h /s/(IcClaim h d T U U t v)/(IcClaim h d T U U t t)/' CyStored
+mutate resumed-apart '/^(thm CyPersist$/,/^  (fn inj /s/(FbApart ptr (at N BiZ) rp Pk11)/MdTrue/' CyPersist
+mutate resumed-table '/^(thm CyBoth$/,/^  (fn th /s/(FbAt rp next)/(FbAt ptr next)/' CyBoth
+mutate resumed-heap '/^(thm CyBoth$/,/^  (fn th /s/(CxExit next n v)/(CxExit heap n v)/' CyBoth
+mutate decoder-child '/^(thm DzView$/,/^(thm DzViewAt$/s/(agree b f /(agree r c /' DzView
+mutate decoder-prefix '/^(thm DzViewAt$/,/^(def DzClosed /s/(McKeyKeep S U prefix x live/(McKeyKeep S U prefix McZero live/' DzViewAt
+mutate decoder-earlier '/^(thm DzOlder$/,/^  (fn S /s/(McExtend S U)/(McPrefix S U)/' DzOlder
+mutate decoder-zero '/^(thm DzReached$/,/^  (fn d /s/(McOlder S (McRow S McZero))/(McLive S McZero)/' DzReached
+mutate decoder-unroll '/^(def DzLift /,/^(def DzBuilt /s/(McRow s x)/(McRow s McZero)/' DzKeep
+mutate decoder-grow '/^(thm DzAdvance$/,/^  (fn d /s/(McDecode (DzLift d) U)/(McDecode d U)/' DzAdvance
+mutate decoder-restrict '/^(thm DzRestrict$/,/^  (fn d /s/(McPrefix S U)/(McPrefix U S)/' DzRestrict
+mutate decoder-domain '/^(thm DzRewrite$/,/^  (fn d /s/(IcDomain S U)/MdTrue/' DzRewrite
+mutate decoder-open-edge '/^(def DzChain /,/^(thm DzStart$/s/(McExtend s u)/(McPrefix s u)/' DzStart
+mutate decoder-constant '/^(thm DzConstruct$/,/^(thm DzComplete$/s/(use (DzLift d) (DzMore d built)/(use d built/' DzConstruct
+mutate decoder-sentinel '/^(thm DzInitialSeed$/,/^  (fn inj /s/(PzInert (key McZero McZero McZero McZero))/MdTrue/' DzInitialSeed
+mutate decoder-unique '/^(thm DzUnique$/,/^  (fn d /s/(McDecode e S)/(McDecode d S)/' DzUnique
+mutate decoder-emit '/^(thm DzEmitted$/,/^  (fn inj /s/(RwView m (RwCompact key) S)/(RwView m (RwArchive key) S)/' DzEmitted
+mutate memory-mask '/^(thm DzFlat$/,/^  (fn pick /s/(CxPut pick F pos v)/(CxPut pick F len v)/' DzFlat
+mutate memory-column '/^(thm DzSlice$/,/^(type DzRaw /s/(field Pk7 b7)/(field Pk6 b6)/' DzSlice
+mutate memory-link '/^(def DzRow /,/^(def DzMemory /s/(buf (BiS (FsSix a)))/(buf (FsSix a))/' DzPacked
+mutate memory-base '/^(def DzMemory /,/^(thm DzPacked$/s/(idx t)/(BiS (idx t))/' DzPacked
+mutate memory-type '/^(def DzFields /,/^(def DzRange /s/(r Pk6)/(r Pk5)/' DzHandles
+mutate memory-key '/^(def DzFields /,/^(def DzRange /s/(r Pk1) (r Pk2)/(r Pk2) (r Pk1)/' DzHandles
+mutate memory-old '/^(thm DzBuffer$/,/^  (fn pick /s/(NwVView out len G)/(NwVView buf len G)/' DzBuffer
+mutate memory-store '/^(thm DzDecodeWrite$/,/^  (fn inj /s/(FsSix (idx t))/(FgThird (idx t))/' DzDecodeWrite
+mutate memory-output '/^(thm DzImage$/,/^  (fn inj /s/(DzRange raw key flag word at N out U)/(DzRange raw key flag word at N buf U)/' DzImage
+mutate memory-state '/^(thm DzHeap$/,/^  (fn inj /s/(view next)/(view heap)/' DzHeap
+mutate preserve-origin '/^(thm DzOrigin$/,/^  (fn d /s/(PnReach d S)/(McDecode d S)/' DzOrigin
+mutate preserve-mask '/^(thm DzMask$/,/^(def DzBounds /s/(use (CxPut pick F n (buf n))/(use (CxPut pick F (BiS n) (buf n))/' DzMask
+mutate preserve-frame '/^(thm DzFrame$/,/^  (fn inj /s/(RwMemos m Rw5 Rw6 flag S)/(RwMemos m Rw6 Rw5 flag S)/' DzFrame
+mutate preserve-next '/^(thm DzPushed$/,/^  (fn inj /s/(JfPush heap (ptr pos) v next)/(JfPush heap (ptr pos) v heap)/' DzPushed
+mutate preserve-target '/^(thm DzReturn$/,/^  (fn inj /s/(ptr (FsSix a))/(ptr a)/' DzReturn
+mutate preserve-hit '/^(thm DzInvariant$/,/^(thm DzPrepare$/s/(H heap)/(H next)/' DzInvariant
+mutate preserve-fuel '/^(thm DzInvariant$/,/^(thm DzPrepare$/s/f other h fuel next mid v H/f other h b next mid v H/' DzInvariant
+mutate preserve-emitted '/^(thm DzPrepare$/,/^  (fn inj /s/(PzInert (McRow S McZero))/(PzInert (McRow S t))/' DzPrepare
+mutate preserve-input '/^(thm DzPreserve$/,/^  (fn inj /s/(DzPre d m key S t)/(DzPre d m key S McZero)/' DzPreserve
+mutate discharged-ready '/^(thm DzPrimitive$/,/^  (fn th /s/(FgReady (KsLookup T) d (view heap) t/(FgReady (KsLookup T) d (view heap) McZero/' DzPrimitive
+mutate discharged-type '/^(thm DzPrimitive$/,/^  (fn th /s/(IcClaim h d T (view heap) (view next) t v)/(IcClaim h d T (view heap) (view next) v t)/' DzPrimitive
+mutate discharged-later '/^(thm DzResolved$/,/^  (fn h /s/room out S U t v/room out S S t v/' DzResolved
+mutate discharged-store '/^(thm DzBoth$/,/^  (fn th /s/(CyStore pick ptr (idx t) heap v)/(CyStore pick ptr (idx t) heap t)/' DzBoth
+mutate discharged-hit '/^(thm DzBoth$/,/^  (fn th /s/(CxOk code next (BiS n)/(CxOk code heap (BiS n)/' DzBoth
+mutate selected-live '/^(thm DzLoadLive$/,/^(thm DzStartKey$/s/(prior y (back y hit))/(prior y hit)/' DzLoadLive
+mutate selected-key '/^(thm DzStartKey$/,/^  (fn inj /s/(McRow init McZero)/(McRow init a)/' DzStartKey
+mutate selected-rule '/^(thm DzRegistered$/,/^  (fn h /s/(McLive init (A BiZ))/(McLive init (A Pk11))/' DzRegistered
+mutate selected-source '/^(thm DzSource$/,/^  (fn th /s/(McRow S McZero)/(McRow S t)/' DzSource
+mutate selected-equal '/^(thm DzTransport$/,/^  (fn h /s/(DzAgree d e S S)/(DzAgree d d S S)/' DzTransport
+mutate selected-memos '/^(thm DzAccess$/,/^(thm DzSelect$/s/reach read domain pre post before after write/reach read domain pre post before before write/' DzAccess
+mutate selected-decode '/^(thm DzSelect$/,/^  (fn th /s/(DzBuilt e)/(DzBuilt d)/' DzSelect
+mutate computed-decoder '/^(thm DzComputed$/,/^  (fn th /s/(DzTwice h e T/(DzTwice h d T/' DzComputed
+mutate computed-slot '/^(thm DzComputed$/,/^  (fn th /s/(heap (rp j))/(heap (rp x))/' DzComputed
+mutate computed-address '/^(thm DzComputed$/,/^  (fn th /s/(CyStore pick ptr (idx t) heap v)/(CyStore pick ptr (idx v) heap v)/' DzComputed
+mutate computed-reload '/^(thm DzComputed$/,/^  (fn th /s/(CxOk code next (BiS n)/(CxOk code heap (BiS n)/' DzComputed
+mutate observed-budget '/^(thm DzTrace$/,/^  (fn inj /s/(FgCost FgLimit depth b mid)/(FgCost FgLimit depth mid b)/' DzTrace
+mutate observed-blank '/^(thm DzBlank$/,/^  (fn d /s/(m S t Rw6)/(m S t Rw2)/' DzBlank
+mutate observed-stale '/^(thm DzCold$/,/^(thm DzObserved$/s/(out (FsSix a)) stored/(buf (FsSix a)) stored/' DzCold
+mutate observed-return '/^(thm DzObserved$/,/^  (fn th /s/(McWordEq v (A j))/(McWordEq t (A j))/' DzObserved
+mutate observed-source '/^(thm DzObserved$/,/^  (fn th /s/(DzAgree d e S S)/(DzAgree d e U U)/' DzObserved
+mutate observed-replay '/^(thm DzObserved$/,/^  (fn th /s/(IcClaim h e T U U t v)/(IcClaim h e T U U v t)/' DzObserved
+# Keep the terms intact and change a required semantic conclusion.
+change_conclusion() {
+    sed "$2" claims > altered-goal
+    if cmp -s altered-goal claims; then echo "Ineffective mutation $1" >&2; exit 1; fi
+    frame derivations altered-goal > invalid
+    refuse "$1"
+    grep -Eq "$1" log || { cat log >&2; echo "Unexpected refusal for $1" >&2; exit 1; }
+}
+change_conclusion DzComputed '/^(check DzComputed$/,/^$/s/(KsMember h (e U t) (e U v))/(KsMember h (e U v) (e U t))/'
+change_conclusion DzObserved '/^(check DzObserved$/,/^$/s/(KxHas (KsLookup T) KNil (e S t) (e U v))/(KxHas (KsLookup T) KNil (e S v) (e U t))/'
+change_conclusion EzComputed '/^(check EzComputed$/,/^$/s/(KxHas (KsLookup T) KNil (e U t) (e U v))/(KxHas (KsLookup T) KNil (e U v) (e U t))/'
+change_conclusion EzObserved '/^(check EzObserved$/,/^$/s/(KsMember h (e S t) (e U v))/(KsMember h (e U v) (e S t))/'
+change_conclusion FxObserved '/^(check FxObserved$/,/^$/s/(KsMember h (e U t) (e U v))/(KsMember h (e U v) (e U t))/'
+change_conclusion FxComputed '/^(check FxComputed$/,/^$/s/(KxHas (KsLookup T) KNil (e S t) (e U v))/(KxHas (KsLookup T) KNil (e U v) (e S t))/'
+change_conclusion FySound '/^(check FySound$/,/^$/s/(NuPlain h d m key flag word init T count used U proofs/(NuPlain h d m key flag word init T count used init proofs/'
+change_conclusion FySound '/^(check FySound$/,/^$/s/(NuCert h d m key flag word init T count l r base/(NuCert h d m key flag word init T count r l base/'
+mutate block-table '/^(thm EzBase$/,/^  (fn th /s/(IlAccess h d init A)/(IlAccess h d init word)/' EzBase
+mutate block-code '/^(thm EzDeclared$/,/^  (fn inj /s/X (d S v)/(d S v) X/' EzDeclared
+mutate block-range '/^(thm EzWrap$/,/^  (fn inj /s/(at (BiS n) BiZ)/(at n BiZ)/' EzWrap
+mutate block-prefix '/^(thm EzPrior$/,/^  (fn at /s/(FvSlice at G i)/(FvSlice at G N)/' EzPrior
+mutate block-last '/^(thm EzWrite$/,/^  (fn raw /s/(FvSlice at G n)/(FvSlice at F n)/' EzWrite
+mutate block-double '/^(def EzGrow /,/^(def EzReserve /s/(PdPlus cap cap twice)/(PdPlus cap need twice)/' EzOneWord
+mutate block-copy '/^(thm EzReserved$/,/^  (fn A /s/(BiLt j n)/(BiLt j need)/' EzReserved
+mutate block-position '/^(thm EzUndo$/,/^  (fn inj /s/(G a) x/(G (BiS a)) x/' EzUndo
+mutate block-memo '/^(def EzBlock /,/^(thm EzBlockRead$/s/(r Rw6)/(r Rw5)/' EzBlockRead
+mutate block-offset '/^(thm EzAligned$/,/^  (fn at /s/(DzRow G (at n BiZ))/(DzRow G (at n Pk1))/' EzAligned
+mutate block-moved '/^(def EzAppend /,/^(thm EzAppended$/s/(EzBlock H a r G actual)/(EzBlock F a r G actual)/' EzAppended
+mutate stored-length '/^(thm EzLayout$/,/^  (fn raw /s/(FvAddr word at) n/(FvAddr word at) (BiS n)/' EzLayout
+mutate stored-bounds '/^(thm EzAdded$/,/^(def EzKept /s/(layout (BiS n) G U post)/(layout n G U post)/' EzAdded
+mutate stored-link '/^(thm EzEdited$/,/^(thm EzMemo$/s/(link (RwPointer U)/(second (RwPointer U)/' EzEdited
+mutate stored-memo '/^(thm EzMemo$/,/^(def EzEffect /s/(IcRow m S U t v x write live/(IcRow m S U t v t write live/' EzMemo
+mutate stored-fresh '/^(thm EzGrowStep$/,/^  (fn inj /s/(RwPointer S p)/(RwPointer U p)/' EzGrowStep
+mutate stored-edit '/^(thm EzChange$/,/^  (fn m /s/(RwLinks m Rw7 S)/(RwLinks m Rw7 U)/' EzChange
+mutate stored-bridge '/^(thm EzBridge$/,/^  (fn d /s/(McPrefix init S)/(McPrefix S init)/' EzBridge
+mutate stored-lookup '/^(thm EzLookup$/,/^  (fn inj /s/(DzAgree d e init S)/(DzAgree d e init init)/' EzLookup
+mutate trail-search '/^(thm EzSearch$/,/^  (fn m /s/RwSGate k x y/RwSGate k y x/' EzSearch
+mutate trail-back '/^(thm EzMore$/,/^(thm EzNext$/s/DzRestrict e S U/DzRestrict e U S/' EzMore
+mutate trail-arguments '/^(thm EzNext$/,/^  (fn inj /s/ErStore k x y/ErStore k y x/' EzNext
+mutate trail-chain '/^(thm EzWalk$/,/^  (fn inj /s/(RwLinks m Rw7 init)/(RwLinks m Rw7 B)/' EzWalk
+mutate trail-decoder '/^(thm EzNode$/,/^  (fn inj /s/(McDecode d U)/(McDecode d S)/' EzNode
+mutate trail-fields '/^(thm EzNode$/,/^(thm EzFollow$/s/(new V addr n l f p/(new V addr n f l p/' EzNode
+mutate trail-children '/^(thm EzFollow$/,/^  (fn inj /s/(McOlder B /(McOlder S /' EzFollow
+mutate trail-call '/^(thm EzRealize$/,/^  (fn inj /s/word i x y B t S/word i x y init t S/' EzRealize
+mutate trail-load '/^(thm EzRealize$/,/^  (fn inj /s/(IaLoad e m key flag init S)/(IaLoad e m key flag S init)/' EzRealize
+mutate trail-before '/^(thm EzBefore$/,/^(thm EzPresent$/s/^              pre)/              post)/' EzBefore
+mutate trail-room '/^(thm EzPresent$/,/^  (fn inj /s/(DzRange raw key flag word at N buf S)/(DzRange raw key flag word at room buf S)/' EzPresent
+mutate physical-initial '/^(thm EzResume$/,/^  (fn th /s/(McDecode d init)/(McDecode d B)/' EzResume
+mutate physical-emitted '/^(thm EzSelect$/,/^  (fn th /s/(PnArena e m key flag word)/(PnArena d m key flag word)/' EzSelect
+mutate physical-index '/^(thm EzSelect$/,/^  (fn th /s/(IlLookup A Pk11 Pk13 x j (A j))/(IlLookup A Pk11 Pk13 x j (A x))/' EzSelect
+mutate physical-carry '/^(thm EzCarry$/,/^  (fn d /s/(DzAgree d e init U)/(DzAgree d e U init)/' EzCarry
+mutate physical-target '/^(thm EzObserved$/,/^  (fn th /s/(McWordEq v (A j))/(McWordEq v t)/' EzObserved
+mutate physical-finish '/^(thm EzObserved$/,/^  (fn th /s/(IaLoad e m key flag init U)/(IaLoad e m key flag U init)/' EzObserved
+mutate physical-history '/^(thm EzObserved$/,/^  (fn th /s/(DzAgree d e init U)/(DzAgree d e U U)/' EzObserved
+mutate physical-cache '/^(thm EzComputed$/,/^  (fn th /s/(CxOk code next (BiS n)/(CxOk code heap (BiS n)/' EzComputed
+mutate physical-cell '/^(thm EzComputed$/,/^  (fn th /s/(CyStore pick ptr (idx t) heap v)/(CyStore pick ptr (idx v) heap v)/' EzComputed
+mutate physical-result '/^(thm EzComputed$/,/^  (fn th /s/(McWordEq v (A j))/(McWordEq v (A x))/' EzComputed
+mutate bucket-zero '/^(thm ExInitial$/,/^  IaPointers/s/(word (B i))/(word i)/' ExInitial
+mutate bucket-copy '/^(thm ExCarry$/,/^  (fn S /s/(McPrefix S U)/(McPrefix U S)/' ExCarry
+mutate bucket-publish '/^(thm ExPublish$/,/^  (fn S /s/(FvStore D L h t E)/(FvStore E L h t D)/' ExPublish
+mutate bucket-offset '/^(def ExScan /,/^(thm ExSearch$/s/(buf (BiS (FsSix (idx i))))/(buf (FsSix (idx i)))/' ExSearch
+mutate bucket-second '/^(def ExScan /,/^(thm ExSearch$/s/(leftOk i) (Not (rightOk i))/(Not (rightOk i))/' ExSearch
+mutate bucket-new '/^(thm ExLarger$/,/^  (fn inj /s/(McLive U (FvAddr word at n))/(McLive S (FvAddr word at n))/' ExLarger
+mutate bucket-retain '/^(thm ExRetain$/,/^  (fn m /s/(ExTable S L F)/(ExTable S L (fn i BiI (F BiZ)))/' ExRetain
+mutate bucket-link '/^(def ExLog /,/^(thm ExRetain$/s/(ErStore k x y l f (F h))/(ErStore k x y l f (G h))/' ExFollow
+mutate bucket-position '/^(thm ExFollow$/,/^  (fn inj /s/(ExTable B L E)/(ExTable B L D)/' ExFollow
+mutate bucket-start '/^(thm ExBoot$/,/^  (fn inj /s/(ExTable init L F)/(ExTable init L A)/' ExBoot
+mutate route-published '/^(thm ExRoute$/,/^  (fn inj /s/(ExTable U L E)/(ExTable U L D)/' ExRoute
+mutate route-step '/^(thm ExRoute$/,/^  (fn inj /s/(BiLt h L)/(BiLt L h)/' ExRoute
+mutate route-array '/^(thm ExReady$/,/^  (fn inj /s/at L init F B D/at L init G B D/' ExReady
+mutate route-resume '/^(thm ExEnd$/,/^  (fn raw /s/(ExTable (view heap) L G)/(ExTable (view heap) N G)/' ExEnd
+mutate route-key '/^(thm ExObserved$/,/^  (fn th /s/Pk13 (word x) McZero B D/Pk13 McZero (word x) B D/' ExObserved
+mutate route-typed '/^(thm ExObserved$/,/^  (fn th /s/(IcClaim h e T S U t v)/(IcClaim h e T S U v t)/' ExObserved
+mutate route-read '/^(thm ExComputed$/,/^  (fn th /s/(heap (rp j))/(heap (rp q))/' ExComputed
+mutate route-charge '/^(thm ExComputed$/,/^  (fn th /s/(CxExit next n v)/(CxExit next (BiS n) v)/' ExComputed
+mutate fillrow-key '/^(thm FxSeed$/,/^(thm FxSentinel$/s/(clear Pk2 l2)/(clear Pk1 l1)/' FxSeed
+mutate fillrow-top '/^(thm FxSentinel$/,/^(thm FxEmpty$/s/(McUnfold d s McZero read live)/(DzTop d s read)/' FxSentinel
+mutate fillrow-head '/^(thm FxEmpty$/,/^(thm FxFirst$/s/(block McHeadAt head)/(block McHeadAt typ)/' FxEmpty
+mutate fillrow-cell '/^(thm FxEmpty$/,/^(thm FxFirst$/s/(only cell live /(only a live /' FxEmpty
+mutate fillrow-first '/^(thm FxFirst$/,/^  (fn D /s/(McDecode d S)/(IaOnly S)/' FxFirst
+mutate fillrow-layout '/^(thm FxOne$/,/^  (fn inj /s/(RwLayout S (FvAddr word at) Pk1)/(RwLayout S (FvAddr word at) Pk2)/' FxOne
+mutate fillrow-columns '/^(thm FxFields$/,/^  (fn raw /s/(RwMemo Rw5 Rw6 flag/(RwMemo Rw6 Rw5 flag/' FxFields
+mutate fillrow-size '/^(thm FxBlank$/,/^  (fn flag /s/(IaDone IaEight max cap n D)/(IaDone Pk6 max cap n D)/' FxBlank
+mutate fillrow-edit '/^(thm FxClear$/,/^  (fn inj /s/(McEdit S U McNone)/(McEdit U S McNone)/' FxClear
+mutate fillrow-link '/^(thm FxClear$/,/^  (fn inj /s/(RwLinks m Rw7 S)/(RwLinks m Rw6 S)/' FxClear
+mutate loadphase-cap '/^(thm FxInitial$/,/^(thm FxJoin$/s/FxOne inj sep word at S dn stride/FxOne inj sep word at S dc stride/' FxInitial
+mutate loadphase-array '/^(thm FxJoin$/,/^  (fn raw /s/(log T E U F)/(log T D U F)/' FxJoin
+mutate loadphase-depth '/^(thm FxAdvance$/,/^  (fn D /s/(BiEq LtSynth BiZ)/(BiEq LtSynth Pk1)/' FxAdvance
+mutate loadphase-start '/^(thm FxAdvance$/,/^  (fn D /s/(MmReach D KNil d T)/(MmReach D KNil d r)/' FxAdvance
+mutate loadphase-head '/^(thm FxAdvance$/,/^  (fn D /s/(MmHead D KNil d b r top W)/(MmHead D KNil d b T top W)/' FxAdvance
+mutate loadphase-log '/^(thm FxLog$/,/^  (fn raw /s/(ExLog raw key flag word idx at L init D B E)/(ExLog raw key flag word idx at L init E B D)/' FxLog
+mutate loadphase-noop '/^(thm FxNext$/,/^  (fn init /s/(McEdit S U McNone)/(McEdit S U (McOne McI McZero McZero))/' FxNext
+mutate loadphase-load '/^(def FxBack /,/^(thm FxSegment$/s/(IaLoad d m key flag S T)/(IaLoad d m key flag T S)/' FxSegment
+mutate loadphase-reverse '/^(thm FxWalk$/,/^  (fn inj /s/(FxQuiet init B)/(FxQuiet B init)/' FxWalk
+mutate loadphase-link '/^(thm FxWalk$/,/^  (fn inj /s/(FxHere m L init D)/(FxHere m L init E)/' FxWalk
+mutate regfold-root '/^(thm FxBegin$/,/^  (fn raw /s/(McBlank start McZero)/(McBlank start (word Pk1))/' FxBegin
+mutate regfold-array '/^(thm FxRenew$/,/^  (fn inj /s/(heads S) T (heads T)/(heads T) T (heads T)/' FxRenew
+mutate regfold-end '/^(thm FxParse$/,/^  (fn inj /s/(FxBack m key flag S T)/(FxBack m key flag T S)/' FxParse
+mutate regfold-before '/^(thm FxFacts$/,/^  (fn raw /s/(McDecode d S)/(McDecode d start)/' FxFacts
+mutate regfold-rule '/^(thm FxPushed$/,/^  (fn A /s/(LtRule a b u)/(LtRule b a u)/' FxPushed
+mutate regfold-slot '/^(def FxPush /,/^(thm FxBranches$/s/(FvStore moved (BiS n) n x B)/(FvStore moved (BiS n) (BiS n) x B)/' FxPushed
+mutate regfold-invariant '/^(thm FxThread$/,/^$/s/live5 run6 goal/live4 run6 goal/' FxThread
+mutate regfold-decoder '/^(thm FxThread$/,/^$/s/(prev8 d built dec8 target/(prev8 d built dec9 target/' FxThread
+mutate regfold-order '/^(thm FxThread$/,/^$/s/done8 done9 done10 done11/done8 done10 done9 done11/' FxThread
+mutate fiveword-reflex '/^(thm FxRefl$/,/^  (fn D /s/(MmOpen D KNil d S McW t t)/(MmOpen D KNil d S McI t t)/' FxRefl
+mutate fiveword-self '/^(thm FxSelf$/,/^  (fn D /s/(McDecode d U)/(McDecode d S)/' FxSelf
+mutate fiveword-pointer '/^(thm FxHit$/,/^  (fn D /s/(McPointer McHeadAt S t v)/(McPointer McTypeAt S t v)/' FxHit
+mutate fiveword-offset '/^(thm FxHeadHit$/,/^  (fn raw /s/(BiS (BiS (FgThird (idx t))))/(FsSix (idx t))/' FxHeadHit
+mutate fiveword-flag '/^(thm FxNonproof$/,/^  (fn m /s/(m S t Rw5)/(m S t Rw6)/' FxNonproof
+mutate fiveword-head '/^(def FxHeadRows /,/^(thm FxHeadCell$/s/(m U x Rw5) t)/(m U x Rw6) t)/' FxHeadCell
+mutate fiveword-image '/^(thm FxHeadEdit$/,/^  (fn m /s/(RwLinks m Rw7 S)/(RwLinks m Rw6 S)/' FxHeadEdit
+mutate fiveword-cell '/^(def FxFive /s/(BiS (BiS (FgThird i)))/(BiS (BiS (BiS (FgThird i))))/' FxFiveStore
+mutate fiveword-apart '/^(def FxKept /,/^(thm FxFiveStore$/s/(JwApart i n j Pk5)/(JwApart i n j Pk6)/' FxFiveStore
+mutate fiveword-pair '/^(thm FxPair$/,/^  (fn P /s/(DzMemory raw idx U x)/(DzMemory raw idx S x)/' FxPair
+mutate fiveword-match '/^(thm FxConserve$/,/^  (fn inj /s/(FxRow x t /(FxRow t x /' FxConserve
+mutate headpath-start '/^(thm FxResult$/,/^  (fn D /s/(MmReach D KNil d T)/(MmReach D KNil d r)/' FxResult
+mutate headpath-depth '/^(def FxTest /,/^(thm FxResult$/s/(BiEq LtSynth BiZ)/(BiEq LtSynth (BiS BiZ))/' FxInferred
+mutate headpath-live '/^(thm FxLive$/,/^  (fn m /s/(McLive r b)/(McLive T b)/' FxLive
+mutate headpath-reverse '/^(thm FxAfter$/,/^  (fn D /s/(MmHead D KNil d t S v U)/(MmHead D KNil d t U v S)/' FxAfter
+mutate headpath-store '/^(thm FxStored$/,/^  (fn inj /s/(FxFive (idx t))/(FsSix (idx t))/' FxStored
+mutate headpath-view '/^(thm FxStored$/,/^(thm FxSame$/s/(keys G U post)/(keys F S pre)/' FxStored
+mutate headpath-hit '/^(thm FxSame$/,/^  (fn raw /s/S (heads S) S (heads S)/S (heads S) S (raw S)/' FxSame
+mutate headpath-bucket '/^(thm FxChange$/,/^(def FxFinal /s/(change S V (heads S) start edit)/(change S V (heads V) start edit)/' FxChange
+mutate headpath-flag '/^(thm FxCold$/,/^  (fn inj /s/(flag (raw U /(flag (raw S /' FxCold
+mutate headpath-nonzero '/^(def FxStop /,/^(thm FxStopped$/s/(Not (McWordEq z McZero))/(McWordEq z McZero)/' FxStopped
+mutate headpath-sort '/^(thm FxStopped$/,/^  (fn inj /s/(raw U (idx v))/(raw S (idx v))/' FxStopped
+mutate headpath-read '/^(thm FxStopped$/,/^  (fn inj /s/(word Pk1) p)/(word Pk2) p)/' FxStopped
+mutate registration-join '/^(thm FxReturned$/,/^(thm FxRun$/s/(IlJoin d m key flag T r W prefix tail)/(IlJoin d m key flag T r W tail prefix)/' FxReturned
+mutate registration-decoder '/^(thm FxReturned$/,/^(thm FxRun$/s/(head d end (FxInferred/(head d middle (FxInferred/' FxReturned
+mutate registration-head '/^(thm FxRun$/,/^  (fn inj /s/(FxStop raw key flag word idx at heads r b top W)/(FxStop raw key flag word idx at heads T b top W)/' FxRun
+mutate registration-prior '/^(thm FxRun$/,/^  (fn inj /s/T (heads T) r (heads r)/T (heads T) r (heads T)/' FxRun
+mutate registration-parser '/^(def FxRead /,/^(def FxCall /s/(IaGood d m S)/(IaGood d m T)/' FxStep
+mutate registration-text '/^(def FxCall /,/^(thm FxStep$/s/(lit s BiZ z)/(lit s Pk1 z)/' FxStep
+mutate registration-push '/^(def FxCall /,/^(thm FxStep$/s/(FxPush A n cap max a B next)/(FxPush A n cap max b B next)/' FxStep
+mutate registration-sort '/^(def FxCall /,/^(thm FxStep$/s/(raw W (idx top))/(raw W (idx b))/' FxStep
+mutate registration-pool '/^(thm FxBoot$/,/^  (fn inj /s/at init A L (heads init)/at init A L (heads start)/' FxBoot
+mutate registration-batch '/^(thm FxBoot$/,/^  (fn inj /s/(IlBatch op start init A cap)/(IlBatch op init start A cap)/' FxBoot
+mutate registration-rows '/^(def FxStart /,/^(thm FyPrepared$/s/(word (D i))/(word (D BiZ))/' FyPrepared
+mutate registration-later '/^(thm FyPrepared$/,/^  (fn inj /s/(FyReady h raw key flag word idx names at init A L F)/(FyReady h raw key flag word idx names at init A L (raw init))/' FyPrepared
+mutate registration-closed '/^(thm FxLoaded$/,/^  (fn inj /s/(McDecode d init)/(McDecode DzBase init)/' FxLoaded
+mutate reconstructed-decoder '/^(thm FxObserved$/,/^(thm FxComputed$/s/(use d built dec reach/(use DzBase built dec reach/' FxObserved
+mutate reconstructed-agree '/^(thm FxObserved$/,/^  (fn th /s/(DzAgree d e init U)/(DzAgree d e B U)/' FxObserved
+mutate reconstructed-replay '/^(thm FxObserved$/,/^  (fn th /s/(IcClaim h e T U U t v)/(IcClaim h e T U S t v)/' FxObserved
+mutate reconstructed-boot '/^(thm FxComputed$/,$s/rank bound profile start log/rank bound profile begin log/' FxComputed
+mutate reconstructed-heap '/^(thm FxComputed$/,/^  (fn th /s/(CxOk code next (BiS n)/(CxOk code heap (BiS n)/' FxComputed
+mutate reconstructed-return '/^(thm FxComputed$/,/^  (fn th /s/(McWordEq v (A j))/(McWordEq t (A j))/' FxComputed
+mutate commandlog-mode '/^(def FyCall /,/^(thm FyVisible$/s/(Or (Not mode) mode)/(Or (Not mode) (Not mode))/' FyVisible
+mutate commandlog-cert '/^(thm FyVisible$/,/^(thm FyLater$/s/(cert used U proofs yes run)/(cert used init proofs yes run)/' FyVisible
+mutate commandlog-decoder '/^(thm FyLater$/,/^(thm FyLoaded$/s/(back d built read R/(back DzBase built read R/' FyLater
+mutate commandlog-load '/^(thm FyLater$/,/^(thm FyLoaded$/s/(give d built read start load table)/(give d built start read load table)/' FyLater
+mutate commandlog-initial '/^(thm FyLoaded$/,/^(thm FySound$/s/(replay d built read R/(replay d built end R/' FyLoaded
+mutate commandlog-vector '/^(thm FyLoaded$/,/^  (fn th /s/(IlTable h d init A)/(IlTable h d init G)/' FyLoaded
+mutate commandlog-end '/^(thm FySound$/,$s/(call d built finish initial/(call d built initial finish/' FySound
+mutate commandlog-branch '/^(thm FySound$/,$s/(FyVisible h d m/(FyVisible h DzBase m/' FySound
 mutate append-false-check '/^(thm JaDeclStep$/,/^(thm JaAskStep$/s/(MjCount count False)/(MjCount count MdTrue)/' JaDeclStep
 # Re-translate changed source. Skip the review copy comparison here so
 # the HOL proof itself must reject these well-formed translated programs.
@@ -296,6 +1011,352 @@ replace_fragment() {
     refuse "$2"
     grep -Eq "$3" log || { cat log >&2; echo "Unexpected refusal for $2" >&2; exit 1; }
 }
+# Replay projections from the exact C translation unit used to build
+# dependent. A changed but recognized body must fail at its own proof.
+change_runtime() {
+    case "$1" in
+        hostread) part=host-vector ;;
+        mainread) part=host-input ;;
+        runread) part=driver-scan ;;
+        skipread) part=driver-skip ;;
+        initread) part=driver-fill ;;
+        telread) part=loader-read ;;
+        primread) part=loader-lookup ;;
+        nodestore) part=invert-e-code ;;
+        *) exit 2 ;;
+    esac
+    sed "$2" dependent.c > altered.c
+    "./$1" < altered.c > changed
+    replace_fragment "$part" "$2" "$3"
+}
+bad_runtime() {
+    sed "$2" dependent.c > altered.c
+    if cmp -s dependent.c altered.c; then echo "No change for $2" >&2; exit 1; fi
+    rc=0
+    "./$1" < altered.c > changed || rc=$?
+    test "$rc" = 1 && test ! -s changed || { echo "Expected reader refusal for $2" >&2; exit 1; }
+    count=$((count+1))
+}
+bad_runtime nodestore '/^m_opt_usize f_[0-9]*_node(.*);$/p'
+bad_runtime nodestore '/^m_opt_usize f_[0-9]*_node(.*) {$/,/^m_opt_unit f_[0-9]*_initialize(.*) {$/s/ = 7ULL;/ = 6ULL;/'
+bad_runtime nodestore '/^m_opt_usize f_[0-9]*_node(.*) {$/,/^m_opt_unit f_[0-9]*_initialize(.*) {$/s/ = 65537ULL;/ = 65538ULL;/'
+bad_runtime nodestore '/^m_opt_usize f_[0-9]*_node(.*) {$/,/^m_opt_unit f_[0-9]*_initialize(.*) {$/s/ = 160000000ULL;/ = 160000001ULL;/'
+bad_runtime nodestore '/^m_opt_usize f_[0-9]*_node(.*) {$/,/^m_opt_unit f_[0-9]*_initialize(.*) {$/s/ = 8ULL;/ = 9ULL;/'
+bad_runtime nodestore '/^m_opt_usize f_[0-9]*_node(.*) {$/,/^m_opt_unit f_[0-9]*_initialize(.*) {$/s/ = v_a->field_data.len;/ = v_a->field_data.cap;/'
+bad_runtime nodestore '/^m_opt_usize f_[0-9]*_node(.*) {$/,/^m_opt_unit f_[0-9]*_initialize(.*) {$/s/= sub(/= add(/'
+bad_runtime nodestore '/^m_opt_usize f_[0-9]*_node(.*) {$/,/^m_opt_unit f_[0-9]*_initialize(.*) {$/ { /^m_usize v_link = /,$s/ = \&v_a->field_data;/ = \&v_a->field_buckets;/; }'
+bad_runtime nodestore '/^m_opt_usize f_[0-9]*_node(.*) {$/,/^m_opt_unit f_[0-9]*_initialize(.*) {$/ { /^v_a->field_buckets.data\[/ { n; s/ = v_t;/ = v_h;/; }; }'
+bad_runtime nodestore '/^static void f_slot_vec_push(/s/v->len++/v->len/'
+bad_runtime nodestore '/^static m_bool f_slot_vec_try_reserve(/,/return 1;}/s/needed<v->cap\*2/needed<=v->cap*2/'
+bad_runtime nodestore '/^m_usize f_[0-9]*_first(.*) {$/,/^}/s/ = 1ULL;/ = 2ULL;/'
+change_runtime nodestore '/^m_opt_usize f_[0-9]*_node(.*) {$/,/^m_opt_unit f_[0-9]*_initialize(.*) {$/ { /^m_usize v_link = /,$s/ = v_x;/ = v_y;/; }' EzStore
+change_runtime nodestore '/^m_opt_usize f_[0-9]*_node(.*) {$/,/^m_opt_unit f_[0-9]*_initialize(.*) {$/ { /^m_usize v_link = /,$s/ = v_loose;/ = v_free;/; }' EzStore
+change_runtime nodestore '/^m_opt_usize f_[0-9]*_node(.*) {$/,/^m_opt_unit f_[0-9]*_initialize(.*) {$/ { /^m_usize v_link = /,$s/ = v_link;/ = v_k;/; }' EzStore
+change_runtime nodestore '/^m_opt_usize f_[0-9]*_node(.*) {$/,/^m_opt_unit f_[0-9]*_initialize(.*) {$/ { /^m_usize v_link = /,$s/ = 0ULL;/ = v_x;/; }' EzStore
+change_runtime nodestore '/^m_opt_usize f_[0-9]*_node(.*) {$/,/^m_opt_unit f_[0-9]*_initialize(.*) {$/ { / = f_[0-9]*_tag(/ { n; s/ = v_k;/ = v_x;/; }; }' EzGate
+change_runtime nodestore '/^m_opt_usize f_[0-9]*_node(.*) {$/,/^m_opt_unit f_[0-9]*_initialize(.*) {$/ { / = f_[0-9]*_first(/ { n; s/ = v_x;/ = v_y;/; }; }' EzGate
+change_runtime nodestore '/^m_opt_usize f_[0-9]*_node(.*) {$/,/^m_opt_unit f_[0-9]*_initialize(.*) {$/ { / = f_[0-9]*_second(/ { n; s/ = v_y;/ = v_k;/; }; }' EzGate
+change_runtime hostread '/^static m_bool f_vec_try_reserve(/,/return 1;}/s/if(needed<=v->cap)/if(needed<v->cap)/' HvReadyAfter
+change_runtime hostread '/^static m_bool f_vec_try_reserve(/,/return 1;}/s/needed<v->cap\*2/needed<=v->cap*2/' HvChoice
+change_runtime hostread '/^static void f_vec_push(/s/v->len<v->cap/v->len<=v->cap/' HvCanPush
+change_runtime hostread '/^static void f_vec_push(/s/v->len++/++v->len/' HvStored
+change_runtime hostread '/^static void f_vec_push(/s/v->len++/v->len/' HvCanPush
+change_runtime hostread '/^static void f_vec_push(/s/]=x;/]=0;/' HvStored
+change_runtime hostread '/^static int input(/s/!ferror/ferror/' HiError
+change_runtime hostread '/^static m_opt_u8 f_read_byte(/s/c!=EOF/c==EOF/' HiByte
+change_runtime hostread '/^static m_opt_u8 f_read_byte(/s/(m_u8)c/0/' HiByte
+change_runtime hostread '/^static m_i64 f_os_arg(/,/^}/s/i>=/i>/' HaCases
+change_runtime hostread '/^static m_i64 f_os_arg(/,/^}/s/n>out.len/n>=out.len/' HaCases
+change_runtime hostread '/^static m_i64 f_os_arg(/,/^}/s/m_argv\[i\],n);/m_argv[i],0);/' HaCases
+change_runtime hostread '/^static m_slice view(/s/{v.data,v.len}/{v.data,0}/' HiBreak
+change_runtime mainread '/^m_u8 f_main(void) {/,/ = f_os_arg(/s/ = 1ULL;/ = 2ULL;/' HkProject
+change_runtime mainread '/^m_u8 f_main(void) {/,$s/^m_usize \(t[0-9_]*\) = 2ULL;/m_usize \1 = 1ULL;/' HkSecond
+change_runtime mainread '/^m_u8 f_main(void) {/,/ = f_os_arg(/s/8\([]}]\)/7\1/g' HaCases
+change_runtime mainread '/^m_u8 f_main(void) {/,$s/LIT("cert")/LIT("cere")/' HkDispatch
+change_runtime mainread '/^m_u8 f_main(void) {/,$s/33554432ULL/33554433ULL/' HkProject
+change_runtime mainread '/^m_u8 f_main(void) {/,$s/>=(m_int)/>(m_int)/' HiContinue
+change_runtime mainread '/^m_u8 f_main(void) {/,$s/ = v_c;/ = 0ULL;/' HiByte
+change_runtime mainread '/^m_u8 f_main(void) {/,$s/^\(m_u8 .* = f_[0-9]*_run([^,]*,\)\(t[0-9_]*\));/m_bool t0_0 = !\2; \1t0_0);/' HkSecond
+bad_runtime hostread '/^static m_bool f_vec_try_reserve(/,/return 1;}/s/realloc(v->data,needed)/realloc(v->data,n)/'
+bad_runtime hostread '/^static void f_vec_push(/d'
+bad_runtime hostread '/^static int input(/p'
+bad_runtime hostread '/^static int input(/s/^/\/\//'
+bad_runtime hostread '/^static int input(/s/^/#ifdef MAKOTO_TEST /'
+bad_runtime hostread '/^static m_opt_u8 f_read_byte(/s/input()/getchar()/'
+bad_runtime hostread '/^static m_i64 f_os_arg(/,/^}/s/memcpy(out.data,m_argv\[i\],n)/memcpy(m_argv[i],out.data,n)/'
+bad_runtime hostread '/^static void check(/s/exit(101)/exit(0)/'
+bad_runtime hostread '/^static m_slice view(/s/!v.len/!v.cap/'
+bad_runtime hostread '/^#define f_main /s/mk_main/fake_main/'
+bad_runtime hostread '/^#undef f_main$/d'
+bad_runtime mainread '/^m_u8 f_main(void) {/,$s/ = 1ULL;/ = 0ULL;/'
+bad_runtime mainread '/^m_u8 f_main(void) {/,$s/\.some)/.value)/'
+bad_runtime mainread '/^m_u8 f_main(void) {/,$s/f_vec_push(/f_vec_pop(/'
+bad_runtime mainread '/^m_u8 f_main(void) {/,$s/ = v_cert;/ = v_unknown;/'
+bad_runtime mainread '/^m_u8 f_main(void) {/,$s/f_[0-9]*_run(/f_0_run(/'
+bad_runtime mainread '/^m_u8 f_main(void) {/,$s/return t[0-9_]*;/return 0;/'
+bad_runtime mainread 's/^code = f_main();/code = 0;/'
+bad_runtime mainread '/^m_u8 f_main(void) {/p'
+bad_runtime mainread '/^m_u8 f_main(void) {/,$s/free(v_buf.data);/;/'
+mutate host-reserve-space '/^(thm HnReserve$/,/^  (fn inj /s/(BiLt n max)/(BiLe n max)/' HnReserve
+mutate host-push-byte '/^(thm HnAppend$/,/^  (fn inj /s/(HvPush n (B n) K)/(HvPush n (B cap) K)/' HnAppend
+mutate host-loop-length '/^(thm HnRead$/,/^  (fn inj /s/code BiZ s BiZ BiZ/code BiZ s len BiZ/' HnRead
+mutate host-reach-plain '/^(thm HnPlain$/,/^  (fn inj /s/(run False s len)/(run MdTrue s len)/' HnPlain
+mutate host-reach-cert '/^(thm HnCert$/,/^  (fn inj /s/(HkMain Pk2 Pk4/(HkMain Pk1 Pk4/' HnCert
+bad_runtime mainread 's/^static int m_argc;/static m_u8 m_argc;/'
+bad_runtime mainread '/^m_u8 f_main(void) {/s/^/_Pragma("weak f_main") /'
+bad_runtime mainread 's/^#define WORDS(s) .*/#define WORDS(s) f_main/'
+bad_runtime mainread 's/^#define WORDS(s) .*/#define WORDS(s) _Pragma("weak f_main")/'
+bad_runtime mainread 's/zrestore(NULL);/exit(0);/'
+bad_runtime mainread '/^while(zhead!=mark)/s/free(p);/exit(0);/'
+# Recheck the whole run body, including the paths that report errors.
+change_runtime runread '/^m_u8 f_[0-9]*_run(.*) {$/,/^m_u8 f_main(void) {$/s/>(m_int)/>=(m_int)/' DdEarly
+change_runtime runread '/^m_u8 f_[0-9]*_run(.*) {$/,/^m_u8 f_main(void) {$/s/^\(m_u8 t[0-9_]* = \)1ULL;/\10ULL;/' DdStatus
+change_runtime runread '/^m_u8 f_[0-9]*_run(.*) {$/,/^m_usize v_markers =/s/3ULL;/2ULL;/' DsFillStep
+change_runtime runread '/^m_usize v_markers =/,/^v_markers = add(/s/^\(m_u8 t[0-9_]* = \)0ULL;/\11ULL;/' DsWalk
+change_runtime runread '/^m_usize v_segment =/,/^v_segment = add(/s/1ULL;/2ULL;/' DdCertBody
+change_runtime runread '/^m_usize v_segment =/,/^v_segment = add(/s/==(m_int)/!=(m_int)/' DgHeader
+change_runtime runread '/^m_slice .*checked conclusions/,/^m_u8 f_main(void) {$/s/0ULL;/2ULL;/' DdStatus
+change_runtime skipread '/^void f_[0-9]*_skip(.*) {$/,/ = 59ULL;/s/<(m_int)/<=(m_int)/' DgProject
+change_runtime skipread '/^void f_[0-9]*_skip(.*) {$/,/^v_p->field_cursor = add(/s/ = 59ULL;/ = 58ULL;/' DgProject
+change_runtime skipread '/^void f_[0-9]*_skip(.*) {$/,/^m_bool f_[0-9]*_accept(.*) {$/ { / = 59ULL;/,/ = 32ULL;/s/<(m_int)/<=(m_int)/; }' DgLine
+change_runtime skipread '/^void f_[0-9]*_skip(.*) {$/,/^v_p->field_cursor = add(/s/ = 10ULL;/ = 11ULL;/' DgLine
+change_runtime skipread '/^void f_[0-9]*_skip(.*) {$/,/^v_p->field_cursor = add(/s/ = 1ULL;/ = 2ULL;/' DgLine
+change_runtime skipread '/^void f_[0-9]*_skip(.*) {$/,/^m_bool f_[0-9]*_accept(.*) {$/s/ = 13ULL;/ = 14ULL;/' DgProject
+change_runtime skipread '/^void f_[0-9]*_skip(.*) {$/,/^m_bool f_[0-9]*_accept(.*) {$/ { / = 13ULL;/,/^v_p->field_cursor = add(/s/ = 1ULL;/ = 0ULL;/; }' DgProject
+mutate driver-write-slot '/^(def DsWrite /,/^(def DsFill /s/(Q Pk1 x p z)/(Q Pk1 p y z)/' DsWrite0
+mutate driver-advance '/^(def DdAdvance /,/^(def DdFour /s/(R (DrResume j)/(R j/' DdPlainBody
+mutate driver-old-count '/^(def DdAsk /,/^(def DdAdvance /s/DrRoute mode seg i (BiS i)/DrRoute mode seg i i/' DdPlainBody
+mutate driver-request-base '/^(def DdQuery /,/^(def DdAsk /s/(Q base)/(Q S)/' DdPlainBody
+mutate driver-skip-end '/^(thm DgStop$/,/^  (fn s /s/(BiEq j z)/(BiEq j j)/' DgStop
+mutate driver-skip-open '/^(thm DgOpen$/,/^  (fn s /s/(BlAccept s z j t k)/(BlAccept s z i t k)/' DgOpen
+mutate driver-eof '/^(def DgFinish /,/^(def DgScan /s/(Not (BiLt i len))/(Not (BiLt len i))/' DgExact
+mutate driver-dispatch '/^(thm DxProject$/,$s/(DxMap a b input len/(DxMap b a input len/' DxProject
+mutate driver-output '/^(thm DxSound$/,/^  (fn th /s/(HkArgs argc n arg)/(HkArgs argc k other)/' DxSound
+bad_runtime runread '/^m_u8 f_[0-9]*_run(.*) {$/,/^m_u8 f_main(void) {$/s/200000000ULL/200000001ULL/'
+bad_runtime runread '/^m_u8 f_[0-9]*_run(.*) {$/,/^m_u8 f_main(void) {$/s/open dependent obligation/other diagnostic/'
+bad_runtime runread '/^m_u8 f_[0-9]*_run(.*) {$/,/^m_u8 f_main(void) {$/s/continue;/break;/'
+bad_runtime runread '/^m_u8 f_[0-9]*_run(.*) {$/,/^m_u8 f_main(void) {$/s/^storage_[0-9]*(&v_p,0);/storage_42(\&v_p,0);/'
+bad_runtime runread '/^m_u8 f_[0-9]*_run(.*) {$/,/^m_u8 f_main(void) {$/s/f_[0-9]*_initialize(/f_99_initialize(/'
+bad_runtime runread '/^m_u8 f_[0-9]*_run(.*) {$/,/^m_u8 f_main(void) {$/s/^v_stops.data\[t[0-9_]*\] = /v_stops.data[0] = /'
+bad_runtime runread '/^m_u8 f_[0-9]*_run(.*) {$/,/^m_u8 f_main(void) {$/s/field_proofs/field_checks/'
+bad_runtime runread '/^m_u8 f_[0-9]*_run(.*) {$/,/^m_u8 f_main(void) {$/s/return t[0-9_]*;/return 0;/'
+bad_runtime runread '/^m_u8 f_[0-9]*_run(.*) {$/,/^m_u8 f_main(void) {$/s/1ULL;$/0ULL;/'
+bad_runtime runread '/^static m_u64 word(/s/data\[i\]/data[0]/'
+bad_runtime runread '/^#define WORDS(s)/s/\.len/.data/'
+bad_runtime runread '/^m_opt_unit f_[0-9]*_declaration(.*);$/d'
+bad_runtime runread '/^void f_[0-9]*_skip(.*) {$/s/v_p/v_q/'
+bad_runtime runread '/^m_u8 f_[0-9]*_run(.*);$/p'
+bad_runtime runread '/^m_u8 f_[0-9]*_run(.*) {$/,/^m_u8 f_main(void) {$/s/^m_usize \(t[0-9_]*\) = 0ULL;/m_usize t1_2 = 0ULL;/'
+bad_runtime runread '/^m_u8 f_[0-9]*_run(.*) {$/,/^m_u8 f_main(void) {$/s/\(list_t[0-9_]*\)\[i\]/list_t1_2[i]/'
+bad_runtime runread '/^m_u8 f_main(void) {$/,$s/f_[0-9]*_run(/f_13_run(/'
+bad_runtime runread '/^#define WORDS(s)/p'
+bad_runtime runread '/^#define WORDS(s)/s/WORDS(/WORDS (/'
+bad_runtime runread '/^#define WORDS(s)/{p;s/.*/#undef WORDS/;}'
+bad_runtime skipread '/^void f_[0-9]*_skip(.*) {$/,/^m_bool f_[0-9]*_accept(.*) {$/s/!=(m_int)/==(m_int)/'
+bad_runtime skipread '/^void f_[0-9]*_skip(.*) {$/,/^m_bool f_[0-9]*_accept(.*) {$/s/if (!/if (/'
+bad_runtime skipread '/^void f_[0-9]*_skip(.*) {$/,/^m_bool f_[0-9]*_accept(.*) {$/s/ = 59ULL;/ = 256ULL;/'
+bad_runtime skipread '/^void f_[0-9]*_skip(.*) {$/,/^m_bool f_[0-9]*_accept(.*) {$/s/ = 9ULL;/ = 011ULL;/'
+bad_runtime skipread '/^void f_[0-9]*_skip(.*) {$/,/^m_bool f_[0-9]*_accept(.*) {$/s/ = get(v_s,t[0-9_]*);/ = get(v_s,0);/'
+bad_runtime skipread '/^void f_[0-9]*_skip(.*) {$/,/^m_bool f_[0-9]*_accept(.*) {$/s/field_cursor/field_limit/'
+bad_runtime skipread '/^void f_[0-9]*_skip(.*) {$/,/^m_bool f_[0-9]*_accept(.*) {$/s/^break;/continue;/'
+bad_runtime skipread '/^void f_[0-9]*_skip(.*);$/p'
+bad_runtime skipread '/^void f_[0-9]*_skip(.*);$/d'
+bad_runtime skipread '/^void f_[0-9]*_skip(.*) {$/s/m_record_[0-9]*/m_record_0/'
+bad_runtime skipread '/^m_u8 f_[0-9]*_run(.*) {$/,/^m_u8 f_main(void) {$/s/f_[0-9]*_skip(/f_99_skip(/'
+bad_runtime skipread '/^static m_u8 get(/s/data\[i\]/data[0]/'
+bad_runtime skipread '/^static m_u64 add(/s/return a+b/return a/'
+bad_runtime skipread '/^m_usize field_cursor;$/s/field_cursor/field_line/'
+bad_runtime skipread '/^void f_[0-9]*_skip(.*) {$/s/^/\/\//'
+bad_runtime skipread '/^void f_[0-9]*_skip(.*) {$/,/^m_bool f_[0-9]*_accept(.*) {$/s/ = v_v;/ = v_other;/'
+# Initialize reserves and zeroes the bucket and data vectors.
+mutate startup-wrong-index '/^(def IaFill /,/^(def IaDone /s/(IaAt k)/(IaAt (BiS k))/' IaFilled
+mutate startup-short-row '/^(def IaEight /s/(BlP8 BiZ)/Pk6/' IaNatural
+mutate startup-key-field '/^(def IaKey /,/^(def IaSentinel /s/(D Pk2)/(D Pk3)/' IaDecode
+mutate startup-stale-links '/^(def IaLoad /,/^(thm IaGrow$/s/(RwLinks m Rw7 t)/(RwLinks m Rw7 s)/' IaLoaded
+mutate startup-wrong-arena '/^(def IaStartup /,/^(thm IaReach$/s/flag s init/flag s s/' IaReach
+change_runtime initread '/^m_opt_unit f_[0-9]*_initialize(.*) {$/,/^for(m_usize v_i=/s/ = 0ULL;/ = 1ULL;/' IaBoth
+change_runtime initread '/^m_opt_unit f_[0-9]*_initialize(.*) {$/,/^m_opt_usize f_[0-9]*_fresh(.*) {$/ { /field_buckets;$/,/^m_usize t[0-9_]* =/s/ = 0ULL;/ = 1ULL;/; }' IaBoth
+change_runtime initread '/^m_opt_unit f_[0-9]*_initialize(.*) {$/,/^m_opt_usize f_[0-9]*_fresh(.*) {$/ { /^f_slot_vec_push(/,/^for(m_usize v_i=/s/ = 0ULL;/ = 1ULL;/; }' IaBoth
+change_runtime initread '/^m_opt_unit f_[0-9]*_initialize(.*) {$/,/^m_opt_usize f_[0-9]*_fresh(.*) {$/ { /field_data;$/,/^m_usize t[0-9_]* =/s/ = 0ULL;/ = 1ULL;/; }' IaBoth
+change_runtime initread '/^static void f_slot_vec_push(/s/len<v->cap/len<=v->cap/' IaSafe
+change_runtime initread '/^static void f_slot_vec_push(/s/v->len++/++v->len/' IaSafe
+bad_runtime initread '/^static void f_slot_vec_push(/s/]=x;/]=0;/'
+bad_runtime initread '/^static void f_slot_vec_push(/s/v->len++/v->len/'
+bad_runtime initread '/^static void f_slot_vec_push(/p'
+bad_runtime initread '/^static m_bool f_slot_vec_try_reserve(/,/return 1;}/s/needed\*sizeof(\*p)/needed/'
+bad_runtime initread '/^static m_bool f_slot_vec_try_reserve(/,/return 1;}/s/if(!p)return 0;/if(!p)return 1;/'
+bad_runtime initread '/^static m_bool f_slot_vec_try_reserve(/,/return 1;}/s/needed<=v->cap/needed<v->cap/'
+bad_runtime initread '/^m_opt_unit f_[0-9]*_initialize(.*) {$/,/^for(m_usize v_i=/s/2097169ULL/2097168ULL/'
+bad_runtime initread '/^m_opt_unit f_[0-9]*_initialize(.*) {$/,/^for(m_usize v_i=/s/ = 8ULL;/ = 9ULL;/'
+bad_runtime initread '/^m_opt_unit f_[0-9]*_initialize(.*) {$/,/^m_opt_usize f_[0-9]*_fresh(.*) {$/ { /^f_slot_vec_push(/,/^for(m_usize v_i=/s/ = 8ULL;/ = 9ULL;/; }'
+bad_runtime initread '/^m_opt_unit f_[0-9]*_initialize(.*) {$/,/^m_opt_usize f_[0-9]*_fresh(.*) {$/s/field_buckets/field_data/'
+bad_runtime initread '/^m_opt_unit f_[0-9]*_initialize(.*) {$/,/^m_opt_usize f_[0-9]*_fresh(.*) {$/s/\.some=1/.some=0/'
+bad_runtime initread '/^m_opt_unit f_[0-9]*_initialize(.*) {$/,/^m_opt_usize f_[0-9]*_fresh(.*) {$/s/if (!/if (/'
+bad_runtime initread '/^m_opt_unit f_[0-9]*_initialize(.*) {$/,/^m_opt_usize f_[0-9]*_fresh(.*) {$/s/^f_slot_vec_push(\([^,]*\),.*/f_slot_vec_push(\1,1);/'
+bad_runtime initread '/^m_opt_unit f_[0-9]*_initialize(.*);$/p'
+bad_runtime initread '/^m_opt_unit f_[0-9]*_initialize(.*);$/d'
+bad_runtime initread '/^m_opt_unit f_[0-9]*_initialize(.*) {$/s/m_record_[0-9]*/m_record_0/'
+bad_runtime initread '/^m_u8 f_[0-9]*_run(.*) {$/,/^m_u8 f_main(void) {$/s/f_[0-9]*_initialize(/f_99_initialize(/'
+bad_runtime initread '/^m_u8 f_[0-9]*_run(.*) {$/,/^m_u8 f_main(void) {$/s/^\(m_slots t[0-9_]* = \){0};/\1{.cap=1};/'
+bad_runtime initread '/^m_u8 f_[0-9]*_run(.*) {$/,/^m_u8 f_main(void) {$/s/field_buckets/field_data/'
+bad_runtime initread '/^m_u8 f_[0-9]*_run(.*) {$/,/^m_u8 f_main(void) {$/s/ = f_\([0-9]*\)_initialize(.*);/ = f_\1_initialize(\&v_a);/'
+bad_runtime initread '/^void f_[0-9]*_closed_and_open(/,$s/f_[0-9]*_initialize(/f_99_initialize(/'
+bad_runtime initread '/^typedef struct { m_bool some; m_u8 value; } m_opt_unit;/s/m_u8 value/m_bool value/'
+bad_runtime initread '/^typedef struct {m_usize \*data; m_usize len,cap;} m_slots;/s/len,cap/cap,len/'
+bad_runtime initread '/^m_slots field_data;$/s/field_data/field_slots/'
+change_runtime telread '/^m_opt_unit f_[0-9]*_telescope(.*) {$/,/\.field_cursor =/s/ = 0ULL;/ = 1ULL;/' IlRead
+change_runtime telread '/^m_opt_unit f_[0-9]*_telescope(.*) {$/,/\.field_used =/ { /\.field_names =/,$s/ = 0ULL;/ = 1ULL;/; }' IlRead
+change_runtime telread '/^m_opt_unit f_[0-9]*_telescope(.*) {$/,/\.field_globals =/ { /\.field_used =/,$s/ = 0ULL;/ = 1ULL;/; }' IlRead
+change_runtime telread '/^m_opt_unit f_[0-9]*_telescope(.*) {$/,/ = f_[0-9]*_parse(/ { / = v_a;$/ { n; s/ = 0ULL;/ = 1ULL;/; }; }' IlRead
+change_runtime telread '/^m_opt_unit f_[0-9]*_telescope(.*) {$/,/ = f_[0-9]*_parse(/ { / = v_a;$/ { n; n; s/ = 0ULL;/ = 1ULL;/; }; }' IlRead
+change_runtime telread '/^m_opt_unit f_[0-9]*_telescope(.*) {$/,/ = v_p.field_used;/s/!=(m_int)/==(m_int)/' IlRead
+change_runtime telread '/^m_opt_unit f_[0-9]*_telescope(.*) {$/,/^m_opt_unit f_[0-9]*_primitives(.*) {$/ { / = v_p.field_used;/,/ = v_ty;/s/ = 0ULL;/ = 1ULL;/; }' IlRead
+change_runtime telread '/^m_opt_unit f_[0-9]*_telescope(.*) {$/,/ = f_[0-9]*_synth(/ { / = v_ty;/,$s/ = 0ULL;/ = 1ULL;/; }' IlRegistered
+change_runtime telread '/^m_opt_unit f_[0-9]*_telescope(.*) {$/,/^m_opt_unit f_[0-9]*_primitives(.*) {$/s/ = 1ULL;/ = 0ULL;/' IlRegistered
+change_runtime telread '/^m_opt_unit f_[0-9]*_telescope(.*) {$/,/^m_opt_unit f_[0-9]*_primitives(.*) {$/ { /field_rules;/,$s/ = v_ty;/ = v_inferred;/; }' IlRegistered
+change_runtime telread '/^m_opt_unit f_[0-9]*_telescope(.*) {$/,/^m_opt_unit f_[0-9]*_primitives(.*) {$/ { /field_rules;/,$s/ = v_ty;/ = v_universe;/; }' IlRegistered
+bad_runtime telread '/^m_opt_unit f_[0-9]*_telescope(.*) {$/,/^m_opt_unit f_[0-9]*_primitives(.*) {$/s/if(!/if(/'
+bad_runtime telread '/^m_opt_unit f_[0-9]*_telescope(.*) {$/,/^m_opt_unit f_[0-9]*_primitives(.*) {$/s/ = v_inferred;/ = v_ty;/'
+bad_runtime telread '/^m_opt_unit f_[0-9]*_telescope(.*) {$/,/^m_opt_unit f_[0-9]*_primitives(.*) {$/s/field_rules/field_data/'
+bad_runtime telread '/^m_opt_unit f_[0-9]*_telescope(.*) {$/,/^m_opt_unit f_[0-9]*_primitives(.*) {$/s/field_cursor/field_limit/'
+bad_runtime telread '/^m_opt_unit f_[0-9]*_telescope(.*) {$/,/^m_opt_unit f_[0-9]*_primitives(.*) {$/s/ = v_p.field_used;/ = v_p.field_globals;/'
+bad_runtime telread '/^m_opt_unit f_[0-9]*_telescope(.*) {$/,/^m_opt_unit f_[0-9]*_primitives(.*) {$/s/\.some=1/.some=0/'
+bad_runtime telread '/^m_opt_unit f_[0-9]*_telescope(.*) {$/,/^m_opt_unit f_[0-9]*_primitives(.*) {$/s/storage_[0-9]*(&v_p,0);/;/'
+bad_runtime telread '/^m_opt_unit f_[0-9]*_telescope(.*) {$/,/^m_opt_unit f_[0-9]*_primitives(.*) {$/s/f_[0-9]*_parse(/f_42_parse(/'
+bad_runtime telread '/^m_opt_unit f_[0-9]*_telescope(.*) {$/,/^m_opt_unit f_[0-9]*_primitives(.*) {$/s/f_[0-9]*_synth(/f_42_synth(/'
+bad_runtime telread '/^m_opt_unit f_[0-9]*_telescope(.*) {$/,/^m_opt_unit f_[0-9]*_primitives(.*) {$/s/f_[0-9]*_sort_of(/f_42_sort_of(/'
+bad_runtime telread '/^m_opt_unit f_[0-9]*_primitives(.*) {$/,/^m_u8 f_[0-9]*_run(.*) {$/s/f_[0-9]*_telescope(/f_42_telescope(/'
+bad_runtime telread '/^m_u8 f_[0-9]*_run(.*) {$/,/^m_u8 f_main(void) {$/s/f_[0-9]*_primitives(/f_42_primitives(/'
+bad_runtime telread '/^m_opt_unit f_[0-9]*_primitives(.*) {$/,/^m_u8 f_[0-9]*_run(.*) {$/s/if(!/if(/'
+bad_runtime telread '/^m_opt_unit f_[0-9]*_primitives(.*) {$/,/^m_u8 f_[0-9]*_run(.*) {$/s/^return t[0-9_]*;/return (m_opt_unit){.some=1};/'
+bad_runtime telread '/^m_opt_unit f_[0-9]*_primitives(.*) {$/,/^m_u8 f_[0-9]*_run(.*) {$/s/(Pi A Type B Type Type)/(Pi A Type B Type Type)\\012/'
+bad_runtime telread '/^m_opt_unit f_[0-9]*_primitives(.*) {$/,/^m_u8 f_[0-9]*_run(.*) {$/s/(Pi A Type B Type Type)/(Pi A Type B Type Type)" "Z/'
+bad_runtime telread '/^m_opt_unit f_[0-9]*_primitives(.*) {$/,/^m_u8 f_[0-9]*_run(.*) {$/s/^m_slice t[0-9_]* = LIT/m_slice t5_5 = LIT/'
+bad_runtime telread '/^m_opt_unit f_[0-9]*_primitives(.*) {$/,/^m_u8 f_[0-9]*_run(.*) {$/ { /^(Pi/!s/return (m_opt_unit ){0}/return (m_opt_unit ){.some=1}/; }'
+bad_runtime telread '/^m_opt_unit f_[0-9]*_primitives(.*);$/d'
+bad_runtime telread '/^m_opt_unit f_[0-9]*_telescope(.*);$/p'
+bad_runtime telread '/^m_opt_usize f_[0-9]*_parse(.*);$/s/v_mode/v_flavor/'
+bad_runtime telread '/^m_opt_usize f_[0-9]*_synth(.*) {$/s/v_depth/v_rank/'
+bad_runtime telread '/^m_opt_usize f_[0-9]*_sort_of(.*) {$/s/v_ty/v_term/'
+bad_runtime telread '/^m_usize field_used;$/s/field_used/field_top/'
+bad_runtime telread '/^#define LIT(s)/s/sizeof(s)-1/sizeof(s)/'
+bad_runtime telread '/^m_opt_unit f_[0-9]*_primitives(.*) {$/,/^m_u8 f_[0-9]*_run(.*) {$/s/^\(m_opt_unit .* = f_[0-9]*_telescope(\)\(t[0-9_]*\),\(t[0-9_]*\));/\1\3,\2);/'
+bad_runtime telread '/^m_opt_unit f_[0-9]*_primitives(.*) {$/,/^m_u8 f_[0-9]*_run(.*) {$/ { / = f_[0-9]*_telescope(/p; }'
+bad_runtime telread '/^m_opt_unit f_[0-9]*_primitives(.*) {$/,/^m_u8 f_[0-9]*_run(.*) {$/ { / = f_[0-9]*_telescope(/d; }'
+bad_runtime telread '/^m_opt_unit f_[0-9]*_telescope(.*) {$/,/^m_opt_unit f_[0-9]*_primitives(.*) {$/s/^\(m_opt_usize .* = f_[0-9]*_parse(.*,\)\(t[0-9_]*\),\(t[0-9_]*\));/\1\3,\2);/'
+bad_runtime telread '/^m_opt_unit f_[0-9]*_telescope(.*) {$/,/^m_opt_unit f_[0-9]*_primitives(.*) {$/s/field_names = t[0-9_]*;/field_names = (m_slots){.cap=1};/'
+# Reproject just the program. Keep the reference lookup parameters
+# fixed, so a changed instruction must fail in the execution proof.
+ops_case() {
+    sed "$1" dependent.c > altered.c
+    if cmp -s dependent.c altered.c; then echo "No change for $1" >&2; exit 1; fi
+    rc=0
+    ./primread ops < altered.c > changed || rc=$?
+    if [ "$2" = reject ]; then
+        test "$rc" = 1 && test ! -s changed || { echo "Expected instruction refusal for $1" >&2; exit 1; }
+        count=$((count+1))
+    else
+        test "$rc" = 0
+        replace_fragment invert-c-code "$1" "$2"
+    fi
+}
+ops_case '/ = word(WORDS(v_a->field_rules),/,/^void f_[0-9]*_skip(.*) {$/ { / = v_out;/,$s/ = 6ULL;/ = 7ULL;/; }' CxTail
+ops_case '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/s/ = 13ULL;/ = 12ULL;/' CxTags
+ops_case '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/ { / = 13ULL;/,$s/ = 0ULL;/ = 1ULL;/; }' CxRule
+ops_case '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/ { / = 13ULL;/,$s/>(m_int)/>=(m_int)/; }' CxRule
+ops_case '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/ { / = 13ULL;/,$s/ = 1ULL;/ = 0ULL;/; }' CxRule
+ops_case '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/^v_a->field_budget = sub(/s/>(m_int)/>=(m_int)/' CxEnter
+ops_case '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/^v_a->field_budget = sub(/s/ = 3ULL;/ = 2ULL;/' CxEnter
+ops_case '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/^v_a->field_budget = sub(/s/ = 1ULL;/ = 0ULL;/' CxEnter
+ops_case '/^static m_u64 sub(/s/a<=max/a<max/' reject
+ops_case '/^static m_u64 sub(/s/b<=a/b<a/' reject
+ops_case '/ = word(WORDS(v_a->field_rules),/,/^void f_[0-9]*_skip(.*) {$/ { / = v_out;/,$ { / = add(/ { n; /^check(.*<v_a->field_data.len);$/d; }; }; }' reject
+ops_case '/ = word(WORDS(v_a->field_rules),/,/^void f_[0-9]*_skip(.*) {$/ { / = v_out;/ { n; /^check(.*<v_a->field_data.len);$/d; }; }' reject
+ops_case '/ = word(WORDS(v_a->field_rules),/,/^void f_[0-9]*_skip(.*) {$/ { /^v_a->field_data.data\[/,$s/){1,/){0,/; }' reject
+ops_case '/ = word(WORDS(v_a->field_rules),/,/^void f_[0-9]*_skip(.*) {$/ { / = v_out;/,$ { / = v_out;/ { N; /\n.* = 3ULL;/s/ = v_out;/ = v_t;/; }; }; }' reject
+# The primitive arm rejoins the function at its result checks and memo store.
+change_runtime primread '/ = word(WORDS(v_a->field_rules),/,/^void f_[0-9]*_skip(.*) {$/ { / = v_out;/,$s/ = 6ULL;/ = 7ULL;/; }' FvTransfer
+bad_runtime primread '/ = word(WORDS(v_a->field_rules),/,/^void f_[0-9]*_skip(.*) {$/ { / = v_out;/,$s/ = 3ULL;/ = 2ULL;/; }'
+bad_runtime primread '/ = word(WORDS(v_a->field_rules),/,/^void f_[0-9]*_skip(.*) {$/ { / = v_out;/,$s/==(m_int)/!=(m_int)/; }'
+bad_runtime primread '/ = word(WORDS(v_a->field_rules),/,/^void f_[0-9]*_skip(.*) {$/ { / = v_out;/,$s/!=(m_int)/==(m_int)/; }'
+bad_runtime primread '/ = word(WORDS(v_a->field_rules),/,/^void f_[0-9]*_skip(.*) {$/ { / = v_out;/,$s/ = v_t;/ = v_out;/; }'
+bad_runtime primread '/ = word(WORDS(v_a->field_rules),/,/^void f_[0-9]*_skip(.*) {$/ { / = v_out;/,$s/ = 6ULL;/ = 06ULL;/; }'
+bad_runtime primread '/ = word(WORDS(v_a->field_rules),/,/^void f_[0-9]*_skip(.*) {$/ { / = v_out;/,$s/ = add(/ = sub(/; }'
+bad_runtime primread '/ = word(WORDS(v_a->field_rules),/,/^void f_[0-9]*_skip(.*) {$/ { / = v_out;/,$s/WORDS(v_a->field_data)/WORDS(v_a->field_rules)/; }'
+bad_runtime primread '/ = word(WORDS(v_a->field_rules),/,/^void f_[0-9]*_skip(.*) {$/ { / = v_out;/,$s/^check(.*<v_a->field_data.len);$//; }'
+bad_runtime primread '/ = word(WORDS(v_a->field_rules),/,/^void f_[0-9]*_skip(.*) {$/ { / = v_out;/,$s/field_data.data\[/field_rules.data[/; }'
+bad_runtime primread '/ = word(WORDS(v_a->field_rules),/,/^void f_[0-9]*_skip(.*) {$/ { / = v_out;/,$s/field_data.data\[t[0-9_]*\]/field_data.data[v_t]/; }'
+bad_runtime primread '/ = word(WORDS(v_a->field_rules),/,/^void f_[0-9]*_skip(.*) {$/ { / = v_out;/,$s/\] = t[0-9_]*;/] = v_t;/; }'
+bad_runtime primread '/ = word(WORDS(v_a->field_rules),/,/^void f_[0-9]*_skip(.*) {$/ { / = v_out;/,$s/){1,t[0-9_]*};/){1,v_t};/; }'
+bad_runtime primread '/ = word(WORDS(v_a->field_rules),/,/^void f_[0-9]*_skip(.*) {$/ { /^v_a->field_data.data\[/ { n; s/ = v_out;/ = v_t;/; }; }'
+bad_runtime primread '/ = word(WORDS(v_a->field_rules),/,/^void f_[0-9]*_skip(.*) {$/ { / = v_out;/,$s/^m_usize \(t[0-9_]*\) = v_t;/v_out = v_y; m_usize \1 = v_t;/; }'
+bad_runtime primread '/ = word(WORDS(v_a->field_rules),/ { n; n; n; s/^/WORDS(v_a->field_data); /; }'
+bad_runtime primread '/ = word(WORDS(v_a->field_rules),/ { n; n; n; s/^/#define unreachable 1 \/\/ /; }'
+bad_runtime primread '1{p;s/.*/#define v_abstraction v_y/;}'
+bad_runtime primread '1{p;s|.*|// '"$(printf '\r')"' int extra;|;}'
+change_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/s/ = 13ULL;/ = 12ULL;/' IlIndex
+change_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/ { / = 13ULL;/,$s/ = 0ULL;/ = 1ULL;/; }' IlIndex
+change_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/ { / = 13ULL;/,$s/>(m_int)/>=(m_int)/; }' IlIndex
+change_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/ { / = 13ULL;/,$s/ = 1ULL;/ = 0ULL;/; }' IlIndex
+# The successful prefix of synth includes the depth and loose-bound
+# checks and the charge against the original arena budget.
+change_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/^v_a->field_budget = sub(/s/>(m_int)/>=(m_int)/' FgCharged
+change_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/^v_a->field_budget = sub(/s/ = 3ULL;/ = 2ULL;/' FgClosed
+change_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/^v_a->field_budget = sub(/s/ = 1ULL;/ = 0ULL;/' FgCharged
+bad_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/^v_a->field_budget = sub(/s/>(m_int)/<(m_int)/'
+bad_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/^v_a->field_budget = sub(/s/ = 3ULL;/ = 03ULL;/'
+bad_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/^v_a->field_budget = sub(/s/ = 1ULL;/ = 16ULL;/'
+bad_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/^v_a->field_budget = sub(/s/==(m_int)/!=(m_int)/'
+bad_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/^v_a->field_budget = sub(/s/!=(m_int)/==(m_int)/'
+bad_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/s/2048ULL/2049ULL/'
+bad_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/s/ = 6ULL;/ = 7ULL;/'
+# Change the test and reload independently, including the result of the early return.
+bad_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/ { /^v_a->field_budget = sub(/,/!=(m_int)/s/ = 6ULL;/ = 5ULL;/; }'
+bad_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/ { /^v_a->field_budget = sub(/,/!=(m_int)/s/!=(m_int)/==(m_int)/; }'
+bad_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/ { /^v_a->field_budget = sub(/,$ { /!=(m_int)/,/){1,/s/ = 6ULL;/ = 7ULL;/; }; }'
+bad_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/ { /^v_a->field_budget = sub(/,$ { /!=(m_int)/,/){1,/s/WORDS(v_a->field_data)/WORDS(v_a->field_rules)/; }; }'
+bad_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/ { /^v_a->field_budget = sub(/,/){1,/s/){1,t[0-9_]*};/){1,v_t};/; }'
+bad_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/s/^v_a->field_budget = sub(/v_a->field_budget = add(/'
+bad_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/s/ = 128ULL;/ = 129ULL;/'
+bad_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/s/ = 12ULL;/ = 13ULL;/'
+bad_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/s/f_[0-9]*_first(/f_0_first(/'
+bad_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/s/f_[0-9]*_first(/f_1000_second(/'
+bad_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/s/f_[0-9]*_node(/f_0_node(/'
+bad_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/s/field_rules.len/field_data.len/'
+bad_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/s/WORDS(v_a->field_rules)/WORDS(v_a->field_data)/'
+bad_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/ { / = 13ULL;/,$s/ = sub(/ = add(/; }'
+bad_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/ { / = 13ULL;/,$s/ = v_x;/ = v_y;/; }'
+bad_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/ { / = 13ULL;/,$s/if (!/if (/; }'
+bad_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/,/ = word(WORDS(v_a->field_rules),/ { / = 13ULL;/,$s/(m_opt_usize ){0}/(m_opt_usize ){1,0}/; }'
+bad_runtime primread '/ = word(WORDS(v_a->field_rules),/ { n; s/^v_out = t[0-9_]*;/v_out = v_y;/; }'
+bad_runtime primread '/^m_usize f_[0-9]*_tag(.*) {$/,/^}/s/field_data/field_rules/'
+bad_runtime primread '/^m_usize f_[0-9]*_first(.*) {$/,/^}/s/ = 1ULL;/ = 2ULL;/'
+bad_runtime primread '/^m_usize f_[0-9]*_second(.*) {$/,/^}/s/ = 2ULL;/ = 1ULL;/'
+bad_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*) {$/s/^/\/\//'
+bad_runtime primread '/^m_opt_usize f_[0-9]*_synth(.*);$/p'
+bad_runtime primread '/^static m_u64 add(/s/b<=max/b<max/'
+bad_runtime primread '/^static m_u64 add(/s/a<=max-b/a<=max/'
+bad_runtime primread '/^static m_u64 add(/s/return a+b/return a-b/'
+bad_runtime primread '/^static m_u64 word(/s/check(i<s.len)/check(i<=s.len)/'
+bad_runtime primread '/^static m_u64 sub(/s/return a-b/return b-a/'
+bad_runtime primread '/^static m_u64 word(/s/data\[i\]/data[0]/'
+bad_runtime primread '/^#define WORDS(s)/s/.len/.cap/'
+bad_runtime primread '/^m_opt_unit f_[0-9]*_telescope(.*) {$/,/^m_opt_unit f_[0-9]*_primitives(.*) {$/s/f_[0-9]*_synth(/f_0_synth(/'
+# A well-formed changed literal still projects. It must disagree with
+# the independently extracted source rows at exactly this position.
+sed '/^m_opt_unit f_[0-9]*_primitives(.*) {$/,/^m_u8 f_[0-9]*_run(.*) {$/s/(Pi A Type B Type Type)/(Pi A Type B Type Prop)/' dependent.c > altered.c
+./telread rows < altered.c > changed
+if cmp -s changed source.rows; then echo 'Changed primitive escaped comparison' >&2; exit 1; fi
+sed '7s/B Type Type/B Type Prop/' source.rows > expected.rows
+cmp expected.rows changed
+count=$((count+1))
+# The unused binder can be renamed without changing the de Bruijn tree.
+# The independent rendering must still detect the changed spelling.
+sed 's/(Pi A Type B Type Type)/(Pi A Type C Type Type)/' "$src/../kernel.mkt" > altered.mkt
+./telescopes syntax < altered.mkt > same-tree
+cmp same-tree telescopes-kt.def
+./telescopes text < altered.mkt > changed
+replace_fragment loader-batch renamed-binder IbInspect
 change_source() {
     sed "$2" "$src/../$1.mkt" > altered.mkt
     ./reflect < altered.mkt > reflected
@@ -409,10 +1470,10 @@ change_reader() {
     reader=$1 part=$2 source_file=$3
     sed "$4" "$src/../$source_file.mkt" > altered.mkt
     case "$part/$source_file" in
-        framing/kernel|spelling/kernel|scope/kernel|atoms/kernel|construct/kernel|numerals/kernel)
+        framing/kernel|spelling/kernel|scope/kernel|atoms/kernel|construct/kernel|numerals/kernel|name-ops/kernel|name-seek/kernel)
             "./$reader" < altered.mkt > changed
             "./$reader" < "$src/../joint.mkt" >> changed ;;
-        framing/joint|spelling/joint|scope/joint|atoms/joint|construct/joint|numerals/joint)
+        framing/joint|spelling/joint|scope/joint|atoms/joint|construct/joint|numerals/joint|name-ops/joint|name-seek/joint)
             "./$reader" < "$src/../kernel.mkt" > changed
             "./$reader" < altered.mkt >> changed ;;
         parse/joint) ./parseread joint < altered.mkt > changed ;;
@@ -482,6 +1543,27 @@ change_reader appendread append joint 's/if p.cursor == stop/if p.cursor != stop
 change_reader appendread append joint 's/stops\[2\] = buf.len()/stops[2] = 0/' JaProject
 change_reader appendread append joint 's/for k in 0usize\.\.3/for k in 1usize..3/' JaProject
 change_reader appendread append joint 's/globals: 0/globals: 1/' JaInit
+change_reader nameread name-ops kernel '/^fn add_name(/,/^}/s/let i = 4\*p.used/let i = 3*p.used/' NwSmallLayout
+change_reader nameread name-ops joint '/^fn add_name(/,/^}/s/p.names,3)/p.names,4)/' NwJointLayout
+change_reader nameread name-ops kernel '/^fn add_name(/,/^}/s/if theorem { 1usize/if theorem { 0usize/' NwSmallStep
+change_reader nameread name-ops kernel '/^fn add_name(/,/^}/s/p.names\[i+3\] = flag/p.names[i+2] = flag/' NwSmallStep
+change_reader nameread name-ops joint '/^fn add_name(/,/^}/s/p.names,start);/p.names,end);/' NwJointStep
+change_reader nameread name-ops joint '/^fn add_name(/,/^}/s/p.used += 1;/p.used += 0;/' NwJointStep
+change_reader nameread name-ops joint '/^fn add_name(/,/^}/s/if i ==/if i !=/' NwJointStep
+change_reader nameread name-ops kernel '/^fn add_name(/,/^}/s/>= 200000/>= 300000/' NwSmallLimit
+change_reader nameread name-ops joint '/^fn add_name(/,/^}/s/>= 200000/> 200000/' NwJointLimit
+change_reader seekread name-seek kernel '/^fn lookup(/,/^}/s/return i;/return p.used;/' NsSmallResult
+change_reader seekread name-seek joint '/^fn lookup(/,/^}/s/^    p.used$/    i/' NsJointResult
+change_reader seekread name-seek kernel 's/let end = p.names\[4\*i+1\];/let end = p.names[4*i];/' NsSmallResult
+change_reader seekread name-seek joint 's/let start = p.names\[3\*i\];/let start = p.names[3*i+1];/' NsJointResult
+change_reader seekread name-seek kernel 's/p.used-1-i/p.used-i/' NsSmallLocalRead
+change_reader seekread name-seek joint 's/p.used-1-i/p.used-i/' NsJointLocalRead
+change_reader seekread name-seek kernel 's/p.names\[4\*i+2\]/p.names[4*i+3]/' NsSmallGlobalRead
+change_reader seekread name-seek joint 's/p.names\[3\*i+2\]/p.names[3*i+1]/' NsJointGlobalRead
+change_reader seekread name-seek kernel 's/p.names\[4\*id+3\]/p.names[4*id+2]/' NsSmallCheckRead
+change_reader seekread name-seek kernel 's/p.names\[4\*id+2\]/p.names[4*id+3]/' NsSmallCheckRead
+change_reader seekread name-seek kernel 's/p.names\[4\*id+3\] != 1/p.names[4*id+3] != 0/' NsSmallCheckRead
+change_reader seekread name-seek joint 's/p.names\[3\*id+2\]/p.names[3*id+1]/' NsJointCheckRead
 change_reader frameread framing kernel 's/stops\[markers\] = i;/stops[markers] = markers;/' BfSmallExact
 change_reader frameread framing joint 's/stops\[n\] = buf.len();/stops[n] = n;/' BfJointExact
 change_reader frameread framing kernel 's/if s\[i\] == 0 {/if s[i] == 1 {/' BfSmallExact
@@ -582,6 +1664,15 @@ bad_source limitread 's/if id > 2000000/if id > 3000000/' graph
 bad_source entryread 's/os_arg(2,/os_arg(3,/'
 bad_source entryread 's/None => { break; }/None => { return 0; }/'
 bad_source appendread 's/for k in 0usize\.\.3/for k in 0usize..4/' joint
+bad_source nameread '/^fn add_name(/,/^}/s/p.names\[i+1\] = end;/p.names[i+1] = unknown;/' kernel
+bad_source nameread '/^fn add_name(/,/^}/s/Some(())/None/' joint
+bad_source nameread '/^fn add_name(/,/^}/s/vec_push(\&mut p.names,flag);//' kernel
+bad_source nameread '/^fn add_name(/,/^}/s/p.names\[i+2\] = t;//' joint
+bad_source nameread '/^fn add_name(/,/^}/s/if !vec_try_reserve/if vec_try_reserve/' joint
+bad_source nameread '/^fn add_name(/,/^}/s/>= 200000/>= 200001/' kernel
+bad_source seekread '/^fn lookup(/,/^}/s/i -= 1;/i -= 2;/' kernel
+bad_source seekread 's/if i < p.globals/if i <= p.globals/' joint
+bad_source seekread 's/if (id != p.used)/if (id == p.used)/' joint
 bad_source pathread 's/s\[at\] == 58/s[at] == 59/' joint
 bad_source pathread 's/id = a.link;/id = a.parent;/' graph
 bad_source atomread 's/p.used-1-i/p.used-2-i/'

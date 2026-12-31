@@ -1,0 +1,57 @@
+; need is the requested total length in words. The reallocation
+; copies the initialized prefix of length n even when need is larger.
+(def EzGrow (-> RwAddr BiI BiI BiI BiI IlReady Prop)
+  (fn A RwAddr n BiI need BiI cap BiI max BiI K IlReady
+    (Pi p Prop (-> (Pi twice BiI
+      (-> (PdPlus cap cap twice)
+          (HvPick need twice max (IlRealloc A n cap K)) p)) p))))
+(def EzReserve (-> RwAddr BiI BiI BiI BiI IlReady Prop)
+  (fn A RwAddr n BiI need BiI cap BiI max BiI K IlReady
+    (And (BiLe need max)
+      (Or (And (BiLe need cap) (K A cap))
+          (And (BiLt cap need) (EzGrow A n need cap max K))))))
+; Reserving one additional word recovers the original push guard.
+(thm EzOneWord
+  (Pi A RwAddr n BiI cap BiI max BiI K IlReady
+    (Iff (EzReserve A n (BiS n) cap max K) (IlReserve A n cap max K)))
+  (fn A RwAddr n BiI cap BiI max BiI K IlReady
+    (let single (IlReserve A n cap max K)
+    (let same (fn yes single yes)
+      (pair (-> single single) (-> single single) same same)))))
+(thm EzReserved
+  (Pi A RwAddr n BiI need BiI cap BiI max BiI K IlReady
+    (-> (BiLe n need) (HvValid n cap max) (EzReserve A n need cap max K)
+      (Pi p Prop (-> (Pi moved RwAddr size BiI
+        (-> (HvValid need size max)
+            (Pi j BiI (-> (BiLt j n) (McWordEq (A j) (moved j))))
+            (K moved size) p)) p))))
+  (fn A RwAddr n BiI need BiI cap BiI max BiI K IlReady
+      extend (BiLe n need) valid (HvValid n cap max) reserve (EzReserve A n need cap max K)
+      p Prop use (Pi moved RwAddr size BiI
+        (-> (HvValid need size max)
+            (Pi j BiI (-> (BiLt j n) (McWordEq (A j) (moved j))))
+            (K moved size) p))
+    (let reuse (And (BiLe need cap) (K A cap))
+    (let grow (And (BiLt cap need) (EzGrow A n need cap max K))
+    (let old (left (BiLe n cap) (BiLe cap max) valid)
+    (let limit (right (BiLe n cap) (BiLe cap max) valid)
+      (reserve p (fn fits (BiLe need max) choice (Or reuse grow)
+        (choice p
+          (fn same reuse
+            (same p (fn enough (BiLe need cap) ready (K A cap)
+              (use A cap (pair (BiLe need cap) (BiLe cap max) enough limit)
+                (fn j BiI lt (BiLt j n) (RwId (A j))) ready))))
+          (fn change grow
+            (right (BiLt cap need) (EzGrow A n need cap max K) change p
+              (fn twice BiI double (PdPlus cap cap twice)
+                  pick (HvPick need twice max (IlRealloc A n cap K))
+                (HvChoice need twice max (IlRealloc A n cap K) fits pick p
+                  (fn size BiI bound (HvValid need size max) ok (IlRealloc A n cap K size)
+                    (let kept (BiTrans n need size extend
+                          (left (BiLe need size) (BiLe size max) bound))
+                      (ok p (fn moved RwAddr copy (IlCopy A n cap moved size) ready (K moved size)
+                        (use moved size bound
+                          (fn j BiI lt (BiLt j n)
+                            (copy j lt (BiTrans (BiS j) n cap lt old)
+                                       (BiTrans (BiS j) n size lt kept)))
+                          ready))))))))))))))))))

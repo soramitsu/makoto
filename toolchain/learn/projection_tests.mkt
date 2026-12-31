@@ -1,6 +1,8 @@
 // Exercise projection scheduling through the same observation interface as
 // the learner. The fixtures have independent costs, centers and rounded steps.
-use history::gap;
+use probe_cost::radius;
+
+fn gap(a: u128, b: u128) -> u128 { if a < b { b-a } else { a-b } }
 
 // A controlled record count and total gain in each 64-call window.
 // Check all 545 coordinates in every joint probe after the switch.
@@ -70,7 +72,12 @@ fn delayed_record_windows() uses alloc {
 enum Fixture {
     Contrast, Walk, Flat, Rounded, Productive, Reopen, Inconclusive,
     PreviewWins, PreviewLoses, DeclineWins, DeclineLoses, Steady,
-    Reversal, Tied, Improved, Mixed, Rising, RisingPreview,
+    Reversal, Tied, Improved, Mixed, Rising, RisingPreview, Interrupted,
+    Stalled, Progress, BelowStart,
+}
+
+fn strong(kind: Fixture) -> bool {
+    kind == Fixture::Stalled || kind == Fixture::Progress || kind == Fixture::BelowStart
 }
 
 fn span(kind: Fixture, j: usize) -> u128 {
@@ -85,39 +92,14 @@ fn span(kind: Fixture, j: usize) -> u128 {
     if kind == Fixture::Flat || kind == Fixture::Productive { return 1u128 << 40; }
     if kind == Fixture::Rounded { return 12; }
     if kind == Fixture::PreviewWins || kind == Fixture::PreviewLoses { return u128::MAX; }
+    if strong(kind) { return 1u128 << 48; }
     if j % 2 == 1 { return 0; }
-    if kind == Fixture::Contrast || kind == Fixture::Walk { return u128::MAX; }
+    if kind == Fixture::Contrast || kind == Fixture::Walk || kind == Fixture::Interrupted { return u128::MAX; }
     if kind == Fixture::DeclineWins || kind == Fixture::DeclineLoses || kind == Fixture::Steady {
         if j % 6 == 0 { return u128::MAX; }
         return 1u128 << 51;
     }
     1u128 << 48
-}
-
-// 3.5% of the full span, rounded once to binary64 then to an integer.
-fn radius() -> u128 { 1261007895663739u128 << 73 }
-
-fn contrast(kind: Fixture, x: &[u128]) -> u128 {
-    let base = u128::MAX - 1000;
-    let center = 1u128 << 127;
-    let mut moved = 0usize;
-    let mut endpoint = 0u128;
-    for i in 0usize..320 {
-        let v = x[2*i];
-        if v != center { moved += 1; }
-        if v == 1 || v == u128::MAX { endpoint = v; }
-    }
-    if moved == 0 { return base; }
-    if moved == 1 && endpoint != 0 {
-        return if endpoint == 1 { base+10 } else { base+20 };
-    }
-    if moved == 320 && gap(x[0], center) == radius() {
-        return if x[0] > center { base+2 } else { base+3 };
-    }
-    if kind == Fixture::Contrast && moved > 8 && x[0] > center && x[0] != u128::MAX {
-        return base-1;
-    }
-    base+1
 }
 
 fn rough(kind: Fixture, x: &[u128], call: usize) -> u128 {
@@ -148,6 +130,16 @@ fn rough(kind: Fixture, x: &[u128], call: usize) -> u128 {
 }
 
 fn cost(kind: Fixture, call: usize, x: &[u128], third: u128, rising: bool) -> u128 {
+    if strong(kind) {
+        if call == 1 { return 1000; }
+        if call <= 11 { return 1010; }
+        if call == 12 { return 910; }
+        if call == 20 { return 900; }
+        if call == 33 { return if kind == Fixture::Progress { 899u128 } else { 900u128 }; }
+        if call == 64 { return if kind == Fixture::BelowStart { 999u128 } else { 1000u128 }; }
+        return 930;
+    }
+    if kind == Fixture::Interrupted { return probe_cost::contrast(true, &x); }
     if kind == Fixture::Rising || kind == Fixture::RisingPreview {
         let preview = kind == Fixture::RisingPreview;
         let second = if preview { 97usize } else { 98usize };
@@ -162,7 +154,9 @@ fn cost(kind: Fixture, call: usize, x: &[u128], third: u128, rising: bool) -> u1
         if call == second+17 { return third; }
         return 1001 + ((call % 17) as u128);
     }
-    if kind == Fixture::Contrast || kind == Fixture::Walk { return contrast(kind, &x); }
+    if kind == Fixture::Contrast || kind == Fixture::Walk {
+        return probe_cost::contrast(kind == Fixture::Contrast, &x);
+    }
     if kind == Fixture::Flat || kind == Fixture::Rounded || kind == Fixture::Productive {
         return rough(kind, &x, call);
     }
@@ -216,7 +210,7 @@ fn cost(kind: Fixture, call: usize, x: &[u128], third: u128, rising: bool) -> u1
 }
 
 fn series(kind: Fixture, width: usize, budget: usize, minimum: u128, third: u128,
-          rising: bool) -> Vec<u64> uses alloc {
+          rising: bool, target: Option<u128>) -> Vec<u64> uses alloc {
     let mut spans: Vec<u128> = vec_new();
     let mut points: Vec<u128> = vec_new();
     let mut costs: Vec<u128> = vec_new();
@@ -234,6 +228,11 @@ fn series(kind: Fixture, width: usize, budget: usize, minimum: u128, third: u128
     for row in 0usize..budget {
         assert minimize::next(&mut m, &spans, &points, &costs, &mut out);
         assert m.best == best;
+        if kind == Fixture::Interrupted && row == 74 {
+            // A failure at call 75 publishes neither the point nor its cost.
+            assert !minimize::next(&mut m, &spans, &points, &costs, &mut out);
+            break;
+        }
         for j in 0usize..width {
             let x = point::get(&out, j);
             assert x <= spans[j];
@@ -252,19 +251,35 @@ fn series(kind: Fixture, width: usize, budget: usize, minimum: u128, third: u128
         if row > 0 && value < costs[best] { best = row; }
         vec_push(&mut costs, value);
         for i in 0usize..2*width { vec_push(&mut log, out[i]); }
+        let stop = minimize::stop(value, row+1, budget, target);
+        if stop == 1 { assert target == Some(value); break; }
+        assert stop == (if row+1 == budget { 3usize } else { 0usize });
     }
-    assert costs[best] == minimum;
-    if kind == Fixture::Contrast && budget == 74 {
-        // An objective that fails at call 75 publishes no observation.
-        // Refuse another proposal until the missing row has been supplied.
-        assert minimize::next(&mut m, &spans, &points, &costs, &mut out);
-        assert !minimize::next(&mut m, &spans, &points, &costs, &mut out);
+    assert costs[best] == minimum && schedule::winner(&costs) == best;
+    if target != None { assert best+1 == costs.len() && costs.len() < budget; }
+    if kind == Fixture::Interrupted { assert points.len() == 74*width && costs.len() == 74; }
+    if kind == Fixture::Walk { assert best == 0 && costs[80] > costs[best]; }
+    if kind == Fixture::Flat || kind == Fixture::Rounded {
+        assert best == 0;
+        for j in 0usize..width { assert points[j] == spans[j]/2; }
     }
+    if kind == Fixture::Reopen { assert best == 73; }
+    if kind == Fixture::Inconclusive { assert best == 72; }
+    if kind == Fixture::PreviewWins { assert best == 127; }
+    if kind == Fixture::PreviewLoses { assert best == 13; }
+    if kind == Fixture::DeclineWins && budget >= 506 { assert best == 505; }
+    if kind == Fixture::DeclineLoses { assert best == 126; }
     log
 }
 
 fn run(kind: Fixture, width: usize, budget: usize, minimum: u128) -> Vec<u64> uses alloc {
-    series(kind, width, budget, minimum, 0, false)
+    series(kind, width, budget, minimum, 0, false, None)
+}
+
+fn until(kind: Fixture, width: usize, budget: usize, target: u128, calls: usize) -> Vec<u64> uses alloc {
+    let rows = series(kind, width, budget, target, 0, false, Some(target));
+    assert rows.len() == calls*width*2;
+    rows
 }
 
 fn prefix(short: &[u64], long: &[u64]) {
@@ -289,10 +304,10 @@ fn balanced(log: &[u64], first: usize, j: usize, center: u128, step: u128) {
 #[test]
 fn full_width_contrasts_and_losing_centers() uses alloc {
     let base = u128::MAX-1000;
-    let full = run(Fixture::Contrast, 640, 81, base-1);
+    let full = until(Fixture::Contrast, 640, 100, base-1, 81);
     let short = run(Fixture::Contrast, 640, 72, base);
     prefix(&short, &full);
-    let interrupted = run(Fixture::Contrast, 640, 74, base);
+    let interrupted = run(Fixture::Interrupted, 640, 100, base);
     prefix(&interrupted, &full);
     let walk = run(Fixture::Walk, 640, 97, base);
     prefix(&full, &walk);
@@ -346,7 +361,7 @@ fn a_provisional_winner_does_not_bias_the_complete_fit() uses alloc {
     let low = run(Fixture::PreviewWins, 320, 150, 1);
     let high = run(Fixture::PreviewLoses, 320, 150, u128::MAX-1002);
     prefix(&low, &high);
-    let short = run(Fixture::PreviewWins, 320, 128, 1);
+    let short = until(Fixture::PreviewWins, 320, 150, 1, 128);
     prefix(&short, &low);
     // Thirteen probes before the extra measurement and three after it
     // make a single balanced batch around the last measured center.
@@ -367,7 +382,7 @@ fn declining_probes_exchange_one_center_for_a_measured_midpoint() uses alloc {
     prefix(&low, &high);
     let early = run(Fixture::DeclineWins, 640, 128, u128::MAX-350);
     prefix(&early, &low);
-    let short = run(Fixture::DeclineWins, 640, 506, 1);
+    let short = until(Fixture::DeclineWins, 640, 530, 1, 506);
     prefix(&short, &low);
     let control = run(Fixture::Steady, 640, 97, u128::MAX-300);
     let mut changed = false;
@@ -425,6 +440,31 @@ fn mixed_spans_take_exact_downhill_steps() uses alloc {
 }
 
 #[test]
+fn strong_initial_step_requires_a_stall_before_midpoint_recovery() uses alloc {
+    // The first joint step gains nine times the largest probe response.
+    // A record in the second half or even a one-unit gain on every recent
+    // call keeps the normal schedule. So does the smaller box.
+    for trial in 0usize..4 {
+        let width = if trial == 3 { 512usize } else { 640usize };
+        let kind = if trial == 1 { Fixture::Progress } else if trial == 2 {
+            Fixture::BelowStart
+        } else { Fixture::Stalled };
+        let minimum = if trial == 1 { 899u128 } else { 900u128 };
+        let rows = run(kind, width, 80, minimum);
+        let mut switched = true;
+        // 4.5% of 2^48, rounded to the nearest integer.
+        for row in 64usize..80 {
+            for j in 0usize..width {
+                if gap(at(&rows, width, row, j), 1u128 << 47) != 12666373951980 {
+                    switched = false;
+                }
+            }
+        }
+        assert switched == (trial == 0);
+    }
+}
+
+#[test]
 fn rising_probe_wins_and_a_reversal_regroup_only_after_review() uses alloc {
     let thirds = [997usize, 986, 987, 992, 993, 997, 997];
     for preview in 0usize..2 {
@@ -434,8 +474,8 @@ fn rising_probe_wins_and_a_reversal_regroup_only_after_review() uses alloc {
             let rising = trial != 5;
             let third = thirds[trial] as u128;
             let low = if rising { 985u128 } else { 986u128 };
-            let rows = series(kind, width, 284, low, third, rising);
-            let short = series(kind, width, 268, low, third, rising);
+            let rows = series(kind, width, 284, low, third, rising, None);
+            let short = series(kind, width, 268, low, third, rising, None);
             prefix(&short, &rows);
             // With and without the preview the twelfth batch ends at 268.
             // The regroup needs a loss of over half the gain. 992 retains
@@ -455,5 +495,48 @@ fn rising_probe_wins_and_a_reversal_regroup_only_after_review() uses alloc {
                 }
             }
         }
+    }
+}
+
+// Repeat the original collision sequences in addition to the scrambled
+// high words in history::different_keys_same_bucket. The missing point is
+// the immediate successor of the last inserted point in each sequence.
+fn collision(x: &mut [u64], n: usize) {
+    let h = n as u128;
+    if x.len() == 2 {
+        // h <= 257, so rotating the high word left by 23 drops no bits.
+        point::set(&mut x, 0, (h << 64) | (h << 23));
+        assert history::bucket(history::weighted(&x), 1024) == 0;
+    } else {
+        let y = 988+h;
+        point::set(&mut x, 0, 987u128 -% (3*y));
+        point::set(&mut x, 1, y);
+        assert history::weighted(&x) == 987 && history::bucket(987, 1024) == 1023;
+    }
+}
+
+#[test]
+fn colliding_keys_keep_the_original_rows_after_growth() uses alloc {
+    for d in 1usize..3 {
+        let mut rows: Vec<u128> = vec_new();
+        let mut slots: Vec<usize> = vec_new();
+        let mut words = [0u64;4];
+        assert vec_try_reserve(&mut rows, 257*d);
+        for i in 0usize..257 {
+            collision(&mut words[0..2*d], i);
+            assert !history::contains(&rows, &slots, &words[0..2*d]);
+            assert history::insert(&rows, &mut slots, &words[0..2*d]);
+            for j in 0usize..d { vec_push(&mut rows, point::get(&words, j)); }
+            if d == 2 { assert !history::insert(&rows, &mut slots, &words[0..2*d]); }
+        }
+        assert slots.len() == 1024;
+        for i in 0usize..257 {
+            let row = if d == 2 { 256-i } else { i };
+            collision(&mut words[0..2*d], row);
+            assert history::contains(&rows, &slots, &words[0..2*d]);
+            assert !history::insert(&rows, &mut slots, &words[0..2*d]);
+        }
+        collision(&mut words[0..2*d], 257);
+        assert !history::contains(&rows, &slots, &words[0..2*d]);
     }
 }

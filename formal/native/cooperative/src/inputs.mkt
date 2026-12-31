@@ -4,7 +4,6 @@ use std::byte_writer::put;
 use std::byte_writer::finish;
 use std::bytes::equal;
 use std::bytes::ends_with;
-use std::bytes::starts_with;
 use std::bytes::concat;
 use std::bytes::copy;
 use std::directory::names;
@@ -101,55 +100,24 @@ fn observer(root: &[u8], assets: &[u8], stage: &[u8]) -> Option<Vec<u8>> uses al
     }
     let probe = load(&s1,b"cooperative_probe.rs")?;
     bind(&mut out,b"cooperative_probe.rs",&probe)?;
-    if stage.len() > 0 {
-        save(&stage,b"rust/crates/makoto-interp/src/sched/cooperative_probe.rs",&probe)?;
-    }
     seal(&out,b"d7c038288485eb020402863c8100fe04b317773266ec7bc9da6591392ac090a7")
-}
-
-fn hook(assets: &[u8], name: &[u8], data: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
-    let pin = if equal(&name,b"sched.rs") {
-        b"20f1f6e3ce7f44f45cc9d3e05a773f346040de10c2712c54f45b0490590fca82"
-    } else if equal(&name,b"builtins.rs") {
-        b"0f08243c92488382e1803207054dc5315cfd1c6b632f35f4cbdf02676f1694ea"
-    } else if equal(&name,b"tests_02.rs") {
-        b"1dfb71355ccf9d7e5384764a4dc6264f2b2fe1f81127a2d86b1e18a4e3362a23"
-    } else { return copy(&data); };
-    let file = concat(&name,b".in")?;
-    let extra = load(&assets,&file)?;
-    let digest = hex(&extra);
-    if !equal(&digest,&pin) { return None; }
-    concat(&data,&extra)
 }
 
 struct Inputs {
     root: Vec<u8>,
-    stage: Vec<u8>,
-    assets: Vec<u8>,
     repair: Vec<u8>,
     manifest: Vec<u8>,
 }
 
 fn record(ctx: &mut Inputs, name: &[u8], bytes: &[u8]) -> Option<()> uses alloc,fs {
     bind(&mut ctx.manifest,&name,&bytes)?;
-    let mut data = copy(&bytes)?;
     if ctx.repair.len() > 0 {
         let changed = load(&ctx.repair,&name)?;
         if equal(&name,b"crates/makoto-interp/src/exec.rs") {
             let sum = hex(&changed);
             if !equal(&sum,b"e6aec21976ab4f86d6f1aa51eb85985c2856815228e45d50148e5a596e0193a5")
                 || equal(&bytes,&changed) { return None; }
-            data = changed;
         } else if !equal(&bytes,&changed) { return None; }
-    }
-    if ctx.stage.len() > 0 {
-        let prefix = b"crates/makoto-interp/src/";
-        if starts_with(&name,&prefix) && prefix.len() <= name.len() {
-            let modified = hook(&ctx.assets,&name[prefix.len()..name.len()],&data)?;
-            data = modified;
-        }
-        let dest = concat(b"rust/",&name)?;
-        save(&ctx.stage,&dest,&data)?;
     }
     Some(())
 }
@@ -210,8 +178,7 @@ pub fn prepare(root: &[u8], assets: &[u8], snapshot: &[u8], stage: &[u8], repair
     let sum = hex(&frozen);
     if !equal(&sum,b"784e819fe5036ad47b975a1aed677b380a0d5be52f16344537117e9f40f6bc69") { return None; }
     let sources = observer(&root,&assets,&stage)?;
-    let mut ctx = Inputs { root:copy(&root)?, stage:copy(&stage)?, assets:copy(&assets)?,
-                           repair:copy(&repair)?, manifest:vec_new() };
+    let mut ctx = Inputs { root:copy(&root)?, repair:copy(&repair)?, manifest:vec_new() };
     cargo(&mut ctx)?;
     // Only parse paths after authenticating the exact interpreter bytes.
     let mut pos = 1usize;

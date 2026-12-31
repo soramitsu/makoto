@@ -29,11 +29,28 @@ case $mode in
             cp "$scale/regions/previous.mkt" "$tmp/regions.mkt"
         fi
         if [ "$mode" = example-tests ]; then flags='-O2 -DMAKOTO_TEST'; fi ;;
-    tests)
+    tests|recovery-tests)
         flags='-O2 -DMAKOTO_TEST'
-        # Keep the fixture enum declarations within the seed's offset range.
-        modules="region_tests projection_tests $modules pool"
-        for name in pool region_tests projection_tests; do cp "$learn/$name.mkt" "$tmp/"; done
+        if [ "$mode" = tests ]; then
+            # Keep the fixture enum declarations within the seed's offset range.
+            fixtures='pool region_tests projection_tests probe_cost'
+            modules="region_tests projection_tests $modules pool probe_cost"
+        else
+            fixtures='probe_log sweep_cost sweep_tests recovery_tests sparse_tests window_tests review_tests'
+            cat "$learn/probe_mode.mkt" >> "$tmp/minimize.mkt"
+            modules="$modules $fixtures"
+        fi
+        for name in $fixtures; do cp "$learn/$name.mkt" "$tmp/"; done
+        for name in $modules; do echo "mod $name;"; done > "$tmp/main.mkt"
+        echo 'fn main() {}' >> "$tmp/main.mkt" ;;
+    block-tests)
+        flags='-O2 -DMAKOTO_TEST'
+        # Exercise the paired timing cache and duplicate table without
+        # changing the ordinary solver or its empty-prefix controls.
+        cp "$learn/rounding_tests.mkt" "$learn/projection_checks.mkt" "$scale/overhead/index.mkt" "$tmp/"
+        cat "$learn/block_checks.mkt" >> "$tmp/blocks.mkt"
+        sh "$scale/overhead/columns.sh" "$seed" "$tmp"
+        modules="$modules index rounding_tests projection_checks prefix"
         for name in $modules; do echo "mod $name;"; done > "$tmp/main.mkt"
         echo 'fn main() {}' >> "$tmp/main.mkt" ;;
     callback-tests)

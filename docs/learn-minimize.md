@@ -178,6 +178,10 @@ early. A missed target leaves the best measurement and any requested
 checkpoint available, sets `target_met` to false and returns status 1.
 The default budget is 64 and the maximum is 1,024.
 
+The standalone inspector accepts `--json` or `--message-format json`.
+It also accepts Kamotsu's `--package DIR` and `--classroom` flags. It reads
+the history relative to the working directory without opening the package.
+
 Supply one inclusive pair per coordinate in `--bounds`. Each `null`
 restores that side of the type's range. Omitting the option on resume
 keeps the saved bounds. For a numeric pool, use `--inputs FILE` with 2 to
@@ -432,7 +436,7 @@ proposed and how many of them improved the result. The
    also propose a step on smooth objectives. Periodically, or if the line
    runs out of proposals, rank eight candidates by predicted cost and
    distance from the same recent observations.
-4. With two or more movable coordinates, the block fit [shuffles them into groups](../crates/makoto-learn/src/minimize/block.rs)
+4. With two or more movable coordinates, the block fit [shuffles them into groups](../toolchain/learn/blocks.mkt)
    of up to eight on the first pass and four thereafter. Probe each
    coordinate once from the same measured point, even if a probe wins.
    Estimate a slope along each axis relative to its span. Try moving
@@ -441,22 +445,20 @@ proposed and how many of them improved the result. The
    suggests trying the corresponding bounds. A flat or repeated proposal
    ends the group and triggers a broad sample. Pinned axes stay fixed.
 
-   Each thread can reuse initial shuffles for fully movable boxes with
-   the original generator seed and exactly three observations. Up to
-   1,024 coordinates, keep the twelve most recently used sizes. Move a
-   hit to the front and replace the least recently used size on a miss. Sizes
-   1,025 through 2,048 share a separate slot. The stored permutations use
-   at most 28 KiB of 16-bit axis indices per thread. Check the full
-   length before reuse and advance the generator by the same D − 1
-   draws. On a cache miss, rebuild from a shared 16 KiB table of initial
-   draws, reducing each draw modulo its current shuffle size. For other
-   boxes and later passes, shuffle directly.
+   The ordinary solver shuffles directly. In the [paired timing study](../examples/learn-minimize/scaling/overhead/slot.mkt),
+   Ridge6 caches the first order for the twelve most recently used sizes
+   from 8 through 1,024 axes with equal positive spans. Each solver keeps
+   its own cache. A hit copies the order directly. A miss uses the first
+   D − 1 draws from a saved sequence, reducing each draw modulo the
+   current shuffle size. Reuse requires exactly three observations and
+   the original generator seed. Both paths advance the generator by
+   D − 1 draws. If a duplicate corner advanced the stream, the solver
+   restores the original order and shuffles from that position.
 
-   For equal positive spans and at least eight axes, leave the axis
-   buffer empty until the first shuffle. On a hit, copy the saved
-   order directly. When a shuffle is needed, fill in the original
-   order first. This includes a search where a duplicate corner has
-   already advanced the generator.
+   The [legacy solver](../crates/makoto-learn/src/minimize/block.rs)
+   also caches a single order for 1,025 through 2,048 axes. Makoto
+   shuffles those sizes directly. The [order checks](../toolchain/learn/block_checks.mkt)
+   compare every axis and the final generator state across both boundaries.
 
    Probes normally start at 1/20 of each span. If the first group's
    largest change times the number of movable coordinates is at most
@@ -1785,6 +1787,104 @@ Run `sh examples/learn-minimize/scaling/big/archive.sh` to check the
 published grids and the shared model results offline. Add `--full` to run
 and compare all three studies directly, or `--full pools` for just one.
 
+### Checking fixed-width searches
+
+The [fixed-width tests](../toolchain/learn/big/fixed_tests.mkt) use
+the same [box and pool adapter](../toolchain/learn/big/fixed.mkt) as
+the linked search command. A [test objective](../toolchain/learn/big/fixed_score.mkt)
+counts calls. A separate [reader](../toolchain/learn/big/fixed_checks.mkt)
+decodes the reported measurements and checks the first minimum against
+the returned input. Two identical feature rows can have different costs,
+so the reader checks their original indices.
+
+The [wide cases](../toolchain/learn/big/fixed_width_tests.mkt) compare
+7 and 19 observations with the start of a 37-call run. A flat search
+selects the nineteenth point for a target hit, a lower bound and an
+objective failure. Each run must stop at that point. A second failure
+during a projection must preserve the callback's `probe failed` message
+and stop after exactly 75 calls.
+
+```sh
+work=$(mktemp -d)
+sh toolchain/learn/big/build.sh "${MAKOTO_SEED:-target/toolchain/makoto-seed}" "$work/fixed" fixed-tests
+"$work/fixed"
+```
+
+### Checking search recovery
+
+Run both solver suites with the self-hosted compiler. The same checks
+run in [the Learn test script](../toolchain/learn/check.sh).
+
+```sh
+work=$(mktemp -d)
+for mode in tests recovery-tests; do
+    sh toolchain/learn/build.sh "${MAKOTO_SEED:-target/toolchain/makoto-seed}" "$work/$mode" "$mode"
+    "$work/$mode"
+done
+```
+
+The [projection tests](../toolchain/learn/projection_tests.mkt) compare
+the proposed points with independently calculated centers, radii and
+directions. One run withholds the cost on call 75. The solver must
+refuse another proposal until that observation is complete.
+
+The [sweep tests](../toolchain/learn/sweep_tests.mkt) score each point
+using [integer objectives](../toolchain/learn/sweep_cost.mkt). They
+check stalled searches, short final groups, repeated probes and steps
+on either side of 2⁶⁴. The [observation log](../toolchain/learn/probe_log.mkt)
+checks bounds, detects repeated points by comparing every coordinate
+on a key collision, and tracks the first minimum independently.
+
+The [recovery](../toolchain/learn/recovery_tests.mkt),
+[sparse feedback](../toolchain/learn/sparse_tests.mkt),
+[window](../toolchain/learn/window_tests.mkt) and
+[review](../toolchain/learn/review_tests.mkt) tests supply one cost
+per call. A change to a single measurement can delay a restart or
+change the next batch of sixteen probes. The 165- and 256-call
+comparisons repeat a 320-axis search with one extra fixed coordinate.
+At a span of 2⁴⁸ − 1 they also compare every proposal with the timing
+study's packed implementation.
+
+### Checking block searches
+
+The [rounding checks](../toolchain/learn/rounding_tests.mkt) compare
+integer steps with a binary64 reference built by long division.
+The [projection checks](../toolchain/learn/projection_checks.mkt)
+exercise all sixteen probe rows at and across the 16,384-draw cache
+boundary, including clipped endpoints and weights wider than 64 bits.
+The timing index groups sixteen products only for uniform spans below
+2⁴⁸ and at most 2,048 axes. It uses full-width sums otherwise.
+
+```sh
+work=$(mktemp -d)
+sh toolchain/learn/build.sh "${MAKOTO_SEED:-target/toolchain/makoto-seed}" "$work/blocks" block-tests
+"$work/blocks"
+```
+
+### Checking a fresh box search
+
+Use [`boxes::minimize`](../toolchain/learn/big/boxes.mkt) to start a search
+with inclusive bounds, a positive call budget and optional target and
+floor. The caller links an objective as `score` and supplies a vector
+containing its initial data. The length must match `source.prefix`.
+The search appends each measured point and its cost after that prefix.
+Check the returned `stop` before reading the winning row with `run::input`
+and `run::value`. Invalid bounds produce `run::INVALID`. A failed objective
+produces `run::FAILED` and keeps the callback state in `source`.
+
+The [box tests](../toolchain/learn/big/box_tests.mkt) link
+[independent objectives](../toolchain/learn/big/box_score.mkt).
+They compare finite searches with direct enumeration, check signed
+and unbounded intervals, and exercise interacting coordinates with
+rounded costs and misleading guides.
+
+```sh
+work=$(mktemp -d)
+sh toolchain/learn/big/build.sh "${MAKOTO_SEED:-target/toolchain/makoto-seed}" \
+    "$work/boxes" box-tests
+"$work/boxes"
+```
+
 ### Checking resumed box searches
 
 The [self-hosted tests](../toolchain/learn/big/replay.mkt) build against
@@ -1796,7 +1896,18 @@ work=$(mktemp -d)
 sh toolchain/learn/big/build.sh "${MAKOTO_SEED:-target/toolchain/makoto-seed}" \
     "$work/replay" replay-tests
 "$work/replay"
+sh toolchain/learn/big/build.sh "${MAKOTO_SEED:-target/toolchain/makoto-seed}" \
+    "$work/checked" checked-tests
+"$work/checked"
 ```
+
+The first suite resumes a 150-call search after 1, 2, 7, 33, 90 and
+149 calls. It compares every point and cost, the winning row and the
+descent count on each axis. The objective rejects repeated measurements
+as they happen. The [second suite](../toolchain/learn/big/checked_candidate_tests.mkt)
+checks finite candidate histories, including a new target met by saved
+rows alone. Even when the second saved row meets the target, the third
+can still be the best.
 
 `run::resume` takes saved measurements in their original order. Each row
 holds all coordinates followed by the cost. The search rejects incomplete
@@ -1842,6 +1953,11 @@ candidate digest, and the current rows in original order.
 * `saved::pool_history` compares the domain description and checks each
   numeric input against its indexed candidate. Encoded rows carry only
   the index. Their feature vectors can coincide.
+* Both functions fill a `saved::Issue`. On refusal, `MEASUREMENT` means a
+  coordinate or cost exceeds its declared range. `DOMAIN` means the saved
+  box itself exceeds the range, including an open side for a bounded type.
+  A bad measurement takes precedence. Narrowing the bounds cannot repair
+  a saved type error. Other refusals leave the reason at zero.
 * Start with empty output buffers. On success, measure the first lowest
   retained input at `review.best` and pass the result to `saved::rechecked`
   before handing the buffers to either solver. A missing or different
@@ -1853,6 +1969,11 @@ these library calls directly. The standalone inspector has no access to
 the checked program and performs only the file checks described above.
 
 ### Checking live checkpoints
+
+The [checkpoint test](../examples/learn-minimize/scaling/big/checkpoint-cases.sh)
+rereads the empty history and each of three successive measurements. Two
+inputs tie at `−3 × 2⁵⁰⁰⁰`. Both inspectors must select the first one and
+produce the same table and JSON, including the excluded measurement.
 
 Build once for repeated runs. The [session tests](../examples/learn-minimize/scaling/big/checkpoint-check.sh)
 compare complete files after split box and pool searches, then check
@@ -1888,6 +2009,9 @@ work=$(mktemp -d)
 seed=${MAKOTO_SEED:-target/toolchain/makoto-seed}
 sh toolchain/learn/big/build.sh "$seed" "$work/search" search
 sh toolchain/learn/big/build.sh "$seed" "$work/inspect" inspect
+sh toolchain/learn/big/build.sh "$seed" "$work/trace" trace
+sh toolchain/learn/big/build.sh "$seed" "$work/checkpoints" checkpoint-cases
+sh examples/learn-minimize/scaling/big/checkpoint-cases.sh "$work/checkpoints" "$work/inspect" "$work/trace"
 sh examples/learn-minimize/scaling/big/checkpoint-check.sh "$work/search" "$work/inspect"
 sh examples/learn-minimize/scaling/big/typed-check.sh "$work/search" "$work/inspect"
 sh examples/learn-minimize/scaling/big/machine-check.sh "$work/search" "$work/inspect"

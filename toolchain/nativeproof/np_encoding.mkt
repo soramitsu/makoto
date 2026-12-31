@@ -1,0 +1,371 @@
+// A true encoding in a list stays true when a write misses its cells. The
+// rules match the whole universal premise that two lists agree outside of a
+// range, with its bounds, and give conditions that are sufficient for the
+// conclusion. No certificate supplies a term.
+use np_cases::is_closed;
+use np_goal::Goal;
+use np_goal::outer_table;
+use np_map::Table;
+use np_map::append;
+use np_map::contains;
+use np_num::Num;
+use np_num::is_int;
+use np_num::lit;
+use np_term::F_GET;
+use np_term::F_LEN;
+use np_term::applies;
+use np_term::is_op;
+use np_term::is_var;
+use np_term::left;
+use np_term::right;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::EQ;
+use ob_term::FORALL;
+use ob_term::GE;
+use ob_term::IMP;
+use ob_term::INT_C;
+use ob_term::LE;
+use ob_term::LT;
+use ob_term::OR;
+use ob_term::SPECFN;
+use ob_term::Terms;
+use ob_term::and;
+use ob_term::arg;
+use ob_term::conj;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::imp;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::le;
+use ob_term::lt;
+use ob_term::mk3;
+use ob_term::num;
+use ob_term::push;
+use ob_term::seq_get;
+use ob_term::seq_len;
+use ob_term::var;
+use ob_unfold::Definitions;
+use ob_unfold::unfold_head;
+
+// Two lists that agree below `start` and from `end` on, up to the length of
+// the first. `before` is 0 for another form.
+#[derive(Copy)]
+struct Agreement { before: u64, after: u64, start: u64, end: u64 }
+
+fn agreement(a: u64, t: &Terms) -> Agreement {
+    let miss = Agreement { before: 0, after: 0, start: 0, end: 0 };
+    if kind(&t,a) != FORALL || kind(&t,arg(&t,a,1)) != INT_C { return miss; }
+    let i = arg(&t,a,0);
+    let whole = arg(&t,a,2);
+    if !is_op(&t,whole,IMP) || !is_op(&t,left(&t,whole),AND) || !is_op(&t,right(&t,whole),IMP) { return miss; }
+    let lo = left(&t,left(&t,whole));
+    let hi = right(&t,left(&t,whole));
+    let body = right(&t,whole);
+    if !is_op(&t,lo,LE) || !is_op(&t,hi,LT) { return miss; }
+    let j = right(&t,lo);
+    if !is_int(&t,left(&t,lo),0) || !is_var(&t,j,i) || left(&t,hi) != j { return miss; }
+    let n = right(&t,hi);
+    if applies(&t,n,1) != F_LEN { return miss; }
+    let source = arg(&t,n,1);
+    let outside = left(&t,body);
+    let pair = right(&t,body);
+    if !is_op(&t,outside,OR) || !is_op(&t,pair,EQ) { return miss; }
+    let low = left(&t,outside);
+    let high = right(&t,outside);
+    if !is_op(&t,low,LT) || !is_op(&t,high,GE) { return miss; }
+    if left(&t,low) != j || left(&t,high) != j { return miss; }
+    let x = left(&t,pair);
+    let y = right(&t,pair);
+    if applies(&t,x,2) != F_GET || applies(&t,y,2) != F_GET { return miss; }
+    if arg(&t,x,2) != j || arg(&t,y,2) != j { return miss; }
+    let s = arg(&t,x,1);
+    let r = arg(&t,y,1);
+    if s != source && r != source { return miss; }
+    Agreement { before: source, after: if s == source { r } else { s }, start: right(&t,low), end: right(&t,high) }
+}
+
+// The parts of a conjunction in order, at most 64.
+fn conjuncts(a: u64, out: &mut Vec<u64>, t: &Terms) uses alloc {
+    if out.len() >= 64 { return; }
+    if is_op(&t,a,AND) {
+        conjuncts(left(&t,a),&mut out,&t);
+        conjuncts(right(&t,a),&mut out,&t);
+        return;
+    }
+    push(&mut out,a);
+}
+fn is_call(a: u64, n: usize, t: &Terms) -> bool {
+    if kind(&t,a) != APP { return false; }
+    kind(&t,arg(&t,a,0)) == SPECFN && count(&t,a) == n+1
+}
+fn has_argument(call: u64, x: u64, t: &Terms) -> bool {
+    for i in 1usize..count(&t,call) { if arg(&t,call,i) == x { return true; } }
+    false
+}
+
+// ---- One write ------------------------------------------------------------------------------
+
+// The premise that a list has its elements between two numbers.
+fn within(s: u64, lo: u64, hi: u64, t: &mut Terms) -> u64 uses alloc {
+    let b = ob_term::binder(b"element",&mut t);
+    let i = var(b,&mut t);
+    let read = seq_get(s,i,&mut t);
+    let zero = num(0,&mut t);
+    let size = seq_len(s,&mut t);
+    let first = le(zero,i,&mut t);
+    let last = lt(i,size,&mut t);
+    let below = le(lo,read,&mut t);
+    let above = le(read,hi,&mut t);
+    let both = and(below,above,&mut t);
+    let inner = imp(last,both,&mut t);
+    let body = imp(first,inner,&mut t);
+    let c = ob_term::leaf(INT_C,&mut t);
+    mk3(FORALL,b,c,body,&mut t)
+}
+
+// Bounds on all elements of a list: the list and both evaluated numbers.
+struct Bounds { list: Vec<u64>, lo: Vec<u64>, hi: Vec<u64> }
+fn is_bounded(k: &Bounds, s: u64, lo: i128, hi: i128, t: &Terms) -> bool {
+    for i in 0usize..k.list.len() {
+        if k.list[i] == s && lo <= ob_ground::int_of(k.lo[i],&t) && ob_ground::int_of(k.hi[i],&t) <= hi { return true; }
+    }
+    false
+}
+
+// The conditions under which the call `new` follows from the call `old`, or 0.
+fn guard(prior: u64, new: u64, f: Agreement, outer: &Table, ranges: &[u64], k: &Bounds, t: &mut Terms) -> u64 uses alloc {
+    let s = arg(&t,prior,1);
+    let r = arg(&t,new,1);
+    let at = arg(&t,prior,2);
+    let end = arg(&t,prior,3);
+    let value = arg(&t,prior,5);
+    if !((s == f.before && r == f.after) || (r == f.before && s == f.after)) { return 0; }
+    // The ends of the range are not in the scope of the index.
+    if !is_closed(f.start,&outer,96,&t) || !is_closed(f.end,&outer,96,&t) || !is_closed(f.before,&outer,96,&t) || !is_closed(f.after,&outer,96,&t) { return 0; }
+    let zero = num(0,&mut t);
+    let n = seq_len(s,&mut t);
+    let m = seq_len(r,&mut t);
+    let mut out: Vec<u64> = vec_new();
+    push(&mut out,le(zero,at,&mut t));
+    push(&mut out,le(at,end,&mut t));
+    push(&mut out,le(end,n,&mut t));
+    push(&mut out,le(zero,value,&mut t));
+    push(&mut out,eq(n,m,&mut t));
+    let before = le(end,f.start,&mut t);
+    let after = le(f.end,at,&mut t);
+    push(&mut out,infix(OR,before,after,&mut t));
+    for i in 2usize..count(&t,prior) {
+        let x = arg(&t,prior,i);
+        let y = arg(&t,new,i);
+        if x != y { push(&mut out,eq(x,y,&mut t)); }
+    }
+    for side in 0usize..2 {
+        let list = if side == 0 { s } else { r };
+        let mut i = 0usize;
+        while i < ranges.len() {
+            let lo = ob_ground::int_of(ranges[i],&t);
+            let hi = ob_ground::int_of(ranges[i+1],&t);
+            if !is_bounded(&k,list,lo,hi,&t) {
+                let a = lit(lo,&mut t);
+                let b = lit(hi,&mut t);
+                push(&mut out,within(list,a,b,&mut t));
+            }
+            i += 2;
+        }
+    }
+    conj(&out,&mut t)
+}
+
+// Conditions for a claim that is the predicate of an encoding, or 0. If they
+// hold, a positive call for the other list and the agreement of the lists
+// entail exactly the claim.
+pub fn call(d: &Definitions, g: &Goal, claim: u64, t: &mut Terms) -> u64 uses alloc {
+    if !is_call(claim,5,&t) || g.hyps.len() > 1024 { return 0; }
+    let head = arg(&t,claim,0);
+    let mut ranges: Vec<u64> = vec_new();
+    if !ob_footprint::encoded_prefix_ranges(&d,head,&mut ranges,&mut t) { return 0; }
+    let outer = outer_table(&g);
+    if !is_closed(claim,&outer,192,&t) { return 0; }
+    let mut facts: Vec<u64> = vec_new();
+    for i in 0usize..g.hyps.len() {
+        if facts.len() >= 2048 { return 0; }
+        let mut own: Vec<u64> = vec_new();
+        conjuncts(g.hyps[i],&mut own,&t);
+        append(&mut facts,&own);
+    }
+    let mut known = Bounds { list: vec_new(), lo: vec_new(), hi: vec_new() };
+    let mut prior: Vec<u64> = vec_new();
+    for i in 0usize..facts.len() {
+        let mut own: Vec<u64> = vec_new();
+        let list = ob_footprint::element_range(facts[i],&mut own,&mut t);
+        if list != 0 { if is_closed(list,&outer,96,&t) {
+            push(&mut known.list,list);
+            push(&mut known.lo,own[0]);
+            push(&mut known.hi,own[1]);
+        } }
+        let a = facts[i];
+        if prior.len() < 12 && is_call(a,5,&t) {
+            if arg(&t,a,0) == head && arg(&t,a,1) != arg(&t,claim,1) && is_closed(a,&outer,192,&t) { push(&mut prior,a); }
+        }
+    }
+    if prior.len() == 0 { return 0; }
+    let mut extras: Vec<u64> = vec_new();
+    for i in 0usize..facts.len() {
+        let a = facts[i];
+        if !is_call(a,4,&t) { continue; }
+        let mut related = false;
+        for j in 0usize..prior.len() { if has_argument(a,arg(&t,prior[j],1),&t) { related = true; } }
+        if !related || !has_argument(a,arg(&t,claim,1),&t) { continue; }
+        let mut why = 0u64;
+        let body = unfold_head(&d,a,&mut why,&mut t);
+        if why != 0 { return 0; }
+        if body != 0 { push(&mut extras,body); }
+        if extras.len() >= 12 { break; }
+    }
+    for i in 0usize..extras.len() {
+        let mut own: Vec<u64> = vec_new();
+        conjuncts(extras[i],&mut own,&t);
+        append(&mut facts,&own);
+    }
+    for i in 0usize..facts.len() {
+        let f = agreement(facts[i],&t);
+        if f.before == 0 { continue; }
+        for j in 0usize..prior.len() {
+            let out = guard(prior[j],claim,f,&outer,&ranges,&known,&mut t);
+            if out != 0 { return out; }
+        }
+    }
+    0
+}
+
+// ---- A chain of writes -------------------------------------------------------------------
+
+fn outer_agreement(a: u64, outer: &Table, t: &Terms) -> Agreement {
+    let f = agreement(a,&t);
+    if f.before == 0 { return f; }
+    if is_closed(f.before,&outer,96,&t) && is_closed(f.after,&outer,96,&t) && is_closed(f.start,&outer,96,&t) && is_closed(f.end,&outer,96,&t) { return f; }
+    Agreement { before: 0, after: 0, start: 0, end: 0 }
+}
+
+// The other list of an agreement, or 0.
+fn other(f: Agreement, x: u64) -> u64 {
+    if f.before == x { return f.after; }
+    if f.after == x { f.before } else { 0 }
+}
+
+// The conclusion covers the indices up to the length of its first list. Every
+// link has to cover them too, and to change nothing outside of its range.
+fn link(target: Agreement, f: Agreement, out: &mut Vec<u64>, t: &mut Terms) uses alloc {
+    if target.before != f.before {
+        let n = seq_len(target.before,&mut t);
+        let m = seq_len(f.before,&mut t);
+        push(&mut out,le(n,m,&mut t));
+    }
+    push(&mut out,le(target.start,f.start,&mut t));
+    push(&mut out,le(f.end,target.end,&mut t));
+}
+
+// A premise that the lists agree on one interval can cover both untouched
+// parts, for instance when the write starts at zero. Each part has to be
+// empty or covered. Otherwise 0.
+fn contiguous(a: u64, target: Agreement, outer: &Table, t: &mut Terms) -> u64 uses alloc {
+    if kind(&t,a) != FORALL || kind(&t,arg(&t,a,1)) != INT_C { return 0; }
+    let b = arg(&t,a,0);
+    let body = arg(&t,a,2);
+    if !is_op(&t,body,IMP) || !is_op(&t,left(&t,body),AND) || !is_op(&t,right(&t,body),EQ) { return 0; }
+    let lo = left(&t,left(&t,body));
+    let hi = right(&t,left(&t,body));
+    if !is_op(&t,lo,LE) || !is_op(&t,hi,LT) { return 0; }
+    let start = left(&t,lo);
+    let i = right(&t,lo);
+    let end = right(&t,hi);
+    if !is_var(&t,i,b) || left(&t,hi) != i { return 0; }
+    let x = left(&t,right(&t,body));
+    let y = right(&t,right(&t,body));
+    if applies(&t,x,2) != F_GET || applies(&t,y,2) != F_GET { return 0; }
+    let s = arg(&t,x,1);
+    let r = arg(&t,y,1);
+    if arg(&t,x,2) != i || arg(&t,y,2) != i { return 0; }
+    if !((s == target.before && r == target.after) || (r == target.before && s == target.after)) { return 0; }
+    if !is_closed(start,&outer,96,&t) || !is_closed(end,&outer,96,&t) { return 0; }
+    let n = seq_len(target.before,&mut t);
+    let zero = num(0,&mut t);
+    let from = le(start,zero,&mut t);
+    let reaches = le(target.start,end,&mut t);
+    let covered = and(from,reaches,&mut t);
+    let empty = le(target.start,zero,&mut t);
+    let first = infix(OR,empty,covered,&mut t);
+    let from2 = le(start,target.end,&mut t);
+    let reaches2 = le(n,end,&mut t);
+    let covered2 = and(from2,reaches2,&mut t);
+    let empty2 = le(n,target.end,&mut t);
+    let second = infix(OR,empty2,covered2,&mut t);
+    and(first,second,&mut t)
+}
+
+fn record(facts: &mut Vec<u64>, f: Agreement) uses alloc {
+    push(&mut facts,f.before);
+    push(&mut facts,f.after);
+    push(&mut facts,f.start);
+    push(&mut facts,f.end);
+}
+fn fact(facts: &[u64], i: usize) -> Agreement { Agreement { before: facts[4*i], after: facts[4*i+1], start: facts[4*i+2], end: facts[4*i+3] } }
+
+// Conditions for a claim that two lists agree outside of a range, or 0.
+pub fn chain(d: &Definitions, g: &Goal, claim: u64, t: &mut Terms) -> u64 uses alloc {
+    if kind(&t,claim) != FORALL || g.hyps.len() > 1024 { return 0; }
+    let outer = outer_table(&g);
+    let target = outer_agreement(claim,&outer,&t);
+    if target.before == 0 { return 0; }
+    if target.before == target.after { return ob_term::yes(&mut t); }
+    let mut facts: Vec<u64> = vec_new();
+    let mut bodies: Vec<u64> = vec_new();
+    let mut interval = 0u64;
+    for i in 0usize..g.hyps.len() {
+        let mut own: Vec<u64> = vec_new();
+        conjuncts(g.hyps[i],&mut own,&t);
+        for j in 0usize..own.len() {
+            let a = own[j];
+            if interval == 0 { interval = contiguous(a,target,&outer,&mut t); }
+            let f = outer_agreement(a,&outer,&t);
+            if f.before != 0 { record(&mut facts,f); continue; }
+            if bodies.len() >= 24 || !is_call(a,4,&t) { continue; }
+            if !has_argument(a,target.before,&t) && !has_argument(a,target.after,&t) { continue; }
+            let mut why = 0u64;
+            let body = unfold_head(&d,a,&mut why,&mut t);
+            if why != 0 { return 0; }
+            if body != 0 { push(&mut bodies,body); }
+        }
+        if facts.len()/4 >= 48 { break; }
+    }
+    for i in 0usize..bodies.len() {
+        let mut own: Vec<u64> = vec_new();
+        conjuncts(bodies[i],&mut own,&t);
+        for j in 0usize..own.len() {
+            let f = outer_agreement(own[j],&outer,&t);
+            if f.before != 0 { record(&mut facts,f); }
+        }
+        if facts.len()/4 >= 48 { break; }
+    }
+    let n = if facts.len()/4 > 48 { 48usize } else { facts.len()/4 };
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..n {
+        let f = fact(&facts,i);
+        if other(f,target.before) == target.after { link(target,f,&mut out,&mut t); return conj(&out,&mut t); }
+    }
+    for i in 0usize..n {
+        let f = fact(&facts,i);
+        let via = other(f,target.before);
+        if via == 0 { continue; }
+        for j in 0usize..n {
+            let h = fact(&facts,j);
+            if other(h,via) != target.after { continue; }
+            link(target,f,&mut out,&mut t);
+            link(target,h,&mut out,&mut t);
+            return conj(&out,&mut t);
+        }
+    }
+    interval
+}

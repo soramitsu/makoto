@@ -43,9 +43,8 @@ if [[ $compiler ]]; then
 fi
 identity "$folder" "$s1/LoanCounter.mkt" 24 counter >"$job/id"
 if ((interpreter)); then
-    (cd "$root" && sh "$s1/../NativeProof/interpreter_driver.sh" \
-        "$job" "$s1/loan_counter.rs" "$job/counter")
-    "$job/counter" "$folder/core.json" >"$job/raw"
+    sh "$s1/observers/build.sh" "${MAKOTO_SEED:-$root/target/toolchain/makoto-seed}" "$job/counter" runs
+    "$job/counter" counter "$folder/core.json" >"$job/raw"
 elif [[ $trace ]]; then
     cp "$trace" "$job/raw"
 fi

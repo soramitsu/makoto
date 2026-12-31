@@ -212,6 +212,16 @@ fn parse(p: &mut Parser, input: &Sources, i: usize, f: usize, role: usize) -> us
 
 fn take(tree: &mut Ast) -> Ast uses alloc { let all = mem_replace(&mut tree, ast()); all }
 
+// Function values and callbacks become items before a name is resolved.
+fn expand_values(e: &mut Env, input: &Sources, i: usize, root: usize) uses alloc {
+    let mut list = diag::diagnostics();
+    values(&mut e.tree, &input, i, root, &mut list, &mut e.coercions);
+    diag::extend(&mut e.diags, &list);
+}
+fn values(tree: &mut Ast, input: &Sources, i: usize, root: usize, list: &mut diag::Diagnostics, coercions: &mut Vec<usize>) uses alloc {
+    fr_fnvalues::expand(&mut tree, root, &input.texts[i], &mut list, &mut coercions);
+}
+
 // Parse one file into the tree of the state. Whether it can be checked.
 fn read(e: &mut Env, p: &mut Parser, input: &Sources, i: usize, f: usize, role: usize) -> bool uses alloc {
     p.tree = take(&mut e.tree);
@@ -219,7 +229,7 @@ fn read(e: &mut Env, p: &mut Parser, input: &Sources, i: usize, f: usize, role: 
     e.tree = take(&mut p.tree);
     let mut good = diag::error_count(&p.diags) == 0;
     if good {
-        if e.v02 { fr_derives::expand(&mut e.tree, root); }
+        if e.v02 { fr_derives::expand(&mut e.tree, root); expand_values(&mut e, &input, i, root); }
         let beyond = if e.v02 { fr_gate::unchecked(&e.tree, root) } else { syn_profile::beyond_0_1(&e.tree, root) };
         if diag::count(&beyond) > 0 { good = false; diag::extend(&mut e.diags, &beyond); }
     }

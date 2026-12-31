@@ -11,7 +11,7 @@ const DEEP: usize = 4000;
 const PLAIN: usize = 1500;
 pub const COPIES: usize = 8;
 const LATTICE: usize = 200;
-// Cells per period at most, and shapes that get the long study.
+// Cells per period at most. A factor raises this and every limit but copies.
 const PERIOD: usize = 640;
 
 pub struct Study {
@@ -74,6 +74,9 @@ pub fn study(shape: &[usize], factor: usize, copies: usize, cap: usize) -> Study
             let cells = wide::placed(&q.patch[0..q.kept]);
             assert sound(&shape, &cells, q.deep);
         }
+        // A cover with holes was met one step beyond the old depth. Nothing is
+        // known about one beyond a greater depth.
+        if q.deep > r.coronas { r.loose = false; }
         if q.deep > r.coronas || (q.deep == r.coronas && code == corona::EXHAUSTED) {
             r.coronas = q.deep;
             r.outcome = code;
@@ -87,14 +90,15 @@ pub fn study(shape: &[usize], factor: usize, copies: usize, cap: usize) -> Study
         // Two finished searches may never disagree.
         if bare { assert r.plain != corona::REACHED; }
         if r.plain == corona::EXHAUSTED { assert p.deep == r.coronas; }
+        if r.loose { assert r.plain != corona::EXHAUSTED; }
     }
     r.refuted = bare || r.plain == corona::EXHAUSTED;
     // A finite corona number needs no period search, but a tiling found for
     // a refuted shape would expose a wrong search. Try the smallest periods.
     let high = if r.refuted { 2usize } else { copies };
-    let mut c = wide::cycles(&s, LATTICE);
+    let mut c = wide::cycles(&s, factor*LATTICE);
     for k in 1usize..high+1 {
-        if k*(shape.len()/2) > PERIOD { break; }
+        if k*(shape.len()/2) > factor*PERIOD { break; }
         let hit = cycle::find(&mut c, k);
         r.tried += c.tried;
         r.cut += c.cut;
@@ -107,6 +111,45 @@ pub fn study(shape: &[usize], factor: usize, copies: usize, cap: usize) -> Study
         }
     }
     if r.refuted { assert r.copies == 0; }
+    r
+}
+
+// A shape at the cap without a tiling is only a lead. Both corona searches
+// have to reach the cap on their own, both patches have to pass the checker,
+// and longer periods have to fail with more steps.
+pub struct Lead {
+    pub free: usize,
+    pub levels: usize,
+    // Copies per period of a checked tiling, or zero, and lattices cut.
+    pub copies: usize,
+    pub cut: usize,
+}
+
+pub fn confirm(shape: &[usize], cap: usize, steps: usize, copies: usize, lattice: usize) -> Lead uses alloc {
+    let mut r = Lead { free: corona::LIMIT, levels: corona::LIMIT, copies: 0, cut: 0 };
+    let mut s = wide::new(&shape);
+    r.free = wide::run(&mut s, cap, steps);
+    if r.free == corona::REACHED {
+        let cells = wide::placed(&s.patch[0..s.kept]);
+        assert sound(&shape, &cells, cap);
+    }
+    let mut q = level::new(&shape, cap, steps, true);
+    r.levels = level::run(&mut q);
+    if r.levels == corona::REACHED {
+        let cells = wide::placed(&q.patch[0..q.kept]);
+        assert q.deep == cap && sound(&shape, &cells, cap);
+    }
+    let mut c = wide::cycles(&s, lattice);
+    for k in 1usize..copies+1 {
+        let hit = cycle::find(&mut c, k);
+        r.cut += c.cut;
+        if !hit { continue; }
+        let place = cycle::tiles(&c);
+        let cells = wide::repeated(&s, &place);
+        assert check::covered_periodic(&shape, &cells, c.a, c.b, c.d);
+        r.copies = k;
+        break;
+    }
     r
 }
 
@@ -147,21 +190,27 @@ pub fn line(shape: &[usize], r: &Study) uses io, alloc {
     else { print_str(",open"); }
 }
 
-// Marked tiles taken from each family, deepest first, and the smallest
-// plain shape worth a study. All shapes through 17 cells were left alone.
+// Marked tiles taken from each family, deepest first. Those with BOTH coronas
+// or more are always taken. Then the smallest plain shape worth a study. All
+// shapes through 17 cells were left alone.
 const TAKE: usize = 12;
+const BOTH: usize = 2;
 const LEAST: usize = 18;
 // The second round for shapes still open: more steps and more copies.
-const AGAIN: usize = 5;
+const AGAIN: usize = 10;
 const MORE: usize = 16;
+// Limits for a lead: steps per depth, copies per period, steps per lattice.
+const LEAD: usize = 50000;
+const LONGEST: usize = 24;
+const PATIENT: usize = 2000;
 
-fn scale_name(scale: usize) uses io {
+pub fn scale_name(scale: usize) uses io {
     if scale == realize::SMALL { print_str(",4"); } else if scale == realize::MEDIUM { print_str(",16"); }
     else if scale == realize::LARGE { print_str(",25"); } else { print_str(",7"); }
 }
 
 // Bumps and dents exchanged.
-fn swapped(m: usize) -> usize { if m <= marked::DENT { 1-m } else { m } }
+pub fn swapped(m: usize) -> usize { if m <= marked::DENT { 1-m } else { m } }
 
 pub fn stored(list: &[usize], ends: &[usize], shape: &[usize]) -> bool {
     let mut from = 0usize;
@@ -180,7 +229,7 @@ pub fn store(list: &mut Vec<usize>, ends: &mut Vec<usize>, shape: &[usize]) uses
 
 // The marked patch, turned into plain cells, must pass the plain checker.
 // This tests the conversion. The study below never sees the patch.
-fn converted(f: &mut marked::Field, key: u128, n: usize, marks: &[usize], family: usize,
+pub fn converted(f: &mut marked::Field, key: u128, n: usize, marks: &[usize], family: usize,
              depth: usize, scale: usize, shape: &[usize]) -> bool uses alloc {
     marked::load(&mut f, key, n, &marks, edges::turns(family));
     let tile = marked::described(key, n, &marks);
@@ -221,7 +270,7 @@ pub fn report() uses io, alloc {
     for back in 0usize..matching::CAP {
         for i in 0usize..total {
             let family = finds.family[i];
-            if finds.depth[i] != matching::CAP-back || taken[family] == TAKE { continue; }
+            if finds.depth[i] != matching::CAP-back || (finds.depth[i] < BOTH && taken[family] >= TAKE) { continue; }
             taken[family] += 1;
             let key = point::get(&finds.keys, i);
             let n = finds.cells[i];
@@ -288,6 +337,12 @@ pub fn rounds(list: &[usize], ends: &[usize], open: &[usize]) uses io, alloc {
         draw(&list[from..ends[k]]);
         println();
         if r.copies != 0 || r.refuted { continue; }
+        if r.coronas == matching::CAP {
+            let lead = confirm(&list[from..ends[k]], matching::CAP, LEAD, LONGEST, PATIENT);
+            print_str("lead"); matching::name(lead.free); matching::name(lead.levels);
+            matching::comma(lead.copies); matching::comma(lead.cut); println();
+            if lead.copies != 0 { continue; }
+        }
         left += 1;
         if r.coronas > top { top = r.coronas; }
     }

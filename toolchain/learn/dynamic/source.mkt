@@ -1,0 +1,67 @@
+// Compile the emitted reductions independently of the table reader. The
+// teacher just supplies the out-of-domain fallback for each signature.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+fn signature(out: &mut Writer, name: &[u8], graph: bool, vector: bool, width: usize) uses alloc {
+    put(&mut out,b"(xs: &");
+    if vector { put(&mut out,b"Vec<"); } else { put(&mut out,b"["); }
+    put(&mut out,&name);
+    if vector { put(&mut out,b">"); } else { put(&mut out,b"]"); }
+    if graph { put(&mut out,b", src: &[u32], dst: &[u32], root: u32"); }
+    put(&mut out,b") -> [i64; ");
+    number(&mut out,width as u64);
+    put(&mut out,b"] {\n");
+}
+
+fn reductions(k: element::Kind, graph: bool) -> Option<columns::Columns> uses alloc {
+    let all = [true;16];
+    if graph {
+        let n = if k.sum { 8usize } else { 6usize };
+        return columns::graph(k,b"xs",b"src",b"dst",b"root",b"learn",&all[0..n],b"teacher",false);
+    }
+    let n = if k.sum { 16usize } else { 15usize };
+    columns::sequence(k,b"xs",b"learn",&all[0..n],b"teacher",false)
+}
+
+pub fn emit(k: element::Kind, name: &[u8], graph: bool, vector: bool) -> Option<Vec<u8>> uses alloc {
+    let ty = element::kind(&name)?;
+    if (graph && vector) || ty.low != k.low || ty.high != k.high
+        || ty.boolean != k.boolean || ty.sum != k.sum { return None; }
+    let c = reductions(k,graph)?;
+    let mut out = writer();
+    put(&mut out,b"fn teacher");
+    signature(&mut out,&name,graph,vector,c.ends.len());
+    put(&mut out,b"[0i64; ");
+    number(&mut out,c.ends.len() as u64);
+    put(&mut out,b"]\n}\nfn features");
+    signature(&mut out,&name,graph,vector,c.ends.len());
+    put(&mut out,&c.code);
+    put(&mut out,b"[");
+    let mut start = 0usize;
+    for j in 0usize..c.ends.len() {
+        if j != 0 { put(&mut out,b", "); }
+        put(&mut out,&c.expressions[start..c.ends[j]]);
+        start = c.ends[j];
+    }
+    put(&mut out,b"]\n}\nfn main() {}\n");
+    finish(out)
+}
+
+fn refuses(k: element::Kind, name: &[u8], graph: bool, vector: bool) -> bool uses alloc {
+    let program = emit(k,&name,graph,vector);
+    match program { Some(_) => false, None => true, }
+}
+
+#[test]
+fn refuse_mismatched_elements_and_vector_graphs() uses alloc {
+    let k = element::Kind { low: -128, high: 127, boolean: false, sum: true };
+    assert refuses(k,b"i64",false,false);
+    assert refuses(k,b"u8",false,true);
+    assert refuses(k,b"i8",true,true);
+    let bad = element::Kind { low: -128, high: 127, boolean: false, sum: false };
+    assert refuses(bad,b"i8",true,false);
+}

@@ -176,7 +176,8 @@ else
     if [[ -n $runner ]]; then
         "$runner" --core > "$work/core.raw"
     else
-        (cd "$root" && cargo run --locked --offline -p kamotsu --example native_kernel_audit -- --core) > "$work/core.raw"
+        . "$here/production/tools.sh"
+        production_kernel_core "$work/core.raw"
     fi
     "$KERNEL_MODEL" pinned "$work/core.raw" "$root/crates/kamotsu/src/native_proof/kernel.rs" \
         "$here/kernel_model/Header.lean.in" "$work"

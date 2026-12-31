@@ -137,7 +137,7 @@ else
     observer=${S1_PRODUCTION_OBSERVER:-}
     if [[ ! $observer ]]; then
         observer=$work/observe
-        compile_observer "$s1/production.rs" "$observer" "$root" 0 production
+        compile_observer production "$observer" 0
     fi
     case $table in
         minimum) source=$s1/core_vc_calls/minimum.mkt result=Calls.Checked ;;

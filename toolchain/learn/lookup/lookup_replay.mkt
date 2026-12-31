@@ -1,0 +1,116 @@
+// Measure the actual calls in one admitted Core image. A single function
+// can be checked against membership before a fitted package is available.
+// With two functions, the exact index must also agree on duplicate keys.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use int_state::Exec;
+use core_ids::INTTY_U32;
+use core_ids::INTTY_USIZE;
+use std::byte_writer::put;
+use std::byte_writer::number;
+
+fn signature(p: &Image, f: u64) -> bool {
+    let params = get(&p,f,core_ids::FUNC_PARAMS);
+    let locals = get(&p,f,core_ids::FUNC_LOCALS);
+    let result_type = get(&p,f,core_ids::FUNC_RET);
+    if len(&p,params) != 2 || len(&p,locals) < 2 || get(&p,f,core_ids::FUNC_PUBLIC) != 1
+        || get(&p,f,core_ids::FUNC_INTRINSIC) != 0 || get(&p,f,core_ids::FUNC_PARTIAL) != 0
+        || core_types::effect_set(&p,get(&p,f,core_ids::FUNC_EFFECTS)) != 0
+        || image::tag(&p,result_type) != core_ids::TY_OPTION
+        || !core_types::is_int(&p,core_types::ty_child(&p,result_type),INTTY_USIZE) { return false; }
+    for i in 0usize..2 {
+        let param = item(&p,params,i);
+        if get(&p,param,core_ids::PARAM_LOCAL) != i as u64 { return false; }
+        let mode = get(&p,param,core_ids::PARAM_MODE);
+        let t = get(&p,item(&p,locals,i),core_ids::LOCALDECL_TY);
+        if i == 0 {
+            if mode != core_ids::PARAMMODE_REF || image::tag(&p,t) != core_ids::TY_SLICE
+                || !core_types::is_int(&p,core_types::ty_child(&p,t),INTTY_U32) { return false; }
+        } else if mode != core_ids::PARAMMODE_VALUE || !core_types::is_int(&p,t,INTTY_U32) { return false; }
+    }
+    let posts = get(&p,f,core_ids::FUNC_ENSURES);
+    for j in 0usize..len(&p,posts) {
+        if get(&p,item(&p,posts,j),core_ids::CLAUSE_ORIGIN) == core_ids::CLAUSEORIGIN_SPECFILE {
+            return true;
+        }
+    }
+    false
+}
+
+// Project the entire reachable program, including untaken branches.
+// Reject a partial, test or host function anywhere in that closure.
+fn eligible(p: &Image, doc: &[u8], index: usize, table: &mut ids::Graph) -> Option<u64> uses alloc {
+    let f = item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),index);
+    if !signature(&p,f) { return None; }
+    let _model = graph::model(&doc,index,false,&mut table)?;
+    Some(get(&p,get(&p,f,core_ids::FUNC_NAME),core_ids::QNAME_MODULE))
+}
+
+// Use the slice length as an internal sentinel for a checked None.
+fn call(x: &mut Exec, p: &Image, index: usize, args: &[u64], keys: &[u64]) -> Option<usize> uses alloc, io {
+    if !observe::run(&mut x,&p,index,&args) { return None; }
+    let answer = x.returned;
+    if int_heap::kind(answer) == int_heap::NONE {
+        for j in 0usize..keys.len() { if keys[j] == args[3] { return None; } }
+        return Some(keys.len());
+    }
+    if int_heap::kind(answer) != int_heap::SOME || int_heap::len(&x.h,answer.d) != 1 { return None; }
+    let k = int_heap::at(&x.h,answer.d,0);
+    if int_heap::kind(k) != int_heap::INT || int_heap::int_type(k) != INTTY_USIZE
+        || k.d >= keys.len() as u64 || keys[k.d as usize] != args[3] { return None; }
+    Some(k.d as usize)
+}
+
+pub fn measure(input: &[u8], name: &[u8], raw: &[u8], target: &[u8]) -> Option<Vec<u8>> uses alloc, io {
+    let keys = panel::parse(&raw)?;
+    let n = if keys.len() > 32 { 32usize } else { keys.len() };
+    let queries = panel::queries(&keys[0..n])?;
+    let doc = std::json_text::compact(&input)?;
+    let p = checked_core::checked(&doc)?;
+    let teacher = checked_core::resolve(&p,&name)?;
+    let mut table = graph::tables(&doc)?;
+    let namespace = eligible(&p,&doc,teacher,&mut table)?;
+    let mut other = teacher;
+    if target.len() != 0 {
+        let candidate = checked_core::resolve(&p,&target)?;
+        if candidate == teacher { return None; }
+        let owner = eligible(&p,&doc,candidate,&mut table)?;
+        if owner != namespace { return None; }
+        other = candidate;
+    }
+    let mut x = observe::session(&p)?;
+    let d = int_heap::block(&mut x.h,2*n,n as u64);
+    for j in 0usize..n { int_heap::set(&mut x.h,d,j,int_heap::number(INTTY_U32,keys[j])); }
+    let mut out = std::byte_writer::writer();
+    put(&mut out,b"{\"probe_keys\":");
+    number(&mut out,n as u64);
+    put(&mut out,b",\"probe_queries\":");
+    number(&mut out,queries.len() as u64);
+    put(&mut out,b",\"indices\":[");
+    let mut steps = 0u64;
+    let mut candidate_steps = 0u64;
+    for i in 0usize..queries.len() {
+        let q = int_heap::number(INTTY_U32,queries[i]);
+        let args = [int_heap::ARRAY,d,q.t,q.d];
+        let k = call(&mut x,&p,teacher,&args,&keys[0..n])?;
+        steps += x.steps;
+        if other != teacher {
+            let actual = call(&mut x,&p,other,&args,&keys[0..n])?;
+            if k != actual { return None; }
+            candidate_steps += x.steps;
+        }
+        if i > 0 { put(&mut out,b","); }
+        if k == n { put(&mut out,b"null"); }
+        else { number(&mut out,k as u64); }
+    }
+    put(&mut out,b"],\"teacher_steps\":");
+    number(&mut out,steps);
+    if other != teacher {
+        put(&mut out,b",\"candidate_steps\":");
+        number(&mut out,candidate_steps);
+    }
+    put(&mut out,b"}");
+    std::byte_writer::finish(out)
+}

@@ -375,11 +375,11 @@ fn right_side(s: &[u8], c: &Core, y: &Layout, f: usize, x: usize, joined: bool) 
 // again later.
 fn moved(s: &[u8], c: &Core, y: &Layout, f: usize, o: usize) uses io {
     let l = core::operand_local(&c, o);
-    if core::is_temp(&c, f, l) {
+    let ty = core::local_type(&c, f, l);
+    if core::is_temp(&c, f, l) || core::shape(&c, ty) == core::OPTION {
         value(&s, &c, &y, f, l);
         return;
     }
-    let ty = core::local_type(&c, f, l);
     if core::shape(&c, ty) == core::STRUCT {
         print_str("take_record_");
         print_uint(ctext::code(&c, ty) as u64);
@@ -1184,8 +1184,25 @@ fn binding(s: &[u8], c: &Core, y: &Layout, pen: &mut Pen, f: usize, x: usize) us
         print_str(" = ");
         right_side(&s, &c, &y, f, x, false);
         print_str(";\n");
+        if form != layout::BORROWED && named_option(&c, f, x) {
+            // C empties the variable, since it releases it again.
+            let donor = core::operand_local(&c, core::lhs(&c, x));
+            ctext::variable(&s, &c, f, donor);
+            print_str("=(");
+            type_name(&c, core::local_type(&c, f, donor));
+            print_str("){0};\n");
+        }
     }
     copies(&s, &c, &y, f, l);
+}
+
+// Whether a binding takes an option from a source local.
+fn named_option(c: &Core, f: usize, x: usize) -> bool {
+    if core::rvalue(&c, x) != core::USE { return false; }
+    let o = core::lhs(&c, x);
+    if core::operand_kind(&c, o) != core::MOVE { return false; }
+    let l = core::operand_local(&c, o);
+    return !core::is_temp(&c, f, l) && core::shape(&c, core::local_type(&c, f, l)) == core::OPTION;
 }
 
 // Core gives a checked index a new local. C goes on with the operand.
@@ -1637,6 +1654,27 @@ fn priors(s: &[u8], c: &Core, y: &Layout, f: usize) uses io {
     }
 }
 
+// The values behind references at the call. C copies a struct without the
+// buffers that it owns.
+fn entries(s: &[u8], c: &Core, f: usize) uses io {
+    let count = core::param_count(&c, f);
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let ty = core::param_type(&c, f, i);
+        if core::param_mode(&c, f, i) != core::VALUE && (core::shape(&c, ty) == core::STRUCT || !core::composite(ty)) {
+            type_name(&c, ty);
+            print_str("prior_");
+            ctext::variable(&s, &c, f, i);
+            print_str(" = *");
+            ctext::variable(&s, &c, f, i);
+            print_str(";\n");
+        }
+        i += 1;
+    }
+}
+
 // The lengths of the arguments that postconditions may refer to.
 fn lengths(s: &[u8], c: &Core, f: usize) uses io {
     let count = core::param_count(&c, f);
@@ -1650,14 +1688,11 @@ fn lengths(s: &[u8], c: &Core, f: usize) uses io {
         if mode != core::VALUE && (what == core::SLICE || what == core::ARRAY || what == core::VEC) {
             let e = core::element(&c, ty);
             let grows = what == core::VEC;
-            let listed = e != core::BOOL && e != core::I64 && (e != core::USIZE || grows);
-            if listed || (e == core::I64 && grows) {
-                print_str("m_usize old_");
-                ctext::variable(&s, &c, f, i);
-                print_str(" = ");
-                ctext::variable(&s, &c, f, i);
-                if grows { print_str("->len;\n"); } else { print_str(".len;\n"); }
-            }
+            print_str("m_usize old_");
+            ctext::variable(&s, &c, f, i);
+            print_str(" = ");
+            ctext::variable(&s, &c, f, i);
+            if grows { print_str("->len;\n"); } else { print_str(".len;\n"); }
             if grows && (e == core::U8 || e == core::U64) {
                 print_str("m_usize old_cap_");
                 ctext::variable(&s, &c, f, i);
@@ -1697,7 +1732,10 @@ fn wrapper(s: &[u8], c: &Core, y: &Layout, f: usize) uses io {
         print_str("check(!nested || remaining<parent);\nin_call=1;previous=remaining;\n");
     }
     let checked = layout::frame(&y, f) == layout::CHECKED;
-    if checked { lengths(&s, &c, f); }
+    if checked {
+        if core::ensures_count(&c, f) != 0 { entries(&s, &c, f); }
+        lengths(&s, &c, f);
+    }
     let ret = core::func_ret(&c, f);
     if ret != core::UNIT {
         type_name(&c, ret);

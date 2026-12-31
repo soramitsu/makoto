@@ -1,0 +1,394 @@
+// Bounded Fourier-Motzkin search for a linear contradiction. A row
+// [c, a1, .., an] means c + a1*x1 + .. + an*xn >= 0. Every live row is a
+// nonnegative integer combination of the original rows, so a row without
+// variables and with a negative constant gives the weights of evidence.
+//
+// This is search. np_kernel checks the weights against rows that np_check
+// makes again from the goal, and a search without a result leaves the
+// obligation open. The order of the steps decides which weights are found,
+// so it is part of the interface: evidence is compared by its bytes.
+use np_num::high;
+use np_num::join;
+use np_num::low;
+use np_num::magnitude;
+use np_rows::BRANCH;
+use np_rows::Branches;
+use ob_term::push;
+
+const MAX_INPUT_ROWS: usize = 256;
+const MAX_VARIABLES: usize = 128;
+const MAX_LIVE_ROWS: usize = 512;
+const MAX_PAIRS: usize = 4096;
+// Evidence holds integers up to the greatest i64.
+pub const MAX_WEIGHT: u64 = 9223372036854775807;
+// A constant has five words in two's complement. The exact search keeps
+// 192 bits of it, and one step multiplies by a word and adds two products.
+const WORDS: usize = 5;
+const KEPT: usize = 3;
+const TOP: u64 = 9223372036854775808;
+
+// The live rows. A slot holds the coefficients as pairs of words, the
+// constant and a weight for each original row. `order` lists the slots by
+// increasing coefficients, and no two rows have the same coefficients. A
+// smaller constant gives a stronger inequality for the same coefficients.
+struct Frontier { variables: usize, stride: usize, count: usize, cells: Vec<u64>, order: Vec<usize> }
+
+fn index(v: &mut Vec<usize>, x: usize) uses alloc {
+    let room = vec_try_reserve(&mut v,1);
+    assert room;
+    vec_push(&mut v,x);
+}
+
+fn new(variables: usize, rows: usize) -> Frontier uses alloc {
+    let f = Frontier { variables: variables, stride: 2*variables+WORDS+rows, count: 0, cells: vec_new(), order: vec_new() };
+    f
+}
+
+fn coefficient(row: &[u64], at: usize, column: usize) -> i128 { join(row[at+2*column],row[at+2*column+1]) }
+
+// The place of coefficients in the order: the first slot that is not less.
+fn place(f: &Frontier, row: &[u64], at: usize) -> usize {
+    let mut from = 0usize;
+    let mut to = f.count;
+    while from < to {
+        let middle = from+(to-from)/2;
+        let slot = f.order[middle]*f.stride;
+        let mut less = false;
+        let mut k = 0usize;
+        while k < f.variables {
+            let a = coefficient(&f.cells,slot,k);
+            let b = coefficient(&row,at,k);
+            if a != b { less = a < b; k = f.variables; } else { k += 1; }
+        }
+        if less { from = middle+1; } else { to = middle; }
+    }
+    from
+}
+fn same(f: &Frontier, i: usize, row: &[u64], at: usize) -> bool {
+    if i >= f.count { return false; }
+    let slot = f.order[i]*f.stride;
+    for k in 0usize..2*f.variables { if f.cells[slot+k] != row[at+k] { return false; } }
+    true
+}
+
+fn negative(row: &[u64], constant: usize) -> bool { row[constant+WORDS-1] >= TOP }
+fn less(a: &[u64], x: usize, b: &[u64], y: usize) -> bool {
+    let n = negative(&a,x);
+    if n != negative(&b,y) { return n; }
+    let mut i = WORDS;
+    while i > 0 {
+        i -= 1;
+        if a[x+i] != b[y+i] { return a[x+i] < b[y+i]; }
+    }
+    false
+}
+
+// Whether the words from `keep` on only repeat the sign.
+fn within(c: &[u64], keep: usize) -> bool {
+    let sign = if c[WORDS-1] >= TOP { 18446744073709551615u64 } else { 0u64 };
+    for i in keep..WORDS { if c[i] != sign { return false; } }
+    sign == 0 && c[keep-1] < TOP || sign != 0 && c[keep-1] >= TOP
+}
+
+// Whether the magnitude has at most 192 bits.
+fn narrow(c: &[u64]) -> bool {
+    if c[WORDS-1] < TOP { return c[KEPT] == 0 && c[KEPT+1] == 0; }
+    if c[KEPT] != 18446744073709551615 || c[KEPT+1] != 18446744073709551615 { return false; }
+    // The magnitude of -2^192 has one bit more.
+    c[0] != 0 || c[1] != 0 || c[2] != 0
+}
+
+// out += the constant at `at` times m, modulo 2^320.
+fn accumulate(out: &mut [u64;5], row: &[u64], at: usize, m: u64) {
+    let mut carry = 0u128;
+    for i in 0usize..WORDS {
+        let x = (row[at+i] as u128)*(m as u128)+(out[i] as u128)+carry;
+        out[i] = x as% u64;
+        carry = x >> 64;
+    }
+}
+
+// The constant p*f + n*g, or false when the search does not keep it. The
+// i128 search needs each product and the sum in that range.
+fn constant(out: &mut [u64;5], a: &[u64], x: usize, f: u64, b: &[u64], y: usize, g: u64, wide: bool) -> bool {
+    accumulate(&mut out,&a,x,f);
+    if !wide {
+        let mut other = [0u64;5];
+        accumulate(&mut other,&b,y,g);
+        if !within(&out,2) || !within(&other,2) { return false; }
+    }
+    accumulate(&mut out,&b,y,g);
+    if wide { narrow(&out) } else { within(&out,2) }
+}
+
+fn gcd(a: u128, b: u128) -> u128 {
+    let mut x = a;
+    let mut y = b;
+    while y != 0 { let r = x % y; x = y; y = r; }
+    x
+}
+
+// Put one row into `scratch`: a row of the frontier with a positive
+// coefficient in the column and one with a negative coefficient, each times
+// the least factor that removes the variable. False when a value leaves the
+// range that evidence or the search keeps.
+fn combine(scratch: &mut [u64], f: &Frontier, p: usize, n: usize, column: usize, wide: bool) -> bool {
+    let a = magnitude(coefficient(&f.cells,p,column));
+    let b = magnitude(coefficient(&f.cells,n,column));
+    let common = gcd(a,b);
+    if b/common > 18446744073709551615 || a/common > 18446744073709551615 { return false; }
+    let first = (b/common) as% u64;
+    let second = (a/common) as% u64;
+    let end = 2*f.variables;
+    let mut c = [0u64;5];
+    if !constant(&mut c,&f.cells,p+end,first,&f.cells,n+end,second,wide) { return false; }
+    for i in 0usize..WORDS { scratch[end+i] = c[i]; }
+    for k in 0usize..f.variables {
+        let x = np_num::mul(coefficient(&f.cells,p,k),first as i128);
+        let y = np_num::mul(coefficient(&f.cells,n,k),second as i128);
+        if !x.good || !y.good { return false; }
+        let sum = np_num::add(x.v,y.v);
+        if !sum.good { return false; }
+        scratch[2*k] = low(sum.v);
+        scratch[2*k+1] = high(sum.v);
+    }
+    for k in end+WORDS..f.stride {
+        let sum = (f.cells[p+k] as u128)*(first as u128);
+        let more = (f.cells[n+k] as u128)*(second as u128);
+        if sum > MAX_WEIGHT as u128 || more > MAX_WEIGHT as u128 || sum+more > MAX_WEIGHT as u128 { return false; }
+        scratch[k] = (sum+more) as% u64;
+    }
+    true
+}
+
+// Add a row. The answer is whether it is a contradiction. The row stays in
+// `row`, so its weights are there.
+fn insert(f: &mut Frontier, row: &[u64], at: usize, bounded: bool) -> bool uses alloc {
+    let end = 2*f.variables;
+    let mut free = true;
+    for k in 0usize..end { if row[at+k] != 0 { free = false; } }
+    if free { return negative(&row,at+end); }
+    let i = place(&f,&row,at);
+    if same(&f,i,&row,at) {
+        let slot = f.order[i]*f.stride;
+        if less(&row,at+end,&f.cells,slot+end) {
+            for k in 0usize..f.stride { f.cells[slot+k] = row[at+k]; }
+        }
+        return false;
+    }
+    if bounded && f.count >= MAX_LIVE_ROWS { return false; }
+    let slot = f.count*f.stride;
+    for k in 0usize..f.stride {
+        if slot+k < f.cells.len() { f.cells[slot+k] = row[at+k]; } else { push(&mut f.cells,row[at+k]); }
+    }
+    let count = f.count;
+    if count >= f.order.len() { index(&mut f.order,count); }
+    let mut j = count;
+    while j > i { let moved = f.order[j-1]; f.order[j] = moved; j -= 1; }
+    f.order[i] = count;
+    f.count = count+1;
+    false
+}
+
+// The variable whose elimination makes the fewest pairs, or `variables`.
+// The rows of a variable with one sign only are dropped.
+fn best_column(f: &Frontier) -> usize {
+    let mut best = f.variables;
+    let mut fewest = 0usize;
+    for k in 0usize..f.variables {
+        let mut positive = 0usize;
+        let mut other = 0usize;
+        for i in 0usize..f.count {
+            let c = coefficient(&f.cells,i*f.stride,k);
+            if c > 0 { positive += 1; }
+            if c < 0 { other += 1; }
+        }
+        if positive+other > 0 && (best == f.variables || positive*other < fewest) { best = k; fewest = positive*other; }
+    }
+    best
+}
+
+fn answer(weights: &mut Vec<u64>, row: &[u64], from: usize, rows: usize) uses alloc {
+    for i in 0usize..rows { push(&mut weights,row[from+i]); }
+}
+
+// Remove one variable from `f` and leave the result in `next`. The answer
+// is 1 for a contradiction, whose weights are then in `scratch`, 2 when the
+// pairs are used up and 0 otherwise.
+fn eliminate(f: &Frontier, next: &mut Frontier, scratch: &mut Vec<u64>, column: usize, pairs: &mut usize, wide: bool) -> u64 uses alloc {
+    next.count = 0;
+    let mut positive: Vec<usize> = vec_new();
+    let mut other: Vec<usize> = vec_new();
+    for i in 0usize..f.count {
+        let slot = f.order[i]*f.stride;
+        let c = coefficient(&f.cells,slot,column);
+        if c > 0 { index(&mut positive,slot); }
+        if c < 0 { index(&mut other,slot); }
+        if c == 0 { let _known = insert(&mut next,&f.cells,slot,false); }
+    }
+    for i in 0usize..positive.len() {
+        for j in 0usize..other.len() {
+            if pairs == 0 { return 2; }
+            pairs -= 1;
+            if !combine(&mut scratch,&f,positive[i],other[j],column,wide) { continue; }
+            if insert(&mut next,&scratch,0,true) { return 1; }
+        }
+    }
+    0
+}
+
+// Weights for branch i, one for each of its rows. With `wide` the constant
+// of a combined row stays exact up to 192 bits: makoto-linear/4 searches a
+// prepared goal in this way, because the refutation of a u128 bound with
+// slack needs a constant near -2^128.
+pub fn refute(b: &Branches, i: usize, wide: bool, weights: &mut Vec<u64>) -> bool uses alloc {
+    let rows = b.list[BRANCH*i+1] as usize;
+    let columns = b.list[BRANCH*i+2] as usize;
+    if rows == 0 || rows > MAX_INPUT_ROWS || columns == 0 || columns > MAX_VARIABLES+1 { return false; }
+    let variables = columns-1;
+    let mut f = new(variables,rows);
+    let mut next = new(variables,rows);
+    let end = 2*variables;
+    let mut scratch: Vec<u64> = vec_new();
+    let mut opposite: Vec<u64> = vec_new();
+    for k in 0usize..f.stride { push(&mut scratch,0); push(&mut opposite,0); }
+    for r in 0usize..rows {
+        for k in 0usize..f.stride { scratch[k] = 0; }
+        let mut good = true;
+        for k in 0usize..variables {
+            let c = np_rows::cell(&b,i,r,k+1);
+            scratch[2*k] = low(c);
+            scratch[2*k+1] = high(c);
+            let other = np_num::neg(c);
+            if !other.good { good = false; }
+            opposite[2*k] = low(other.v);
+            opposite[2*k+1] = high(other.v);
+        }
+        let c = np_rows::cell(&b,i,r,0);
+        scratch[end] = low(c);
+        scratch[end+1] = high(c);
+        if c < 0 { for k in 2usize..WORDS { scratch[end+k] = 18446744073709551615; } }
+        scratch[end+WORDS+r] = 1;
+        // A premise and the negated goal often give two opposite bounds at
+        // once, also on paths with many other variables.
+        if good {
+            let at = place(&f,&opposite,0);
+            if same(&f,at,&opposite,0) {
+                let slot = f.order[at]*f.stride;
+                let mut sum = [0u64;5];
+                if constant(&mut sum,&scratch,end,1,&f.cells,slot+end,1,wide) && sum[WORDS-1] >= TOP {
+                    for k in 0usize..rows { push(&mut weights,if k == r { 1u64 } else { f.cells[slot+end+WORDS+k] }); }
+                    return true;
+                }
+            }
+        }
+        if insert(&mut f,&scratch,0,true) { answer(&mut weights,&scratch,end+WORDS,rows); return true; }
+    }
+    let mut pairs = MAX_PAIRS;
+    let mut turn = false;
+    let mut column = best_column(&f);
+    while column < variables {
+        let mut found = 0u64;
+        if turn { found = eliminate(&next,&mut f,&mut scratch,column,&mut pairs,wide); }
+        else { found = eliminate(&f,&mut next,&mut scratch,column,&mut pairs,wide); }
+        if found == 2 { return false; }
+        if found == 1 { answer(&mut weights,&scratch,end+WORDS,rows); return true; }
+        turn = !turn;
+        column = if turn { best_column(&next) } else { best_column(&f) };
+    }
+    false
+}
+
+// ---- Tests -----------------------------------------------------------------
+
+// Add a branch whose cells are numerals with one space between them.
+pub fn system(b: &mut Branches, columns: usize, cells: &[u8]) uses alloc {
+    let mut count = 1usize;
+    for i in 0usize..cells.len() { if cells[i] == 32 { count += 1; } }
+    np_rows::open_branch(&mut b,count/columns,columns);
+    let mut from = 0usize;
+    for i in 0usize..cells.len()+1 {
+        if i < cells.len() && cells[i] != 32 { continue; }
+        let n = np_num::text_value(&cells[from..i]);
+        np_rows::add_cell(&mut b,n.v);
+        from = i+1;
+    }
+}
+
+// Whether weights cancel every variable of branch i and leave a negative
+// constant. A partial sum may leave i128 as long as the final sum fits.
+pub fn contradiction(b: &Branches, i: usize, weights: &[u64]) -> bool {
+    let rows = b.list[BRANCH*i+1] as usize;
+    let columns = b.list[BRANCH*i+2] as usize;
+    if weights.len() != rows { return false; }
+    for k in 0usize..columns {
+        let mut sum = 0i128;
+        for r in 0usize..rows { sum = sum +% (weights[r] as i128) *% np_rows::cell(&b,i,r,k); }
+        if k == 0 && sum >= 0 || k > 0 && sum != 0 { return false; }
+    }
+    true
+}
+
+fn finds(columns: usize, cells: &[u8], wide: bool, weights: &mut Vec<u64>) -> bool uses alloc {
+    let mut b = np_rows::no_branches();
+    system(&mut b,columns,&cells);
+    refute(&b,0,wide,&mut weights) && contradiction(&b,0,&weights)
+}
+fn witnessed(columns: usize, cells: &[u8]) -> bool uses alloc {
+    let mut b = np_rows::no_branches();
+    system(&mut b,columns,&cells);
+    let mut weights: Vec<u64> = vec_new();
+    refute(&b,0,false,&mut weights) && contradiction(&b,0,&weights)
+}
+fn stays_open(columns: usize, cells: &[u8]) -> bool uses alloc {
+    let mut weights: Vec<u64> = vec_new();
+    !finds(columns,&cells,false,&mut weights) && weights.len() == 0
+}
+
+#[test]
+fn several_eliminations_preserve_original_row_weights() uses alloc {
+    // 2x >= 3y, y >= 1, x <= 1, a second bound of y and an unrelated variable.
+    assert witnessed(4,b"0 2 -3 0 0 0 1 0 -1 0 1 0 1 -1 0 0 -90 0 0 1");
+    assert witnessed(1,b"0 -1");
+}
+
+#[test]
+fn wide_constants_keep_combinations_past_the_i128_range() uses alloc {
+    // 3x >= 2^126 + 1 and 2x <= 2^125. The only combination takes the first
+    // constant past the least i128. The final constant is -2^125 - 2.
+    let rows = b"-85070591730234615865843651857942052865 3 42535295865117307932921825928971026432 -2";
+    let mut weights: Vec<u64> = vec_new();
+    assert !finds(2,&rows,false,&mut weights);
+    assert finds(2,&rows,true,&mut weights);
+    assert weights[0] == 2 && weights[1] == 3;
+}
+
+#[test]
+fn open_and_invalid_systems_stay_open() uses alloc {
+    assert stays_open(2,b"-1 1 1 -1");
+    assert stays_open(2,b"-1 1 0 -170141183460469231731687303715884105728");
+    let mut b = np_rows::no_branches();
+    np_rows::open_branch(&mut b,0,0);
+    np_rows::open_branch(&mut b,2,0);
+    np_rows::open_branch(&mut b,257,1);
+    let mut weights: Vec<u64> = vec_new();
+    assert !refute(&b,0,false,&mut weights);
+    assert !refute(&b,1,false,&mut weights);
+    assert !refute(&b,2,false,&mut weights);
+    assert weights.len() == 0;
+}
+
+#[test]
+fn pairs_that_overflow_are_skipped() uses alloc {
+    // The factor for the strongest upper bound exceeds u64. A weaker bound
+    // still gives weights.
+    assert witnessed(2,b"-1 1 0 -170141183460469231731687303715884105728 0 -2");
+}
+
+#[test]
+fn weights_stay_in_the_range_of_evidence() uses alloc {
+    let mut weights: Vec<u64> = vec_new();
+    assert finds(2,b"-1 1 0 -9223372036854775807",false,&mut weights);
+    assert weights[0] == MAX_WEIGHT && weights[1] == 1;
+    assert stays_open(2,b"-1 1 0 -9223372036854775808");
+}

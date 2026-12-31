@@ -3,8 +3,6 @@
 //! decomposition: all terms contribute to the same checked integer sum.
 mod emit;
 mod places;
-#[cfg(test)]
-mod tests;
 
 use crate::interventions::{support, Response};
 

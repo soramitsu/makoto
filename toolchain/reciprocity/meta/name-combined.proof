@@ -1,0 +1,169 @@
+; A successful fallback supplies the active row directly. Specialize
+; the capacity theorem to this row, without assuming a separate bound
+; on the returned identifier or excluding the sentinel by hypothesis.
+(def NxField (-> JfAddr BiI BiI BiI BiI Prop)
+  (fn at JfAddr w BiI len BiI n BiI id BiI
+    (And (BiLt id n) (Pi col BiI (-> (BiLt col w) (BiLt (at id col) len))))))
+(thm NxChecked
+  (Pi at JfAddr w BiI len BiI n BiI id BiI
+    (-> (NyReads at w len n) (BiLt id n) (NxField at w len n id)))
+  (fn at JfAddr w BiI len BiI n BiI id BiI safe (NyReads at w len n) lt (BiLt id n)
+    (pair (BiLt id n) (Pi col BiI (-> (BiLt col w) (BiLt (at id col) len))) lt
+      (fn col BiI field (BiLt col w) (safe id col lt field)))))
+(thm NxSmallField
+  (Pi at JfAddr F RwAddr len BiI n BiI g BiI id BiI local PzLocalCall outer PzOuterCall
+      S MsState x MsWord U MsState
+    (-> (NyReads at MaFour len n) (NqSmallBranch at F n g id local outer S x U)
+        (NxField at MaFour len n id)))
+  (fn at JfAddr F RwAddr len BiI n BiI g BiI id BiI local PzLocalCall outer PzOuterCall
+      S MsState x MsWord U MsState safe (NyReads at MaFour len n)
+      branch (NqSmallBranch at F n g id local outer S x U)
+    (NxChecked at MaFour len n id safe
+      (branch (BiLt id n)
+        (fn d BiI read (NsSmallLocal n g id d) call (local d S x U)
+          (left (BiLt id n) (And (Not (BiLt id g)) (PdPlus (BiS id) d n))
+            (NsSmallLocalRead n g id d read)))
+        (fn value MsWord read (NsSmallGlobal at F n g id value) call (outer value S x U)
+          (left (BiLt id n) (And (BiLt id g) (McWordEq value (F (at id Pk2))))
+            (NsSmallGlobalRead at F n g id value read)))))))
+(thm NxJointField
+  (Pi at JfAddr F RwAddr len BiI n BiI g BiI id BiI local PzLocalCall outer PzOuterCall
+      S MsState x MsWord U MsState
+    (-> (NyReads at MaThree len n) (NqJointBranch at F n g id local outer S x U)
+        (NxField at MaThree len n id)))
+  (fn at JfAddr F RwAddr len BiI n BiI g BiI id BiI local PzLocalCall outer PzOuterCall
+      S MsState x MsWord U MsState safe (NyReads at MaThree len n)
+      branch (NqJointBranch at F n g id local outer S x U)
+    (NxChecked at MaThree len n id safe
+      (branch (BiLt id n)
+        (fn d BiI read (NsJointLocal n g id d) call (local d S x U)
+          (left (BiLt id n) (And (Not (BiLt id g)) (PdPlus (BiS id) d n))
+            (NsJointLocalRead n g id d read)))
+        (fn value MsWord read (NsJointGlobal at F n g id value) call (outer value S x U)
+          (left (BiLt id n) (And (BiLt id g) (McWordEq value (F (at id Pk2))))
+            (NsJointGlobalRead at F n g id value read)))))))
+
+; One path fixes the vector, length and active prefix. Choose a single
+; history for all observations and retain the capacity proof both for
+; the whole prefix and for the particular row selected by each call.
+(def NxSmallQueries (-> RwAddr JwIndex JfAddr ByteStream RwAddr BiI BiI BiI MdNames PaCtx Prop)
+  (fn word RwAddr idx JwIndex at JfAddr s ByteStream F RwAddr len BiI g BiI n BiI
+      N MdNames L PaCtx
+    (Pi d MsDecode m RwMemory key RwKey flag RwFlag base MsState
+        t ByteStream i BiI j BiI name MdName id BiI S MsState x MsWord U MsState
+      (-> (RwZero flag) (PnReach d base)
+          (PzIndices key word) (BiNat i) (BnSlice t i j name)
+          (NsSmallFind idx at F s t i j n id)
+          (NqSmallBranch at F n g id
+            (PzBound (PnArena d m key flag word) word) (PzReuse d base) S x U)
+          (And (NxField at MaFour len n id)
+               (PaDone d S x U (PkLookup (PzGlobals N (d base)) L name)))))))
+(thm NxSmallCombined
+  (-> BiInj BiSep BiKeys (Pi word RwAddr idx JwIndex at JfAddr s ByteStream F RwAddr len BiI g BiI n BiI
+    (-> (NvPath (NvSmall word idx at) F len g n)
+        (JfStride at MaFour) (JwFits word idx BiZ) (JwFits word idx MaOne)
+        (Pi p Prop
+          (-> (Pi A PlTable V PlStack N MdNames L PaCtx
+            (-> (NpTrack (NpSmall word idx at) PlSmallTest s F g n A V N L)
+                (BiNat n) (NyReads at MaFour len n)
+                (NxSmallQueries word idx at s F len g n N L) p))
+              p)))))
+  (fn inj BiInj sep BiSep keys BiKeys word RwAddr idx JwIndex at JfAddr s ByteStream F RwAddr len BiI g BiI n BiI
+      raw (NvPath (NvSmall word idx at) F len g n)
+      stride (JfStride at MaFour) f0 (JwFits word idx BiZ) f1 (JwFits word idx MaOne)
+      p Prop use (Pi A PlTable V PlStack N MdNames L PaCtx
+            (-> (NpTrack (NpSmall word idx at) PlSmallTest s F g n A V N L)
+                (BiNat n) (NyReads at MaFour len n)
+                (NxSmallQueries word idx at s F len g n N L) p))
+    (NvPathOk (NvSmall word idx at) (NpSmall word idx at) at MaFour F len g n
+      (NvSmallOk word idx at) raw p
+      (fn path (NtPath (NpSmall word idx at) F g n) history (NyHistory at MaFour len n)
+        (NyCapacity inj sep at MaFour len n stride history p
+          (fn nn (BiNat n) safe (NyReads at MaFour len n)
+            (NtSmallObserve inj sep keys word idx at s F g n f0 f1 path p
+              (fn A PlTable V PlStack N MdNames L PaCtx
+                  trace (NpTrack (NpSmall word idx at) PlSmallTest s F g n A V N L)
+                  observe (Pi d MsDecode m RwMemory key RwKey flag RwFlag base MsState
+                              t ByteStream i BiI j BiI name MdName id BiI S MsState x MsWord U MsState
+                            (-> (RwZero flag) (PnReach d base)
+                                (PzIndices key word) (BiNat i) (BnSlice t i j name)
+                                (NsSmallFind idx at F s t i j n id)
+                                (NqSmallBranch at F n g id
+                                  (PzBound (PnArena d m key flag word) word) (PzReuse d base) S x U)
+                                (PaDone d S x U (PkLookup (PzGlobals N (d base)) L name))))
+                (use A V N L trace nn safe
+                  (fn d MsDecode m RwMemory key RwKey flag RwFlag base MsState
+                      t ByteStream i BiI j BiI name MdName id BiI S MsState x MsWord U MsState
+                      zero (RwZero flag) reach (PnReach d base)
+                      indices (PzIndices key word) ni (BiNat i) bytes (BnSlice t i j name)
+                      run (NsSmallFind idx at F s t i j n id)
+                      branch (NqSmallBranch at F n g id
+                        (PzBound (PnArena d m key flag word) word) (PzReuse d base) S x U)
+                    (pair (NxField at MaFour len n id)
+                      (PaDone d S x U (PkLookup (PzGlobals N (d base)) L name))
+                      (NxSmallField at F len n g id
+                        (PzBound (PnArena d m key flag word) word) (PzReuse d base)
+                        S x U safe branch)
+                      (observe d m key flag base t i j name id S x U
+                        zero reach indices ni bytes run branch))))))))))))
+
+(def NxJointQueries (-> RwAddr JwIndex JfAddr ByteStream RwAddr BiI BiI BiI MdNames PaCtx Prop)
+  (fn word RwAddr idx JwIndex at JfAddr s ByteStream F RwAddr len BiI g BiI n BiI
+      N MdNames L PaCtx
+    (Pi d MsDecode m RwMemory key RwKey
+        t ByteStream i BiI j BiI name MdName id BiI S MsState x MsWord U MsState
+      (-> (Pi value MsWord (PzInert (PzKey key word Pk3 value)))
+          (PzIndices key word) (BiNat i) (BnSlice t i j name)
+          (NsJointFind idx at F s t i j n id)
+          (NqJointBranch at F n g id
+            (PzBound (PnGraph d m key word) word) (PzCst (PnGraph d m key word)) S x U)
+          (And (NxField at MaThree len n id)
+               (PaDone d S x U (PkLookup (PzGlobals N (PzGlobalMap key word)) L name)))))))
+(thm NxJointCombined
+  (-> BiInj BiSep BiKeys (Pi word RwAddr idx JwIndex at JfAddr s ByteStream F RwAddr len BiI g BiI n BiI
+    (-> (NvPath (NvJoint word idx at) F len g n)
+        (JfStride at MaThree)
+        (Pi p Prop
+          (-> (Pi A PlTable V PlStack N MdNames L PaCtx
+            (-> (NpTrack (NpJoint word idx at) PlJointTest s F g n A V N L)
+                (BiNat n) (NyReads at MaThree len n)
+                (NxJointQueries word idx at s F len g n N L) p))
+              p)))))
+  (fn inj BiInj sep BiSep keys BiKeys word RwAddr idx JwIndex at JfAddr s ByteStream F RwAddr len BiI g BiI n BiI
+      raw (NvPath (NvJoint word idx at) F len g n)
+      stride (JfStride at MaThree)
+      p Prop use (Pi A PlTable V PlStack N MdNames L PaCtx
+            (-> (NpTrack (NpJoint word idx at) PlJointTest s F g n A V N L)
+                (BiNat n) (NyReads at MaThree len n)
+                (NxJointQueries word idx at s F len g n N L) p))
+    (NvPathOk (NvJoint word idx at) (NpJoint word idx at) at MaThree F len g n
+      (NvJointOk word idx at) raw p
+      (fn path (NtPath (NpJoint word idx at) F g n) history (NyHistory at MaThree len n)
+        (NyCapacity inj sep at MaThree len n stride history p
+          (fn nn (BiNat n) safe (NyReads at MaThree len n)
+            (NtJointObserve inj sep keys word idx at s F g n path p
+              (fn A PlTable V PlStack N MdNames L PaCtx
+                  trace (NpTrack (NpJoint word idx at) PlJointTest s F g n A V N L)
+                  observe (Pi d MsDecode m RwMemory key RwKey
+                              t ByteStream i BiI j BiI name MdName id BiI S MsState x MsWord U MsState
+                            (-> (Pi value MsWord (PzInert (PzKey key word Pk3 value)))
+                                (PzIndices key word) (BiNat i) (BnSlice t i j name)
+                                (NsJointFind idx at F s t i j n id)
+                                (NqJointBranch at F n g id
+                                  (PzBound (PnGraph d m key word) word) (PzCst (PnGraph d m key word)) S x U)
+                                (PaDone d S x U (PkLookup (PzGlobals N (PzGlobalMap key word)) L name))))
+                (use A V N L trace nn safe
+                  (fn d MsDecode m RwMemory key RwKey
+                      t ByteStream i BiI j BiI name MdName id BiI S MsState x MsWord U MsState
+                      inert (Pi value MsWord (PzInert (PzKey key word Pk3 value)))
+                      indices (PzIndices key word) ni (BiNat i) bytes (BnSlice t i j name)
+                      run (NsJointFind idx at F s t i j n id)
+                      branch (NqJointBranch at F n g id
+                        (PzBound (PnGraph d m key word) word) (PzCst (PnGraph d m key word)) S x U)
+                    (pair (NxField at MaThree len n id)
+                      (PaDone d S x U (PkLookup (PzGlobals N (PzGlobalMap key word)) L name))
+                      (NxJointField at F len n g id
+                        (PzBound (PnGraph d m key word) word) (PzCst (PnGraph d m key word))
+                        S x U safe branch)
+                      (observe d m key t i j name id S x U
+                        inert indices ni bytes run branch))))))))))))

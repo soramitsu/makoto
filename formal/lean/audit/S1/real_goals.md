@@ -29,7 +29,9 @@ sh "$audit/real_goals.sh" --work /tmp/s1-acceptance \
 The standalone controls check six accepted reports or release verdicts
 and 38 refusals. They need neither observer. The full command builds
 the [native comparison driver](../../../native/s1_comparison/README.md)
-and its checkers in a temporary directory. The shell runs Cargo and Lean.
+and its checkers in a temporary directory. The shell builds the observer
+with the compiler in `MAKOTO_SEED`, or `target/toolchain/makoto-seed`, and
+runs Lean.
 Makoto binds their source bytes, compares transcripts and constructs the
 combined report. The separate library export command below and the
 remaining host-call audit use Python 3.12. Set
@@ -91,10 +93,10 @@ trusts the cached objects and skips independent kernel replay.
 
 ## Reading the result
 
-* `inputs/` contains the Core, Rust `.ukehi` and `.lean-observation` files.
+* `inputs/` contains the Core, production `.ukehi` and `.lean-observation` files.
   Both observers require canonical bytes. The Lean observer uses a
   [proved equivalent packing operation](RealGoals.lean) for larger inputs.
-* The [Rust observer](real_goals.rs) runs production validation and requires
+* The [observer](observers/goals.mkt) runs production validation and requires
   empty assumption ledgers. It uses V2 for services and providers. For
   V1 packages it also checks identical ordered statement IDs and text
   under V1 and V2. It uses the same V2 term printer as the generated
@@ -102,6 +104,8 @@ trusts the cached objects and skips independent kernel replay.
   checks the original Core digest and the body inventory in Core order
   and compares obligation IDs, binder spellings and carriers, hypotheses
   and claims in each function's enumeration order.
+  The `rust` member of the report has the digests of the Makoto sources of
+  the observer. The published reports have those of the former Rust sources.
 * The optional Windows comparison checks a common target and compiler
   build across the packet, package name and kind, rule version, Core,
   definitions and prelude, and every ordered obligation ID, class and
@@ -272,8 +276,8 @@ sh "$audit/windows_host.sh" --work /tmp/s1-host \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
 ```
 
-The [driver](windows_host.sh) observes the 52 host records in a disposable
-Rust build. Use Kamotsu built from this checkout for the
+The [driver](windows_host.sh) observes the 52 host records in a private
+copy of the sources. Use Kamotsu built from this checkout for the
 [Makoto generator](inventory/hosts/src/main.mkt). It compares the records
 with the standard declarations and the built-in wipe rule and supplies
 the bounds for the call-site trials. The generated Lean theorems check
@@ -414,7 +418,7 @@ literal statements and the original evidence bytes to the independent
 replays each proof at the exact statement used for hashing.
 It audited 41 theorem declarations and refused 25 changes.
 
-For `echo`, the disposable Rust observer can also save the actual emitted
+For `echo`, the same observer can also save the actual emitted
 definitions and original statements alongside its comparison rows.
 [The statement checker](../../../native/s1_goals/src/service.mkt)
 regenerates the ordered base. The
@@ -448,7 +452,7 @@ still require proofs.
 Run the [combined audit](windows_claims.sh) with the output of
 `real_goals.sh --suite windows-release --declarations`. It requires the
 five `.json` and `.json.lean-observation` pairs, the corresponding reviewed
-releases, and a trusted package audit directory. It builds the Rust
+releases, and a trusted package audit directory. It builds the
 observer once, checks the ordered release identities and evidence,
 and elaborates the original propositions in Lean. Each proof module is
 replayed by `leanchecker` and checked for unexpected dependencies.
@@ -664,7 +668,7 @@ theorem audit. The [shell host](service.sh) extracts each unique Ofuda,
 checks parent source bytes, links trusted parent objects and runs Lean
 and `leanchecker` in dependency order. It uses `unzip`, `shasum`, `jq`
 and the Lean version in `formal/lean/lean-toolchain`. The worker audit
-also builds [the Rust observer](production.rs) with Cargo offline.
+also builds [the observer](observers/production.mkt) of the Makoto toolchain.
 
 For the Gate and constructor audits, the [corpus runner](service/corpus.sh)
 checks the library export table and release patch digests. The Makoto
@@ -1857,8 +1861,9 @@ arms and blocks. [The type traversal](ValidatorBridgeSpecClosure.lean)
 includes dependencies through cyclic type definitions. The package
 result still requires the call checker and the entire evidence table.
 
-[The Rust comparison](validator_bridge.sh) builds with offline Cargo in
-a temporary tree. It checks all 3,798 ordered function pairs, including
+[The comparison](validator_bridge.sh) builds the [observer](observers/s1_graphs.mkt)
+of the [Makoto validator](../../../../toolchain/validate) from a frozen copy
+of its modules. It checks all 3,798 ordered function pairs, including
 202 self pairs, all seven lemma pairs, 16 specification rows and five
 type rows. The Windows examples have no predicate edges. The extra
 self-dependency case exercises rejection there. Six changes to the
@@ -1896,17 +1901,19 @@ limit, depth and evaluator fuel. The [example](ValidatorBridgeJoinBranchCases.le
 proves this for both values of the Boolean parameter.
 
 [The comparison](validator_join.sh) audits 85 named conclusions and
-910 theorem declarations including helpers. A disposable validator
-build compares all 4,225 ordered Rust joins of 65 optional states with
-the Lean results. It rejects an invented exit, five shortened state
+910 theorem declarations including helpers. The [observer](observers/s1_flow.mkt)
+of the Makoto validator compares all 4,225 ordered joins of 65 optional
+states with the Lean results. Its states always have the locals of one
+body. Where two reference states differ in length, the observer joins them
+on the locals of both. It rejects an invented exit, five shortened state
 fields and a changed hole mark.
 
 [The branch probe](ValidatorBridgeJoinBranchProbe.lean) emits 48 Core
 programs. Each arm can leave the local untouched, initialize it, return
 or stop at `Unreachable`. The suffix either falls through or returns
-the local or parameter. Rust checks both arm exits, the result of
+the local or parameter. The validator checks both arm exits, the result of
 `Body::stmt` on the `If` and the `validate_partial` verdict for each
-program. These programs have no designated entry. Rust accepted 21,
+program. These programs have no designated entry. The validator accepted 21,
 refused seven with E0904 and refused 20 with E0907. Changes to either
 arm exit, the merged exit and the verdict failed at the edited fields.
 
@@ -1922,7 +1929,7 @@ allows bounds, overflow, division, shift, variant, unreachable and
 limit faults.
 
 [The nested cases](ValidatorBridgeJoinNestedCases.lean) take a
-continue and a break in 10 and 7 ticks. Rust agreed on all six
+continue and a break in 10 and 7 ticks. The validator agreed on all six
 programs, accepting one. The slot check accepted 12 of 74 executable
 bodies across nine Windows packages. No complete package passed
 this restricted check.
@@ -1956,8 +1963,8 @@ one observation for entry and each outer statement.
 
 [The Windows probe](ValidatorBridgeJoinTraceProbe.lean) matched all 71
 initial states and 764 outer statement exits in order. The independent
-[Rust observer](validator_join.rs) ran `validate_partial` on all 15
-programs and `Body::stmt` on those 71 bodies. It compared both bit
+[observer](observers/s1_flow.mkt) ran the validator on all 15 programs and
+its statement rules on those 71 bodies. It compared both bit
 vectors, hole marks, variant facts and vector lengths at each live
 position. The 764 live rows have empty hole, variant and length lists.
 The 71 terminal positions have no successor state. Nonempty lists
@@ -1985,7 +1992,7 @@ handles. The [handoff theorem](ValidatorBridgeJoinServiceTransfer.lean)
 relates the closure's observed handle slots to the runtime move.
 
 [The probe](ValidatorBridgeJoinServiceProbe.lean) and the
-[independent validator](validator_service.rs) produced identical
+[independent validator](observers/s1_flow.mkt) produced identical
 ordered states at 14 positions in `serve_connection`, 29 in `main`
 and three in the forwarding closure. The seven refusal controls cover
 an invalid mutex copy at the local and program checks, a repeated
@@ -2026,12 +2033,12 @@ moves a synthetic ghost binding into a branch. It also tests a changed
 inner assignment with an unchanged outer join, five malformed loops
 and insufficient fuel.
 
-In a disposable validator build the [Makoto driver](../../../native/s1_validator/src/flow.mkt)
-instruments the single call to `Body::stmt` in `Body::block`. The
-[observer](validator_nested.rs) delegates each statement to the
-original method and records its return in order. It skips provisional
-loop rounds when the validator suppresses diagnostics. The source
-inventory must match the expected test and dispatch edits. Across
+The validator keeps its states private, so [the build](observers/build.sh)
+gives the [observer](observers/s1_flow.mkt) a copy of `val_body.mkt` that
+also stores the state after each nested statement. The build refuses a
+source in which any of the five edited places does not occur exactly once.
+The rules themselves stay as they are. The observer skips provisional loop
+rounds when the validator suppresses diagnostics. Across
 all 15 inputs, 35 of 74 bodies had nested statements. The probe
 reconstructs 1,377 observations in traversal order in `ordered.rows`.
 It compares the 74 starts and 807 outer exits with the 835 ordinary

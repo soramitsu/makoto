@@ -13,15 +13,15 @@ usage: bash linked_library_coverage.sh [--release]
 Supply all three proof-coverage reports with their producing executable,
 or use a Lean proof mode under lake env. --remaining writes a fresh TSV
 of IDs outside the complete audit scope regardless of which proofs ran.
---release selects optimized Rust libraries for the observers.
+--release is accepted for older command lines and has no effect.
 EOF
 }
 invalid() { usage >&2; exit 2; }
-text= collections= kvstore= compiler= remaining= traces= controls= release=
+text= collections= kvstore= compiler= remaining= traces= controls=
 helpers=0 lemmas=0 all=0
 while (( $# )); do
     case $1 in
-        --release) release=--release ;;
+        --release) ;;
         --report-controls) controls=--controls ;;
         --prove-helpers) helpers=1 ;;
         --prove-lemmas) lemmas=1 ;;
@@ -62,7 +62,7 @@ trap 'rm -r "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 . "$here/linked_text/library.sh"
 library_tools
-library_observer $release
+library_observer
 if [[ $compiler ]]; then
     if [[ -z ${LINKED_COVERAGE:-} ]]; then
         build_library_tool linked_coverage
@@ -77,16 +77,13 @@ export LC_ALL=C
 observe() {
     local package=$1 report=$2
     mkdir "$work/$package"
-    "$work/text-observer" "$work/$package" "$package" "${sources[@]}"
+    library_statements "$work/$package" "$package"
     if [[ $report ]]; then
         bash "$here/linked_coverage/check.sh" "$package" "$work/$package" "$compiler" "$report" $controls
     fi
 }
-sources=("$root"/std/text/src/*.mkt)
 observe makoto_text "$text"
-sources+=("$root"/std/collections/src/*.mkt)
 observe makoto_collections "$collections"
-sources+=("$root"/examples/0.2/kvstore/src/*.mkt)
 observe kvstore "$kvstore"
 "$LINKED_TEXT" makoto_collections compare "$work/makoto_collections" "$prelude" "$work/makoto_text" \
     > "$work/text.count"
@@ -141,7 +138,6 @@ if (( helpers || lemmas )); then
     )
     if (( all )); then
         cmd=(bash "$here/kvstore_decrease.sh")
-        if [[ $release ]]; then cmd+=("$release"); fi
         if [[ $kvstore ]]; then cmd+=(--coverage "$kvstore" --kamotsu "$compiler"); fi
         if [[ $traces ]]; then cmd+=(--traces "$work/traces.json"); fi
         "${cmd[@]}"

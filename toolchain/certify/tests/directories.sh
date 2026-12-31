@@ -167,6 +167,12 @@ error[O0401]: cannot open `proofs/codec`: Permission denied (os error 13)
 error[O0401]: cannot read `src/codec.mkt`: Permission denied (os error 13)
 X
     chmod 755 p/proofs/codec
+    mkdir p/evidence
+    chmod 000 p/evidence
+    answer evidence p/evidence <<'X'
+error[O0801]: cannot list the evidence bundle: Permission denied (os error 13)
+X
+    chmod 755 p/evidence
 fi
 
 # The same length with other bytes is another tree.

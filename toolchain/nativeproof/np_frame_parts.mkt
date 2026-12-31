@@ -1,0 +1,479 @@
+// Parts of the frame translation (np_frames): equal lists by their elements,
+// the case of a returned option, and calls whose observed cells stay.
+use np_goal::Goal;
+use np_goal::PLAIN;
+use np_goal::add_binder;
+use np_goal::binder_count;
+use np_goal::carriers;
+use np_goal::fail;
+use np_map::Table;
+use np_map::append;
+use np_map::contains;
+use np_map::get;
+use np_map::new_table;
+use np_map::set;
+use np_num::lit;
+use np_term::F_BAND;
+use np_term::F_BOR;
+use np_term::F_BXOR;
+use np_term::F_CONCAT;
+use np_term::F_GET;
+use np_term::F_LEN;
+use np_term::F_POW2;
+use np_term::F_PUSH;
+use np_term::F_SOME;
+use np_term::F_SUBRANGE;
+use np_term::F_UPDATE;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::choice;
+use np_term::head;
+use np_term::is_op;
+use np_term::left;
+use np_term::operands;
+use np_term::right;
+use np_term::slot;
+use ob_term::ADD;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BTRUE;
+use ob_term::DIV;
+use ob_term::EQ;
+use ob_term::FORALL;
+use ob_term::IFF;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LIST;
+use ob_term::LIST_C;
+use ob_term::MATCH;
+use ob_term::MOD;
+use ob_term::NAT;
+use ob_term::NEG;
+use ob_term::NONE;
+use ob_term::NOT;
+use ob_term::OPTION_C;
+use ob_term::OR;
+use ob_term::PROJ;
+use ob_term::PROP_C;
+use ob_term::P_NONE;
+use ob_term::P_SOME;
+use ob_term::P_WILD;
+use ob_term::SPECFN;
+use ob_term::STRUCT;
+use ob_term::SUB;
+use ob_term::Terms;
+use ob_term::UPDATE;
+use ob_term::VAR;
+use ob_term::and;
+use ob_term::arg;
+use ob_term::conj;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::imp;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::le;
+use ob_term::leaf;
+use ob_term::lt;
+use ob_term::mk;
+use ob_term::mk3;
+use ob_term::num;
+use ob_term::push;
+use ob_term::seq_get;
+use ob_term::seq_len;
+use ob_term::var;
+use ob_unfold::Definitions;
+
+// The subterms in order, the outer ones first, at most `most`. False when
+// there are more. Scopes, matches and literal lists are not entered.
+pub fn nodes(a: u64, most: usize, out: &mut Vec<u64>, t: &Terms) -> bool uses alloc {
+    let mut todo: Vec<u64> = vec_new();
+    let from = out.len();
+    push(&mut todo,a);
+    while todo.len() > 0 {
+        let x = np_map::pop(&mut todo);
+        if out.len()-from == most { return false; }
+        push(&mut out,x);
+        let k = kind(&t,x);
+        if k != INFIX && k != NEG && k != NOT && k != BNOT && k != PROJ && k != STRUCT && k != UPDATE && k != APP && choice(k) == NO_SLOT { continue; }
+        let n = count(&t,x);
+        let mut i = 0usize;
+        while slot(k,n,i) != NO_SLOT { i += 1; }
+        while i > 0 { i -= 1; push(&mut todo,arg(&t,x,slot(k,n,i))); }
+    }
+    true
+}
+
+pub fn is_spec(a: u64, t: &Terms) -> bool { kind(&t,a) == APP && kind(&t,arg(&t,a,0)) == SPECFN }
+
+// ---- Equal lists -------------------------------------------------------------------------------
+
+pub fn int_list(a: u64, vars: &Table, depth: usize, t: &Terms) -> bool {
+    if depth > 32 { return false; }
+    let k = kind(&t,a);
+    if k == VAR {
+        let c = get(&vars,arg(&t,a,0));
+        if c == 0 { return false; }
+        return kind(&t,c) == LIST_C && kind(&t,arg(&t,c,0)) == INT_C;
+    }
+    if k == LIST { return kind(&t,arg(&t,a,0)) == INT_C; }
+    if applies(&t,a,3) == F_UPDATE || applies(&t,a,3) == F_SUBRANGE || applies(&t,a,2) == F_PUSH { return int_list(arg(&t,a,1),&vars,depth+1,&t); }
+    if applies(&t,a,2) != F_CONCAT { return false; }
+    int_list(arg(&t,a,1),&vars,depth+1,&t) && int_list(arg(&t,a,2),&vars,depth+1,&t)
+}
+
+pub fn shifted(low: u64, x: u64, t: &mut Terms) -> u64 uses alloc { if np_num::is_int(&t,low,0) { x } else { infix(ADD,low,x,&mut t) } }
+
+// The bounds 0 <= lo <= hi <= len(s).
+fn inside(s: u64, lo: u64, hi: u64, out: &mut Vec<u64>, t: &mut Terms) uses alloc {
+    let zero = num(0,&mut t);
+    let n = seq_len(s,&mut t);
+    push(&mut out,le(zero,lo,&mut t));
+    push(&mut out,le(lo,hi,&mut t));
+    push(&mut out,le(hi,n,&mut t));
+}
+
+// Conditions that make a subrange equal to another list, all with proofs of
+// their own. No condition when neither side is a subrange.
+pub fn subrange_parts(a: u64, b: u64, out: &mut Vec<u64>, t: &mut Terms) uses alloc {
+    let mut x = a;
+    let mut y = b;
+    if applies(&t,a,3) != F_SUBRANGE { x = b; y = a; }
+    if applies(&t,x,3) != F_SUBRANGE { return; }
+    let s = arg(&t,x,1);
+    let lo = arg(&t,x,2);
+    let hi = arg(&t,x,3);
+    let b1 = ob_term::binder(b"pointwise",&mut t);
+    let q = var(b1,&mut t);
+    let zero = num(0,&mut t);
+    inside(s,lo,hi,&mut out,&mut t);
+    let width = infix(SUB,hi,lo,&mut t);
+    let mut from = zero;
+    let mut to = width;
+    let mut first = q;
+    let mut second = q;
+    let mut other = y;
+    if applies(&t,y,3) == F_SUBRANGE {
+        other = arg(&t,y,1);
+        let start = arg(&t,y,2);
+        let end = arg(&t,y,3);
+        inside(other,start,end,&mut out,&mut t);
+        let size = infix(SUB,end,start,&mut t);
+        push(&mut out,eq(width,size,&mut t));
+        if start == lo { from = lo; to = hi; }
+        else { first = shifted(lo,q,&mut t); second = shifted(start,q,&mut t); }
+    } else {
+        to = seq_len(y,&mut t);
+        push(&mut out,eq(width,to,&mut t));
+        first = shifted(lo,q,&mut t);
+    }
+    let low = le(from,q,&mut t);
+    let high = lt(q,to,&mut t);
+    let bounds = and(low,high,&mut t);
+    let u = seq_get(s,first,&mut t);
+    let v = seq_get(other,second,&mut t);
+    let same = eq(u,v,&mut t);
+    let body = imp(bounds,same,&mut t);
+    let c = leaf(INT_C,&mut t);
+    push(&mut out,mk3(FORALL,b1,c,body,&mut t));
+}
+
+// ---- Returned options -------------------------------------------------------------------------
+
+// The carrier of the values of an option variable, or 0.
+fn payload(vars: &Table, a: u64, t: &Terms) -> u64 {
+    if kind(&t,a) != VAR { return 0; }
+    let c = get(&vars,arg(&t,a,0));
+    if c == 0 { return 0; }
+    if kind(&t,c) == OPTION_C { arg(&t,c,0) } else { 0 }
+}
+
+// Use the case without a value of a match on a known empty option. Then
+// replace the conclusion that a predicate does not hold by its definition as
+// a premise. Returns that definition, or 0. A failure sets `g.why`.
+pub fn negative_return(d: &Definitions, g: &mut Goal, t: &mut Terms) -> u64 uses alloc {
+    if kind(&t,g.claim) == MATCH {
+        let subject = arg(&t,g.claim,0);
+        let mut known = kind(&t,subject) == NONE;
+        if kind(&t,subject) == VAR {
+            let vars = carriers(&g);
+            let c = payload(&vars,subject,&t);
+            for i in 0usize..g.hyps.len() {
+                let h = g.hyps[i];
+                if c == 0 || !is_op(&t,h,EQ) { continue; }
+                let x = left(&t,h);
+                let y = right(&t,h);
+                let nothing = if x == subject { y } else if y == subject { x } else { 0u64 };
+                if nothing == 0 { continue; }
+                if kind(&t,nothing) == NONE { if arg(&t,nothing,0) == c { known = true; } }
+            }
+        }
+        let mut i = 1usize;
+        while known && i+1 < count(&t,g.claim) {
+            let p = kind(&t,arg(&t,g.claim,i));
+            if p == P_NONE || p == P_WILD { g.claim = arg(&t,g.claim,i+1); known = false; }
+            i += 2;
+        }
+    }
+    if kind(&t,g.claim) != NOT { return 0; }
+    let mut why = 0u64;
+    let part1 = arg(&t,g.claim,0); let body = ob_unfold::unfold_head(&d,part1,&mut why,&mut t);
+    if why != 0 { if g.why == 0 { g.why = why; } return 0; }
+    if body == 0 { return 0; }
+    push(&mut g.hyps,body);
+    g.claim = leaf(ob_term::FALSE,&mut t);
+    body
+}
+
+// The claim in the case with a value of a match on an option that a premise
+// gives, with the value as a new variable, or 0.
+pub fn selected_some(g: &Goal, t: &mut Terms) -> u64 uses alloc {
+    if kind(&t,g.claim) != MATCH { return 0; }
+    let subject = arg(&t,g.claim,0);
+    let vars = carriers(&g);
+    let c = payload(&vars,subject,&t);
+    if c == 0 { return 0; }
+    let mut value = 0u64;
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        if value != 0 || !is_op(&t,h,EQ) { continue; }
+        let x = left(&t,h);
+        let y = right(&t,h);
+        if x == subject && applies(&t,y,1) == F_SOME { value = arg(&t,y,1); }
+        else if y == subject && applies(&t,x,1) == F_SOME { value = arg(&t,x,1); }
+    }
+    if value == 0 { return 0; }
+    let mut i = 1usize;
+    while i+1 < count(&t,g.claim) {
+        let p = arg(&t,g.claim,i);
+        let body = arg(&t,g.claim,i+1);
+        let k = kind(&t,p);
+        i += 2;
+        if k == P_NONE { continue; }
+        if k == P_WILD { return body; }
+        if k != P_SOME { return 0; }
+        let b = np_term::pattern_binder(&t,p);
+        if b == 0 { return body; }
+        let x = var(b,&mut t);
+        let same = eq(x,value,&mut t);
+        let whole = imp(same,body,&mut t);
+        return mk3(FORALL,b,c,whole,&mut t);
+    }
+    0
+}
+
+// ---- Calls that keep their inputs -----------------------------------------------------------
+
+fn relation(d: &Definitions, a: u64, b: u64, t: &mut Terms) -> u64 uses alloc {
+    let c = np_defs::result_carrier(&d,arg(&t,a,0));
+    if kind(&t,c) == PROP_C { infix(IFF,a,b,&mut t) } else { eq(a,b,&mut t) }
+}
+fn changed(call: u64, at: usize, x: u64, t: &mut Terms) -> u64 uses alloc {
+    let mut xs = operands(&t,call);
+    xs[at] = x;
+    mk(APP,&xs,&mut t)
+}
+fn is_small(a: u64, most: usize, t: &Terms) -> bool uses alloc {
+    let mut seen: Vec<u64> = vec_new();
+    nodes(a,most,&mut seen,&t)
+}
+
+// A write outside of a range does not change the elements in the range.
+pub fn sliced_calls(d: &Definitions, a: u64, out: &mut Vec<u64>, t: &mut Terms) uses alloc {
+    let mut all: Vec<u64> = vec_new();
+    let complete = nodes(a,2048,&mut all,&t);
+    for i in 0usize..all.len() {
+        if out.len() >= 8 { return; }
+        let call = all[i];
+        if !is_spec(call,&t) { continue; }
+        if np_defs::arity(&d,arg(&t,call,0)) != count(&t,call)-1 || !is_small(call,192,&t) { continue; }
+        for j in 1usize..count(&t,call) {
+            let x = arg(&t,call,j);
+            if applies(&t,x,3) != F_SUBRANGE { continue; }
+            let list = arg(&t,x,1);
+            let lo = arg(&t,x,2);
+            let hi = arg(&t,x,3);
+            if applies(&t,list,3) != F_UPDATE { continue; }
+            let at = arg(&t,list,2);
+            let below = lt(at,lo,&mut t);
+            let above = le(hi,at,&mut t);
+            let guard = infix(OR,below,above,&mut t);
+            let part2 = arg(&t,list,1); let base = np_term::subrange(part2,lo,hi,&mut t);
+            let other = changed(call,j,base,&mut t);
+            let same = relation(&d,call,other,&mut t);
+            let fact = imp(guard,same,&mut t);
+            if !contains(&out,fact) { push(&mut out,fact); }
+            if out.len() >= 8 { break; }
+        }
+    }
+}
+
+// Lists with bounds on all their elements: list, low and high as evaluated
+// integers.
+pub fn is_bounded(known: &[u64], s: u64, lo: i128, hi: i128, t: &Terms) -> bool {
+    let mut i = 0usize;
+    while i < known.len() {
+        if known[i] == s && lo <= ob_ground::int_of(known[i+1],&t) && ob_ground::int_of(known[i+2],&t) <= hi { return true; }
+        i += 3;
+    }
+    false
+}
+// All lists whose elements the premises bound, in that form.
+pub fn element_bounds(g: &Goal, t: &mut Terms) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..g.hyps.len() {
+        let mut own: Vec<u64> = vec_new();
+        let s = ob_footprint::element_range(g.hyps[i],&mut own,&mut t);
+        if s != 0 { push(&mut out,s); append(&mut out,&own); }
+    }
+    out
+}
+fn between(lo: i128, x: u64, hi: i128, t: &mut Terms) -> u64 uses alloc {
+    let a = lit(lo,&mut t);
+    let b = lit(hi,&mut t);
+    let low = le(a,x,&mut t);
+    let high = le(x,b,&mut t);
+    and(low,high,&mut t)
+}
+
+// A write keeps the value of a call when it misses the cells that the call
+// reads. A test of all elements can change with any element. So the element
+// before and after the write has to satisfy it. A write outside of the list
+// changes nothing.
+pub fn footprints(d: &Definitions, a: u64, known: &[u64], out: &mut Vec<u64>, attempts: &mut usize, t: &mut Terms) uses alloc {
+    let mut all: Vec<u64> = vec_new();
+    let complete = nodes(a,1024,&mut all,&t);
+    for i in 0usize..all.len() {
+        if out.len() >= 12 { return; }
+        let call = all[i];
+        if !is_spec(call,&t) { continue; }
+        if np_defs::arity(&d,arg(&t,call,0)) == np_defs::NONE { continue; }
+        for j in 1usize..count(&t,call) {
+            let x = arg(&t,call,j);
+            if applies(&t,x,3) != F_UPDATE { continue; }
+            if !is_small(call,96,&t) { continue; }
+            if attempts == 0 { break; }
+            attempts -= 1;
+            let list = arg(&t,x,1);
+            let at = arg(&t,x,2);
+            let value = arg(&t,x,3);
+            let fp = ob_footprint::list_footprint(&d,call,j-1,&mut t);
+            if !fp.good { continue; }
+            let mut guards: Vec<u64> = vec_new();
+            if fp.indices.len() > 0 {
+                let part3 = ob_ground::int_of(fp.indices[0],&t); let least = lit(part3,&mut t);
+                let part4 = ob_ground::int_of(fp.indices[fp.indices.len()-1],&t); let most = lit(part4,&mut t);
+                let below = lt(at,least,&mut t);
+                let above = lt(most,at,&mut t);
+                push(&mut guards,infix(OR,below,above,&mut t));
+            }
+            let mut r = 0usize;
+            while r < fp.ranges.len() {
+                let lo = ob_ground::int_of(fp.ranges[r],&t);
+                let hi = ob_ground::int_of(fp.ranges[r+1],&t);
+                r += 2;
+                if !is_bounded(&known,list,lo,hi,&t) {
+                    let before = seq_get(list,at,&mut t);
+                    push(&mut guards,between(lo,before,hi,&mut t));
+                }
+                // A read outside of a list of integers is zero.
+                let mut typed = false;
+                if applies(&t,value,2) == F_GET { typed = lo <= 0 && 0 <= hi && is_bounded(&known,arg(&t,value,1),lo,hi,&t); }
+                if !typed { push(&mut guards,between(lo,value,hi,&mut t)); }
+            }
+            let base = changed(call,j,list,&mut t);
+            let same = relation(&d,call,base,&mut t);
+            let guard = conj(&guards,&mut t);
+            let fact = imp(guard,same,&mut t);
+            if !contains(&out,fact) { push(&mut out,fact); }
+            if out.len() >= 12 { return; }
+        }
+    }
+}
+
+// ---- Copied integer terms ---------------------------------------------------------------------
+
+// A variable stands for every occurrence of the same calculated integer.
+struct Atoms { outer: Table, values: Table, count: usize, fresh: Vec<u64>, visits: usize }
+
+fn small_int(a: u64, outer: &Table, room: &mut usize, t: &Terms) -> bool {
+    if room == 0 { return false; }
+    room -= 1;
+    let k = kind(&t,a);
+    if k == VAR { let c = get(&outer,arg(&t,a,0)); return if c == 0 { false } else { kind(&t,c) == INT_C }; }
+    if k == INT { return true; }
+    if k == NEG { return small_int(arg(&t,a,0),&outer,&mut room,&t); }
+    if k == INFIX {
+        if arg(&t,a,0) > MOD { return false; }
+        if !small_int(left(&t,a),&outer,&mut room,&t) { return false; }
+        return small_int(right(&t,a),&outer,&mut room,&t);
+    }
+    if k != APP { return false; }
+    if applies(&t,a,1) == F_POW2 { return small_int(arg(&t,a,1),&outer,&mut room,&t); }
+    let bits = applies(&t,a,4);
+    if bits == F_BAND || bits == F_BOR || bits == F_BXOR {
+        let sign = kind(&t,arg(&t,a,2));
+        if kind(&t,arg(&t,a,1)) != NAT || (sign != BTRUE && sign != BFALSE) { return false; }
+        if !small_int(arg(&t,a,3),&outer,&mut room,&t) { return false; }
+        return small_int(arg(&t,a,4),&outer,&mut room,&t);
+    }
+    let read = applies(&t,a,2) == F_GET;
+    if !read && applies(&t,a,1) != F_LEN { return false; }
+    if kind(&t,arg(&t,a,1)) != VAR { return false; }
+    let c = get(&outer,arg(&t,arg(&t,a,1),0));
+    if c == 0 { return false; }
+    if kind(&t,c) != LIST_C { return false; }
+    if !read { return true; }
+    kind(&t,arg(&t,c,0)) == INT_C && small_int(arg(&t,a,2),&outer,&mut room,&t)
+}
+
+fn atom(p: &mut Atoms, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    p.visits += 1;
+    if p.visits > 16384 || depth > 128 { return 0; }
+    let k = kind(&t,a);
+    let f = head(&t,a);
+    let opaque = is_op(&t,a,DIV) || is_op(&t,a,MOD) || f == F_POW2 || f == F_BXOR || f == F_BOR || f == F_BAND;
+    let mut room = 64usize;
+    if opaque && small_int(a,&p.outer,&mut room,&t) {
+        let known = get(&p.values,a);
+        if known != 0 { return known; }
+        if p.count >= 32 { return a; }
+        p.count += 1;
+        let b = ob_term::binder(b"integer_value",&mut t);
+        push(&mut p.fresh,b);
+        let v = var(b,&mut t);
+        set(&mut p.values,a,v);
+        return v;
+    }
+    if k != INFIX && k != UPDATE && k != NOT && k != BNOT && k != NEG && k != PROJ && k != APP && k != LIST && choice(k) == NO_SLOT { return a; }
+    let mut xs = operands(&t,a);
+    let mut i = 0usize;
+    while slot(k,xs.len(),i) != NO_SLOT {
+        let at = slot(k,xs.len(),i);
+        i += 1;
+        // The head of a call is no term of its own.
+        if k == APP && at == 0 { continue; }
+        let x = atom(&mut p,xs[at],depth+1,&mut t);
+        if x == 0 { return 0; }
+        xs[at] = x;
+    }
+    mk(k,&xs,&mut t)
+}
+
+pub fn copied_integers(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let outer = carriers(&g);
+    let mut p = Atoms { outer: outer, values: new_table(), count: 0, fresh: vec_new(), visits: 0 };
+    let claim = atom(&mut p,g.claim,0,&mut t);
+    if claim == 0 { return fail(&mut g,b"native proof limit: frame integer terms",&mut t); }
+    g.claim = claim;
+    for i in 0usize..g.hyps.len() {
+        let x = atom(&mut p,g.hyps[i],0,&mut t);
+        if x == 0 { return fail(&mut g,b"native proof limit: frame integer terms",&mut t); }
+        g.hyps[i] = x;
+    }
+    let c = leaf(INT_C,&mut t);
+    for i in 0usize..p.fresh.len() { add_binder(&mut g,p.fresh[i],c,PLAIN); }
+    true
+}

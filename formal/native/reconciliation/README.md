@@ -510,13 +510,15 @@ checks outside this Lean theorem.
 Use the [residual prerequisites](#run-the-residual-checks) and a fresh
 output directory. The first command runs the call and chain proofs.
 The second adds the measured caller, release replay, locked rebuild,
-both relinks, path certificates and comparison with the residual image.
+both archived images, path certificates and comparison with the residual
+image.
 It rebuilds the call proofs when `--direct` is supplied. The output
 includes dependency reports and explicit assumptions in `linked.json`.
 The original kind-first run checked 65 modules with
-186 reports. The separate measured caller has 22 reports. Both timed
-links reproduced all 16 mapped sections. The rebuilt files have their
-own UUIDs and signatures.
+186 reports. The separate measured caller has 22 reports. When the study
+was published, fresh links of both timed callers reproduced all 16 mapped
+sections, with their own UUIDs and signatures. The command
+[no longer repeats those links](#archived-rust-callers).
 
 ```sh
 e=target/services-02
@@ -617,8 +619,9 @@ PYTHON="$py" bash "$d/payment_verify.sh" --residual --machine "$machine" \
 ```
 
 The second command verifies the release, rebuilds the locked package,
-regenerates C, relinks both timing executables, checks the measured
-caller, reruns the symbolic machine and verifies the stored evidence.
+regenerates C, rebuilds the C object, checks both archived timing
+executables and the measured caller, reruns the symbolic machine and
+verifies the stored evidence.
 Add `--require-faster` for a nonzero exit on any missed timing block.
 
 To replay only the batch induction or the four selector proofs, use the
@@ -671,16 +674,17 @@ The installed compiler continues to issue unreviewed S0 Core evidence.
 The [combined driver](adaptive_verify.sh) checks two opt-in implementations
 of the same public batch contract. It reads the saved Mach-O files as data.
 Only pass trusted local tools to `--tools` and `--lean-bin`. The full
-command below also compiles the hash-checked drivers using the local Apple
-Clang and Rust toolchains. The benchmark notes give the
+command below also compiles the hash-checked C kernels with the local Apple
+Clang. The benchmark notes give the
 [workloads, timing data and build instructions](../../../crates/makoto-cgen/benchmarks/reconciliation/valid_first.md).
 
 Set `LEAN_BIN` to a trusted Lean 4.30.0 bin directory containing `lean`,
 `leanchecker` and (for production only) `cadical`. The retained Makoto
 tool pair has build fingerprint prefix `6f6c74ec`. Verify the two hashes
 in [study.json](payment_links/study.json) against trusted local copies. The producer
-needs that exact toolchain, Apple Clang 21.0.0 and rustc 1.97.1. Other
-toolchains can change the instructions and invalidate the pins.
+needs that exact toolchain and Apple Clang 21.0.0. The archived callers
+were built with rustc 1.97.1, which nothing here runs. Other toolchains
+can change the instructions and invalidate the pins.
 
 The [release reader](adaptive_release/src/main.mkt) checks the locked
 copy, the source tree, the Ofuda and Core identities, the empty trust
@@ -691,7 +695,7 @@ linked images and the independent CPU and timing observations to the
 [release pins](adaptive_release/pins.json). The [row launcher](adaptive_rows.sh)
 projects each authenticated Core snapshot and requires an exact evidence
 inventory. The [replay launcher](adaptive_replay.sh) reuses the clean
-build and section checks from the baseline. Run
+build and archived image checks from the baseline. Run
 `sh formal/native/reconciliation/adaptive_release/test.sh` to check a
 modeled release, row, path and timing observations, changed inputs and,
 with jq, the Core correspondence.
@@ -753,7 +757,7 @@ a different receipt, instruction body or measured link. New timing
 runs have their own manifests and may require new image identities.
 
 Without `--tools` the reader checks identities but omits source replay
-and relinking. Without `--lean-bin` it omits caller proof replay. The
+and the C object. Without `--lean-bin` it omits caller proof replay. The
 `--delta-archive` option regenerates the independent induction in a
 temporary directory. To keep the Lean sources, logs and objects, run
 `PYTHON="$py" sh "$d/delta_verify.sh" --induction --archive "$e/7f2d9dfc-delta-arm/validation"
@@ -809,8 +813,9 @@ loops and their establishment of headroom still need separate proofs.
 
 1. The verifier replays every source witness, regenerates Core and C,
    and compares the lock and release files from a clean rebuild. The
-   measured objects, mapped sections, bindings and direct call targets
-   must agree with fresh links. Link metadata such as UUIDs can vary.
+   measured objects must agree with fresh ones. The archived images must
+   have their recorded digests and one direct call to the batch function.
+   They are [not linked again](#archived-rust-callers).
 2. [Caller checks](timed_closure/README.md) bind the 281-word timing closure
    and 77-word adapter to each callee. Lean checks the 16 ranges, calls,
    result tests, assertion destination and frames. Rewriting a canonical
@@ -899,14 +904,38 @@ bash "$audit/verify.sh" --archive batch-run --tools "$TOOLS" \
 The archive and output directories must be new. For an existing archive,
 only the second command is needed. Check the SHA-256 of `manifest.json`
 against the original run before relying on its provenance. The checker
-never executes the archived benchmark. It invokes local compilers with
-fixed arguments on regenerated C and byte-pinned Rust inputs.
+never executes the archived benchmark. It invokes the local C compiler
+with fixed arguments on regenerated C and reads the byte-pinned Rust
+inputs as data.
 The [release inventory reader](baseline_checks/src/inputs.mkt) checks the
 canonical manifest, driver and tool hashes, the selected benchmark compiler
 flags, and the complete set of addressed witnesses. It checks each witness
 digest even when a run omits proof replay.
 Success produces `batch-check/report.json`, the generated Lean files
 and a per-module log. A failed run may leave intermediate files.
+
+## Archived Rust callers
+
+The programs that measured these releases were written in Rust. Their
+sources and linked images stay in the archives as data. No script in
+this directory starts a Rust compiler. The checks therefore no longer
+show that those sources, together with the archived C object, link to the
+archived image, or that the image was compiled with the clock that its
+manifest names. Only the published reports record that comparison, for the
+runs that made it.
+
+[The build steps](release_host.sh) still check everything else:
+
+- The archive manifest or the benchmark's pins fix the digests of all four
+  Rust sources, the generated C, the C object and the image.
+- The recorded compiler commands must equal the trusted recipe. Only the
+  C command is run. Its object must equal the archived object byte for byte.
+- The archived image is read and never run. It must contain the batch
+  function once, with exactly one direct call from the wrapper.
+
+A new report gives these facts under `image` with `"caller_rebuilt": false`.
+`adaptive_replay.sh relink` and the reader's `rustc` and `rebuild` commands
+fail with an error.
 
 ## What the checks establish
 
@@ -1691,8 +1720,8 @@ has 1,796 proved obligations. [Native replay](goal_transitions/README.md) regene
 the prepared package, compares each proposition with count-first by ID,
 checks the release with the matching verifier and rebuilds with a fresh
 cache. All 1,799 locked files and the generated C and object agree.
-The relink has the same 16 sections and batch bytes with a different
-whole-image hash.
+The recorded relink had the same 16 sections and batch bytes with a
+different whole-image hash.
 
 The independent exercise checks a typed model of this particular release.
 [The typed reader](delta_rows/src/typed.mkt) checks the executable shape and types of all
@@ -2797,7 +2826,7 @@ assessment field and waiver subtraction.
 ### Reproduction
 
 Use a trusted checkout on Apple ARM64. Set `v` to the extracted
-`7f2d9dfc-delta-refill` directory. Use the matching Rust, LLVM and
+`7f2d9dfc-delta-refill` directory. Use the matching Apple Clang, LLVM and
 Python 3.12 tools, Lean 4.30.0 binaries in `LEAN_BIN`, the frozen
 compiler and verifier in `TOOLS`, and fresh output paths. Treat all
 retained code and proof objects as data.
@@ -2970,7 +2999,7 @@ require the expected diagnostic at the edited theorem.
 ### Reproducing the bounded store qualification
 
 Use a trusted checkout on Apple ARM64. Set `v` to the extracted
-`7f2d9dfc-delta-push` directory. Use matching Rust, LLVM and Python
+`7f2d9dfc-delta-push` directory. Use matching Apple Clang, LLVM and Python
 3.12 tools, Lean 4.30.0 binaries in `LEAN_BIN`, the frozen compiler
 and verifier in `TOOLS`, and new output paths. Read archived files
 as data and rebuild proof objects locally.
@@ -3159,7 +3188,7 @@ The total number of accepted rows counts repeated and split tests.
 
 ### Reproducing the shared-memory qualification
 
-Use a trusted checkout on Apple ARM64, matching Rust, LLVM and
+Use a trusted checkout on Apple ARM64, matching Apple Clang, LLVM and
 Python 3.12, Lean 4.30.0 binaries in `LEAN_BIN` and the frozen
 release tools in `TOOLS`. Set `v` to the extracted
 `7f2d9dfc-delta-bridge` directory. Choose fresh output paths.
@@ -3326,11 +3355,13 @@ against the retained digests, with 36,741 event edits and 208 batch
 edits. The standalone `lifetime_events/test.sh` reproduces the exact
 request and response bytes from the original model. It also changes
 one release and updates its transcript digest to exercise the decoder's
-order check. Rebuild and run the Rust observer to check fresh execution.
+order check. Run `lifetime_probe.sh` with `--output` to check fresh
+execution of the Makoto columns. The instructions of the retired Rust
+destructor are checked only in the archived image.
 
 ### Reproducing the destruction checks
 
-Use trusted local audit sources and matching Apple ARM64 Rust,
+Use trusted local audit sources and matching Apple ARM64 Clang,
 LLVM and Python 3.12. Set `v` to the extracted
 `7f2d9dfc-delta-lifetime` directory, `LEAN_BIN` to the Lean 4.30.0
 binary directory and `TOOLS` to the frozen native release tools.

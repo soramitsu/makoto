@@ -122,6 +122,8 @@ case $1 in
         for tool in "$work"/makoto-*.tool; do
             mv "$tool" "$work/$(basename "$tool" .tool)"
         done
+        # One suite gets a tool from the directory in which tools.sh works.
+        [ "$tools" = "$work" ] || ln -sfn "$tools/tool-build" "$work/tool-build"
         rm -f "$work/makoto-seed" "$work/makoto-checked"
         pair makoto-seed "$2" "$3"
         pair makoto-checked "$tools/makoto-checked" "$3-checked"

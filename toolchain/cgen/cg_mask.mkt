@@ -5,6 +5,7 @@
 use image::Image;
 use image::get;
 use image::payload;
+use cg_unit::Masks;
 use cg_unit::Unit;
 use cg_unit::push;
 use cg_unit::line;
@@ -22,7 +23,7 @@ use core_ids::TY_INT;
 use core_ids::UNOP_BITNOT;
 
 const INPUTS: u64 = 6;
-fn stripe(i: u64) -> u64 {
+pub fn stripe(i: u64) -> u64 {
     if i == 0 { return 12297829382473034410; }
     if i == 1 { return 14757395258967641292; }
     if i == 2 { return 17361641481138401520; }
@@ -56,15 +57,15 @@ fn apply(op: u64, a: u64, b: u64) -> u64 {
 // Operations, depth, registers of the tree (Sethi and Ullman) and whether
 // an input is shared, one byte each. The largest replacement has six leaves
 // and a final complement. One more operation tells a saving from a tie.
-const LEAF: u64 = 65536;
+pub const LEAF: u64 = 65536;
 const COST_LIMIT: u64 = 7;
-fn cost(ops: u64, depth: u64, registers: u64, shared: u64) -> u64 {
+pub fn cost(ops: u64, depth: u64, registers: u64, shared: u64) -> u64 {
     let capped = if ops > COST_LIMIT { COST_LIMIT } else { ops };
     capped + depth*256 + registers*65536 + shared*16777216
 }
-fn ops_of(c: u64) -> u64 { c & 255 }
-fn depth_of(c: u64) -> u64 { (c >> 8) & 255 }
-fn registers_of(c: u64) -> u64 { (c >> 16) & 255 }
+pub fn ops_of(c: u64) -> u64 { c & 255 }
+pub fn depth_of(c: u64) -> u64 { (c >> 8) & 255 }
+pub fn registers_of(c: u64) -> u64 { (c >> 16) & 255 }
 fn shared_of(c: u64) -> u64 { c >> 24 }
 fn inverted(c: u64) -> u64 { cost(ops_of(c)+1,depth_of(c)+1,registers_of(c),shared_of(c)) }
 // Evaluate the larger part first. Equal parts need one more live value.
@@ -74,7 +75,7 @@ fn combine(a: u64, b: u64) -> u64 {
     if registers_of(a) == registers_of(b) { wide += 1; }
     cost(ops_of(a)+ops_of(b)+1,deep+1,wide,shared_of(a) | shared_of(b))
 }
-fn improves(c: u64, prior: u64, tune: u64) -> bool {
+pub fn improves(c: u64, prior: u64, tune: u64) -> bool {
     ops_of(c) < ops_of(prior) || (tune != cg_unit::PORTABLE && shared_of(prior) == 0 && ops_of(c) == ops_of(prior)
         && depth_of(c) < depth_of(prior) && registers_of(c) <= 3 && registers_of(c) <= registers_of(prior)+1)
 }
@@ -86,7 +87,7 @@ fn improves(c: u64, prior: u64, tune: u64) -> bool {
 // again.
 fn step(f: &mut Vec<u64>, a: u64, op: u64, b: u64) uses alloc { push(&mut f,a); push(&mut f,op); push(&mut f,b); }
 
-fn is_table(f: &[u64], bits: u64) -> bool {
+pub fn is_table(f: &[u64], bits: u64) -> bool {
     let mut slots = [0u64;6];
     for i in 0usize..6 { slots[i] = stripe(i as u64); }
     let mut last = 0usize;
@@ -99,7 +100,7 @@ fn is_table(f: &[u64], bits: u64) -> bool {
     slots[last] == bits
 }
 
-fn formula_cost(f: &[u64]) -> u64 {
+pub fn formula_cost(f: &[u64]) -> u64 {
     let mut slots = [65536u64;6];
     let mut last = 0usize;
     let mut i = 0usize;
@@ -113,7 +114,7 @@ fn formula_cost(f: &[u64]) -> u64 {
 
 // Pair neighbors at each level of an associative reduction. Return the tree
 // when it has the same table and costs less, or an empty list.
-fn balanced(f: &[u64], bits: u64, inputs: u64, tune: u64) -> Vec<u64> uses alloc {
+pub fn balanced(f: &[u64], bits: u64, inputs: u64, tune: u64) -> Vec<u64> uses alloc {
     let mut tree: Vec<u64> = vec_new();
     if count(inputs) < 4 { return tree; }
     let op = f[1];
@@ -165,7 +166,7 @@ fn merge(table: u64, i: u64, j: u64) -> Merge {
 }
 
 // A read-once formula, without backtracking, or an empty list.
-fn factor(bits: u64, inputs: u64) -> Vec<u64> uses alloc {
+pub fn factor(bits: u64, inputs: u64) -> Vec<u64> uses alloc {
     let mut f: Vec<u64> = vec_new();
     let mut none: Vec<u64> = vec_new();
     let mut live = inputs;
@@ -196,14 +197,14 @@ fn factor(bits: u64, inputs: u64) -> Vec<u64> uses alloc {
 }
 
 // The kinds of a replacement. SAME and NOT have an input or slot.
-const NOTHING: u64 = 0;
-const ZERO: u64 = 1;
-const ALL: u64 = 2;
-const SAME: u64 = 3;
-const NOT: u64 = 4;
-const SELECT: u64 = 5;
-const BINARY: u64 = 6;
-struct Form { kind: u64, slot: u64, invert: bool, steps: Vec<u64> }
+pub const NOTHING: u64 = 0;
+pub const ZERO: u64 = 1;
+pub const ALL: u64 = 2;
+pub const SAME: u64 = 3;
+pub const NOT: u64 = 4;
+pub const SELECT: u64 = 5;
+pub const BINARY: u64 = 6;
+pub struct Form { pub kind: u64, pub slot: u64, pub invert: bool, pub steps: Vec<u64> }
 
 fn form(kind: u64, slot: u64) -> Form uses alloc { Form { kind: kind, slot: slot, invert: false, steps: vec_new() } }
 
@@ -282,7 +283,7 @@ fn read(p: &Image, u: &mut Unit, id: u64) -> Option<usize> uses alloc {
     Some(i)
 }
 
-struct Value { bits: u64, cost: u64 }
+pub struct Value { pub bits: u64, pub cost: u64 }
 
 // None for every barrier. The next operation can still use the result of
 // this one as an input.
@@ -316,32 +317,33 @@ fn evaluate(p: &Image, u: &mut Unit, s: u64) -> Option<Value> uses alloc {
     Some(v)
 }
 
-fn cheaper(u: &Unit, v: &Value) -> Form uses alloc {
+// The cheaper form of a value for the masks seen so far, or NOTHING.
+pub fn cheaper(m: &Masks, tune: u64, v: &Value) -> Form uses alloc {
     if v.bits == 0 { return form(ZERO,0); }
     if v.bits == ONES { return form(ALL,0); }
     let mut i = 0usize;
-    while i < u.mask.values.len() {
-        if u.mask.values[i+1] == v.bits { return form(SAME,u.mask.values[i]); }
+    while i < m.values.len() {
+        if m.values[i+1] == v.bits { return form(SAME,m.values[i]); }
         i += 3;
     }
     if ops_of(v.cost) < 2 { return form(NOTHING,0); }
     // An input matters when changing it can change the table.
     let mut live = 0u64;
-    for k in 0usize..u.mask.inputs.len() {
+    for k in 0usize..m.inputs.len() {
         let n = k as u64;
         if (v.bits ^ (v.bits >> (bit(n) as u32))) & (ONES ^ stripe(n)) != 0 { live = live | bit(n); }
     }
     if count(live) == 1 {
         let n = lowest(live);
-        if v.bits == ONES ^ stripe(n) { return form(NOT,u.mask.inputs[n as usize]); }
+        if v.bits == ONES ^ stripe(n) { return form(NOT,m.inputs[n as usize]); }
         return form(NOTHING,0);
     }
     // The three operators map the row of zeros to zero. When that row is
     // one, find the complement and pay for it.
     let invert = v.bits & 1 != 0;
     let bits = if invert { ONES ^ v.bits } else { v.bits };
-    let arm = u.tune == cg_unit::ARM64 && cg_types::bits(u.mask.ty-1) != 128;
-    let schedule = u.tune != cg_unit::PORTABLE && shared_of(v.cost) == 0 && depth_of(v.cost) >= 3
+    let arm = tune == cg_unit::ARM64 && cg_types::bits(m.ty-1) != 128;
+    let schedule = tune != cg_unit::PORTABLE && shared_of(v.cost) == 0 && depth_of(v.cost) >= 3
         && (count(live) >= 4 || (arm && count(live) == 3));
     let mut budget = ops_of(v.cost);
     if !schedule { budget -= 1; }
@@ -351,15 +353,15 @@ fn cheaper(u: &Unit, v: &Value) -> Form uses alloc {
     let mut steps = factor(bits,live);
     if steps.len() == 0 {
         let r = three_inputs(bits,live,budget,invert,arm);
-        if r.kind == NOTHING || !improves(form_cost(&r),v.cost,u.tune) { return form(NOTHING,0); }
+        if r.kind == NOTHING || !improves(form_cost(&r),v.cost,tune) { return form(NOTHING,0); }
         return r;
     }
-    if u.tune != cg_unit::PORTABLE {
-        let tree = balanced(&steps,bits,live,u.tune);
+    if tune != cg_unit::PORTABLE {
+        let tree = balanced(&steps,bits,live,tune);
         if tree.len() != 0 { steps = tree; }
     }
     let r = Form { kind: BINARY, slot: 0, invert: invert, steps: steps };
-    if improves(form_cost(&r),v.cost,u.tune) { r } else { form(NOTHING,0) }
+    if improves(form_cost(&r),v.cost,tune) { r } else { form(NOTHING,0) }
 }
 
 fn slot_text(p: &Image, u: &mut Unit, id: u64) -> Option<u64> uses alloc {
@@ -418,7 +420,7 @@ pub fn emit(p: &Image, u: &mut Unit, s: u64) -> Option<bool> uses alloc {
         Some(found) => { v.bits = found.bits; v.cost = found.cost; },
         None => { clear(&mut u); return Some(false); },
     }
-    let r = cheaper(&u,&v);
+    let r = cheaper(&u.mask,u.tune,&v);
     let id = cg_core::dst(&p,s);
     // A value with several uses usually stays, even if one use gets simpler.
     if u.cur.reads[id as usize] > 1 { v.cost = cost(0,0,1,1); }

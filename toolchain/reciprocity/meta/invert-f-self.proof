@@ -1,0 +1,59 @@
+; Returning the input handle requires only reflexivity of head reduction.
+(thm FxRefl
+  (Pi D KSig d MsDecode S MsState t MsWord (MmOpen D KNil d S McW t t))
+  (fn D KSig d MsDecode S MsState t MsWord I KRel W KRel C KRel Q KRel
+      rules (MrRules D I W C Q) hits (McAll S (McEval KNil d S I W C))
+    (let result (W KNil (d S t) (d S t))
+      (rules result
+        (fn core (MeRules D I W C) small (MrGuard MsSmall I C Q)
+            archive (MrGuard MsArchive I C Q) app (MrApp MfSmallApp I W C)
+            app2 (MrApp MfArchiveApp I W Q) z (MrLet I) local (MrLocal I Q)
+            binders (MlBinders I W) weak (MwSortHead W)
+          (core result
+            (fn use (KUse D I) var (KLookup I) up (KShift I) sort (KAscend I)
+                pi (MePi I W) lam (MeLam I W) apply (MeApp I W C) letop (KLocal I)
+                atom (KRefl W) beta (MeBeta I W) open (MeLet W) neutral (MeNeutral W)
+                refl (KRefl C) sym (KSym C) level (KLevelEq C) prod (KCong KPi C)
+                fnc (KCong KLam C) congr (KApplyCong C) head (MeThroughHead W C)
+                irrelevance (MeProofs I W C) eta (MeEta I W C)
+              (atom KNil (d S t)))))))))
+; Justify the single write at S and the returned head at U separately.
+(thm FxSelf
+  (Pi D KSig d MsDecode S MsState t MsWord U MsState
+    (-> (McDecode d U) (McLive S t) (McEdit S U (McOne McW t t))
+        (MmHead D KNil d t S t U)))
+  (fn D KSig d MsDecode S MsState t MsWord U MsState
+      dec (McDecode d U) live (McLive S t) edit (McEdit S U (McOne McW t t))
+      p Prop finish (-> (McLive S t) (MmPath D KNil d S U) (McLive U t)
+        (MxOpen (MmBasis D) KNil d U McW t t) p)
+    (let step (MmStore D KNil d S U McW t t dec edit live live (FxRefl D d S t))
+      (step p
+        (fn grow (McExtend S U) after (McDecode d U)
+            writes (McWrites S U (MxComplete (MmBasis D) KNil d S))
+          (finish live
+            (fn P McInv start (P S) advance (MxInductive (MmBasis D) KNil d P)
+              (advance S U start step))
+            (McKeep S U (McOld S U grow) t live)
+            (MmProject D KNil d U McW t t (FxRefl D d U t))))))))
+; Coherence supplies liveness of both handles even when the cached
+; result differs from the input. A cache hit takes no state step.
+(thm FxHit
+  (Pi D KSig d MsDecode S MsState t MsWord v MsWord
+    (-> (MmReach D KNil d S) (McPointer McHeadAt S t v) (MmHead D KNil d t S v S)))
+  (fn D KSig d MsDecode S MsState t MsWord v MsWord
+      reach (MmReach D KNil d S) ptr (McPointer McHeadAt S t v)
+      p Prop finish (-> (McLive S t) (MmPath D KNil d S S) (McLive S v)
+        (MxOpen (MmBasis D) KNil d S McW t v) p)
+    (let hit (McHeadLookup S t v ptr)
+      (MxCoherent (MmBasis D) KNil d S reach p
+        (fn dec (McDecode d S) stable (McStable d S)
+            cache (McAll S (MxSound (MmBasis D) KNil d S))
+          (cache McW t v hit p
+            (fn live (And (McLive S t) (McLive S v))
+                valid (MxClosed (MmBasis D) KNil d S McW t v)
+              (live p
+                (fn src (McLive S t) dst (McLive S v)
+                  (finish src
+                    (fn P McInv start (P S) advance (MxInductive (MmBasis D) KNil d P)
+                      start)
+                    dst (MxUse (MmBasis D) KNil d S McW t v hit)))))))))))

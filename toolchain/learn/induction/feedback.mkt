@@ -4,6 +4,25 @@
 use program::Step;
 use queries::Cache;
 
+pub fn probe(c: &mut Cache, code: &[Step], w: usize, limit: usize) uses alloc {
+    if w != 32 && w != 64 { return; }
+    let widths = [w;2];
+    let mut s = ordered::start(&widths,limit);
+    let mut row = [0u64;2];
+    while true {
+        let status = ordered::next(&mut s,&mut row);
+        if status == bank::FOUND { return; }
+        assert status == bank::OPEN;
+        let trace = match queries::feedback(&mut c,&code,row[0],row[1]) {
+            Some(t) => t,
+            None => return,
+        };
+        assert ordered::answer(&mut s,trace);
+    }
+}
+
+// Retain the original two-word implementation as an independent test
+// reference for the order of teacher calls and the discovered records.
 struct Sweeps {
     xs: [u64;32],
     ys: [u64;32],
@@ -130,7 +149,7 @@ fn sweep(c: &mut Cache, code: &[Step], s: &mut Sweeps, axis: usize,
     Some(())
 }
 
-pub fn probe(c: &mut Cache, code: &[Step], w: usize, limit: usize) uses alloc {
+fn reference(c: &mut Cache, code: &[Step], w: usize, limit: usize) uses alloc {
     if w != 32 && w != 64 { return; }
     let max = u64::MAX >> ((64-w) as u32);
     let mut s = start(limit);
@@ -177,10 +196,12 @@ fn ordered_sweeps_isolate_each_wrong_label_behind_the_pair_guards() uses alloc {
     for index in 0usize..32 {
         let p = pairs::fixture(index);
         let mut c = queries::checked(p,queries::ORDERED,4160);
+        let mut other = queries::checked(p,queries::ORDERED,4160);
         let mut rows = [0u64;128];
         pairs::training(&p,&mut rows);
         for i in 0usize..64 {
             assert queries::get(&mut c,rows[2*i],rows[2*i+1]) == i;
+            assert queries::get(&mut other,rows[2*i],rows[2*i+1]) == i;
         }
         let code = [
             Step { op: program::FIELD, width: p.width, a: 0, b: 0, c: 0 },
@@ -189,9 +210,18 @@ fn ordered_sweeps_isolate_each_wrong_label_behind_the_pair_guards() uses alloc {
         ];
         assert c.orders == 0 && c.calls == 0;
         probe(&mut c,&code,p.width,4096);
+        reference(&mut other,&code,p.width,4096);
+        assert c.count == other.count && c.calls == other.calls && c.orders == other.orders;
+        assert queries::size(&c) == queries::size(&other);
+        for k in 64usize..queries::size(&c) {
+            let a = queries::row(&c,k);
+            let b = queries::row(&other,k);
+            assert a.x == b.x && a.y == b.y && a.label == b.label;
+        }
         let expected = if p.kind == 0 { 4usize } else { 3usize };
         assert c.count == expected && c.calls <= 4096 && c.orders >= c.calls;
         for i in 0usize..c.count {
+            assert c.hits[i] == other.hits[i];
             let r = queries::row(&c,c.hits[i]);
             assert r.label == pairs::reference(&p,r.x,r.y) && r.label != (r.x ^ r.y);
             for j in 0usize..i { assert c.hits[i] != c.hits[j]; }

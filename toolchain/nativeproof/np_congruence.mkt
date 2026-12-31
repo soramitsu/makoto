@@ -60,14 +60,14 @@ const ORDERED: usize = 6000000;
 const WORK: usize = 250000;
 
 // The states of a propagation.
-const IMPOSSIBLE: u64 = 0;
-const OPEN: u64 = 1;
-const LIMIT: u64 = 2;
+pub const IMPOSSIBLE: u64 = 0;
+pub const OPEN: u64 = 1;
+pub const LIMIT: u64 = 2;
 
-struct Pass {
-    work: usize,
+pub struct Pass {
+    pub work: usize,
     // A proposition to split on, or NO_NODE.
-    split: usize,
+    pub split: usize,
     // The constant and the constructor of each class, plus one for the
     // latter. A constant is the address of its term.
     constants: Vec<u64>,
@@ -268,7 +268,9 @@ fn consequences(a: &Arena, c: &mut Classes, p: &mut Pass, i: usize, t: &Terms) -
     true
 }
 
-fn propagate(a: &Arena, c: &mut Classes, p: &mut Pass, order: &mut OrderWork, t: &Terms) -> u64 uses alloc {
+// Every consequence of the known values. An open state may name a
+// proposition to split on.
+pub fn propagate(a: &Arena, c: &mut Classes, p: &mut Pass, order: &mut OrderWork, t: &Terms) -> u64 uses alloc {
     let n = node_count(&a);
     if p.work < n { return LIMIT; }
     while p.work >= n {
@@ -298,8 +300,16 @@ fn refutes(a: &Arena, before: &Classes, depth: usize, p: &mut Pass, order: &mut 
     refutes(&a,&c,depth+1,&mut p,&mut order,&t)
 }
 
-fn check(g: &Goal, order_work: usize, t: &mut Terms) -> bool uses alloc {
-    let mut a = np_classes::new_arena(&mut t);
+// Room for the passes over an arena.
+pub fn new_pass(a: &Arena, work: usize) -> Pass uses alloc {
+    let mut p = Pass { work: work, split: NO_NODE, constants: vec_new(), shapes: vec_new(), reps: vec_new(), buckets: vec_new() };
+    fill(&mut p.reps,a.kids.len());
+    p
+}
+
+// The values of a counterexample: every premise holds and the claim does
+// not. Answer false if the goal is too large.
+pub fn counterexample(g: &Goal, a: &mut Arena, c: &mut Classes, t: &mut Terms) -> bool uses alloc {
     let claim = parse(&mut a,g.claim,0,&mut t);
     if claim == NO_NODE { return false; }
     let mut facts: Vec<u64> = vec_new();
@@ -308,11 +318,17 @@ fn check(g: &Goal, order_work: usize, t: &mut Terms) -> bool uses alloc {
         if id == NO_NODE { return false; }
         push(&mut facts,id as u64);
     }
-    let mut c = np_classes::new_classes(node_count(&a));
+    for i in c.parent.len()..node_count(&a) { push(&mut c.parent,i as u64); }
     assign(&mut c,claim,false);
     for i in 0usize..facts.len() { assign(&mut c,facts[i] as usize,true); }
-    let mut p = Pass { work: WORK, split: NO_NODE, constants: vec_new(), shapes: vec_new(), reps: vec_new(), buckets: vec_new() };
-    fill(&mut p.reps,a.kids.len());
+    true
+}
+
+fn check(g: &Goal, order_work: usize, t: &mut Terms) -> bool uses alloc {
+    let mut a = np_classes::new_arena(&mut t);
+    let mut c = np_classes::new_classes(0);
+    if !counterexample(&g,&mut a,&mut c,&mut t) { return false; }
+    let mut p = new_pass(&a,WORK);
     let mut order = OrderWork { left: order_work };
     refutes(&a,&c,0,&mut p,&mut order,&t)
 }
@@ -321,3 +337,40 @@ fn check(g: &Goal, order_work: usize, t: &mut Terms) -> bool uses alloc {
 // also by the order of the integers.
 pub fn establish(g: &Goal, t: &mut Terms) -> bool uses alloc { check(&g,0,&mut t) }
 pub fn ordered(g: &Goal, t: &mut Terms) -> bool uses alloc { check(&g,ORDERED,&mut t) }
+
+// The two sums are equal, and so are the calls that differ only in them. The
+// differences and a call with one argument more are not. The first pass finds
+// the equalities and the second finds nothing, unless its work is used up.
+fn signature_cases() -> Option<()> uses alloc {
+    let mut t = ob_term::new_terms()?;
+    let first = ob_term::binder(b"x",&mut t);
+    let second = ob_term::binder(b"y",&mut t);
+    let x = ob_term::var(first,&mut t);
+    let y = ob_term::var(second,&mut t);
+    let sum = ob_term::infix(ADD,x,y,&mut t);
+    let turned = ob_term::infix(ADD,y,x,&mut t);
+    let short = [sum];
+    let other = [turned];
+    let long = [turned,y];
+    let terms = [sum,turned,ob_term::infix(ob_term::SUB,x,y,&mut t),ob_term::infix(ob_term::SUB,y,x,&mut t),
+        ob_term::app(x,&short,&mut t),ob_term::app(x,&other,&mut t),ob_term::app(x,&long,&mut t)];
+    let mut a = np_classes::new_arena(&mut t);
+    let mut at = [0usize; 7];
+    for i in 0usize..7 { at[i] = parse(&mut a,terms[i],0,&mut t); assert at[i] != NO_NODE; }
+    let n = node_count(&a);
+    let mut c = np_classes::new_classes(n);
+    let mut p = new_pass(&a,2*n-1);
+    let mut order = OrderWork { left: 0 };
+    assert propagate(&a,&mut c,&mut p,&mut order,&t) == LIMIT;
+    assert p.work == n-1;
+    p.work += 1;
+    assert propagate(&a,&mut c,&mut p,&mut order,&t) == OPEN;
+    assert p.work == 0 && p.split == NO_NODE;
+    assert root(&mut c,at[0]) == root(&mut c,at[1]);
+    assert root(&mut c,at[2]) != root(&mut c,at[3]);
+    assert root(&mut c,at[4]) == root(&mut c,at[5]);
+    assert root(&mut c,at[4]) != root(&mut c,at[6]);
+    Some(())
+}
+#[test]
+fn signature_test() uses alloc { match signature_cases() { Some(_) => {}, None => { assert false; }, } }

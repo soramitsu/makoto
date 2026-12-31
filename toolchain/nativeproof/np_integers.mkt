@@ -1,0 +1,125 @@
+// Laws of Euclidean division for the quotients and the remainders of a goal.
+// Each law keeps the condition that its divisor is positive. Only the range
+// rules can establish such a condition.
+use np_cases::children;
+use np_cases::is_closed;
+use np_cases::tidy;
+use np_compute::Rules;
+use np_goal::Goal;
+use np_goal::copy_goal;
+use np_goal::fail;
+use np_map::append;
+use np_map::contains;
+use np_map::get;
+use np_map::new_table;
+use np_map::pop;
+use np_map::set;
+use np_num::lit;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use ob_term::ADD;
+use ob_term::DIV;
+use ob_term::MOD;
+use ob_term::MUL;
+use ob_term::Terms;
+use ob_term::and;
+use ob_term::eq;
+use ob_term::imp;
+use ob_term::infix;
+use ob_term::le;
+use ob_term::lt;
+use ob_term::push;
+
+// 0 <= n < d, which makes the quotient zero.
+fn inside(n: u64, d: u64, t: &mut Terms) -> u64 uses alloc {
+    let zero = lit(0,&mut t);
+    let above = le(zero,n,&mut t);
+    let below = lt(n,d,&mut t);
+    and(above,below,&mut t)
+}
+fn is_positive(d: u64, t: &mut Terms) -> u64 uses alloc { let zero = lit(0,&mut t); lt(zero,d,&mut t) }
+
+fn remainder(a: u64, laws: &mut Vec<u64>, t: &mut Terms) uses alloc {
+    let n = left(&t,a);
+    let d = right(&t,a);
+    let positive = is_positive(d,&mut t);
+    let bounds = inside(a,d,&mut t);
+    push(&mut laws,imp(positive,bounds,&mut t));
+    let small = inside(n,d,&mut t);
+    let same = eq(a,n,&mut t);
+    push(&mut laws,imp(small,same,&mut t));
+}
+
+fn quotient(a: u64, guards: &mut Vec<u64>, laws: &mut Vec<u64>, t: &mut Terms) uses alloc {
+    let n = left(&t,a);
+    let d = right(&t,a);
+    let positive = is_positive(d,&mut t);
+    let product = infix(MUL,a,d,&mut t);
+    let rest = infix(MOD,n,d,&mut t);
+    let sum = infix(ADD,product,rest,&mut t);
+    let whole = eq(n,sum,&mut t);
+    push(&mut laws,imp(positive,whole,&mut t));
+    let small = inside(n,d,&mut t);
+    let zero = lit(0,&mut t);
+    let none = eq(a,zero,&mut t);
+    push(&mut laws,imp(small,none,&mut t));
+    if !is_op(&t,n,DIV) { return; }
+    // x = ((x/k)/d)*(k*d) + ((x/k)%d)*k + x%k, and the last two summands
+    // together are in [0, k*d) for positive k and d.
+    let x = left(&t,n);
+    let k = right(&t,n);
+    let first = is_positive(k,&mut t);
+    push(&mut guards,first);
+    let divisor = infix(MUL,k,d,&mut t);
+    let both = and(first,positive,&mut t);
+    let once = infix(DIV,x,divisor,&mut t);
+    let equal = eq(a,once,&mut t);
+    push(&mut laws,imp(both,equal,&mut t));
+}
+
+pub fn facts(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let outer = np_goal::outer_table(&g);
+    let mut todo: Vec<u64> = vec_new();
+    let mut i = g.hyps.len();
+    while i > 0 { i -= 1; push(&mut todo,g.hyps[i]); }
+    push(&mut todo,g.claim);
+    let mut seen = new_table();
+    let mut guards: Vec<u64> = vec_new();
+    let mut laws: Vec<u64> = vec_new();
+    let mut fuel = 32768usize;
+    while todo.len() > 0 {
+        let a = pop(&mut todo);
+        if fuel == 0 { return fail(&mut g,b"native proof limit: integer identities",&mut t); }
+        fuel -= 1;
+        let parts = children(a,&t);
+        append(&mut todo,&parts);
+        if !is_op(&t,a,MOD) && !is_op(&t,a,DIV) { continue; }
+        if laws.len() >= 48 || !is_closed(a,&outer,96,&t) { continue; }
+        if get(&seen,a) != 0 { continue; }
+        set(&mut seen,a,1);
+        let d = right(&t,a);
+        push(&mut guards,is_positive(d,&mut t));
+        if is_op(&t,a,MOD) { remainder(a,&mut laws,&mut t); } else { quotient(a,&mut guards,&mut laws,&mut t); }
+    }
+    let mut established: Vec<u64> = vec_new();
+    let mut check = copy_goal(&g);
+    for j in 0usize..guards.len() {
+        if j >= 24 || contains(&established,guards[j]) { continue; }
+        push(&mut established,guards[j]);
+        check.claim = guards[j];
+        if np_ranges::establish(&check,&t) { push(&mut laws,guards[j]); }
+    }
+    append(&mut g.hyps,&laws);
+    true
+}
+
+// Whether the goal follows from its premises with these laws. The goal is
+// changed.
+pub fn establish(r: &Rules, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if !tidy(&mut g,&mut t) { return false; }
+    if !facts(&mut g,&mut t) { return false; }
+    if np_congruence::ordered(&g,&mut t) { return true; }
+    np_compute::compute(&r,&mut g,&mut t);
+    np_congruence::ordered(&g,&mut t)
+}

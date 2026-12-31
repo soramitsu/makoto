@@ -94,14 +94,10 @@ fn put_optional(d: &mut Doc, t: usize, name: &[u8], words: &[u8]) uses alloc {
 
 fn put_words(d: &mut Doc, t: usize, name: &[u8], words: &[u8]) uses alloc {
     let list = cert_value::put_array(&mut d,t,&name);
-    let mut i = 0usize;
-    let mut word = cert_text::word(&words,0);
-    while word.len() > 0 && i < 64 decreases 64-i {
+    for i in 0usize..64 {
+        let word = cert_text::word(&words,i);
+        if word.len() == 0 { return; }
         cert_value::push_text(&mut d,list,&word);
-        i += 1;
-        let after = cert_text::word(&words,i);
-        vec_truncate(&mut word,0);
-        put(&mut word,&after);
     }
 }
 
@@ -663,6 +659,16 @@ fn show_settings(r: &Reporter, d: &Doc, m: usize) uses alloc,io {
     }
 }
 
+// Whether the last part of a path is a name. `a/`, `a/.` and `a/..` name a
+// directory, even when `a` is a file.
+fn names_file(path: &[u8]) -> bool {
+    let mut cut = path.len();
+    while cut > 0 && path[cut-1] != 47 decreases cut { cut -= 1; }
+    let n = path.len()-cut;
+    if n == 0 || n > 2 { return n > 0; }
+    path[cut] != 46 || path[path.len()-1] != 46
+}
+
 // The class that --emit writes, NONE without that option. False after a
 // usage error.
 fn emitted(r: &mut Reporter, f: &Flags, o: &Options, p: &Plan, emit: &mut [usize]) -> bool uses alloc,io {
@@ -701,9 +707,13 @@ fn write_record(r: &mut Reporter, f: &Flags, p: &Plan, t: &Tools, class: usize) 
     }
     let path = cmd_flags::value(&f,b"emit");
     let bytes = cert_value::canonical(&p.full,at as usize);
-    let rc = host::publish(&path,&bytes);
-    if rc < 0 {
-        let why = host::message(rc);
+    let mut why: Vec<u8> = vec_new();
+    if !names_file(&path) { put(&mut why,b"expected a file name"); }
+    else {
+        let rc = host::publish(&path,&bytes);
+        if rc < 0 { let text = host::message(rc); put(&mut why,&text); }
+    }
+    if why.len() > 0 {
         let words = fill(b"cannot write plan record {}: {}",&path,&why,b"");
         refuse(&mut r,b"K0002",&words);
         return 1;

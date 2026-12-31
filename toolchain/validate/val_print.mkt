@@ -8,6 +8,7 @@
 //   constants        machine integers carry their type, mathematical ones
 //                    are bare and nat literals end in nat
 //   a statement      starts with its site, sN:, and indents its blocks by two
+use core_types::append;
 use core_types::display_qualified;
 use core_types::effect_name;
 use core_types::int_name;
@@ -1399,8 +1400,7 @@ fn binders_of(p: &Image, e: u64) -> Vec<u64> uses alloc {
 // A specification expression. `locals` names the locals of the enclosing
 // item and is zero for a closed expression.
 pub fn put_spec(p: &Image, locals: u64, e: u64, out: &mut Vec<u8>) uses alloc {
-    let names = binders_of(&p,e);
-    term(&p,locals,&names,EXPR,e,&mut out,1024);
+    term(&p,locals,EXPR,e,&mut out);
 }
 
 fn put_specs(p: &Image, locals: u64, list: u64, out: &mut Vec<u8>) uses alloc {
@@ -1411,13 +1411,11 @@ fn put_specs(p: &Image, locals: u64, list: u64, out: &mut Vec<u8>) uses alloc {
 }
 
 fn put_binders(p: &Image, locals: u64, list: u64, out: &mut Vec<u8>) uses alloc {
-    let names: Vec<u64> = vec_new();
-    term(&p,locals,&names,BINDERS,list,&mut out,1024);
+    term(&p,locals,BINDERS,list,&mut out);
 }
 
 fn put_spec_pattern(p: &Image, locals: u64, pattern: u64, out: &mut Vec<u8>) uses alloc {
-    let names: Vec<u64> = vec_new();
-    term(&p,locals,&names,MATCHED,pattern,&mut out,1024);
+    term(&p,locals,MATCHED,pattern,&mut out);
 }
 
 fn put_machine_op(op: u64, out: &mut Vec<u8>) uses alloc {
@@ -1456,75 +1454,130 @@ fn layout(k: u64, out: &mut Vec<u8>) uses alloc {
     if k == SPECKIND_NONE { put(&mut out,b"None"); }
 }
 
-// One recursive function over expressions, lists of them, binders and
-// patterns. A binder's range names only the variables bound inside it.
-fn term(p: &Image, locals: u64, names: &[u64], form: usize, at: u64, out: &mut Vec<u8>, fuel: usize) uses alloc
-    decreases fuel
-{
-    assert fuel > 0;
-    if form == LIST || form == BINDERS {
-        let each = if form == LIST { EXPR } else { BINDER };
-        for i in 0usize..len(&p,at) {
-            if i > 0 { put(&mut out,b", "); }
-            term(&p,locals,&names,each,item(&p,at,i),&mut out,fuel-1);
+// The open expressions, lists, binders and patterns are kept in a list, not in
+// calls, so no nesting is too deep. An item comes back for its next part when
+// the child before that is written.
+#[derive(Copy)]
+struct Item {
+    form: usize,
+    at: u64,
+    part: usize,
+    // Its bound variables are names[from..to]. A binder's range names only the
+    // variables bound inside it.
+    from: usize,
+    to: usize,
+}
+// Each item takes WIDTH words.
+struct Open { words: Vec<u64>, left: usize, names: Vec<u64> }
+const WIDTH: usize = 5;
+
+fn keep(o: &mut Open, form: usize, at: u64, part: usize, from: usize, to: usize) uses alloc {
+    let k = o.left*WIDTH;
+    if k == o.words.len() { for i in 0usize..WIDTH { append(&mut o.words,0); } }
+    o.words[k] = form as u64;
+    o.words[k+1] = at;
+    o.words[k+2] = part as u64;
+    o.words[k+3] = from as u64;
+    o.words[k+4] = to as u64;
+    o.left += 1;
+}
+
+// Write a child now and the next part of `one` after it.
+fn child(o: &mut Open, one: Item, form: usize, at: u64) uses alloc {
+    keep(&mut o,one.form,one.at,one.part+1,one.from,one.to);
+    keep(&mut o,form,at,0,one.from,one.to);
+}
+
+// Write an expression with names of its own.
+fn whole(p: &Image, o: &mut Open, e: u64) uses alloc {
+    let inner = binders_of(&p,e);
+    let from = o.names.len();
+    for i in 0usize..inner.len() { append(&mut o.names,inner[i]); }
+    keep(&mut o,EXPR,e,0,from,from+inner.len());
+}
+
+fn endpoint(p: &Image, o: &mut Open, one: Item, e: u64) uses alloc {
+    keep(&mut o,one.form,one.at,one.part+1,one.from,one.to);
+    whole(&p,&mut o,e);
+}
+
+fn term(p: &Image, locals: u64, form: usize, at: u64, out: &mut Vec<u8>) uses alloc {
+    let mut o = Open { words: vec_new(), left: 0, names: vec_new() };
+    if form == EXPR { whole(&p,&mut o,at); } else { keep(&mut o,form,at,0,0,0); }
+    while o.left > 0 {
+        o.left -= 1;
+        let k = o.left*WIDTH;
+        let one = Item { form: o.words[k] as usize, at: o.words[k+1], part: o.words[k+2] as usize, from: o.words[k+3] as usize, to: o.words[k+4] as usize };
+        if one.form == EXPR { expression(&p,locals,&mut o,one,&mut out); }
+        else if one.form == BINDER { binder(&p,&mut o,one,&mut out); }
+        else if one.form == MATCHED { matched(&p,&mut o,one,&mut out); }
+        else if one.part < len(&p,one.at) {
+            if one.part > 0 { put(&mut out,b", "); }
+            child(&mut o,one,if one.form == LIST { EXPR } else { BINDER },item(&p,one.at,one.part));
         }
-        return;
     }
-    if form == BINDER {
+}
+
+fn binder(p: &Image, o: &mut Open, one: Item, out: &mut Vec<u8>) uses alloc {
+    let at = one.at;
+    let range = get(&p,at,BINDER_RANGE);
+    if one.part == 0 {
         put_text(&p,get(&p,at,BINDER_NAME),&mut out);
         put(&mut out,b"$");
         put_number(get(&p,at,BINDER_ID),&mut out);
-        let range = get(&p,at,BINDER_RANGE);
         if range == 0 {
             put(&mut out,b": ");
             display_qualified(&p,get(&p,at,BINDER_TY),&mut out);
             return;
         }
         put(&mut out,b" in ");
-        let low = get(&p,range-1,SPECPAIR_0);
-        let low_names = binders_of(&p,low);
-        term(&p,locals,&low_names,EXPR,low,&mut out,fuel-1);
+        endpoint(&p,&mut o,one,get(&p,range-1,SPECPAIR_0));
+    }
+    if one.part == 1 {
         put(&mut out,b"..");
-        let high = get(&p,range-1,SPECPAIR_1);
-        let high_names = binders_of(&p,high);
-        term(&p,locals,&high_names,EXPR,high,&mut out,fuel-1);
-        return;
+        endpoint(&p,&mut o,one,get(&p,range-1,SPECPAIR_1));
     }
-    if form == MATCHED {
-        let k = tag(&p,at);
-        let v = payload(&p,at);
-        if k == SPECPATTERN_SOME {
-            put(&mut out,b"Some(");
-            if v == 0 { put(&mut out,b"_"); } else { term(&p,locals,&names,BINDER,v-1,&mut out,fuel-1); }
-            put(&mut out,b")");
-        }
-        if k == SPECPATTERN_NONE { put(&mut out,b"None"); }
-        if k == SPECPATTERN_VARIANT { put(&mut out,b"variant "); put_number(v,&mut out); }
-        if k == SPECPATTERN_INT { put_text(&p,v,&mut out); }
-        if k == SPECPATTERN_BOOL { put_bool(v,&mut out); }
-        if k == SPECPATTERN_WILDCARD { put(&mut out,b"_"); }
-        if k == SPECPATTERN_BIND {
-            put(&mut out,b"variant ");
-            put_number(get(&p,v,SPECBIND_VARIANT),&mut out);
-            put(&mut out,b"(");
-            let slots = get(&p,v,SPECBIND_BINDERS);
-            for i in 0usize..len(&p,slots) {
-                if i > 0 { put(&mut out,b", "); }
-                if item(&p,slots,i) == 0 { put(&mut out,b"_"); }
-                else { term(&p,locals,&names,BINDER,item(&p,slots,i)-1,&mut out,fuel-1); }
-            }
-            put(&mut out,b")");
-        }
-        return;
+}
+
+fn matched(p: &Image, o: &mut Open, one: Item, out: &mut Vec<u8>) uses alloc {
+    let k = tag(&p,one.at);
+    let v = payload(&p,one.at);
+    if k == SPECPATTERN_SOME {
+        if one.part == 1 { put(&mut out,b")"); return; }
+        put(&mut out,b"Some(");
+        if v == 0 { put(&mut out,b"_)"); } else { child(&mut o,one,BINDER,v-1); }
     }
+    if k == SPECPATTERN_NONE { put(&mut out,b"None"); }
+    if k == SPECPATTERN_VARIANT { put(&mut out,b"variant "); put_number(v,&mut out); }
+    if k == SPECPATTERN_INT { put_text(&p,v,&mut out); }
+    if k == SPECPATTERN_BOOL { put_bool(v,&mut out); }
+    if k == SPECPATTERN_WILDCARD { put(&mut out,b"_"); }
+    if k != SPECPATTERN_BIND { return; }
+    if one.part == 0 {
+        put(&mut out,b"variant ");
+        put_number(get(&p,v,SPECBIND_VARIANT),&mut out);
+        put(&mut out,b"(");
+    }
+    let slots = get(&p,v,SPECBIND_BINDERS);
+    if one.part == len(&p,slots) { put(&mut out,b")"); return; }
+    if one.part > 0 { put(&mut out,b", "); }
+    let slot = item(&p,slots,one.part);
+    if slot != 0 { child(&mut o,one,BINDER,slot-1); return; }
+    put(&mut out,b"_");
+    keep(&mut o,MATCHED,one.at,one.part+1,one.from,one.to);
+}
+
+fn expression(p: &Image, locals: u64, o: &mut Open, one: Item, out: &mut Vec<u8>) uses alloc {
+    let at = one.at;
+    let part = one.part;
     let kind = get(&p,at,SPEC_KIND);
     let ty = get(&p,at,SPEC_TY);
     let k = tag(&p,kind);
     let v = payload(&p,kind);
     if k == SPECKIND_LOCAL { put_local(&p,locals,v,&mut out); return; }
     if k == SPECKIND_BOUND {
-        for i in 0usize..names.len() {
-            if get(&p,names[i],BINDER_ID) == v { put_text(&p,get(&p,names[i],BINDER_NAME),&mut out); break; }
+        for i in one.from..one.to {
+            if get(&p,o.names[i],BINDER_ID) == v { put_text(&p,get(&p,o.names[i],BINDER_NAME),&mut out); break; }
         }
         put(&mut out,b"$");
         put_number(v,&mut out);
@@ -1545,127 +1598,118 @@ fn term(p: &Image, locals: u64, names: &[u64], form: usize, at: u64, out: &mut V
         return;
     }
     if k == SPECKIND_COERCE {
+        if part == 1 { put(&mut out,b")"); return; }
         put(&mut out,b"coerce<");
         display_qualified(&p,ty,&mut out);
         put(&mut out,b">(");
-        term(&p,locals,&names,EXPR,v,&mut out,fuel-1);
-        put(&mut out,b")");
+        child(&mut o,one,EXPR,v);
         return;
     }
     if k == SPECKIND_BINARY {
-        put(&mut out,b"(");
-        term(&p,locals,&names,EXPR,get(&p,v,SPECBINARY_1),&mut out,fuel-1);
+        if part == 2 { put(&mut out,b")"); return; }
+        if part == 0 { put(&mut out,b"("); child(&mut o,one,EXPR,get(&p,v,SPECBINARY_1)); return; }
         put(&mut out,b" ");
         put_word(b"+ - * / % == != < <= > >= && || ==> <==>",get(&p,v,SPECBINARY_0),&mut out);
         put(&mut out,b" ");
-        term(&p,locals,&names,EXPR,get(&p,v,SPECBINARY_2),&mut out,fuel-1);
-        put(&mut out,b")");
+        child(&mut o,one,EXPR,get(&p,v,SPECBINARY_2));
         return;
     }
     if k == SPECKIND_MACHINE {
+        if part == 1 { put(&mut out,b")"); return; }
         int_name(get(&p,v,SPECMACHINE_1),&mut out);
         put_machine_op(get(&p,v,SPECMACHINE_0),&mut out);
-        term(&p,locals,&names,LIST,get(&p,v,SPECMACHINE_2),&mut out,fuel-1);
-        put(&mut out,b")");
+        child(&mut o,one,LIST,get(&p,v,SPECMACHINE_2));
         return;
     }
     if k == SPECKIND_BIGBITS {
+        if part == 1 { put(&mut out,b")"); return; }
         display_qualified(&p,ty,&mut out);
         put_machine_op(get(&p,v,SPECBITS_0),&mut out);
-        term(&p,locals,&names,LIST,get(&p,v,SPECBITS_1),&mut out,fuel-1);
-        put(&mut out,b")");
+        child(&mut o,one,LIST,get(&p,v,SPECBITS_1));
         return;
     }
     if k == SPECKIND_FIELD {
         let owner = get(&p,v,SPECFIELD_0);
-        term(&p,locals,&names,EXPR,owner,&mut out,fuel-1);
+        if part == 0 { child(&mut o,one,EXPR,owner); return; }
         put(&mut out,b".");
         put_field(&p,spec_field_base(&p,get(&p,owner,SPEC_TY)),get(&p,v,SPECFIELD_1),&mut out);
         return;
     }
     if k == SPECKIND_SEQLIT || k == SPECKIND_ARRAY {
+        if part == 1 { put(&mut out,b"]"); return; }
         if k == SPECKIND_SEQLIT { put(&mut out,b"seq"); }
         put(&mut out,b"[");
-        term(&p,locals,&names,LIST,v,&mut out,fuel-1);
-        put(&mut out,b"]");
+        child(&mut o,one,LIST,v);
         return;
     }
     if k == SPECKIND_CALL {
+        if part == 1 { put(&mut out,b")"); return; }
         put_spec_fn(&p,get(&p,v,SPECCALL_0),&mut out);
         put(&mut out,b"(");
-        term(&p,locals,&names,LIST,get(&p,v,SPECCALL_1),&mut out,fuel-1);
-        put(&mut out,b")");
+        child(&mut o,one,LIST,get(&p,v,SPECCALL_1));
         return;
     }
     if k == SPECKIND_MATCH {
-        put(&mut out,b"(match ");
-        term(&p,locals,&names,EXPR,get(&p,v,SPECMATCH_0),&mut out,fuel-1);
-        put(&mut out,b" { ");
+        if part == 0 { put(&mut out,b"(match "); child(&mut o,one,EXPR,get(&p,v,SPECMATCH_0)); return; }
+        // Each arm has two parts.
         let arms = get(&p,v,SPECMATCH_1);
-        for i in 0usize..len(&p,arms) {
-            let a = item(&p,arms,i);
-            if i > 0 { put(&mut out,b", "); }
-            term(&p,locals,&names,MATCHED,get(&p,a,SPECARM_PATTERN),&mut out,fuel-1);
-            put(&mut out,b" => ");
-            term(&p,locals,&names,EXPR,get(&p,a,SPECARM_BODY),&mut out,fuel-1);
-        }
-        put(&mut out,b" })");
+        let i = (part-1)/2;
+        if part == 1 { put(&mut out,b" { "); }
+        if i == len(&p,arms) { put(&mut out,b" })"); return; }
+        let a = item(&p,arms,i);
+        if part%2 == 0 { put(&mut out,b" => "); child(&mut o,one,EXPR,get(&p,a,SPECARM_BODY)); return; }
+        if i > 0 { put(&mut out,b", "); }
+        child(&mut o,one,MATCHED,get(&p,a,SPECARM_PATTERN));
         return;
     }
     if k == SPECKIND_LET {
-        put(&mut out,b"(let ");
-        term(&p,locals,&names,BINDER,get(&p,v,SPECLET_0),&mut out,fuel-1);
-        put(&mut out,b" = ");
-        term(&p,locals,&names,EXPR,get(&p,v,SPECLET_1),&mut out,fuel-1);
-        put(&mut out,b"; ");
-        term(&p,locals,&names,EXPR,get(&p,v,SPECLET_2),&mut out,fuel-1);
+        if part == 0 { put(&mut out,b"(let "); child(&mut o,one,BINDER,get(&p,v,SPECLET_0)); return; }
+        if part == 1 { put(&mut out,b" = "); child(&mut o,one,EXPR,get(&p,v,SPECLET_1)); return; }
+        if part == 2 { put(&mut out,b"; "); child(&mut o,one,EXPR,get(&p,v,SPECLET_2)); return; }
         put(&mut out,b")");
         return;
     }
     if k == SPECKIND_FORALL || k == SPECKIND_EXISTS {
+        if part == 2 { put(&mut out,b")"); return; }
+        if part == 1 { put(&mut out,b"| "); child(&mut o,one,EXPR,get(&p,v,QUANTIFIER_1)); return; }
         if k == SPECKIND_FORALL { put(&mut out,b"(forall |"); } else { put(&mut out,b"(exists |"); }
-        term(&p,locals,&names,BINDERS,get(&p,v,QUANTIFIER_0),&mut out,fuel-1);
-        put(&mut out,b"| ");
-        term(&p,locals,&names,EXPR,get(&p,v,QUANTIFIER_1),&mut out,fuel-1);
-        put(&mut out,b")");
+        child(&mut o,one,BINDERS,get(&p,v,QUANTIFIER_0));
         return;
     }
     if k == SPECKIND_STRUCT {
+        if part == 1 { put(&mut out,b" }"); return; }
         put_type_name(&p,get(&p,v,SPECSTRUCT_0),&mut out);
         put(&mut out,b" { ");
-        term(&p,locals,&names,LIST,get(&p,v,SPECSTRUCT_1),&mut out,fuel-1);
-        put(&mut out,b" }");
+        child(&mut o,one,LIST,get(&p,v,SPECSTRUCT_1));
         return;
     }
     if k == SPECKIND_REPEAT {
-        put(&mut out,b"[");
-        term(&p,locals,&names,EXPR,get(&p,v,SPECREPEAT_0),&mut out,fuel-1);
+        if part == 0 { put(&mut out,b"["); child(&mut o,one,EXPR,get(&p,v,SPECREPEAT_0)); return; }
         put(&mut out,b"; ");
         put_number(get(&p,v,SPECREPEAT_1),&mut out);
         put(&mut out,b"]");
         return;
     }
     if k == SPECKIND_VARIANT {
+        if part == 1 { put(&mut out,b")"); return; }
         put_variant_name(&p,get(&p,v,SPECVARIANT_0),get(&p,v,SPECVARIANT_1),&mut out);
         let fields = get(&p,v,SPECVARIANT_2);
         if fields == 0 { return; }
         put(&mut out,b"(");
-        term(&p,locals,&names,LIST,fields,&mut out,fuel-1);
-        put(&mut out,b")");
+        child(&mut o,one,LIST,fields);
         return;
     }
+    // Part n is the text between two children, up to the next `_`.
     let mut row: Vec<u8> = vec_new();
     layout(k,&mut row);
+    let mut from = 0usize;
+    let mut left = part;
+    while left > 0 { if row[from] == 95 { left -= 1; } from += 1; }
+    let mut to = from;
+    while to < row.len() && row[to] != 95 { to += 1; }
+    put(&mut out,&row[from..to]);
+    if to == row.len() { return; }
     let mut kids: Vec<u64> = vec_new();
     spec_children(&p,at,&mut kids);
-    let mut next = 0usize;
-    let mut from = 0usize;
-    for i in 0usize..row.len() {
-        if row[i] != 95 { continue; }
-        put(&mut out,&row[from..i]);
-        term(&p,locals,&names,EXPR,kids[next],&mut out,fuel-1);
-        next += 1;
-        from = i+1;
-    }
-    put(&mut out,&row[from..row.len()]);
+    child(&mut o,one,EXPR,kids[part]);
 }

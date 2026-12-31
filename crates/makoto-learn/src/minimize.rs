@@ -11,9 +11,6 @@ mod block;
 #[path = "minimize/regions.rs"]
 mod regions;
 
-#[cfg(test)]
-mod tests;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
     Target,

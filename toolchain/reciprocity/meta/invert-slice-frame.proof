@@ -1,0 +1,30 @@
+; A slice constrains only its live words. Distinct indices need
+; not map to distinct heap addresses, so the frame uses addresses.
+(def FbSlice (-> PdUnary RwAddr BiI RwAddr Prop)
+  (fn ptr PdUnary heap RwAddr len BiI buf RwAddr
+    (Pi i BiI (-> (BiLt i len) (McWordEq (buf i) (heap (ptr i)))))))
+(thm FbLoad
+  (Pi ptr PdUnary heap RwAddr next RwAddr len BiI out RwAddr pos BiI v MsWord
+    (-> (FbSlice ptr next len out) (JfPush heap (ptr pos) v next)
+        (BiLt pos len) (McWordEq (out pos) v)))
+  (fn ptr PdUnary heap RwAddr next RwAddr len BiI out RwAddr pos BiI v MsWord
+      view (FbSlice ptr next len out) write (JfPush heap (ptr pos) v next) live (BiLt pos len)
+    (let p (ptr pos)
+      (RwTrans (out pos) (next p) v (view pos live)
+        (left (McWordEq (next p) v)
+          (Pi u BiI (-> (BiNe u p) (McWordEq (heap u) (next u)))) write)))))
+(thm FbFrame
+  (Pi ptr PdUnary heap RwAddr next RwAddr len BiI buf RwAddr out RwAddr pos BiI v MsWord i BiI
+    (-> (FbSlice ptr heap len buf) (FbSlice ptr next len out)
+        (JfPush heap (ptr pos) v next) (BiLt i len) (BiNe (ptr i) (ptr pos))
+        (McWordEq (out i) (buf i))))
+  (fn ptr PdUnary heap RwAddr next RwAddr len BiI buf RwAddr out RwAddr pos BiI v MsWord i BiI
+      before (FbSlice ptr heap len buf) after (FbSlice ptr next len out)
+      write (JfPush heap (ptr pos) v next) live (BiLt i len) other (BiNe (ptr i) (ptr pos))
+    (let p (ptr pos)
+    (let q (ptr i)
+    (let kept (right (McWordEq (next p) v)
+        (Pi u BiI (-> (BiNe u p) (McWordEq (heap u) (next u)))) write)
+      (RwTrans (out i) (next q) (buf i) (after i live)
+        (McBack (buf i) (next q)
+          (RwTrans (buf i) (heap q) (next q) (before i live) (kept q other)))))))))

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Exercise the native observers' host protocol without Cargo or Lean.
+# Exercise the native observers' host protocol without Lean.
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/probe-tests.XXXXXXXX")
@@ -15,15 +15,6 @@ reject() {
         exit 1
     fi
 }
-cat > cargo <<'JSON'
-{"reason":"compiler-artifact","target":{"name":"other"},"filenames":["wrong.rlib"]}
-{"reason":"compiler-artifact","target":{"name":"ukehi"},"filenames":["/dir name/\u03b1.rlib","/dir name/meta.rmeta"]}
-{"reason":"build-finished","success":true}
-JSON
-[ "$("$probe" library cargo ukehi)" = '/dir name/α.rlib' ]
-reject library cargo missing
-echo '{}' > incomplete
-reject library incomplete ukehi
 awk 'BEGIN {for (i=0;i<13;i++) print i}' > expected
 "$probe" tables expected expected 1
 head -n 12 expected > short

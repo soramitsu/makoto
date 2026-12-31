@@ -495,3 +495,58 @@ fn wrapper_test() uses alloc {
     let v4 = wrapper(7,b"intro h\n\nomega\n");
     assert equal(&v4,b"import Makoto.Proof.Auto\nimport MakotoPkg.Defs\nimport MakotoPkg.Goals\ntheorem MakotoEvidence.ev : MakotoPkg.Goals.G7 := by\n  unfold MakotoPkg.Goals.G7\n  intro h\n\n  omega\n");
 }
+
+// The digests of the goals of report/src/main.mkt before and after `<` in its
+// second assertion became `<=`, from the reference. The file has CRLF line
+// ends and a comment that holds the old digest.
+#[test]
+fn edited_test() uses alloc {
+    let first = b"187a4330c77b5455288a33967e88f6f154d30eab523716f82dbfb1bac7926106";
+    let before = b"c590355dbcc034f39c8901db7a7a2770af67124a30c48d750d2205f1f71818cd";
+    let after = b"a05d7ccd2c5c170c18f6910b049808c839e64c59f5eafcee9cf77d979bdc034d";
+    let mut lines: Vec<u8> = vec_new();
+    cat(&mut lines,b"main::check#s1.assert.1 ");
+    cat(&mut lines,&first);
+    cat(&mut lines,b"\nmain::check#s2.assert.1 ");
+    cat(&mut lines,&after);
+    cat(&mut lines,b"\n");
+    let mut plain: Vec<u8> = vec_new();
+    write_entry(&mut plain,b"main::check#s1.assert.1",&first,b"intros\nomega");
+    write_entry(&mut plain,b"main::check#s2.assert.1",&before,b"intros\nunfold MakotoPkg.m_main.sf_previous\nomega");
+    let mut text: Vec<u8> = vec_new();
+    cat(&mut text,b"-- Previous digest sha256:");
+    cat(&mut text,&before);
+    cat(&mut text,b"\r\n");
+    for i in 0usize..plain.len() {
+        if plain[i] == 10 { cat(&mut text,b"\r"); }
+        cat(&mut text,&plain[i..i+1]);
+    }
+    let known = goals(&lines);
+    match known {
+        Some(g) => {
+            let mut s = new_store();
+            assert parse_file(&mut s,b"proofs/main/check.proof",&text) && check(&mut s,&g);
+            assert state(&s,&g,0) == CURRENT && state(&s,&g,1) == STALE;
+            let absent = rewrite_digest(&text,b"missing",&after);
+            match absent { Some(_) => { assert false; }, None => {}, }
+            let changed = rewrite_digest(&text,b"main::check#s2.assert.1",&after);
+            match changed {
+                Some(fixed) => {
+                    // Only the second digest of the text changed.
+                    assert fixed.len() == text.len();
+                    let mut last = 0usize;
+                    let mut start = text.len();
+                    for i in 0usize..text.len() { if fixed[i] != text[i] { last = i+1; if start == text.len() { start = i; } } }
+                    assert start > 100 && last <= start+64 && begins(&text[start..text.len()],&before) && begins(&fixed[start..fixed.len()],&after);
+                    let mut again = new_store();
+                    assert parse_file(&mut again,b"proofs/main/check.proof",&fixed) && check(&mut again,&g);
+                    assert state(&again,&g,0) == CURRENT && state(&again,&g,1) == CURRENT;
+                    let e = ENTRY+E_SCRIPT;
+                    assert equal(&s.text[s.entries[e]..s.entries[e+1]],&again.text[again.entries[e]..again.entries[e+1]]);
+                },
+                None => { assert false; },
+            }
+        },
+        None => { assert false; },
+    }
+}

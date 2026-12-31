@@ -8,7 +8,7 @@ seed=${1:-$root/target/toolchain/makoto-seed}
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-learn-check.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-for mode in tests example-tests input-tests callback-tests current; do
+for mode in tests recovery-tests example-tests input-tests callback-tests current; do
     sh "$here/build.sh" "$seed" "$tmp/$mode" "$mode"
     if [ "$mode" != current ]; then "$tmp/$mode"; fi
 done

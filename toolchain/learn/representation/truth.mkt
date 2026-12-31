@@ -1,0 +1,85 @@
+// Recover multilinear coefficients by inclusion-exclusion, independently
+// of the fitter. With inputs 170, 204 and 240 the eight lanes cover every
+// Boolean input, so the expected output byte is the truth table itself.
+use model::Model;
+use model::Axis;
+use model::Factor;
+use model::Term;
+
+fn coefficient(table: usize, mask: usize) -> i128 {
+    let mut value = 0i128;
+    for i in 0usize..8 {
+        if i & mask != i || (table >> (i as u32)) & 1 == 0 { continue; }
+        let bits = mask ^ i;
+        let count = (bits & 1)+((bits >> 1) & 1)+(bits >> 2);
+        if count%2 == 0 { value += 1; }
+        else { value -= 1; }
+    }
+    value
+}
+
+fn run(table: usize, bools: usize) -> Option<()> uses alloc, io {
+    let mut axes: Vec<Axis> = vec_new();
+    let mut scales: Vec<u64> = vec_new();
+    let mut factors: Vec<Factor> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    assert vec_try_reserve(&mut axes,3) && vec_try_reserve(&mut scales,24);
+    assert vec_try_reserve(&mut terms,64) && vec_try_reserve(&mut factors,192);
+    let mut widths = [8usize;3];
+    for k in 0usize..3 {
+        if (bools >> (k as u32)) & 1 == 1 { widths[k] = 1; }
+        let start = scales.len();
+        vec_push(&mut axes,Axis {column:k,start:start,end:start+widths[k]});
+        for j in 0usize..widths[k] { vec_push(&mut scales,1u64 << (j as u32)); }
+    }
+    for k in 1usize..8 {
+        let coeff = coefficient(table,k);
+        if coeff == 0 { continue; }
+        let all_flags = k & bools == k;
+        for j in 0usize..8 {
+            let start = factors.len();
+            for i in 0usize..3 {
+                if (k >> (i as u32)) & 1 != 0 {
+                    let place = if widths[i] == 1 { 0usize } else { j };
+                    vec_push(&mut factors,Factor {axis:i,place:place});
+                }
+            }
+            let weight = if all_flags { 255i128 } else { (1u64 << (j as u32)) as i128 };
+            let value = coeff*weight;
+            vec_push(&mut terms,Term {coefficient:value,start:start,end:factors.len()});
+            if all_flags { break; }
+        }
+    }
+    let base = coefficient(table,0)*255;
+    let m = Model {axes:axes,scales:scales,terms:terms,factors:factors,intercept:base,output:8,queries:0};
+    let ends = [0usize,1,2,3];
+    let text = render::expression(&m,&widths,b"xyz",&ends)?;
+    let mut index: Vec<u8> = vec_new();
+    assert std::bytes::append_decimal(&mut index,table as u64);
+    print_bytes(b"let actual");
+    print_bytes(&index);
+    print_bytes(b": u8 = ");
+    print_bytes(&text);
+    print_bytes(b"; assert actual");
+    print_bytes(&index);
+    print_bytes(b" == ");
+    // A true scalar flag repeats every odd-indexed bit twice.
+    let expected = if bools == 0 { table } else { ((table >> 1) & 85)*3 };
+    let mut out: Vec<u8> = vec_new();
+    assert std::bytes::append_decimal(&mut out,expected as u64);
+    print_bytes(&out);
+    print_bytes(b"u8;");
+    println();
+    Some(())
+}
+
+pub fn generate() uses alloc, io {
+    print_bytes(b"fn words() { let x = 170u8; let y = 204u8; let z = 240u8;\n");
+    for i in 0usize..256 { assert run(i,0) == Some(()); }
+    print_bytes(b"}\n");
+    print_bytes(b"fn main() { words(); let x = true; let y = 204u8; let z = 240u8;");
+    println();
+    for i in 0usize..256 { assert run(i,1) == Some(()); }
+    print_bytes(b"}");
+    println();
+}

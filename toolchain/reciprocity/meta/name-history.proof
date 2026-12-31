@@ -1,0 +1,130 @@
+
+; An observation point can be at top level or under live binders.
+; Reach it from an empty reader, installations, and completed balanced
+; subcalls. No premise asserts that the array already denotes a stack.
+(type NpState (-> RwAddr BiI BiI PlTable PlStack MdNames PaCtx Prop))
+(def NpStart (-> NpState Prop)
+  (fn R NpState (Pi F RwAddr A PlTable (R F BiZ BiZ A PlEmpty MdEmpty PaEmpty))))
+(def NpDecl (-> NpAdd NrTest ByteStream NpState Prop)
+  (fn put NpAdd test NrTest s ByteStream R NpState
+    (Pi F RwAddr n BiI A PlTable V PlStack N MdNames a BiI b BiI name MdName
+        x MsWord role Prop H RwAddr next BiI
+      (let c (NrGlobal test s a b x role)
+        (-> (R F n n A V N PaEmpty) (BiNat a) (BnSlice s a b name) (put F n a b x role H next)
+            (R H next next (PlWrite A n c) (c V) (MdNew N name x role) PaEmpty))))))
+(def NpBind (-> NpAdd NrTest ByteStream NpState Prop)
+  (fn put NpAdd test NrTest s ByteStream R NpState
+    (Pi F RwAddr g BiI n BiI A PlTable V PlStack N MdNames L PaCtx a BiI b BiI name MdName
+        x MsWord role Prop H RwAddr next BiI
+      (let c (NrBind test s a b)
+        (-> (R F g n A V N L) (BiNat a) (BnSlice s a b name) (put F n a b x role H next)
+            (R H g next (PlWrite A n c) (c V) N (PaPush L name)))))))
+
+
+(def NpBack (-> NpAdd NrTest ByteStream NpState Prop)
+  (fn put NpAdd test NrTest s ByteStream R NpState
+    (Pi F RwAddr g BiI n BiI A PlTable V PlStack N MdNames L PaCtx H RwAddr m BiI B PlTable
+      (-> (R F g n A V N L) (NpCalls put test s F n A H m B)
+          (R H g m B V N L)))))
+(def NpTrack (-> NpAdd NrTest ByteStream NpState)
+  (fn put NpAdd test NrTest s ByteStream F RwAddr g BiI n BiI A PlTable V PlStack N MdNames L PaCtx
+    (Pi R NpState (-> (NpStart R) (NpDecl put test s R) (NpBind put test s R)
+      (NpBack put test s R) (R F g n A V N L)))))
+(def NpOk (-> NrTest Prop JwIndex JfAddr BiI ByteStream NpState)
+  (fn test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream
+      F RwAddr g BiI n BiI A PlTable V PlStack N MdNames L PaCtx
+    (And (NrView test small idx at w s F g n A V)
+        (PzPacked (NrGlobal test) (NrBind test) A n V N L))))
+(thm NpInitial
+  (-> BiSep (Pi test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream
+    (NpStart (NpOk test small idx at w s))))
+  (fn sep BiSep test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream F RwAddr A PlTable
+    (pair (NrView test small idx at w s F BiZ BiZ A PlEmpty)
+      (PzPacked (NrGlobal test) (NrBind test) A BiZ PlEmpty MdEmpty PaEmpty)
+      (NrBegin sep test small idx at w s F A) (PtStart (NrGlobal test) (NrBind test) A))))
+
+
+(thm NpDeclareOk
+  (-> BiInj BiSep (Pi put NpAdd test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream
+    (-> (NpCorrect put small idx at w) (NpDecl put test s (NpOk test small idx at w s)))))
+  (fn inj BiInj sep BiSep put NpAdd test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream
+      correct (NpCorrect put small idx at w)
+      F RwAddr n BiI A PlTable V PlStack N MdNames a BiI b BiI name MdName
+      x MsWord role Prop H RwAddr next BiI
+      before (NpOk test small idx at w s F n n A V N PaEmpty)
+      na (BiNat a) slice (BnSlice s a b name) raw (put F n a b x role H next)
+    (let c (NrGlobal test s a b x role)
+    (let history (PzPacked (NrGlobal test) (NrBind test))
+    (let image (NrView test small idx at w s)
+    (let Q (fn m BiI (NpOk test small idx at w s H m m (PlWrite A n c) (c V) (MdNew N name x role) PaEmpty))
+      (before (Q next)
+        (fn view (image F n n A V) past (history A n V N PaEmpty)
+          (let nn (PlRowsNat A n V (NsRows test small idx at w s F n n A V view))
+            (correct F n a b x role H next nn raw (Q next)
+              (fn inc (BiEq next (BiS n)) step (NrInstall small idx at w F n a b x role H)
+                (BiSym next (BiS n) inc Q
+                  (pair (image H (BiS n) (BiS n) (PlWrite A n c) (c V))
+                    (history (PlWrite A n c) (BiS n) (c V) (MdNew N name x role) PaEmpty)
+                    (NrDeclare inj sep test small idx at w s F n A V a b x role H view step)
+                    (PtDeclare (NrGlobal test) (NrBind test) A n V N s a b name x role past na slice))))))))))))))
+(thm NpPushOk
+  (-> BiInj BiSep (Pi put NpAdd test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream
+    (-> (NpCorrect put small idx at w) (NpBind put test s (NpOk test small idx at w s)))))
+  (fn inj BiInj sep BiSep put NpAdd test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream
+      correct (NpCorrect put small idx at w)
+      F RwAddr g BiI n BiI A PlTable V PlStack N MdNames L PaCtx a BiI b BiI name MdName
+      x MsWord role Prop H RwAddr next BiI
+      before (NpOk test small idx at w s F g n A V N L)
+      na (BiNat a) slice (BnSlice s a b name) raw (put F n a b x role H next)
+    (let c (NrBind test s a b)
+    (let history (PzPacked (NrGlobal test) (NrBind test))
+    (let image (NrView test small idx at w s)
+    (let Q (fn m BiI (NpOk test small idx at w s H g m (PlWrite A n c) (c V) N (PaPush L name)))
+      (before (Q next)
+        (fn view (image F g n A V) past (history A n V N L)
+          (let nn (PlRowsNat A n V (NsRows test small idx at w s F g n A V view))
+            (correct F n a b x role H next nn raw (Q next)
+              (fn inc (BiEq next (BiS n)) step (NrInstall small idx at w F n a b x role H)
+                (BiSym next (BiS n) inc Q
+                  (pair (image H g (BiS n) (PlWrite A n c) (c V))
+                    (history (PlWrite A n c) (BiS n) (c V) N (PaPush L name))
+                    (NrPush inj sep test small idx at w s F g n A V a b x role H view step)
+                    (PtPush (NrGlobal test) (NrBind test) A n V N L s a b name past na slice))))))))))))))
+
+
+(thm NpBackOk
+  (-> BiInj BiSep (Pi put NpAdd test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream
+    (-> (NpCorrect put small idx at w) (NpBack put test s (NpOk test small idx at w s)))))
+  (fn inj BiInj sep BiSep put NpAdd test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream
+      correct (NpCorrect put small idx at w)
+      F RwAddr g BiI n BiI A PlTable V PlStack N MdNames L PaCtx H RwAddr m BiI B PlTable
+      before (NpOk test small idx at w s F g n A V N L) calls (NpCalls put test s F n A H m B)
+    (let image (NrView test small idx at w s)
+    (let history (PzPacked (NrGlobal test) (NrBind test))
+    (let Q (fn k BiI (NpOk test small idx at w s H g k B V N L))
+      (before (Q m) (fn view (image F g n A V) past (history A n V N L)
+        (let nn (PlRowsNat A n V (NsRows test small idx at w s F g n A V view))
+          (NpFrame inj sep put test small idx at w s F n A H m B correct nn calls (Q m)
+            (fn eq (BiEq n m) updates (PlUpdates n A B) keep (NrKeep at w F n H)
+              (eq Q (pair (image H g n B V) (history B n V N L)
+                (NrPop inj sep test small idx at w s F g n A V H B view updates keep)
+                (PtStale (NrGlobal test) (NrBind test) A n V N L B past updates)))))))))))))
+
+
+(thm NpSound
+  (-> BiInj BiSep (Pi put NpAdd test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream
+      F RwAddr g BiI n BiI A PlTable V PlStack N MdNames L PaCtx
+    (-> (NpCorrect put small idx at w) (NpTrack put test s F g n A V N L)
+      (And (NrView test small idx at w s F g n A V)
+        (PzPacked (NrGlobal test) (NrBind test) A n V N L)))))
+  (fn inj BiInj sep BiSep put NpAdd test NrTest small Prop idx JwIndex at JfAddr w BiI s ByteStream
+      F RwAddr g BiI n BiI A PlTable V PlStack N MdNames L PaCtx
+      correct (NpCorrect put small idx at w) trace (NpTrack put test s F g n A V N L)
+    (trace (NpOk test small idx at w s)
+      (NpInitial sep test small idx at w s)
+      (NpDeclareOk inj sep put test small idx at w s correct)
+      (NpPushOk inj sep put test small idx at w s correct)
+      (NpBackOk inj sep put test small idx at w s correct))))
+
+
+

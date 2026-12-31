@@ -1,0 +1,131 @@
+// Fit on the full table, but run the sealed, quantified checks on a
+// bounded prefix. Include both ends of the u32 range exactly once.
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+pub fn parse(raw: &[u8]) -> Option<Vec<u64>> uses alloc {
+    if raw.len() > 1048576 { return None; }
+    let doc = std::json_text::compact(&raw)?;
+    if doc.len() < 3 || doc[0] != 91 { return None; }
+    let mut keys: Vec<u64> = vec_new();
+    let mut p = 1usize;
+    while p < doc.len() && doc[p] != 93 {
+        if keys.len() == 65535 || doc[p] == 45 { return None; }
+        let item = std::json::element(&doc,p)?;
+        let x = std::decimal::parse_u64(&doc[p..item.limit])?;
+        if x > 4294967295 || (keys.len() != 0 && x < keys[keys.len()-1]) { return None; }
+        if !vec_try_reserve(&mut keys,1) { return None; }
+        vec_push(&mut keys,x);
+        p = item.next;
+    }
+    if p+1 != doc.len() || keys.len() == 0 { return None; }
+    Some(keys)
+}
+
+pub fn queries(data: &[u64]) -> Option<Vec<u64>> uses alloc {
+    if data.len() == 0 || data.len() > 32 { return None; }
+    let mut q: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut q,34) { return None; }
+    vec_push(&mut q,0u64);
+    for i in 0usize..data.len() {
+        if data[i] > q[q.len()-1] { vec_push(&mut q,data[i]); }
+    }
+    if q[q.len()-1] < 4294967295 { vec_push(&mut q,4294967295u64); }
+    Some(q)
+}
+
+fn array(out: &mut std::byte_writer::Writer, xs: &[u64]) uses alloc {
+    put(&mut out,b"[");
+    for i in 0usize..xs.len() {
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,xs[i]);
+        put(&mut out,b"u32");
+    }
+    put(&mut out,b"]");
+}
+
+// Compare exact indices, even when several indices satisfy the contract.
+// Check membership independently so a shared bad implementation fails too.
+pub fn driver(data: &[u64], q: &[u64], teacher: &[u8], target: &[u8])
+    -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    put(&mut w,b"fn main() {\n    let xs = ");
+    array(&mut w,&data);
+    put(&mut w,b";\n    let queries = ");
+    array(&mut w,&q);
+    put(&mut w,b";\n    for i in 0usize..queries.len() {\n        let x = queries[i];\n");
+    put(&mut w,b"        let actual = ");
+    put(&mut w,&target);
+    put(&mut w,b"(&xs,x);\n        match ");
+    put(&mut w,&teacher);
+    put(&mut w,b"(&xs,x) {\n");
+    put(&mut w,b"            Some(k) => { assert k < xs.len() && xs[k] == x; assert actual == Some(k); },\n");
+    put(&mut w,b"            None => { assert actual == None; for j in 0usize..xs.len() { assert xs[j] != x; } },\n");
+    put(&mut w,b"        }\n    }\n}\n");
+    finish(w)
+}
+
+// The launcher appends any package identities and closes the outer object.
+pub fn report(raw: &[u8], model: stride::Model, rows: usize, prefix: usize, checks: usize,
+              teacher: &[u8], target: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut h = std::sha256::stream();
+    if !std::sha256::update(&mut h,b"makoto.source.v1\x00") || !std::sha256::update(&mut h,&raw) { return None; }
+    let digest = std::sha256::finalize(&h)?;
+    let mut w = writer();
+    put(&mut w,b"{\"schema\":\"makoto-lookup/1\",\"teacher\":\"");
+    put(&mut w,&teacher);
+    put(&mut w,b"\",\"target\":\"");
+    put(&mut w,&target);
+    put(&mut w,b"\",\"model\":{\"family\":\"guarded-rank\",\"divisor\":");
+    number(&mut w,model.divisor);
+    put(&mut w,b",\"observations\":");
+    number(&mut w,model.unique as u64);
+    put(&mut w,b",\"keys_digest\":\"sha256:");
+    put(&mut w,&digest);
+    put(&mut w,b"\"},\"validation\":{\"inputs\":");
+    number(&mut w,rows as u64);
+    put(&mut w,b",\"direct_hits\":");
+    number(&mut w,model.hits as u64);
+    put(&mut w,b",\"probe_keys\":");
+    number(&mut w,prefix as u64);
+    put(&mut w,b",\"probe_queries\":");
+    number(&mut w,checks as u64);
+    put(&mut w,b"}");
+    finish(w)
+}
+
+fn count(input: &[u8]) -> Option<usize> uses alloc {
+    let keys = parse(&input)?;
+    Some(keys.len())
+}
+
+fn bad(input: &[u8]) -> bool uses alloc {
+    count(&input) == None
+}
+
+#[test]
+fn rejects_malformed_tables() uses alloc {
+    assert bad(b"") && bad(b"[]") && bad(b"[") && bad(b"[0,]") && bad(b"[7,4]");
+    assert bad(b"[null]") && bad(b"[true]") && bad(b"[[]]") && bad(b"[1.0]") && bad(b"[1e1]");
+    assert bad(b"[0,-1]") && bad(b"[-0]") && bad(b"[01]") && bad(b"[4294967296]");
+    assert bad(b"[0 1]") && bad(b"[0][1]") && bad(b"{\"keys\":[3]}");
+}
+
+fn boundary() -> Option<()> uses alloc {
+    let xs = parse(b" \n [ 0, 0, 4, 4, 5, 4294967295 ] \r")?;
+    let q = queries(&xs)?;
+    assert q.len() == 4 && q[0] == 0 && q[1] == 4 && q[2] == 5 && q[3] == 4294967295;
+    let ys = parse(b"[9,10,20,20,40]")?;
+    let m = stride::fit(&ys)?;
+    assert m.divisor == 10 && m.unique == 3 && m.hits == 3;
+    let ends = queries(&ys)?;
+    assert ends.len() == 6 && ends[0] == 0 && ends[5] == 4294967295;
+    Some(())
+}
+
+#[test]
+fn tied_positions_and_extreme_queries() uses alloc {
+    assert boundary() == Some(());
+}

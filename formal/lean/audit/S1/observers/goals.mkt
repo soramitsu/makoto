@@ -1,0 +1,313 @@
+// Write the obligations of canonical Core, each goal as one line of
+// data_goal.md, for a comparison with the generator in Lean.
+//   goals releases [--declarations] [--statements] [--rules-2] FILE.json ...
+//       writes FILE.ukehi: the digests, the functions with a body and each
+//       obligation with its class and the digest of its statement. The lines
+//       of declarations are left out without --declarations. --statements
+//       also writes FILE.statements with the definitions and the statements.
+//       Without --rules-2 the statements are those of rules 1, which must be
+//       the ordered statements of rules 2. An option acts on the files after
+//       it.
+//   goals bodies FILE.json SLOT ...
+//       prints the obligations of the chosen functions.
+// The Core must be in its canonical form and valid, and no obligation may
+// depend on an assumption.
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_NAME;
+use core_ids::PROGRAM_ENTRY;
+use core_ids::PROGRAM_FNS;
+use core_ids::PROGRAM_PACKAGE;
+use image::get;
+use image::item;
+use image::len;
+use ob_goals::quoted;
+use ob_items::FUNCTION_ITEM;
+use ob_items::OB;
+use ob_items::OB_CLASS;
+use ob_items::OB_ID;
+use ob_items::OB_ITEM;
+use ob_items::OB_ROW;
+use ob_items::Obligations;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_world::World;
+use ob_world::name_text;
+use s1_rows::failed;
+use std::bytes::equal;
+use std::file_args::path_argument;
+
+fn trouble(what: &[u8], about: &[u8]) -> Option<()> uses alloc,io {
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,&what);
+    cat(&mut out,b" ");
+    cat(&mut out,&about);
+    failed(&out);
+    None
+}
+// The text of a canonical and valid program.
+fn core(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let text = match s1_rows::contents(&path) { Some(text) => text, None => { let no = trouble(b"cannot read",&path); return None; }, };
+    let s = image::schema()?;
+    let p = match s1_rows::program(&s,&text) { Some(p) => p, None => { let no = trouble(b"no Core in",&path); return None; }, };
+    let ty = wire::named(&s,b"Program")?;
+    let again = image::encode(&s,ty,&p,p.root)?;
+    if std::byte_index::compare(&again,&text) != 0 { let no = trouble(b"noncanonical Core at",&path); return None; }
+    let mut v = val_types::start(&p);
+    val_items::validate(&p,&mut v,val_items::PLAIN);
+    if !val_diag::clean(&v) {
+        let words = val_diag::render(&p,&v);
+        let no = trouble(&path,&words);
+        return None;
+    }
+    Some(text)
+}
+
+// The obligations of a program under one version of the rules.
+struct Set { w: World, o: Obligations }
+
+fn enumerated(w: &mut World, o: &mut Obligations) -> Option<()> uses alloc,io {
+    let good = ob_contract::check(&mut w)?;
+    ob_items::fill(&mut w,&mut o)
+}
+fn obligations(text: &[u8], rules: u64) -> Option<Set> uses alloc,io {
+    let w = ob_world::load(&text,rules)?;
+    let mut s = Set { w: w, o: Obligations { list: vec_new() } };
+    let found = enumerated(&mut s.w,&mut s.o);
+    if s.w.failed {
+        let code = name_text(&s.w,s.w.code);
+        let message = name_text(&s.w,s.w.message);
+        let no = trouble(&code,&message);
+        return None;
+    }
+    let l = ob_ledger::ledger(&mut s.w);
+    if s.w.rules != rules || l.width != 0 { failed(b"obligations that depend on assumptions"); return None; }
+    Some(s)
+}
+fn size(s: &Set) -> usize { s.o.list.len()/OB }
+fn id_of(s: &Set, k: usize) -> Vec<u8> uses alloc { name_text(&s.w,s.o.list[OB*k+OB_ID]) }
+// The identity of an obligation up to its last `#`.
+fn item_of(id: &[u8]) -> Vec<u8> uses alloc {
+    let mut end = id.len();
+    while end > 0 && id[end-1] != 35 { end -= 1; }
+    let mut out: Vec<u8> = vec_new();
+    if end > 0 { cat(&mut out,&id[0..end-1]); }
+    out
+}
+fn statements(s: &mut Set) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let n = size(&s);
+    if !vec_try_reserve(&mut out,n+1) { return None; }
+    for k in 0usize..n {
+        let text = ob_goals::goal_statement(&mut s.w,&s.o,k)?;
+        if out.len() >= vec_capacity(&out) { return None; }
+        vec_push(&mut out,text);
+    }
+    Some(out)
+}
+fn agree(a: &Set, x: &[Vec<u8>], b: &Set, y: &[Vec<u8>]) -> Option<()> uses alloc,io {
+    if size(&a) != size(&b) || x.len() != y.len() || x.len() != size(&a) { return trouble(b"V1/V2 difference in",b"the number of obligations"); }
+    for k in 0usize..x.len() {
+        let one = id_of(&a,k);
+        let two = id_of(&b,k);
+        let at = OB*k;
+        if !equal(&one,&two) || a.o.list[at+OB_ITEM] != b.o.list[at+OB_ITEM] || a.o.list[at+OB_CLASS] != b.o.list[at+OB_CLASS] || std::byte_index::compare(&x[k],&y[k]) != 0 { return trouble(b"V1/V2 difference for",&one); }
+    }
+    Some(())
+}
+
+fn put_digest(out: &mut Vec<u8>, digest: &[u8]) uses alloc {
+    cat(&mut out,b"\"sha256:");
+    cat(&mut out,&digest);
+    cat(&mut out,b"\"");
+}
+fn put_kind(out: &mut Vec<u8>, kind: u64) uses alloc {
+    if kind == ob_items::REFINEMENT_ITEM { cat(&mut out,b"\"refinement_type\""); }
+    else if kind == ob_items::SPEC_ITEM { cat(&mut out,b"\"spec_fn\""); }
+    else if kind == ob_items::LEMMA_ITEM { cat(&mut out,b"\"lemma\""); }
+    else if kind == ob_items::AXIOM_ITEM { cat(&mut out,b"\"axiom\""); }
+    else if kind == FUNCTION_ITEM { cat(&mut out,b"\"function\""); }
+    else { cat(&mut out,b"\"example\""); }
+}
+fn put_bodies(out: &mut Vec<u8>, w: &World) uses alloc {
+    let fns = get(&w.p,w.p.root,PROGRAM_FNS);
+    let mut comma = false;
+    cat(&mut out,b"[");
+    for i in 0usize..len(&w.p,fns) {
+        let f = item(&w.p,fns,i);
+        if get(&w.p,f,FUNC_BODY) == 0 { continue; }
+        if comma { cat(&mut out,b","); }
+        comma = true;
+        cat(&mut out,b"{\"id\":");
+        cat_number(&mut out,i as u64);
+        cat(&mut out,b",\"name\":");
+        let mut text: Vec<u8> = vec_new();
+        core_types::put_name(&w.p,get(&w.p,f,FUNC_NAME),&mut text);
+        quoted(&mut out,&text);
+        cat(&mut out,b"}");
+    }
+    cat(&mut out,b"]");
+}
+
+struct Form { declarations: bool, rules2: bool, statements: bool }
+
+// The record of one release. `lines` has the terms and `text` the statements.
+fn record(core: &[u8], lines: &Set, defs: &[u8], text: &[Vec<u8>], form: &Form) -> Option<Vec<u8>> uses alloc,io {
+    let c = ob_report::seal(&defs)?;
+    let digest = image::core_digest(&core)?;
+    let entry = get(&lines.w.p,lines.w.p.root,PROGRAM_ENTRY);
+    if entry == 0 { failed(b"a release without an entry"); return None; }
+    let rules = if form.rules2 { 2u64 } else { 1u64 };
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"{\"bodies\":");
+    put_bodies(&mut out,&lines.w);
+    cat(&mut out,b",\"core\":");
+    put_digest(&mut out,&digest);
+    cat(&mut out,b",\"definitions\":");
+    put_digest(&mut out,&c.definitions);
+    cat(&mut out,b",\"entry\":");
+    cat_number(&mut out,entry-1);
+    cat(&mut out,b",\"goals\":[");
+    for k in 0usize..text.len() {
+        if k > 0 { cat(&mut out,b","); }
+        let id = id_of(&lines,k);
+        let owner = item_of(&id);
+        let kind = lines.o.list[OB*k+OB_ITEM];
+        let own = ob_goals::goal_digest(rules,&c.prelude,&c.definitions,&text[k])?;
+        cat(&mut out,b"{\"class\":\"");
+        ob_class::class_name(lines.o.list[OB*k+OB_CLASS],&mut out);
+        cat(&mut out,b"\",\"goal\":");
+        put_digest(&mut out,&own);
+        cat(&mut out,b",\"id\":");
+        quoted(&mut out,&id);
+        cat(&mut out,b",\"item\":");
+        quoted(&mut out,&owner);
+        cat(&mut out,b",\"kind\":");
+        put_kind(&mut out,kind);
+        cat(&mut out,b",\"text\":");
+        if kind == FUNCTION_ITEM || form.declarations {
+            let line = s1_lines::goal(&lines.w,&lines.o,k,&owner)?;
+            quoted(&mut out,&line);
+        } else { cat(&mut out,b"null"); }
+        cat(&mut out,b"}");
+    }
+    cat(&mut out,b"],\"name\":");
+    let package = ob_world::program_text(&lines.w,get(&lines.w.p,lines.w.p.root,PROGRAM_PACKAGE));
+    quoted(&mut out,&package);
+    cat(&mut out,b",\"prelude\":");
+    put_digest(&mut out,&c.prelude);
+    cat(&mut out,b",\"rules\":");
+    cat_number(&mut out,rules);
+    cat(&mut out,b"}");
+    Some(out)
+}
+fn exact(defs: &[u8], text: &[Vec<u8>]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"{\"claims\":[");
+    for k in 0usize..text.len() {
+        if k > 0 { cat(&mut out,b","); }
+        quoted(&mut out,&text[k]);
+    }
+    cat(&mut out,b"],\"definitions\":");
+    quoted(&mut out,&defs);
+    cat(&mut out,b"}");
+    out
+}
+
+// A file beside the Core with another ending. It replaces an older one.
+fn write(path: &[u8], ending: &[u8], text: &[u8]) -> Option<()> uses alloc,fs,io {
+    let mut name: Vec<u8> = vec_new();
+    cat(&mut name,&path[0..path.len()-4]);
+    cat(&mut name,&ending);
+    let gone = os_unlink(&name,name.len());
+    match std::fs::write_new(&name,&text) { Ok(_) => { return Some(()); }, Err(_) => {}, }
+    trouble(b"cannot write",&name)
+}
+fn release(path: &[u8], form: &Form) -> Option<()> uses alloc,fs,io {
+    if path.len() < 6 || !std::bytes::ends_with(&path,b".json") { return trouble(b"no .json file:",&path); }
+    let text = core(&path)?;
+    let mut two = obligations(&text,2)?;
+    let stem = std::path::file_stem(&path)?;
+    let package = ob_world::program_text(&two.w,get(&two.w.p,two.w.p.root,PROGRAM_PACKAGE));
+    if !equal(&stem,&package) { return trouble(b"another package in",&path); }
+    let said = statements(&mut two)?;
+    if form.rules2 {
+        let defs = ob_defs::defs_text(&mut two.w)?;
+        return save(&path,&text,&two,&defs,&said,&form);
+    }
+    first_rules(&path,&text,&two,&said,&form)
+}
+fn first_rules(path: &[u8], text: &[u8], two: &Set, said: &[Vec<u8>], form: &Form) -> Option<()> uses alloc,fs,io {
+    let mut one = obligations(&text,1)?;
+    let first = statements(&mut one)?;
+    let same = agree(&one,&first,&two,&said)?;
+    let defs = ob_defs::defs_text(&mut one.w)?;
+    save(&path,&text,&two,&defs,&first,&form)
+}
+fn save(path: &[u8], text: &[u8], lines: &Set, defs: &[u8], said: &[Vec<u8>], form: &Form) -> Option<()> uses alloc,fs,io {
+    if form.statements {
+        let both = exact(&defs,&said);
+        let done = write(&path,b"statements",&both)?;
+    }
+    let row = record(&text,&lines,&defs,&said,&form)?;
+    write(&path,b"ukehi",&row)
+}
+fn releases() -> Option<()> uses alloc,env,fs,io {
+    let mut form = Form { declarations: false, rules2: false, statements: false };
+    let mut i = 2usize;
+    let mut one = [0u8;1];
+    while os_arg(i,&mut one) != -2 {
+        let word = path_argument(i)?;
+        i += 1;
+        if equal(&word,b"--declarations") { form.declarations = true; continue; }
+        if equal(&word,b"--rules-2") { form.rules2 = true; continue; }
+        if equal(&word,b"--statements") { form.statements = true; continue; }
+        let done = release(&word,&form)?;
+    }
+    Some(())
+}
+
+fn body(s: &Set, slot: usize, out: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    let fns = get(&s.w.p,s.w.p.root,PROGRAM_FNS);
+    if slot >= len(&s.w.p,fns) || get(&s.w.p,item(&s.w.p,fns,slot),FUNC_BODY) == 0 { failed(b"no body in that slot"); return None; }
+    cat(&mut out,b"function ");
+    cat_number(&mut out,slot as u64);
+    cat(&mut out,b"\n");
+    let mut found = false;
+    for k in 0usize..size(&s) {
+        if s.o.list[OB*k+OB_ITEM] != FUNCTION_ITEM || s.o.list[OB*k+OB_ROW] != (slot+1) as u64 { continue; }
+        let id = id_of(&s,k);
+        let owner = item_of(&id);
+        let line = s1_lines::goal(&s.w,&s.o,k,&owner)?;
+        cat(&mut out,&line);
+        cat(&mut out,b"\n");
+        found = true;
+    }
+    if !found { failed(b"a body without obligations"); return None; }
+    Some(())
+}
+fn bodies() -> Option<()> uses alloc,env,fs,io {
+    let path = path_argument(2)?;
+    let text = core(&path)?;
+    let s = obligations(&text,2)?;
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 3usize;
+    let mut one = [0u8;1];
+    while os_arg(i,&mut one) != -2 {
+        let slot = std::decimal::argument(i,4294967295)?;
+        let done = body(&s,slot as usize,&mut out)?;
+        i += 1;
+    }
+    print_bytes(&out);
+    Some(())
+}
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let what = path_argument(1)?;
+    if equal(&what,b"releases") { return releases(); }
+    if equal(&what,b"bodies") { return bodies(); }
+    None
+}
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(_) => { return 0; }, None => {}, }
+    eprint_bytes(b"goals: the observation failed\n");
+    1
+}

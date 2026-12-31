@@ -1,0 +1,135 @@
+// Draw columns directly and count selected bits without consulting the
+// production masks. These are the timing driver's packed-grid options.
+const UNIFORM48: usize = 64;
+const MASK_VALUE: usize = 2;
+const MIDPOINT: usize = 4;
+const CLIP: usize = 16;
+
+fn direct_low(row: usize, column: usize) -> bool {
+    let mut bits = (2*row+1) & column;
+    let mut count = 0usize;
+    while bits != 0 {
+        count += bits % 2;
+        bits /= 2;
+    }
+    count % 2 == 1
+}
+
+fn check_probes(d: usize, span: u128, offset: usize, upper: bool, steps: &[u64]) uses alloc {
+    let mut axes: Vec<usize> = vec_new();
+    let mut spans: Vec<u128> = vec_new();
+    let mut columns: Vec<usize> = vec_new();
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut axes, d) && vec_try_reserve(&mut spans, d);
+    assert vec_try_reserve(&mut columns, d) && vec_try_reserve(&mut out, 2*d);
+    for j in 0usize..d {
+        vec_push(&mut axes, if d == 323 { d-1-j } else { j });
+        vec_push(&mut spans, span);
+        vec_push(&mut columns, 0usize);
+        vec_push(&mut out, 0u64);
+        vec_push(&mut out, 0u64);
+    }
+
+    // Use the search's actual midpoint and corner observations.
+    let mut points: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    // The second batch reviews the preceding sixteen probes and fit.
+    // Neutral costs keep that review from changing the center or stream.
+    let length = 64+17*(steps.len()-1);
+    assert vec_try_reserve(&mut points, length*d) && vec_try_reserve(&mut costs, length);
+    let mut search = minimize::new(&spans);
+    for call in 1usize..length+1 {
+        assert minimize::next(&mut search, &spans, &points, &costs, &mut out);
+        for j in 0usize..d { vec_push(&mut points, point::get(&out, j)); }
+        vec_push(&mut costs, if call == 4 { 101u128 } else if call == 64 { 110u128 } else { 100u128 });
+    }
+    let center = if upper { span } else { (span+1)/2 };
+    let slots: Vec<usize> = vec_new();
+    let mut start = [0x6d616b6f746fu64];
+    for i in 0usize..offset { let ignored = history::word(&mut start); }
+
+    // Ordinary full-width proposals, packed choices, and the timing
+    // driver's common-midpoint shortcut (32 selects short steps).
+    let variants = [0usize, UNIFORM48, UNIFORM48 | MASK_VALUE | MIDPOINT | CLIP | 32];
+    for trial in 0usize..variants.len() {
+        let mut w = projection::new();
+        w.timing = variants[trial];
+        schedule::consider(&mut w.plan, &costs[0..64], d, 0);
+        assert w.plan.start == 64 && w.plan.mode == 0;
+        if upper { schedule::center(&mut w.plan, 2); }
+        let mut rng = [start[0]];
+        let mut direct = [start[0]];
+        for batch in 0usize..steps.len() {
+            let n = 64+17*batch;
+            w.plan.batch = batch;
+            w.plan.rows = 0;
+            for rank in 0usize..d {
+                columns[axes[rank]] = 2 + (history::word(&mut direct) % 30) as usize;
+            }
+            // A disabled prefix could still produce all the right proposals
+            // via direct draws. Check where the real prefix accepts a batch.
+            if trial == 1 && d == 323 && span == (1u128 << 48)-1 && !upper {
+                let mut loaded = [0usize; 323];
+                let mut cursor = [start[0]];
+                let hit = prefix::cached_columns(&mut loaded, &axes, &mut cursor);
+                assert hit == (offset+d <= 16*1024);
+                if hit {
+                    assert cursor[0] == direct[0];
+                    for j in 0usize..d { assert loaded[j] == columns[j]; }
+                } else { assert cursor[0] == start[0]; }
+            }
+            let amount = steps[batch] as u128;
+            let high = if upper { span } else { center+amount };
+            let low = center-amount;
+            for row in 0usize..16 {
+                assert projection::next(&mut w, &axes, &spans, &points[0..n*d], &costs[0..n], 0, &mut rng, &slots, &mut out);
+                assert rng[0] == direct[0] && w.plan.rows == row+1 && !w.fitted;
+                let mut key = 0u128;
+                for j in 0usize..d {
+                    let expected = if direct_low(row, columns[j]) { low } else { high };
+                    assert point::get(&out, j) == expected;
+                    key += expected*((2*j+1) as u128);
+                }
+                assert history::weighted(&out) == key;
+                assert w.has_key == (trial != 0 && span == (1u128 << 48)-1);
+                if w.has_key { assert w.key == key; }
+            }
+        }
+    }
+}
+
+// Independently rounded binary64 steps for
+// span * (0.035 / (1 + 2 * (17 * batch / dimension))).
+#[test]
+fn cached_columns_match_direct_draws_across_the_boundary() uses alloc {
+    let end = 16usize*1024;
+    let offsets = [0usize, end-323, end-322, end];
+    let small = [35u64];
+    let packed = [9851624184873u64];
+    for i in 0usize..offsets.len() {
+        check_probes(323, 1000, offsets[i], false, &small);
+        // Only the uniform 48-bit timing path consults the prefix.
+        check_probes(323, (1u128 << 48)-1, offsets[i], false, &packed);
+    }
+}
+
+#[test]
+fn signed_masks_do_not_displace_endpoint_bits() uses alloc {
+    let packed = [9851624184873u64];
+    let full = [645636042579834368u64];
+    check_probes(323, (1u128 << 48)-1, 0, true, &packed);
+    check_probes(323, 1u128 << 48, 0, true, &packed);
+    check_probes(323, u64::MAX as u128, 0, true, &full);
+}
+
+#[test]
+fn weighted_probe_keys_cross_the_single_word_limit() uses alloc {
+    for d in 967usize..969 {
+        let steps = [9851624184873u64, if d == 967 { 9517003583189u64 } else { 9517337535885u64 }];
+        for batch in 0usize..2 {
+            let loss = 2u128*(steps[batch] as u128)*(d as u128)*(d as u128);
+            assert (loss <= u64::MAX as u128) == (d == 967 || batch == 1);
+        }
+        check_probes(d, (1u128 << 48)-1, 0, false, &steps);
+    }
+}

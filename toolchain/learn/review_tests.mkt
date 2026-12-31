@@ -1,0 +1,489 @@
+// Calls in a cost schedule are one-based. The first probe after call n
+// occupies row n in the log. Anchors below always name measured rows.
+use probe_log::at;
+use probe_log::uniform;
+use sparse_tests::span;
+use sparse_tests::winner;
+
+fn smaller(a: u128, b: u128) -> u128 { if a < b { a } else { b } }
+
+// At these widths the exact fraction and the binary64 reference round to
+// the same integer. Use independent constants for the word boundaries.
+fn radius(d: usize, rate: usize, batches: usize, decay: usize) -> u128 {
+    sparse_tests::radius(d,rate,17*batches,decay)
+}
+
+// Equal anchors select that row. Two different anchors select their
+// midpoint. Some reviews also require eight probes on each side.
+fn batch(log: &[u64], d: usize, start: usize, top: u128, step: u128,
+         left: usize, right: usize, balanced: bool) -> bool {
+    assert step > 0;
+    for j in 0usize..d {
+        let center = (at(&log,d,left,j)+at(&log,d,right,j))/2;
+        let lo = if center < step { 0u128 } else { center-step };
+        let hi = smaller(center+step,top);
+        let mut low = 0usize;
+        for i in start..start+16 {
+            // In a batch spanning call 128 the preview is a separate measurement.
+            let row = if start <= 127 && i >= 127 { i+1 } else { i };
+            let x = at(&log,d,row,j);
+            if x == lo { low += 1; }
+            else if x != hi { return false; }
+        }
+        if balanced && low != 8 { return false; }
+    }
+    true
+}
+
+#[test]
+fn a_shorter_recovery_step_must_leave_room_for_the_second_batch() uses alloc {
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut costs,289);
+    for call in 1usize..290 {
+        let n = call as u128;
+        let mut y = 9000+n;
+        if call == 1 { y = 10000; }
+        else if call <= 11 { y = 10100; }
+        else if call == 12 { y = 9850; }
+        else if call == 13 { y = 10000; }
+        else if call == 14 { y = 9700; }
+        else if call <= 64 { y = 9000; }
+        else if call <= 128 { y = 8975; }
+        else if call <= 192 { y = 8975-10*smaller(n-128,6); }
+        else if call <= 256 { y = 8915-50*smaller(n-192,6); }
+        vec_push(&mut costs,y);
+    }
+    // On a 15-unit span the shorter radius would already round to zero.
+    let coarse = uniform(640,15,0,&costs);
+    assert batch(&coarse,640,273,15,1,272,272,false);
+    let wide = uniform(640,span(),0,&costs);
+    assert batch(&wide,640,273,span(),radius(640,35,1,4),272,272,false);
+}
+
+#[test]
+fn a_lone_early_gain_then_frequent_records_can_extend_the_sign_cycle() uses alloc {
+    let second = [1usize,1,0,2,1];
+    let third = [3usize,4,4,4,4];
+    let last = [4usize,4,4,4,3];
+    let rates = [45usize,50,35,35,35];
+    let gains = [4usize;5];
+    for i in 0usize..5 {
+        let mut records = [4usize;5];
+        records[0] = second[i];
+        records[1] = third[i];
+        records[4] = last[i];
+        window_tests::delayed_windows(&records,&gains,0,rates[i]);
+    }
+}
+
+#[test]
+fn a_smaller_gain_with_sustained_records_then_a_stop_restarts_halfway() uses alloc {
+    let second = [4u128,4,3,4,4,4];
+    let third = [4u128,5,4,3,4,4];
+    let drop = [3u128,3,3,3,4,3];
+    let last = [0u128,0,0,0,0,1];
+    for i in 0usize..6 {
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs,272);
+        for call in 1usize..273 {
+            let n = call as u128;
+            let mut y = 1000u128;
+            if call >= 2 && call <= 11 { y = 1010; }
+            else if call == 12 || call == 13 { y = 985; }
+            else if call == 14 { y = 955; }
+            else if call >= 15 && call <= 64 { y = 893; }
+            else if call >= 65 && call <= 128 { y = 893-4*smaller(n-64,second[i]); }
+            else if call >= 129 && call <= 192 { y = 893-4*second[i]-drop[i]*smaller(n-128,third[i]); }
+            else if call >= 193 && call <= 256 { y = 893-4*second[i]-drop[i]*third[i]-last[i]; }
+            vec_push(&mut costs,y);
+        }
+        let rows = uniform(545,span(),0,&costs);
+        let right = if i < 2 { winner(&costs) } else { 0usize };
+        let rate = if i < 2 { 35usize } else { 45usize };
+        assert batch(&rows,545,256,span(),radius(545,rate,0,0),0,right,false);
+    }
+}
+
+#[test]
+fn a_weak_first_fit_and_a_confirmed_fourth_fit_choose_different_centers() uses alloc {
+    let change = [0usize,2,65,81,0,113,131];
+    let value = [0u128,1000,1000,1001,0,990,980];
+    for i in 0usize..7 {
+        let first = i < 4;
+        let start = if first { 81usize } else { 131usize };
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs,start+16);
+        for call in 1usize..start+17 {
+            let mut y = 1003+((call%7) as u128);
+            if call == change[i] { y = value[i]; }
+            else if call == 1 { y = 1000; }
+            else if call == 2 && first { y = 999; }
+            else if call <= 11 { y = 1001; }
+            else if call == 12 { y = 999; }
+            else if call == 14 { y = 980; }
+            else if call == 65 { y = if first { 1001u128 } else { 990u128 }; }
+            else if call == 81 && first { y = 1002; }
+            else if call == 97 { y = 984; }
+            else if call == 113 { y = 988; }
+            else if call == 131 { y = 975; }
+            vec_push(&mut costs,y);
+        }
+        let rows = uniform(576,span(),0,&costs);
+        let regroup = i == 0 || i == 4 || i == 6;
+        let rate = if change[i] == 131 { 45usize } else { 35usize };
+        let count = if first { 1usize } else { 4usize };
+        let decay = if regroup { 4usize } else { 2usize };
+        let left = if first && regroup { 0usize } else { start-1 };
+        let right = if first && regroup { 13usize } else { start-1 };
+        assert batch(&rows,576,start,span(),radius(576,rate,count,decay),left,right,false);
+    }
+}
+
+#[test]
+fn a_two_sided_reversal_after_uphill_corner_trials_probes_the_midpoint() uses alloc {
+    let axis = [971u128,971,970,971,971,971];
+    let joint = [971u128,971,971,970,971,971];
+    let low = [964u128,964,964,964,965,964];
+    let high = [976u128,976,976,976,976,975];
+    for i in 0usize..6 {
+        let d = if i == 1 { 512usize } else { 576usize };
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs,80);
+        for call in 1usize..81 {
+            let mut y = 972u128;
+            if call == 1 { y = 1000; }
+            else if call == 2 { y = 970; }
+            else if call == 3 { y = 990; }
+            else if call == 4 { y = axis[i]; }
+            else if call <= 11 { y = 975; }
+            else if call <= 13 { y = joint[i]; }
+            else if call == 34 { y = low[i]; }
+            else if call == 42 { y = high[i]; }
+            vec_push(&mut costs,y);
+        }
+        let top = 1u128 << 56;
+        let rows = uniform(d,top,0,&costs);
+        assert batch(&rows,d,64,top,3242591731706757,0,0,true) == (i == 0);
+    }
+}
+
+#[test]
+fn delayed_fits_crossing_the_first_probe_winner_can_regroup_on_a_probe_reversal() uses alloc {
+    let second = [990u128,992,990,990,970];
+    let fit = [994u128,994,992,995,994];
+    for i in 0usize..5 {
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs,451);
+        for call in 1usize..452 {
+            let mut y = 1001+((call%7) as u128);
+            if call == 1 { y = 1000; }
+            else if call <= 11 { y = 1001; }
+            else if call <= 13 { y = 997; }
+            else if call <= 384 { y = 980+((call%10) as u128); }
+            else if call == 385 { y = 995; }
+            else if call == 401 { y = 999; }
+            else if call == 402 { y = second[i]; }
+            else if call == 418 { y = 996; }
+            else if call == 419 { y = 992; }
+            else if call == 435 { y = fit[i]; }
+            vec_push(&mut costs,y);
+        }
+        let rows = uniform(576,span(),0,&costs);
+        let step = if i == 0 { radius(576,45,3,4) } else { radius(576,35,3,2) };
+        assert batch(&rows,576,435,span(),step,434,434,false);
+    }
+}
+
+// Except in the first batch, these schedules defer a fit and measure a
+// preview on call 128. The unaltered local winner is call 54.
+fn reversal(call: usize, n: usize) -> u128 {
+    if call == 1 { return 1000; }
+    if call <= 11 { return 1001; }
+    if call == 12 { return 998; }
+    if call == 54 { return 980; }
+    if call == 81 && n == 1 { return 992; }
+    if call == 65 && n == 6 { return 997; }
+    if call >= 65 && call <= 73 && n == 16 { return 995; }
+    if call >= 65 && call <= 66 && (n == 3 || n == 12) { return 995; }
+    if call == 81 && n == 6 { return 975; }
+    if call == 82 && n == 6 { return 990; }
+    if call >= 81 && call <= 92 && n == 16 { return 985; }
+    if call >= 81 && call <= 82 && (n == 3 || n == 12) { return 990; }
+    if call == 97 { return if n == 12 { 984u128 } else { 997u128 }; }
+    if call == 98 && n == 6 { return 973; }
+    if call == 98 && n == 12 { return 982; }
+    if call == 98 { return 991; }
+    if call == 114 && n == 3 { return 1004; }
+    if call == 114 && n == 6 { return 976; }
+    if call == 114 && n == 12 { return 987; }
+    if call == 114 { return 994; }
+    if call == 115 { return 993; }
+    if call == 128 && n == 6 { return 965; }
+    if call == 132 && n == 6 { return 970; }
+    if call == 132 && n == 16 { return 992; }
+    if call == 156 && n == 6 { return 960; }
+    if call == 166 && n == 6 { return 975; }
+    if call == 149 { return 970; }
+    if call == 268 && n == 12 { return 960; }
+    if call == 319 { return 960; }
+    1003+((call%7) as u128)
+}
+
+fn recovery(call: usize, n: usize, rate: usize) -> u128 {
+    if call == 1 { return 1000; }
+    if call <= 11 { return 1001; }
+    if call == 64 && n == 1 { return 980; }
+    if call == 38 && n != 1 { return 980; }
+    if call == 81 && n == 1 { return 996; }
+    if n == 6 {
+        if call == 98 { return 975; }
+        if call == 115 { return 970; }
+        if call == 149 { return 960; }
+        if call == 166 { return 965; }
+    }
+    if call >= 65 && call <= 66 && (n == 3 || n == 4) { return 994; }
+    if n == 4 {
+        if call >= 81 && call <= 82 { return 995; }
+        if call == 97 { return 977; }
+        if call == 114 { return 975; }
+        if call == 128 { return 972; }
+        if call == 132 { return 969; }
+    }
+    if n == 3 {
+        if call >= 81 && call <= 83 { return 970; }
+        if call == 97 { return 985; }
+        if call >= 98 && call <= 101 && rate == 35 { return 966; }
+        if call >= 98 && call <= 107 && rate == 45 { return 978; }
+        if call == 114 { return if rate == 35 { 969u128 } else { 975u128 }; }
+    }
+    1003+((call%7) as u128)
+}
+
+// Change exactly one measurement. A tie restores the original schedule.
+fn review(ties: bool, n: usize, start: usize, rate: usize, change: usize, value: u128) uses alloc {
+    for trial in 0usize..2 {
+        let switched = trial == 0;
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs,start+17);
+        for call in 1usize..start+18 {
+            let y = if !switched && call == change { value }
+                else if ties { recovery(call,n,rate) } else { reversal(call,n) };
+            vec_push(&mut costs,y);
+        }
+        let rows = uniform(576,span(),0,&costs);
+        let step = if switched { radius(576,rate,n,4) } else { radius(576,35,n,2) };
+        let mut left = start-1;
+        let mut right = start-1;
+        if switched && n == 1 {
+            if ties { right = 63; } else { left = 53; right = 53; }
+        }
+        if switched && n == 6 {
+            if ties { left = 148; right = 148; } else { right = 155; }
+        }
+        assert batch(&rows,576,start,span(),step,left,right,false);
+    }
+}
+
+#[test]
+fn early_reviews_distinguish_reversals_from_new_records() uses alloc {
+    review(false,1,81,50,81,998);
+    review(false,1,81,50,81,990);
+    review(false,3,114,40,114,1000);
+    review(false,6,166,40,127,965);
+    review(false,6,166,40,129,965);
+    review(false,12,268,40,268,970);
+    review(false,16,336,40,114,997);
+    review(false,16,336,40,132,994);
+    review(false,16,336,40,335,959);
+}
+
+#[test]
+fn several_confirmations_of_one_record_do_not_count_as_continued_progress() uses alloc {
+    let ends = [64usize,64,64,63,64];
+    let second = [986u128,987,985,986,988];
+    for i in 0usize..5 {
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs,144);
+        for call in 1usize..145 {
+            let mut y = 1001u128;
+            if call == ends[i] { y = 988; }
+            else if call == 1 { y = 1000; }
+            else if call >= 4 && call <= 11 { y = 1004; }
+            else if call == 13 { y = 991; }
+            else if call == 65 { y = 1005; }
+            else if call == 83 { y = 986; }
+            else if call == 90 { y = second[i]; }
+            vec_push(&mut costs,y);
+        }
+        let rows = uniform(320,span(),0,&costs);
+        assert batch(&rows,320,128,span(),radius(320,45,0,0),82,0,true) == (i < 2);
+    }
+}
+
+#[test]
+fn early_batch_recoveries_respect_probe_fit_and_preview_ties() uses alloc {
+    review(true,1,81,35,81,990);
+    review(true,3,114,45,114,970);
+    review(true,3,114,35,114,966);
+    review(true,4,132,40,128,975);
+    review(true,6,166,40,166,960);
+}
+
+#[test]
+fn a_stall_after_uneven_gains_uses_the_order_of_the_last_two_gains() uses alloc {
+    let fourth = [4u128,11,5,4,4];
+    let fifth = [11u128,4,11,10,11];
+    let last = [0u128,0,0,0,1];
+    let rates = [40usize,45,35,35,35];
+    for i in 0usize..5 {
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs,400);
+        for call in 1usize..401 {
+            let n = call as u128;
+            let mut y = 2000u128;
+            if call >= 2 && call <= 11 { y = 2010; }
+            else if call == 12 || call == 13 { y = 1978; }
+            else if call >= 14 && call <= 64 { y = 1860+2*(n%25); }
+            else if call >= 65 && call <= 128 { y = 1860-5*smaller(n-64,4); }
+            else if call >= 129 && call <= 192 { y = 1838; }
+            else if call >= 193 && call <= 256 { y = 1838-fourth[i]+4-smaller(n-192,4); }
+            else if call >= 257 && call <= 320 { y = 1838-fourth[i]-fifth[i]+2-smaller(n-256,2); }
+            else if call >= 321 && call <= 384 { y = 1838-fourth[i]-fifth[i]-last[i]; }
+            vec_push(&mut costs,y);
+        }
+        let quarters = if i < 2 { 2usize } else { 0usize };
+        window_tests::delayed(&costs,quarters,rates[i]);
+    }
+}
+
+#[test]
+fn a_narrow_corner_sweep_needs_repeated_large_setbacks() uses alloc {
+    let change = [126usize,126,80,12,98];
+    let value = [1041u128,1040,1000,990,973];
+    for i in 0usize..5 {
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs,144);
+        for call in 1usize..145 {
+            let mut y = 979+((call%13) as u128);
+            if call == change[i] { y = value[i]; }
+            else if call == 1 { y = 1100; }
+            else if call == 2 { y = 1015; }
+            else if call == 3 { y = 1000; }
+            else if call == 4 { y = 990; }
+            else if call <= 11 { y = 1004; }
+            else if call == 12 { y = 985; }
+            else if call == 13 { y = 995; }
+            else if call == 52 { y = 973; }
+            else if call == 80 || call == 126 { y = 1050; }
+            else if call == 98 { y = 965; }
+            vec_push(&mut costs,y);
+        }
+        let rows = uniform(640,span(),0,&costs);
+        assert batch(&rows,640,128,span(),radius(640,35,0,0),97,0,true) == (i == 0);
+    }
+}
+
+#[test]
+fn a_failed_joint_step_and_a_winning_preview_use_different_anchors() uses alloc {
+    let change = [81usize,81,65,13,132,114,98,132];
+    let value = [1002u128,1000,1002,1001,962,980,990,975];
+    for i in 0usize..8 {
+        let first = i < 4;
+        let start = if first { 81usize } else { 132usize };
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs,start+16);
+        for call in 1usize..start+17 {
+            let mut y = 1005+((call%7) as u128);
+            if call == change[i] { y = value[i]; }
+            else if call == 1 { y = 1000; }
+            else if call <= 11 { y = 1001; }
+            else if call <= 13 { y = 1004; }
+            else if call == 51 { y = 980; }
+            else if call == 81 && first { y = 1002; }
+            else if call >= 65 && call <= 67 && !first { y = 995; }
+            else if call >= 81 && call <= 84 && !first { y = 990; }
+            else if call == 97 { y = 975; }
+            else if call >= 98 && call <= 106 { y = 992; }
+            else if call == 114 { y = 985; }
+            else if call == 128 { y = 955; }
+            else if call == 132 { y = 962; }
+            vec_push(&mut costs,y);
+        }
+        let rows = uniform(640,span(),0,&costs);
+        let step = if first { radius(640,35,1,4) } else { radius(640,40,4,4) };
+        let left = if first { 50usize } else { 127usize };
+        let right = if first { 50usize } else { 131usize };
+        assert batch(&rows,640,start,span(),step,left,right,true) == (i == 0 || i == 4);
+    }
+}
+
+#[test]
+fn a_weak_second_fit_can_recover_a_surviving_local_winner() uses alloc {
+    let change = [97usize,97,97,85,65,418,418,418,393,368];
+    let value = [988u128,986,990,1000,980,997,995,998,993,960];
+    for i in 0usize..10 {
+        let short = i < 5;
+        let start = if short { 97usize } else { 418usize };
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs,start+16);
+        for call in 1usize..start+17 {
+            let mut y = 1001+((call%7) as u128);
+            if call == change[i] { y = value[i]; }
+            else if call == 1 { y = 1000; }
+            else if call <= 11 { y = 1001; }
+            else if short {
+                if call == 38 { y = 960; }
+                else if call >= 65 && call <= 66 { y = 986; }
+                else if call >= 81 && call <= 85 { y = 990; }
+                else if call == 97 { y = 988; }
+            } else if call <= 13 { y = 997; }
+            else if call == 369 { y = 960; }
+            else if call <= 384 { y = 980+((call%10) as u128); }
+            else if call <= 392 { y = 992; }
+            else if call == 401 { y = 998; }
+            else if call >= 402 && call <= 416 { y = 993; }
+            else if call == 418 { y = 997; }
+            vec_push(&mut costs,y);
+        }
+        let rows = uniform(576,span(),0,&costs);
+        let best = winner(&costs);
+        let right = if short { best } else { 0usize };
+        let rate = if short { 40usize } else { 45usize };
+        assert batch(&rows,576,start,span(),radius(576,rate,2,4),best,right,true) == (i == 0 || i == 5);
+    }
+}
+
+#[test]
+fn uniform_fits_match_full_width_steps_across_the_signed_limit() uses alloc {
+    // A pinned final axis forces wide arithmetic without altering the shuffle.
+    let limit = (1u128 << 62)-1;
+
+    let steps = [9851624184873u128,161409010644958592,161409010644958592,
+                 161409010644958592,645636042579834368];
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut costs,256);
+    for call in 1usize..257 {
+        let mut y = 1002+(((call*13)%31) as u128);
+        if call == 1 { y = 1000; }
+        else if call == 14 { y = 990; }
+        else if call <= 64 { y = 1001; }
+        vec_push(&mut costs,y);
+    }
+    for i in 0usize..5 {
+        let top = if i == 0 { span()-1 } else if i == 4 { u64::MAX as u128 }
+            else { limit-2+(i as u128) };
+        let compact = uniform(320,top,0,&costs);
+        let full = uniform(320,top,1,&costs);
+        let mid = (top+1)/2;
+        for j in 0usize..320 {
+            let x = at(&compact,320,64,j);
+            assert x == mid-steps[i] || x == mid+steps[i];
+        }
+        for row in 0usize..256 {
+            for j in 0usize..320 {
+                assert at(&compact,320,row,j) == at(&full,321,row,j);
+            }
+            assert at(&full,321,row,320) == 0;
+        }
+    }
+}

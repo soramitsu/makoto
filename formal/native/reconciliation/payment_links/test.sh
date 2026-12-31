@@ -231,7 +231,7 @@ for kind in chain slices; do
     cp after "work/$kind/current.measure"
     printf '[[8,"%s"]]' "$(bytes_of before)" >"work/$kind/previous.code"
     printf '[[8,"%s"],[100,"%s"]]' "$(bytes_of after)" "$(bytes_of body)" >"work/$kind/current.code"
-    printf '{"image_sha256":"%s","function_sha256":"%s"}' "$new" "$kernel" >"work/$kind/relink"
+    printf '{"image_sha256":"%s","function_sha256":"%s"}' "$new" "$kernel" >"work/$kind/image"
 done
 study body >work/body
 cmp work/body body
@@ -267,7 +267,7 @@ corrupt report symbolic 's/"paths":1/"paths":0/'
 corrupt report current.project 's/160/152/'
 corrupt report current.packet 's/,4,/,5,/'
 corrupt report previous.packet 's/0000/1000/'
-corrupt report chain/relink "s/$kernel/$old/"
+corrupt report chain/image "s/$kernel/$old/"
 cp work/body saved
 : >work/body
 decline report
@@ -276,4 +276,4 @@ corrupt report shared_core 'd'
 corrupt report options 's/direct/other/'
 echo changed >work/slices/current.measure
 decline report
-echo 'Checked payment study tool pins, body, caller, path counts and relink bindings.'
+echo 'Checked payment study tool pins, body, caller, path counts and image bindings.'

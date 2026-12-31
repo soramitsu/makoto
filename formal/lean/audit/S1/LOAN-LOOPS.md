@@ -109,7 +109,7 @@ The previous receipt evidence remains unchanged. General S1 is open.
 
 ## Reproduction
 
-Run `sh formal/lean/audit/S1/loan_cases/check.sh --rust` for a local
+Run `sh formal/lean/audit/S1/loan_cases/check.sh --live` for a local
 comparison of both original Core files and all 30 edits. The
 [Makoto generator](loan_cases/src/loop_edits.mkt) walks both branches
 of each conditional, changes one field per candidate and rejects

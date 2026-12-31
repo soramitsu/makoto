@@ -1,26 +1,45 @@
-// Point corrections and source comparison for the two-field label study.
+// Point corrections and source comparison for whole-word models.
 use program::Step;
 
-// Both inputs and the result have the same unsigned integer type.
-// Conjoin the tests using a boolean conditional. Only the final false
-// arm needs the previous prediction, which may fault at the repaired row.
 pub fn correct(code: &mut Vec<Step>, width: usize, x: u64, y: u64, label: u64) uses alloc {
-    assert width == 8 || width == 16 || width == 32 || width == 64;
-    assert (x|y|label) <= (u64::MAX >> ((64-width) as u32));
-    let n = code.len();
-    assert program::valid(&code) && code[n-1].width == width;
-    assert vec_try_reserve(&mut code,10);
+    let widths = [width,width];
     let values = [x,y];
-    for i in 0usize..2 {
-        let field = code.len();
-        vec_push(&mut code,Step { op: program::FIELD, width: width, a: i, b: 0, c: 0 });
-        vec_push(&mut code,Step { op: program::LITERAL, width: width, a: values[i] as usize, b: 0, c: 0 });
-        vec_push(&mut code,Step { op: program::EQ, width: 1, a: field, b: field+1, c: 0 });
+    assert point(&mut code,&widths,width,&values,label);
+}
+
+// Conjoin full-record equalities using lazy boolean conditionals. Only
+// the final false arm needs the old prediction, which may fault here.
+pub fn point(code: &mut Vec<Step>, widths: &[usize], output: usize,
+             row: &[u64], label: u64) -> bool uses alloc {
+    let n = code.len();
+    if widths.len() == 0 || widths.len() != row.len() || widths.len() > usize::MAX/5
+        || !program::supported(output) || output == 1 || !program::valid(&code)
+        || code[n-1].width != output || label > (u64::MAX >> ((64-output) as u32)) { return false; }
+    for j in 0usize..row.len() {
+        if !program::supported(widths[j]) || row[j] > (u64::MAX >> ((64-widths[j]) as u32)) {
+            return false;
+        }
     }
-    vec_push(&mut code,Step { op: program::LITERAL, width: 1, a: 0, b: 0, c: 0 });
-    vec_push(&mut code,Step { op: program::IF, width: 1, a: n+2, b: n+5, c: n+6 });
-    vec_push(&mut code,Step { op: program::LITERAL, width: width, a: label as usize, b: 0, c: 0 });
-    vec_push(&mut code,Step { op: program::IF, width: width, a: n+7, b: n+8, c: n-1 });
+    for k in 0usize..n {
+        let s = code[k];
+        if s.op == program::FIELD && (s.a >= row.len() || s.width != widths[s.a]) { return false; }
+    }
+    if !vec_try_reserve(&mut code,5*row.len()) { return false; }
+    let mut guard = 0usize;
+    for i in 0usize..row.len() {
+        let field = code.len();
+        vec_push(&mut code,Step { op: program::FIELD, width: widths[i], a: i, b: 0, c: 0 });
+        vec_push(&mut code,Step { op: program::LITERAL, width: widths[i], a: row[i] as usize, b: 0, c: 0 });
+        vec_push(&mut code,Step { op: program::EQ, width: 1, a: field, b: field+1, c: 0 });
+        if i > 0 {
+            vec_push(&mut code,Step { op: program::LITERAL, width: 1, a: 0, b: 0, c: 0 });
+            vec_push(&mut code,Step { op: program::IF, width: 1, a: guard, b: field+2, c: field+3 });
+        }
+        guard = code.len()-1;
+    }
+    vec_push(&mut code,Step { op: program::LITERAL, width: output, a: label as usize, b: 0, c: 0 });
+    vec_push(&mut code,Step { op: program::IF, width: output, a: guard, b: guard+1, c: n-1 });
+    true
 }
 
 // The source budget charges every intermediate expression. Keep them
@@ -81,11 +100,11 @@ fn binary(out: &mut Vec<u8>, op: usize) -> Option<()> uses alloc {
     None
 }
 
-fn emit(out: &mut Vec<u8>, starts: &[usize], s: Step, last: bool) -> Option<()> uses alloc {
+fn emit(out: &mut Vec<u8>, starts: &[usize], s: Step, last: bool,
+        names: &[u8], paths: &[usize]) -> Option<()> uses alloc {
     if s.op == program::FIELD {
-        if s.a == 0 { return put(&mut out,b"x"); }
-        if s.a == 1 { return put(&mut out,b"y"); }
-        return None;
+        if s.a >= paths.len()-1 { return None; }
+        return put(&mut out,&names[paths[s.a]..paths[s.a+1]]);
     }
     if s.op == program::LITERAL {
         if s.width == 1 {
@@ -124,15 +143,32 @@ fn emit(out: &mut Vec<u8>, starts: &[usize], s: Step, last: bool) -> Option<()> 
 
 // Return the start of the root expression. The emitted prefixes may
 // differ even when both models spell their final expressions identically.
-fn render(code: &[Step], out: &mut Vec<u8>) -> Option<usize> uses alloc {
+fn named(code: &[Step], names: &[u8], paths: &[usize], out: &mut Vec<u8>) -> Option<usize> uses alloc {
     if code.len() > LIMIT || !program::valid(&code) { return None; }
+    if paths.len() == 0 || paths[0] != 0 || paths[paths.len()-1] != names.len() { return None; }
+    for i in 1usize..paths.len() { if paths[i] <= paths[i-1] { return None; } }
     let mut starts: Vec<usize> = vec_new();
     if !vec_try_reserve(&mut starts,code.len()) { return None; }
     for i in 0usize..code.len() {
         vec_push(&mut starts,out.len());
-        emit(&mut out,&starts,code[i],i+1 == code.len())?;
+        emit(&mut out,&starts,code[i],i+1 == code.len(),&names,&paths)?;
     }
     Some(starts[code.len()-1])
+}
+
+// As in the bit-tree writer, paths delimit the checked field expressions
+// supplied by the caller. Only the root leaves the intermediate buffer.
+pub fn expression(code: &[Step], names: &[u8], paths: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    let start = named(&code,&names,&paths,&mut text)?;
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,&text[start..text.len()])?;
+    Some(out)
+}
+
+fn render(code: &[Step], out: &mut Vec<u8>) -> Option<usize> uses alloc {
+    let paths = [0usize,1,2];
+    named(&code,b"xy",&paths,&mut out)
 }
 
 pub fn same(a: &[Step], b: &[Step]) -> Option<bool> uses alloc {
@@ -182,6 +218,28 @@ fn lazy_corrections_preserve_other_predictions() uses alloc {
             if x == 6 && y == 2 { expected = 99; }
             assert program::predict(&code,&row) == expected;
         }
+    }
+}
+
+#[test]
+fn point_guards_validate_every_input_and_the_output_before_appending() uses alloc {
+    let widths = [1usize,64,8,16];
+    let other = [1usize,64,32,16];
+    let mut row = [1u64,u64::MAX,37,65535];
+    let mut code: Vec<Step> = vec_new();
+    assert vec_try_reserve(&mut code,1);
+    vec_push(&mut code,Step { op: program::FIELD, width: 8, a: 2, b: 0, c: 0 });
+    assert !point(&mut code,&other,8,&row,0) && !point(&mut code,&widths,8,&row,256);
+    assert !point(&mut code,&widths,16,&row,7) && !point(&mut code,&widths,8,&row[0..3],7);
+    row[0] = 2;
+    assert !point(&mut code,&widths,8,&row,7) && code.len() == 1;
+    row[0] = 1;
+    assert point(&mut code,&widths,8,&row,7) && code.len() == 21;
+    assert program::predict(&code,&row) == 7;
+    for j in 0usize..4 {
+        row[j] -= 1;
+        assert program::predict(&code,&row) == row[2] as u128;
+        row[j] += 1;
     }
 }
 

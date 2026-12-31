@@ -1,0 +1,122 @@
+; Retain the three actual words tested by the compact interner. They
+; can be recovered directly from the search or the append, even when
+; the abstract key has no inverse.
+(def IcRaw (-> RwAddr BiI BiI RwTest)
+  (fn word RwAddr tag BiI x BiI r RwRow
+    (And (McWordEq (r Rw0) (word tag))
+      (And (McWordEq (r Rw1) (word x)) (McWordEq (r Rw2) McZero)))))
+(thm IcProject
+  (Pi m RwMemory word RwAddr U MsState t MsWord tag BiI x BiI
+    (-> (McLive U t) (IcRaw word tag x (m U t)) (IcFields m word U t tag x)))
+  (fn m RwMemory word RwAddr U MsState t MsWord tag BiI x BiI
+      live (McLive U t) raw (IcRaw word tag x (m U t))
+    (let k (McWordEq (m U t Rw0) (word tag))
+    (let a (McWordEq (m U t Rw1) (word x))
+    (let b (McWordEq (m U t Rw2) McZero)
+      (fn p Prop take (-> (McLive U t) k a b p)
+        (raw p (fn first k rest (And a b) (rest p (take live first))))))))))
+(thm IcReadBack
+  (Pi P RwTest r RwRow q RwRow (-> (RwSame r q) (P q) (P r)))
+  (fn P RwTest r RwRow q RwRow same (RwSame r q)
+    (same (fn v RwRow (-> (P v) (P r))) (fn yes (P r) yes))))
+(thm IcAppend
+  (Pi m RwMemory word RwAddr tag BiI x BiI S MsState U MsState addr RwAddr n BiI
+      loose MsWord free MsWord link MsWord
+    (-> (RwLayout U addr (BiS n))
+        (RwWrite m S U (addr n)
+          (RwSStore (word tag) (word x) McZero McZero loose free link McZero McZero McZero))
+        (IcFields m word U (addr n) tag x)))
+  (fn m RwMemory word RwAddr tag BiI x BiI S MsState U MsState addr RwAddr n BiI
+      loose MsWord free MsWord link MsWord
+    (let k (word tag)
+    (let a (word x)
+    (let row (RwSStore k a McZero McZero loose free link McZero McZero McZero)
+    (let eq (RwCompactStore k a McZero McZero loose free link McZero McZero McZero)
+    (fn layout (RwLayout U addr (BiS n)) write (RwWrite m S U (addr n) row)
+      (let live (mpr (McLive U (addr n)) (RwBefore addr (BiS n) (addr n)) (layout (addr n))
+            (fn p Prop give (Pi i BiI (-> (BiLt i (BiS n)) (McWordEq (addr i) (addr n)) p))
+              (give n (BiSelf (BiS n)) (RwId (addr n)))))
+      (let first (McWordEq (row Rw0) k)
+      (let second (McWordEq (row Rw1) a)
+      (let third (McWordEq (row Rw2) McZero)
+        (IcProject m word U (addr n) tag x live
+          (IcReadBack (IcRaw word tag x) (m U (addr n)) row (RwWritten m S U (addr n) row write)
+            (pair first (And second third) (eq Rw0)
+              (pair second third (eq Rw1) (eq Rw2))))))))))))))))
+(thm IcCreated
+  (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      tag BiI x BiI S MsState t MsWord U MsState
+    (-> (PnArena d m key flag word tag (word x) McZero S t U)
+        (IcFields m word U t tag x)))
+  (fn d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      tag BiI x BiI S MsState t MsWord U MsState
+      node (PnArena d m key flag word tag (word x) McZero S t U)
+    (let k (word tag)
+    (let a (word x)
+    (let result (fn z MsWord W MsState (IcFields m word W z tag x))
+      (node (result t U)
+        (fn reach (PnReach d S) reserved (McLive S McZero)
+            pre (RwView m (RwCompact key) S) links (RwLinks m Rw7 S)
+            call (Pi P PnOut (-> (PnSmallHit m S k a McZero P)
+              (PnSmallNew d m key flag S k a McZero P) (P t U)))
+          (call result
+            (fn first MsWord z MsWord ptr (RwPointer S first)
+                seek (RwSeek (m S) Rw7 (RwGateAt RwSGate k a McZero McZero) first z)
+              (RwFound m Rw7 S (RwGateAt RwSGate k a McZero McZero) first z links seek ptr
+                (result z S) (IcProject m word S z tag x)))
+            (fn W MsState addr RwAddr n BiI loose MsWord free MsWord link MsWord
+                size (BiNat n) safe (RwNoWrap addr n) start (RwLayout S addr n)
+                end (RwLayout W addr (BiS n)) post (RwView m (RwCompact key) W)
+                before (RwMemos m Rw5 Rw6 flag S) after (RwMemos m Rw5 Rw6 flag W)
+                ptr (RwPointer S link) write (RwWrite m S W (addr n)
+                  (RwSStore k a McZero McZero loose free link McZero McZero McZero))
+                read (McDecode d W)
+              (IcAppend m word tag x S W addr n loose free link end write))))))))))
+(thm IcEmitted
+  (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      tag BiI x BiI S MsState t MsWord U MsState
+    (-> (PzEmit (PnArena d m key flag word) word PkSmallFixed tag x S t U)
+        (IcFields m word U t tag x)))
+  (fn d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr
+      tag BiI x BiI S MsState t MsWord U MsState
+      emit (PzEmit (PnArena d m key flag word) word PkSmallFixed tag x S t U)
+    (IcCreated d m key flag word tag x S t U
+      (right (Pi p Prop (-> (Pi n MdName (-> (PkSmallFixed n tag x) p)) p))
+        (PnArena d m key flag word tag (word x) McZero S t U) emit))))
+
+; Reuse the same physical observation after any update preserving
+; the three slots. Liveness of the result is checked separately.
+(thm IcCarry
+  (Pi m RwMemory word RwAddr S MsState U MsState t MsWord tag BiI x BiI
+    (-> (-> (McLive S t) (McLive U t))
+        (-> (McLive S t) (IcRaw word tag x (m S t)) (IcRaw word tag x (m U t)))
+        (IcFields m word S t tag x) (IcFields m word U t tag x)))
+  (fn m RwMemory word RwAddr S MsState U MsState t MsWord tag BiI x BiI
+      keep (-> (McLive S t) (McLive U t))
+      transfer (-> (McLive S t) (IcRaw word tag x (m S t)) (IcRaw word tag x (m U t)))
+      fields (IcFields m word S t tag x)
+    (let k (McWordEq (m S t Rw0) (word tag))
+    (let a (McWordEq (m S t Rw1) (word x))
+    (let b (McWordEq (m S t Rw2) McZero)
+      (fields (IcFields m word U t tag x)
+        (fn live (McLive S t) first k second a third b
+          (IcProject m word U t tag x (keep live)
+            (transfer live (pair k (And a b) first (pair a b second third)))))))))))
+(thm IcPreserve
+  (Pi m RwMemory word RwAddr S MsState U MsState t MsWord tag BiI x BiI a MsWord v MsWord
+    (-> (IcDomain S U) (IcWrite m S U a v) (IcFields m word S t tag x)
+        (IcFields m word U t tag x)))
+  (fn m RwMemory word RwAddr S MsState U MsState t MsWord tag BiI x BiI a MsWord v MsWord
+      domain (IcDomain S U) write (IcWrite m S U a v)
+    (IcCarry m word S U t tag x (mp (McLive S t) (McLive U t) (domain t))
+      (fn live (McLive S t) old (IcRaw word tag x (m S t))
+        (IcRow m S U a v t write live (IcRaw word tag x) old (fn eq (McWordEq a t) old))))))
+(thm IcRetain
+  (Pi m RwMemory word RwAddr S MsState U MsState t MsWord tag BiI x BiI a MsWord r RwRow
+    (-> (McLive U t) (RwWrite m S U a r) (IcFields m word S t tag x)
+        (IcFields m word U t tag x)))
+  (fn m RwMemory word RwAddr S MsState U MsState t MsWord tag BiI x BiI a MsWord r RwRow
+      live (McLive U t) write (RwWrite m S U a r)
+    (IcCarry m word S U t tag x (fn old (McLive S t) live)
+      (fn old (McLive S t)
+        (IcReadBack (IcRaw word tag x) (m U t) (m S t) (RwPreserved m S U a r write t old))))))

@@ -14,7 +14,7 @@ indices relative to the end of a statement. Each generated TLS module
 has at most 16 statements. Changes to a tactic, statement, target or
 module boundary change the output checked by [the regression test](check.sh).
 
-[The replay driver](../windows_claims.sh) uses the production Rust observer,
+[The replay driver](../windows_claims.sh) uses the [production observer](../observers/goals.mkt),
 the [statement checker](../../../../native/s1_goals/src/service.mkt),
 the [receipt checker](../../NativeProof/receipt_identity/README.md)
 and the Lean toolchain. It supplies the planner with

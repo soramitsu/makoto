@@ -48,4 +48,29 @@ printf '%s\n' "{\"consts\":[],\"entry\":null,$tail}" > "$tmp/ok.json"
 "$tmp/image" check Program "$tmp/ok.json" > "$tmp/out"
 printf '%s\n' '{"Variant":[2,1,[]]}' > "$tmp/term"
 test "$("$tmp/image" encode SpecKind "$tmp/term")" = '{"Variant":[2,1]}'
-echo "Core image: 8 stored programs, 6 refusals, 1 omitted default"
+# No nesting is too deep for the reader or the writer. The text has 100,000
+# levels, and the reference stops between 6,000 and 11,000.
+awk 'BEGIN {
+    for (i = 0; i < 100000; i++) printf "{\"Slice\":"
+    printf "\"Unit\""
+    for (i = 0; i < 100000; i++) printf "}"
+    print ""
+}' > "$tmp/deep.json"
+"$tmp/image" encode Ty "$tmp/deep.json" > "$tmp/out"
+cmp "$tmp/deep.json" "$tmp/out"
+sed 's/}$//' "$tmp/deep.json" > "$tmp/open.json"
+if "$tmp/image" encode Ty "$tmp/open.json" > "$tmp/out" 2> "$tmp/err"; then
+    echo "check.sh: accepted a value without its last brace" >&2; exit 1; fi
+test ! -s "$tmp/out"
+test "$(head -1 "$tmp/err")" = "image: refused"
+# White space may stand between tokens and nowhere else.
+printf ' [ {"Seq" :\n"MathInt"} ,\t7 ] \n' > "$tmp/wide.json"
+test "$("$tmp/image" encode ArrayTy "$tmp/wide.json")" = '[{"Seq":"MathInt"},7]'
+for text in '["MathInt",7 7]' '["MathInt",07]' '["MathInt",7,]' '["MathInt",7],' '["MathInt","7"]' '[,"MathInt",7]' \
+    '["MathInt"7]' '{"MathInt":7}' '["MathInt",7}' '["Math Int",7]' '["MathInt"]' '["MathInt",7,7]'; do
+    printf '%s\n' "$text" > "$tmp/bad.json"
+    if "$tmp/image" encode ArrayTy "$tmp/bad.json" > "$tmp/out" 2> "$tmp/err"; then echo "check.sh: accepted $text" >&2; exit 1; fi
+    test ! -s "$tmp/out"
+    test "$(head -1 "$tmp/err")" = "image: refused"
+done
+echo "Core image: 8 stored programs, 19 refusals, 1 omitted default, 100,000 levels"

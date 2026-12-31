@@ -20,7 +20,7 @@ use image::Image;
 // A term is its tag and its children, each with a length before it, so that
 // different terms have different bytes. `names` has the module and the name,
 // as string numbers, of every declaration the term mentions.
-struct Norm { out: Vec<u8>, names: Vec<u64>, scope: Vec<u64> }
+pub struct Norm { pub out: Vec<u8>, pub names: Vec<u64>, pub scope: Vec<u64> }
 fn norm() -> Norm { Norm { out: vec_new(), names: vec_new(), scope: vec_new() } }
 
 fn frame(out: &mut Vec<u8>, n: usize) uses alloc {
@@ -55,7 +55,7 @@ fn name_of(p: &Image, out: &mut Vec<u8>, module: u64, name: u64, children: usize
     open(&mut out, &full, children);
 }
 fn mention(n: &mut Norm, module: u64, name: u64) uses alloc { word(&mut n.names, module); word(&mut n.names, name); }
-fn known_as(p: &Image, n: &mut Norm, q: u64) uses alloc {
+pub fn known_as(p: &Image, n: &mut Norm, q: u64) uses alloc {
     let module = image::get(&p, q, core_ids::QNAME_MODULE);
     let name = image::get(&p, q, core_ids::QNAME_NAME);
     mention(&mut n, module, name);
@@ -83,7 +83,7 @@ fn int_word(out: &mut Vec<u8>, k: u64) uses alloc {
     core_types::int_name(k, &mut name);
     atom(&mut out, &name);
 }
-fn ty_term(p: &Image, n: &mut Norm, t: u64) uses alloc {
+pub fn ty_term(p: &Image, n: &mut Norm, t: u64) uses alloc {
     let k = image::tag(&p, t);
     if k == core_ids::TY_UNIT { atom(&mut n.out, b"unit"); return; }
     if k == core_ids::TY_BOOL { atom(&mut n.out, b"bool"); return; }
@@ -193,7 +193,7 @@ fn arm(p: &Image, n: &mut Norm, on: u64, a: u64) uses alloc {
 }
 
 // The positions of the fields of a struct, by name.
-fn by_name(p: &Image, fields: u64) -> Vec<usize> uses alloc {
+pub fn by_name(p: &Image, fields: u64) -> Vec<usize> uses alloc {
     let mut out: Vec<usize> = vec_new();
     let mut i = 0usize;
     while i < image::len(&p, fields) {
@@ -223,7 +223,7 @@ fn fields_of(p: &Image, n: &mut Norm, name: &[u8], v: u64, count: usize) uses al
     while i < count { term(&p, &mut n, image::get(&p, v, i)); i += 1; }
 }
 
-fn term(p: &Image, n: &mut Norm, t: u64) uses alloc {
+pub fn term(p: &Image, n: &mut Norm, t: u64) uses alloc {
     open(&mut n.out, b"typed", 2);
     ty_term(&p, &mut n, image::get(&p, t, core_ids::SPEC_TY));
     let kind = image::get(&p, t, core_ids::SPEC_KIND);
@@ -417,7 +417,7 @@ fn values(p: &Image, out: &mut Vec<u8>, list: u64) uses alloc {
 
 // A normalized declaration: module and name as string numbers, the digest,
 // and the declarations it mentions, a part of `mentions`.
-struct Table { names: Vec<u64>, digests: Vec<u8>, starts: Vec<usize>, mentions: Vec<u64>, good: bool }
+pub struct Table { pub names: Vec<u64>, pub digests: Vec<u8>, pub starts: Vec<usize>, pub mentions: Vec<u64>, pub good: bool }
 
 fn before(p: &Image, a: u64, b: u64, c: u64, d: u64) -> bool {
     let first = image::compare_strings(&p, a, c);
@@ -431,12 +431,12 @@ fn head(n: &mut Norm, kind: &[u8], public: bool, sealed: bool, entry: bool) uses
     truth(&mut n.out, sealed);
     truth(&mut n.out, entry);
 }
-fn begin(kind: &[u8], public: bool, sealed: bool, entry: bool) -> Norm uses alloc {
+pub fn begin(kind: &[u8], public: bool, sealed: bool, entry: bool) -> Norm uses alloc {
     let mut n = norm();
     head(&mut n, &kind, public, sealed, entry);
     n
 }
-fn declare(t: &mut Table, module: u64, name: u64, n: &Norm) uses alloc {
+pub fn declare(t: &mut Table, module: u64, name: u64, n: &Norm) uses alloc {
     word(&mut t.names, module);
     word(&mut t.names, name);
     match digest(b"typed-declaration-v1", &n.out) { Some(d) => { fr_state::put(&mut t.digests, &d); }, None => { t.good = false; }, }
@@ -449,7 +449,7 @@ fn declare_as(p: &Image, t: &mut Table, q: u64, n: &Norm) uses alloc {
 }
 
 fn core_string(e: &mut Env, id: usize) -> u64 uses alloc { fr_state::string(&mut e, id) }
-fn user_types(e: &mut Env, t: &mut Table) uses alloc {
+pub fn user_types(e: &mut Env, t: &mut Table) uses alloc {
     // A public alias names a private record, which then has an outside
     // constructor when its fields are public.
     let mut aliased: Vec<u64> = vec_new();
@@ -574,10 +574,11 @@ fn enum_term(e: &Env, n: &mut Norm, id: u64, infos: usize) uses alloc {
         i += 1;
         let types = core_types::payload_list(&e.img, of, k as u64);
         let parts = if types == 0 { 0usize } else { image::len(&e.img, types) };
-        let shape = if infos == 0 { fr_state::SHAPE_TUPLE } else { h(&e, item(&e, infos, k), fr_state::VI_SHAPE) };
-        if shape == fr_state::SHAPE_UNIT { string(&e.img, &mut n.out, image::item(&e.img, names, k), 0); continue; }
+        let mut shape: usize = syn_ast::SHAPE_TUPLE;
+        if infos != 0 { shape = h(&e, item(&e, infos, k), fr_state::VI_SHAPE); }
+        if shape == syn_ast::SHAPE_UNIT { string(&e.img, &mut n.out, image::item(&e.img, names, k), 0); continue; }
         string(&e.img, &mut n.out, image::item(&e.img, names, k), 1);
-        if shape == fr_state::SHAPE_TUPLE { open(&mut n.out, b"tuple", parts); } else { open(&mut n.out, b"named", parts); }
+        if shape == syn_ast::SHAPE_TUPLE { open(&mut n.out, b"tuple", parts); } else { open(&mut n.out, b"named", parts); }
         let mut j = 0usize;
         while j < parts {
             let mut word_of: Vec<u8> = vec_new();
@@ -590,7 +591,7 @@ fn enum_term(e: &Env, n: &mut Norm, id: u64, infos: usize) uses alloc {
     }
 }
 
-fn user_constants(e: &Env, t: &mut Table) uses alloc {
+pub fn user_constants(e: &Env, t: &mut Table) uses alloc {
     let all = image::get(&e.img, e.img.root, core_ids::PROGRAM_CONSTS);
     let mut i = 0usize;
     while i < e.consts.len() {
@@ -681,7 +682,7 @@ fn swap4(rows: &mut Vec<u64>, a: usize, b: usize) {
     let mut k = 0usize;
     while k < 4 { let x = rows[a + k]; rows[a + k] = rows[b + k]; rows[b + k] = x; k += 1; }
 }
-fn layout_terms(p: &Image, out: &mut Vec<u8>, f: u64, model: bool) uses alloc {
+pub fn layout_terms(p: &Image, out: &mut Vec<u8>, f: u64, model: bool) uses alloc {
     let mut rows = layout(&p, f, model);
     let mut i = 0usize;
     while i < rows.len() {
@@ -780,7 +781,7 @@ fn logic_params(p: &Image, n: &mut Norm, params: u64, locals: u64) uses alloc {
         i += 1;
     }
 }
-fn callables(e: &Env, t: &mut Table) uses alloc {
+pub fn callables(e: &Env, t: &mut Table) uses alloc {
     let root = e.img.root;
     let entry = image::get(&e.img, root, core_ids::PROGRAM_ENTRY);
     let fns = image::get(&e.img, root, core_ids::PROGRAM_FNS);
@@ -848,7 +849,9 @@ fn written(p: &Image, list: u64) -> Vec<u8> uses alloc {
         if image::get(&p, c, core_ids::CLAUSE_ORIGIN) != core_ids::CLAUSEORIGIN_REFINEMENT { term(&p, &mut n, image::get(&p, c, core_ids::CLAUSE_PROP)); }
         i += 1;
     }
-    n.out
+    let mut out: Vec<u8> = vec_new();
+    fr_state::put(&mut out, &n.out);
+    out
 }
 fn same_clauses(p: &Image, a: u64, b: u64) -> bool uses alloc {
     let x = written(&p, a);
@@ -976,7 +979,7 @@ fn member(e: &mut Env, pending: &mut Vec<u64>, d: usize, m: usize) uses alloc {
     let row = [module, name];
     insert_row(&e.img, &mut pending, 2, &row);
 }
-fn find_row(p: &Image, t: &Table, order: &[usize], module: u64, name: u64) -> usize {
+pub fn find_row(p: &Image, t: &Table, order: &[usize], module: u64, name: u64) -> usize {
     let mut lo = 0usize;
     let mut hi = order.len();
     while lo < hi {
@@ -987,7 +990,7 @@ fn find_row(p: &Image, t: &Table, order: &[usize], module: u64, name: u64) -> us
     if lo < order.len() && t.names[order[lo] * 2] == module && t.names[order[lo] * 2 + 1] == name { return order[lo] + 1; }
     0
 }
-fn table_order(p: &Image, t: &Table) -> Vec<usize> uses alloc {
+pub fn table_order(p: &Image, t: &Table) -> Vec<usize> uses alloc {
     // Merge sort, because a program can have many declarations.
     let n = t.names.len() / 2;
     let mut a: Vec<usize> = vec_new();
@@ -1042,7 +1045,13 @@ pub fn trait_review(e: &mut Env) -> Option<Review> uses alloc {
         let ty_word = core_string(&mut e, ty_id);
         let module_text = fr_state::module_name(&e, h(&e, h(&e, row, fr_state::IMPL_SRC), fr_state::SRC_MODULE));
         let module = core_string(&mut e, module_text);
-        let trait_text = fr_state::def_name(&e, def(fr_state::DEF_TRAIT, t - 1));
+        // The trait counts with its module, as `module::Trait`.
+        let of_trait = def(fr_state::DEF_TRAIT, t - 1);
+        let mut full: Vec<u8> = vec_new();
+        fr_state::put_text(&mut full, &e.tree, fr_state::module_name(&e, fr_state::def_module(&e, of_trait)));
+        fr_state::put(&mut full, b"::");
+        fr_state::put_text(&mut full, &e.tree, fr_state::def_name(&e, of_trait));
+        let trait_text = fr_state::text(&mut e, &full);
         let name = core_string(&mut e, trait_text);
         let line = [module, name, ty_word];
         insert_row(&e.img, &mut instances, 3, &line);
@@ -1108,7 +1117,6 @@ pub fn trait_review(e: &mut Env) -> Option<Review> uses alloc {
         fr_state::put(&mut shown, &t.digests[k * 64..k * 64 + 64]);
         atom(&mut bytes, &shown);
     }
-    out.digest = digest(b"typed-trait-implementations-v1", &bytes)?;
-    out.state = REVIEW_DIGEST;
-    Some(out)
+    let made = digest(b"typed-trait-implementations-v1", &bytes)?;
+    Some(Review { state: REVIEW_DIGEST, digest: made, missing: vec_new() })
 }

@@ -448,7 +448,30 @@ fn constant(w: &mut World, n: u64, span: u64) -> Option<u64> uses alloc {
     None
 }
 
-pub fn apply(w: &mut World, x: &mut Exec, st: &mut State, v: u64, site: u64, span: u64) -> Option<()> uses alloc {
+// The values of a call between its checks and its summary.
+pub struct Call {
+    pub f: u64,
+    pub id: u64,
+    // The table of the arguments, by the local of each parameter.
+    pub snap: usize,
+    // The result, or 0, and the final referents of the exclusive arguments.
+    pub answer: u64,
+    pub finals: Vec<u64>,
+    dst: u64,
+    site: u64,
+    span: u64,
+    host: usize,
+    op: u64,
+    formals: Vec<u64>,
+    places: Vec<u64>,
+    vectors: Vec<u64>,
+    windows: Vec<u64>,
+    roots: Vec<u64>,
+}
+
+// Check a call and give its results and the locals that it writes new
+// versions. `finish` adds what is known of them.
+pub fn begin(w: &mut World, x: &mut Exec, st: &mut State, v: u64, site: u64, span: u64) -> Option<Call> uses alloc {
     let key = site+1;
     let id = payload(&w.p,get(&w.p,v,STMTCALL_CALLEE));
     let dst = get(&w.p,v,STMTCALL_DST);
@@ -650,39 +673,61 @@ pub fn apply(w: &mut World, x: &mut Exec, st: &mut State, v: u64, site: u64, spa
         roots[r+2] = d;
         r += ROOT;
     }
+    let c = Call {
+        f: f, id: id, snap: snap, answer: answer, finals: finals, dst: dst, site: site, span: span, host: host, op: op,
+        formals: formals, places: places, vectors: vectors, windows: windows, roots: roots,
+    };
+    Some(c)
+}
+
+pub fn finish(w: &mut World, x: &Exec, st: &mut State, c: &mut Call) -> Option<()> uses alloc {
+    let f = c.f;
+    let site = c.site;
+    let span = c.span;
+    let key = site+1;
+    let dst = c.dst;
+    let snap = c.snap;
+    let answer = c.answer;
+    let host = c.host;
+    let op = c.op;
+    let callee = get(&w.p,f,FUNC_NAME);
+    let locals = get(&w.p,f,FUNC_LOCALS);
+    let size = len(&w.p,locals);
+    let ret = get(&w.p,f,FUNC_RET);
+    let intrinsic = get(&w.p,f,FUNC_INTRINSIC);
     let origin = say2(&mut w,&x,b"s%d: summary of `%q`",site,callee);
     if answer != 0 { wf_fact(&mut w,&mut st,ret,answer,origin,span)?; }
     let after = copy_table(&mut w,snap,size);
     let mut post = ob_render::scope(after,snap,size);
-    for j in 0usize..formals.len() {
-        let l = formals[j] as usize;
+    for j in 0usize..c.formals.len() {
+        let l = c.formals[j] as usize;
         let ty = get(&w.p,item(&w.p,locals,l),LOCALDECL_TY);
-        wf_fact(&mut w,&mut st,ty,finals[j],origin,span)?;
+        wf_fact(&mut w,&mut st,ty,c.finals[j],origin,span)?;
         let bk = core_types::base_tag(&w.p,ty);
         if bk == TY_ARRAY || bk == TY_SLICE {
             let before = w.heap[snap+l];
-            let kept = t2(b"(= (Makoto.Seq.len $0) (Makoto.Seq.len $1))",finals[j],before,&mut w.t);
+            let kept = t2(b"(= (Makoto.Seq.len $0) (Makoto.Seq.len $1))",c.finals[j],before,&mut w.t);
             fact(&mut w,&mut st,kept,origin);
         }
-        w.heap[after+l] = finals[j];
+        w.heap[after+l] = c.finals[j];
     }
-    for j in 0usize..places.len() {
-        if places[j] == 0 { continue; }
-        let limits = last_range(&w.p,places[j]);
+    for j in 0usize..c.places.len() {
+        if c.places[j] == 0 { continue; }
+        let limits = last_range(&w.p,c.places[j]);
         if limits == 0 { continue; }
         let lo = get(&w.p,limits,PROJRANGE_0);
         let hi = get(&w.p,limits,PROJRANGE_1);
         let a = local_value(&mut w,&x,&st,lo,span)?;
         let b = local_value(&mut w,&x,&st,hi,span)?;
-        let count = t3(b"(= (Makoto.Seq.len $0) (- $1 $2))",finals[j],b,a,&mut w.t);
+        let count = t3(b"(= (Makoto.Seq.len $0) (- $1 $2))",c.finals[j],b,a,&mut w.t);
         fact(&mut w,&mut st,count,origin);
     }
     if intrinsic != 0 && tag(&w.p,intrinsic-1) == INTRINSIC_HOST && payload(&w.p,intrinsic-1) == HOSTOP_WIPE {
-        if finals.len() != 1 || answer == 0 { shape(&mut w,span,b"invalid byte wipe signature"); return None; }
+        if c.finals.len() != 1 || answer == 0 { shape(&mut w,span,b"invalid byte wipe signature"); return None; }
         let k = binder(b"wipe_index",&mut w.t);
         let i = var(k,&mut w.t);
-        let guards = [t1(b"(<= 0 $0)",i,&mut w.t), t2(b"(< $0 (Makoto.Seq.len $1))",i,finals[0],&mut w.t)];
-        let byte = seq_get(finals[0],i,&mut w.t);
+        let guards = [t1(b"(<= 0 $0)",i,&mut w.t), t2(b"(< $0 (Makoto.Seq.len $1))",i,c.finals[0],&mut w.t)];
+        let byte = seq_get(c.finals[0],i,&mut w.t);
         let cleared = t1(b"(= $0 0)",byte,&mut w.t);
         let ints = leaf(INT_C,&mut w.t);
         let all = quant_guarded(&mut w,k,ints,&guards,cleared);
@@ -703,7 +748,7 @@ pub fn apply(w: &mut World, x: &mut Exec, st: &mut State, v: u64, site: u64, spa
         if kind >= ob_host::WINDOW_CLAUSE {
             let i = (kind-ob_host::WINDOW_CLAUSE) as usize;
             let at = (w.heap[host+LAYOUT_WINDOWS] as usize)+3*i;
-            window_facts(&mut w,&mut st,&mut post,snap,at,windows[i],answer,why,span)?;
+            window_facts(&mut w,&mut st,&mut post,snap,at,c.windows[i],answer,why,span)?;
             continue;
         }
         if kind == ob_host::CRYPTO_CLAUSE {
@@ -720,7 +765,7 @@ pub fn apply(w: &mut World, x: &mut Exec, st: &mut State, v: u64, site: u64, spa
             }
             if answer == 0 { shape(&mut w,span,b"a host record without a result"); return None; }
             let output = app(symbol,&xs,&mut w.t);
-            let t = t3(b"(-> (<= 0 $0) (= $1 $2))",answer,windows[i],output,&mut w.t);
+            let t = t3(b"(-> (<= 0 $0) (= $1 $2))",answer,c.windows[i],output,&mut w.t);
             fact(&mut w,&mut st,t,why);
             continue;
         }
@@ -729,44 +774,44 @@ pub fn apply(w: &mut World, x: &mut Exec, st: &mut State, v: u64, site: u64, spa
         fact(&mut w,&mut st,t,why);
     }
     let written = say1(&mut w,&x,b"%n: write-back",origin);
-    for j in 0usize..places.len() {
-        if places[j] == 0 { continue; }
-        let l = get(&w.p,places[j],PLACE_LOCAL);
-        let path = get(&w.p,places[j],PLACE_PROJ);
-        let at = root_at(&roots,l);
+    for j in 0usize..c.places.len() {
+        if c.places[j] == 0 { continue; }
+        let l = get(&w.p,c.places[j],PLACE_LOCAL);
+        let path = get(&w.p,c.places[j],PLACE_PROJ);
+        let at = root_at(&c.roots,l);
         let ty = local_ty(&mut w,&x,l,span)?;
-        let mut part = finals[j];
-        if vectors[j] != 0 {
+        let mut part = c.finals[j];
+        if c.vectors[j] != 0 {
             let label = name(b"elems",&mut w.t);
-            part = mk3(UPDATE,vectors[j],label,finals[j],&mut w.t);
+            part = mk3(UPDATE,c.vectors[j],label,c.finals[j],&mut w.t);
         }
-        let changed = rebuild(&mut w,&x,&st,roots[at+1],ty,path,0,part,span,true,256)?;
-        roots[at+1] = changed;
-        roots[at+3] -= 1;
-        if roots[at+3] == 0 {
-            let t = eq(roots[at+2],changed,&mut w.t);
+        let changed = rebuild(&mut w,&x,&st,c.roots[at+1],ty,path,0,part,span,true,256)?;
+        c.roots[at+1] = changed;
+        c.roots[at+3] -= 1;
+        if c.roots[at+3] == 0 {
+            let t = eq(c.roots[at+2],changed,&mut w.t);
             fact(&mut w,&mut st,t,written);
         }
     }
     let mut seen: Vec<u64> = vec_new();
-    for j in 0usize..places.len() {
-        if places[j] == 0 || len(&w.p,get(&w.p,places[j],PLACE_PROJ)) == 0 { continue; }
-        let l = get(&w.p,places[j],PLACE_LOCAL);
+    for j in 0usize..c.places.len() {
+        if c.places[j] == 0 || len(&w.p,get(&w.p,c.places[j],PLACE_PROJ)) == 0 { continue; }
+        let l = get(&w.p,c.places[j],PLACE_LOCAL);
         let mut known = false;
         for i in 0usize..seen.len() { if seen[i] == l { known = true; } }
         if known { continue; }
         push(&mut seen,l);
         let mut paths: Vec<u64> = vec_new();
-        for i in 0usize..places.len() {
-            if places[i] != 0 && get(&w.p,places[i],PLACE_LOCAL) == l { push(&mut paths,get(&w.p,places[i],PLACE_PROJ)); }
+        for i in 0usize..c.places.len() {
+            if c.places[i] != 0 && get(&w.p,c.places[i],PLACE_LOCAL) == l { push(&mut paths,get(&w.p,c.places[i],PLACE_PROJ)); }
         }
         let ty = local_ty(&mut w,&x,l,span)?;
-        let now = roots[root_at(&roots,l)+2];
+        let now = c.roots[root_at(&c.roots,l)+2];
         refined_prefixes(&mut w,&x,&st,now,ty,&paths,key,span,l,b"the write-back of this call")?;
         if tag(&w.p,ty) == TY_REFINED { wf_fact(&mut w,&mut st,ty,now,written,span)?; }
     }
     if dst != 0 && answer != 0 {
-        let now = roots[root_at(&roots,dst-1)+2];
+        let now = c.roots[root_at(&c.roots,dst-1)+2];
         let t = eq(now,answer,&mut w.t);
         let text = say1(&mut w,&x,b"%n: destination",origin);
         fact(&mut w,&mut st,t,text);

@@ -1,0 +1,494 @@
+// Exact search for the weights of a contradiction with the simplex method,
+// for the lifted systems (Appendix A3, 5), whose product rows exceed what
+// elimination keeps. Phase one looks for nonnegative weights under which
+// the coefficients of each variable cancel and the constants add up to -1.
+// The weights are then scaled to integers.
+//
+// This is search. np_kernel checks the weights against rows that np_check
+// makes again from the goal. The pivot rule decides which weights are
+// found, so it is part of the interface: evidence is compared by its bytes.
+use np_num::magnitude;
+use np_rows::BRANCH;
+use np_rows::Branches;
+use ob_term::push;
+
+const MAX_ROWS: usize = 256;
+const MAX_COLUMNS: usize = 65;
+const MAX_PIVOTS: usize = 600;
+// Pivots by the greatest reduced cost before Bland's rule, which ends.
+const GREEDY_PIVOTS: usize = 300;
+// The weights of a vertex grow with the coefficients of its rows. Rows
+// within this bound are tried alone first, so that a result fits evidence
+// when one exists there.
+const SMALL_COEFFICIENT: u128 = 1048576;
+const MAX_WEIGHT: u64 = 9223372036854775807;
+
+// An entry holds twice the number of its words, plus one when it is less
+// than zero, and then its magnitude of at most 4096 bits. The table has a
+// line for each column of the system and then the line of costs. Each line
+// has an entry for each used row and one for the right side. All entries
+// are integers over a common denominator, the previous pivot.
+const LIMBS: usize = 64;
+const ENTRY: usize = 65;
+
+// `basis` holds a used row plus one for each line, or zero for the artificial
+// variable that starts there.
+struct Table { width: usize, rows: usize, cells: Vec<u64>, basis: Vec<usize>, common: Vec<u64> }
+// Products and quotients of one entry, a copy of its factor and the
+// prepared divisor. Each starts with its number of words.
+struct Work { x: Vec<u64>, y: Vec<u64>, q: Vec<u64>, factor: Vec<u64>, divisor: Vec<u64>, inverse: u64, shift: usize }
+
+fn zeros(count: usize) -> Vec<u64> uses alloc {
+    let mut v: Vec<u64> = vec_new();
+    let room = vec_try_reserve(&mut v,count);
+    assert room;
+    for i in 0usize..count { vec_push(&mut v,0); }
+    v
+}
+fn at(t: &Table, line: usize, entry: usize) -> usize { (line*(t.rows+1)+entry)*ENTRY }
+fn size(v: &[u64], a: usize) -> usize { (v[a]/2) as usize }
+fn below(v: &[u64], a: usize) -> bool { v[a] % 2 == 1 }
+fn positive(v: &[u64], a: usize) -> bool { v[a] != 0 && v[a] % 2 == 0 }
+
+fn put(v: &mut [u64], a: usize, less: bool, m: u128) {
+    v[a+1] = m as% u64;
+    v[a+2] = (m >> 64) as% u64;
+    let words = if m >> 64 != 0 { 2u64 } else { if m != 0 { 1u64 } else { 0u64 } };
+    v[a] = 2*words+if less && words > 0 { 1u64 } else { 0u64 };
+}
+
+// Compare magnitudes of n and m words: 0 less, 1 equal, 2 greater.
+fn order(a: &[u64], x: usize, n: usize, b: &[u64], y: usize, m: usize) -> u64 {
+    if n != m { return if n < m { 0u64 } else { 2u64 }; }
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        if a[x+i] != b[y+i] { return if a[x+i] < b[y+i] { 0u64 } else { 2u64 }; }
+    }
+    1
+}
+
+// out = a * b, in out[1..]. The first word is the number of words.
+fn times(out: &mut [u64], a: &[u64], x: usize, n: usize, b: &[u64], y: usize, m: usize) {
+    out[0] = 0;
+    if n == 0 || m == 0 { return; }
+    for i in 0usize..n+m { out[1+i] = 0; }
+    for i in 0usize..n {
+        let mut carry = 0u128;
+        for j in 0usize..m {
+            let sum = (a[x+i] as u128)*(b[y+j] as u128)+(out[1+i+j] as u128)+carry;
+            out[1+i+j] = sum as% u64;
+            carry = sum >> 64;
+        }
+        out[1+i+m] = carry as% u64;
+    }
+    out[0] = if out[n+m] == 0 { (n+m-1) as u64 } else { (n+m) as u64 };
+}
+
+// x += y for magnitudes with their number of words first.
+fn add(x: &mut [u64], y: &[u64]) {
+    let n = x[0] as usize;
+    let m = y[0] as usize;
+    let longer = if n < m { m } else { n };
+    let mut carry = 0u128;
+    for i in 0usize..longer {
+        let mut sum = carry;
+        if i < n { sum += x[1+i] as u128; }
+        if i < m { sum += y[1+i] as u128; }
+        x[1+i] = sum as% u64;
+        carry = sum >> 64;
+    }
+    x[0] = longer as u64;
+    if carry != 0 { x[1+longer] = carry as% u64; x[0] = (longer+1) as u64; }
+}
+
+// x -= y, for y <= x.
+fn subtract(x: &mut [u64], y: &[u64]) {
+    let n = x[0] as usize;
+    let m = y[0] as usize;
+    let mut borrow = 0u64;
+    for i in 0usize..n {
+        let other = if i < m { y[1+i] } else { 0u64 };
+        let first = x[1+i] -% other;
+        let second = first -% borrow;
+        borrow = if x[1+i] < other || first < borrow { 1u64 } else { 0u64 };
+        x[1+i] = second;
+    }
+    let mut words = n;
+    while words > 0 && x[words] == 0 { words -= 1; }
+    x[0] = words as u64;
+}
+
+// x = y - x, for x < y.
+fn subtract_from(x: &mut [u64], y: &[u64]) {
+    let n = x[0] as usize;
+    let m = y[0] as usize;
+    let mut borrow = 0u64;
+    for i in 0usize..m {
+        let other = if i < n { x[1+i] } else { 0u64 };
+        let first = y[1+i] -% other;
+        let second = first -% borrow;
+        borrow = if y[1+i] < other || first < borrow { 1u64 } else { 0u64 };
+        x[1+i] = second;
+    }
+    let mut words = m;
+    while words > 0 && x[words] == 0 { words -= 1; }
+    x[0] = words as u64;
+}
+
+// The number of zero bits below the first one. The magnitude is not zero.
+fn trailing(v: &[u64]) -> usize {
+    let mut i = 1usize;
+    while v[i] == 0 { i += 1; }
+    let mut n = 64*(i-1);
+    let mut x = v[i];
+    while x % 2 == 0 { x = x/2; n += 1; }
+    n
+}
+
+// Remove the lowest `shift` bits of a magnitude.
+fn lower(x: &mut [u64], shift: usize) {
+    let words = shift/64;
+    let bits = (shift % 64) as u32;
+    let n = x[0] as usize;
+    if shift == 0 { return; }
+    if words >= n { x[0] = 0; return; }
+    for i in 0usize..n-words {
+        let mut v = x[1+i+words];
+        if bits != 0 {
+            v = v >> bits;
+            if i+words+1 < n { v = v | (x[2+i+words] <<% (64-bits)); }
+        }
+        x[1+i] = v;
+    }
+    let mut left = n-words;
+    while left > 0 && x[left] == 0 { left -= 1; }
+    x[0] = left as u64;
+}
+
+// Prepare the division by the odd magnitude in `divisor` times 2^shift.
+// Every division here is exact, so the quotient follows from the lowest
+// words: an odd number has an inverse modulo 2^64.
+fn prepare(w: &mut Work, shift: usize) {
+    let d = w.divisor[1];
+    let mut inverse = d;
+    for k in 0usize..6 { inverse = inverse *% (2 -% d *% inverse); }
+    w.inverse = inverse;
+    w.shift = shift;
+}
+fn divide_by(w: &mut Work, v: &[u64]) {
+    for i in 0usize..v[0] as usize+1 { w.divisor[i] = v[i]; }
+    let shift = trailing(&v);
+    lower(&mut w.divisor,shift);
+    prepare(&mut w,shift);
+}
+
+// q = x / the prepared divisor. The words of x change.
+fn quotient(w: &mut Work) {
+    lower(&mut w.x,w.shift);
+    let n = w.x[0] as usize;
+    let m = w.divisor[0] as usize;
+    if n < m { w.q[0] = 0; return; }
+    let count = n-m+1;
+    for i in 0usize..count {
+        let digit = w.x[1+i] *% w.inverse;
+        w.q[1+i] = digit;
+        if digit == 0 { continue; }
+        let mut carry = 0u128;
+        let mut borrow = 0u64;
+        // Words from `count` on have no part in the quotient.
+        for k in 0usize..count-i {
+            if k >= m && carry == 0 && borrow == 0 { break; }
+            let mut product = carry;
+            if k < m { product += (w.divisor[1+k] as u128)*(digit as u128); }
+            carry = product >> 64;
+            let part = product as% u64;
+            let before = w.x[1+i+k];
+            let first = before -% part;
+            w.x[1+i+k] = first -% borrow;
+            borrow = if before < part || first < borrow { 1u64 } else { 0u64 };
+        }
+    }
+    let mut words = count;
+    while words > 0 && w.q[words] == 0 { words -= 1; }
+    w.q[0] = words as u64;
+}
+
+// Put x - y into an entry, after a division when `divided`. False when the
+// result has more than 4096 bits.
+fn store(t: &mut Table, a: usize, w: &mut Work, first: bool, second: bool, divided: bool) -> bool {
+    let mut less = first;
+    let n = w.x[0] as usize;
+    let m = w.y[0] as usize;
+    if first != second { add(&mut w.x,&w.y); }
+    else {
+        if order(&w.x,1,n,&w.y,1,m) != 0 { subtract(&mut w.x,&w.y); }
+        else { subtract_from(&mut w.x,&w.y); less = !first; }
+    }
+    if divided { quotient(&mut w); } else { for i in 0usize..w.x[0] as usize+1 { w.q[i] = w.x[i]; } }
+    let words = w.q[0] as usize;
+    if words > LIMBS { return false; }
+    for i in 1usize..words+1 { t.cells[a+i] = w.q[i]; }
+    t.cells[a] = 2*w.q[0]+if less && words > 0 { 1u64 } else { 0u64 };
+    true
+}
+
+// Remove the entering row from one line. The entry becomes
+// (entry * pivot - factor * the entry of the leaving line) / the previous
+// pivot, which is an integer.
+fn reduce(t: &mut Table, w: &mut Work, line: usize, leaving: usize, entering: usize) -> bool {
+    let f = at(&t,line,entering);
+    let p = at(&t,leaving,entering);
+    for i in 0usize..size(&t.cells,f)+1 { w.factor[i] = t.cells[f+i]; }
+    let count = (w.factor[0]/2) as usize;
+    let other = w.factor[0] % 2 == 1;
+    for i in 0usize..t.rows+1 {
+        let a = at(&t,line,i);
+        let r = at(&t,leaving,i);
+        if t.cells[a] == 0 && (count == 0 || t.cells[r] == 0) { continue; }
+        let first = below(&t.cells,a);
+        let second = other != below(&t.cells,r) && count > 0 && t.cells[r] != 0;
+        times(&mut w.x,&t.cells,a+1,size(&t.cells,a),&t.cells,p+1,size(&t.cells,p));
+        times(&mut w.y,&w.factor,1,count,&t.cells,r+1,size(&t.cells,r));
+        if !store(&mut t,a,&mut w,first,second,true) { return false; }
+    }
+    true
+}
+
+// Compare the products a*b and c*d of entries that are not below zero.
+fn compare(t: &Table, w: &mut Work, a: usize, b: usize, c: usize, d: usize) -> u64 {
+    times(&mut w.x,&t.cells,a+1,size(&t.cells,a),&t.cells,b+1,size(&t.cells,b));
+    times(&mut w.y,&t.cells,c+1,size(&t.cells,c),&t.cells,d+1,size(&t.cells,d));
+    order(&w.x,1,w.x[0] as usize,&w.y,1,w.y[0] as usize)
+}
+
+// The row that enters the basis: the greatest cost and then the lowest
+// row, or by Bland's rule the first row with a cost above zero.
+fn entering_row(t: &Table, greedy: bool) -> usize {
+    let mut best = t.rows;
+    for i in 0usize..t.rows {
+        let a = at(&t,t.width,i);
+        if !positive(&t.cells,a) { continue; }
+        if best == t.rows { best = i; if !greedy { return best; } continue; }
+        let b = at(&t,t.width,best);
+        if order(&t.cells,a+1,size(&t.cells,a),&t.cells,b+1,size(&t.cells,b)) == 2 { best = i; }
+    }
+    best
+}
+
+// The line that leaves: the smallest ratio of the right side, then an
+// artificial variable, then the lowest row.
+fn leaving_line(t: &Table, w: &mut Work, entering: usize) -> usize {
+    let mut best = t.width;
+    for j in 0usize..t.width {
+        let a = at(&t,j,entering);
+        if !positive(&t.cells,a) { continue; }
+        if best == t.width { best = j; continue; }
+        let b = at(&t,best,entering);
+        let c = compare(&t,&mut w,at(&t,j,t.rows),b,at(&t,best,t.rows),a);
+        if c == 0 || c == 1 && t.basis[j] < t.basis[best] { best = j; }
+    }
+    best
+}
+
+// Join the magnitude in y to the odd part x of a common divisor.
+fn join(w: &mut Work) {
+    let mut c = order(&w.x,1,w.x[0] as usize,&w.y,1,w.y[0] as usize);
+    while c != 1 {
+        if c == 0 {
+            subtract(&mut w.y,&w.x);
+            let shift = trailing(&w.y);
+            lower(&mut w.y,shift);
+        } else {
+            subtract(&mut w.x,&w.y);
+            let shift = trailing(&w.x);
+            lower(&mut w.x,shift);
+        }
+        c = order(&w.x,1,w.x[0] as usize,&w.y,1,w.y[0] as usize);
+    }
+}
+
+// The basic solution without its common denominator and content.
+fn solution(t: &Table, w: &mut Work, found: &mut [u64]) -> bool {
+    let mut shift = 0usize;
+    w.x[0] = 0;
+    for j in 0usize..t.width {
+        let a = at(&t,j,t.rows);
+        if t.basis[j] == 0 || t.cells[a] == 0 { continue; }
+        for i in 1usize..size(&t.cells,a)+1 { w.y[i] = t.cells[a+i]; }
+        w.y[0] = size(&t.cells,a) as u64;
+        let zero = trailing(&w.y);
+        lower(&mut w.y,zero);
+        if w.x[0] == 0 {
+            shift = zero;
+            for i in 0usize..w.y[0] as usize+1 { w.x[i] = w.y[i]; }
+            continue;
+        }
+        if zero < shift { shift = zero; }
+        join(&mut w);
+    }
+    if w.x[0] == 0 { return false; }
+    for i in 0usize..w.x[0] as usize+1 { w.divisor[i] = w.x[i]; }
+    prepare(&mut w,shift);
+    for j in 0usize..t.width {
+        let a = at(&t,j,t.rows);
+        if t.basis[j] == 0 { continue; }
+        for i in 1usize..size(&t.cells,a)+1 { w.x[i] = t.cells[a+i]; }
+        w.x[0] = size(&t.cells,a) as u64;
+        quotient(&mut w);
+        if w.q[0] > 1 || w.q[0] == 1 && w.q[1] > MAX_WEIGHT { return false; }
+        found[t.basis[j]-1] = if w.q[0] == 0 { 0u64 } else { w.q[1] };
+    }
+    true
+}
+
+// Weights for the used rows of branch b.
+fn vertex(b: &Branches, branch: usize, used: &[usize], width: usize, greedy: usize, found: &mut [u64]) -> bool uses alloc {
+    let n = used.len();
+    let mut lines: Vec<usize> = vec_new();
+    let room = vec_try_reserve(&mut lines,width);
+    assert room;
+    for j in 0usize..width { vec_push(&mut lines,0); }
+    let cells = zeros((width+1)*(n+1)*ENTRY);
+    let common = zeros(ENTRY);
+    let mut t = Table { width: width, rows: n, cells: cells, basis: lines, common: common };
+    let x = zeros(2*ENTRY+2);
+    let y = zeros(2*ENTRY+2);
+    let q = zeros(2*ENTRY+2);
+    let factor = zeros(ENTRY);
+    let divisor = zeros(ENTRY);
+    let mut w = Work { x: x, y: y, q: q, factor: factor, divisor: divisor, inverse: 1, shift: 0 };
+    // One equation for each column: the negated constants add up to one,
+    // and the coefficients of each variable to zero.
+    for j in 0usize..width {
+        for i in 0usize..n {
+            let c = np_rows::cell(&b,branch,used[i],j);
+            let a = at(&t,j,i);
+            put(&mut t.cells,a,(c < 0) != (j == 0),magnitude(c));
+        }
+    }
+    let one = at(&t,0,n);
+    put(&mut t.cells,one,false,1);
+    // The sum of the artificial variables is to reach zero.
+    for i in 0usize..n+1 {
+        w.x[0] = 0;
+        w.y[0] = 0;
+        for j in 0usize..width {
+            let a = at(&t,j,i);
+            for k in 1usize..size(&t.cells,a)+1 { w.q[k] = t.cells[a+k]; }
+            w.q[0] = size(&t.cells,a) as u64;
+            if below(&t.cells,a) { add(&mut w.y,&w.q); } else { add(&mut w.x,&w.q); }
+        }
+        let a = at(&t,width,i);
+        let _fits = store(&mut t,a,&mut w,false,false,false);
+    }
+    t.common[0] = 1;
+    t.common[1] = 1;
+    for step in 0usize..MAX_PIVOTS {
+        if t.cells[at(&t,width,n)] == 0 { return solution(&t,&mut w,&mut found); }
+        let entering = entering_row(&t,step < greedy);
+        if entering == n { return false; }
+        let leaving = leaving_line(&t,&mut w,entering);
+        if leaving == width { return false; }
+        divide_by(&mut w,&t.common);
+        for j in 0usize..width+1 {
+            if j != leaving && !reduce(&mut t,&mut w,j,leaving,entering) { return false; }
+        }
+        t.basis[leaving] = entering+1;
+        let p = at(&t,leaving,entering);
+        for i in 1usize..size(&t.cells,p)+1 { t.common[i] = t.cells[p+i]; }
+        t.common[0] = size(&t.cells,p) as u64;
+    }
+    false
+}
+
+// Weights for branch i, one for each of its rows.
+pub fn refute(b: &Branches, i: usize, weights: &mut Vec<u64>) -> bool uses alloc {
+    let rows = b.list[BRANCH*i+1] as usize;
+    let width = b.list[BRANCH*i+2] as usize;
+    if rows == 0 || rows > MAX_ROWS || width == 0 || width > MAX_COLUMNS { return false; }
+    // The rows with small coefficients, then all of them with Bland's rule,
+    // and then all with the greedy rule.
+    for attempt in 0usize..3 {
+        let mut used: Vec<usize> = vec_new();
+        for r in 0usize..rows {
+            let mut small = true;
+            for k in 1usize..width { if magnitude(np_rows::cell(&b,i,r,k)) > SMALL_COEFFICIENT { small = false; } }
+            if attempt > 0 || small {
+                let room = vec_try_reserve(&mut used,1);
+                assert room;
+                vec_push(&mut used,r);
+            }
+        }
+        let mut found = zeros(used.len());
+        if vertex(&b,i,&used,width,if attempt == 2 { GREEDY_PIVOTS } else { 0usize },&mut found) {
+            let mut next = 0usize;
+            for r in 0usize..rows {
+                if next < used.len() && used[next] == r { push(&mut weights,found[next]); next += 1; }
+                else { push(&mut weights,0); }
+            }
+            return true;
+        }
+    }
+    false
+}
+
+// ---- Tests -----------------------------------------------------------------
+
+fn finds(columns: usize, cells: &[u8], weights: &mut Vec<u64>) -> bool uses alloc {
+    let mut b = np_rows::no_branches();
+    ns_eliminate::system(&mut b,columns,&cells);
+    refute(&b,0,&mut weights) && ns_eliminate::contradiction(&b,0,&weights)
+}
+
+fn next(seed: &mut u64) -> u64 {
+    seed = seed *% 6364136223846793005 +% 1442695040888963407;
+    seed >> 33
+}
+
+// The outcomes of the reference for its 400 small systems, counted there as
+// found or open, agree with elimination in every case.
+#[test]
+fn every_result_is_a_contradiction_and_agrees_with_elimination() uses alloc {
+    let mut seed = 7u64;
+    let mut good = 0usize;
+    let mut open = 0usize;
+    for k in 0usize..400 {
+        let rows = 2+(next(&mut seed) % 6) as usize;
+        let columns = 1+(next(&mut seed) % 4) as usize;
+        let mut b = np_rows::no_branches();
+        np_rows::open_branch(&mut b,rows,columns);
+        for c in 0usize..rows*columns { let v = next(&mut seed) % 9; np_rows::add_cell(&mut b,v as i128-4); }
+        let mut one: Vec<u64> = vec_new();
+        let mut two: Vec<u64> = vec_new();
+        let found = refute(&b,0,&mut one);
+        assert found == ns_eliminate::refute(&b,0,false,&mut two);
+        if found { assert ns_eliminate::contradiction(&b,0,&one); good += 1; } else { open += 1; }
+    }
+    assert good > 50 && open > 50;
+}
+
+#[test]
+fn limits_and_unbounded_weights_leave_a_system_open() uses alloc {
+    let mut b = np_rows::no_branches();
+    np_rows::open_branch(&mut b,0,0);
+    np_rows::open_branch(&mut b,2,0);
+    np_rows::open_branch(&mut b,MAX_ROWS+1,1);
+    np_rows::open_branch(&mut b,1,MAX_COLUMNS+1);
+    let mut weights: Vec<u64> = vec_new();
+    for i in 0usize..4 { assert !refute(&b,i,&mut weights); }
+    assert finds(2,b"-1 1 0 -9223372036854775807",&mut weights);
+    assert weights[0] == MAX_WEIGHT && weights[1] == 1;
+    let mut none: Vec<u64> = vec_new();
+    assert !finds(2,b"-1 1 0 -9223372036854775808",&mut none);
+    assert none.len() == 0;
+}
+
+// Coefficients near the limits of i128 take more than two words.
+#[test]
+fn entries_of_several_words_stay_exact() uses alloc {
+    let mut weights: Vec<u64> = vec_new();
+    assert finds(3,b"-170141183460469231731687303715884105728 170141183460469231731687303715884105727 -3 0 -170141183460469231731687303715884105727 1 0 0 1 -1 0 0",&mut weights);
+    let mut more: Vec<u64> = vec_new();
+    assert finds(4,b"-1 170141183460469231731687303715884105727 -5 7 0 -170141183460469231731687303715884105727 2 -11 0 0 3 4 0 0 1 0 0 0 0 1",&mut more);
+}

@@ -641,7 +641,7 @@ fn bindings(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], x: usize, r: 
         } else {
             if scope::find_name(&b, &s, q) != NONE { return refuse(&mut b, q, scope::SHADOW) != 0; }
             // The seed cannot name the value of a call that has storage.
-            if frees(&c, part) && (!borrowed || !core::owned(&c, part)) { return refuse(&mut b, q, scope::OWNED) != 0; }
+            if frees(&c, part) && (!borrowed || !(core::owned(&c, part) || value::holds(&c, ty))) { return refuse(&mut b, q, scope::OWNED) != 0; }
             let earlier = value::shadows(&c, &b, &s, q);
             let l = value::source_local(&mut c, &mut y, &b, &s, q, part, false, earlier);
             core::set_bind(&mut c, r, i, l);
@@ -888,12 +888,20 @@ fn binding(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], p: usize, stop
         if !value::array(&mut c, &mut y, &mut b, &s, p, name, init, stop, ty, mutable, brace) { return 0; }
         return FALLS;
     }
+    let allocates = b.effects[b.owner] & value::ALLOC != 0;
     if what == core::VEC {
         // Only a call makes a new vector.
         if core::composite(core::element(&c, ty)) || !at(&s, items::after_path(&s, init), b"(") { return refuse(&mut b, init, scope::TYPE); }
         if at(&s, init, b"vec_new") && !at(&s, next(&s, name), b":") { return refuse(&mut b, name, scope::ANNOTATE); }
+        if mutable && !allocates && core::element(&c, ty) != core::U8 { return refuse(&mut b, name, scope::EFFECT); }
+    }
+    if value::slots(&c, ty) {
+        if mutable { return refuse(&mut b, name, scope::OWNED); }
+        if !at(&s, next(&s, name), b":") { return refuse(&mut b, name, scope::ANNOTATE); }
+        if !allocates { return refuse(&mut b, name, scope::EFFECT); }
     }
     let asks = question(&b, &s, stop);
+    if asks != NONE && what == core::VEC && !allocates { return refuse(&mut b, name, scope::EFFECT); }
     if asks != NONE { return unwrapped(&mut c, &mut y, &mut b, &s, name, init, asks, stop, ty, mutable, brace); }
     let chosen = at(&s, init, b"match");
     let mut slot = !small(ty) && slotted(&b, &s, init, stop);
@@ -1436,6 +1444,13 @@ fn intrinsics(c: &mut Core, y: &mut Layout) uses alloc {
     }
 }
 
+// Whether the seed wants uses alloc for a result of this type. It asks for
+// it for the type alone, and never for Vec<u8>.
+fn allocated(c: &Core, ty: usize) -> bool {
+    if core::shape(&c, ty) == core::VEC { return core::element(&c, ty) != core::U8; }
+    return value::slots(&c, ty) || value::holds(&c, ty);
+}
+
 // Read one signature. The result is the opening brace of the body.
 fn signature(c: &mut Core, b: &mut Scope, s: &[u8], p: usize) -> usize uses alloc {
     let mut q = p;
@@ -1463,6 +1478,7 @@ fn signature(c: &mut Core, b: &mut Scope, s: &[u8], p: usize) -> usize uses allo
     let f = core::add_func(&mut c, name, end(&s, name), ret, effects & value::IO != 0);
     core::set_marks(&mut c, f, public, unmeasured);
     core::push(&mut b.effects, effects as usize);
+    let grows = effects & value::ALLOC == 0 && allocated(&c, ret);
     let mut param = next(&s, open);
     while param < close
         decreases close - param
@@ -1484,10 +1500,17 @@ fn signature(c: &mut Core, b: &mut Scope, s: &[u8], p: usize) -> usize uses allo
         if mode == core::VALUE && !items::copied(&c, ty) { return refuse(&mut b, form, scope::OWNED); }
         core::add_param(&mut c, ty, param, end(&s, param), mode);
         let mut step = value::argument_end(&b, &s, form, close);
+        let after = symbols::after_type_in(&b.table, &s, form);
+        if after != step { return refuse(&mut b, after, scope::SYNTAX); }
         if step != close { step = next(&s, step); }
         if step <= param { return refuse(&mut b, param, scope::SYNTAX); }
         param = step;
     }
+    // The seed lets a function hand out the words of a struct that it can
+    // change, if that is its first parameter.
+    let taken = core::shape(&c, ret) == core::VEC && core::element(&c, ret) == core::U64 && core::param_count(&c, f) != 0
+        && core::param_mode(&c, f, 0) == core::REF_MUT && core::shape(&c, core::param_type(&c, f, 0)) == core::STRUCT;
+    if grows && !taken { return refuse(&mut b, name, scope::EFFECT); }
     if at(&s, name, b"main") {
         if b.home != s.len() || core::param_count(&c, f) != 0 || (ret != core::UNIT && ret != core::U8) { return refuse(&mut b, name, scope::ENTRY); }
         c.entry = f;
@@ -1559,7 +1582,6 @@ fn contract(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], f: usize, nam
             stage = 2;
         } else if at(&s, p, b"ensures") {
             if checked {
-                if changes_records(&c, f) { return refuse(&mut b, p, scope::CLAUSE) != 0; }
                 b.answered = true;
                 if !clause::predicate(&mut c, &mut y, &mut b, &s, first, stop) { return false; }
                 b.answered = false;
@@ -1584,22 +1606,6 @@ fn note(rows: &mut Vec<u64>, b: &Scope, s: &[u8], first: usize, stop: usize) use
     core::push(&mut rows, b.value);
     core::push(&mut rows, first);
     core::push(&mut rows, before(&b, &s, stop));
-}
-
-// Whether a postcondition would need copies of the parameters.
-fn changes_records(c: &Core, f: usize) -> bool {
-    let count = core::param_count(&c, f);
-    let mut i: usize = 0;
-    while i < count
-        decreases count - i
-    {
-        let ty = core::param_type(&c, f, i);
-        let mode = core::param_mode(&c, f, i);
-        if mode == core::VALUE && core::owned(&c, ty) { return true; }
-        if mode != core::VALUE && (core::shape(&c, ty) == core::STRUCT || !core::composite(ty)) { return true; }
-        i += 1;
-    }
-    return false;
 }
 
 fn body(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], f: usize, start: usize, open: usize, checks: usize) -> bool uses alloc {

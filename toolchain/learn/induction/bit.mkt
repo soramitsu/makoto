@@ -5,6 +5,28 @@ use queries::Cache;
 use bit_state::Search;
 use cuts::Cuts;
 
+// The cache owns the teacher and charges every proposal. A cached label
+// with no bit still consumes an attempt. Only a fresh miss adds four.
+pub fn probe(c: &mut Cache, code: &[Step], w: usize, limit: usize, early_hit: bool) uses alloc {
+    if (w != 32 && w != 64) || queries::width(&c) != w { return; }
+    let widths = [w;2];
+    let mut s = bit_probe::start(&widths,limit,early_hit);
+    let mut row = [0u64;2];
+    while true {
+        let status = bit_probe::next(&mut s,&mut row);
+        if status == bank::FOUND { return; }
+        assert status == bank::OPEN;
+        let response = queries::bit(&mut c,&code,row[0],row[1]);
+        if response == 3 { return; }
+        let fresh = response >= 4;
+        let signal = response%4;
+        if signal == 0 { assert bit_probe::answer(&mut s,None,fresh); }
+        else { assert bit_probe::answer(&mut s,Some(signal == 2),fresh); }
+    }
+}
+
+// Retain the paired sweep as an independent reference for proposal order,
+// ordinary attempts, and the optional passes reserved before a retry.
 fn advance(s: &mut Search) -> bool {
     if s.pass == bit_state::SPARSE {
         s.pass = bit_state::MIDPOINTS;
@@ -40,7 +62,7 @@ fn root(s: &mut Search, c: &mut Cache, code: &[Step], a: &mut Cuts, b: &mut Cuts
     true
 }
 
-pub fn probe(c: &mut Cache, code: &[Step], w: usize, limit: usize, early_hit: bool) uses alloc {
+fn reference(c: &mut Cache, code: &[Step], w: usize, limit: usize, early_hit: bool) uses alloc {
     if (w != 32 && w != 64) || queries::width(&c) != w { return; }
     let mut s = bit_state::start(w,limit,early_hit);
     let mut a = cuts::new();
@@ -87,6 +109,72 @@ pub fn probe(c: &mut Cache, code: &[Step], w: usize, limit: usize, early_hit: bo
             if !advance(&mut s) { break; }
             next = 0;
         }
+    }
+}
+
+fn compare(c: &mut Cache, other: &mut Cache, code: &[Step], limit: usize) uses alloc {
+    let w = queries::width(&c);
+    let early = c.count > 0;
+    probe(&mut c,&code,w,limit,early);
+    reference(&mut other,&code,w,limit,early);
+    // First-insertion order gives the exact request and label transcript.
+    // Attempts also include cache hits and any final refused proposal.
+    let n = queries::size(&c);
+    assert n == queries::size(&other) && queries::same(&c,&other,n);
+    assert c.attempts == other.attempts && c.bits == other.bits && c.calls == other.calls;
+    assert c.orders == other.orders && c.wrong_visits == other.wrong_visits;
+    assert c.count == other.count;
+    for i in 0usize..c.count { assert c.hits[i] == other.hits[i]; }
+}
+
+#[test]
+fn shared_probe_preserves_paired_transcripts_and_label_only_entries() uses alloc {
+    let modes = [queries::CONSTANT,queries::FIRST_LESS,queries::ANY_EQUAL,queries::PARITY];
+    for i in 0usize..8 {
+        let p = pairs::fixture(16*(i/4)+i%4);
+        let w = p.width;
+        let max = u64::MAX >> ((64-w) as u32);
+        let mut rows = [0u64;128];
+        pairs::training(&p,&mut rows);
+        let code = [
+            Step { op: program::FIELD, width: w, a: 0, b: 0, c: 0 },
+            Step { op: program::FIELD, width: w, a: 1, b: 0, c: 0 },
+            Step { op: program::XOR, width: w, a: 0, b: 1, c: 0 },
+        ];
+        for j in 0usize..modes.len() {
+            let mut c = queries::checked(p,modes[j],65536+64);
+            let mut other = queries::checked(p,modes[j],65536+64);
+            for k in 0usize..64 {
+                assert queries::get(&mut c,rows[2*k],rows[2*k+1]) == k;
+                assert queries::get(&mut other,rows[2*k],rows[2*k+1]) == k;
+            }
+            // Preload one endpoint on each sweep with a label but no bit.
+            assert queries::get(&mut c,0,max/7) == 64 && queries::get(&mut other,0,max/7) == 64;
+            assert queries::get(&mut c,max/7,max) == 65 && queries::get(&mut other,max/7,max) == 65;
+            if p.kind == 2 {
+                assert queries::visit(&mut c,&code,1,max-1,0);
+                assert queries::visit(&mut other,&code,1,max-1,0);
+            }
+            let limit = queries::remaining(&c);
+            compare(&mut c,&mut other,&code,limit);
+            assert c.attempts >= c.bits+2;
+        }
+    }
+}
+
+#[test]
+fn shared_probe_stops_on_the_fifth_miss_or_a_full_cache() uses alloc {
+    let p = pairs::fixture(0);
+    let code = [Step { op: program::LITERAL, width: 32, a: 0, b: 0, c: 0 }];
+    for room in 4usize..6 {
+        let mut c = queries::checked(p,queries::PARITY,64+room);
+        let mut other = queries::checked(p,queries::PARITY,64+room);
+        for i in 0usize..64 {
+            assert queries::get(&mut c,i as u64,0) == i;
+            assert queries::get(&mut other,i as u64,0) == i;
+        }
+        compare(&mut c,&mut other,&code,4096);
+        assert c.attempts == 5 && c.bits == room && c.count == room;
     }
 }
 

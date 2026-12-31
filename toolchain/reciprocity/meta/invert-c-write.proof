@@ -1,0 +1,36 @@
+; The selector returns the new value at a matching address and
+; the saved value elsewhere. Each branch requires its own evidence.
+(type CxMux (-> BiI BiI MsWord MsWord MsWord))
+(def CxPick (-> CxMux Prop)
+  (fn pick CxMux (Pi i BiI j BiI a MsWord b MsWord
+    (And (-> (BiEq i j) (McWordEq (pick i j a b) a))
+         (-> (BiNe i j) (McWordEq (pick i j a b) b))))))
+(def CxPut (-> CxMux RwAddr BiI MsWord RwAddr)
+  (fn pick CxMux heap RwAddr q BiI z MsWord i BiI
+    (pick i q z (heap i))))
+(thm CxReadNow
+  (Pi pick CxMux heap RwAddr q BiI z MsWord
+    (-> (CxPick pick) (McWordEq (CxPut pick heap q z q) z)))
+  (fn pick CxMux heap RwAddr q BiI z MsWord choose (CxPick pick)
+    (let val (CxPut pick heap q z q)
+      (left (-> (BiEq q q) (McWordEq val z))
+            (-> (BiNe q q) (McWordEq val (heap q)))
+            (choose q q z (heap q)) (BiRefl q)))))
+(thm CxReadOther
+  (Pi pick CxMux heap RwAddr q BiI z MsWord i BiI
+    (-> (CxPick pick) (BiNe i q) (McWordEq (CxPut pick heap q z i) (heap i))))
+  (fn pick CxMux heap RwAddr q BiI z MsWord i BiI choose (CxPick pick)
+    (let val (CxPut pick heap q z i)
+      (right (-> (BiEq i q) (McWordEq val z))
+             (-> (BiNe i q) (McWordEq val (heap i)))
+             (choose i q z (heap i))))))
+(thm CxWrite
+  (Pi pick CxMux heap RwAddr q BiI z MsWord
+    (-> (CxPick pick) (JfPush heap q z (CxPut pick heap q z))))
+  (fn pick CxMux heap RwAddr q BiI z MsWord choose (CxPick pick)
+    (let out (CxPut pick heap q z)
+      (pair (McWordEq (out q) z)
+        (Pi i BiI (-> (BiNe i q) (McWordEq (heap i) (out i))))
+        (CxReadNow pick heap q z choose)
+        (fn i BiI other (BiNe i q)
+          (McBack (out i) (heap i) (CxReadOther pick heap q z i choose other)))))))

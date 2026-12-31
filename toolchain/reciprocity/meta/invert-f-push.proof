@@ -1,0 +1,84 @@
+; A successful rule registration reserves one further word, then
+; stores x at the old length. Only the initialized prefix is observable.
+(def FxPush (-> RwAddr BiI BiI BiI MsWord RwAddr BiI Prop)
+  (fn A RwAddr n BiI cap BiI max BiI x MsWord B RwAddr next BiI
+    (EzReserve A n (BiS n) cap max (fn moved RwAddr size BiI
+      (And (BiLt n size) (And (BiEq size next) (FvStore moved (BiS n) n x B)))))))
+
+; Change a continuation on either branch without changing the guard.
+(thm FxBranches
+  (Pi L Prop R Prop a Prop b Prop c Prop d Prop
+    (-> (-> a c) (-> b d)
+        (Or (And L a) (And R b)) (Or (And L c) (And R d))))
+  (fn L Prop R Prop a Prop b Prop c Prop d Prop
+      f (-> a c) g (-> b d) branch (Or (And L a) (And R b))
+      P Prop first (-> (And L c) P) second (-> (And R d) P)
+    (branch P
+      (fn l (And L a) (l P (fn test L x a (first (pair L c test (f x))))))
+      (fn r (And R b) (r P (fn test R y b (second (pair R d test (g y)))))))))
+(thm FxPick
+  (Pi need BiI twice BiI max BiI K (-> BiI Prop) H (-> BiI Prop)
+    (-> (Pi size BiI (-> (K size) (H size)))
+        (HvPick need twice max K) (HvPick need twice max H)))
+  (fn need BiI twice BiI max BiI K (-> BiI Prop) H (-> BiI Prop)
+      change (Pi size BiI (-> (K size) (H size)))
+    (let test (HcExpand need twice)
+    (let choose (fn C (-> BiI Prop) (Or (And test (C twice)) (And (Not test) (C need))))
+      (FxBranches (BiLt max twice) (BiLe twice max) (K need) (choose K) (H need) (choose H)
+        (change need)
+        (FxBranches test (Not test) (K twice) (K need) (H twice) (H need)
+          (change twice) (change need)))))))
+
+; In the reallocating branch the same copied buffer and capacity
+; witness the new continuation. No bound on unused cells is needed.
+(thm FxReserve
+  (Pi A RwAddr n BiI cap BiI max BiI K IlReady H IlReady
+    (-> (Pi moved RwAddr size BiI (-> (K moved size) (H moved size)))
+        (EzReserve A n (BiS n) cap max K) (IlReserve A n cap max H)))
+  (fn A RwAddr n BiI cap BiI max BiI K IlReady H IlReady
+      change (Pi moved RwAddr size BiI (-> (K moved size) (H moved size)))
+      reserve (EzReserve A n (BiS n) cap max K)
+    (let need (BiS n) (let G (IlGrow A n cap max) (let alloc (IlRealloc A n cap)
+    (let mapped (fn size BiI prior (alloc K size)
+            P Prop use (Pi moved RwAddr (-> (IlCopy A n cap moved size) (H moved size) P))
+          (prior P (fn moved RwAddr same (IlCopy A n cap moved size) step (K moved size)
+            (use moved same (change moved size step)))))
+    (let grow (fn old (G K)
+            P Prop use (Pi twice BiI (-> (PdPlus cap cap twice) (HvPick need twice max (alloc H)) P))
+          (old P (fn twice BiI double (PdPlus cap cap twice) pick (HvPick need twice max (alloc K))
+            (use twice double (FxPick need twice max (alloc K) (alloc H) mapped pick)))))
+    (let fits (BiLe need cap) (let small (BiLt cap need)
+    (let choice (fn C IlReady (Or (And fits (C A cap)) (And small (G C))))
+      (reserve (IlReserve A n cap max H)
+        (fn room (BiLt n max) selected (choice K)
+          (pair (BiLt n max) (choice H) room
+            (FxBranches fits small (K A cap) (G K) (H A cap) (G H)
+              (change A cap) grow selected))))))))))))))
+
+; The raw store records the new word and old cells in the opposite
+; equality direction from IlStore. The projected rule selects a.
+(thm FxPushed
+  (Pi A RwAddr n BiI cap BiI max BiI a MsWord b MsWord u MsWord B RwAddr next BiI
+    (-> (FxPush A n cap max a B next) (BiEq LtReserve Pk1)
+        (IlPush A n cap max (LtRule a b u) B next)))
+  (fn A RwAddr n BiI cap BiI max BiI a MsWord b MsWord u MsWord B RwAddr next BiI
+      push (FxPush A n cap max a B next) one (BiEq LtReserve Pk1)
+    (let raw (fn moved RwAddr size BiI
+          (And (BiLt n size) (And (BiEq size next) (FvStore moved (BiS n) n a B))))
+    (let store (IlStore n a B next)
+      (FxReserve A n cap max raw store
+        (fn moved RwAddr size BiI step (raw moved size)
+          (let goal (store moved size)
+          (let write (FvStore moved (BiS n) n a B)
+          (let old (Pi j BiI (-> (BiLt j (BiS n)) (BiNe j n) (McWordEq (B j) (moved j))))
+          (let keep (Pi j BiI (-> (BiLt j n) (BiLt j size) (BiNe j n) (McWordEq (moved j) (B j))))
+          (let cells (And (McWordEq a (B n)) keep)
+            (step goal (fn room (BiLt n size) rest (And (BiEq size next) write)
+              (rest goal (fn same (BiEq size next) edit write
+                (edit goal (fn hit (McWordEq (B n) a) before old
+                  (pair (BiLt n size) (And (BiEq size next) cells) room
+                    (pair (BiEq size next) cells same
+                      (pair (McWordEq a (B n)) keep (McBack (B n) a hit)
+                        (fn j BiI lt (BiLt j n) inside (BiLt j size) other (BiNe j n)
+                          (McBack (B j) (moved j) (before j (BiNext (BiS j) n lt) other))))))))))))))))))
+        push)))))

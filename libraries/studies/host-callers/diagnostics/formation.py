@@ -67,7 +67,7 @@ def pins():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
-    parser.add_argument("--driver", type=Path, help="previously built formation.rs")
+    parser.add_argument("--driver", type=Path, help="program built by driver.sh with formation.mkt")
     args = parser.parse_args()
     source = args.export.resolve()
     name, _, tree = inventory(source)
@@ -81,7 +81,8 @@ def main():
         "genesis_epoch::generation": 3, "genesis_epoch::encode_global": 8,
         "genesis_epoch::global": 3, "genesis_epoch::framed_digest": 2,
     }
-    run_comparisons("formation", args.driver, source / name, tree, ("\n".join(lines)+"\n").encode(), expected)
+    run_comparisons("formation", args.driver, source / name, tree, ("\n".join(lines)+"\n").encode(), expected,
+                    cases=(4, 18))
 
 
 if __name__ == "__main__":

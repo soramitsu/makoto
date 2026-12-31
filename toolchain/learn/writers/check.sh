@@ -8,22 +8,14 @@ tool="$root/toolchain"
 identity="$here/../identity/src"
 core_std="bytes decimal json sha256 byte_writer little_endian hex json_value json_string utf8 json_object json_text byte_index"
 build_replay() {
-    sh "$tool/build-tool.sh" "$seed" "$here/compare.mkt" "$@" \
+    sh "$here/build-core.sh" "$seed" "$here/compare.mkt" "$@" \
         --std "$core_std binary64 statistics file_args file_buffer file_snapshot path fs json_order" \
-        -- "$here/comparison" "$here/finite" "$here/paired" "$here/prefixes" \
-        "$here/labels" "$here/row_layout" "$here/observe" "$here/../hidden_graph/data" \
+        -- "$here/comparison" "$here/finite" "$here/case_text" "$here/paired" "$here/prefixes" \
+        "$here/../lookup/lookup_replay" "$here/../lookup/panel" "$here/../lookup/stride" \
+        "$here/../hidden_graph/data" \
         "$here/graph_args" "$here/graph_rows" "$here/graph_domain" "$here/tree_input" "$here/tree_domain" \
         "$identity/ids" "$identity/layout" "$identity/literals" "$identity/values" "$identity/blocks" "$identity/graph" \
-        "$tool"/core/wire "$tool"/core/declarations "$tool"/core/execution "$tool"/core/specs \
-        "$tool"/image/image "$tool"/image/core_ids "$tool"/image/core_types \
-        "$tool"/validate/val_asm "$tool"/validate/val_print "$tool"/validate/val_diag \
-        "$tool"/validate/val_types "$tool"/validate/val_spec "$tool"/validate/val_flow \
-        "$tool"/validate/val_profile "$tool"/validate/val_body "$tool"/validate/val_records \
-        "$tool"/validate/val_graph "$tool"/validate/val_items "$tool"/interp/int_admit \
-        "$tool"/interp/int_big "$tool"/interp/int_heap "$tool"/interp/int_types \
-        "$tool"/interp/int_code "$tool"/interp/int_eval "$tool"/interp/int_body "$tool"/interp/int_sched \
-        "$tool"/interp/int_world "$tool"/interp/int_state "$tool"/interp/int_builtin "$tool"/interp/int_exec \
-        "$tool"/interp/int_run "$here/layout_check" "$here/layout_tests" "$here/tree_input_tests" "$here/allocation_tests"
+        "$here/layout_check" "$here/layout_tests" "$here/tree_input_tests" "$here/allocation_tests"
 }
 if [ "$seed" = --build-replay ]; then
     test "$#" -eq 3 || exit 2
@@ -64,6 +56,11 @@ compare_rows "$tmp/all" > "$tmp/all.json"
 grep -q '"method":"exhaustive-allocations-v1"' "$tmp/all.json"
 grep -q '"max_queries":1,' "$tmp/all.json"
 grep -q '"paths":48,' "$tmp/all.json"
+# Each successful call executes six statements. The failed path skips the push.
+for key in candidate_steps teacher_steps; do
+    grep -q "\"$key\":144[,}]" "$tmp/normal.json"
+    grep -q "\"$key\":264[,}]" "$tmp/all.json"
+done
 for report in "$tmp/normal.json" "$tmp/all.json"; do
     grep -q '"inputs":24,' "$report"
     grep -q '"output_rows":24,' "$report"
@@ -88,6 +85,25 @@ sed 's/"local":0/"local":999/' "$tmp/program.json" > "$tmp/invalid"
 refuse_replay "$tmp/invalid" model::teacher model::candidate "$tmp/all"
 sed 's/"consts":\[\],"entry":null/"entry":null,"consts":[]/' "$tmp/program.json" > "$tmp/reordered"
 refuse_replay "$tmp/reordered" model::teacher model::candidate "$tmp/all"
+# Four labels per vertex give 4 singletons and 2*16 two-node trees.
+# Each has two step choices and a successful or failed reservation.
+printf '%s\n' '{"kind":"tree","max_nodes":2,"values":[-128,127],"steps":[0,18446744073709551615],"allocation":"all"}' > "$tmp/tree"
+"$tmp/learn-replay" "$tmp/program.json" model::tree model::wide "$tmp/tree" > "$tmp/tree.json"
+grep -q '"inputs":72,' "$tmp/tree.json"
+grep -q '"paths":144,' "$tmp/tree.json"
+grep -q '"output_rows":72,' "$tmp/tree.json"
+grep -Fq '"steps":[0,18446744073709551615],"values":[-128,127]' "$tmp/tree.json"
+"$tmp/learn-replay" "$tmp/program.json" model::tree model::wide "$tmp/tree" "$tmp/tree.json" > "$tmp/out"
+test ! -s "$tmp/out"
+refuse_replay "$tmp/program.json" model::tree model::wide "$tmp/all"
+refuse_replay "$tmp/program.json" model::teacher model::candidate "$tmp/tree"
+sed 's/-128/-129/' "$tmp/tree" > "$tmp/range"
+refuse_replay "$tmp/program.json" model::tree model::wide "$tmp/range"
+sh "$here/../lookup/replay-check.sh" "$tmp/learn-replay"
+# Exercise the same comparison with a package lowered by the Makoto frontend.
+KEEP="$tmp/front" sh "$tool/front/check.sh" "$seed" makotoc
+sh "$here/equivalence/check.sh" "$tmp/front/makotoc" "$tmp/learn-replay"
+sh "$here/../dynamic/check.sh" "$seed" "$tmp/front/makotoc"
 "$tmp/write" --records > "$tmp/records"
 diff -u "$here/expected.jsonl" "$tmp/records"
 reject() {

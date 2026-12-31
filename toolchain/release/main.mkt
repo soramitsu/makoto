@@ -7,19 +7,22 @@
 //                                its flags, whether it is reachable from the
 //                                entry point (e) and from the public
 //                                functions (l), and its contract if intrinsic
-//   assemble PACKAGE CORE GOALS TOOLCHAIN OUTCOMES NATIVE ARTIFACT
+//   assemble PACKAGE CORE GOALS TOOLCHAIN NATIVE ARTIFACT
 //                                the certificate of a release
-//   verify OFUDA ARTIFACT PACKAGE CORE GOALS TOOLCHAIN OUTCOMES NATIVE BUILT
+//   verify OFUDA ARTIFACT PACKAGE CORE GOALS TOOLCHAIN NATIVE BUILT
 //                                the certificate and the artifact against the
 //                                regenerated inputs. Without NATIVE and BUILT
 //                                a program ends with exit status 4, because
 //                                nothing was rebuilt
-//   release ROOT PACKAGE CORE GOALS TOOLCHAIN OUTCOMES NATIVE BUILT PLANS EVIDENCE
+//   release ROOT PACKAGE CORE GOALS TOOLCHAIN NATIVE BUILT PLANS EVIDENCE
 //                                publishes below ROOT/target and writes
 //                                ROOT/Kamotsu.lock. PLANS is the list of
 //                                rel_release and EVIDENCE a directory with the
 //                                accepted objects. A place of GOALS counts the
 //                                files of PACKAGE, which are read below ROOT
+//
+// The last three need the proof checker that rel_replay calls, and stop with
+// exit status 3 as long as it has none.
 //
 // PACKAGE is the JSON table of rel_package, in any layout. Options:
 //   --json                       one JSON object on each line
@@ -30,10 +33,12 @@
 //   --expect-review DIGEST       the reviewed specification
 //   --locked                     ROOT/Kamotsu.lock must be up to date
 //   --changed                    the second build had other bytes
+//   --outcomes FILE              the recorded answers of a proof checker. Only
+//                                the test program of check.sh reads them
 //
 // The exit status is 0 on success, 1 for a refusal and 2 for a wrong call.
-// Verification ends with 3 without a verdict and with 4 when only the proofs
-// were checked.
+// It is 3 without a verdict of the proof checker, and 4 for a verification that
+// checked the proofs only.
 
 use cert_text::fill;
 use cert_text::put;
@@ -44,7 +49,7 @@ use rel_log::Log;
 const LIMIT: usize = 268435456;
 const SWITCHES: [u8; 58] = b"--json --workspace-reviews --unreviewed --locked --changed";
 const COUNT: usize = 5;
-const SETTINGS: [u8; 34] = b"--policy --reviews --expect-review";
+const SETTINGS: [u8; 45] = b"--policy --reviews --expect-review --outcomes";
 const COMMANDS: [u8; 43] = b"review approve core assemble verify release";
 
 // words are the arguments that are no option, settings the values of
@@ -61,7 +66,6 @@ struct Inputs {
     s: Vec<u8>, core: rel_core::Core,
     g: Doc, goals: usize,
     t: Doc, tool: usize,
-    q: Doc, outcomes: usize,
     n: Doc, native: usize,
 }
 
@@ -74,7 +78,7 @@ fn read_call() -> Call uses alloc, env {
     let words = cert_text::list();
     let settings = cert_text::list();
     let mut c = Call { words: words, settings: settings, flags: vec_new(), bad: false };
-    for i in 0usize..COUNT+3 { cert_text::cell(&mut c.flags,0); }
+    for i in 0usize..COUNT+4 { cert_text::cell(&mut c.flags,0); }
     let mut i = 1usize;
     while i < 64 {
         let text = argument(i);
@@ -239,8 +243,8 @@ fn sound(r: &mut Run, problem: &[u8]) -> bool uses alloc {
     false
 }
 
-// The files named by the words from i on: PACKAGE CORE GOALS TOOLCHAIN
-// OUTCOMES NATIVE. The last may be missing.
+// The files named by the words from i on: PACKAGE CORE GOALS TOOLCHAIN NATIVE.
+// The last may be missing.
 fn read_inputs(r: &mut Run, c: &Call, i: usize) -> Inputs uses alloc, env, fs {
     let mut k = cert_value::new();
     let first = word(&c,i);
@@ -254,26 +258,28 @@ fn read_inputs(r: &mut Run, c: &Call, i: usize) -> Inputs uses alloc, env, fs {
     let mut t = cert_value::new();
     let fourth = word(&c,i+3);
     let tool = table(&mut r,&fourth,&mut t);
-    let mut q = cert_value::new();
-    let fifth = word(&c,i+4);
-    let outcomes = table(&mut r,&fifth,&mut q);
     let mut n = cert_value::new();
-    let sixth = word(&c,i+5);
-    let native = if sixth.len() == 0 { cert_value::null(&mut n) } else { table(&mut r,&sixth,&mut n) };
-    if p == NONE || goals == NONE || tool == NONE || outcomes == NONE || native == NONE { r.failed = true; }
+    let fifth = word(&c,i+4);
+    let native = if fifth.len() == 0 { cert_value::null(&mut n) } else { table(&mut r,&fifth,&mut n) };
+    if p == NONE || goals == NONE || tool == NONE || native == NONE { r.failed = true; }
     if !r.failed {
         let mut problem: Vec<u8> = vec_new();
         let mut good = rel_assemble::check_goals(&g,goals,&mut problem) && rel_profile::check_tool(&t,tool,&mut problem);
-        good = good && rel_assemble::check_outcomes(&g,goals,&q,outcomes,&mut problem);
         if good && cert_value::kind(&n,native) != cert_value::NULL { good = rel_assemble::check_native(&n,native,&mut problem); }
         let whole = sound(&mut r,&problem);
     }
-    Inputs { k: k, p: p, s: s, core: core, g: g, goals: goals, t: t, tool: tool, q: q, outcomes: outcomes, n: n, native: native }
+    Inputs { k: k, p: p, s: s, core: core, g: g, goals: goals, t: t, tool: tool, n: n, native: native }
+}
+
+// The verdicts of the proof checker for the objects in evidence.
+fn replay(c: &Call, x: &Inputs, name: &[u8], evidence: &cert_text::List, q: &mut Doc, list: &mut diag::Diagnostics) -> usize uses alloc, env, fs {
+    let recorded = setting(&c,3);
+    rel_replay::verdicts(&name,&x.s,&x.g,x.goals,&evidence,&recorded,&mut q,&mut list)
 }
 
 fn assemble(r: &mut Run, c: &Call) -> bool uses alloc, env, fs {
     let x = read_inputs(&mut r,&c,1);
-    let last = word(&c,7);
+    let last = word(&c,6);
     let bytes = input(&mut r,&last);
     let mut v = cert_value::new();
     let given = verifier(&mut r,&c,&mut v);
@@ -287,7 +293,11 @@ fn assemble(r: &mut Run, c: &Call) -> bool uses alloc, env, fs {
     let mut d = cert_value::new();
     let root = rel_assemble::source(&x.k,x.p,&x.s,&x.core,&x.t,x.tool,&x.g,x.goals,&name,&mut d,&mut r.list);
     if root == NONE { return false; }
-    rel_assemble::replay(&mut d,root,&x.q,x.outcomes);
+    let objects = cert_text::list();
+    let mut q = cert_value::new();
+    let outcomes = replay(&c,&x,&name,&objects,&mut q,&mut r.list);
+    if outcomes == NONE { r.status = 3; return false; }
+    rel_assemble::replay(&mut d,root,&q,outcomes);
     rel_assemble::rebuild(&mut d,root,&bytes,&x.n,x.native,true);
     let mut f = cert_value::new();
     let facts = rel_assemble::facts(&x.k,x.p,b"reproduced",&signed,&mut f);
@@ -302,18 +312,28 @@ fn assemble(r: &mut Run, c: &Call) -> bool uses alloc, env, fs {
     cert_verdict::count(&reasons) == 0
 }
 
-// The evidence itself is not checked here: OUTCOMES stands for the proof
-// checker. A verdict names the evidence that it accepted, and only the bytes
-// of the bundle that have this digest may stand behind it.
+// The package says where its sources came from. This program reads no source
+// lock of its own.
+fn local_lock(x: &Inputs) -> rel_verify::Local uses alloc {
+    let lock = cert_value::find(&x.k,x.p,b"source_lock");
+    let mut local = rel_verify::Local { file: vec_new(), digest: vec_new(), editable: false, problem: vec_new() };
+    if cert_value::kind(&x.k,lock) != cert_value::TABLE { return local; }
+    put(&mut local.file,b"Kamotsu.sources.lock");
+    let digest = cert_value::text(&x.k,cert_value::find(&x.k,lock,b"digest"));
+    put(&mut local.digest,&digest);
+    local.editable = cert_value::is_true(&x.k,cert_value::find(&x.k,lock,b"editable"));
+    local
+}
+
 fn check_steps(r: &mut Run, c: &Call, v: &mut rel_verify::Check) -> bool uses alloc, env, fs {
     let policy = setting(&c,0);
     if !rel_verify::policy(&mut v,&policy) { return false; }
     let ofuda = word(&c,1);
     if !rel_verify::decode(&mut v,&ofuda) { return false; }
-    // The regenerated package says where its sources came from, and step 4
-    // compares that. This program reads no source lock.
     let x = read_inputs(&mut r,&c,3);
     if r.failed { return false; }
+    let local = local_lock(&x);
+    if !rel_verify::select(&mut v,b"",&local) { return false; }
     let tree = cert_value::text(&x.k,cert_value::find(&x.k,x.p,b"tree"));
     rel_verify::inventoried(&mut v,cert_value::size(&x.k,cert_value::find(&x.k,x.p,b"files")),&tree);
     let name = rel_verify::profile(&mut v);
@@ -322,18 +342,22 @@ fn check_steps(r: &mut Run, c: &Call, v: &mut rel_verify::Check) -> bool uses al
     let mut b = cert_evidence::bundle();
     let limit = if rel_profile::named(&name) == rel_profile::LEAN { rel_verify::LEAN_EVIDENCE } else { rel_verify::LINEAR_EVIDENCE };
     if !rel_verify::evidence(&mut v,&ofuda,limit,&mut b) { return false; }
-    if !rel_verify::replayed(&mut v,&x.g,x.goals,&x.q,x.outcomes,&r.files) { return false; }
+    let mut objects = cert_text::list();
+    for i in 0usize..cert_value::size(&x.g,cert_value::find(&x.g,x.goals,b"obligations")) {
+        let object = rel_verify::evidence_of(&v,&b,i);
+        cert_text::push(&mut objects,&object);
+    }
+    let mut q = cert_value::new();
+    let mut list = diag::diagnostics();
+    let outcomes = replay(&c,&x,&name,&objects,&mut q,&mut list);
+    if outcomes == NONE { rel_verify::inconclusive(&mut v,&list,&r.files); return false; }
+    if !rel_verify::replayed(&mut v,&x.g,x.goals,&q,outcomes,&r.files) { return false; }
     let asked = request(&c);
     let expected = setting(&c,2);
-    let mut list = diag::diagnostics();
-    if !rel_review::pin(&x.k,x.p,&expected,&mut list,&mut v.log) {
-        rel_verify::refuse(&mut v,6,&list,&r.files);
-        return false;
-    }
-    if !rel_verify::policies(&mut v,&x.k,x.p,&asked,&x.g,x.goals,&x.q,x.outcomes,&r.files) { return false; }
+    if !rel_verify::policies(&mut v,&x.k,x.p,&expected,&asked,&x.g,x.goals,&q,outcomes,&r.files) { return false; }
     let artifact = word(&c,2);
     if rel_package::is_library(&x.k,x.p) { return rel_verify::rebuilt(&mut v,&x.k,x.p,&x.s,&x.core,&x.s,&x.n,x.native,b"",&artifact); }
-    let own = word(&c,9);
+    let own = word(&c,8);
     if own.len() == 0 { rel_verify::pending(&mut v); return false; }
     let bytes = input(&mut r,&own);
     if r.failed { return false; }
@@ -367,17 +391,17 @@ fn texts(r: &mut Run, k: &Doc, p: usize, root: &[u8]) uses alloc, env, fs {
 fn release_steps(r: &mut Run, c: &Call, v: &mut rel_release::Release) -> bool uses alloc, env, fs {
     let x = read_inputs(&mut r,&c,2);
     let mut w = cert_value::new();
-    let ninth = word(&c,9);
-    let plans = table(&mut r,&ninth,&mut w);
     let eighth = word(&c,8);
-    let bytes = input(&mut r,&eighth);
+    let plans = table(&mut r,&eighth,&mut w);
+    let seventh = word(&c,7);
+    let bytes = input(&mut r,&seventh);
     if r.failed || plans == NONE { return false; }
     let mut problem: Vec<u8> = vec_new();
     let good = rel_release::check_plans(&w,plans,&x.g,x.goals,&mut problem);
     if !sound(&mut r,&problem) { return false; }
     let mut b = cert_evidence::bundle();
-    let tenth = word(&c,10);
-    if !cert_evidence::read(&tenth,&mut b,&mut r.list) { r.failed = true; return false; }
+    let ninth = word(&c,9);
+    if !cert_evidence::read(&ninth,&mut b,&mut r.list) { r.failed = true; return false; }
     let root = word(&c,1);
     texts(&mut r,&x.k,x.p,&root);
     let path = fill(b"{}/Kamotsu.lock",&root,b"",b"");
@@ -398,12 +422,18 @@ fn release_steps(r: &mut Run, c: &Call, v: &mut rel_release::Release) -> bool us
     let name = rel_profile::name(&x.k,x.p,rel_profile::select(&x.k,x.p,&none,NONE),closed);
     if !rel_release::identify(&mut v,&x.t,x.tool,&x.g,x.goals,&name,&r.files) { return false; }
     if !rel_release::locked(&mut v,&x.k,x.p,&x.g,x.goals,&w,plans,&lock,&r.files) { return false; }
-    if !rel_release::proved(&mut v,&x.k,x.p,&x.s,&x.core,&x.g,x.goals,&w,plans,&x.q,x.outcomes,&lock,&path,&r.files) { return false; }
+    // The producer would hand over its proofs here. The bundle has no order.
+    let objects = cert_text::list();
+    let mut q = cert_value::new();
+    let mut list = diag::diagnostics();
+    let outcomes = replay(&c,&x,&name,&objects,&mut q,&mut list);
+    if outcomes == NONE { rel_release::unavailable(&mut v,&list,&r.files); return false; }
+    if !rel_release::proved(&mut v,&x.k,x.p,&x.s,&x.core,&x.g,x.goals,&w,plans,&q,outcomes,&lock,&path,&r.files) { return false; }
     let reproduced = c.flags[4] == 0;
     let library = rel_package::is_library(&x.k,x.p);
     if !library { rel_release::built(&mut v,bytes.len(),&x.n,x.native,reproduced); }
     let mut measured = cert_digest::of(b"artifact",&bytes);
-    if !rel_release::certify(&mut v,&x.k,x.p,&x.s,&x.core,&x.t,x.tool,&x.g,x.goals,&x.q,x.outcomes,&bytes,&x.n,x.native,&measured,reproduced,&b,&r.files) { return false; }
+    if !rel_release::certify(&mut v,&x.k,x.p,&x.s,&x.core,&x.t,x.tool,&x.g,x.goals,&q,outcomes,&bytes,&x.n,x.native,&measured,reproduced,&b,&r.files) { return false; }
     let target = fill(b"{}/target",&root,b"",b"");
     let staging = fill(b"{}/kamotsu/staging",&target,b"",b"");
     let work = match host::work_directory(&staging,b"release-") {

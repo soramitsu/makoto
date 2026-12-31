@@ -85,31 +85,21 @@ fn errors(c: &Cache, code: &[Step], from: usize) -> usize uses alloc {
     n
 }
 
-// A complete 64-by-64 product fits the 4,096 proposal cap only without
-// a separate zero. Guided probes have at most 32 distinct operands.
+// Only guided mode may obtain comparison operands. Both sources share
+// the proposal order and the residual allowance for neighbor checks.
 fn combinations(c: &mut Cache, code: &[Step], values: &[u64], t: &mut Trial) -> bool uses alloc {
-    let mut axis = [0u64;64];
-    let mut n = 0usize;
+    let before = queries::size(&c);
+    let allowance = queries::remaining(&c);
+    let w = queries::width(&c);
+    let mut ok = false;
     if values.len() == 0 {
         let mut operands = [0u64;32];
         t.guidance = queries::guidance(&c,&mut operands);
         if t.guidance == 0 { return false; }
-        for i in 0usize..t.guidance {
-            if operands[i] != 0 { axis[n] = operands[i]; n += 1; }
-        }
-        n += 1;
+        ok = opaque::suggest(&mut c,w,&code,&operands[0..t.guidance],allowance);
     } else {
-        for i in 0usize..values.len() { axis[i] = values[i]; }
-        n = values.len();
+        ok = opaque::suggest(&mut c,w,&code,&values,allowance);
     }
-    let before = queries::size(&c);
-    let allowance = queries::remaining(&c);
-    let attempts = if n*n < allowance { n*n } else { allowance };
-    for i in 0usize..attempts {
-        let wrong = queries::visit(&mut c,&code,axis[i/n],axis[i%n],0);
-    }
-    let w = queries::width(&c);
-    let ok = opaque::neighbors(&mut c,w,&code,allowance-attempts);
     let used = queries::size(&c)-before;
     let found = errors(&c,&code,before);
     if values.len() == 0 {

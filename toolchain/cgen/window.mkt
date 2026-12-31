@@ -1,0 +1,214 @@
+// Exhaustive checks of the mask window in cg_mask. The expected counts are
+// those of crates/makoto-cgen/src/boolean.rs, which enumerates in the same
+// way: every table of four inputs, every associative reduction, and every
+// read-once formula of up to six inputs.
+use cg_mask::Form;
+use cg_mask::Value;
+use cg_unit::Masks;
+use core_ids::BINOP_BITAND;
+use core_ids::BINOP_BITOR;
+use core_ids::BINOP_BITXOR;
+
+fn put(v: &mut Vec<u64>, x: u64) uses alloc {
+    let room = vec_try_reserve(&mut v,1);
+    if !room { assert false; return; }
+    vec_push(&mut v,x);
+}
+
+fn apply(op: u64, a: bool, b: bool) -> bool {
+    if op == BINOP_BITAND { return a && b; }
+    if op == BINOP_BITOR { return a || b; }
+    a != b
+}
+
+// One row of a replacement, on one bit for each input and apart from the
+// stripe constants.
+fn row(r: &Form, at: u64) -> bool {
+    let mut bits = [false;4];
+    for i in 0usize..4 { bits[i] = at & (1u64 << (i as u32)) != 0; }
+    if r.kind == cg_mask::ZERO { return false; }
+    if r.kind == cg_mask::ALL { return true; }
+    if r.kind == cg_mask::SAME { return bits[r.slot as usize]; }
+    if r.kind == cg_mask::NOT { return !bits[r.slot as usize]; }
+    if r.kind == cg_mask::SELECT {
+        if bits[r.steps[1] as usize] { return bits[r.steps[0] as usize]; }
+        return bits[r.steps[2] as usize];
+    }
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < r.steps.len() {
+        last = r.steps[i] as usize;
+        bits[last] = apply(r.steps[i+1],bits[last],bits[r.steps[i+2] as usize]);
+        i += 3;
+    }
+    bits[last] != r.invert
+}
+
+// The tables of four inputs with a replacement for a value of six
+// operations, or 0 when a row of a replacement is wrong.
+fn replacements(tune: u64) -> u64 uses alloc {
+    let mut m = Masks { ty: core_ids::INTTY_U32+1, inputs: vec_new(), values: vec_new(), list: 0, next: 0 };
+    for i in 0u64..4 {
+        put(&mut m.inputs,i);
+        put(&mut m.values,i);
+        put(&mut m.values,cg_mask::stripe(i));
+        put(&mut m.values,cg_mask::LEAF);
+    }
+    let mut hits = 0u64;
+    for table in 0u64..65536 {
+        let v = Value { bits: table*281479271743489, cost: cg_mask::cost(6,6,2,0) };
+        let r = cg_mask::cheaper(&m,tune,&v);
+        if r.kind == cg_mask::NOTHING { continue; }
+        hits += 1;
+        for at in 0u64..16 {
+            if row(&r,at) != (table & (1u64 << (at as u32)) != 0) { return 0; }
+        }
+    }
+    hits
+}
+
+fn word(op: u64, a: u64, b: u64) -> u64 {
+    if op == BINOP_BITAND { return a & b; }
+    if op == BINOP_BITOR { return a | b; }
+    a ^ b
+}
+
+// A chain of one operation becomes a tree of the least depth with the same
+// operations, unless its value is shared or a fourth register is needed.
+fn reductions() -> bool uses alloc {
+    let ops = [BINOP_BITAND,BINOP_BITOR,BINOP_BITXOR];
+    let sets = [63u64,45,61];
+    for o in 0usize..3 {
+        for s in 0usize..3 {
+            let mut bits = 0u64;
+            let mut n = 0u64;
+            for i in 0u64..6 {
+                if sets[s] & (1u64 << (i as u32)) == 0 { continue; }
+                bits = if n == 0 { cg_mask::stripe(i) } else { word(ops[o],bits,cg_mask::stripe(i)) };
+                n += 1;
+            }
+            let chain = cg_mask::factor(bits,sets[s]);
+            if chain.len() as u64 != 3*(n-1) { return false; }
+            let before = cg_mask::formula_cost(&chain);
+            let depth = if n > 4 { 3u64 } else { 2u64 };
+            for tune in 0usize..2 {
+                let target = if tune == 0 { cg_unit::ARM64 } else { cg_unit::METAL };
+                let tree = cg_mask::balanced(&chain,bits,sets[s],target);
+                if tree.len() == 0 || !cg_mask::is_table(&tree,bits) { return false; }
+                let after = cg_mask::formula_cost(&tree);
+                let count = cg_mask::ops_of(before);
+                if cg_mask::depth_of(after) != depth || cg_mask::ops_of(after) != count || cg_mask::registers_of(after) != 3 { return false; }
+                let shared = cg_mask::cost(count,cg_mask::depth_of(before),cg_mask::registers_of(before),1);
+                let pressed = cg_mask::cost(count,depth,4,0);
+                if cg_mask::improves(after,shared,target) || cg_mask::improves(pressed,before,target) { return false; }
+            }
+            // A portable release keeps the chain.
+            let same = cg_mask::balanced(&chain,bits,sets[s],cg_unit::PORTABLE);
+            if same.len() != 0 { return false; }
+        }
+    }
+    true
+}
+
+// Sort a list in place, bottom up, and return it without duplicates.
+fn distinct(v: &Vec<u64>) -> Vec<u64> uses alloc {
+    let n = v.len();
+    let mut a: Vec<u64> = vec_new();
+    let mut b: Vec<u64> = vec_new();
+    for i in 0usize..n { put(&mut a,v[i]); put(&mut b,0); }
+    let mut width = 1usize;
+    while width < n {
+        let mut from = 0usize;
+        while from < n {
+            let middle = if from+width < n { from+width } else { n };
+            let end = if from+2*width < n { from+2*width } else { n };
+            let mut i = from;
+            let mut j = middle;
+            for k in from..end {
+                let left = if i == middle { false } else { if j == end { true } else { a[i] <= a[j] } };
+                if left { b[k] = a[i]; i += 1; } else { b[k] = a[j]; j += 1; }
+            }
+            from = end;
+        }
+        for i in 0usize..n { a[i] = b[i]; }
+        width = width*2;
+    }
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..n { if i == 0 || a[i] != a[i-1] { put(&mut out,a[i]); } }
+    out
+}
+
+fn ones(x: u64) -> u64 {
+    let mut n = 0u64;
+    for i in 0u64..6 { if x & (1u64 << (i as u32)) != 0 { n += 1; } }
+    n
+}
+
+// The tables of each set of inputs, made from every split into two smaller
+// sets and every pair of their tables. The factoring must find each one.
+// Returns how many tables the full set has, or 0.
+fn formulas() -> u64 uses alloc {
+    let expected = [0u64,1,3,21,243,3933,81819];
+    let mut tables: Vec<u64> = vec_new();
+    let mut starts: Vec<u64> = vec_new();
+    put(&mut starts,0);
+    put(&mut starts,0);
+    for mask in 1u64..64 {
+        let mut all: Vec<u64> = vec_new();
+        if ones(mask) == 1 {
+            for i in 0u64..6 { if mask == 1u64 << (i as u32) { put(&mut all,cg_mask::stripe(i)); } }
+        }
+        for left in 1u64..mask {
+            let right = mask ^ left;
+            if left > right || left & right != 0 { continue; }
+            let a = left as usize;
+            let b = right as usize;
+            let mut i = starts[a] as usize;
+            while i < starts[a+1] as usize {
+                let mut j = starts[b] as usize;
+                while j < starts[b+1] as usize {
+                    let x = tables[i];
+                    let y = tables[j];
+                    put(&mut all,x & y);
+                    put(&mut all,x | y);
+                    put(&mut all,x ^ y);
+                    j += 1;
+                }
+                i += 1;
+            }
+        }
+        let found = distinct(&all);
+        let n = ones(mask);
+        if found.len() as u64 != expected[n as usize] { return 0; }
+        for i in 0usize..found.len() {
+            if n > 1 {
+                let plan = cg_mask::factor(found[i],mask);
+                if plan.len() as u64 != 3*(n-1) { return 0; }
+            }
+            put(&mut tables,found[i]);
+        }
+        let count = tables.len() as u64;
+        put(&mut starts,count);
+    }
+    starts[64]-starts[63]
+}
+
+fn main() -> u8 uses alloc, io {
+    let portable = replacements(cg_unit::PORTABLE);
+    let arm = replacements(cg_unit::ARM64);
+    let metal = replacements(cg_unit::METAL);
+    print_str("replacements ");
+    print_uint(portable);
+    print_str(" ");
+    print_uint(arm);
+    print_str(" ");
+    print_uint(metal);
+    println();
+    let reduced = reductions();
+    if reduced { print_str("reductions right\n"); } else { print_str("reductions wrong\n"); }
+    let all = formulas();
+    print_str("formulas ");
+    print_uint(all);
+    println();
+    0
+}

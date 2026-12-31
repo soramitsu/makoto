@@ -1,0 +1,273 @@
+// What each test and example has to show natively, as the driver reads it.
+//
+//   {"cases":[CASE...],"files":[PATH...],"schema":"makoto.harness.cases.v0"}
+//
+// in the order in which the interpreter ran them. A span names its file by
+// the position in "files", which are those of the program. Every CASE has "end",
+// "kind" (test or example), "name" and "span". The rest depends on "end":
+//   return   "status" 0, and the bytes of both streams as "stderr" and
+//            "stdout" in hexadecimal digits
+//   fault    the same, with the identity of the fault as "fault" and its
+//            status. The fault record follows the bytes of "stderr".
+//   open     the interpreter stopped on a limit, so that nothing can agree.
+//            "why" says so. The case still has a harness in the suite.
+//   skipped  the case has no harness, for the reason "why"
+// The cases other than the skipped ones have the harnesses of the suite in
+// order. Keys are sorted and there is no space, as in canonical JSON.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use core_types::append;
+use core_types::put;
+use core_types::put_name;
+use core_types::put_number;
+use int_heap::Heap;
+use int_heap::V;
+use int_state::Exec;
+use th_build::Gen;
+use core_ids::EXAMPLEARG_BEFORE;
+use core_ids::EXAMPLE_ARGS;
+use core_ids::EXAMPLE_CALLEE;
+use core_ids::EXAMPLE_NAME;
+use core_ids::EXAMPLE_SPAN;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_SPAN;
+use core_ids::FUNC_TEST;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAM_MODE;
+use core_ids::PROGRAM_EXAMPLES;
+use core_ids::PROGRAM_FILES;
+use core_ids::PROGRAM_FNS;
+use core_ids::SPAN_FILE;
+use core_ids::SPAN_HI;
+use core_ids::SPAN_LO;
+
+pub struct Cases {
+    pub json: Vec<u8>,
+    // The harness functions, without the skipped cases.
+    pub built: Vec<u64>,
+    pub total: u64,
+    pub skipped: u64,
+    // The interpreter gave no verdict on a case, or broke down.
+    pub incomplete: bool,
+    pub broken: bool,
+    pub message: Vec<u8>,
+}
+
+fn put_string(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    let s = match std::json_string::encode(&text) { Some(s) => s, None => { assert false; return; }, };
+    put(&mut out,&s);
+}
+
+fn put_end(c: &mut Cases, end: &[u8], fault: &[u8]) uses alloc {
+    if c.total > 0 { put(&mut c.json,b","); }
+    c.total += 1;
+    put(&mut c.json,b"{\"end\":");
+    put_string(&mut c.json,&end);
+    if fault.len() > 0 { put(&mut c.json,b",\"fault\":"); put_string(&mut c.json,&fault); }
+}
+
+fn put_case(c: &mut Cases, p: &Image, of_example: bool, name: u64, span: u64) uses alloc {
+    if of_example { put(&mut c.json,b",\"kind\":\"example\",\"name\":"); } else { put(&mut c.json,b",\"kind\":\"test\",\"name\":"); }
+    let mut text: Vec<u8> = vec_new();
+    put_name(&p,name,&mut text);
+    put_string(&mut c.json,&text);
+    put(&mut c.json,b",\"span\":{\"file\":");
+    put_number(get(&p,span,SPAN_FILE),&mut c.json);
+    put(&mut c.json,b",\"hi\":");
+    put_number(get(&p,span,SPAN_HI),&mut c.json);
+    put(&mut c.json,b",\"lo\":");
+    put_number(get(&p,span,SPAN_LO),&mut c.json);
+    put(&mut c.json,b"}");
+}
+
+fn put_streams(c: &mut Cases, status: u64, err: &[u8], out: &[u8]) uses alloc {
+    put(&mut c.json,b",\"status\":");
+    put_number(status,&mut c.json);
+    put(&mut c.json,b",\"stderr\":\"");
+    th_text::put_hex(&err,&mut c.json);
+    put(&mut c.json,b"\",\"stdout\":\"");
+    th_text::put_hex(&out,&mut c.json);
+    put(&mut c.json,b"\"}");
+}
+
+fn put_why(c: &mut Cases, why: &[u8]) uses alloc {
+    put(&mut c.json,b",\"why\":");
+    put_string(&mut c.json,&why);
+    put(&mut c.json,b"}");
+}
+
+fn skip(c: &mut Cases, p: &Image, of_example: bool, name: u64, span: u64, why: &[u8]) uses alloc {
+    put_end(&mut c,b"skipped",b"");
+    put_case(&mut c,&p,of_example,name,span);
+    put_why(&mut c,&why);
+    c.skipped += 1;
+}
+
+// The output that a harness has to print after a return: that of the
+// program, then the result and the &mut referents.
+pub fn expected(h: &mut Heap, before: &[u8], outputs: &[u64]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,&before);
+    put(&mut out,&th_text::MARKER);
+    put(&mut out,b" result=");
+    th_text::render(&mut h,V { t: outputs[0], d: outputs[1] },&mut out);
+    let mut k = 1usize;
+    while 2*k < outputs.len() {
+        th_suite::put_ref(k-1,&mut out);
+        let v = V { t: outputs[2*k], d: outputs[2*k+1] };
+        if v.t == 0 { put(&mut out,b"?"); } else { th_text::render(&mut h,v,&mut out); }
+        k += 1;
+    }
+    out
+}
+
+// Record what the interpreter saw in the case it has just run.
+fn witness(c: &mut Cases, x: &mut Exec, p: &Image, of_example: bool, name: u64, span: u64, outputs: &[u64]) uses alloc {
+    if x.stop == int_state::RUNNING {
+        let want = expected(&mut x.h,&x.out,&outputs);
+        put_end(&mut c,b"return",b"");
+        put_case(&mut c,&p,of_example,name,span);
+        put_streams(&mut c,0,&x.err,&want);
+        return;
+    }
+    if x.stop == int_state::FAULTED {
+        let mut id: Vec<u8> = vec_new();
+        int_run::put_fault(&x,&p,&mut id);
+        put_end(&mut c,b"fault",&id);
+        put_case(&mut c,&p,of_example,name,span);
+        put_streams(&mut c,x.stop_class,&x.err,&x.out);
+        return;
+    }
+    let mut why: Vec<u8> = vec_new();
+    put(&mut why,b"the interpreter stopped on a resource limit (");
+    int_run::put_limit(&x,&mut why);
+    put(&mut why,b"); nothing to compare");
+    put_end(&mut c,b"open",b"");
+    put_case(&mut c,&p,of_example,name,span);
+    put_why(&mut c,&why);
+}
+
+// Whether the run counts. A run without a verdict or an error of the
+// interpreter ends the whole comparison.
+fn counts(c: &mut Cases, x: &Exec, p: &Image, kind: &[u8], name: u64) -> bool uses alloc {
+    let broken = int_show::is_broken(&x);
+    if !broken && !int_show::is_inconclusive(&x) { return true; }
+    put(&mut c.message,&kind);
+    put(&mut c.message,b" ");
+    put_name(&p,name,&mut c.message);
+    put(&mut c.message,b": ");
+    if broken { c.broken = true; int_show::put_internal(&x,&mut c.message); return false; }
+    c.incomplete = true;
+    put(&mut c.message,b"the interpreter reached no verdict");
+    if x.stop == int_state::INCONCLUSIVE { put(&mut c.message,b" ("); put(&mut c.message,&x.stop_text); put(&mut c.message,b")"); }
+    false
+}
+
+fn run_test(c: &mut Cases, x: &mut Exec, p: &mut Image, g: &mut Gen, i: usize) uses alloc, io {
+    let f = g.fns[i];
+    let name = get(&p,f,FUNC_NAME);
+    let span = get(&p,f,FUNC_SPAN);
+    int_state::reset(&mut x);
+    let frame = int_state::new_frame(&mut x,&p,i as u64);
+    let returned = int_run::call(&mut x,&p,frame,false);
+    if !counts(&mut c,&x,&p,b"test",name) { return; }
+    th_build::begin(&mut g);
+    let made = th_suite::test_case(&mut g,&mut p,&x.h,i as u64);
+    match made {
+        None => { th_build::abandon(&mut g); skip(&mut c,&p,false,name,span,&g.problem); return; },
+        Some(h) => { append(&mut c.built,h); },
+    }
+    th_build::keep(&mut g);
+    let outputs = [x.returned.t,x.returned.d];
+    witness(&mut c,&mut x,&p,false,name,span,&outputs);
+}
+
+// Note the result and the final referents of the example that has just run.
+pub fn outputs_of(g: &mut Gen, x: &Exec, p: &Image, ex: u64) uses alloc {
+    g.observed = true;
+    if x.stop != int_state::RUNNING { return; }
+    append(&mut g.outputs,x.returned.t);
+    append(&mut g.outputs,x.returned.d);
+    let params = get(&p,g.fns[get(&p,ex,EXAMPLE_CALLEE) as usize],FUNC_PARAMS);
+    for k in 0usize..len(&p,params) {
+        if get(&p,item(&p,params,k),PARAM_MODE) != PARAMMODE_REFMUT { continue; }
+        let v = int_run::referent(&x,&p,k);
+        append(&mut g.outputs,v.t);
+        append(&mut g.outputs,v.d);
+    }
+}
+
+// The entry values once more, for the caller to release. Their evaluation
+// has no effect and gave values before, as the example ran.
+pub fn inputs_of(x: &mut Exec, p: &Image, ex: u64, inputs: &mut Vec<u64>) uses alloc {
+    let args = get(&p,ex,EXAMPLE_ARGS);
+    int_eval::state(&mut x.e,0,0,int_eval::NO_STATE,0);
+    for k in 0usize..len(&p,args) {
+        int_eval::fresh(&mut x.e,false);
+        let v = int_eval::evaluate(&mut x.e,&mut x.h,&p,get(&p,item(&p,args,k),EXAMPLEARG_BEFORE));
+        append(&mut inputs,v.t);
+        append(&mut inputs,v.d);
+    }
+}
+
+fn run_example(c: &mut Cases, x: &mut Exec, p: &mut Image, g: &mut Gen, ex: u64, i: usize) uses alloc, io {
+    let name = get(&p,ex,EXAMPLE_NAME);
+    let span = get(&p,ex,EXAMPLE_SPAN);
+    int_state::reset(&mut x);
+    let e = int_run::run_example(&mut x,&p,i);
+    if !e.ran {
+        if int_show::is_broken(&x) { let gone = counts(&mut c,&x,&p,b"example",name); return; }
+        skip(&mut c,&p,true,name,span,b"the interpreter did not run it (its arguments are not executable values)");
+        int_run::release_example(&mut x,&e);
+        return;
+    }
+    if !counts(&mut c,&x,&p,b"example",name) { return; }
+    th_build::begin(&mut g);
+    outputs_of(&mut g,&x,&p,ex);
+    let mut inputs: Vec<u64> = vec_new();
+    inputs_of(&mut x,&p,ex,&mut inputs);
+    let made = th_suite::example_case(&mut g,&mut p,&mut x.h,ex,&inputs);
+    match made {
+        None => { th_build::abandon(&mut g); skip(&mut c,&p,true,name,span,&g.problem); },
+        Some(h) => {
+            append(&mut c.built,h);
+            th_build::keep(&mut g);
+            witness(&mut c,&mut x,&p,true,name,span,&g.outputs);
+        },
+    }
+    let mut k = 0usize;
+    while k < inputs.len() { int_heap::release(&mut x.h,V { t: inputs[k], d: inputs[k+1] }); k += 2; }
+    int_run::release_example(&mut x,&e);
+}
+
+// Run every test and then every example, and build their harnesses. Stops at
+// the first run without a verdict.
+pub fn all(x: &mut Exec, p: &mut Image, g: &mut Gen) -> Cases uses alloc, io {
+    let mut c = Cases { json: vec_new(), built: vec_new(), total: 0, skipped: 0, incomplete: false, broken: false, message: vec_new() };
+    put(&mut c.json,b"{\"cases\":[");
+    let n = len(&p,get(&p,p.root,PROGRAM_FNS));
+    for i in 0usize..n {
+        if get(&p,g.fns[i],FUNC_TEST) == 0 { continue; }
+        run_test(&mut c,&mut x,&mut p,&mut g,i);
+        if c.broken || c.incomplete { return c; }
+    }
+    let list = get(&p,p.root,PROGRAM_EXAMPLES);
+    for i in 0usize..len(&p,list) {
+        let ex = item(&p,list,i);
+        run_example(&mut c,&mut x,&mut p,&mut g,ex,i);
+        if c.broken || c.incomplete { return c; }
+    }
+    put(&mut c.json,b"],\"files\":[");
+    let files = get(&p,p.root,PROGRAM_FILES);
+    for i in 0usize..len(&p,files) {
+        if i > 0 { put(&mut c.json,b","); }
+        let mut path: Vec<u8> = vec_new();
+        core_types::put_text(&p,item(&p,files,i),&mut path);
+        put_string(&mut c.json,&path);
+    }
+    put(&mut c.json,b"],\"schema\":\"makoto.harness.cases.v0\"}");
+    c
+}

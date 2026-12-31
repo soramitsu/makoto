@@ -1,0 +1,116 @@
+// Exercise guarded readout emission directly on the original observations.
+// Labels below are calculated from the raw argument, independently of the
+// feature matrix that the search sees.
+use readout::fit;
+
+fn has(text: &[u8], part: &[u8]) -> bool {
+    std::bytes::find(&text,&part,0) < text.len()
+}
+
+fn sequence() -> Option<()> uses alloc {
+    let k = element::kind(b"u8")?;
+    let t = inputs::generated(k,false,32,true)?;
+    let mut y = [0u64;32];
+    let mut start = 0usize;
+    for i in 0usize..32 {
+        for j in start..t.ends[i] { y[i] += 3*(t.values[j] as u64) + 2; }
+        start = t.ends[i];
+    }
+    let a = fit(&t,&y,k,b"u32",false,b"data",b"learn",b"energy",b"auto",0)?;
+    assert has(&a.body,b"if data.len() > 4096 { return energy(&data); }");
+    assert has(&a.body,b"learnt as u32");
+    assert has(&a.model,b"\"active_features\":[\"length\",\"sum\"]");
+    assert has(&a.model,b"\"encoder\":\"sequence\"");
+    Some(())
+}
+
+#[test]
+fn automatic_energy_keeps_the_length_guard_and_uses_only_length_and_sum() uses alloc {
+    assert sequence() == Some(());
+}
+
+fn vector() -> Option<()> uses alloc {
+    let k = element::kind(b"i8")?;
+    let t = inputs::generated(k,false,64,true)?;
+    let mut y = [0u64;64];
+    let mut start = 0usize;
+    for i in 0usize..64 {
+        let end = t.ends[i];
+        if end > start { y[i] = (t.values[end-1] - t.values[start]) as% u64; }
+        start = end;
+    }
+    let a = fit(&t,&y,k,b"i16",false,b"readings",b"p",b"drift",b"affine",0)?;
+    assert has(&a.body,b"return drift(&readings);");
+    assert !has(&a.body,b"while ");
+    assert has(&a.model,b"\"active_features\":[\"first\",\"last\"]");
+    Some(())
+}
+
+#[test]
+fn signed_vector_endpoints_need_no_loop() uses alloc {
+    assert vector() == Some(());
+}
+
+fn graph() -> Option<()> uses alloc {
+    let k = element::kind(b"u8")?;
+    let t = inputs::generated(k,true,32,true)?;
+    let mut y = [0u64;32];
+    let mut base = 0usize;
+    let mut start = 0usize;
+    for i in 0usize..32 {
+        let root = t.roots[i];
+        y[i] = 2*(t.values[base+root] as u64);
+        for e in start..t.edge_ends[i] {
+            if t.src[e] == root { y[i] += 1; }
+            if t.dst[e] == root { y[i] += t.values[base+t.src[e]] as u64; }
+        }
+        start = t.edge_ends[i];
+        base = t.ends[i];
+    }
+    let a = fit(&t,&y,k,b"u32",true,b"nodes src dst r",b"p",b"influence",b"affine",0)?;
+    assert has(&a.body,b"return influence(&nodes, &src, &dst, r);");
+    assert has(&a.model,b"\"encoder\":\"graph\"");
+    assert has(&a.model,b"\"architecture\":\"affine\"");
+    assert has(&a.model,b"\"active_features\":[\"root_value\",\"out_degree\",\"in_sum\"]");
+    let bad = fit(&t,&y,k,b"u32",true,b"nodes src dst r",b"p",b"influence",b"fold",0);
+    match bad { Some(_) => { return None; }, None => {}, }
+    Some(())
+}
+
+#[test]
+fn directed_graph_uses_root_outgoing_count_and_incoming_sum() uses alloc {
+    assert graph() == Some(());
+}
+
+fn checked() -> Option<()> uses alloc {
+    let k = element::kind(b"u8")?;
+    let t = inputs::load(k,false,b"[[],[1,0],[0,1],[1,0,1,0],[1,1,0,0],[255,0,2,1],[1]]",true)?;
+    let y = [0u64,1,0,2,1,2,0];
+    let a = fit(&t,&y,k,b"u32",false,b"xs",b"learn",b"drops",b"fold",0)?;
+    assert has(&a.body,b"learnprev > learnv");
+    assert has(&a.body,b"\n    while learni < xs.len()\n        invariant learni <= xs.len()");
+    assert has(&a.body,b"\n    {\n        let learnv = ");
+    assert has(&a.body,b"\n    }\n    let learnt = ");
+    assert has(&a.model,b"\"architecture\":\"fold\",\"family\":\"affine\"");
+    assert has(&a.model,b"\"active_features\":[\"drops\"]");
+    let unsupported = fit(&t,&y,k,b"u32",false,b"xs",b"learn",b"drops",b"invalid",0);
+    match unsupported { Some(_) => { return None; }, None => {}, }
+    let collision = fit(&t,&y,k,b"u32",false,b"learni",b"learn",b"drops",b"fold",0);
+    match collision { Some(_) => { return None; }, None => {}, }
+    let output = fit(&t,&y,k,b"u32;",false,b"xs",b"learn",b"drops",b"fold",0);
+    match output { Some(_) => { return None; }, None => {}, }
+    let bad_length = fit(&t,&y[0..6],k,b"u32",false,b"xs",b"learn",b"drops",b"fold",0);
+    match bad_length { Some(_) => { return None; }, None => {}, }
+    // Identical inputs with conflicting labels must be refused even if
+    // the caller passed a nonzero error budget for a Boolean.
+    let repeated = inputs::load(k,false,b"[[1],[1]]",true)?;
+    let conflict = [0u64,1];
+    let flag = fit(&repeated,&conflict,k,b"bool",false,b"xs",b"p",b"truth",b"fold",1);
+    match flag { Some(_) => { return None; }, None => {}, }
+    Some(())
+}
+
+#[test]
+fn ordered_fit_preserves_feature_identity_and_rejects_bad_bindings_or_labels() uses alloc {
+    assert checked() == Some(());
+}

@@ -1,0 +1,82 @@
+// C from the back end for a program, in each of the forms that the search
+// compares: a program, its library and the header of that library.
+use image::Image;
+use core_types::put;
+
+pub struct Back {
+    known: Vec<u64>,
+    // The modules whose public functions the library has.
+    pub modules: Vec<u64>,
+    // Why the program is not well formed, or nothing.
+    invalid: Vec<u8>,
+}
+
+pub fn back(p: &mut Image) -> Option<Back> uses alloc {
+    let s = image::schema()?;
+    let mut checks = val_types::start(&p);
+    val_items::validate(&p,&mut checks,val_items::PLAIN);
+    let mut invalid: Vec<u8> = vec_new();
+    if !val_diag::clean(&checks) { let text = val_diag::render(&p,&checks); put(&mut invalid,&text); }
+    let known = cg_known::recognize(&mut p,&s);
+    let modules = so_program::public_modules(&p);
+    Some(Back { known: known, modules: modules, invalid: invalid })
+}
+
+// The diagnostic of the back end.
+fn reason(p: &Image, u: &cg_unit::Unit, why: &mut Vec<u8>) uses alloc {
+    put(&mut why,b"error[C0");
+    cg_text::put_num(&mut why,u.code_number);
+    put(&mut why,b"]: ");
+    cg_text::puts(&mut why,&u.t,u.message);
+    if u.span != 0 {
+        put(&mut why,b" at ");
+        let known = cg_expr::location(&p,u.span,&mut why);
+        if !known { put(&mut why,b"an unknown file"); }
+    }
+}
+
+fn unit(p: &Image, b: &Back, release: bool, library: bool, tune: u64) -> cg_unit::Unit uses alloc {
+    let mut u = cg_unit::unit(&p,release,library);
+    u.tune = tune;
+    for i in 0usize..b.known.len() { cg_unit::push(&mut u.known,b.known[i]); }
+    u
+}
+
+fn accepted(b: &Back, why: &mut Vec<u8>) -> bool uses alloc {
+    put(&mut why,&b.invalid);
+    b.invalid.len() == 0
+}
+
+// Each of these is false when the program is refused. `why` then has the
+// diagnostic.
+pub fn program(p: &Image, b: &Back, release: bool, tune: u64, out: &mut Vec<u8>, why: &mut Vec<u8>) -> bool uses alloc {
+    if !accepted(&b,&mut why) { return false; }
+    let runtime = cg_program::Runtime { workers: 0, stack: 256, handles: 65536 };
+    let mut u = unit(&p,&b,release,false,tune);
+    let done = cg_program::translate(&p,&mut u,&runtime,&mut out);
+    if !done { reason(&p,&u,&mut why); }
+    done
+}
+
+// The header, and whether it mentions big integers.
+fn interface(p: &Image, b: &Back, out: &mut Vec<u8>, why: &mut Vec<u8>) -> Option<bool> uses alloc {
+    if !accepted(&b,&mut why) { return None; }
+    let mut h = cg_unit::unit(&p,false,true);
+    match cg_abi::header(&p,&mut h,&b.modules,&mut out) {
+        Some(big) => Some(big),
+        None => { reason(&p,&h,&mut why); None },
+    }
+}
+
+pub fn header(p: &Image, b: &Back, out: &mut Vec<u8>, why: &mut Vec<u8>) -> bool uses alloc {
+    match interface(&p,&b,&mut out,&mut why) { Some(_) => true, None => false, }
+}
+
+pub fn library(p: &Image, b: &Back, out: &mut Vec<u8>, why: &mut Vec<u8>) -> bool uses alloc {
+    let mut unused: Vec<u8> = vec_new();
+    let big = match interface(&p,&b,&mut unused,&mut why) { Some(big) => big, None => { return false; }, };
+    let mut u = unit(&p,&b,true,true,cg_unit::PORTABLE);
+    let done = cg_program::library(&p,&mut u,&b.modules,big,&mut out);
+    if !done { reason(&p,&u,&mut why); }
+    done
+}

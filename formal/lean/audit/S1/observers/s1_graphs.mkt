@@ -1,0 +1,482 @@
+// All four graph checks and the linear and Copy types of the production
+// validator against the rows of the Lean probes. The edited copies exercise
+// both type questions without asking whether the changed declarations still
+// define valid programs. For functions and lemmas the comparison keeps one
+// source body and adds a single return edge. The diagnostic E0910 is the
+// observable. Other diagnostics on incomplete programs are expected.
+// Unchanged inputs must pass every validation check.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::set;
+use image::tag;
+use core_ids::CALLEE_FN;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_RET;
+use core_ids::FUNC_SIZE;
+use core_ids::GHOSTCALL_LEMMA;
+use core_ids::GHOSTCALL_SIZE;
+use core_ids::GHOSTKIND_LEMMACALL;
+use core_ids::GHOSTSTMT_KIND;
+use core_ids::GHOSTSTMT_SIZE;
+use core_ids::GHOSTSTMT_SPAN;
+use core_ids::LEMMA_BODY;
+use core_ids::LEMMA_SIZE;
+use core_ids::LOCALDECL_TY;
+use core_ids::PROGRAM_FNS;
+use core_ids::PROGRAM_LEMMAS;
+use core_ids::PROGRAM_PACKAGE;
+use core_ids::PROGRAM_SPEC_FNS;
+use core_ids::PROGRAM_TYPES;
+use core_ids::REFINEDEF_BASE;
+use core_ids::REFINEDEF_PRED;
+use core_ids::SPAN_FILE;
+use core_ids::SPAN_SIZE;
+use core_ids::SPECFN_DECREASES;
+use core_ids::SPECFN_RECURSIVE;
+use core_ids::SPECKIND_COERCE;
+use core_ids::SPECKIND_SELFVALUE;
+use core_ids::SPEC_KIND;
+use core_ids::SPEC_SIZE;
+use core_ids::SPEC_SPAN;
+use core_ids::SPEC_TY;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTCALL_SIZE;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMT_KIND;
+use core_ids::STMT_SIZE;
+use core_ids::STMT_SPAN;
+use core_ids::STRUCTDEF_COPY;
+use core_ids::STRUCTDEF_LINEAR;
+use core_ids::TYPEDEF_REFINE;
+use core_ids::TYPEDEF_STRUCT;
+use core_ids::TY_REFINED;
+use s1_rows::contents;
+use s1_rows::failed;
+use s1_rows::put;
+use s1_rows::put_number;
+use s1_rows::put_text;
+use val_diag::Check;
+use val_types::Graph;
+
+// ---- The rows of the Lean probes ---------------------------------------------
+
+// Each line is a family, a package, a number and its targets in descending
+// order, with single spaces.
+pub struct Rows { text: Vec<u8>, starts: Vec<usize>, used: Vec<u8> }
+
+// The end of the first three words of line i.
+fn head_end(r: &Rows, i: usize) -> usize {
+    let mut at = r.starts[i];
+    let mut spaces = 0usize;
+    while at < r.text.len() && r.text[at] != 10 {
+        if r.text[at] == 32 { spaces += 1; if spaces == 3 { return at; } }
+        at += 1;
+    }
+    at
+}
+fn find(r: &Rows, key: &[u8]) -> usize {
+    for i in 0usize..r.used.len() {
+        let from = r.starts[i];
+        let to = head_end(&r,i);
+        if s1_rows::same_text(&r.text[from..to],&key) { return i; }
+    }
+    r.used.len()
+}
+pub fn rows(text: &[u8]) -> Option<Rows> uses alloc,io {
+    let starts = s1_rows::lines(&text);
+    let mut r = Rows { text: vec_new(), starts: starts, used: vec_new() };
+    put(&mut r.text,&text);
+    for i in 0usize..r.starts.len()-1 { put(&mut r.used,b"\x00"); }
+    for i in 0usize..r.used.len() {
+        let from = r.starts[i];
+        let to = head_end(&r,i);
+        if find(&r,&r.text[from..to]) != i { failed(b"duplicate row"); return None; }
+    }
+    Some(r)
+}
+fn targets(r: &Rows, i: usize, out: &mut Vec<u64>) -> bool uses alloc {
+    let mut at = head_end(&r,i);
+    while at < r.text.len() && r.text[at] == 32 {
+        at += 1;
+        let from = at;
+        let mut n = 0u64;
+        while at < r.text.len() && r.text[at] >= 48 && r.text[at] <= 57 && at-from < 18 { n = n*10+((r.text[at]-48) as u64); at += 1; }
+        if at == from { return false; }
+        core_types::append(&mut out,n);
+    }
+    if at < r.text.len() { return r.text[at] == 10; }
+    true
+}
+fn has(list: &[u64], n: u64) -> bool { for i in 0usize..list.len() { if list[i] == n { return true; } } false }
+fn missing(from: &[u64], list: &[u64]) -> Option<u64> { for i in 0usize..from.len() { if !has(&list,from[i]) { return Some(from[i]); } } None }
+
+// Compare one row and strike it out. MISMATCH after a message that names the
+// first target that only one side has.
+pub const SAME: u64 = 0;
+pub const BROKEN: u64 = 1;
+pub const MISMATCH: u64 = 2;
+
+fn compare(r: &mut Rows, family: &[u8], p: &Image, i: usize, actual: &[u64]) -> u64 uses alloc,io {
+    let mut key: Vec<u8> = vec_new();
+    put(&mut key,&family);
+    put(&mut key,b" ");
+    put_text(&mut key,&p,get(&p,p.root,PROGRAM_PACKAGE));
+    put(&mut key,b" ");
+    put_number(&mut key,i as u64);
+    let at = find(&r,&key);
+    if at == r.used.len() { failed(b"missing declaration row"); return BROKEN; }
+    if r.used[at] == 1 { failed(b"missing declaration row"); return BROKEN; }
+    r.used[at] = 1;
+    let mut expected: Vec<u64> = vec_new();
+    if !targets(&r,at,&mut expected) { failed(b"malformed declaration row"); return BROKEN; }
+    let mut equal = expected.len() == actual.len();
+    for j in 0usize..actual.len() { if equal { if expected[j] != actual[j] { equal = false; } } }
+    if equal { return SAME; }
+    let mut target: Option<u64> = missing(&actual,&expected);
+    match target { Some(_) => {}, None => { target = missing(&expected,&actual); }, }
+    match target {
+        Some(j) => {
+            let mut words: Vec<u8> = vec_new();
+            put(&mut words,&family);
+            put(&mut words,b" row mismatch ");
+            put_text(&mut words,&p,get(&p,p.root,PROGRAM_PACKAGE));
+            put(&mut words,b" ");
+            put_number(&mut words,i as u64);
+            put(&mut words,b" ");
+            put_number(&mut words,j);
+            failed(&words);
+            MISMATCH
+        },
+        None => { failed(b"row contains a duplicate or is out of order"); BROKEN },
+    }
+}
+
+// ---- Questions about a program -----------------------------------------------
+
+fn holds(text: &[u8], from: usize, to: usize, part: &[u8]) -> bool {
+    let mut at = from;
+    while at+part.len() <= to { if s1_rows::same_text(&text[at..at+part.len()],&part) { return true; } at += 1; }
+    false
+}
+// Whether the validator reports this kind of cycle.
+fn diagnosed(p: &Image, part: &[u8]) -> bool uses alloc {
+    let mut v = val_types::start(&p);
+    val_items::validate(&p,&mut v,val_items::PLAIN);
+    let mut at = 0usize;
+    while at < v.diags.len() {
+        if v.diags[at] == 910 && holds(&v.text,v.diags[at+2] as usize,v.diags[at+3] as usize,&part) { return true; }
+        at += 5;
+    }
+    false
+}
+// A new block of `size` cells, all zero.
+fn fresh(p: &mut Image, size: usize) -> Option<u64> uses alloc { let at = image::block(&mut p,size)?; Some(at as u64) }
+fn one(p: &mut Image, x: u64) -> Option<u64> uses alloc { let list = [x]; image::list(&mut p,&list) }
+fn choice(p: &mut Image, k: u64, x: u64) -> Option<u64> uses alloc { let two = [k, x]; image::node(&mut p,&two) }
+fn no_span(p: &mut Image) -> Option<u64> uses alloc {
+    let at = fresh(&mut p,SPAN_SIZE)?;
+    set(&mut p,at,SPAN_FILE,4294967295);
+    Some(at)
+}
+// The body `target();`, as an optional list of statements.
+fn call_body(p: &mut Image, target: u64) -> Option<u64> uses alloc {
+    let callee = choice(&mut p,CALLEE_FN,target)?;
+    let d = fresh(&mut p,STMTCALL_SIZE)?;
+    set(&mut p,d,STMTCALL_CALLEE,callee);
+    let kind = choice(&mut p,STMTKIND_CALL,d)?;
+    let span = no_span(&mut p)?;
+    let s = fresh(&mut p,STMT_SIZE)?;
+    set(&mut p,s,STMT_KIND,kind);
+    set(&mut p,s,STMT_SPAN,span);
+    let list = one(&mut p,s)?;
+    Some(list+1)
+}
+fn lemma_body(p: &mut Image, target: u64) -> Option<u64> uses alloc {
+    let d = fresh(&mut p,GHOSTCALL_SIZE)?;
+    set(&mut p,d,GHOSTCALL_LEMMA,target);
+    let kind = choice(&mut p,GHOSTKIND_LEMMACALL,d)?;
+    let span = no_span(&mut p)?;
+    let s = fresh(&mut p,GHOSTSTMT_SIZE)?;
+    set(&mut p,s,GHOSTSTMT_KIND,kind);
+    set(&mut p,s,GHOSTSTMT_SPAN,span);
+    let list = one(&mut p,s)?;
+    Some(list+1)
+}
+fn push(v: &mut Vec<u64>, x: u64) uses alloc { core_types::append(&mut v,x); }
+
+pub struct Totals {
+    pub positions: u64, pub linear: u64, pub marked: u64, pub copies: u64, pub flipped: u64,
+    pub functions: u64, pub pairs: u64, pub edges: u64, pub lemmas: u64, pub lemma_pairs: u64,
+    pub specs: u64, pub types: u64, pub measures: u64, pub coercions: u64,
+}
+pub fn totals() -> Totals {
+    Totals {
+        positions: 0, linear: 0, marked: 0, copies: 0, flipped: 0, functions: 0, pairs: 0, edges: 0,
+        lemmas: 0, lemma_pairs: 0, specs: 0, types: 0, measures: 0, coercions: 0,
+    }
+}
+
+// ---- Calls -------------------------------------------------------------------
+
+// Give every item of a list the body that `bodies` has for it, or none.
+fn restore(p: &mut Image, list: u64, field: usize, bodies: &[u64], whole: bool) {
+    for i in 0usize..bodies.len() { let f = item(&p,list,i); set(&mut p,f,field,if whole { bodies[i] } else { 0 }); }
+}
+
+// Move the body of each item to a fresh slot, so that an original self call
+// shows as a cycle of two items too, and let each other item call that slot.
+// The items that then lie on a cycle are those that the body reaches.
+fn reaches(r: &mut Rows, p: &mut Image, proofs: bool, t: &mut Totals) -> u64 uses alloc,io {
+    let field = if proofs { PROGRAM_LEMMAS } else { PROGRAM_FNS };
+    let body = if proofs { LEMMA_BODY } else { FUNC_BODY };
+    let size = if proofs { LEMMA_SIZE } else { FUNC_SIZE };
+    let words = if proofs { b"lemma call cycle through more than one item: " } else { b"function call cycle through more than one item: " };
+    let family = if proofs { b"lemma" } else { b"function" };
+    let list = get(&p,p.root,field);
+    let n = len(&p,list);
+    let mut bodies: Vec<u64> = vec_new();
+    let mut more: Vec<u64> = vec_new();
+    for i in 0usize..n { push(&mut bodies,get(&p,item(&p,list,i),body)); push(&mut more,item(&p,list,i)); }
+    push(&mut more,0);
+    let longer = match image::list(&mut p,&more) { Some(at) => at, None => { return BROKEN; }, };
+    let back = match edge(&mut p,proofs,n as u64) { Some(at) => at, None => { return BROKEN; }, };
+    restore(&mut p,list,body,&bodies,false);
+    for i in 0usize..n {
+        let copy = match fresh(&mut p,size) { Some(at) => at, None => { return BROKEN; }, };
+        for c in 0usize..size { let x = get(&p,item(&p,list,i),c); set(&mut p,copy,c,x); }
+        set(&mut p,copy,body,bodies[i]);
+        set(&mut p,longer,n+1,copy);
+        let root = p.root;
+        set(&mut p,root,field,longer);
+        let mut row: Vec<u64> = vec_new();
+        let mut j = n;
+        while j > 0 {
+            j -= 1;
+            let f = item(&p,list,j);
+            set(&mut p,f,body,back);
+            let found = diagnosed(&p,&words);
+            set(&mut p,f,body,0);
+            if proofs { t.lemma_pairs += 1; } else { t.pairs += 1; }
+            if !found { continue; }
+            push(&mut row,j as u64);
+            if proofs || i == j { continue; }
+            // All original bodies except for the new reverse edge.
+            let direct = match edge(&mut p,false,i as u64) { Some(at) => at, None => { return BROKEN; }, };
+            restore(&mut p,list,body,&bodies,true);
+            set(&mut p,root,field,list);
+            set(&mut p,f,body,direct);
+            let cycle = diagnosed(&p,&words);
+            restore(&mut p,list,body,&bodies,false);
+            set(&mut p,root,field,longer);
+            if !cycle { failed(b"unreported cycle"); return BROKEN; }
+            t.edges += 1;
+        }
+        set(&mut p,root,field,list);
+        let same = compare(&mut r,&family,&p,i,&row);
+        if same != SAME { return same; }
+    }
+    restore(&mut p,list,body,&bodies,true);
+    SAME
+}
+fn edge(p: &mut Image, proofs: bool, target: u64) -> Option<u64> uses alloc {
+    if proofs { return lemma_body(&mut p,target); }
+    call_body(&mut p,target)
+}
+
+// ---- Specification functions and predicates ----------------------------------
+
+fn descending(g: &Graph, i: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut at = g.starts[i+1];
+    while at > g.starts[i] { at -= 1; push(&mut out,g.edges[at] as u64); }
+    out
+}
+fn specs(p: &Image) -> Graph uses alloc { let mut v = val_types::start(&p); val_graph::spec_dependencies(&p,&mut v) }
+
+fn declarations(r: &mut Rows, p: &mut Image, t: &mut Totals) -> u64 uses alloc,io {
+    let own = specs(&p);
+    let fns = get(&p,p.root,PROGRAM_SPEC_FNS);
+    for i in 0usize..len(&p,fns) {
+        let row = descending(&own,i);
+        let same = compare(&mut r,b"spec",&p,i,&row);
+        if same != SAME { return same; }
+        let f = item(&p,fns,i);
+        let measure = get(&p,f,SPECFN_DECREASES);
+        if get(&p,f,SPECFN_RECURSIVE) == 0 || len(&p,measure) == 0 { continue; }
+        set(&mut p,f,SPECFN_DECREASES,0);
+        let edited = specs(&p);
+        let after = descending(&edited,i);
+        // Only for bodies with a measure and actual self calls.
+        if has(&after,i as u64) {
+            if !diagnosed(&p,b"cyclic specification dependency outside direct body recursion") { failed(b"unreported specification cycle"); return BROKEN; }
+            t.measures += 1;
+        }
+        set(&mut p,f,SPECFN_DECREASES,measure);
+    }
+    let predicates = val_graph::predicate_dependencies(&p);
+    let types = get(&p,p.root,PROGRAM_TYPES);
+    for i in 0usize..len(&p,types) {
+        let row = descending(&predicates,i);
+        let same = compare(&mut r,b"predicate",&p,i,&row);
+        if same != SAME { return same; }
+        let def = item(&p,types,i);
+        if tag(&p,def) != TYPEDEF_REFINE { continue; }
+        let d = payload(&p,def);
+        let before = get(&p,d,REFINEDEF_PRED);
+        let h1 = get(&p,d,REFINEDEF_BASE);
+        let new = match coerced(&mut p,h1,i as u64) { Some(at) => at, None => { return BROKEN; }, };
+        set(&mut p,d,REFINEDEF_PRED,new);
+        let edited = val_graph::predicate_dependencies(&p);
+        let after = descending(&edited,i);
+        if !has(&after,i as u64) || !diagnosed(&p,b"a coercion re-enters its own refinement predicate") { failed(b"unreported predicate cycle"); return BROKEN; }
+        t.coercions += 1;
+        set(&mut p,d,REFINEDEF_PRED,before);
+    }
+    SAME
+}
+fn clause(p: &mut Image, kind: u64, ty: u64) -> Option<u64> uses alloc {
+    let span = no_span(&mut p)?;
+    let s = fresh(&mut p,SPEC_SIZE)?;
+    set(&mut p,s,SPEC_KIND,kind);
+    set(&mut p,s,SPEC_SPAN,span);
+    set(&mut p,s,SPEC_TY,ty);
+    Some(s)
+}
+// The value of the refinement, coerced to refinement `id`.
+fn coerced(p: &mut Image, base: u64, id: u64) -> Option<u64> uses alloc {
+    let own = choice(&mut p,SPECKIND_SELFVALUE,0)?;
+    let value = clause(&mut p,own,base)?;
+    let kind = choice(&mut p,SPECKIND_COERCE,value)?;
+    let ty = choice(&mut p,TY_REFINED,id)?;
+    clause(&mut p,kind,ty)
+}
+
+// ---- Linear and Copy types ---------------------------------------------------
+
+// Mark every struct as linear, or give it the other Copy mark. The second
+// call with the marks that the first one saved takes that back.
+fn mark(p: &mut Image, copy: bool, saved: &mut Vec<u64>, back: bool) uses alloc {
+    let types = get(&p,p.root,PROGRAM_TYPES);
+    let field = if copy { STRUCTDEF_COPY } else { STRUCTDEF_LINEAR };
+    let mut n = 0usize;
+    for i in 0usize..len(&p,types) {
+        let def = item(&p,types,i);
+        if tag(&p,def) != TYPEDEF_STRUCT { continue; }
+        let d = payload(&p,def);
+        if back { set(&mut p,d,field,saved[n]); n += 1; continue; }
+        let was = get(&p,d,field);
+        push(&mut saved,was);
+        set(&mut p,d,field,if copy { 1-was } else { 1 });
+    }
+}
+// The local and return types of function i with the property, last first.
+fn having(p: &Image, v: &Check, i: usize, copy: bool, count: bool, t: &mut Totals) -> Vec<u64> uses alloc {
+    let f = item(&p,get(&p,p.root,PROGRAM_FNS),i);
+    let locals = get(&p,f,FUNC_LOCALS);
+    let n = len(&p,locals);
+    let mut out: Vec<u64> = vec_new();
+    let mut j = n+1;
+    while j > 0 {
+        j -= 1;
+        let ty = if j == n { get(&p,f,FUNC_RET) } else { get(&p,item(&p,locals,j),LOCALDECL_TY) };
+        if count { t.positions += 1; }
+        let yes = if copy { val_types::is_copy(&p,&v,ty) } else { val_types::is_linear(&p,&v,ty) };
+        if yes { push(&mut out,j as u64); }
+    }
+    out
+}
+fn classifications(r: &mut Rows, p: &mut Image, copy: bool, t: &mut Totals) -> u64 uses alloc,io {
+    let family = if copy { b"copy" } else { b"linear" };
+    let changed = if copy { b"flipped" } else { b"marked" };
+    let own = val_types::start(&p);
+    let mut saved: Vec<u64> = vec_new();
+    mark(&mut p,copy,&mut saved,false);
+    let edited = val_types::start(&p);
+    mark(&mut p,copy,&mut saved,true);
+    let n = len(&p,get(&p,p.root,PROGRAM_FNS));
+    for i in 0usize..n {
+        // The answers for a struct depend on its mark in the program too.
+        let first = having(&p,&own,i,copy,!copy,&mut t);
+        let mut marks: Vec<u64> = vec_new();
+        mark(&mut p,copy,&mut marks,false);
+        let second = having(&p,&edited,i,copy,false,&mut t);
+        mark(&mut p,copy,&mut marks,true);
+        let mut same = compare(&mut r,&family,&p,i,&first);
+        if same == SAME { same = compare(&mut r,&changed,&p,i,&second); }
+        if same != SAME { return same; }
+        if copy { t.copies += first.len() as u64; t.flipped += second.len() as u64; }
+        else { t.linear += first.len() as u64; t.marked += second.len() as u64; }
+    }
+    SAME
+}
+
+// ---- All programs ------------------------------------------------------------
+
+pub fn compare_program(r: &mut Rows, p: &mut Image, t: &mut Totals) -> u64 uses alloc,io {
+    let mut v = val_types::start(&p);
+    val_items::validate(&p,&mut v,val_items::PLAIN);
+    if !val_diag::clean(&v) { let words = val_diag::render(&p,&v); failed(&words); return BROKEN; }
+    let mut same = classifications(&mut r,&mut p,false,&mut t);
+    if same == SAME { same = classifications(&mut r,&mut p,true,&mut t); }
+    if same == SAME { same = reaches(&mut r,&mut p,false,&mut t); }
+    if same == SAME { same = reaches(&mut r,&mut p,true,&mut t); }
+    if same == SAME { same = declarations(&mut r,&mut p,&mut t); }
+    if same != SAME { return same; }
+    // Every edit was taken back.
+    let mut again = val_types::start(&p);
+    val_items::validate(&p,&mut again,val_items::PLAIN);
+    if !val_diag::clean(&again) { failed(b"an edit of the program remains"); return BROKEN; }
+    t.functions += len(&p,get(&p,p.root,PROGRAM_FNS)) as u64;
+    t.lemmas += len(&p,get(&p,p.root,PROGRAM_LEMMAS)) as u64;
+    t.specs += len(&p,get(&p,p.root,PROGRAM_SPEC_FNS)) as u64;
+    t.types += len(&p,get(&p,p.root,PROGRAM_TYPES)) as u64;
+    SAME
+}
+
+fn say(out: &mut Vec<u8>, n: u64, words: &[u8]) uses alloc { put_number(&mut out,n); put(&mut out,&words); }
+pub fn report(programs: u64, t: &Totals) uses alloc,io {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,b"E0901: ");
+    say(&mut out,t.positions,b" local and return types, ");
+    say(&mut out,t.copies,b" Copy, ");
+    say(&mut out,t.flipped,b" with flags flipped\nE0925: ");
+    say(&mut out,t.positions,b" local and return types, ");
+    say(&mut out,t.linear,b" linear, ");
+    say(&mut out,t.marked,b" with structs marked\nE0910: ");
+    say(&mut out,programs,b" programs, ");
+    say(&mut out,t.functions,b" functions, ");
+    say(&mut out,t.pairs,b" pairs, ");
+    say(&mut out,t.edges,b" reverse edges refused\nVerified ");
+    say(&mut out,t.lemmas,b" lemmas, ");
+    say(&mut out,t.lemma_pairs,b" lemma pairs, ");
+    say(&mut out,t.specs,b" specification rows and ");
+    say(&mut out,t.types,b" predicate rows\nRejected ");
+    say(&mut out,t.measures,b" missing decreases and ");
+    say(&mut out,t.coercions,b" predicate self-dependency\n");
+    print_bytes(&out);
+}
+
+// The rows in one file against the programs in the others. The answer is the
+// exit status.
+pub fn bridge(path: &[u8], files: &[Vec<u8>]) -> u64 uses alloc,fs,io {
+    let text = match contents(&path) { Some(text) => text, None => { failed(b"cannot read the rows"); return BROKEN; }, };
+    let mut r = match rows(&text) { Some(r) => r, None => { return BROKEN; }, };
+    let mut t = totals();
+    for i in 0usize..files.len() {
+        let same = one_file(&mut r,&files[i],&mut t);
+        if same != SAME { return same; }
+    }
+    for i in 0usize..r.used.len() { if r.used[i] == 0 { failed(b"unknown reference rows"); return BROKEN; } }
+    report(files.len() as u64,&t);
+    SAME
+}
+fn one_file(r: &mut Rows, path: &[u8], t: &mut Totals) -> u64 uses alloc,fs,io {
+    let core = match contents(&path) { Some(text) => text, None => { failed(b"cannot read a program"); return BROKEN; }, };
+    let mut p = match decoded(&core) { Some(p) => p, None => { failed(b"not a Core program"); return BROKEN; }, };
+    compare_program(&mut r,&mut p,&mut t)
+}
+fn decoded(core: &[u8]) -> Option<Image> uses alloc { let s = image::schema()?; s1_rows::program(&s,&core) }

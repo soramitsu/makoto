@@ -97,6 +97,15 @@ pub fn effects(e: &Env, standard: &[u8]) -> Effects uses alloc {
     out
 }
 
+pub fn function_name(e: &Env, k: usize) -> Vec<u8> uses alloc {
+    let q = fr_core::at(&e, function_of(&e, k), core_ids::FUNC_NAME);
+    let mut out: Vec<u8> = vec_new();
+    fr_state::put_core(&mut out, &e.img, fr_core::at(&e, q, core_ids::QNAME_MODULE) as usize);
+    fr_state::put(&mut out, b"::");
+    fr_state::put_core(&mut out, &e.img, fr_core::at(&e, q, core_ids::QNAME_NAME) as usize);
+    out
+}
+
 // Report each function whose effects the manifest does not grant.
 pub fn capabilities(e: &mut Env, facts: &Effects, granted: u64) -> bool uses alloc {
     let mut good = true;
@@ -141,6 +150,37 @@ pub fn uses_of(e: &Env, module: usize) -> Vec<usize> uses alloc {
     while m < e.mods.len() {
         if fr_state::find(&e, fr_state::MAP_SPEC_DEP, module, m, 0) != 0 { cell(&mut out, m); }
         m += 1;
+    }
+    out
+}
+
+// The impl blocks of an accepted package, four cells for each: its module,
+// the module of the trait plus one or 0, the module of the type, and the node
+// of the written type. Only the package tools know which package owns a
+// module.
+pub fn implementations(e: &Env) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut k = 0usize;
+    while k < e.impls.len() {
+        let row = e.impls[k];
+        let src = h(&e, row, fr_state::IMPL_SRC);
+        let ty = h(&e, row, fr_state::IMPL_SELF) as u64;
+        let t = h(&e, row, fr_state::IMPL_OF);
+        k += 1;
+        let mut home = 0usize;
+        if t != 0 { home = h(&e, h(&e, e.traits[t - 1], fr_state::TRAIT_SRC), fr_state::SRC_MODULE) + 1; }
+        // An integer belongs to the module of the trait, which fr_sema has
+        // checked.
+        let mut own = home;
+        if ty != 0 && !fr_state::is_int(&e, ty) {
+            let i = fr_state::user_type(&e, fr_state::part(&e, ty));
+            if i != 0 { own = h(&e, h(&e, e.types[i - 1], fr_state::TYPE_SRC), fr_state::SRC_MODULE) + 1; }
+        }
+        assert own != 0;
+        cell(&mut out, h(&e, src, fr_state::SRC_MODULE));
+        cell(&mut out, home);
+        cell(&mut out, own - 1);
+        cell(&mut out, syn_ast::get(&e.tree, h(&e, src, fr_state::SRC_ITEM), syn_ast::IMPL_TYPE));
     }
     out
 }
@@ -227,17 +267,25 @@ fn owner_at(o: &Owners, file: usize, lo: usize, hi: usize) -> usize {
 
 fn contains(outer: diag::Span, lo: usize, hi: usize) -> bool { outer.lo <= lo && hi <= outer.hi }
 
-// The item of the file that contains a place, or 0. A member of an impl block
-// is an item of its own. `from` skips the items that end before every place
-// that is still asked for.
-fn enclosing(e: &Env, file: usize, lo: usize, hi: usize, from: &mut usize) -> usize {
+fn items_of(e: &Env, file: usize) -> usize {
     let root = e.files[file];
-    if root == 0 { return 0; }
-    let items = syn_ast::get(&e.tree, root, syn_ast::FILE_ITEMS);
+    if root == 0 { 0 } else { syn_ast::get(&e.tree, root, syn_ast::FILE_ITEMS) }
+}
+// The first item of the file from `i` on that ends at a place or after it.
+// Places are asked for in order, so the search goes on where it stopped.
+fn first_after(e: &Env, file: usize, lo: usize, from: usize) -> usize {
+    let items = items_of(&e, file);
     let n = syn_ast::len(&e.tree, items);
-    let mut i = *from;
+    let mut i = from;
     while i < n && syn_ast::span(&e.tree, syn_ast::item(&e.tree, items, i)).hi < lo { i += 1; }
-    *from = i;
+    i
+}
+// The item from the position `from` on that contains a place, or 0. A member
+// of an impl block is an item of its own.
+fn enclosing(e: &Env, file: usize, lo: usize, hi: usize, from: usize) -> usize {
+    let items = items_of(&e, file);
+    let n = syn_ast::len(&e.tree, items);
+    let mut i = from;
     while i < n {
         let x = syn_ast::item(&e.tree, items, i);
         if contains(syn_ast::span(&e.tree, x), lo, hi) {
@@ -264,12 +312,14 @@ fn body_of(e: &Env, item: usize) -> usize {
 fn before(e: &Env, a: usize, b: usize) -> bool {
     let mut i = 0usize;
     while i < 3 {
-        let mut x = fr_state::key(&e, a, i);
-        let mut y = fr_state::key(&e, b, i);
+        let x = fr_state::key(&e, a, i);
+        let y = fr_state::key(&e, b, i);
         if i == 1 {
             // A packed place orders by its end first.
-            x = x << 32 | x >> 32;
-            y = y << 32 | y >> 32;
+            let low = 4294967295usize;
+            let x_end = x & low;
+            let y_end = y & low;
+            if x_end != y_end { return x_end < y_end; }
         }
         if i == 2 && fr_state::def_kind(x) != fr_state::def_kind(y) { return fr_state::def_kind(x) < fr_state::def_kind(y); }
         if x != y { return x < y; }
@@ -323,7 +373,8 @@ pub fn references(e: &Env) -> Vec<usize> uses alloc {
         let c = fr_state::src_ctx(&e, fr_state::value(&e, r));
         if i == 0 || f != file { file = f; from = 0; }
         i += 1;
-        let item = enclosing(&e, f, lo, hi, &mut from);
+        from = first_after(&e, f, lo, from);
+        let item = enclosing(&e, f, lo, hi, from);
         let mut first = lo;
         let mut last = hi;
         let mut site = SITE_OTHER;
@@ -371,6 +422,7 @@ pub fn put_name(e: &mut Env, d: usize, out: &mut Vec<u8>) uses alloc {
     fr_state::put_text(&mut out, &e.tree, name);
 }
 
+fn path_of(out: &mut Vec<u8>, src: &diag::Sources, i: usize) uses alloc { fr_state::put(&mut out, &src.paths[i]); }
 // One line for each reference: `module path:offset site -> target`.
 pub fn list_references(e: &mut Env, out: &mut Vec<u8>) uses alloc {
     let all = references(&e);
@@ -378,7 +430,7 @@ pub fn list_references(e: &mut Env, out: &mut Vec<u8>) uses alloc {
     while i < all.len() {
         fr_state::put_text(&mut out, &e.tree, fr_state::module_name(&e, all[i + REF_MODULE]));
         fr_state::put(&mut out, b" ");
-        fr_state::put(&mut out, &e.src.paths[all[i + REF_FILE]]);
+        path_of(&mut out, &e.src, all[i + REF_FILE]);
         fr_state::put(&mut out, b":");
         core_types::put_number(all[i + REF_LO] as u64, &mut out);
         let site = all[i + REF_SITE];

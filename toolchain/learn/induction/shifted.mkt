@@ -1,0 +1,266 @@
+// A shift distance suggests a relation. Infer the direction, fields and
+// return value from all misses, then check the entire conditional against
+// every observation before handing it to the caller.
+use program::Step;
+use ledger::Ledger;
+
+#[derive(Copy)]
+struct Relation {
+    src: usize,
+    dst: usize,
+    width: usize,
+    shift: usize,
+    op: usize,
+}
+
+fn mask(width: usize) -> u64 { u64::MAX >> ((64-width) as u32) }
+
+fn independent(book: &Ledger, n: usize, misses: &[usize], axis: usize) -> bool {
+    let mut seen = [0u64;2];
+    let mut count = 0usize;
+    for i in 0usize..misses.len() {
+        let x = book.rows[n*misses[i]+axis];
+        if (count > 0 && x == seen[0]) || (count > 1 && x == seen[1]) { continue; }
+        if count == 2 { return true; }
+        seen[count] = x;
+        count += 1;
+    }
+    false
+}
+
+// Prefer the destination, then the source. A common literal (index n)
+// also works when the model output has a different type from both fields.
+fn consequence(book: &Ledger, n: usize, misses: &[usize], output: usize,
+               r: Relation) -> Option<usize> {
+    let mut destination = output == r.width;
+    let mut source = output == r.width;
+    let mut constant = true;
+    let first = book.labels[misses[0]];
+    let max = mask(r.width);
+    let k = r.shift as u32;
+    for i in 0usize..misses.len() {
+        let id = misses[i];
+        let x = book.rows[n*id+r.src];
+        let y = book.rows[n*id+r.dst];
+        let shifted = if r.op == program::SHR { x >> k } else { (x <<% k) & max };
+        if shifted != y { return None; }
+        let label = book.labels[id];
+        if y != label { destination = false; }
+        if x != label { source = false; }
+        if first != label { constant = false; }
+        if !destination && !source && !constant { return None; }
+    }
+    if destination { return Some(r.dst); }
+    if source { return Some(r.src); }
+    Some(n)
+}
+
+fn push(out: &mut Vec<Step>, op: usize, width: usize,
+        a: usize, b: usize, c: usize) -> usize uses alloc {
+    let id = out.len();
+    vec_push(&mut out,Step { op: op, width: width, a: a, b: b, c: c });
+    id
+}
+
+fn check(book: &Ledger, n: usize, code: &[Step], r: Relation, choice: usize,
+         label: u64, proposed: &mut Vec<Step>) -> usize uses alloc {
+    let mut trial: Vec<Step> = vec_new();
+    if !vec_try_reserve(&mut trial,code.len()+7) { return bank::SPACE; }
+    for i in 0usize..code.len() { vec_push(&mut trial,code[i]); }
+    let base = code.len()-1;
+    let output = code[base].width;
+    let x = push(&mut trial,program::FIELD,r.width,r.src,0,0);
+    let distance = push(&mut trial,program::LITERAL,32,r.shift,0,0);
+    let value = push(&mut trial,r.op,r.width,x,distance,0);
+    let y = push(&mut trial,program::FIELD,r.width,r.dst,0,0);
+    let guard = push(&mut trial,program::EQ,1,value,y,0);
+    let yes = if choice == r.src { x } else if choice == r.dst { y }
+              else { push(&mut trial,program::LITERAL,output,label as usize,0,0) };
+    let root = push(&mut trial,program::IF,output,guard,yes,base);
+    if !program::valid(&trial) { return bank::INVALID; }
+    let mismatches = program::mismatches(&trial,&book.rows,n,&book.labels);
+    if mismatches == None { return bank::SPACE; }
+    if mismatches != Some(0usize) { return bank::OPEN; }
+    if !vec_try_reserve(&mut proposed,trial.len()) { return bank::SPACE; }
+    for i in 0usize..trial.len() { vec_push(&mut proposed,trial[i]); }
+    bank::FOUND
+}
+
+fn search(book: &Ledger, widths: &[usize], output: usize, shifts: &[usize], misses: &[usize],
+          code: &[Step], proposed: &mut Vec<Step>) -> usize uses alloc {
+    let n = widths.len();
+    let mut sources = [false;6];
+    for j in 0usize..n { sources[j] = independent(&book,n,&misses,j); }
+    let ops = [program::SHR,program::SHL_WRAP];
+    let label = book.labels[misses[0]];
+    for h in 0usize..shifts.len() {
+        let k = shifts[h];
+        for i in 0usize..n {
+            let w = widths[i];
+            if !sources[i] || k >= w { continue; }
+            for j in 0usize..n {
+                if i == j || w != widths[j] { continue; }
+                for d in 0usize..2 {
+                    let r = Relation { src: i, dst: j, width: w, shift: k, op: ops[d] };
+                    let choice = match consequence(&book,n,&misses,output,r) {
+                        Some(field) => field,
+                        None => { continue; },
+                    };
+                    let status = check(&book,n,&code,r,choice,label,&mut proposed);
+                    if status != bank::OPEN { return status; }
+                }
+            }
+        }
+    }
+    bank::OPEN
+}
+
+pub fn candidate(book: &Ledger, initial: usize, widths: &[usize], output: usize,
+                 shifts: &[usize], code: &[Step], proposed: &mut Vec<Step>) -> usize uses alloc {
+    let n = widths.len();
+    let count = book.labels.len();
+    if proposed.len() != 0 || n == 0 || initial > count || book.rows.len()%n != 0
+        || book.rows.len()/n != count || !program::supported(output) || output == 1
+        || !program::valid(&code) || code[code.len()-1].width != output
+        || code.len() > usize::MAX-7 { return bank::INVALID; }
+    if n < 2 || n > 6 || shifts.len() == 0 || count-initial < 3 { return bank::OPEN; }
+    for j in 0usize..n {
+        if !program::supported(widths[j]) { return bank::INVALID; }
+        if widths[j] == 1 { return bank::OPEN; }
+    }
+    for i in 0usize..code.len() {
+        let s = code[i];
+        if s.op == program::FIELD && (s.a >= n || s.width != widths[s.a]) { return bank::INVALID; }
+    }
+    // The five neighborhood witnesses cannot represent a whole shift
+    // relation. Keep every miss ID, excluding the initial training prefix.
+    let mut ids: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut ids,count) { return bank::SPACE; }
+    for i in 0usize..count {
+        if book.labels[i] > mask(output) { return bank::INVALID; }
+        for j in 0usize..n {
+            if book.rows[n*i+j] > mask(widths[j]) { return bank::INVALID; }
+        }
+        vec_push(&mut ids,0usize);
+    }
+    let found = match program::disagreements(&code,&book.rows,n,&book.labels,&mut ids) {
+        Some(value) => value,
+        None => { return bank::SPACE; },
+    };
+    let mut first = 0usize;
+    while first < found && ids[first] < initial { first += 1; }
+    if found-first < 3 { return bank::OPEN; }
+    search(&book,&widths,output,&shifts,&ids[first..found],&code,&mut proposed)
+}
+
+#[test]
+fn all_misses_and_previously_correct_records_constrain_the_guard() uses alloc {
+    let widths = [64usize;2];
+    let code = [Step { op: program::LITERAL, width: 64, a: 17, b: 0, c: 0 }];
+    let shifts = [64usize,4];
+    let counts = [2usize,3,3,5];
+    for i in 0usize..counts.len() {
+        let mut book = ledger::new(&widths);
+        let mut row = [16u64,1];
+        if i == 2 { assert ledger::add(&mut book,&row,17); }
+        row[1] = 0;
+        for j in 0usize..counts[i] {
+            row[0] = (j+1) as u64;
+            assert ledger::add(&mut book,&row,row[0]);
+        }
+        if i == 3 {
+            row[0] = 32;
+            assert ledger::add(&mut book,&row,32);
+        }
+        let initial = if i == 2 { 1usize } else { 0usize };
+        let mut out: Vec<Step> = vec_new();
+        let status = candidate(&book,initial,&widths,64,&shifts,&code,&mut out);
+        if i == 1 {
+            assert status == bank::FOUND && out.len() == 7;
+            assert out[2].width == 32 && out[2].a == 4;
+            assert out[3].op == program::SHR && out[6].b == 1;
+            let mut short: Vec<Step> = vec_new();
+            assert candidate(&book,1,&widths,64,&shifts,&code,&mut short) == bank::OPEN;
+            assert short.len() == 0;
+        } else {
+            assert status == bank::OPEN && out.len() == 0;
+        }
+        assert code.len() == 1 && code[0].a == 17;
+    }
+}
+
+#[test]
+fn a_rejected_forward_relation_can_still_have_a_valid_inverse() uses alloc {
+    let widths = [8usize;2];
+    let shifts = [4usize];
+    let base = [Step { op: program::LITERAL, width: 8, a: 0, b: 0, c: 0 }];
+    // 17 >> 4 equals 1, but 1 << 4 differs from 17.
+    let rows = [17u64,1, 16,1, 32,2, 48,3];
+    let labels = [0u64,1,2,3];
+    let mut book = ledger::new(&widths);
+    for i in 0usize..4 { assert ledger::add(&mut book,&rows[2*i..2*i+2],labels[i]); }
+    let mut out: Vec<Step> = vec_new();
+    assert candidate(&book,1,&widths,8,&shifts,&base,&mut out) == bank::FOUND;
+    assert out.len() == 7 && out[1].a == 1 && out[3].op == program::SHL_WRAP;
+    assert program::mismatches(&out,&rows,2,&labels) == Some(0usize);
+    let extra = [64u64,4];
+    assert program::predict(&out,&extra) == 4;
+}
+
+#[test]
+fn wrapped_shift_on_interior_columns_can_return_either_field_or_a_literal() uses alloc {
+    let widths = [16usize,8,8,32];
+    let shifts = [usize::MAX,1,3];
+    let rows = [77u64,40,133,3, 77,176,150,3, 77,56,231,3];
+    let yes = [88u64,248,255,4];
+    let no = [88u64,249,255,4];
+    let expected = [248u128,255,43981];
+    for mode in 0usize..3 {
+        let output = if mode == 2 { 16usize } else { 8usize };
+        let base = [Step { op: program::LITERAL, width: output, a: 0, b: 0, c: 0 }];
+        let mut book = ledger::new(&widths);
+        for i in 0usize..3 {
+            let label = if mode == 2 { 43981u64 } else { rows[4*i+1+mode] };
+            assert ledger::add(&mut book,&rows[4*i..4*i+4],label);
+        }
+        let mut out: Vec<Step> = vec_new();
+        assert candidate(&book,0,&widths,output,&shifts,&base,&mut out) == bank::FOUND;
+        assert out[1].a == 2 && out[4].a == 1 && out[2].a == 3;
+        assert out[3].op == program::SHL_WRAP && out[3].width == 8;
+        assert program::predict(&out,&yes) == expected[mode] && program::predict(&out,&no) == 0;
+        if mode == 2 {
+            assert out.len() == 8 && out[6].op == program::LITERAL && out[6].width == 16;
+        } else {
+            let index = if mode == 0 { 4usize } else { 1usize };
+            assert out.len() == 7 && out[6].b == index;
+        }
+    }
+}
+
+#[test]
+fn require_distinct_sources_equal_word_widths_and_a_consistent_answer() uses alloc {
+    let base = [Step { op: program::LITERAL, width: 8, a: 0, b: 0, c: 0 }];
+    let shifts = [7usize];
+    for mode in 0usize..4 {
+        let destination = if mode == 1 { 16usize } else { 8usize };
+        let widths = [8usize,destination,32];
+        let mut book = ledger::new(&widths);
+        let mut row = [128u64,1,0];
+        for i in 0usize..3 {
+            if mode != 0 { row[0] = (128+i) as u64; }
+            row[2] = i as u64;
+            let label = if mode == 2 { (i+2) as u64 } else { 1u64 };
+            assert ledger::add(&mut book,&row,label);
+        }
+        let mut out: Vec<Step> = vec_new();
+        let status = candidate(&book,0,&widths,8,&shifts,&base,&mut out);
+        if mode == 3 {
+            // A matching destination wins over a constant label of one.
+            assert status == bank::FOUND && out.len() == 7 && out[6].b == 4;
+            let held = [64u64,0,17];
+            assert program::predict(&out,&held) == 0;
+        } else {
+            assert status == bank::OPEN && out.len() == 0;
+        }
+    }
+}

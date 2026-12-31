@@ -762,9 +762,8 @@ fn crypto(e: &mut Env, op: usize, d: usize, rec: u64, id: u64, first: Span, spec
 // the first new specification function. `text` holds the declarations.
 pub fn records(e: &mut Env, text: &[u8], first: u64, next: u64, extra: &mut Vec<u64>, fns: &mut Vec<u64>, specs: &mut Vec<u64>) -> bool uses alloc {
     if e.optional.len() == 0 { return true; }
-    let mut made: Vec<u64> = vec_new();
-    let mut k = 0usize;
     if !e.v02 {
+        let mut k = 0usize;
         while k < e.optional.len() {
             let op = h(&e, e.optional[k], fr_state::OPT_OP);
             match fr_records::plain(&mut e, op) { Some(f) => { word(&mut fns, f); }, None => { return false; }, }
@@ -773,7 +772,13 @@ pub fn records(e: &mut Env, text: &[u8], first: u64, next: u64, extra: &mut Vec<
         }
         return true;
     }
-    let table = match declarations(&mut e, &text) { Some(t) => t, None => { return false; }, };
+    match declared(&mut e, &text, first, next, &mut extra, &mut fns, &mut specs) { Some(good) => good, None => false, }
+}
+// The same for a program in language 0.2, whose operations have contracts.
+fn declared(e: &mut Env, text: &[u8], first: u64, next: u64, extra: &mut Vec<u64>, fns: &mut Vec<u64>, specs: &mut Vec<u64>) -> Option<bool> uses alloc {
+    let table = declarations(&mut e, &text)?;
+    let mut made: Vec<u64> = vec_new();
+    let mut k = 0usize;
     while k < e.optional.len() {
         let row = e.optional[k];
         let op = h(&e, row, fr_state::OPT_OP);
@@ -785,7 +790,7 @@ pub fn records(e: &mut Env, text: &[u8], first: u64, next: u64, extra: &mut Vec<
         let effects = core_types::intrinsic_effects(&e.img, own) as usize;
         let rec = match fr_records::record(&mut e, op, arg, effects) {
             Some(r) => r,
-            None => { say(&mut e, b"invalid instance of a built-in operation"); refuse(&mut e); return false; },
+            None => { say(&mut e, b"invalid instance of a built-in operation"); refuse(&mut e); return Some(false); },
         };
         word(&mut made, rec);
         let mut short: Vec<u8> = vec_new();
@@ -795,11 +800,11 @@ pub fn records(e: &mut Env, text: &[u8], first: u64, next: u64, extra: &mut Vec<
         if d == 0 { continue; }
         if fr_state::intrinsic_kind(op) == core_ids::INTRINSIC_HOST && crypto_row(fr_state::intrinsic_op(op)) != 0 {
             let id = next + specs.len() as u64;
-            if !crypto(&mut e, op, d, rec, id, place, &mut specs) { return false; }
+            if !crypto(&mut e, op, d, rec, id, place, &mut specs) { return Some(false); }
             continue;
         }
         let mut c = Clauses { pre: vec_new(), post: vec_new() };
-        if !contract(&mut e, op, arg, d, rec, false, &mut c) { return false; }
+        if !contract(&mut e, op, arg, d, rec, false, &mut c) { return Some(false); }
         finish(&mut e, rec, &c);
     }
     let mut order: Vec<usize> = vec_new();
@@ -818,7 +823,7 @@ pub fn records(e: &mut Env, text: &[u8], first: u64, next: u64, extra: &mut Vec<
         extra[order[k]] = first + k as u64;
         k += 1;
     }
-    true
+    Some(true)
 }
 fn name_before(e: &Env, a: u64, b: u64) -> bool {
     let x = at(&e, at(&e, a, core_ids::FUNC_NAME), core_ids::QNAME_NAME);

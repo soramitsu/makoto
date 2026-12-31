@@ -62,6 +62,7 @@ use ob_term::OR;
 use ob_term::SPECFN;
 use ob_term::SUB;
 use ob_term::TRUE;
+use ob_term::Terms;
 use ob_term::VAR;
 use ob_term::arg;
 use ob_term::cat;
@@ -220,8 +221,9 @@ fn apply(op: &[u8], d: &Definitions, q: &Properties, g: &mut Goal, all: &mut Goa
     if equal(&op,b"outer") { return Some(ob_equations::outer_predicate(&d,&mut g,&mut w.t)); }
     if equal(&op,b"outer_equation") { return Some(ob_equations::outer_equation(&d,&mut g,&mut w.t)); }
     if equal(&op,b"compute") { ob_ground::reduce(&d.bodies,&mut g,&mut w.t); return Some(true); }
-    if equal(&op,b"context") { return Some(ob_context::evaluate_context(&d,&mut g,&mut w.t)); }
-    if equal(&op,b"encodings") { return Some(ob_context::evaluate_encodings(&d,&mut g,&mut w.t)); }
+    // These two answer whether they changed the goal. They refuse none.
+    if equal(&op,b"context") { let changed = ob_context::evaluate_context(&d,&mut g,&mut w.t); return Some(true); }
+    if equal(&op,b"encodings") { let changed = ob_context::evaluate_encodings(&d,&mut g,&mut w.t); return Some(true); }
     if equal(&op,b"head") {
         // The left side of an equality, or the whole claim.
         let whole = g.claim;
@@ -280,9 +282,126 @@ fn function_named(text: &[u8], w: &mut World) -> Option<u64> uses alloc {
     }
     None
 }
+
+// Why the recursion of a function is not admitted.
+fn reason_of(f: u64, d: &Definitions, w: &mut World, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let fns = get(&w.p,w.p.root,PROGRAM_SPEC_FNS);
+    for i in 0usize..len(&w.p,fns) {
+        let specfn_span = get(&w.p,item(&w.p,fns,i),SPECFN_SPAN);
+        if ob_render::spec_fn_term(&mut w,i as u64,specfn_span)? != f { continue; }
+        let why = d.schemas.why[i];
+        if why == 0 { cat(&mut out,b"admitted"); }
+        else if why == 1 { cat(&mut out,b"not recursive"); }
+        else { let text = name_text(&w,why-2); cat(&mut out,&text); }
+    }
+    Some(())
+}
+
+// The term with another argument at the end of a path of argument numbers.
+fn put(a: u64, path: &[u64], x: u64, t: &mut Terms, fuel: usize) -> u64 uses alloc decreases fuel {
+    if fuel == 0 || path.len() == 0 { return x; }
+    let mut parts: Vec<u64> = vec_new();
+    for i in 0usize..count(&t,a) { push(&mut parts,arg(&t,a,i)); }
+    let i = path[0] as usize;
+    let inner = parts[i];
+    let part = put(inner,&path[1..path.len()],x,&mut t,fuel-1);
+    parts[i] = part;
+    let k = kind(&t,a);
+    ob_term::mk(k,&parts,&mut t)
+}
+fn at_path(a: u64, path: &[u64], t: &Terms) -> u64 {
+    let mut out = a;
+    for i in 0usize..path.len() { out = arg(&t,out,path[i] as usize); }
+    out
+}
+
+// Whether the definition of a function is accepted as a walk along a linked
+// record after one change of what was emitted for it. The changes are those
+// of crates/ukehi/src/countdown/linked/tests.rs.
+fn linked(name: &[u8], change: &[u8], w: &mut World) -> Option<bool> uses alloc {
+    let fns = get(&w.p,w.p.root,PROGRAM_SPEC_FNS);
+    let own = function_named(&name,&mut w)?;
+    let mut id = 0u64;
+    for i in 0usize..len(&w.p,fns) {
+        let specfn_span = get(&w.p,item(&w.p,fns,i),SPECFN_SPAN);
+        if ob_render::spec_fn_term(&mut w,i as u64,specfn_span)? == own { id = i as u64; }
+    }
+    let f = item(&w.p,fns,id as usize);
+    let mut s = ob_linked::site(&mut w,id)?;
+    if s.own == 0 { return Some(false); }
+    let mut env = ob_render::new_env();
+    let mut params: Vec<u64> = vec_new();
+    let d = ob_spec::definition(&mut w,f,&mut env,&mut params)?;
+    let mut steps = ob_spec::components(&mut w,f,&mut env)?;
+    let total = ob_term::var(params[0],&mut w.t);
+    let history = ob_term::var(params[3],&mut w.t);
+    let recursive = ob_term::t3(b"($2 $0 $1)",total,history,s.own,&mut w.t);
+    let foreign = ob_term::t2(b"($0 $1)",s.measure,history,&mut w.t);
+    let zero = ob_term::num(0,&mut w.t);
+    let mut body = d.b;
+    // The body is a conditional over the domain. The domain is a fact about
+    // each record: its own fact and the one about the next record.
+    let domain = [2u64];
+    let missing = [4u64];
+    let ordinary = [2u64, 2, 2, 1];
+    let strict = [2u64, 2, 2, 2, 2];
+    let old_domain = at_path(body,&domain,&w.t);
+    let old_default = at_path(body,&missing,&w.t);
+    if equal(&change,b"domain") { let x = ob_term::t3(b"(& (= $0 $1) $2)",recursive,zero,old_domain,&mut w.t); body = put(body,&domain,x,&mut w.t,8); }
+    else if equal(&change,b"default") { body = put(body,&missing,recursive,&mut w.t,8); }
+    else if equal(&change,b"accumulator") { let path = [3u64, 3, 4, 1]; body = put(body,&path,recursive,&mut w.t,8); }
+    else if equal(&change,b"foreign-domain") { let x = ob_term::t3(b"(& (= $0 $1) $2)",foreign,zero,old_domain,&mut w.t); body = put(body,&domain,x,&mut w.t,8); }
+    else if equal(&change,b"foreign-default") { body = put(body,&missing,foreign,&mut w.t,8); }
+    else if equal(&change,b"another-record") {
+        // The spelling of the record with another identity has the bound.
+        let sort = [2u64, 1];
+        let record = at_path(body,&sort,&w.t);
+        let other = ob_term::binder(b"link",&mut w.t);
+        let v = ob_term::var(other,&mut w.t);
+        let depth = ob_term::proj(v,s.depth,&mut w.t);
+        let x = ob_term::t4(b"(ex $0 $1 (<= $2 $3))",other,record,zero,depth,&mut w.t);
+        body = put(body,&ordinary,x,&mut w.t,8);
+    }
+    else if equal(&change,b"conditional") { let was = at_path(body,&ordinary,&w.t); let x = ob_term::t1(b"(-> False $0)",was,&mut w.t); body = put(body,&ordinary,x,&mut w.t,8); }
+    else if equal(&change,b"shadowed") {
+        let binder = [3u64, 0];
+        let use_of = [3u64, 3, 0];
+        body = put(body,&binder,params[3],&mut w.t,8);
+        body = put(body,&use_of,history,&mut w.t,8);
+    }
+    else if equal(&change,b"reversed") {
+        let was = at_path(body,&strict,&w.t);
+        let child = arg(&w.t,was,1);
+        let parent = arg(&w.t,was,2);
+        let x = ob_term::lt(parent,child,&mut w.t);
+        body = put(body,&strict,x,&mut w.t,8);
+    }
+    else if equal(&change,b"long") {
+        let ints = ob_term::leaf(ob_term::INT_C,&mut w.t);
+        let mut cells: Vec<u64> = vec_new();
+        push(&mut cells,ints);
+        for i in 0usize..32768 { push(&mut cells,zero); }
+        let list = ob_term::mk(LIST,&cells,&mut w.t);
+        let sort = ob_term::mk1(ob_term::LIST_C,ints,&mut w.t);
+        let extra = ob_term::binder(b"extra",&mut w.t);
+        let x = ob_term::mk4(ob_term::LET,extra,sort,list,old_default,&mut w.t);
+        body = put(body,&missing,x,&mut w.t,8);
+    }
+    else if equal(&change,b"rank") { let minus = ob_term::int_text(b"-1",&mut w.t); s.rank = put(s.rank,&missing,minus,&mut w.t,8); }
+    else if equal(&change,b"shift") { let first = steps[0]; let path = [0u64, 2]; let x = put(first,&path,zero,&mut w.t,8); steps[0] = x; }
+    else if !equal(&change,b"same") { return None; }
+    let l = ob_linked::emitted(&s,&params,ob_world::Pair { a: d.a, b: body },&steps,&mut w.t)?;
+    Some(l.found)
+}
+
 fn cat_signed(out: &mut Vec<u8>, v: i128) uses alloc {
     if v < 0 { cat(&mut out,b"-"); }
-    cat_number(&mut out,(if v < 0 { -v } else { v }) as u64);
+    // Up to 39 digits, the last one first.
+    let mut m = np_num::magnitude(v);
+    let mut digits = [0u8;39];
+    let mut n = 0usize;
+    while m > 0 || n == 0 { digits[n] = 48+(m % 10) as u8; m = m/10; n += 1; }
+    while n > 0 { n -= 1; cat(&mut out,&digits[n..n+1]); }
 }
 // The interval of the values of `f` for bounds on each argument, `LO..HI`,
 // or `none`. The words `min` and `max` are the ends of i128.
@@ -291,9 +410,11 @@ fn image_of(t: &[u8], at: usize, end: usize, f: u64, d: &Definitions, w: &mut Wo
     let mut from = at;
     while from < end {
         let stop = word_stop(&t,from,end);
-        let mut v = signed(&t[from..stop]);
+        let read = np_num::text_value(&t[from..stop]);
+        let mut v = read.v;
         if equal(&t[from..stop],b"min") { v = np_num::MIN; }
-        if equal(&t[from..stop],b"max") { v = np_num::MAX; }
+        else if equal(&t[from..stop],b"max") { v = np_num::MAX; }
+        else if !read.good { cat(&mut found,b"a bound that is not a number"); return; }
         push(&mut bounds,np_num::low(v));
         push(&mut bounds,np_num::high(v));
         from = after_word(&t,from,end);
@@ -315,6 +436,39 @@ fn shape_of(f: u64, d: &Definitions, w: &mut World, found: &mut Vec<u8>) uses al
     cat_number(&mut found,fold.end as u64);
 }
 
+// The cells of the first argument that a call reads. The other arguments are
+// numbers, or `?` for one without a known value. They end at `=`.
+fn reads_of(t: &[u8], at: usize, end: usize, f: u64, d: &Definitions, w: &mut World, found: &mut Vec<u8>) -> usize uses alloc {
+    let mut xs: Vec<u64> = vec_new();
+    let list = ob_term::binder(b"s",&mut w.t);
+    push(&mut xs,ob_term::var(list,&mut w.t));
+    let mut from = at;
+    while from < end && t[from] != 61 {
+        let stop = word_stop(&t,from,end);
+        if t[from] == 63 { let id = ob_term::binder(b"unknown",&mut w.t); push(&mut xs,ob_term::var(id,&mut w.t)); }
+        else { push(&mut xs,ob_term::int_text(&t[from..stop],&mut w.t)); }
+        from = after_word(&t,from,end);
+    }
+    let call = ob_term::app(f,&xs,&mut w.t);
+    let r = ob_footprint::list_footprint(&d,call,0,&mut w.t);
+    if !r.good { cat(&mut found,b"none"); }
+    else {
+        for i in 0usize..r.indices.len() {
+            if i > 0 { cat(&mut found,b" "); }
+            cat_signed(&mut found,ob_ground::int_of(r.indices[i],&w.t));
+        }
+        let mut i = 0usize;
+        while i < r.ranges.len() {
+            cat(&mut found,b" within ");
+            cat_signed(&mut found,ob_ground::int_of(r.ranges[i],&w.t));
+            cat(&mut found,b"..");
+            cat_signed(&mut found,ob_ground::int_of(r.ranges[i+1],&w.t));
+            i += 2;
+        }
+    }
+    after_word(&t,from,end)
+}
+
 // One expectation. False when it does not hold.
 fn check(w: &mut World, o: &Obligations, d: &Definitions, q: &Properties, t: &[u8], at: usize, end: usize, found: &mut Vec<u8>) -> Option<bool> uses alloc {
     let first = after_word(&t,at,end);
@@ -331,6 +485,21 @@ fn check(w: &mut World, o: &Obligations, d: &Definitions, q: &Properties, t: &[u
     }
     let second = after_word(&t,first,end);
     let third = after_word(&t,second,end);
+    if equal(&t[at..own],b"linked") {
+        let yes = linked(&t[first..word_stop(&t,first,end)],&t[second..word_stop(&t,second,end)],&mut w)?;
+        if yes { cat(&mut found,b"yes"); } else { cat(&mut found,b"no"); }
+        return Some(equal(&found,&t[third..end]));
+    }
+    if equal(&t[at..own],b"reads") {
+        let f = function_named(&t[first..word_stop(&t,first,end)],&mut w)?;
+        let want = reads_of(&t,second,end,f,&d,&mut w,&mut found);
+        return Some(equal(&found,&t[want..end]));
+    }
+    if equal(&t[at..own],b"why") {
+        let f = function_named(&t[first..word_stop(&t,first,end)],&mut w)?;
+        reason_of(f,&d,&mut w,&mut found)?;
+        return Some(equal(&found,&t[second..end]));
+    }
     if equal(&t[at..own],b"image") || equal(&t[at..own],b"shape") {
         let f = function_named(&t[first..word_stop(&t,first,end)],&mut w)?;
         if equal(&t[at..own],b"image") { image_of(&t,third,end,f,&d,&mut w,&mut found); }

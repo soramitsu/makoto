@@ -87,7 +87,19 @@ for edit in 's/calibration::alignment/calibration::level/' 's/"i16"/"u16"/' \
     sed "$edit" "$tmp/pinned" > "$tmp/changed"
     if cmp -s "$tmp/changed" "$tmp/pinned"; then echo "Missed mutation $edit" >&2; exit 1; fi
     refuse 1 --item "$align" --resume "$tmp/changed"
+    case $edit in
+        *32768*|*2147483648*) expect "a saved measurement does not fit the function's types" error ;;
+    esac
 done
+
+# An open endpoint cannot belong to an i16, even after narrowing.
+# A bad recorded value takes priority if both checks fail.
+sed 's/"32767"/null/' "$tmp/stage" > "$tmp/open"
+refuse 1 --item "$align" --resume "$tmp/open" --bounds '[[0,0],[0,0]]'
+expect "the saved domain does not fit the function's types" error
+sed 's/"20104"/"2147483648"/' "$tmp/open" > "$tmp/both"
+refuse 1 --item "$align" --resume "$tmp/both"
+expect "a saved measurement does not fit the function's types" error
 
 # The first two rows must have distinct keys despite the same digits.
 # Check i16 extremes, a result above 65535 and the original winning index.
@@ -100,6 +112,9 @@ expect '"evaluations":3,"reused":1,"outside_domain":0,"rechecks":1,"stop":"exhau
 report "$tmp/pool" "$align" '"i16","i16"' i32 "$calibration"
 expect '"index":3,"input":["32767","-32768"],"value":"85639"' report
 expect '"rows":4' report
+sed 's/"85639"/"2147483648"/' "$tmp/pool" > "$tmp/changed"
+refuse 1 --item "$align" --inputs "$inputs" --resume "$tmp/changed"
+expect "a saved measurement does not fit the function's types" error
 
 # Full-width calibration, including adjacent settings at the very top.
 miss --item "$level" --probes 1 --at-most 0 --save "$tmp/missed"

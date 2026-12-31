@@ -1,6 +1,6 @@
 // The files that `kamotsu` carries: the standard library, the C sources of
-// the host runtime and the proof library. recipe/archive.sh writes them
-// one after another, each as a line `PATH SIZE` and that many bytes.
+// the host runtime and the proof library. recipe/archive.sh writes a line
+// `PATH SIZE` for each, an empty line and then their bytes in the same order.
 //
 // The member `inventory.json` is a canonical JSON array of [path, SHA-256]
 // for every file that the tool was built from. Its digest identifies the
@@ -21,25 +21,31 @@ pub fn load(problem: &mut Vec<u8>) -> Object uses alloc,env {
         put(&mut all,&part[0..size as usize]);
         size = host_calls::sys_embedded(all.len() as u64,&mut part);
     }
+    if size < 0 || all.len() == 0 { put(&mut problem,b"this program was built without its carried files"); return src_object::empty(); }
+    read(&all,&mut problem)
+}
+
+pub fn read(all: &[u8], problem: &mut Vec<u8>) -> Object uses alloc {
     let mut out = src_object::empty();
-    if size < 0 || all.len() == 0 { put(&mut problem,b"this program was built without its carried files"); return out; }
+    let mut list = 1usize;
+    while list < all.len() && !(all[list-1] == 10 && all[list] == 10) decreases all.len()-list { list += 1; }
+    let mut good = list < all.len();
+    let mut data = if good { list+1 } else { list };
     let mut at = 0usize;
-    while at < all.len() decreases all.len()-at {
+    while good && at < list decreases list-at {
         let start = at;
-        while at < all.len() && all[at] != 10 decreases all.len()-at { at += 1; }
+        while all[at] != 10 decreases list-at { at += 1; }
         let line = cert_text::copy(&all[start..at]);
         let name = cert_text::word(&line,0);
         let words = cert_text::word(&line,1);
         let count = match cert_names::parse_decimal(&words) { Some(n) => n as usize, None => all.len(), };
-        if at == all.len() || name.len() == 0 || count > all.len()-at-1 {
-            put(&mut problem,b"the carried files of this program are damaged");
-            return src_object::empty();
-        }
+        good = name.len() > 0 && count <= all.len()-data;
+        if good { src_object::add(&mut out,&name,&all[data..data+count],false); data += count; }
         at += 1;
-        src_object::add(&mut out,&name,&all[at..at+count],false);
-        at += count;
     }
-    out
+    if good && data == all.len() { return out; }
+    put(&mut problem,b"the carried files of this program are damaged");
+    src_object::empty()
 }
 
 pub fn file(o: &Object, name: &[u8]) -> Vec<u8> uses alloc {

@@ -69,13 +69,13 @@ fn listed(names: &List, name: &[u8]) -> bool {
     false
 }
 
-fn same(a: &List, b: &List) -> bool uses alloc {
+pub fn same(a: &List, b: &List) -> bool uses alloc {
     if cert_text::entries(&a) != cert_text::entries(&b) { return false; }
     for i in 0usize..cert_text::entries(&a) { let name = cert_text::entry(&a,i); if !listed(&b,&name) { return false; } }
     true
 }
 
-fn include(l: &mut List, name: &[u8]) uses alloc { if !listed(&l,&name) { cert_text::push(&mut l,&name); } }
+pub fn include(l: &mut List, name: &[u8]) uses alloc { if !listed(&l,&name) { cert_text::push(&mut l,&name); } }
 
 fn swapped(s: &[u8], from: u8, to: u8) -> Vec<u8> uses alloc {
     let mut out: Vec<u8> = vec_new();
@@ -84,7 +84,7 @@ fn swapped(s: &[u8], from: u8, to: u8) -> Vec<u8> uses alloc {
 }
 
 // Paths in the order of their components: `a/b` comes before `a.h`.
-fn by_components(l: &List) -> List uses alloc {
+pub fn by_components(l: &List) -> List uses alloc {
     let mut keys = cert_text::list();
     for i in 0usize..cert_text::entries(&l) { let name = cert_text::entry(&l,i); let key = swapped(&name,47,1); cert_text::push(&mut keys,&key); }
     let sorted = cert_text::sorted(&keys);
@@ -93,7 +93,7 @@ fn by_components(l: &List) -> List uses alloc {
     out
 }
 
-fn keys(d: &Doc, table: usize) -> List uses alloc {
+pub fn keys(d: &Doc, table: usize) -> List uses alloc {
     let mut out = cert_text::list();
     let all = cert_value::members(&d,table);
     for i in 0usize..all.len() { let name = cert_value::key(&d,all[i]); cert_text::push(&mut out,&name); }
@@ -152,15 +152,19 @@ fn link_words(target: usize, objects: &[u8], archives: &[u8]) -> Vec<u8> uses al
 
 fn musl_include(target: usize) -> Vec<u8> uses alloc { let own = column(&ARCHITECTURES,target); fill(b"/usr/include/{}-linux-musl",&own,b"",b"") }
 
-fn empty_preload(list: &mut Diagnostics) -> bool uses alloc,fs {
-    match std::fs::read(b"/etc/ld.so.preload",65536) {
-        Ok(bytes) => { if bytes.len() == 0 { return true; } },
-        Err(code) => { if code == -2 { return true; } },
-    }
-    fail(&mut list,&ENV,b"the Linux native recipe requires an empty system loader preload configuration")
+// A system without the file, or with an empty one, adds no library to the
+// programs of a recipe.
+pub fn empty_preload(list: &mut Diagnostics) -> bool uses alloc,fs {
+    let words = cert_text::copy(b"the Linux native recipe requires an empty system loader preload configuration");
+    let bytes = match std::fs::read(b"/etc/ld.so.preload",65536) {
+        Ok(data) => data,
+        Err(code) => { if code == 0-2 { return true; } return fail(&mut list,&ENV,&words); },
+    };
+    if bytes.len() == 0 { return true; }
+    fail(&mut list,&ENV,&words)
 }
 
-struct Loaded { good: bool, paths: List }
+pub struct Loaded { pub good: bool, pub paths: List }
 
 fn unread() -> Loaded uses alloc { Loaded { good: false, paths: cert_text::list() } }
 
@@ -186,7 +190,7 @@ fn library_of(line: &[u8]) -> Vec<u8> uses alloc {
 }
 
 // The libraries a report names, by canonical path, and the loader itself.
-fn loaded(report: &[u8], loader: &[u8]) -> Loaded uses alloc,fs {
+pub fn loaded(report: &[u8], loader: &[u8]) -> Loaded uses alloc,fs {
     let bad = cert_json::utf8_problem(&report);
     if bad.len() > 0 { return unread(); }
     let mut paths = cert_text::list();
@@ -200,7 +204,8 @@ fn loaded(report: &[u8], loader: &[u8]) -> Loaded uses alloc,fs {
         let path = library_of(&line);
         if path.len() == 0 { return unread(); }
         if is(&path,b"-") { continue; }
-        match host::canonical(&path) { Ok(whole) => { include(&mut paths,&whole); }, Err(_) => { return unread(); }, }
+        let whole = match host::canonical(&path) { Ok(real) => real, Err(_) => { return unread(); }, };
+        include(&mut paths,&whole);
     }
     if cert_text::entries(&paths) < 2 { return unread(); }
     let sorted = by_components(&paths);
@@ -316,7 +321,7 @@ fn collect_headers(d: &mut Doc, headers: usize, target: usize, resource: &[u8], 
     true
 }
 
-fn words(d: &mut Doc, list: usize, text: &[u8]) uses alloc {
+pub fn words(d: &mut Doc, list: usize, text: &[u8]) uses alloc {
     let mut i = 0usize;
     while true {
         let word = cert_text::word(&text,i);
@@ -326,12 +331,12 @@ fn words(d: &mut Doc, list: usize, text: &[u8]) uses alloc {
     }
 }
 
-fn put_words(d: &mut Doc, table: usize, key: &[u8], text: &[u8]) uses alloc {
+pub fn put_words(d: &mut Doc, table: usize, key: &[u8], text: &[u8]) uses alloc {
     let list = cert_value::put_array(&mut d,table,&key);
     words(&mut d,list,&text);
 }
 
-fn pair(d: &mut Doc, list: usize, a: &[u8], b: &[u8]) uses alloc {
+pub fn pair(d: &mut Doc, list: usize, a: &[u8], b: &[u8]) uses alloc {
     let row = cert_value::array(&mut d);
     cert_value::push(&mut d,list,row);
     cert_value::push_text(&mut d,row,&a);
@@ -349,12 +354,12 @@ fn put_inputs(o: &mut Doc, table: usize, key: &[u8], d: &Doc, inputs: usize) use
     }
 }
 
-fn put_paths(d: &mut Doc, table: usize, key: &[u8], paths: &List) uses alloc {
+pub fn put_paths(d: &mut Doc, table: usize, key: &[u8], paths: &List) uses alloc {
     let rows = cert_value::put_array(&mut d,table,&key);
     for i in 0usize..cert_text::entries(&paths) { let path = cert_text::entry(&paths,i); cert_value::push_text(&mut d,rows,&path); }
 }
 
-fn tool_row(o: &mut Doc, rows: usize, name: &[u8], d: &Doc, t: usize) uses alloc {
+pub fn tool_row(o: &mut Doc, rows: usize, name: &[u8], d: &Doc, t: usize) uses alloc {
     let row = cert_value::array(&mut o);
     cert_value::push(&mut o,rows,row);
     cert_value::push_text(&mut o,row,&name);
@@ -607,7 +612,8 @@ fn unit_paths(report: &[u8], unit: usize, target: usize, list: &mut Diagnostics)
     let source = rc_units::source(unit,target);
     for i in 0usize..cert_text::entries(&paths.list) {
         let whole = cert_text::entry(&paths.list,i);
-        let path = cert_text::copy(&whole[if starts(&whole,b"./") { 2 } else { 0 }..whole.len()]);
+        let from = if starts(&whole,b"./") { 2usize } else { 0usize };
+        let path = cert_text::copy(&whole[from..whole.len()]);
         if is(&path,&source) { out.good = true; continue; }
         if !rc_host::own_header(&path,unit,target) { include(&mut out.others,&path); }
     }

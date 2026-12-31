@@ -20,6 +20,16 @@ can share obligations. Counts are per invocation.
 | [ctr](https://github.com/soramitsu/makoto-ctr/tree/e9f08f91e8daf2f7a8013453940a14cda73d9758) | e9f08f91e8daf2f7a8013453940a14cda73d9758 | export-sources.toml | 26 |
 | [sha2](https://github.com/soramitsu/makoto-sha2/tree/234a3df94e6e5c6847dd31d8932a5b32ef29827a) | 234a3df94e6e5c6847dd31d8932a5b32ef29827a | export-sources.toml | 655 |
 
+The package tool verifies and makes Ed25519 signatures with
+[ed25519](ed25519), [ed25519_dalek](ed25519_dalek),
+[curve25519_dalek](curve25519_dalek) and the SHA-2 copy in
+../norito-pinned, so that a checkout builds without the library
+repositories. The two dalek packages are the revisions
+[26f27cb](https://github.com/soramitsu/makoto-ed25519-dalek/tree/26f27cbdab0b2ca5b78eae3665583af07295a1e0) and
+[d25ceed](https://github.com/soramitsu/makoto-curve25519-dalek/tree/d25ceed13a938848ddbde5884249312abff654f8)
+of export-sources.toml. The checks on this page do not count their
+statements.
+
 Each pin binds the package driver source log, the ordered statement
 archive, the number of claims and the coverage profile. The 1,193
 entries were matched by ID and goal digest, in order, against

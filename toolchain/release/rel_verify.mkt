@@ -23,9 +23,14 @@
 //                                    evidence_of(c, bundle, i) is the object
 //                                    for goal i, or nothing
 //   replayed(c, g, goals, r, outcomes, files)
-//                                    the verdicts of the proof checker
-//   policies(c, k, p, reviews, g, goals, r, outcomes, files)
-//                                    step 6, everything but the native checks
+//                                    the verdicts of the proof checker, one
+//                                    for each goal, from its replay of the
+//                                    objects that evidence_of returned
+//   policies(c, k, p, review, reviews, g, goals, r, outcomes, files)
+//                                    step 6, everything but the native checks.
+//                                    review is the digest of the reviewed
+//                                    specification that the caller demands, or
+//                                    empty
 //   pending(c)                       instead of the next, when the backend is
 //                                    not here: exit status 4, no acceptance
 //   rebuilt(c, k, p, s, core, bytes, n, native, measured, path)
@@ -34,7 +39,9 @@
 // read_policy(path, v, files, list) reads a verifier policy for a release too,
 // and beside(path, suffix) names a companion of a certificate.
 //
-// Each returns false when verification ends there, after it said why. Before
+// Each returns false when verification ends there, after it said why. A call
+// refuses unless the one before it passed, so no path accepts a release whose
+// proofs were not replayed. Before
 // a later step, the caller reports its own failures with
 //   refuse(c, step, list, files)     each report refuses at this step
 //   inconclusive(c, list, files)     a tool or this machine failed: no verdict
@@ -85,12 +92,22 @@ pub const LEAN_EVIDENCE: usize = 134217728;
 
 pub struct Local { pub file: Vec<u8>, pub digest: Vec<u8>, pub editable: bool, pub problem: Vec<u8> }
 
+// The calls that passed, in their order.
+const DECODED: usize = 1;
+const SELECTED: usize = 2;
+const COMPARED: usize = 3;
+const BUNDLED: usize = 4;
+const REPLAYED: usize = 5;
+const JUDGED: usize = 6;
+
 // v holds the verifier policy, o the presented certificate and d the one
-// that is made here. step is the first that refused, or 0.
+// that is made here. step is the first that refused, or 0, and passed the last
+// call that succeeded.
 pub struct Check {
     pub log: Log,
     pub step: usize,
     pub count: usize,
+    passed: usize,
     end: i32,
     v: Doc,
     policy: usize,
@@ -108,7 +125,7 @@ pub fn check(json: bool) -> Check uses alloc {
     let o = cert_value::new();
     let d = cert_value::new();
     let signed = cert_text::list();
-    Check { log: log, step: 0, count: 0, end: NO_VERDICT, v: v, policy: NONE, o: o, presented: NONE, digest: vec_new(), d: d, root: NONE, signed: signed }
+    Check { log: log, step: 0, count: 0, passed: 0, end: NO_VERDICT, v: v, policy: NONE, o: o, presented: NONE, digest: vec_new(), d: d, root: NONE, signed: signed }
 }
 
 pub fn status(c: &Check) -> i32 { if c.step > 0 { REFUSED } else { c.end } }
@@ -151,6 +168,15 @@ fn refuse_plain(c: &mut Check, step: usize, list: &Diagnostics) uses alloc {
     refuse(&mut c,step,&list,&none);
 }
 
+// Whether the verification stands exactly where a call needs it. A caller that
+// left out a call gets a refusal, never a verdict on less than the whole.
+fn after(c: &mut Check, passed: usize, step: usize) -> bool uses alloc {
+    if c.step > 0 { return false; }
+    if c.passed == passed { return true; }
+    refuse_words(&mut c,step,b"K0402",b"an earlier step of this verification did not pass");
+    false
+}
+
 /// Read a verifier policy file into v. NONE after a report.
 pub fn read_policy(path: &[u8], v: &mut Doc, files: &mut Sources, list: &mut Diagnostics) -> usize uses alloc, env, fs {
     let mut problem: Vec<u8> = vec_new();
@@ -182,6 +208,7 @@ pub fn policy(c: &mut Check, path: &[u8]) -> bool uses alloc, env, fs {
 }
 
 pub fn decode(c: &mut Check, path: &[u8]) -> bool uses alloc, env, fs {
+    if c.policy == NONE || !after(&mut c,0,1) { return false; }
     let mut problem: Vec<u8> = vec_new();
     let bytes = rel_artifact::given(&path,LIMIT,&mut problem);
     if problem.len() > 0 {
@@ -197,6 +224,7 @@ pub fn decode(c: &mut Check, path: &[u8]) -> bool uses alloc, env, fs {
     put(&mut c.digest,&digest);
     let words = fill(b"decoded {} strictly ({})",&path,&digest,b"");
     say(&mut c,b"Ofuda",&words);
+    c.passed = DECODED;
     true
 }
 
@@ -232,6 +260,7 @@ fn unselected(c: &Check, expected: &[u8], local: &Local) -> Vec<u8> uses alloc {
 }
 
 pub fn select(c: &mut Check, expected: &[u8], local: &Local) -> bool uses alloc {
+    if !after(&mut c,DECODED,2) { return false; }
     let words = unselected(&c,&expected,&local);
     if words.len() > 0 { refuse_words(&mut c,2,b"K0003",&words); return false; }
     if mode(&c) == cert_ofuda::EDITABLE_REGISTRY {
@@ -239,6 +268,7 @@ pub fn select(c: &mut Check, expected: &[u8], local: &Local) -> bool uses alloc 
         let line = fill(b"{} is the certificate's source lock {}; loading the editable root in place",&local.file,&lock,b"");
         say(&mut c,b"Kamotsu",&line);
     }
+    c.passed = SELECTED;
     true
 }
 
@@ -280,10 +310,16 @@ fn differences(c: &mut Check, part: &[u8], step: usize) -> usize uses alloc {
 fn starts(s: &[u8], prefix: &[u8]) -> bool { s.len() >= prefix.len() && std::bytes::equal(&s[0..prefix.len()],&prefix) }
 
 pub fn regenerated(c: &mut Check, k: &Doc, p: usize, s: &[u8], core: &Core, t: &Doc, tool: usize, g: &Doc, goals: usize, files: &Sources) -> bool uses alloc {
+    if !after(&mut c,SELECTED,3) { return false; }
     let shown = text(&c.o,at(&c.o,c.presented,b"toolchain.saniwa_profile"));
     let closed = cert_value::is_true(&g,find(&g,goals,b"closed_tests"));
     let name = rel_profile::name(&k,p,rel_profile::named(&shown),closed);
     let mut list = diag::diagnostics();
+    // A certificate cannot choose the goals of its verifier.
+    if same(&shown,&rel_profile::LINEAR_5) && !rel_profile::may_close(&k,p,&mut list) {
+        refuse(&mut c,3,&list,&files);
+        return false;
+    }
     let made = rel_assemble::source(&k,p,&s,&core,&t,tool,&g,goals,&name,&mut c.d,&mut list);
     c.root = made;
     if made == NONE {
@@ -307,6 +343,7 @@ pub fn regenerated(c: &mut Check, k: &Doc, p: usize, s: &[u8], core: &Core, t: &
         return false;
     }
     say(&mut c,b"Kamotsu",b"every regenerated source, goal and toolchain field equals the certificate's (none missing, none extra)");
+    c.passed = COMPARED;
     true
 }
 
@@ -325,10 +362,12 @@ pub fn beside(path: &[u8], suffix: &[u8]) -> Vec<u8> uses alloc {
 }
 
 pub fn evidence(c: &mut Check, path: &[u8], limit: usize, b: &mut Bundle) -> bool uses alloc, fs {
+    if !after(&mut c,COMPARED,5) { return false; }
     let dir = beside(&path,b".evidence");
     let mut list = diag::diagnostics();
     let good = cert_evidence::read_selected(&dir,&c.o,c.presented,limit,&mut b,&mut list);
     refuse_plain(&mut c,5,&list);
+    if good { c.passed = BUNDLED; }
     good
 }
 
@@ -353,6 +392,12 @@ fn selected(c: &Check) -> u64 {
 }
 
 pub fn replayed(c: &mut Check, g: &Doc, goals: usize, r: &Doc, outcomes: usize, files: &Sources) -> bool uses alloc {
+    if !after(&mut c,BUNDLED,5) { return false; }
+    let mut problem: Vec<u8> = vec_new();
+    if outcomes == NONE || !rel_assemble::check_outcomes(&g,goals,&r,outcomes,&mut problem) {
+        refuse_words(&mut c,5,b"K0104",&problem);
+        return false;
+    }
     let name = text(&c.d,at(&c.d,c.root,b"toolchain.saniwa_profile"));
     let base = text(&c.d,find(&c.d,c.root,b"base"));
     let ready = fill(b"prepared the regenerated {} replay base {}",&name,&base,b"");
@@ -398,6 +443,7 @@ pub fn replayed(c: &mut Check, g: &Doc, goals: usize, r: &Doc, outcomes: usize, 
     if c.count == 0 && left > 0 { c.end = NO_VERDICT; return false; }
     rel_assemble::replay(&mut c.d,c.root,&r,outcomes);
     let found = differences(&mut c,b"R",5);
+    if c.step == 0 { c.passed = REPLAYED; }
     c.step == 0
 }
 
@@ -419,8 +465,9 @@ fn refuse_reason(c: &mut Check, step: usize, reasons: &Reasons, i: usize) uses a
     refuse_plain(&mut c,step,&list);
 }
 
-pub fn policies(c: &mut Check, k: &Doc, p: usize, reviews: &rel_review::Request, g: &Doc, goals: usize, r: &Doc, outcomes: usize, files: &Sources) -> bool
+pub fn policies(c: &mut Check, k: &Doc, p: usize, review: &[u8], reviews: &rel_review::Request, g: &Doc, goals: usize, r: &Doc, outcomes: usize, files: &Sources) -> bool
 uses alloc, env, fs {
+    if !after(&mut c,REPLAYED,6) { return false; }
     let own = cert_policy::digest(&k,find(&k,p,b"policy"));
     let recorded = text(&c.o,at(&c.o,c.presented,b"package_policy.digest"));
     if !same(&own,&recorded) {
@@ -433,6 +480,10 @@ uses alloc, env, fs {
         refuse_plain(&mut c,6,&list);
     }
     let mut refusal = diag::diagnostics();
+    if !rel_review::pin(&k,p,&review,&mut refusal,&mut c.log) {
+        refuse_plain(&mut c,6,&refusal);
+        return false;
+    }
     if !rel_review::verify(&k,p,&c.v,c.policy,&reviews,&mut c.signed,&mut refusal,&mut c.log) {
         refuse_plain(&mut c,6,&refusal);
         return false;
@@ -456,13 +507,14 @@ uses alloc, env, fs {
     let mut open = diag::diagnostics();
     if rel_admit::ledger(&g,goals,&mut open) { let left = rel_admit::admit(&g,goals,&r,outcomes,&mut open); }
     refuse(&mut c,6,&open,&files);
+    if c.step == 0 { c.passed = JUDGED; }
     c.step == 0
 }
 
 fn record(c: &mut Check, d: &Doc, n: usize) uses alloc { rel_log::record(&mut c.log,b"verify",&d,n); }
 
 pub fn pending(c: &mut Check) uses alloc {
-    if c.step > 0 { return; }
+    if !after(&mut c,JUDGED,7) { return; }
     say(&mut c,b"Kamotsu",b"source-proof replay passed: the native tool environment is unavailable, so the native checks are pending; this is not an acceptance");
     let mut d = cert_value::new();
     let n = cert_value::table(&mut d);
@@ -491,7 +543,7 @@ fn presented_bytes(c: &mut Check, path: &[u8], bytes: &[u8]) -> bool uses alloc,
 
 pub fn rebuilt(c: &mut Check, k: &Doc, p: usize, s: &[u8], core: &Core, bytes: &[u8], n: &Doc, native: usize, measured: &[u8], path: &[u8]) -> bool
 uses alloc, env, fs {
-    if c.step > 0 { return false; }
+    if !after(&mut c,JUDGED,7) { return false; }
     rel_assemble::rebuild(&mut c.d,c.root,&bytes,&n,native,false);
     let made = text(&c.d,at(&c.d,c.root,b"artifact.digest"));
     if measured.len() > 0 && !same(&measured,&made) {

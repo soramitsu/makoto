@@ -23,10 +23,12 @@ becomes available only after both Lean and leanchecker accept it.
 The enclosing `check.sh` builds this package and the shared `lowering`
 extractor once each in a temporary directory.
 Its independent checks still invoke their own compilers, observers and proof
-readers. For the Unicode check, `paths.txt` describes the expected Rust
-writer paths. Only the extracted production writer and `writer.rs` are
-compiled into the scalar probe. Use `--write` on a source generator only
-when explicitly regenerating a reviewed Lean module.
+readers. The Unicode check runs an [observer](../production/canonical_strings.mkt)
+of the production writer. Its [changed writers](../production/strings.tsv)
+are built from copies of the two production modules. `CANONICAL_STRINGS`
+names a prebuilt observer, otherwise `MAKOTO_SEED` names the compiler.
+Use `--write` on a source generator only when explicitly regenerating a
+reviewed Lean module.
 
 The [slice and renderer checks](src/sources.mkt) compare the production
 items against reviewed Rust tokens in `*.txt`. The two slice templates
@@ -34,8 +36,10 @@ leave a `CONDITION` marker for the actual Rust expression. The reader parses
 that expression and compares its Lean translation with the tracked definition.
 The renderer check derives four decisions from the actual let arm before
 running the checked examples. Each row of a `.tsv` file names a single
-control edit. The [interning probe](src/intern.mkt) extracts the production
-method and storage layout for the independent Rust linear-scan oracle.
+control edit. The interning check runs the production lowerer
+[`np_lower.mkt`](../../../../../toolchain/nativeproof/np_lower.mkt) against
+the independent linear scan in
+[`probes.mkt.in`](../production/lower/probes.mkt.in).
 
 The worklist checks use a restricted set of Rust operations for assignment
 and propagation. The [launcher](worklist.sh) compiles the extracted methods

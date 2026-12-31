@@ -89,6 +89,9 @@ fn a_resumed_search_continues_the_same_sequence() uses alloc, time, io {
         }
         assert r.best == full.best;
         assert run::descent(&r, &bounds, &obs) == run::descent(&full, &bounds, &all);
+        for j in 0usize..bounds.len() {
+            assert run::steps(&r,&bounds,&obs,j) == run::steps(&full,&bounds,&all,j);
+        }
     }
 }
 
@@ -132,12 +135,12 @@ fn bad_prior_measurements_are_rejected() uses alloc, time, io {
     vec_push(&mut bounds, Axis { lo: 0, hi: 9, lower: true, upper: true });
     // Duplicate input, below the lower bound, above the upper bound,
     // or a cost without its input. No invalid history may call the score.
-    for bad in 0usize..4 {
+    for bad in 0usize..5 {
         let mut prior: Vec<BigInt> = vec_new();
         assert vec_try_reserve(&mut prior, 4);
-        if bad == 0 {
+        if bad == 0 || bad == 4 {
             vec_push(&mut prior, 1BigInt);
-            vec_push(&mut prior, 9BigInt);
+            vec_push(&mut prior, if bad == 0 { 9BigInt } else { 0BigInt });
             vec_push(&mut prior, 1BigInt);
         } else if bad == 1 {
             vec_push(&mut prior, -1BigInt);
@@ -145,10 +148,14 @@ fn bad_prior_measurements_are_rejected() uses alloc, time, io {
             vec_push(&mut prior, 10BigInt);
         }
         vec_push(&mut prior, 0BigInt);
-        let mut obs: Vec<BigInt> = vec_new();
-        let mut r = run::new(score::bumpy(), &bounds, 3, 0);
-        assert !run::resume(&mut r, &bounds, &mut obs, &prior, Some(10BigInt), None);
-        assert r.stop == run::INVALID && r.source.calls == 0 && obs.len() == 0;
+        for mode in 0usize..2 {
+            let mut target: Option<BigInt> = None;
+            if mode == 1 { target = Some(10BigInt); }
+            let mut obs: Vec<BigInt> = vec_new();
+            let mut r = run::new(score::bumpy(), &bounds, 3, 0);
+            assert !run::resume(&mut r, &bounds, &mut obs, &prior, target, None);
+            assert r.stop == run::INVALID && r.source.calls == 0 && obs.len() == 0;
+        }
     }
 }
 
@@ -162,21 +169,23 @@ fn saved_results_report_every_row_before_stopping() uses alloc, time, io {
     let mut start: Vec<BigInt> = vec_new();
     assert vec_try_reserve(&mut start,1);
     vec_push(&mut start,0BigInt);
-    for mode in 0usize..2 {
+    for mode in 0usize..3 {
         let mut obs: Vec<BigInt> = vec_new();
         let mut source = score::bumpy();
-        source.guide = 1;
+        if mode != 2 { source.guide = 1; }
         let mut r = run::new(source,&bounds,5,0);
         if mode == 0 {
             assert run::resume(&mut r,&bounds,&mut obs,&prior,Some(8BigInt),Some(2BigInt));
-        } else {
+        } else if mode == 1 {
             assert run::resume(&mut r,&bounds,&mut obs,&prior,None,Some(2BigInt));
+        } else {
+            assert run::resume(&mut r,&bounds,&mut obs,&prior,Some(8BigInt),None);
         }
         let stop = joint::explore(&mut r,&bounds,&mut obs,&start);
         assert r.best == 2 && r.calls == 4 && r.reused == 4;
         assert r.source.calls == 0 && r.evaluations == 0;
         assert run::value(&r,&obs,2) == 2 && !run::descent(&r,&bounds,&obs);
-        if mode == 0 { assert r.stop == run::TARGET; }
+        if mode != 1 { assert r.stop == run::TARGET; }
         else { assert r.stop == run::LOWER_BOUND; }
     }
 }
@@ -206,8 +215,7 @@ fn bad_domains_and_failed_measurements() uses alloc, time, io {
     assert obs.len() == 4;
 }
 
-#[test]
-fn guides_only_suggest_measured_improvements() uses alloc, time, io {
+fn check_guides(floor: Option<BigInt>) uses alloc, time, io {
     let bounds = [open()];
     let empty: Vec<BigInt> = vec_new();
     let mut start: Vec<BigInt> = vec_new();
@@ -221,7 +229,7 @@ fn guides_only_suggest_measured_improvements() uses alloc, time, io {
         source.wave = true;
         source.guide = mode;
         let mut r = run::new(source,&bounds,400,0);
-        assert run::resume(&mut r,&bounds,&mut obs,&empty,Some(0BigInt),Some(0BigInt));
+        assert run::resume(&mut r,&bounds,&mut obs,&empty,Some(0BigInt),floor);
         let halt = joint::search(&mut r,&bounds,&mut obs,&start,&mut proposed);
         assert r.stop == run::TARGET && run::input(&r,&obs,r.best,0) == (1BigInt << 100)+99;
         assert r.source.calls == r.calls && r.evaluations >= r.proposals;
@@ -236,6 +244,12 @@ fn guides_only_suggest_measured_improvements() uses alloc, time, io {
             if mode == 5 { assert proposed.len() == 0 && r.evaluations > 0 && r.proposals == 0; }
         }
     }
+}
+
+#[test]
+fn guides_only_suggest_measured_improvements() uses alloc, time, io {
+    check_guides(None);
+    check_guides(Some(0BigInt));
 }
 
 #[test]

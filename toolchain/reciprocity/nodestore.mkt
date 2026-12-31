@@ -1,0 +1,352 @@
+// Project kernel.mkt's compact node constructor from the generated C.
+// A hit tests three fields in order. A miss reserves a complete row,
+// computes both bounds, writes eight words and publishes the old length.
+mod prooflex;
+mod cpattern;
+use prooflex::Scan;
+use prooflex::same;
+use cpattern::Names;
+use cpattern::Shape;
+use cpattern::Spans;
+use cpattern::define;
+use cpattern::eat;
+use cpattern::function;
+use cpattern::gap;
+use cpattern::hygiene;
+use cpattern::keep;
+use cpattern::lex;
+use cpattern::line;
+use cpattern::number;
+use cpattern::once;
+use cpattern::pass;
+use cpattern::shape;
+
+struct Row { pushes: [usize;8], gate: [usize;3] }
+struct Headers { proto: [usize;4], body: [usize;4] }
+
+// Slots 250..254 hold function names across all scopes. A getter
+// declaration, its body, and every use must have one numbered identity.
+fn role(token: &[u8]) -> usize {
+    if function(&token,b"_tag") { return 0; }
+    if function(&token,b"_first") { return 1; }
+    if function(&token,b"_second") { return 2; }
+    if function(&token,b"_node") { return 3; }
+    4
+}
+fn reference(s: &[u8], p: &mut Scan, n: &Names, k: usize) -> bool {
+    match lex(&s,&mut p) {
+        Some(i) => { return n.end[k] != 0 && same(&s[i..p.at],&s[n.at[k]..n.end[k]]); },
+        None => { return false; },
+    }
+}
+fn locate(s: &[u8], n: &mut Names, h: &mut Headers) -> Option<()> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut cond = 0usize;
+    let mut start = 0usize;
+    let mut fresh = true;
+    let mut reserve = 0usize;
+    let mut push = 0usize;
+    while true {
+        gap(&s,&mut p)?;
+        if p.at == s.len() { break; }
+        if s[p.at] == 35 {
+            let mut w = Scan { at: p.at };
+            if eat(&s,&mut w,&mut n,b"#endif") {
+                if cond == 0 { return None; }
+                cond -= 1;
+            } else if eat(&s,&mut w,&mut n,b"#if") || eat(&s,&mut w,&mut n,b"#ifdef")
+                || eat(&s,&mut w,&mut n,b"#ifndef") { cond += 1; }
+            pass(&s,&mut p)?;
+        } else {
+            let i = lex(&s,&mut p)?;
+            if fresh { start = i; }
+            let r = role(&s[i..p.at]);
+            if r < 4 {
+                let k = 250+r;
+                if n.end[k] == 0 {
+                    n.at[k] = i;
+                    n.end[k] = p.at;
+                } else if !same(&s[i..p.at],&s[n.at[k]..n.end[k]]) { return None; }
+                if depth == 0 {
+                    if cond != 0 || start == 0 { return None; }
+                    if h.proto[r] == 0 { h.proto[r] = start; }
+                    else if h.body[r] == 0 { h.body[r] = start; }
+                    else { return None; }
+                }
+            }
+            if depth == 0 {
+                if same(&s[i..p.at],b"f_slot_vec_try_reserve") { reserve += 1; }
+                if same(&s[i..p.at],b"f_slot_vec_push") { push += 1; }
+            }
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+            fresh = depth == 0 && (s[i] == 59 || s[i] == 125);
+        }
+    }
+    if depth != 0 || cond != 0 || reserve != 1 || push != 1 { return None; }
+    Some(())
+}
+fn signature(s: &[u8], n: &mut Names, a: &mut Spans, i: usize, start: usize, proto: bool) -> Option<usize> {
+    let mut p = Scan { at: start };
+    if i < 3 {
+        if !eat(&s,&mut p,&mut n,b"m_usize") { return None; }
+    } else if !eat(&s,&mut p,&mut n,b"m_opt_usize") { return None; }
+    if !reference(&s,&mut p,&n,250+i) { return None; }
+    if i < 3 {
+        if !eat(&s,&mut p,&mut n,b"(const Rarena *v_a,m_usize v_t)") { return None; }
+    } else if !eat(&s,&mut p,&mut n,b"(Rarena *v_a,m_usize v_k,m_usize v_x,m_usize v_y)") { return None; }
+    if proto {
+        if !eat(&s,&mut p,&mut n,b";") { return None; }
+    } else if !eat(&s,&mut p,&mut n,b"{") { return None; }
+    keep(&mut a,start,p.at)?;
+    Some(p.at)
+}
+fn runtime(s: &[u8], n: &mut Names, a: &mut Spans) -> Option<()> {
+    once(&s,&mut n,&mut a,b"typedef _Bool m_bool;")?;
+    once(&s,&mut n,&mut a,b"typedef uint64_t m_u64, m_usize;")?;
+    once(&s,&mut n,&mut a,b"typedef __int128 m_int;")?;
+    once(&s,&mut n,&mut a,b"typedef struct {m_bool some; m_usize value;} m_opt_usize;")?;
+    once(&s,&mut n,&mut a,b"typedef struct {m_usize *data; m_usize len,cap;} m_slots;")?;
+    once(&s,&mut n,&mut a,b"typedef struct {const m_u64 *data; m_usize len;} m_words;")?;
+    once(&s,&mut n,&mut a,b"typedef struct {m_slots field_data; m_slots field_buckets; m_slots field_rules; m_usize field_fresh; m_usize field_budget; m_usize field_want; m_usize field_got; m_usize field_site;} Rarena;")?;
+    once(&s,&mut n,&mut a,b"static void check(m_bool b){if(!b){fputs(\"Makoto runtime check failed\\n\",stderr);exit(101);}}")?;
+    once(&s,&mut n,&mut a,b"static m_u64 add(m_u64 a,m_u64 b,m_u64 max){check(b<=max && a<=max-b);return a+b;}")?;
+    once(&s,&mut n,&mut a,b"static m_u64 sub(m_u64 a,m_u64 b,m_u64 max){check(a<=max && b<=a);return a-b;}")?;
+    once(&s,&mut n,&mut a,b"static m_u64 mul(m_u64 a,m_u64 b,m_u64 max){check(b<=max && (!b || a<=max/b));return a*b;}")?;
+    once(&s,&mut n,&mut a,b"static m_u64 remu(m_u64 a,m_u64 b,m_u64 max){check(a<=max && b && b<=max);return a%b;}")?;
+    once(&s,&mut n,&mut a,b"static m_u64 word(m_words s,m_usize i){check(i<s.len);return s.data[i];}")?;
+    let start = once(&s,&mut n,&mut a,b"static m_bool f_slot_vec_try_reserve(m_slots *v,m_usize n){")?;
+    let mut p = Scan { at: start };
+    if !eat(&s,&mut p,&mut n,b"m_usize limit=SIZE_MAX/sizeof(*v->data);if(n>limit-v->len)return 0;")
+        || !eat(&s,&mut p,&mut n,b"m_usize needed=v->len+n;if(needed<=v->cap)return 1;")
+        || !eat(&s,&mut p,&mut n,b"if(v->cap<=limit/2 && needed<v->cap*2)needed=v->cap*2;")
+        || !eat(&s,&mut p,&mut n,b"m_usize *p=realloc(v->data,needed*sizeof(*p));if(!p)return 0;")
+        || !eat(&s,&mut p,&mut n,b"v->data=p;v->cap=needed;return 1;}") { return None; }
+    keep(&mut a,start,p.at)?;
+    once(&s,&mut n,&mut a,b"static void f_slot_vec_push(m_slots *v,m_usize x){check(v->len<v->cap);v->data[v->len++]=x;}")?;
+    Some(())
+}
+fn getter(s: &[u8], n: &mut Names, a: &mut Spans, j: usize, start: usize) -> Option<()> {
+    for i in 0usize..240 { n.end[i] = 0; }
+    let mut p = Scan { at: start };
+    if !eat(&s,&mut p,&mut n,b"Rarena prior_v_a = *v_a; m_usize D1 = v_t;") { return None; }
+    if j == 0 {
+        if !eat(&s,&mut p,&mut n,b"m_usize D2 = word(WORDS(v_a->field_data),T1); return T2; }") { return None; }
+    } else {
+        if !eat(&s,&mut p,&mut n,b"m_usize D2 =") || number(&s,&mut p,b"ULL")? != j
+            || !eat(&s,&mut p,&mut n,b"; m_usize D3 = add(T1,T2,UINT64_MAX);")
+            || !eat(&s,&mut p,&mut n,b"m_usize D4 = word(WORDS(v_a->field_data),T3); return T4; }") { return None; }
+    }
+    keep(&mut a,start,p.at)
+}
+fn bucket(s: &[u8], p: &mut Scan, n: &mut Names) -> bool {
+    eat(&s,&mut p,&mut n,b"Rarena prior_v_a = *v_a; m_usize D1 = v_a->field_budget; m_usize D2 = 0ULL;")
+        && eat(&s,&mut p,&mut n,b"m_bool D3 = (m_int)T1==(m_int)T2; if (T3) { m_opt_usize D4 = (m_opt_usize){0}; return T4; } else { }")
+        && eat(&s,&mut p,&mut n,b"m_usize D5 = v_a->field_budget; m_usize D6 = 1ULL; v_a->field_budget = sub(T5,T6,UINT64_MAX);")
+        && eat(&s,&mut p,&mut n,b"m_usize D7 = v_k; m_usize D8 = 65537ULL; m_usize D9 = mul(T7,T8,UINT64_MAX);")
+        && eat(&s,&mut p,&mut n,b"m_usize D10 = v_x; m_usize D11 = 2097169ULL; m_usize D12 = remu(T10,T11,UINT64_MAX);")
+        && eat(&s,&mut p,&mut n,b"m_usize D13 = add(T9,T12,UINT64_MAX); m_usize D14 = T13; m_usize D15 = 104729ULL;")
+        && eat(&s,&mut p,&mut n,b"m_usize D16 = mul(T14,T15,UINT64_MAX); m_usize D17 = v_y; m_usize D18 = 2097169ULL;")
+        && eat(&s,&mut p,&mut n,b"m_usize D19 = remu(T17,T18,UINT64_MAX); m_usize D20 = add(T16,T19,UINT64_MAX);")
+        && eat(&s,&mut p,&mut n,b"m_usize D21 = T20; m_usize D22 = 2097169ULL; m_usize D23 = remu(T21,T22,UINT64_MAX);")
+        && eat(&s,&mut p,&mut n,b"m_usize v_h = T23; m_usize D24 = v_h; m_usize D25 = word(WORDS(v_a->field_buckets),T24); m_usize v_p = T25;")
+}
+// An operand can be projected only if it denotes a bound value of
+// the HOL function. The metadata and link are not in scope at a hit.
+fn operand(s: &[u8], p: &mut Scan, store: bool) -> Option<usize> {
+    let i = lex(&s,&mut p)?;
+    if same(&s[i..p.at],b"v_k") { return Some(0); }
+    if same(&s[i..p.at],b"v_x") { return Some(1); }
+    if same(&s[i..p.at],b"v_y") { return Some(2); }
+    if !store { return None; }
+    if same(&s[i..p.at],b"v_loose") { return Some(3); }
+    if same(&s[i..p.at],b"v_free") { return Some(4); }
+    if same(&s[i..p.at],b"v_link") { return Some(5); }
+    if same(&s[i..p.at],b"0ULL") { return Some(6); }
+    None
+}
+fn search(s: &[u8], p: &mut Scan, n: &mut Names, r: &mut Row) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"{ m_bool entered = 0; m_z previous = {0}; for (;;) { m_usize D26 = v_p; m_usize D27 = 0ULL;")
+        || !eat(&s,&mut p,&mut n,b"m_bool D28 = (m_int)T26!=(m_int)T27; if (!T28) break;")
+        || !eat(&s,&mut p,&mut n,b"const Rarena *D29 = v_a; m_usize D30 = v_p; m_usize D31 =")
+        || !reference(&s,&mut p,&n,250) || !eat(&s,&mut p,&mut n,b"(T29,T30); m_usize D32 =") { return None; }
+    let tag = operand(&s,&mut p,false)?;
+    r.gate[0] = tag;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D33 = (m_int)T31==(m_int)T32; m_bool D34 = T33; if (T34) {")
+        || !eat(&s,&mut p,&mut n,b"const Rarena *D35 = v_a; m_usize D36 = v_p; m_usize D37 =")
+        || !reference(&s,&mut p,&n,251) || !eat(&s,&mut p,&mut n,b"(T35,T36); m_usize D38 =") { return None; }
+    let first = operand(&s,&mut p,false)?;
+    r.gate[1] = first;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D39 = (m_int)T37==(m_int)T38; T34 = T39; } m_bool D40 = T34; if (T40) {")
+        || !eat(&s,&mut p,&mut n,b"const Rarena *D41 = v_a; m_usize D42 = v_p; m_usize D43 =")
+        || !reference(&s,&mut p,&n,252) || !eat(&s,&mut p,&mut n,b"(T41,T42); m_usize D44 =") { return None; }
+    let second = operand(&s,&mut p,false)?;
+    r.gate[2] = second;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D45 = (m_int)T43==(m_int)T44; T40 = T45; } if (T40) {")
+        || !eat(&s,&mut p,&mut n,b"m_usize D46 = v_p; m_opt_usize D47 = (m_opt_usize){1,T46}; return T47; } else { }")
+        || !eat(&s,&mut p,&mut n,b"m_usize D48 = v_p; m_usize D49 = 7ULL; m_usize D50 = add(T48,T49,UINT64_MAX);")
+        || !eat(&s,&mut p,&mut n,b"m_usize D51 = word(WORDS(v_a->field_data),T50); v_p = T51; } }") { return None; }
+    Some(())
+}
+fn reserve(s: &[u8], p: &mut Scan, n: &mut Names) -> bool {
+    eat(&s,&mut p,&mut n,b"m_usize D52 = v_a->field_data.len; m_usize v_t = T52; m_usize D53 = v_t; m_usize D54 = 160000000ULL;")
+        && eat(&s,&mut p,&mut n,b"m_bool D55 = (m_int)T53>=(m_int)T54; m_bool D56 = T55; if (!T56) {")
+        && eat(&s,&mut p,&mut n,b"m_slots *D57 = &v_a->field_data; m_usize D58 = 8ULL; m_bool D59 = f_slot_vec_try_reserve(T57,T58);")
+        && eat(&s,&mut p,&mut n,b"m_bool D60 = !T59; T56 = T60; } if (T56) { m_opt_usize D61 = (m_opt_usize){0}; return T61; } else { }")
+}
+fn classify(s: &[u8], p: &mut Scan, n: &mut Names) -> bool {
+    eat(&s,&mut p,&mut n,b"m_usize D62 = 0ULL; m_usize v_loose = T62; m_usize D63 = 0ULL; m_usize v_free = T63;")
+        && eat(&s,&mut p,&mut n,b"m_usize D64 = v_k; m_usize D65 = 2ULL; m_bool D66 = (m_int)T64==(m_int)T65; if (T66) {")
+        && eat(&s,&mut p,&mut n,b"m_usize D67 = v_x; m_usize D68 = 1ULL; m_usize D69 = add(T67,T68,UINT64_MAX); v_loose = T69; } else { }")
+        && eat(&s,&mut p,&mut n,b"m_usize D70 = v_k; m_usize D71 = 3ULL; m_bool D72 = (m_int)T70==(m_int)T71;")
+        && eat(&s,&mut p,&mut n,b"if (T72) { m_usize D73 = v_x; v_free = T73; } else { }")
+        && eat(&s,&mut p,&mut n,b"m_usize D74 = v_k; m_usize D75 = 8ULL; m_bool D76 = (m_int)T74==(m_int)T75; m_bool D77 = T76;")
+        && eat(&s,&mut p,&mut n,b"if (!T77) { m_usize D78 = v_k; m_usize D79 = 9ULL; m_bool D80 = (m_int)T78==(m_int)T79; T77 = T80; }")
+        && eat(&s,&mut p,&mut n,b"m_bool D81 = T77; if (!T81) { m_usize D82 = v_k; m_usize D83 = 10ULL;")
+        && eat(&s,&mut p,&mut n,b"m_bool D84 = (m_int)T82==(m_int)T83; T81 = T84; } m_bool D85 = T81; if (!T85) {")
+        && eat(&s,&mut p,&mut n,b"m_usize D86 = v_k; m_usize D87 = 11ULL; m_bool D88 = (m_int)T86==(m_int)T87; T85 = T88; } if (T85) {")
+}
+fn bounds(s: &[u8], p: &mut Scan, n: &mut Names) -> bool {
+    eat(&s,&mut p,&mut n,b"m_usize D89 = v_y; m_usize D90 = 3ULL; m_usize D91 = add(T89,T90,UINT64_MAX);")
+        && eat(&s,&mut p,&mut n,b"m_usize D92 = word(WORDS(v_a->field_data),T91); v_loose = T92;")
+        && eat(&s,&mut p,&mut n,b"m_usize D93 = v_k; m_usize D94 = 10ULL; m_bool D95 = (m_int)T93!=(m_int)T94; m_bool D96 = T95;")
+        && eat(&s,&mut p,&mut n,b"if (T96) { m_usize D97 = v_loose; m_usize D98 = 0ULL; m_bool D99 = (m_int)T97>(m_int)T98; T96 = T99; }")
+        && eat(&s,&mut p,&mut n,b"if (T96) { m_usize D100 = v_loose; m_usize D101 = 1ULL; v_loose = sub(T100,T101,UINT64_MAX); } else { }")
+        && eat(&s,&mut p,&mut n,b"m_usize D102 = v_x; m_usize D103 = 3ULL; m_usize D104 = add(T102,T103,UINT64_MAX);")
+        && eat(&s,&mut p,&mut n,b"m_usize D105 = word(WORDS(v_a->field_data),T104); m_usize D106 = v_loose;")
+        && eat(&s,&mut p,&mut n,b"m_bool D107 = (m_int)T105>(m_int)T106; if (T107) { m_usize D108 = v_x; m_usize D109 = 3ULL;")
+        && eat(&s,&mut p,&mut n,b"m_usize D110 = add(T108,T109,UINT64_MAX); m_usize D111 = word(WORDS(v_a->field_data),T110); v_loose = T111; } else { }")
+        && eat(&s,&mut p,&mut n,b"m_usize D112 = v_y; m_usize D113 = 4ULL; m_usize D114 = add(T112,T113,UINT64_MAX);")
+        && eat(&s,&mut p,&mut n,b"m_usize D115 = word(WORDS(v_a->field_data),T114); v_free = T115;")
+        && eat(&s,&mut p,&mut n,b"m_usize D116 = v_x; m_usize D117 = 4ULL; m_usize D118 = add(T116,T117,UINT64_MAX);")
+        && eat(&s,&mut p,&mut n,b"m_usize D119 = word(WORDS(v_a->field_data),T118); m_usize D120 = v_free;")
+        && eat(&s,&mut p,&mut n,b"m_bool D121 = (m_int)T119>(m_int)T120; if (T121) { m_usize D122 = v_x; m_usize D123 = 4ULL;")
+        && eat(&s,&mut p,&mut n,b"m_usize D124 = add(T122,T123,UINT64_MAX); m_usize D125 = word(WORDS(v_a->field_data),T124); v_free = T125; } else { } } else { }")
+}
+// Each push must use the two temporaries introduced immediately
+// before it. Keep earlier bindings live to reject any redeclaration.
+fn push(s: &[u8], p: &mut Scan, n: &mut Names, slot: usize) -> Option<usize> {
+    let k = 130+2*slot;
+    if !eat(&s,&mut p,&mut n,b"m_slots *") { return None; }
+    let dest = lex(&s,&mut p)?;
+    if !define(&s,&mut n,k,dest,p.at) || !eat(&s,&mut p,&mut n,b"= &v_a->field_data; m_usize") { return None; }
+    let val = lex(&s,&mut p)?;
+    if !define(&s,&mut n,k+1,val,p.at) || !eat(&s,&mut p,&mut n,b"=") { return None; }
+    let which = operand(&s,&mut p,true)?;
+    if !eat(&s,&mut p,&mut n,b"; f_slot_vec_push(") || !reference(&s,&mut p,&n,k)
+        || !eat(&s,&mut p,&mut n,b",") || !reference(&s,&mut p,&n,k+1)
+        || !eat(&s,&mut p,&mut n,b");") { return None; }
+    Some(which)
+}
+fn append(s: &[u8], p: &mut Scan, n: &mut Names, r: &mut Row) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"m_usize D126 = v_h; m_usize D127 = word(WORDS(v_a->field_buckets),T126); m_usize v_link = T127;") {
+        return None;
+    }
+    for i in 0usize..8 {
+        let value = push(&s,&mut p,&mut n,i)?;
+        r.pushes[i] = value;
+    }
+    if !eat(&s,&mut p,&mut n,b"m_usize D146 = v_h; check(T146<v_a->field_buckets.len); m_usize D147 = v_t;")
+        || !eat(&s,&mut p,&mut n,b"check(T146<v_a->field_buckets.len); v_a->field_buckets.data[T146] = T147;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D148 = v_t; m_opt_usize D149 = (m_opt_usize){1,T148}; return T149; }") {
+        return None;
+    }
+    Some(())
+}
+fn read(s: &[u8], r: &mut Row) -> Option<()> {
+    let mut n = Names { at: [0usize;256], end: [0usize;256] };
+    let mut a = Spans { from: [0usize;64], to: [0usize;64], count: 0 };
+    let mut file = Shape { depth: 0, cond: 0, stack: [0usize;8], literal: 0, words: 0, rename: 0, entries: 0 };
+    shape(&s,&mut n,&mut file)?;
+    let mut h = Headers { proto: [0usize;4], body: [0usize;4] };
+    locate(&s,&mut n,&mut h)?;
+    keep(&mut a,file.literal,line(&s,file.literal))?;
+    keep(&mut a,file.words,line(&s,file.words))?;
+    for j in 0usize..4 {
+        if h.proto[j] == 0 || h.proto[j] >= h.body[j] { return None; }
+        signature(&s,&mut n,&mut a,j,h.proto[j],true)?;
+        let start = signature(&s,&mut n,&mut a,j,h.body[j],false)?;
+        h.body[j] = start;
+    }
+    runtime(&s,&mut n,&mut a)?;
+    for j in 0usize..3 { getter(&s,&mut n,&mut a,j,h.body[j])?; }
+    for j in 0usize..a.count { if a.to[j] > h.body[3] { return None; } }
+    for i in 0usize..240 { n.end[i] = 0; }
+    let mut p = Scan { at: h.body[3] };
+    if !bucket(&s,&mut p,&mut n) { return None; }
+    search(&s,&mut p,&mut n,&mut r)?;
+    if !reserve(&s,&mut p,&mut n) || !classify(&s,&mut p,&mut n) || !bounds(&s,&mut p,&mut n) { return None; }
+    append(&s,&mut p,&mut n,&mut r)?;
+    keep(&mut a,h.body[3],p.at)?;
+    hygiene(&s,&mut n,&a)
+}
+fn value(v: usize) uses io {
+    if v == 0 { print_str("k"); }
+    else if v == 1 { print_str("x"); }
+    else if v == 2 { print_str("y"); }
+    else if v == 3 { print_str("loose"); }
+    else if v == 4 { print_str("free"); }
+    else if v == 5 { print_str("link"); }
+    else { print_str("McZero"); }
+}
+fn emit(r: &Row) uses io {
+    print_str("(def ErStore (-> MsWord MsWord MsWord MsWord MsWord MsWord RwRow) (fn k MsWord x MsWord y MsWord loose MsWord free MsWord link MsWord (FwRow");
+    for i in 0usize..8 { print_str(" "); value(r.pushes[i]); }
+    print_str(")))\n");
+    print_str("(def ErGate (-> MsWord MsWord MsWord MsWord MsWord MsWord Prop) (fn k MsWord x MsWord y MsWord a MsWord b MsWord c MsWord (And (McWordEq a ");
+    value(r.gate[0]); print_str(") (And (McWordEq b ");
+    value(r.gate[1]); print_str(") (McWordEq c ");
+    value(r.gate[2]); print_str(")))))\n");
+}
+fn main() -> u8 uses io, alloc {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if c == 13 || s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    let mut r = Row { pushes: [0usize;8], gate: [0usize;3] };
+    if read(&s,&mut r) == None { return 1; }
+    emit(&r);
+    0
+}
+
+#[test]
+fn operands() {
+    let mut p = Scan { at: 0 };
+    let s = b"v_k v_x v_y v_loose v_free v_link 0ULL";
+    for i in 0usize..7 { assert operand(&s,&mut p,true) == Some(i); }
+    p.at = 0;
+    for i in 0usize..3 { assert operand(&s,&mut p,false) == Some(i); }
+    assert operand(&s,&mut p,false) == None;
+    p.at = 0;
+    assert operand(b"00ULL",&mut p,true) == None;
+    p.at = 0;
+    assert operand(b"v_t",&mut p,true) == None;
+}
+#[test]
+fn push_order() {
+    let mut n = Names { at: [0usize;256], end: [0usize;256] };
+    let mut p = Scan { at: 0 };
+    let s = b"m_slots *t1_2=&v_a->field_data; m_usize t2_3=v_link; f_slot_vec_push(t1_2,t2_3); m_slots *t3_4=&v_a->field_data; m_usize t4_5=v_y; f_slot_vec_push(t3_4,t2_3);";
+    assert push(&s,&mut p,&mut n,0) == Some(5usize);
+    assert push(&s,&mut p,&mut n,1) == None;
+    p.at = 0;
+    assert push(&s,&mut p,&mut n,2) == None;
+}
+#[test]
+fn push_identity() {
+    let mut n = Names { at: [0usize;256], end: [0usize;256] };
+    let mut p = Scan { at: 0 };
+    assert push(b"m_slots *t1_2=&v_a->field_buckets; m_usize t2_3=v_x; f_slot_vec_push(t1_2,t2_3);",&mut p,&mut n,0) == None;
+    p.at = 0;
+    assert push(b"m_slots *t1_2=&v_a->field_data; m_usize t2_3=v_x; f_slot_vec_push(t2_3,t1_2);",&mut p,&mut n,0) == None;
+}

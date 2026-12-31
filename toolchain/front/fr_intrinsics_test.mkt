@@ -1,0 +1,199 @@
+// The declarations of the built-in operations are checked before the records
+// use them. The changes to std/intrinsics.spec.mkt below and what must follow
+// from them are those of the tests in src/intrinsics.rs and
+// src/intrinsics/crypto.rs of the Rust front end. No program can give the
+// compiler other declarations, so they cannot be stored cases.
+use fr_core::at;
+use fr_core::item;
+use fr_core::size;
+use fr_state::put;
+
+fn passed(r: Option<bool>) -> bool { match r { Some(ok) => ok, None => false, } }
+
+fn standard() -> Option<Vec<u8>> uses alloc, fs {
+    match std::file_snapshot::read(b"std/intrinsics.spec.mkt", 1048576) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn begins(t: &[u8], i: usize, head: &[u8]) -> bool {
+    let mut k = 0usize;
+    while k < head.len() {
+        if i + k >= t.len() || t[i + k] != head[k] { return false; }
+        k += 1;
+    }
+    true
+}
+// The first place of `word` from `from` on, or the end.
+fn place_in(t: &[u8], from: usize, word: &[u8]) -> usize {
+    let mut i = from;
+    while i < t.len() && !begins(&t, i, &word) { i += 1; }
+    i
+}
+fn declaration(t: &[u8], op: u64) -> usize uses alloc {
+    let mut head: Vec<u8> = vec_new();
+    put(&mut head, b"pub fn ");
+    core_types::host_name(op, &mut head);
+    put(&mut head, b"(");
+    place_in(&t, 0, &head)
+}
+
+// The declarations with the first `before` from `from` on replaced.
+fn replaced(t: &[u8], from: usize, before: &[u8], after: &[u8]) -> Vec<u8> uses alloc {
+    let i = place_in(&t, from, &before);
+    assert i < t.len();
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, &t[..i]);
+    put(&mut out, &after);
+    put(&mut out, &t[i + before.len()..]);
+    out
+}
+
+// What became of the record of an operation: its clauses, the functions of
+// the input, and whether the one error names the operation.
+#[derive(Copy)]
+struct Made { good: bool, pre: usize, post: usize, functions: usize, placed: bool, errors: usize, named: bool }
+
+fn made(op: u64, t: &[u8]) -> Option<Made> uses alloc {
+    let mut e = fr_state::env(true)?;
+    let mut input = diag::sources();
+    let f = diag::add_source(&mut input, b"src/main.mkt", b"fn main() {}");
+    let names = fr_load::Names { linked: vec_new(), std: vec_new(), legacy: vec_new() };
+    if !fr_load::load(&mut e, &input, &names) { return None; }
+    let id = fr_state::intrinsic_id(&mut e, fr_state::intrinsic(core_ids::INTRINSIC_HOST, op), 0, diag::span(0, 3, 7));
+    let mut extra: Vec<u64> = vec_new();
+    let mut fns: Vec<u64> = vec_new();
+    let mut specs: Vec<u64> = vec_new();
+    let good = fr_intrinsics::records(&mut e, &t, 7, 0, &mut extra, &mut fns, &mut specs);
+    let mut all = Made { good: good, pre: 0, post: 0, functions: specs.len(), placed: false, errors: diag::count(&e.diags), named: false };
+    if fns.len() == 1 {
+        all.pre = size(&e, at(&e, fns[0], core_ids::FUNC_REQUIRES));
+        all.post = size(&e, at(&e, fns[0], core_ids::FUNC_ENSURES));
+    }
+    if specs.len() == 1 {
+        let place = fr_core::place_of(&e, at(&e, specs[0], core_ids::SPECFN_SPAN));
+        all.placed = place.file == 0 && place.lo == 3 && place.hi == 7;
+    }
+    if all.errors == 1 && diag::has_code(&e.diags, 0, b"U0008") {
+        let mut message: Vec<u8> = vec_new();
+        let mut word: Vec<u8> = vec_new();
+        diag::put_message(&mut message, &e.diags, 0);
+        core_types::host_name(op, &mut word);
+        all.named = place_in(&message, 0, &word) < message.len();
+    }
+    Some(all)
+}
+fn refused(op: u64, t: &[u8]) -> Option<bool> uses alloc {
+    let all = made(op, &t)?;
+    Some(!all.good && all.errors == 1 && all.named && all.functions == 0)
+}
+
+// An operation has its contract, and not with one more clause.
+fn clause_added(t: &[u8], op: u64, post: usize, clause: &[u8]) -> Option<bool> uses alloc {
+    let own = made(op, &t)?;
+    let mut line: Vec<u8> = vec_new();
+    put(&mut line, b"\n    ");
+    put(&mut line, &clause);
+    put(&mut line, b"\n");
+    let from = declaration(&t, op);
+    let changed = replaced(&t, from, b"\n", &line);
+    let other = refused(op, &changed)?;
+    Some(own.good && own.errors == 0 && own.pre == 0 && own.post == post && other)
+}
+fn added_body() -> Option<bool> uses alloc, fs {
+    let t = standard()?;
+    let read = clause_added(&t, core_ids::HOSTOP_READAT, 2, b"requires pos > 0")?;
+    let alpn = clause_added(&t, core_ids::HOSTOP_TLSALPN, 2, b"requires h > 0")?;
+    let server = clause_added(&t, core_ids::HOSTOP_TLSSERVER, 1, b"requires h > 0")?;
+    let receive = clause_added(&t, core_ids::HOSTOP_RECV, 2, b"requires n > 0")?;
+    let random = clause_added(&t, core_ids::HOSTOP_RANDOM, 2, b"ensures result >= 0 ==> written(out) == written(out)")?;
+    Some(read && alpn && server && receive && random)
+}
+#[test]
+fn changed_host_declarations_are_refused() uses alloc, fs { assert passed(added_body()); }
+
+fn entries(t: &[u8]) -> Option<usize> uses alloc {
+    let mut e = fr_state::env(true)?;
+    let table = fr_intrinsics::declarations(&mut e, &t)?;
+    Some(table.len())
+}
+fn readable(t: &[u8]) -> bool uses alloc { match entries(&t) { Some(n) => n > 0, None => false, } }
+fn readable_with(t: &[u8], before: &[u8], after: &[u8]) -> bool uses alloc {
+    let changed = replaced(&t, 0, &before, &after);
+    readable(&changed)
+}
+fn public_with(t: &[u8], after: &[u8]) -> bool uses alloc {
+    readable_with(&t, b"pub spec fn x25519_public_of(sk: Seq<u8>) -> Seq<u8>;", &after)
+}
+fn symbol_body() -> Option<bool> uses alloc, fs {
+    let t = standard()?;
+    let own = readable(&t);
+    let gone = public_with(&t, b"");
+    let twice = public_with(&t, b"pub spec fn x25519_public_of(sk: Seq<u8>) -> Seq<u8>;pub spec fn x25519_public_of(sk: Seq<u8>) -> Seq<u8>;");
+    let hidden = public_with(&t, b"spec fn x25519_public_of(sk: Seq<u8>) -> Seq<u8>;");
+    let wide = public_with(&t, b"pub spec fn x25519_public_of(sk: Seq<u16>) -> Seq<u16>;");
+    let defined = public_with(&t, b"pub spec fn x25519_public_of(sk: Seq<u8>) -> Seq<u8> { sk }");
+    let renamed = public_with(&t, b"pub spec fn user_public_of(sk: Seq<u8>) -> Seq<u8>;");
+    assert own;
+    Some(!gone && !twice && !hidden && !wide && !defined && !renamed)
+}
+#[test]
+fn a_symbol_is_one_function_of_bytes_without_a_body() uses alloc, fs { assert passed(symbol_body()); }
+
+fn change(t: &[u8], op: u64, before: &[u8], after: &[u8]) -> Option<bool> uses alloc {
+    let from = declaration(&t, op);
+    let changed = replaced(&t, from, &before, &after);
+    refused(op, &changed)
+}
+fn guards_body() -> Option<bool> uses alloc, fs {
+    let t = standard()?;
+    let op = core_ids::HOSTOP_X25519PUBLIC;
+    let zero = change(&t, op, b"result == 32", b"result == 0")?;
+    let errors = change(&t, op, b"-4095 <= result", b"-1 <= result")?;
+    let start = change(&t, op, b"out[0 .. 32]", b"out[1 .. 32]")?;
+    let end = change(&t, op, b"out[0 .. 32]", b"out[0 .. 31]")?;
+    let always = change(&t, op, b"result >= 0 ==> ", b"")?;
+    let failure = change(&t, op, b"result >= 0", b"result <= 0")?;
+    let input = change(&t, op, b"written(out)", b"written(sk)")?;
+    let itself = change(&t, op, b"x25519_public_of(sk@)", b"x25519_public_of(out@)")?;
+    let other = change(&t, op, b"x25519_public_of(sk@)", b"user_public_of(sk@)")?;
+    assert zero && errors && start && end && always && failure && input && itself && other;
+    let own = made(op, &t)?;
+    assert own.good && own.errors == 0;
+    Some(own.placed && own.functions == 1 && own.post == 3 && own.pre == 0)
+}
+#[test]
+fn a_changed_guard_window_input_or_status_is_refused() uses alloc, fs { assert passed(guards_body()); }
+
+fn inputs_body() -> Option<bool> uses alloc, fs {
+    let t = standard()?;
+    let keys = change(&t, core_ids::HOSTOP_X25519SHARED, b"sk@, pk@", b"pk@, sk@")?;
+    let short = change(&t, core_ids::HOSTOP_MLKEM768PUBLIC, b"out[0 .. 1184]", b"out[0 .. 32]")?;
+    let seed = change(&t, core_ids::HOSTOP_MLKEM768DECAP, b"seed@, ct@", b"seed@")?;
+    assert keys && short && seed;
+    let sign = core_ids::HOSTOP_BLSSIGN;
+    let whole = change(&t, sign, b"prefix(msg@, n)", b"msg@")?;
+    let turned = change(&t, sign, b"dst@, aug@", b"aug@, dst@")?;
+    let status = change(&t, sign, b"result == 96", b"result == 32")?;
+    let costs = change(&t, core_ids::HOSTOP_ARGON2ID, b"salt@, memory, time_cost", b"salt@, time_cost, memory")?;
+    assert whole && turned && status && costs;
+    let count = change(&t, core_ids::HOSTOP_CHACHASEAL, b"prefix(aad@, an)", b"prefix(aad@, n)")?;
+    let tag = change(&t, core_ids::HOSTOP_CHACHASEAL, b"n as int + 16", b"n as int - 16")?;
+    assert count && tag;
+    let open = core_ids::HOSTOP_CHACHAOPEN;
+    let window = change(&t, open, b"out[0 .. n - 16]", b"out[0 .. n + 16]")?;
+    let data = change(&t, open, b"prefix(data@, n)", b"prefix(data@, an)")?;
+    let seal = change(&t, open, b"chacha_open_of(", b"chacha_seal_of(")?;
+    Some(window && data && seal)
+}
+#[test]
+fn reordered_and_shortened_inputs_are_refused() uses alloc, fs { assert passed(inputs_body()); }
+
+fn widths_body() -> Option<bool> uses alloc, fs {
+    let t = standard()?;
+    let sign = readable_with(&t, b"n: usize, dst: Seq<u8>", b"n: u32, dst: Seq<u8>");
+    let hash = readable_with(&t, b"n: usize, salt: Seq<u8>", b"n: Seq<u8>, salt: Seq<u8>");
+    let twice = readable_with(&t, b"fn chacha_open_of", b"fn chacha_seal_of");
+    let alone = readable_with(&t, b"fn os_bls_sign", b"fn os_other");
+    Some(!sign && !hash && !twice && !alone)
+}
+#[test]
+fn changed_widths_and_lone_symbols_are_refused() uses alloc, fs { assert passed(widths_body()); }

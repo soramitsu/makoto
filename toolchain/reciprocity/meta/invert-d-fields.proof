@@ -1,0 +1,37 @@
+; Representation equations for a state interpreted at a physical
+; buffer. Each key uses three cells. Head and type are columns five
+; and six. The length and all offsets are measured in words.
+(def DzFields (-> RwKey RwFlag RwAddr JfAddr RwAddr MsState BiI Prop)
+  (fn key RwKey flag RwFlag word RwAddr at JfAddr out RwAddr S MsState i BiI
+    (let t (FvAddr word at i) (let r (FvSlice at out i)
+      (And (RwEqual (McRow S t) (key (r BiZ) (r Pk1) (r Pk2) McZero))
+        (Pi P Prop (-> (-> (McWordEq (McTypeAt S t) (r Pk6))
+                           (McWordEq (McHeadAt S t) (r Pk5))
+                           (McFlagEq (McStateOf S t) (flag (r BiZ) (r Pk5))) P) P)))))))
+(def DzRange (-> DzRaw RwKey RwFlag RwAddr JfAddr BiI RwAddr MsState Prop)
+  (fn raw DzRaw key RwKey flag RwFlag word RwAddr at JfAddr N BiI out RwAddr S MsState
+    (Pi P Prop (-> (-> (RwLayout S (FvAddr word at) N)
+        (Pi q BiI (-> (BiLt q (at N BiZ)) (McWordEq (raw S q) (out q))))
+        (Pi i BiI (-> (BiLt i N) (DzFields key flag word at out S i))) P) P))))
+(def DzArena (-> DzRaw RwKey RwFlag RwAddr JfAddr BiI PdUnary CxView Prop)
+  (fn raw DzRaw key RwKey flag RwFlag word RwAddr at JfAddr N BiI ptr PdUnary view CxView
+    (Pi h RwAddr (DzRange raw key flag word at N (FbAt ptr h) (view h)))))
+(thm DzRows
+  (Pi raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr N BiI
+      out RwAddr S MsState G RwAddr
+    (-> (JfStride at IaEight) (JwRange word idx (at N BiZ))
+        (DzRange raw key flag word at N out S) (NwVView out (at N BiZ) G)
+        (FvView (DzMemory raw idx) S word at N G)))
+  (fn raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr N BiI
+      out RwAddr S MsState G RwAddr
+      stride (JfStride at IaEight) range (JwRange word idx (at N BiZ))
+      rep (DzRange raw key flag word at N out S) logical (NwVView out (at N BiZ) G)
+    (let addr (FvAddr word at) (let m (DzMemory raw idx)
+    (let layout (RwLayout S addr N) (let rows (FvRows m S addr at N G)
+      (rep (And layout rows)
+        (fn loc layout reads (Pi q BiI (-> (BiLt q (at N BiZ)) (McWordEq (raw S q) (out q))))
+            fields (Pi i BiI (-> (BiLt i N) (DzFields key flag word at out S i)))
+          (pair layout rows loc
+            (fn i BiI small (BiLt i N) P RwTest old (P (m S (addr i)))
+              (DzSlice at N out G i stride logical small P
+                (DzPacked raw idx word at N S out i stride range small reads P old))))))))))))

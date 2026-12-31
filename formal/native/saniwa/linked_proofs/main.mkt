@@ -1,0 +1,528 @@
+// Make and replay the Lean evidence about the linked Norito program.
+//   linked-proofs tools DISTRIBUTION
+//   linked-proofs decode BASE ID GOAL EVIDENCE
+//   linked-proofs native MODE IMAGE CORE OFUDA GOALS TEMPLATES WORK BUNDLE
+//   linked-proofs graph MODE IMAGE GOALS WORK BUNDLE
+//
+// MODE is produce or replay. GOALS are the records of the goal programs for
+// this image and Core. Both modes build the same base from them in WORK and
+// replay every object in the Lean kernel. `produce` writes BUNDLE after all
+// of them were accepted. The status is 0 only then.
+use cert_text::List;
+use cert_text::byte;
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::number;
+use cert_text::push;
+use cert_text::put;
+use cert_value::NONE;
+use claims::Claims;
+use claims::Graph;
+use ln_base::Base;
+use ln_toolchain::Toolchain;
+use rc_base::is;
+
+const LARGEST: usize = 268435456;
+const BEFORE: [u8; 98] = b"import Makoto.Prelude\nimport Makoto.Proof.Termination\n\nnamespace MakotoPkg\nnoncomputable section\n\n";
+const AFTER: [u8; 18] = b"end\nend MakotoPkg\n";
+const BUNDLE: [u8; 52] = b"image_sha256 core_sha256 source_certificate evidence";
+
+fn argument(i: usize) -> Vec<u8> uses alloc,env {
+    let mut words = [0u8;4096];
+    let n = os_arg(i,&mut words);
+    if n < 0 { return copy(b""); }
+    copy(&words[0..n as usize])
+}
+
+// Exactly `count` arguments, none of them empty or too long.
+fn given(count: usize) -> bool uses env {
+    let mut words = [0u8;4096];
+    for i in 0usize..count { if os_arg(i+1,&mut words) <= 0 { return false; } }
+    let more = os_arg(count+1,&mut words);
+    more == -2
+}
+
+fn say(words: &[u8]) uses alloc,io {
+    let mut line = copy(&words);
+    byte(&mut line,10);
+    print_bytes(&line);
+}
+
+// Print the problem and give the status of the program.
+fn failed(words: &[u8]) -> i32 uses alloc,io {
+    let mut line = copy(b"linked-proofs: ");
+    put(&mut line,&words);
+    byte(&mut line,10);
+    eprint_bytes(&line);
+    1
+}
+
+fn reported(what: &[u8], list: &diag::Diagnostics) -> i32 uses alloc,io {
+    let files = diag::sources();
+    let mut words = copy(&what);
+    byte(&mut words,10);
+    diag::render_all(&mut words,&list,&files);
+    failed(&words)
+}
+
+// The file that the caller names, also through a link.
+fn resolved(path: &[u8]) -> Vec<u8> uses alloc,fs {
+    let real = match host::canonical(&path) { Ok(p) => p, Err(_) => { return copy(&path); }, };
+    real
+}
+
+// The bytes of a regular file. `problem` keeps the first reason why one of
+// them cannot be used.
+fn input(path: &[u8], limit: usize, problem: &mut Vec<u8>) -> Vec<u8> uses alloc,fs {
+    let mut data: Vec<u8> = vec_new();
+    let wrong = ln_process::read_regular(&path,limit,&mut data);
+    if wrong.len() > 0 && problem.len() == 0 { let words = fill(b"{}: {}",&path,&wrong,b""); put(&mut problem,&words); }
+    data
+}
+
+fn digit(out: &mut Vec<u8>, part: u8) uses alloc { byte(&mut out,if part < 10 { 48+part } else { 87+part }); }
+
+fn hashed(data: &[u8]) -> Vec<u8> uses alloc {
+    let mut h = std::sha256::stream();
+    let ok = std::sha256::update(&mut h,&data);
+    assert ok;
+    let mut out: Vec<u8> = vec_new();
+    match std::sha256::finalize(&h) { Some(hex) => { put(&mut out,&hex); }, None => { assert false; }, }
+    out
+}
+
+fn hexadecimal(out: &mut Vec<u8>, value: usize) uses alloc {
+    let mut unit = 1usize;
+    while value/unit > 15 { unit *= 16; }
+    while unit > 0 {
+        digit(&mut out,(value/unit%16) as u8);
+        unit /= 16;
+    }
+}
+
+fn located(list: &mut diag::Diagnostics) -> Toolchain uses alloc,env,fs,time {
+    let mut problem: Vec<u8> = vec_new();
+    let carried = rc_archive::load(&mut problem);
+    if problem.len() > 0 { diag::error(&mut list,b"W0002",diag::generated(),&problem); }
+    ln_toolchain::locate(&carried,&mut list)
+}
+
+// ---- The tools of the concrete verifier --------------------------------------
+
+fn tools(distribution: &[u8]) -> i32 uses alloc,env,fs,io,time {
+    let mut problem: Vec<u8> = vec_new();
+    let text = input(&distribution,4096,&mut problem);
+    let archive = rc_base::trimmed(&text);
+    if problem.len() == 0 && !src_object::hex_id(&archive,64) { put(&mut problem,b"invalid digest of the Lean distribution"); }
+    if problem.len() > 0 { return failed(&problem); }
+    let mut list = diag::diagnostics();
+    let t = located(&mut list);
+    if !t.good { return reported(b"cannot prepare the Lean verifier",&list); }
+    let mut words = [0u8;4096];
+    let size = host_calls::sys_program(&mut words);
+    if size <= 0 { return failed(b"cannot find this program"); }
+    let mut d = cert_value::new();
+    let n = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,n,b"decoder",&words[0..size as usize]);
+    cert_value::put_text(&mut d,n,b"distribution",&archive);
+    cert_value::put_text(&mut d,n,b"exporter",&t.exporter);
+    cert_value::put_text(&mut d,n,b"kernel",&t.library);
+    cert_value::put_text(&mut d,n,b"kernel_identity",&t.kernel);
+    cert_value::put_text(&mut d,n,b"lean",&t.lean);
+    let out = cert_value::canonical(&d,n);
+    if !std::utf8::valid(&out) { return failed(b"a path of the verifier is not UTF-8"); }
+    say(&out);
+    0
+}
+
+fn listed(d: &cert_value::Doc, root: usize, name: &[u8]) -> i64 {
+    let n = cert_value::find(&d,root,&name);
+    if n == NONE || cert_value::kind(&d,n) != cert_value::ARRAY { return -1; }
+    cert_value::size(&d,n) as i64
+}
+
+fn decode(base: &[u8], id: &[u8], goal: &[u8], path: &[u8]) -> i32 uses alloc,fs,io {
+    if !cert_digest::is_digest(&base) || !cert_digest::is_digest(&goal) || !std::utf8::valid(&id) { return failed(b"invalid base, goal or obligation ID"); }
+    let mut problem: Vec<u8> = vec_new();
+    let bytes = input(&path,ln_evidence::LARGEST,&mut problem);
+    if problem.len() > 0 { return failed(&problem); }
+    let wrong = ln_evidence::check(&bytes,&base,&id,&goal);
+    if wrong.len() > 0 { return failed(&wrong); }
+    let mut d = cert_value::new();
+    let root = cert_json::parse(&bytes,&mut d,&mut problem);
+    if problem.len() > 0 { return failed(&problem); }
+    let again = cert_value::canonical(&d,root);
+    if !is(&again,&bytes) { return failed(b"noncanonical concrete evidence"); }
+    let made = listed(&d,root,b"decls");
+    let nodes = listed(&d,root,b"exprs");
+    if made < 0 || nodes < 0 { return failed(b"incomplete concrete evidence"); }
+    let mut out = copy(b"{\"auxiliary_declarations\":");
+    number(&mut out,made as u64);
+    put(&mut out,b",\"expression_nodes\":");
+    number(&mut out,nodes as u64);
+    byte(&mut out,125);
+    say(&out);
+    0
+}
+
+// ---- Bundles of evidence -----------------------------------------------------
+
+// The answer of `saniwa check` about a goal that was not accepted, and what
+// Lean printed about it.
+fn verdict(name: &[u8], r: &ln_driver::Results, i: usize) -> Vec<u8> uses alloc {
+    let problem = cert_text::entry(&r.problems,i);
+    let v = if r.kinds[i] == ln_verdict::INCONCLUSIVE { ln_verdict::unfinished(&problem) } else { ln_verdict::refused(&problem) };
+    let answer = ln_verdict::canonical(&v);
+    let mut out = fill(b"{}: {}",&name,&answer,b"");
+    let notes = cert_text::entry(&r.notes,i);
+    if notes.len() > 0 { byte(&mut out,10); }
+    for k in 0usize..notes.len() { byte(&mut out,if notes[k] == 0 { 10u8 } else { notes[k] }); }
+    out
+}
+
+fn allowed(axioms: &[u8]) -> bool uses alloc {
+    let mut i = 0usize;
+    while true {
+        let name = cert_text::word(&axioms,i);
+        if name.len() == 0 { break; }
+        let known = match cert_text::word_index(b"Classical.choice Quot.sound propext",&name) { Some(_) => true, None => false, };
+        if !known { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn axiom_list(axioms: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = copy(b"[");
+    let mut i = 0usize;
+    while true {
+        let name = cert_text::word(&axioms,i);
+        if name.len() == 0 { break; }
+        if i > 0 { put(&mut out,b", "); }
+        diag::put_json_string(&mut out,&name);
+        i += 1;
+    }
+    byte(&mut out,93);
+    out
+}
+
+// The first goal whose object the kernel did not accept. Empty for none.
+fn refusal(names: &List, r: &ln_driver::Results) -> Vec<u8> uses alloc {
+    let all = cert_text::entries(&names);
+    if ln_driver::count(&r) != all { return copy(b"incomplete Saniwa replay"); }
+    for i in 0usize..all {
+        let name = cert_text::entry(&names,i);
+        let axioms = cert_text::entry(&r.axioms,i);
+        if r.kinds[i] != ln_verdict::ACCEPTED { return verdict(&name,&r,i); }
+        if !allowed(&axioms) { return fill(b"{}: unexpected axioms {}",&name,&axioms,b""); }
+    }
+    copy(b"")
+}
+
+fn quoted(out: &mut Vec<u8>, words: &[u8]) uses alloc {
+    put(&mut out,b"\n    ");
+    diag::put_json_string(&mut out,&words);
+}
+
+fn save(path: &[u8], data: &[u8]) -> i32 uses alloc,env,fs,io {
+    if host::publish(&path,&data) < 0 { let words = fill(b"cannot write {}",&path,b"",b""); return failed(&words); }
+    0
+}
+
+fn definitions(body: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = copy(&BEFORE);
+    put(&mut out,&body);
+    put(&mut out,&AFTER);
+    out
+}
+
+// The objects of a bundle in the order of the claims. The bundle names
+// these inputs and holds one object for each claim and no other.
+fn stored(text: &[u8], image: &[u8], core: &[u8], certificate: &[u8], names: &List, problem: &mut Vec<u8>) -> List uses alloc {
+    let mut out = cert_text::list();
+    let mut d = cert_value::new();
+    let root = cert_json::parse(&text,&mut d,&mut problem);
+    if problem.len() > 0 { return out; }
+    let good = root != NONE && cert_value::kind(&d,root) == cert_value::TABLE && cert_value::size(&d,root) == 4;
+    if !good { put(&mut problem,b"expected a bundle of native evidence"); return out; }
+    for i in 0usize..4 {
+        let name = cert_text::word(&BUNDLE,i);
+        let n = cert_value::find(&d,root,&name);
+        let kind = if i < 3 { cert_value::STRING } else { cert_value::TABLE };
+        if n == NONE || cert_value::kind(&d,n) != kind { let words = fill(b"invalid field `{}`",&name,b"",b""); put(&mut problem,&words); return out; }
+    }
+    let evidence = cert_value::find(&d,root,b"evidence");
+    let same = cert_value::text_is(&d,cert_value::find(&d,root,b"image_sha256"),&image)
+        && cert_value::text_is(&d,cert_value::find(&d,root,b"core_sha256"),&core)
+        && cert_value::text_is(&d,cert_value::find(&d,root,b"source_certificate"),&certificate)
+        && cert_value::size(&d,evidence) == cert_text::entries(&names);
+    if !same { put(&mut problem,b"native evidence bundle does not match the inputs"); return out; }
+    for i in 0usize..cert_text::entries(&names) {
+        let name = cert_text::entry(&names,i);
+        let n = cert_value::find(&d,evidence,&name);
+        if n == NONE || cert_value::kind(&d,n) != cert_value::STRING { let words = fill(b"missing evidence for {}",&name,b"",b""); put(&mut problem,&words); return out; }
+        let object = cert_value::text(&d,n);
+        push(&mut out,&object);
+    }
+    out
+}
+
+fn bundle(image: &[u8], core: &[u8], certificate: &[u8], names: &List, objects: &List) -> Vec<u8> uses alloc {
+    let mut out = fill(b"{\n  \"image_sha256\": \"{}\",\n  \"core_sha256\": \"{}\",\n  \"source_certificate\": \"{}\",\n  \"evidence\": {",&image,&core,&certificate);
+    let order = cert_text::order(&names);
+    for i in 0usize..order.len() {
+        if i > 0 { byte(&mut out,44); }
+        let name = cert_text::entry(&names,order[i]);
+        quoted(&mut out,&name);
+        put(&mut out,b": ");
+        let object = cert_text::entry(&objects,order[i]);
+        diag::put_json_string(&mut out,&object);
+    }
+    put(&mut out,b"\n  }\n}");
+    out
+}
+
+// Each script runs in its own confined program. Its name is printed first.
+fn made(t: &Toolchain, b: &Base, c: &Claims, ids: &List, problem: &mut Vec<u8>) -> List uses alloc,env,fs,io,time {
+    let mut out = cert_text::list();
+    for i in 0usize..cert_text::entries(&ids) {
+        let name = cert_text::entry(&c.names,i);
+        let id = cert_text::entry(&ids,i);
+        let script = cert_text::entry(&c.scripts,i);
+        let line = fill(b"Producing {}",&name,b"",b"");
+        say(&line);
+        let mut one = cert_text::list();
+        let mut work = cert_text::list();
+        push(&mut one,&id);
+        push(&mut work,&script);
+        let r = ln_driver::produce_many(&t,&b,&one,&work);
+        if ln_driver::count(&r) != 1 { put(&mut problem,b"incomplete Saniwa production"); return out; }
+        if r.kinds[0] != ln_verdict::ACCEPTED { let words = verdict(&name,&r,0); put(&mut problem,&words); return out; }
+        let object = cert_text::entry(&r.objects,0);
+        push(&mut out,&object);
+    }
+    out
+}
+
+fn native(produce: bool) -> i32 uses alloc,env,fs,io,time {
+    let mut problem: Vec<u8> = vec_new();
+    let image_name = argument(3);
+    let core_name = argument(4);
+    let ofuda_name = argument(5);
+    let goals_name = argument(6);
+    let templates = argument(7);
+    let work = argument(8);
+    let file = argument(9);
+    let image_path = resolved(&image_name);
+    let core_path = resolved(&core_name);
+    let ofuda_path = resolved(&ofuda_name);
+    let goals_path = resolved(&goals_name);
+    let data = input(&image_path,LARGEST,&mut problem);
+    let core = input(&core_path,LARGEST,&mut problem);
+    let ofuda = input(&ofuda_path,LARGEST,&mut problem);
+    let text = input(&goals_path,LARGEST,&mut problem);
+    if problem.len() > 0 { return failed(&problem); }
+    let image_hash = hashed(&data);
+    let core_hash = hashed(&core);
+    let certificate = cert_digest::of(b"ofuda",&ofuda);
+    let c = claims::linked(&text,&data,&templates);
+    if c.problem.len() > 0 { return failed(&c.problem); }
+    let mut ids = cert_text::list();
+    for i in 0usize..cert_text::entries(&c.names) {
+        let mut id = fill(b"native_{}_{}_{}::pc",&image_hash,&core_hash,&certificate[7..71]);
+        number(&mut id,c.addresses[i] as u64);
+        put(&mut id,b"#s1.assert.1");
+        push(&mut ids,&id);
+    }
+    // The bundle is compared with the inputs before Lean starts.
+    let mut objects = cert_text::list();
+    if !produce {
+        let from = resolved(&file);
+        let bytes = input(&from,LARGEST,&mut problem);
+        if problem.len() > 0 { return failed(&problem); }
+        let kept = stored(&bytes,&image_hash,&core_hash,&certificate,&c.names,&mut problem);
+        if problem.len() > 0 { return failed(&problem); }
+        for i in 0usize..cert_text::entries(&kept) { let one = cert_text::entry(&kept,i); push(&mut objects,&one); }
+    }
+    let mut list = diag::diagnostics();
+    let t = located(&mut list);
+    if !t.good { return reported(b"cannot prepare the Lean verifier",&list); }
+    let defs = definitions(b"");
+    let goals = claims::modules(&c.statements);
+    let base = ln_base::build(&t,&work,&defs,&goals,&ids,ln_base::RECEIPT,&mut list);
+    if !base.good { return reported(b"native goal generation failed",&list); }
+    if produce {
+        let fresh = made(&t,&base,&c,&ids,&mut problem);
+        if problem.len() > 0 { return failed(&problem); }
+        for i in 0usize..cert_text::entries(&fresh) { let one = cert_text::entry(&fresh,i); push(&mut objects,&one); }
+    }
+    let r = ln_driver::check_many(&t,&base,&ids,&objects);
+    let wrong = refusal(&c.names,&r);
+    if wrong.len() > 0 { return failed(&wrong); }
+    for i in 0usize..cert_text::entries(&ids) {
+        let name = cert_text::entry(&c.names,i);
+        let mut place: Vec<u8> = vec_new();
+        hexadecimal(&mut place,c.addresses[i]);
+        let words = cert_text::entry(&r.axioms,i);
+        let axioms = axiom_list(&words);
+        let line = fill(b"Saniwa accepted {} at 0x{}, axioms {}",&name,&place,&axioms);
+        say(&line);
+    }
+    if !produce { return 0; }
+    let out = bundle(&image_hash,&core_hash,&certificate,&c.names,&objects);
+    save(&file,&out)
+}
+
+fn batches(text: &[u8], image: &[u8], count: usize, problem: &mut Vec<u8>) -> List uses alloc {
+    let mut out = cert_text::list();
+    let mut d = cert_value::new();
+    let root = cert_json::parse(&text,&mut d,&mut problem);
+    if problem.len() > 0 { return out; }
+    let good = root != NONE && cert_value::kind(&d,root) == cert_value::TABLE && cert_value::size(&d,root) == 2;
+    if !good { put(&mut problem,b"expected a bundle of call-graph evidence"); return out; }
+    let name = cert_value::find(&d,root,b"image_sha256");
+    let objects = cert_value::find(&d,root,b"objects");
+    let typed = name != NONE && objects != NONE && cert_value::kind(&d,name) == cert_value::STRING && cert_value::kind(&d,objects) == cert_value::ARRAY;
+    if !typed { put(&mut problem,b"expected a bundle of call-graph evidence"); return out; }
+    if !cert_value::text_is(&d,name,&image) || cert_value::size(&d,objects) != count {
+        put(&mut problem,b"call-graph evidence belongs to another image or is incomplete");
+        return out;
+    }
+    let mut n = cert_value::first(&d,objects);
+    while n != NONE {
+        if cert_value::kind(&d,n) != cert_value::STRING { put(&mut problem,b"expected the text of an evidence object"); return out; }
+        let object = cert_value::text(&d,n);
+        push(&mut out,&object);
+        n = cert_value::next(&d,n);
+    }
+    out
+}
+
+fn graph_bundle(image: &[u8], objects: &List) -> Vec<u8> uses alloc {
+    let mut out = fill(b"{\n  \"image_sha256\": \"{}\",\n  \"objects\": [",&image,b"",b"");
+    for i in 0usize..cert_text::entries(&objects) {
+        if i > 0 { byte(&mut out,44); }
+        let object = cert_text::entry(&objects,i);
+        quoted(&mut out,&object);
+    }
+    put(&mut out,b"\n  ]\n}");
+    out
+}
+
+fn graph_report(g: &Graph, objects: usize) -> Vec<u8> uses alloc {
+    let mut d = cert_value::new();
+    let n = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,n,b"image_sha256",&g.image);
+    cert_value::put_integer(&mut d,n,b"objects",objects as i64);
+    for i in 0usize..6 {
+        let name = cert_text::word(b"routines instructions transfers max_rank probes imports",i);
+        let copied = cert_value::graft(&mut d,&g.doc,cert_value::find(&g.doc,g.root,&name));
+        cert_value::member(&mut d,n,&name,copied);
+    }
+    cert_value::put_flag(&mut d,n,b"rejected_swapped_object",objects > 1);
+    cert_value::canonical(&d,n)
+}
+
+fn graph(produce: bool) -> i32 uses alloc,env,fs,io,time {
+    let mut problem: Vec<u8> = vec_new();
+    let image_name = argument(3);
+    let goals_name = argument(4);
+    let work = argument(5);
+    let file = argument(6);
+    let image_path = resolved(&image_name);
+    let goals_path = resolved(&goals_name);
+    let data = input(&image_path,LARGEST,&mut problem);
+    let text = input(&goals_path,LARGEST,&mut problem);
+    if problem.len() > 0 { return failed(&problem); }
+    let image = hashed(&data);
+    let g = claims::ranks(&text);
+    if g.problem.len() > 0 { return failed(&g.problem); }
+    if !is(&g.image,&image) { return failed(b"image changed while deriving the call-graph goals"); }
+    let count = cert_text::entries(&g.checks);
+    let mut ids = cert_text::list();
+    let mut scripts = cert_text::list();
+    for i in 0usize..count {
+        let mut id = fill(b"graph_{}::batch",&image,b"",b"");
+        number(&mut id,(i+1) as u64);
+        put(&mut id,b"#s1.assert.1");
+        push(&mut ids,&id);
+        push(&mut scripts,b"ukehi_compute");
+    }
+    let mut objects = cert_text::list();
+    if !produce {
+        let from = resolved(&file);
+        let bytes = input(&from,LARGEST,&mut problem);
+        if problem.len() > 0 { return failed(&problem); }
+        let kept = batches(&bytes,&image,count,&mut problem);
+        if problem.len() > 0 { return failed(&problem); }
+        for i in 0usize..count { let one = cert_text::entry(&kept,i); push(&mut objects,&one); }
+    }
+    let mut list = diag::diagnostics();
+    let t = located(&mut list);
+    if !t.good { return reported(b"cannot prepare the Lean verifier",&list); }
+    let mut body = copy(&g.definitions);
+    put(&mut body,b"\n\n");
+    let defs = definitions(&body);
+    let goals = claims::modules(&g.checks);
+    let base = ln_base::build(&t,&work,&defs,&goals,&ids,ln_base::RECEIPT,&mut list);
+    if !base.good { return reported(b"invalid call graph goal base",&list); }
+    if produce {
+        let fresh = ln_driver::produce_many(&t,&base,&ids,&scripts);
+        let unmade = refusal(&ids,&fresh);
+        if unmade.len() > 0 { return failed(&unmade); }
+        for i in 0usize..count { let one = cert_text::entry(&fresh.objects,i); push(&mut objects,&one); }
+    }
+    let r = ln_driver::check_many(&t,&base,&ids,&objects);
+    let wrong = refusal(&ids,&r);
+    if wrong.len() > 0 { return failed(&wrong); }
+    if count > 1 {
+        let id = cert_text::entry(&ids,0);
+        let other = cert_text::entry(&objects,1);
+        let v = ln_driver::check(&t,&base,&id,&other);
+        if v.kind != ln_verdict::REJECTED || !ln_process::has_code(&v.problem,b"W0103") {
+            let answer = ln_verdict::canonical(&v);
+            let words = fill(b"unexpected result for swapped graph evidence: {}",&answer,b"",b"");
+            return failed(&words);
+        }
+    }
+    if produce {
+        let out = graph_bundle(&image,&objects);
+        let rc = save(&file,&out);
+        if rc != 0 { return rc; }
+    }
+    let line = graph_report(&g,count);
+    say(&line);
+    0
+}
+
+fn run() -> i32 uses alloc,env,fs,io,time {
+    let command = argument(1);
+    let mode = argument(2);
+    if is(&command,b"tools") && given(2) { return tools(&mode); }
+    if is(&command,b"decode") && given(5) {
+        let id = argument(3);
+        let goal = argument(4);
+        let path = argument(5);
+        return decode(&mode,&id,&goal,&path);
+    }
+    let produce = is(&mode,b"produce");
+    if produce || is(&mode,b"replay") {
+        if is(&command,b"native") && given(9) { return native(produce); }
+        if is(&command,b"graph") && given(6) { return graph(produce); }
+    }
+    let mut words = copy(b"expected tools DISTRIBUTION, decode BASE ID GOAL EVIDENCE,");
+    put(&mut words,b"\n  native produce|replay IMAGE CORE OFUDA GOALS TEMPLATES WORK BUNDLE,");
+    put(&mut words,b"\n  or graph produce|replay IMAGE GOALS WORK BUNDLE");
+    failed(&words)
+}
+
+fn main() uses alloc,env,fs,io,time {
+    let first = argument(1);
+    if is(&first,&ln_measure::CHILD) {
+        let good = ln_measure::child();
+        let _end = host_calls::sys_exit(if good { 0i32 } else { 1i32 });
+        return;
+    }
+    let status = run();
+    let _end = host_calls::sys_exit(status);
+}

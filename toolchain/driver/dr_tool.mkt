@@ -1,0 +1,165 @@
+// What a certificate says about this toolchain and about a native build, in
+// the tables of rel_profile and rel_assemble. Nothing here comes from a
+// certificate.
+//
+// Interface
+//   identity(p, carried, d)          the table of the running toolchain,
+//                                    without a Lean kernel
+//   with_kernel(r, dir, d, tool)     add the kernel that the proof program
+//                                    authenticated for the goals in dir
+//   recipe(p, part, carried, list)   the recipe of a release, chosen from the
+//                                    checked program
+//   recorded(h, p, ready, carried)   put the recipe into the history
+//   components(p, part, carried, list)
+//                                    the measured runtime inputs of the
+//                                    program, for its certificate
+//   built(ready, a, d)               the table of a native build
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::text;
+use cmd_history::Execution;
+use cmd_report::Reporter;
+use diag::Diagnostics;
+use dr_load::Package;
+use rc_kept::Planned;
+use src_object::Object;
+
+const VERSION: [u8; 5] = b"0.1.0";
+// Of the logic prelude, as ob_goals::prelude_digest writes it.
+const PRELUDE: [u8; 71] = b"sha256:e34334bf6cb7d4c13ab776306208f1026b99f853817a715413b9595721a603cf";
+const CONTRACTS: [u8; 23] = b"std/intrinsics.spec.mkt";
+
+pub fn identity(p: &Package, carried: &Object, d: &mut Doc) -> usize uses alloc,env {
+    let mut paths = cert_text::list();
+    let mut texts = cert_text::list();
+    for i in 0usize..src_object::files(&carried) {
+        let path = src_object::name(&carried,i);
+        let own = rc_archive::standard(&path);
+        if own.len() == 0 { continue; }
+        let bytes = src_object::contents(&carried,i);
+        cert_text::push(&mut paths,&path);
+        cert_text::push(&mut texts,&bytes);
+    }
+    let library = rel_profile::std(&paths,&texts);
+    let words = rc_archive::file(&carried,&CONTRACTS);
+    let contracts = cert_digest::of(b"source",&words);
+    let target = rc_target::name();
+    let r = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,r,b"makoto",&VERSION);
+    cert_value::put_text(&mut d,r,b"build",&p.i.toolchain);
+    cert_value::put_text(&mut d,r,b"prelude",&PRELUDE);
+    cert_value::put_text(&mut d,r,b"std",&library);
+    cert_value::put_text(&mut d,r,b"intrinsic_contracts",&contracts);
+    let none = cert_value::null(&mut d);
+    cert_value::member(&mut d,r,b"lean",none);
+    cert_value::put_text(&mut d,r,b"target",&target);
+    r
+}
+
+pub fn with_kernel(r: &mut Reporter, dir: &[u8], d: &mut Doc, tool: usize) -> bool uses alloc,env,fs,io {
+    let mut k = cert_value::new();
+    let kernel = dr_prove::read(&mut r,&dir,b"goals/kernel.json",&mut k);
+    if kernel == NONE { return false; }
+    let made = cert_value::graft(&mut d,&k,kernel);
+    cert_value::set(&mut d,tool,b"lean",made);
+    true
+}
+
+fn nothing() -> Planned uses alloc { let d = cert_value::new(); Planned { good: false, d: d, r: NONE, h: NONE } }
+
+// Whether the program starts through the host runtime. The profile 0.1 has
+// no release with one.
+fn served(p: &Package, part: u64) -> bool { fr_package::language_02(&p.t.g,p.node) && part & rc_target::RUNTIME != 0 }
+
+pub fn recipe(p: &mut Package, part: u64, carried: &Object, list: &mut Diagnostics) -> Planned uses alloc,env,fs,time {
+    let services = served(&p,part);
+    if services {
+        let windows = rc_target::is_windows(rc_target::native());
+        let known = windows || part == rc_target::RUNTIME || rc_host::within_provider(part);
+        if !known || !p.i.runtime {
+            rc_base::fail(&mut list,&rc_kept::UNAVAILABLE,b"services releases require a runtime grant and a supported native recipe for every host operation");
+            return nothing();
+        }
+    }
+    rc_kept::planned(&mut p.tools.k,services,true,part,&carried,&mut list)
+}
+
+// The history then names the same inputs as `kamotsu plan` for this build. A
+// record that lacks one that the sources ask for is not kept.
+pub fn recorded(h: &mut Execution, p: &mut Package, ready: &Planned, carried: &Object) uses alloc,env,fs,time {
+    let record = find(&h.d,h.t,b"record");
+    if record != NONE && cert_value::kind(&h.d,record) == cert_value::TABLE {
+        let mut full = cert_value::new();
+        let mut missing: Vec<u8> = vec_new();
+        let made = cmd_tools::complete(&mut p.tools,&h.d,record,true,false,&carried,&mut full,&mut missing);
+        if made == NONE { cmd_history::forget(&mut h); } else { cmd_history::keep(&mut h,&full,made); }
+    }
+    let tools = find(&ready.d,ready.r,b"tools");
+    let whole = text(&ready.d,find(&ready.d,ready.r,b"digest"));
+    cmd_history::input(&mut h,b"native recipe",b"native",&whole);
+    let compiler = text(&ready.d,cert_value::at(&ready.d,tools,b"cc.digest"));
+    cmd_history::input(&mut h,b"compiler",b"native",&compiler);
+    let linker = text(&ready.d,cert_value::at(&ready.d,tools,b"linker.digest"));
+    cmd_history::input(&mut h,b"linker",b"native",&linker);
+    let kit = text(&ready.d,cert_value::at(&ready.d,tools,b"sdk.digest"));
+    cmd_history::input(&mut h,b"SDK",b"native",&kit);
+    let inspector = text(&ready.d,find(&ready.d,ready.r,b"inspector"));
+    cmd_history::input(&mut h,b"native import inspector",b"native",&inspector);
+}
+
+// The static provider is the one that the release links, from the same
+// measurement. No compiler runs, so that a replay of the proofs can use this
+// too. False after an error in `list`.
+pub fn components(p: &mut Package, part: u64, carried: &Object, list: &mut Diagnostics) -> bool uses alloc,env,fs,time {
+    let mut made = cert_value::new();
+    let table = cert_value::table(&mut made);
+    let target = rc_target::native();
+    if part == rc_target::RUNTIME { rc_units::components(&mut made,table,&carried,target); }
+    else if part & rc_target::RUNTIME != 0 {
+        if !rc_target::is_windows(target) && !rc_host::within_provider(part) {
+            return rc_base::fail(&mut list,&rc_kept::UNAVAILABLE,b"the services release recipe excludes the external archive of BLS signing");
+        }
+        let h = rc_kept::libraries(&mut p.tools.k,true,part,&carried,&mut list);
+        if h == NONE { return false; }
+        rc_host::components(&p.tools.k.d,h,&carried,target,&mut made,table);
+    }
+    let rows = cert_value::array(&mut p.k);
+    let all = cert_value::members(&made,table);
+    for i in 0usize..all.len() {
+        let id = cert_value::key(&made,all[i]);
+        let digest = text(&made,all[i]);
+        let row = cert_value::table(&mut p.k);
+        cert_value::put_text(&mut p.k,row,b"digest",&digest);
+        cert_value::put_text(&mut p.k,row,b"id",&id);
+        cert_value::push(&mut p.k,rows,row);
+    }
+    let at = p.table;
+    cert_value::set(&mut p.k,at,b"components",rows);
+    true
+}
+
+// Null for a library, which has no native build.
+pub fn built(ready: &Planned, generated: &[u8], d: &mut Doc) -> usize uses alloc {
+    let r = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,r,b"generated_c",&generated);
+    let own = cert_value::put_table(&mut d,r,b"recipe");
+    let digest = text(&ready.d,find(&ready.d,ready.r,b"digest"));
+    let id = text(&ready.d,find(&ready.d,ready.r,b"id"));
+    let target = text(&ready.d,find(&ready.d,ready.r,b"target"));
+    cert_value::put_text(&mut d,own,b"digest",&digest);
+    cert_value::put_text(&mut d,own,b"id",&id);
+    cert_value::put_text(&mut d,r,b"target",&target);
+    let tools = cert_value::put_table(&mut d,r,b"tools");
+    for i in 0usize..3 {
+        let name = cert_text::word(b"cc linker sdk",i);
+        let from = cert_value::at(&ready.d,ready.r,b"tools");
+        let one = find(&ready.d,from,&name);
+        let copied = cert_value::graft(&mut d,&ready.d,one);
+        cert_value::member(&mut d,tools,&name,copied);
+    }
+    r
+}

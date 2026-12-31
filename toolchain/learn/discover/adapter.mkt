@@ -1,0 +1,48 @@
+// Fit only the labelled training rows. The teacher is inaccessible to
+// graph construction, prediction and rendering.
+use data::Layout;
+use graph::Graph;
+
+pub struct Fitted { network: Graph }
+
+pub fn allowed(l: &Layout, samples: usize) -> bool {
+    data::valid(&l,samples) && forest::shape(&l.widths,l.output,samples) == 0
+}
+
+pub fn train(l: &Layout, rows: &[u64], labels: &[u64]) -> Option<Fitted> uses alloc, io {
+    let mut f = graph::empty();
+    let status = graph::fit(&rows,&l.widths,&labels,l.output,&mut f);
+    if status != 0 { graph::diagnostic(status); return None; }
+    let m = Fitted { network: f };
+    Some(m)
+}
+
+// Reuse the topologically ordered node values across all predictions.
+pub fn workspace(f: &Fitted) -> Vec<u64> uses alloc {
+    let mut work: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut work,f.network.maps.len());
+    for i in 0usize..f.network.maps.len() { vec_push(&mut work,0u64); }
+    work
+}
+
+pub fn predict(f: &Fitted, row: &[u64], work: &mut [u64]) -> Option<u64> {
+    graph::predict(&f.network,&row,&mut work)
+}
+
+pub fn parameters(f: &Fitted, samples: usize, l: &Layout) -> Option<Vec<u8>> uses alloc {
+    report::parameters(&f.network,samples,&l)
+}
+
+pub fn body(f: &Fitted, l: &Layout) -> Option<Vec<u8>> uses alloc {
+    if l.options.len() == 0 {
+        return render::expression(&f.network,&l.widths,&l.code,&l.paths);
+    }
+    let bits = graph::active(&f.network);
+    let mut names: Vec<u8> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
+    let mut out: Vec<u8> = vec_new();
+    paths::resolve_bits(&l,&bits,render::SOURCE,&mut names,&mut ends,&mut out)?;
+    let value = render::expression(&f.network,&l.widths,&names,&ends)?;
+    if value.len() > render::SOURCE-out.len() || !std::bytes::append(&mut out,&value) { return None; }
+    Some(out)
+}

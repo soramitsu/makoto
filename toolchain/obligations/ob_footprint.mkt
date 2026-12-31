@@ -111,7 +111,7 @@ fn insert(all: &mut Vec<u64>, entry: &[u64], t: &Terms) uses alloc {
 }
 
 // The list of a full element range, or 0. Its bounds go to `ranges`.
-fn element_range(a: u64, ranges: &mut Vec<u64>, t: &mut Terms) -> u64 uses alloc {
+pub fn element_range(a: u64, ranges: &mut Vec<u64>, t: &mut Terms) -> u64 uses alloc {
     let g = element_guard(a,&t);
     if g.list == 0 || g.fixed { return 0; }
     let entry = [number(g.lo,&mut t), number(g.hi,&mut t)];
@@ -731,3 +731,34 @@ pub fn prefix_codec(d: &Definitions, f: u64, t: &mut Terms) -> u64 uses alloc {
     if codec == 0 || !radix_codec_radix(&d,codec,&mut t).good { return 0; }
     codec
 }
+
+// ---- Tests ------------------------------------------------------------------------
+
+// A range of all elements names the list twice and the bound index.
+fn range_cases() -> Option<()> uses alloc {
+    let mut t = ob_term::new_terms()?;
+    let ints = ob_term::leaf(INT_C,&mut t);
+    let bs = ob_term::binder(b"s",&mut t);
+    let bt = ob_term::binder(b"s",&mut t);
+    let bi = ob_term::binder(b"i",&mut t);
+    let s = ob_term::var(bs,&mut t);
+    let other = ob_term::var(bt,&mut t);
+    let i = ob_term::var(bi,&mut t);
+    let zero = ob_term::num(0,&mut t);
+    let size = ob_term::seq_len(s,&mut t);
+    let lists = [s, other, s];
+    let places = [i, i, zero];
+    for k in 0usize..3 {
+        let cell = ob_term::seq_get(lists[k],places[k],&mut t);
+        let xs = [i, size, cell, bi, ints];
+        let range = ob_term::tm(b"(all $3 $4 (-> (<= 0 $0) (-> (< $0 $1) (& (<= 0 $2) (<= $2 8)))))",&xs,&mut t);
+        let mut ranges: Vec<u64> = vec_new();
+        let found = element_range(range,&mut ranges,&mut t);
+        if k > 0 { assert found == 0; continue; }
+        assert found == s && ranges.len() == 2;
+        assert int_of(ranges[0],&t) == 0i128 && int_of(ranges[1],&t) == 8i128;
+    }
+    Some(())
+}
+#[test]
+fn range_test() uses alloc { match range_cases() { Some(_) => {}, None => { assert false; }, } }

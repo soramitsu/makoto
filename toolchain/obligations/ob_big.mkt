@@ -11,8 +11,10 @@ use core_ids::SPEC_TY;
 use core_types::is_big;
 use image::get;
 use image::item;
+use image::len;
 use np_goal::Goal;
 use np_map::Table;
+use ob_class::EXAMPLE_CLASS;
 use ob_items::EXAMPLE_ITEM;
 use ob_items::OB;
 use ob_items::OB_BINDERS;
@@ -23,7 +25,6 @@ use ob_items::OB_ID;
 use ob_items::OB_ITEM;
 use ob_items::Obligations;
 use ob_items::example_name;
-use ob_class::EXAMPLE_CLASS;
 use ob_term::ADD;
 use ob_term::CITE;
 use ob_term::DIV;
@@ -61,9 +62,10 @@ struct Big { neg: bool, limbs: Vec<u64> }
 const BASE: u64 = 1000000000;
 
 fn trim(v: &mut Vec<u64>) { while v.len() > 0 && v[v.len()-1] == 0 { let gone = np_map::pop(&mut v); } }
-fn make(neg: bool, limbs: Vec<u64>) -> Big uses alloc {
+fn make(neg: bool, limbs: &[u64]) -> Big uses alloc {
     let sign = neg && limbs.len() > 0;
-    let b = Big { neg: sign, limbs: limbs };
+    let own = np_goal::duplicate(&limbs);
+    let b = Big { neg: sign, limbs: own };
     b
 }
 
@@ -80,7 +82,7 @@ fn read(s: &[u8]) -> Big uses alloc {
         end = start;
     }
     trim(&mut limbs);
-    make(neg,limbs)
+    make(neg,&limbs)
 }
 
 fn write(b: &Big) -> Vec<u8> uses alloc {
@@ -227,9 +229,10 @@ fn literal(b: &Big, t: &mut Terms) -> u64 uses alloc { let s = write(&b); int_te
 
 fn signed_sum(x: &Big, y: &Big, flip: bool, t: &mut Terms) -> u64 uses alloc {
     let other = y.neg != flip;
-    if x.neg == other { let r = make(x.neg,plus(&x.limbs,&y.limbs)); return literal(&r,&mut t); }
-    if order(&x.limbs,&y.limbs) == 0 { let r = make(other,minus(&y.limbs,&x.limbs)); return literal(&r,&mut t); }
-    let r = make(x.neg,minus(&x.limbs,&y.limbs));
+    if x.neg == other { let v = plus(&x.limbs,&y.limbs); let r = make(x.neg,&v); return literal(&r,&mut t); }
+    if order(&x.limbs,&y.limbs) == 0 { let v = minus(&y.limbs,&x.limbs); let r = make(other,&v); return literal(&r,&mut t); }
+    let v = minus(&x.limbs,&y.limbs);
+    let r = make(x.neg,&v);
     literal(&r,&mut t)
 }
 
@@ -240,17 +243,22 @@ pub fn arithmetic(op: u64, a: u64, b: u64, t: &mut Terms) -> u64 uses alloc {
     let y = numeral_of(b,&t);
     if op == ADD { return signed_sum(&x,&y,false,&mut t); }
     if op == SUB { return signed_sum(&x,&y,true,&mut t); }
-    if op == MUL { let r = make(x.neg != y.neg,times(&x.limbs,&y.limbs)); return literal(&r,&mut t); }
+    if op == MUL { let v = times(&x.limbs,&y.limbs); let r = make(x.neg != y.neg,&v); return literal(&r,&mut t); }
     assert (op == DIV || op == MOD) && y.limbs.len() > 0;
     let mut rest = np_goal::duplicate(&x.limbs);
-    let mut q = divide(&mut rest,&y.limbs);
-    if x.neg && rest.len() > 0 {
-        let one = [1u64];
-        q = plus(&q,&one);
-        rest = minus(&y.limbs,&rest);
+    let q = divide(&mut rest,&y.limbs);
+    // The quotient of the magnitudes is one too small for a negative
+    // numerator with a remainder.
+    let mut more: Vec<u64> = vec_new();
+    if x.neg && rest.len() > 0 { push(&mut more,1); }
+    if op == MOD {
+        if more.len() == 0 { let r = make(false,&rest); return literal(&r,&mut t); }
+        let v = minus(&y.limbs,&rest);
+        let r = make(false,&v);
+        return literal(&r,&mut t);
     }
-    if op == MOD { let r = make(false,rest); return literal(&r,&mut t); }
-    let r = make(x.neg != y.neg,q);
+    let v = plus(&q,&more);
+    let r = make(x.neg != y.neg,&v);
     literal(&r,&mut t)
 }
 pub fn negated(a: u64, t: &mut Terms) -> u64 uses alloc {
@@ -268,6 +276,97 @@ pub fn compare(a: u64, b: u64, t: &Terms) -> u64 uses alloc {
     order(&x.limbs,&y.limbs)
 }
 pub fn is_zero(a: u64, t: &Terms) -> bool uses alloc { let x = numeral_of(a,&t); x.limbs.len() == 0 }
+
+// The quotient or the remainder of a division that truncates toward zero. The
+// divisor is not zero, and the remainder has the sign of the dividend.
+pub fn truncated(rem: bool, a: u64, b: u64, t: &mut Terms) -> u64 uses alloc {
+    let x = numeral_of(a,&t);
+    let y = numeral_of(b,&t);
+    assert y.limbs.len() > 0;
+    let mut rest = np_goal::duplicate(&x.limbs);
+    let q = divide(&mut rest,&y.limbs);
+    if rem { let r = make(x.neg,&rest); return literal(&r,&mut t); }
+    let r = make(x.neg != y.neg,&q);
+    literal(&r,&mut t)
+}
+
+// ---- Binary words -------------------------------------------------------------------
+
+const WORD: u64 = 536870912;
+const WORD_BITS: u64 = 29;
+
+// A magnitude in words of 29 bits, the lowest first.
+fn words_of(limbs: &[u64]) -> Vec<u64> uses alloc {
+    let mut rest = np_goal::duplicate(&limbs);
+    let mut out: Vec<u64> = vec_new();
+    while rest.len() > 0 {
+        let mut carry = 0u64;
+        let mut i = rest.len();
+        while i > 0 { i -= 1; let x = carry*BASE+rest[i]; rest[i] = x/WORD; carry = x % WORD; }
+        push(&mut out,carry);
+        trim(&mut rest);
+    }
+    out
+}
+fn limbs_of(words: &[u64]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut i = words.len();
+    while i > 0 {
+        i -= 1;
+        let mut carry = words[i];
+        for j in 0usize..out.len() { let x = out[j]*WORD+carry; out[j] = x % BASE; carry = x/BASE; }
+        if carry > 0 { push(&mut out,carry); }
+    }
+    out
+}
+
+// The number of bits of a magnitude.
+pub fn bits(a: u64, t: &Terms) -> u64 uses alloc {
+    let x = numeral_of(a,&t);
+    let w = words_of(&x.limbs);
+    if w.len() == 0 { return 0; }
+    let mut n = ((w.len()-1) as u64)*WORD_BITS;
+    let mut top = w[w.len()-1];
+    while top > 0 { n += 1; top = top/2; }
+    n
+}
+// The number of limbs, for a quick bound of the bits: a limb has over 29 and
+// less than 30 bits.
+pub fn limbs(a: u64, t: &Terms) -> usize uses alloc { let x = numeral_of(a,&t); x.limbs.len() }
+
+fn flip(w: &mut Vec<u64>) {
+    let mut carry = 1u64;
+    for i in 0usize..w.len() { let x = WORD-1-w[i]+carry; w[i] = x % WORD; carry = x/WORD; }
+}
+// A number in two's complement with `n` words.
+fn complement(x: &Big, n: usize) -> Vec<u64> uses alloc {
+    let mut w = words_of(&x.limbs);
+    while w.len() < n { push(&mut w,0); }
+    if x.neg { flip(&mut w); }
+    w
+}
+
+pub const BIT_AND: u64 = 0;
+pub const BIT_OR: u64 = 1;
+pub const BIT_XOR: u64 = 2;
+
+// An operation on the bits of two numbers of any size. A negative number has
+// ones above its own bits.
+pub fn bitwise(op: u64, a: u64, b: u64, t: &mut Terms) -> u64 uses alloc {
+    let x = numeral_of(a,&t);
+    let y = numeral_of(b,&t);
+    let n = (if x.limbs.len() > y.limbs.len() { x.limbs.len() } else { y.limbs.len() })*2+2;
+    let mut u = complement(&x,n);
+    let v = complement(&y,n);
+    for i in 0usize..n {
+        if op == BIT_AND { u[i] = u[i] & v[i]; } else if op == BIT_OR { u[i] = u[i] | v[i]; } else { u[i] = u[i] ^ v[i]; }
+    }
+    let neg = u[n-1] >= WORD/2;
+    if neg { flip(&mut u); }
+    let m = limbs_of(&u);
+    let r = make(neg,&m);
+    literal(&r,&mut t)
+}
 
 // The truth of a comparison: 1 for false, 2 for true, 0 for another operator.
 pub fn relation(op: u64, a: u64, b: u64, t: &Terms) -> u64 uses alloc {
@@ -318,7 +417,7 @@ fn has_big(w: &World, x: u64) -> bool {
 
 fn too_large(a: u64, t: &Terms) -> bool uses alloc {
     let x = numeral_of(a,&t);
-    let mut magnitude = make(false,np_goal::duplicate(&x.limbs));
+    let mut magnitude = make(false,&x.limbs);
     if magnitude.limbs.len() < 2192 { return false; }
     let power_digits = ob_world::power_text(65536);
     let limit = read(&power_digits);
@@ -379,6 +478,42 @@ fn check(op: u64, a: &[u8], b: &[u8], want: &[u8], t: &mut Terms) uses alloc {
     let r = arithmetic(op,x,y,&mut t);
     assert r == z;
 }
+fn check_bits(op: u64, a: &[u8], b: &[u8], want: &[u8], t: &mut Terms) uses alloc {
+    let x = int_text(&a,&mut t);
+    let y = int_text(&b,&mut t);
+    let z = int_text(&want,&mut t);
+    let r = bitwise(op,x,y,&mut t);
+    assert r == z;
+}
+fn check_truncated(a: &[u8], b: &[u8], q: &[u8], r: &[u8], t: &mut Terms) uses alloc {
+    let x = int_text(&a,&mut t);
+    let y = int_text(&b,&mut t);
+    let u = int_text(&q,&mut t);
+    let v = int_text(&r,&mut t);
+    let first = truncated(false,x,y,&mut t);
+    let second = truncated(true,x,y,&mut t);
+    assert first == u && second == v;
+}
+fn check_size(a: &[u8], want: u64, t: &mut Terms) uses alloc { let x = int_text(&a,&mut t); let n = bits(x,&t); assert n == want; }
+// The values of the operations at the edges of 29-bit words and 10^9 limbs.
+fn wide_cases(t: &mut Terms) uses alloc {
+    check_bits(BIT_AND,b"-1",b"18446744073709551616",b"18446744073709551616",&mut t);
+    check_bits(BIT_OR,b"-18446744073709551616",b"1",b"-18446744073709551615",&mut t);
+    check_bits(BIT_XOR,b"-1",b"0",b"-1",&mut t);
+    check_bits(BIT_XOR,b"340282366920938463463374607431768211455",b"-1",b"-340282366920938463463374607431768211456",&mut t);
+    check_bits(BIT_AND,b"-5",b"-3",b"-7",&mut t);
+    check_bits(BIT_OR,b"536870911",b"536870912",b"1073741823",&mut t);
+    check_truncated(b"-7",b"2",b"-3",b"-1",&mut t);
+    check_truncated(b"7",b"-2",b"-3",b"1",&mut t);
+    check_truncated(b"-340282366920938463463374607431768211456",b"18446744073709551617",b"-18446744073709551615",b"-1",&mut t);
+    check_size(b"0",0,&mut t);
+    check_size(b"-1",1,&mut t);
+    check_size(b"536870911",29,&mut t);
+    check_size(b"536870912",30,&mut t);
+    check_size(b"4611686018427387903",62,&mut t);
+    check_size(b"-4611686018427387904",63,&mut t);
+    check_size(b"340282366920938463463374607431768211456",129,&mut t);
+}
 fn big_cases() -> Option<()> uses alloc {
     let mut t = ob_term::new_terms()?;
     check(ADD,b"999999999",b"1",b"1000000000",&mut t);
@@ -387,6 +522,7 @@ fn big_cases() -> Option<()> uses alloc {
     check(MUL,b"-340282366920938463463374607431768211456",b"340282366920938463463374607431768211456",b"-115792089237316195423570985008687907853269984665640564039457584007913129639936",&mut t);
     check(DIV,b"115792089237316195423570985008687907853269984665640564039457584007913129639936",b"340282366920938463463374607431768211456",b"340282366920938463463374607431768211456",&mut t);
     check(MOD,b"115792089237316195423570985008687907853269984665640564039457584007913129639935",b"340282366920938463463374607431768211456",b"340282366920938463463374607431768211455",&mut t);
+    wide_cases(&mut t);
     check(DIV,b"-7",b"3",b"-3",&mut t);
     check(MOD,b"-7",b"3",b"2",&mut t);
     check(DIV,b"-7",b"-3",b"3",&mut t);

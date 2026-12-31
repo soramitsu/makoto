@@ -1,0 +1,215 @@
+// Reads of lists after writes, by the equations of the lists. A read at the
+// index of a write needs a proof that the index is inside. A write at
+// another index does not change the cell.
+use np_compute::Rules;
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::binder_count;
+use np_goal::copy_goal;
+use np_map::Table;
+use np_map::contains;
+use np_map::get;
+use np_map::new_table;
+use np_map::set;
+use np_num::int_value;
+use np_num::lit;
+use np_prefix_copy::small;
+use np_rows::Branches;
+use np_rows::add_branches;
+use np_rows::no_branches;
+use np_rows::settled;
+use np_term::F_GET;
+use np_term::F_LEN;
+use np_term::F_UPDATE;
+use np_term::applies;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use ob_term::APP;
+use ob_term::EQ;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::LIST_C;
+use ob_term::LT;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::PROJ;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::and;
+use ob_term::arg;
+use ob_term::eq;
+use ob_term::imp;
+use ob_term::kind;
+use ob_term::le;
+use ob_term::lt;
+use ob_term::mk;
+use ob_term::num;
+use ob_term::push;
+use ob_term::seq_get;
+use ob_term::seq_len;
+
+fn is_store(a: u64, t: &Terms) -> bool { applies(&t,a,3) == F_UPDATE }
+fn root(from: u64, t: &Terms) -> u64 {
+    let mut a = from;
+    while is_store(a,&t) { a = arg(&t,a,1); }
+    a
+}
+
+// `sizes` has the base and the length in two words. `valid` has the base and
+// an index in two words.
+struct Stores { aliases: Table, sizes: Vec<u64>, valid: Vec<u64>, room: usize }
+
+fn is_valid(p: &Stores, s: u64, i: i128) -> bool {
+    if i < 0 { return false; }
+    let mut k = 0usize;
+    while k < p.sizes.len() { if p.sizes[k] == s && i < np_num::join(p.sizes[k+1],p.sizes[k+2]) { return true; } k += 3; }
+    k = 0;
+    while k < p.valid.len() { if p.valid[k] == s && i == np_num::join(p.valid[k+1],p.valid[k+2]) { return true; } k += 3; }
+    false
+}
+
+// The value of a list at an index, or 0 when nothing is known.
+fn resolve(p: &mut Stores, list: u64, i: i128, t: &mut Terms) -> u64 uses alloc {
+    let mut s = list;
+    let mut seen: Vec<u64> = vec_new();
+    for n in 0usize..32 {
+        if p.room == 0 { return 0; }
+        p.room -= 1;
+        if kind(&t,s) == VAR {
+            let id = arg(&t,s,0);
+            if contains(&seen,id) { return 0; }
+            push(&mut seen,id);
+            let x = get(&p.aliases,id);
+            if x != 0 { s = x; continue; }
+        }
+        if !is_store(s,&t) {
+            if s == list { return 0; }
+            let at = lit(i,&mut t);
+            return seq_get(s,at,&mut t);
+        }
+        let k = int_value(&t,arg(&t,s,2));
+        if !k.good { return 0; }
+        if k.v != i { s = arg(&t,s,1); continue; }
+        let v = arg(&t,s,3);
+        let mut room = 128usize;
+        return if is_valid(&p,root(s,&t),i) && small(v,&mut room,&t) { v } else { 0u64 };
+    }
+    0
+}
+
+fn rewrite(p: &mut Stores, a: u64, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    if depth > 48 || p.room == 0 { return 0; }
+    p.room -= 1;
+    if applies(&t,a,2) == F_GET && kind(&t,arg(&t,a,2)) == INT {
+        let i = int_value(&t,arg(&t,a,2));
+        if !i.good { return 0; }
+        let s = arg(&t,a,1);
+        let v = resolve(&mut p,s,i.v,&mut t);
+        if v != 0 { return rewrite(&mut p,v,depth+1,&mut t); }
+    }
+    let k = kind(&t,a);
+    if k != INFIX && k != APP && k != PROJ && k != NEG && k != NOT { return a; }
+    let mut xs = np_term::operands(&t,a);
+    let from = if k == INFIX || k == APP { 1usize } else { 0usize };
+    let end = if from == 1 { xs.len() } else { 1usize };
+    for i in from..end {
+        let x = rewrite(&mut p,xs[i],depth+1,&mut t);
+        if x == 0 { return 0; }
+        xs[i] = x;
+    }
+    mk(k,&xs,&mut t)
+}
+
+fn integer_lists(g: &Goal, t: &Terms) -> Table uses alloc {
+    let mut out = new_table();
+    for i in 0usize..binder_count(&g) {
+        let c = g.binders[BIND*i+1];
+        if kind(&t,c) != LIST_C { continue; }
+        if kind(&t,arg(&t,c,0)) == INT_C { set(&mut out,g.binders[BIND*i],1); }
+    }
+    out
+}
+
+// Replace the reads in the claim. The claim stays as it is at a limit.
+pub fn on_claim(g: &mut Goal, t: &mut Terms) uses alloc {
+    if g.hyps.len() > 512 { return; }
+    let lists = integer_lists(&g,&t);
+    let aliases = new_table();
+    let mut p = Stores { aliases: aliases, sizes: vec_new(), valid: vec_new(), room: 2048 };
+    let mut known = false;
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        if is_op(&t,h,EQ) {
+            for side in 1usize..3 {
+                let a = arg(&t,h,side);
+                let b = arg(&t,h,3-side);
+                if kind(&t,a) == VAR && is_store(b,&t) {
+                    let id = arg(&t,a,0);
+                    if get(&lists,id) != 0 && get(&p.aliases,id) == 0 { set(&mut p.aliases,id,b); known = true; }
+                }
+                let n = int_value(&t,b);
+                if applies(&t,a,1) == F_LEN && n.good { push(&mut p.sizes,root(arg(&t,a,1),&t)); push(&mut p.sizes,np_num::low(n.v)); push(&mut p.sizes,np_num::high(n.v)); }
+            }
+        }
+        if is_op(&t,h,LT) {
+            let n = int_value(&t,left(&t,h));
+            let b = right(&t,h);
+            if applies(&t,b,1) == F_LEN && n.good { push(&mut p.valid,root(arg(&t,b,1),&t)); push(&mut p.valid,np_num::low(n.v)); push(&mut p.valid,np_num::high(n.v)); }
+        }
+    }
+    if !known { return; }
+    let x = rewrite(&mut p,g.claim,0,&mut t);
+    if x != 0 { g.claim = x; }
+}
+
+fn is_read_equation(a: u64, t: &Terms) -> bool {
+    if !is_op(&t,a,EQ) { return false; }
+    applies(&t,left(&t,a),2) == F_GET || applies(&t,right(&t,a),2) == F_GET
+}
+
+// The value of a write at an index that the claim reads. The law of the read
+// keeps its conditions: the same index, and an index inside of the list.
+pub fn symbolic_hit(r: &Rules, from: &Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if from.hyps.len() > 256 || binder_count(&from) > 4096 || !is_read_equation(from.claim,&t) { return false; }
+    let mut g = copy_goal(&from);
+    if !np_context::simplify(&mut g,&mut t) { return false; }
+    if !np_packed::normalize(&mut g,&mut t) { return false; }
+    if !is_read_equation(g.claim,&t) { return false; }
+    let mut read = left(&t,g.claim);
+    if applies(&t,read,2) != F_GET { read = right(&t,g.claim); }
+    let s = arg(&t,read,1);
+    let i = arg(&t,read,2);
+    let mut write = if is_store(s,&t) { s } else { 0u64 };
+    let mut k = g.hyps.len();
+    while write == 0 && k > 0 {
+        k -= 1;
+        let h = g.hyps[k];
+        if !is_op(&t,h,EQ) { continue; }
+        let x = if left(&t,h) == s { right(&t,h) } else if right(&t,h) == s { left(&t,h) } else { 0u64 };
+        if x != 0 && is_store(x,&t) { write = x; }
+    }
+    if write == 0 { return false; }
+    let base = arg(&t,write,1);
+    let at = arg(&t,write,2);
+    let v = arg(&t,write,3);
+    let same = eq(i,at,&mut t);
+    let zero = num(0,&mut t);
+    let n = seq_len(base,&mut t);
+    let low = le(zero,at,&mut t);
+    let high = lt(at,n,&mut t);
+    let valid = and(low,high,&mut t);
+    let mut rows = no_branches();
+    let mut matched = copy_goal(&g);
+    matched.claim = same;
+    if np_linear_slice::branches(&matched,&mut rows,&mut t) { push(&mut g.hyps,same); }
+    let both = and(same,valid,&mut t);
+    let value = eq(read,v,&mut t);
+    push(&mut g.hyps,imp(both,value,&mut t));
+    np_compute::compute(&r,&mut g,&mut t);
+    if np_congruence::ordered(&g,&mut t) { let done = settled(&mut rows); }
+    else if !np_arithmetic_classes::matrices(&r.d,&g,false,&mut rows,&mut t) { return false; }
+    add_branches(&mut out,&rows);
+    true
+}

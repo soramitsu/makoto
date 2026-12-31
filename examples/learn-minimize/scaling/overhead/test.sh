@@ -10,6 +10,8 @@ case $seed in /*) ;; *) seed="$PWD/$seed" ;; esac
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/cost-test.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
+sh "$root/toolchain/learn/build.sh" "$seed" "$tmp/block-tests" block-tests
+"$tmp/block-tests"
 sh "$root/toolchain/learn/build.sh" "$seed" "$tmp/pack" pack
 cd "$tmp"
 driver=./pack

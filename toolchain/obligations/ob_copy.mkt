@@ -280,3 +280,84 @@ pub fn observed_body(b: &Bodies, a: u64, outer: &Table, t: &mut Terms) -> u64 us
     for i in 1usize..xs.len() { if !small(xs[i],&outer,MAX_TERM,&t) { return 0; } }
     applied_body(&b,ob_bodies::body(&b,xs[0]),&xs[1..xs.len()],&outer,4096,&mut t)
 }
+
+// ---- Tests ------------------------------------------------------------------------
+
+fn copy_cases() -> Option<()> uses alloc {
+    let mut t = ob_term::new_terms()?;
+    let ints = ob_term::leaf(ob_term::INT_C,&mut t);
+    let none: Vec<u64> = vec_new();
+    // A quantified index reads a local value only below its binder.
+    let list = ob_term::binder(b"xs",&mut t);
+    let parameter = ob_term::binder(b"xs",&mut t);
+    let local = ob_term::binder(b"i",&mut t);
+    let value = ob_term::binder(b"byte",&mut t);
+    let l = var(list,&mut t);
+    let p = var(parameter,&mut t);
+    let i = var(local,&mut t);
+    let v = var(value,&mut t);
+    let read = ob_term::seq_get(p,i,&mut t);
+    let upper = ob_term::t2(b"(if (<= 0 $0) (< $1 128) True)",i,v,&mut t);
+    let named = ob_term::mk4(LET,value,ints,read,upper,&mut t);
+    let body = mk3(FORALL,local,ints,named,&mut t);
+    let mut outer = np_map::new_table();
+    np_map::set(&mut outer,list,1);
+    let mut f = new_fuel(1000);
+    let pairs = [parameter, l];
+    let mut c = new_copier(&pairs,&none);
+    let out = instantiate(&mut c,&mut f,&outer,body,0,&mut t);
+    assert out != 0 && kind(&t,out) == FORALL;
+    let own = arg(&t,out,0);
+    assert own != local;
+    let o = var(own,&mut t);
+    let cell = ob_term::seq_get(l,o,&mut t);
+    assert arg(&t,out,2) == ob_term::t2(b"(-> (<= 0 $0) (< $1 128))",o,cell,&mut t);
+    assert instantiate(&mut c,&mut f,&outer,v,0,&mut t) == 0;
+    assert instantiate(&mut c,&mut f,&outer,i,0,&mut t) == 0;
+    assert instantiate(&mut c,&mut f,&outer,o,0,&mut t) == 0;
+    // Equal names stay apart, and a proof witness is not copied.
+    let inner = ob_term::binder(b"xs",&mut t);
+    let n = var(inner,&mut t);
+    let same = ob_term::eq(p,n,&mut t);
+    let all = mk3(FORALL,inner,ints,same,&mut t);
+    let kept = instantiate(&mut c,&mut f,&outer,all,0,&mut t);
+    assert kept != 0 && kind(&t,kept) == FORALL;
+    let chosen = arg(&t,kept,0);
+    assert chosen != inner && chosen != list;
+    let w = var(chosen,&mut t);
+    assert arg(&t,kept,2) == ob_term::eq(l,w,&mut t);
+    let witness = ob_term::binder(b"h",&mut t);
+    let h = var(witness,&mut t);
+    let truth = ob_term::leaf(TRUE,&mut t);
+    let four = ob_term::num(4,&mut t);
+    let split = ob_term::mk4(DITE,witness,truth,four,h,&mut t);
+    assert instantiate(&mut c,&mut f,&outer,split,0,&mut t) == 0;
+    // The content of an option is local to its arm.
+    let input = ob_term::binder(b"input",&mut t);
+    let content = ob_term::binder(b"x",&mut t);
+    let outside = ob_term::binder(b"x",&mut t);
+    let a = var(input,&mut t);
+    let x = var(content,&mut t);
+    let s = var(outside,&mut t);
+    let present = ob_term::t2(b"(= $0 (some $1))",a,x,&mut t);
+    let some = mk1(P_SOME,content+1,&mut t);
+    let absent = ob_term::leaf(ob_term::P_NONE,&mut t);
+    let arms = [a, some, present, absent, truth];
+    let good = mk(MATCH,&arms,&mut t);
+    let used = [a, some, present, absent, x];
+    let bad = mk(MATCH,&used,&mut t);
+    np_map::set(&mut outer,outside,1);
+    let bound = [input, s];
+    let mut k = new_copier(&bound,&none);
+    let mut g = new_fuel(1000);
+    let made = instantiate(&mut k,&mut g,&outer,good,0,&mut t);
+    assert made != 0 && kind(&t,made) == MATCH && arg(&t,made,0) == s;
+    let fresh = pattern_binder(&t,arg(&t,made,1));
+    assert fresh != 0 && fresh != content && fresh != outside;
+    let y = var(fresh,&mut t);
+    assert arg(&t,made,2) == ob_term::t2(b"(= $0 (some $1))",s,y,&mut t);
+    assert instantiate(&mut k,&mut g,&outer,bad,0,&mut t) == 0;
+    Some(())
+}
+#[test]
+fn copy_test() uses alloc { match copy_cases() { Some(_) => {}, None => { assert false; }, } }

@@ -90,6 +90,9 @@ fn source_mode() uses alloc, io {
     text(&one,b"1");
     text(&three,b"3");
     text(&none,b"null");
+    let shown = cert_compare::presented(&found,1);
+    let pin = cert_sample::expand(b"\"@241\"");
+    text(&shown,&pin);
     cert_sample::edits(&mut a,i,b"set ofuda 2\nset sources.lock \"@241\"");
     between(&a,i,&b,j,b"SRNP",b"O0701 ofuda");
     between(&b,j,&a,i,b"SRNP",b"O0701 ofuda");
@@ -256,4 +259,79 @@ fn the_first_entry_of_an_id_counts() uses alloc, io {
     between(&a,i,&b,j,b"SR",b"");
     edit(&mut b,j,b"swap obligations 0 6");
     between(&a,i,&b,j,b"SR",b"O0701 obligations[main::main#s0.overflow.1].goal");
+}
+
+// Every selection of parts, also with a part twice, lists what its parts list
+// in the order in which they are asked for.
+fn selections_agree(a: &Doc, i: usize, b: &Doc, j: usize) uses alloc, io {
+    let order: &[u8] = b"RNSPR";
+    for mask in 0usize..32 {
+        let mut parts: Vec<u8> = vec_new();
+        let mut wanted: Vec<u8> = vec_new();
+        let mut left = mask;
+        for k in 0usize..5 {
+            let chosen = left%2;
+            left /= 2;
+            if chosen == 0 { continue; }
+            let letter = [order[k]];
+            cert_text::byte(&mut parts,order[k]);
+            let one = cert_compare::compare(&a,i,&b,j,&letter);
+            let lines = listed(&one);
+            if lines.len() == 0 { continue; }
+            if wanted.len() > 0 { cert_text::byte(&mut wanted,10); }
+            cert_text::put(&mut wanted,&lines);
+        }
+        between(&a,i,&b,j,&parts,&wanted);
+    }
+}
+
+const TURNED: [u8; 62] = b"swap obligations 0 5\nswap obligations 1 4\nswap obligations 2 3";
+const CHANGED: [u8; 307] = b"set obligations.0.status \"open\"\nset obligations.0.axioms [\"new\",\"propext\"]\nset obligations.0.goal \"@808\"\nset obligations.1.evidence \"@809\"\nset obligations.1.span \"src/main.mkt:9:50\"\nset obligations.1.depends_on [\"main::assumption\"]\nset summary.open 1\nset artifact.size 33609\nset package_policy.digest \"@810\"";
+
+// Entries are listed by their ids, whatever the order of the rows is.
+#[test]
+fn every_selection_of_parts() uses alloc, io {
+    let mut a = cert_value::new();
+    let i = cert_sample::ofuda(&mut a);
+    cert_sample::edits(&mut a,i,&TURNED);
+    let mut b = cert_value::new();
+    let j = cert_sample::ofuda(&mut b);
+    cert_sample::edits(&mut b,j,&TURNED);
+    cert_sample::edits(&mut b,j,&CHANGED);
+    let source = b"O0701 obligations[main::@example2#d.example.1].span\nO0701 obligations[main::@example3#d.example.1].goal";
+    let replay = b"O0701 obligations[main::@example2#d.example.1].depends_on\nO0701 obligations[main::@example3#d.example.1].status\nO0701 obligations[main::@example3#d.example.1].axioms\nO0701 summary.open";
+    between(&a,i,&b,j,b"S",&source);
+    between(&a,i,&b,j,b"R",&replay);
+    between(&a,i,&b,j,b"N",b"O0701 artifact.size");
+    between(&a,i,&b,j,b"P",b"O0701 package_policy.digest");
+    selections_agree(&a,i,&b,j);
+
+    // Only the second copy of an id differs.
+    let mut c = cert_value::new();
+    let k = cert_sample::ofuda(&mut c);
+    cert_sample::edits(&mut c,k,&TURNED);
+    cert_sample::edits(&mut c,k,b"dup obligations 0\ndup obligations 1");
+    let mut d = cert_value::new();
+    let l = cert_sample::ofuda(&mut d);
+    cert_sample::edits(&mut d,l,&TURNED);
+    cert_sample::edits(&mut d,l,b"dup obligations 0\ndup obligations 1");
+    cert_sample::edits(&mut d,l,b"set obligations.6.status \"open\"\nset obligations.6.goal \"@808\"\nset obligations.7.span \"src/main.mkt:9:50\"");
+    between(&c,k,&d,l,b"SRNP",b"");
+    selections_agree(&c,k,&d,l);
+    // Then the first one does.
+    cert_sample::edits(&mut d,l,b"swap obligations 0 6\nswap obligations 1 7");
+    between(&c,k,&d,l,b"S",&source);
+    between(&c,k,&d,l,b"R",b"O0701 obligations[main::@example3#d.example.1].status");
+    selections_agree(&c,k,&d,l);
+
+    // Rows in the other order, and one row less.
+    cert_sample::edits(&mut b,j,&TURNED);
+    let turned = cert_text::fill(b"O0704 obligations\n{}",&source,b"",b"");
+    between(&a,i,&b,j,b"S",&turned);
+    between(&a,i,&b,j,b"R",&replay);
+    selections_agree(&a,i,&b,j);
+    edit(&mut b,j,b"del obligations.5");
+    between(&a,i,&b,j,b"S",b"O0702 obligations[main::@example3#d.example.1]\nO0704 obligations\nO0701 obligations[main::@example2#d.example.1].span");
+    between(&a,i,&b,j,b"R",b"O0701 obligations[main::@example2#d.example.1].depends_on\nO0701 summary.open");
+    selections_agree(&a,i,&b,j);
 }

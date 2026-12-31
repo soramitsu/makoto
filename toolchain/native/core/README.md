@@ -271,6 +271,9 @@ irregular there. Some examples:
   `()` or `Option` of a struct without `Copy`.
 - Only vectors, arrays, and structs can be lent from a field, not scalars.
 - A `let` of a `Vec<u8>` or `Vec<u64>` needs no `uses alloc`, others do.
+- In a `let` without a type, a literal beside an arm that returns needs a
+  suffix, as in `if a > 3 { 5u64 } else { return 6; }`. Older seeds took it
+  without one.
 - A module cannot refer to one that refers back to it.
 
 ## What only this builder refuses
@@ -286,10 +289,12 @@ irregular there. Some examples:
 | A conditional initializer or assignment in which every arm returns | The seed reads an uninitialized variable. The specification calls the rest unreachable |
 | `1 << k` without a type | The seed makes it `u32`, the specification `i32` |
 | An unsuffixed literal above the range of `i32` under a cast | The seed reads it as `u64`, the specification refuses it |
-| Clauses with division, conditionals, `==>`, `as%`, a cast of a sum, a function or two `bool` operands | Not reproduced |
+| Clauses with division, conditionals, `==>`, `as%`, a cast of a sum, a function, `old` of a field or a changed scalar, or two `bool` operands, and `decreases` on a field | Not reproduced |
+| An `ensures` about the contents of a `&mut` parameter, or about a field of a struct result | Not reproduced. The seed checks the values at the return |
 | More than 60 unannotated declarations that depend on each other | The seed gives up at 128 steps, of which one declaration can take two |
 | Names that select host functions in the seed (`os_read`, `task_park`, `Mutex`, ...), also for variables | They add parts to the runtime text |
 | A struct without `Copy` as a parameter by value | Outside the subset |
+| `v = w;` and `p.v = w;` with a vector `w`, `Some(vec_new())`, `return Some(v)` of the owned struct that a match binds | Outside the subset. The value has to come from a call, or the name has to be returned |
 | Vectors, slices and arrays of structs or of vectors, an array as a result, `Vec<u32>` in a struct | Outside the subset |
 | A local that is a slice, as in `let s = b"abc";` | Core has slices only as parameters |
 | `==` on structs, enums and options, `?` inside an expression, `match` as the new value of a struct with storage | Outside the subset |

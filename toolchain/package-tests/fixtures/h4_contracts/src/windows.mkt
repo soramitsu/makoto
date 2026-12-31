@@ -1,0 +1,110 @@
+// Only bytes outside a valid window have a guaranteed value. An invalid
+// window forces refusal and leaves every byte of the output unchanged.
+
+// The initial contents differ. Equal signatures follow only in the branch
+// where both operations succeeded and both windows cover the whole buffer.
+fn repeated_sign(sk: &[u8], msg: &[u8], used: usize, dst: &[u8], aug: &[u8]) {
+    let mut a = [1u8; 96];
+    let mut b = [2u8; 96];
+    let r = os_bls_sign(&sk, &msg, used, &dst, &aug, &mut a);
+    let s = os_bls_sign(&sk, &msg, used, &dst, &aug, &mut b);
+    if r >= 0 && s >= 0 {
+        assert a == b;
+    }
+}
+
+pub fn x25519_shared(sk: [u8; 32], pk: [u8; 32]) -> i64 {
+    let mut out = [9u8; 33];
+    let status = os_x25519_shared(&sk, &pk, &mut out);
+    assert status < 0 || status == 32;
+    assert out[32] == 9;
+    let mut short = [7u8; 31];
+    let refused = os_x25519_shared(&sk, &pk, &mut short);
+    assert refused < 0;
+    assert short[0] == 7;
+    status
+}
+
+pub fn mlkem768_public(seed: [u8; 64]) -> i64 {
+    let mut out = [9u8; 1185];
+    let status = os_mlkem768_public(&seed, &mut out);
+    assert status < 0 || status == 1184;
+    assert out[1184] == 9;
+    let mut short = [7u8; 1183];
+    let refused = os_mlkem768_public(&seed, &mut short);
+    assert refused < 0;
+    assert short[0] == 7;
+    status
+}
+
+pub fn mlkem768_decap(seed: [u8; 64], ct: [u8; 1088]) -> i64 {
+    let mut out = [9u8; 33];
+    let status = os_mlkem768_decap(&seed, &ct, &mut out);
+    assert status < 0 || status == 32;
+    assert out[32] == 9;
+    let mut short = [7u8; 31];
+    let refused = os_mlkem768_decap(&seed, &ct, &mut short);
+    assert refused < 0;
+    assert short[0] == 7;
+    status
+}
+
+pub fn bls_sign(sk: [u8; 32], msg: [u8; 8], dst: [u8; 4], aug: [u8; 4]) -> i64 {
+    let mut out = [9u8; 97];
+    let status = os_bls_sign(&sk, &msg, 5, &dst, &aug, &mut out);
+    assert status < 0 || status == 96;
+    assert out[96] == 9;
+    let mut short = [7u8; 95];
+    let refused = os_bls_sign(&sk, &msg, 5, &dst, &aug, &mut short);
+    assert refused < 0;
+    assert short[0] == 7;
+    status
+}
+
+pub fn argon2id(pass: [u8; 8], salt: [u8; 16]) -> i64 {
+    let mut out = [9u8; 33];
+    let status = os_argon2id(&pass, 5, &salt, 32, 3, 4, &mut out);
+    assert status < 0 || status == 32;
+    assert out[32] == 9;
+    let mut short = [7u8; 31];
+    let refused = os_argon2id(&pass, 5, &salt, 32, 3, 4, &mut short);
+    assert refused < 0;
+    assert short[0] == 7;
+    status
+}
+
+pub fn chacha_seal(key: [u8; 32], nonce: [u8; 12], aad: [u8; 4], data: [u8; 8]) -> i64 {
+    let mut out = [9u8; 22];
+    let status = os_chacha_seal(&key, &nonce, &aad, 2, &data, 5, &mut out);
+    assert status < 0 || status == 21;
+    assert out[21] == 9;
+    let mut short = [7u8; 20];
+    let refused = os_chacha_seal(&key, &nonce, &aad, 2, &data, 5, &mut short);
+    assert refused < 0;
+    assert short[0] == 7;
+    // The endpoint n + 16 is computed in mathematical integers.
+    let huge = os_chacha_seal(&key, &nonce, &aad, 2, &data, usize::MAX, &mut short);
+    assert huge < 0;
+    assert short[0] == 7;
+    status
+}
+
+pub fn chacha_open(key: [u8; 32], nonce: [u8; 12], aad: [u8; 4], data: [u8; 24]) -> i64 {
+    let mut out = [9u8; 6];
+    let status = os_chacha_open(&key, &nonce, &aad, 2, &data, 21, &mut out);
+    assert status < 0 || status == 5;
+    assert out[5] == 9;
+    let mut short = [7u8; 4];
+    let refused = os_chacha_open(&key, &nonce, &aad, 2, &data, 21, &mut short);
+    assert refused < 0;
+    assert short[0] == 7;
+    // Fewer than 16 bytes gives a negative endpoint. With just the tag
+    // the valid write window is empty, even on success.
+    let incomplete = os_chacha_open(&key, &nonce, &aad, 2, &data, 15, &mut short);
+    assert incomplete < 0;
+    assert short[0] == 7;
+    let empty = os_chacha_open(&key, &nonce, &aad, 2, &data, 16, &mut short);
+    assert empty <= 0;
+    assert short[0] == 7;
+    status
+}

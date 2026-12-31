@@ -3,8 +3,9 @@
 The [Makoto emitter](src/main.mkt) receives a compact JSON file containing
 observations and the reviewed Lean templates. It prints the goal table as
 JSON, or a complete Lean module for the concrete span bridge. A rejected
-input leaves stdout empty. The [Saniwa example](../../../crates/saniwa/examples/norito_native.rs)
-uses this path for production and independent replay.
+input leaves stdout empty. The [evidence launcher](../saniwa/native_evidence.sh)
+runs this path for production and again for independent replay, and passes
+the goals to the [Saniwa program](../saniwa/linked_proofs/main.mkt).
 
 The [entry reader](../saniwa/native_entries/README.md) binds observations
 to the Mach-O entries and canonical Core. The independent symbolic

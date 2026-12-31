@@ -48,10 +48,18 @@ pub const END: u64 = 4294967297;
 //   binders      previous, binder, carrier, source
 //   facts        previous, term, origin
 //   bound        previous, identity of a bound variable, term
+//   seen         previous, function, inputs, outputs, their numbers (see
+//                ob_exec: the applications of checked contract models)
 // `cur` is a table of the values of locals. Copies of a state share it
 // until `fork`.
 #[derive(Copy)]
-pub struct State { pub binders: u64, pub facts: u64, pub cur: usize, pub bound: u64 }
+pub struct State { pub binders: u64, pub facts: u64, pub cur: usize, pub bound: u64, pub seen: u64 }
+
+// Reserved origins of facts. The facts of the first occur in no other fact
+// or claim, and its binders in no others, so that a proof can leave them out.
+pub const SYMBOLIC_MODEL: [u8; 48] = b"symbolic application of a checked contract model";
+pub const MODEL_STATES: [u8; 45] = b"projected states from checked contract models";
+pub const CASE_STATES: [u8; 43] = b"projected states from finite contract cases";
 
 pub const THIS_OTHER: u64 = 0;
 pub const THIS_FN: u64 = 1;
@@ -71,6 +79,18 @@ pub struct Exec {
     pub dispatch: u64,
     // The innermost enclosing loop as a FRAME block, or 0.
     pub frame: usize,
+    // Whether calls use contract models. Within a model the statements raise
+    // nothing, and `inside` holds the functions being expanded.
+    pub models: bool,
+    pub inside: Vec<u64>,
+    // What is left of the expansion: statements, term nodes, and term nodes
+    // for the comparison of applications.
+    pub statements: u64,
+    pub nodes: u64,
+    pub compared: u64,
+    // The returns of the model: binders, facts, and a table of the outputs
+    // with its size.
+    pub returns: Vec<u64>,
 }
 
 pub fn new_exec(w: &mut World, locals: u64, this: u64, id: u64) -> Exec uses alloc {
@@ -88,17 +108,17 @@ pub fn new_exec(w: &mut World, locals: u64, this: u64, id: u64) -> Exec uses all
     }
     let mut x = Exec {
         locals: locals, size: size, entry: entry, this: this, id: id, versions: versions, dispatch: dispatch,
-        frame: 0,
+        frame: 0, models: false, inside: vec_new(), statements: 0, nodes: 0, compared: 0, returns: vec_new(),
     };
     x
 }
 
 pub fn again(st: &State) -> State {
-    State { binders: st.binders, facts: st.facts, cur: st.cur, bound: st.bound }
+    State { binders: st.binders, facts: st.facts, cur: st.cur, bound: st.bound, seen: st.seen }
 }
 
 pub fn new_state(w: &mut World, size: usize) -> State uses alloc {
-    State { binders: 0, facts: 0, cur: table(&mut w,size), bound: 0 }
+    State { binders: 0, facts: 0, cur: table(&mut w,size), bound: 0, seen: 0 }
 }
 
 // A copy with its own table of values.
@@ -247,6 +267,8 @@ pub fn alloc_next(w: &mut World, x: &mut Exec, st: &mut State, l: u64, why: u64,
 pub const DRAFT: usize = 8;
 
 pub fn raise_hint(w: &mut World, x: &Exec, st: &State, key: u64, class: u64, span: u64, what: u64, hint: u64, claim: u64) uses alloc {
+    // The execution of every callee raises its own obligations once.
+    if x.inside.len() > 0 { return; }
     let mut at = span;
     if x.dispatch > 1 { at = x.dispatch-2; }
     let xs = [key, class, at, what, hint, st.binders, st.facts, claim];

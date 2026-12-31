@@ -19,6 +19,8 @@ case "$#" in
     esac ;;
     *) usage 2 >&2 ;;
 esac
+# The interning check runs the Makoto lowerer and reads no Rust text.
+if [[ $key == intern_cases ]]; then NATIVE_PROOF_AUDIT=none; fi
 . "$here/runner/build.sh"
 ukehi=$root/crates/ukehi/src
 native=$root/crates/kamotsu/src/native_proof
@@ -28,28 +30,36 @@ fi
 cd "$tmp"
 case "$key" in
     intern_cases)
-        cp "$native/lower.rs" .
+        work=$tmp
+        . "$here/production/tools.sh"
+        lowerer=$root/toolchain/nativeproof/np_lower.mkt
+        : > none
         compile_insert() {
-            "$NATIVE_PROOF_AUDIT" intern_cases "$1" > insert.rs
-            MAKOTO_INTERN_METHOD="$tmp/insert.rs" rustc --edition=2024 -Dwarnings \
-                "$here/intern_cases.rs" -o intern-check
+            rm -f "$tmp/intern-check"
+            production_visitors "$tmp/intern-check" 1 probe_visitors visitors probes
         }
         reject_insert() {
-            compile_insert "$1"
-            if ./intern-check >log 2>err || ! grep -Fq "$3" err; then
+            production_change "$lowerer" "$1" "$2" > lower_0.mkt
+            compile_insert
+            if ./intern-check interning none >log 2>err || ! grep -Fq "$4" err; then
                 cat err >&2
-                echo "Expected oracle rejection for $2" >&2
+                echo "Expected oracle rejection for $3" >&2
                 exit 1
             fi
-            echo "Compiled control rejected: $2"
+            echo "Compiled control rejected: $3"
         }
-        compile_insert 0
-        ./intern-check
+        cp "$lowerer" lower_0.mkt
+        compile_insert
+        ./intern-check interning none
         if (( mutations )); then
-            reject_insert 1 "cache hit" "returned ID at operation"
-            reject_insert 2 "wrong append" "node at ID"
-            reject_insert 3 "wrong cache ID" "cache at ID"
-            reject_insert 4 "wrong keep" "returned ID at operation"
+            reject_insert 'if same_formula(&s,id-1,k,a,b) { return id-1; }' 'if same_formula(&s,id-1,k,a,b) { return id; }' \
+                "cache hit" "returned ID at operation"
+            reject_insert 'push(&mut s.f.list,k);' 'push(&mut s.f.list,CONSTANT);' \
+                "wrong append" "node at ID"
+            reject_insert 'set(&mut s.heads,h,new+1);' 'set(&mut s.heads,h,new+2);' \
+                "wrong cache ID" "cache at ID"
+            reject_insert 'if k == NEGATION { return operand(&s,a,1); }' 'if k == NEGATION { return operand(&s,a,1)+1; }' \
+                "wrong keep" "returned ID at operation"
         fi ;;
     scoped_render)
         cp "$ukehi/render.rs" "$here/runner/renderer.txt" "$here/ScopedRender.lean" .

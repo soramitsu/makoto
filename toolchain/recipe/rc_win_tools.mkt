@@ -1,0 +1,364 @@
+// The tools of a Windows recipe on the host that runs them, the libraries
+// they load and the files the compiler reads.
+//
+// clang and lld-link come from one fixed place: LLVM on Windows, Homebrew's
+// LLVM 21 on macOS and the distribution's LLVM on Linux. Another place or
+// version is never searched for. The libraries beside a tool are part of its
+// identity. Those of the operating system are not: they are an assumption
+// about the host.
+//
+// Interface
+//   select(d, system, machine, list)       the tools of a build host
+//   identify(d, t, tools, key, list)       version, digest and libraries
+//   run(d, r, compiler, words, stage...)   run a tool of a recipe
+//   check(d, r, list)                      whether the tools are unchanged
+//   compile_inputs(report, source)         whether only staged files were read
+//   holds(path, data)                      whether a file has these bytes
+//
+// The tools are a table: system (Darwin, Linux or Windows), compiler, linker
+// and, on Linux, the loader that starts them.
+use cert_text::List;
+use cert_text::byte;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use diag::Diagnostics;
+use host::Command;
+use rc_base::BUILD;
+use rc_base::ENV;
+use rc_base::fail;
+use rc_base::is;
+use rc_base::member;
+use rc_base::starts;
+use rc_linux::Loaded;
+
+// Compiler and linker: macOS on ARM64, macOS on x86-64, Linux, Windows.
+const TOOLS: [u8; 249] = b"/opt/homebrew/opt/llvm@21/bin/clang\n/opt/homebrew/opt/lld@21/bin/lld-link\n/usr/local/opt/llvm@21/bin/clang\n/usr/local/opt/lld@21/bin/lld-link\n/usr/bin/clang\n/usr/bin/lld-link\nC:/Program Files/LLVM/bin/clang.exe\nC:/Program Files/LLVM/bin/lld-link.exe";
+const LOADERS: [u8; 54] = b"/lib/ld-linux-aarch64.so.1 /lib64/ld-linux-x86-64.so.2";
+pub const LOADER_ARGUMENT: [u8; 15] = b"--inhibit-cache";
+// Settings of every tool, then what one system adds.
+pub const ENVIRONMENT: [u8; 28] = b"LC_ALL=C SOURCE_DATE_EPOCH=0";
+pub const MACOS_SETTING: [u8; 22] = b"DYLD_PRINT_LIBRARIES=1";
+pub const WINDOWS_SETTING: [u8; 21] = b"SystemRoot=C:\\Windows";
+const HEADERS: [u8; 118] = b"include/limits.h include/stdbool.h include/stddef.h include/stdint.h include/stdio.h include/stdlib.h include/string.h";
+const SERVICE_HEADERS: [u8; 77] = b"include/rt_abi.h include/scheduler.h include/fs.h include/net.h include/tls.h";
+
+pub fn is_system(d: &Doc, t: usize, name: &[u8]) -> bool uses alloc { cert_value::text_is(&d,find(&d,t,b"system"),&name) }
+
+pub fn has_loader(d: &Doc, t: usize) -> bool { find(&d,t,b"loader") != NONE }
+
+// `system` and `machine` are the words of host_calls::sys_system.
+pub fn select(d: &mut Doc, system: &[u8], machine: &[u8], list: &mut Diagnostics) -> usize uses alloc {
+    let arm = is(&machine,b"arm64") || is(&machine,b"aarch64");
+    let linux = is(&system,b"Linux");
+    let mut row = 6usize;
+    if is(&system,b"Darwin") { row = if arm { 0 } else { 2 }; }
+    else if linux { row = 4; }
+    else if !is(&system,b"Windows") { fail(&mut list,&ENV,b"no Windows native recipe for this build host"); return NONE; }
+    if linux && !arm && !is(&machine,b"x86_64") { fail(&mut list,&ENV,b"no Windows cross-tool recipe for this Linux host architecture"); return NONE; }
+    let compiler = cert_text::line(&TOOLS,row);
+    let linker = cert_text::line(&TOOLS,row+1);
+    let loader = cert_text::word(&LOADERS,if arm { 0 } else { 1 });
+    let t = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,t,b"system",&system);
+    cert_value::put_text(&mut d,t,b"compiler",&compiler);
+    cert_value::put_text(&mut d,t,b"linker",&linker);
+    if linux { cert_value::put_text(&mut d,t,b"loader",&loader); }
+    t
+}
+
+fn command(d: &Doc, t: usize, tool: &[u8], directory: &[u8]) -> Command uses alloc {
+    let loader = member(&d,t,b"loader");
+    let program = rc_base::either(loader.len() > 0,&loader,&tool);
+    let mut c = host::command(&program);
+    host::directory(&mut c,&directory);
+    for i in 0usize..2 { let setting = cert_text::word(&ENVIRONMENT,i); host::set(&mut c,&setting); }
+    if is_system(&d,t,b"Darwin") { host::set(&mut c,&MACOS_SETTING); }
+    if is_system(&d,t,b"Windows") { host::set(&mut c,&WINDOWS_SETTING); }
+    if loader.len() > 0 { host::arg(&mut c,&LOADER_ARGUMENT); host::arg(&mut c,&tool); }
+    c
+}
+
+fn none() -> Loaded uses alloc { Loaded { good: false, paths: cert_text::list() } }
+
+// The next part of an absolute path at or after `at`, without repeated
+// slashes and `.` parts, as its start and end.
+fn part(path: &[u8], at: usize, range: &mut [usize]) {
+    let mut from = at;
+    while true {
+        while from < path.len() && path[from] == 47 decreases path.len()-from { from += 1; }
+        let mut end = from;
+        while end < path.len() && path[end] != 47 decreases path.len()-end { end += 1; }
+        range[0] = from;
+        range[1] = end;
+        if end != from+1 || path[from] != 46 { return; }
+        from = end;
+    }
+}
+
+// Whether an absolute path starts with these two directories.
+fn under(path: &[u8], first: &[u8], second: &[u8]) -> bool {
+    let mut range = [0usize;2];
+    part(&path,0,&mut range);
+    if !is(&path[range[0]..range[1]],&first) { return false; }
+    let next = range[1];
+    part(&path,next,&mut range);
+    is(&path[range[0]..range[1]],&second)
+}
+
+fn after(line: &[u8], mark: &[u8]) -> usize {
+    let mut i = 0usize;
+    while i+mark.len() <= line.len() decreases line.len()-i { if starts(&line[i..line.len()],&mark) { return i+mark.len(); } i += 1; }
+    NONE
+}
+
+fn unaccounted(list: &mut Diagnostics) -> Loaded uses alloc {
+    fail(&mut list,&ENV,b"could not account for libraries loaded by the Windows cross-tool");
+    none()
+}
+
+// The libraries that dyld reports for a cross-tool: `dyld[PID]: <UUID> PATH`
+// for each. The tool must be among them, so a report without its lines is
+// refused. Those in the shared cache belong to the operating system.
+pub fn from_dyld(tool: &[u8], report: &[u8], list: &mut Diagnostics) -> Loaded uses alloc,fs {
+    let own = match host::canonical(&tool) { Ok(path) => path, Err(_) => { return unaccounted(&mut list); }, };
+    let bad = cert_json::utf8_problem(&report);
+    if bad.len() > 0 { return unaccounted(&mut list); }
+    let mut paths = cert_text::list();
+    let mut seen = false;
+    let mut at = 0usize;
+    while at < report.len() decreases report.len()-at {
+        let mut end = at;
+        while end < report.len() && report[end] != 10 decreases report.len()-end { end += 1; }
+        let mut last = end;
+        if end < report.len() && end > at && report[end-1] == 13 { last = end-1; }
+        let line = cert_text::copy(&report[at..last]);
+        at = end+1;
+        if !starts(&line,b"dyld[") { continue; }
+        let entry = after(&line,b"]: ");
+        if entry == NONE { return unaccounted(&mut list); }
+        // Newer versions also report what moved to delayed loading.
+        if starts(&line[entry..line.len()],b"move loaded to delayed: ") { continue; }
+        let from = after(&line[entry..line.len()],b"> ");
+        if from == NONE { return unaccounted(&mut list); }
+        let path = cert_text::copy(&line[entry+from..line.len()]);
+        if path.len() == 0 || path[0] != 47 { return unaccounted(&mut list); }
+        if under(&path,b"usr",b"lib") || under(&path,b"System",b"Library") { continue; }
+        let whole = match host::canonical(&path) { Ok(real) => real, Err(_) => { return unaccounted(&mut list); }, };
+        if is(&whole,&own) { seen = true; } else { rc_linux::include(&mut paths,&whole); }
+    }
+    if !seen { return unaccounted(&mut list); }
+    let sorted = rc_linux::by_components(&paths);
+    Loaded { good: true, paths: sorted }
+}
+
+fn is_dll(name: &[u8]) -> bool {
+    let n = name.len();
+    if n < 5 || name[n-4] != 46 { return false; }
+    (name[n-3] | 32) == 100 && (name[n-2] | 32) == 108 && (name[n-1] | 32) == 108
+}
+
+// The libraries that LLVM for Windows supplies beside its tools. A process
+// gets no PATH and runs in a directory without libraries, so it can load
+// only these and those of the operating system.
+pub fn beside(tool: &[u8], separator: u8, list: &mut Diagnostics) -> Loaded uses alloc,fs {
+    let directory = rc_base::parent(&tool);
+    let found = match std::directory::names(&directory,1048576) {
+        Ok(names) => names,
+        Err(_) => { fail(&mut list,&ENV,b"could not inventory DLLs supplied with the Windows LLVM installation"); return none(); },
+    };
+    let mut paths = cert_text::list();
+    let mut i = 0usize;
+    while i < found.len() decreases found.len()-i {
+        let name = cert_text::copy(&found[i]);
+        i += 1;
+        let bad = cert_json::utf8_problem(&name);
+        if bad.len() > 0 || !is_dll(&name) { continue; }
+        let mut path = cert_text::copy(&directory);
+        byte(&mut path,separator);
+        put(&mut path,&name);
+        rc_linux::include(&mut paths,&path);
+    }
+    let sorted = rc_linux::by_components(&paths);
+    Loaded { good: true, paths: sorted }
+}
+
+// What the loader itself lists for a tool. It loads nothing else.
+fn from_loader(d: &Doc, t: usize, tool: &[u8], list: &mut Diagnostics) -> Loaded uses alloc,env,fs,time {
+    let loader = member(&d,t,b"loader");
+    let mut c = host::command(&loader);
+    host::directory(&mut c,b"/");
+    for i in 0usize..2 { let setting = cert_text::word(&ENVIRONMENT,i); host::set(&mut c,&setting); }
+    host::arg(&mut c,&LOADER_ARGUMENT);
+    host::arg(&mut c,b"--list");
+    host::arg(&mut c,&tool);
+    let done = rc_base::checked(&c,&ENV,b"could not identify libraries loaded by the Linux native tool",&mut list);
+    if done.status != 0 { return none(); }
+    let out = rc_linux::loaded(&done.out,&loader);
+    if !out.good { fail(&mut list,&ENV,b"unrecognized Linux tool loader inventory"); }
+    out
+}
+
+fn dependencies(d: &Doc, t: usize, tool: &[u8], errors: &[u8], list: &mut Diagnostics) -> Loaded uses alloc,env,fs,time {
+    if has_loader(&d,t) { return from_loader(&d,t,&tool,&mut list); }
+    if is_system(&d,t,b"Darwin") { return from_dyld(&tool,&errors,&mut list); }
+    beside(&tool,92,&mut list)
+}
+
+pub fn digest(path: &[u8], list: &mut Diagnostics) -> Vec<u8> uses alloc,fs {
+    let made = rc_base::tool_digest(&path);
+    if made.len() == 0 { let words = fill(b"cannot read Windows native tool input {}",&path,b"",b""); fail(&mut list,&ENV,&words); }
+    made
+}
+
+// The first line of a version text when it is plain ASCII and names the
+// tool, or nothing.
+fn version(text: &[u8], marker: &[u8]) -> Vec<u8> uses alloc {
+    let bad = cert_json::utf8_problem(&text);
+    if bad.len() > 0 { return cert_text::copy(b""); }
+    let mut end = 0usize;
+    while end < text.len() && text[end] != 10 decreases text.len()-end { end += 1; }
+    if end < text.len() && end > 0 && text[end-1] == 13 { end -= 1; }
+    for i in 0usize..end { if text[i] < 32 || text[i] > 126 { return cert_text::copy(b""); } }
+    if !cert_text::has(&text[0..end],&marker) { return cert_text::copy(b""); }
+    cert_text::copy(&text[0..end])
+}
+
+// Whether a file can be read and has exactly these bytes.
+pub fn holds(path: &[u8], data: &[u8]) -> bool uses alloc,fs {
+    let there = match std::fs::read(&path,2147483648) { Ok(all) => all, Err(_) => { return false; }, };
+    is(&there,&data)
+}
+
+pub fn path_of(d: &Doc, t: usize, compiler: bool) -> Vec<u8> uses alloc {
+    if compiler { return member(&d,t,b"compiler"); }
+    member(&d,t,b"linker")
+}
+
+// Record {version, digest} of a tool under `cc` or `linker` in `tools`. The
+// answer holds the libraries it loaded.
+pub fn identify(d: &mut Doc, t: usize, tools: usize, compiler: bool, list: &mut Diagnostics) -> Loaded uses alloc,env,fs,time {
+    let tool = path_of(&d,t,compiler);
+    let directory = rc_base::parent(&tool);
+    let mut c = command(&d,t,&tool,&directory);
+    if compiler { host::arg(&mut c,b"--no-default-config"); }
+    host::arg(&mut c,b"--version");
+    let done = rc_base::checked(&c,&ENV,b"could not identify the selected Windows native tool",&mut list);
+    if done.status != 0 { return none(); }
+    let marker = rc_base::either(compiler,b"clang version ",b"LLD ");
+    let line = version(&done.out,&marker);
+    if line.len() == 0 { fail(&mut list,&ENV,b"unrecognized Windows native tool version"); return none(); }
+    let made = digest(&tool,&mut list);
+    if made.len() == 0 { return none(); }
+    let key = rc_base::either(compiler,b"cc",b"linker");
+    let row = cert_value::put_table(&mut d,tools,&key);
+    cert_value::put_text(&mut d,row,b"version",&line);
+    cert_value::put_text(&mut d,row,b"digest",&made);
+    dependencies(&d,t,&tool,&done.err,&mut list)
+}
+
+pub fn paths(d: &Doc, n: usize) -> List uses alloc {
+    let mut out = cert_text::list();
+    let mut c = cert_value::first(&d,n);
+    while c != NONE { let one = cert_value::text(&d,c); cert_text::push(&mut out,&one); c = cert_value::next(&d,c); }
+    out
+}
+
+// Run a tool of a recipe in the build stage. It must load what it loaded
+// when the recipe was made.
+pub fn run(d: &Doc, r: usize, compiler: bool, words: &[u8], stage: &[u8], message: &[u8], list: &mut Diagnostics) -> bool uses alloc,env,fs,time {
+    let t = find(&d,r,b"build_host");
+    let tool = path_of(&d,t,compiler);
+    let mut c = command(&d,t,&tool,&stage);
+    if is_system(&d,t,b"Windows") {
+        // clang preprocesses assembly through a temporary file. The stage is
+        // private, so no directory of the calling shell is needed.
+        let whole = match host::canonical(&stage) { Ok(path) => path, Err(_) => { return fail(&mut list,&rc_base::IO,b"could not locate the Windows native build stage"); }, };
+        for i in 0usize..2 { let name = cert_text::word(b"TEMP TMP",i); let setting = fill(b"{}={}",&name,&whole,b""); host::set(&mut c,&setting); }
+    }
+    host::args(&mut c,&words);
+    let done = rc_base::checked(&c,&BUILD,&message,&mut list);
+    if done.status != 0 { return false; }
+    let now = dependencies(&d,t,&tool,&done.err,&mut list);
+    if !now.good { return false; }
+    let key = rc_base::either(compiler,b"compiler_libraries",b"linker_libraries");
+    let was = paths(&d,find(&d,r,&key));
+    if !rc_linux::same(&was,&now.paths) { return fail(&mut list,&BUILD,b"the Windows native tool loaded a different set of libraries"); }
+    true
+}
+
+pub fn check(d: &Doc, r: usize, list: &mut Diagnostics) -> bool uses alloc,fs {
+    let t = find(&d,r,b"build_host");
+    if has_loader(&d,t) && !rc_linux::empty_preload(&mut list) { return false; }
+    let changed = b"a Windows native tool or loaded library changed after recipe selection";
+    for i in 0usize..2 {
+        let path = path_of(&d,t,i == 0);
+        let key = rc_base::either(i == 0,b"cc",b"linker");
+        let want = find(&d,find(&d,find(&d,r,b"tools"),&key),b"digest");
+        let made = digest(&path,&mut list);
+        if made.len() == 0 { return false; }
+        if !cert_value::text_is(&d,want,&made) { return fail(&mut list,&BUILD,&changed); }
+    }
+    let all = cert_value::members(&d,find(&d,r,b"tool_libraries"));
+    for i in 0usize..all.len() {
+        let path = cert_value::key(&d,all[i]);
+        let made = digest(&path,&mut list);
+        if made.len() == 0 { return false; }
+        if !cert_value::text_is(&d,all[i],&made) { return fail(&mut list,&BUILD,&changed); }
+    }
+    true
+}
+
+// A report with one kind of line end and without continued lines.
+fn joined(report: &[u8]) -> Vec<u8> uses alloc {
+    let mut lines: Vec<u8> = vec_new();
+    for i in 0usize..report.len() { if report[i] == 13 && i+1 < report.len() && report[i+1] == 10 { continue; } byte(&mut lines,report[i]); }
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while i < lines.len() decreases lines.len()-i {
+        if lines[i] == 92 && i+1 < lines.len() && lines[i+1] == 10 { i += 2; continue; }
+        byte(&mut out,lines[i]);
+        i += 1;
+    }
+    out
+}
+
+// A path with slashes. clang on Windows may write each backslash twice.
+fn slashes(path: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while i < path.len() decreases path.len()-i {
+        if path[i] != 92 { byte(&mut out,path[i]); i += 1; continue; }
+        byte(&mut out,47);
+        i += if i+1 < path.len() && path[i+1] == 92 { 2 } else { 1 };
+    }
+    out
+}
+
+fn named(table: &[u8], name: &[u8]) -> bool { match cert_text::word_index(&table,&name) { Some(_) => true, None => false, } }
+
+// Whether a dependency report has one rule that names the source and only
+// staged headers. The embedded services read their own headers as well.
+pub fn compile_inputs(report: &[u8], source: &[u8]) -> bool uses alloc {
+    let bad = cert_json::utf8_problem(&report);
+    if bad.len() > 0 { return false; }
+    let whole = joined(&report);
+    if !starts(&whole,b"program.o:") { return false; }
+    let text = rc_base::trimmed(&whole);
+    let mut seen = false;
+    let mut from = 10usize;
+    for i in 10usize..text.len()+1 {
+        let b = if i == text.len() { 32u8 } else { text[i] };
+        if b == 58 || b == 10 || b == 13 || b == 36 || b == 35 { return false; }
+        if b != 32 && b != 9 && b != 12 { continue; }
+        let name = cert_text::copy(&text[from..i]);
+        from = i+1;
+        if name.len() == 0 { continue; }
+        if is(&name,&source) { seen = true; continue; }
+        let path = slashes(&name);
+        if !named(&HEADERS,&path) && !(is(&source,b"services.c") && named(&SERVICE_HEADERS,&path)) { return false; }
+    }
+    seen
+}

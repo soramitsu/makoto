@@ -23,16 +23,21 @@ fn run() -> Option<()> uses alloc,env,fs,io {
     let path = path_argument(2)?;
     let mut tail = [0u8;1];
     if os_arg(3,&mut tail) != -2 { return None; }
-    let input = match std::file_snapshot::read(&path,16777216) {
+    let input = match std::file_snapshot::read(&path,4294967296) {
         Ok(data) => data,
         Err(_) => { return None; },
     };
     let s = image::schema()?;
     let ty = wire::named(&s,b"Program")?;
     let p = image::decode(&s,ty,&input)?;
-    let given = std::json_text::compact(&input)?;
     let canonical = image::encode(&s,ty,&p,p.root)?;
-    if std::byte_index::compare(&given,&canonical) != 0 { return None; }
+    // Only a text with white space needs `compact`, which stops at 512 levels.
+    let mut end = input.len();
+    if end > 0 && input[end-1] == 10 { end -= 1; }
+    if std::byte_index::compare(&input[0..end],&canonical) != 0 {
+        let given = std::json_text::compact(&input)?;
+        if std::byte_index::compare(&given,&canonical) != 0 { return None; }
+    }
     if equal(&mode,b"print") {
         let out = val_print::print_program(&p);
         print_bytes(&out);

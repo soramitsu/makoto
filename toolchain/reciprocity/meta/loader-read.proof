@@ -1,0 +1,73 @@
+; Byte strings use half-open intervals. Each occurrence consumes exactly
+; one cell, including whitespace. No assertion about parsing is encoded.
+(type IlText (-> ByteStream BiI BiI Prop))
+(def IlEnd IlText (fn s ByteStream i BiI z BiI (BiEq i z)))
+(def IlByte (-> BiI IlText IlText)
+  (fn c BiI rest IlText s ByteStream i BiI z BiI
+    (And (BiEq (s i) c) (rest s (BiS i) z))))
+(def IlProfile (-> MsDecode RwMemory RwKey RwFlag RwAddr JwIndex JfAddr V Prop)
+  (fn d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr U V
+    (Pi p Prop (-> (-> (JfStride at MaFour) (JwFits word idx BiZ) (JwFits word idx MaOne)
+          (RwZero flag)
+          (PnCode key (word BpPi) KPi) (PnCode key (word BpLam) KLam)
+          (PnCode key (word BpLet) KLet) (PnCode key (word PaApp) KApp)
+          (PzIndices key word) (PzDictionary key word word PkSmallFixed (PkCodesAt U))
+          (PvCompactCode key word) p) p))))
+(def IlParse (-> MsDecode RwMemory RwKey RwFlag RwAddr JwIndex JfAddr
+    ByteStream BiI RwAddr MsState MsWord RwAddr BiI BiI BiI MsState Prop)
+  (fn d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr
+      s ByteStream z BiI F RwAddr S MsState a MsWord G RwAddr len BiI v BiI j BiI T MsState
+    (And (NeCall s z LtGlobals (NvSmall word idx at) PkSmallBuiltin
+            (NeCompact idx at d m key flag word S) (PnArenaCall (PnArena d m key flag word))
+            LtDepth LtMode LtCursor j F BiZ LtUsed S a G len v T)
+         (And (LtEnd j z) (BiEq v LtEmpty)))))
+(def IlTree (-> V MsDecode MsState ByteStream BiI KT Prop)
+  (fn U V d MsDecode S MsState s ByteStream z BiI
+    (PqParsed s z (PkSmallLeaf U PdNumber (PzGlobals MdEmpty (d S))) BiZ z)))
+; Use the empty physical prefix, then lift its returned binders to the
+; grammar with no declarations or locals. The cursor check fixes the end.
+(thm IlRead
+  (-> BiInj BiSep BiKeys (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr U V
+      s ByteStream z BiI F RwAddr S MsState a MsWord G RwAddr len BiI v BiI j BiI T MsState
+    (-> (IlProfile d m key flag word idx at U) (PnReach d S)
+        (BiNat z) (IlParse d m key flag word idx at s z F S a G len v j T)
+        (And (BiEq v BiZ) (And (McLive T a) (IlTree U d S s z (d T a)))))))
+  (fn inj BiInj sep BiSep keys BiKeys d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr U V
+      s ByteStream z BiI F RwAddr S MsState a MsWord G RwAddr len BiI v BiI j BiI T MsState
+      profile (IlProfile d m key flag word idx at U) reach (PnReach d S)
+      nat (BiNat z) run (IlParse d m key flag word idx at s z F S a G len v j T)
+    (let op (NvSmall word idx at) (let put (NpSmall word idx at)
+    (let raw (NeCompact idx at d m key flag word S)
+    (let atom (PtCompact d m key flag word S)
+    (let node (PnArenaCall (PnArena d m key flag word))
+    (let leaf (PkSmallLeaf U PdNumber (PzGlobals MdEmpty (d S)))
+    (let A (fn i BiI cell PlCell False)
+    (let out (And (McLive T a) (IlTree U d S s z (d T a)))
+    (let goal (And (BiEq v BiZ) out)
+      (profile goal (fn stride (JfStride at MaFour) f0 (JwFits word idx BiZ) f1 (JwFits word idx MaOne)
+      zero (RwZero flag)
+      pi (PnCode key (word BpPi) KPi) lam (PnCode key (word BpLam) KLam)
+      bind (PnCode key (word BpLet) KLet) app (PnCode key (word PaApp) KApp)
+      indices (PzIndices key word) dictionary (PzDictionary key word word PkSmallFixed (PkCodesAt U))
+      codes (PvCompactCode key word)
+        (run goal (fn call (NeCall s z BiZ op PkSmallBuiltin raw node BiZ BiZ BiZ j F BiZ BiZ S a G len v T)
+            guards (And (BiEq j z) (BiEq v BiZ))
+          (pair (BiEq v BiZ) out (right (BiEq j z) (BiEq v BiZ) guards)
+            (NeTop inj sep op put PlSmallTest MdTrue idx at MaFour s z PkSmallBuiltin raw atom node
+              nat (NvSmallOk word idx at) (NpSmallWrites inj sep word idx at f0 f1)
+              stride (NeCompactOk inj sep idx at d m key flag word S)
+              BiZ BiZ BiZ j F BiZ BiZ S a G len v T A PlEmpty MdEmpty
+              (NeStart op put PlSmallTest s F A) call out
+              (fn B PlTable balanced (BiEq BiZ v) keep (NrKeep at MaFour F BiZ G)
+                  end (NeAt op put PlSmallTest s G len v B PlEmpty MdEmpty)
+                  parsed (PtCall s z PlSmallBind PkSmallBuiltin atom node BiZ BiZ BiZ j A BiZ S a B v T)
+                (PtCompactResult inj sep keys d m key flag word S MdEmpty U
+                  zero pi lam bind app indices reach dictionary codes
+                  s z BiZ BiZ BiZ j A BiZ S a B v T PlEmpty PaEmpty
+                  nat (PtStart PlSmallGlobal PlSmallBind A) parsed out
+                  (fn progress (BpProgress z BiZ j) same (PtUnchanged A BiZ B v)
+                      packed (PzPacked PlSmallGlobal PlSmallBind B v PlEmpty MdEmpty PaEmpty)
+                      ext (PaExt d S T) live (McLive T a) tree (PqParsed s z leaf BiZ j (d T a))
+                    (pair (McLive T a) (IlTree U d S s z (d T a)) live
+                      (left (BiEq j z) (BiEq v BiZ) guards
+                        (fn k BiI (PqParsed s z leaf BiZ k (d T a))) tree))))))))))))))))))))))

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Fixed projection and interpreter fixtures. branch_execution.sh and
-# loop_execution.sh separately rebuild the releases and recheck Lean.
+# Fixed projection and interpreter fixtures. The interpreter must reproduce
+# every stored observation. branch_execution.sh and loop_execution.sh
+# separately rebuild the releases and recheck Lean.
 set -euo pipefail
 here=$(CDPATH='' cd "$(dirname "$0")/.." && pwd -P)
 root=$(CDPATH='' cd "$here/../../../.." && pwd -P)
@@ -10,6 +11,8 @@ work=$(CDPATH='' cd "$work" && pwd -P)
 trap 'rm -r "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 source "$here/core_decoder/build.sh"
+source "$here/production/tools.sh"
+production_observer execution EXECUTION_OBSERVER
 if [[ -z ${EXECUTION:-} ]]; then
     build_kernel_tool execution
     EXECUTION=$work/execution/target/debug/execution
@@ -34,6 +37,7 @@ for key in Branch Loop; do
         trace=$here/scalar_sources/fixture/guarded.json
         template=$here/BranchRelease.lean.in
         mode=branch
+        observed=compare
     else
         original=Executed
         variants=(Executed Guard Assertion)
@@ -41,6 +45,7 @@ for key in Branch Loop; do
         trace=$f/Loop.json
         template=$here/LoopExecutionRelease.lean.in
         mode=loop
+        observed=countdown
     fi
     "$EXECUTION" release "$original" "$f/$key.core" "$f/$key.release.json" > "$work/$original.core"
     { cat "$f/$key.core"; echo ' '; } > "$work/changed"
@@ -50,6 +55,8 @@ for key in Branch Loop; do
             "$EXECUTION" mutate "$name" "$work/$original.core" > "$work/$name.core"
         fi
         "$EXECUTION" "$mode" "$name" "$work/$name.core" "$trace" "$template" "$goal" > "$work/$name.lean"
+        "$EXECUTION_OBSERVER" "$observed" "$work/$name.core" > "$work/$name.events"
+        cmp "$f/$name.events" "$work/$name.events"
         "$EXECUTION" events "$name" "$f/$name.events" "$goal"
         tail -n +2 "$f/$name.events" > "$work/incomplete"
         reject events "$name" "$work/incomplete" "$goal"
@@ -60,4 +67,4 @@ reject events Assertion "$f/Assertion.events" wrong
 sed 's/"Copy":4/"Copy":3/' "$f/Loop.core" > "$work/slot"
 reject loop Executed "$work/slot" "$f/Loop.json" "$here/LoopExecutionRelease.lean.in"
 (cd "$work" && shasum -a 256 -c "$f/expected.sha256")
-echo 'Matched seven execution proofs and 43 observations. Rejected altered releases, statements and incomplete event streams.'
+echo 'Matched seven execution proofs and 43 observations of the interpreter. Rejected altered releases, statements and incomplete event streams.'

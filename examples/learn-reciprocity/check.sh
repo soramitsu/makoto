@@ -58,14 +58,21 @@ verify_proof() {
 kernel=$root/toolchain/reciprocity
 case "$mode" in
     test|metatheory)
+        # Project the exact translation unit used by dependent replay.
+        mkdir "$tmp/core"
+        build_program dependent "$tmp/core" "$kernel/kernel.mkt"
         mkdir "$tmp/meta-src"
         build_program meta "$tmp/meta-src" "$kernel/meta.mkt"
         cp "$kernel/prooflex.mkt" "$tmp/meta-src/"
         for reader in reflect telescopes recursor evaluate jointread reductions rows \
             frameread lexread spellread parseread archiveread graphread \
             scoperead atomread noderead digitsread requestread pathread stateread declread jdeclread moderead \
-            storeread limitread entryread appendread; do
+            storeread limitread entryread appendread nameread seekread hostread; do
             build_program "$reader" "$tmp/meta-src" "$kernel/$reader.mkt" prooflex
+        done
+        cp "$kernel/cpattern.mkt" "$tmp/meta-src/"
+        for reader in mainread runread skipread initread telread primread nodestore; do
+            build_program "$reader" "$tmp/meta-src" "$kernel/$reader.mkt" prooflex cpattern
         done
         sh "$here/meta-test.sh" "$tmp" "$kernel/meta"
         if [ "$mode" = metatheory ]; then exit 0; fi ;;
@@ -132,8 +139,10 @@ case "$mode" in
 esac
 case "$mode" in
     kernel|dependent|test|square|inert|pentagonal)
-        mkdir "$tmp/core"
-        build_program dependent "$tmp/core" "$kernel/kernel.mkt"
+        if [ "$mode" != test ]; then
+            mkdir "$tmp/core"
+            build_program dependent "$tmp/core" "$kernel/kernel.mkt"
+        fi
         if [ "$mode" = kernel ]; then
             "$tmp/dependent" < "$2"
             exit 0

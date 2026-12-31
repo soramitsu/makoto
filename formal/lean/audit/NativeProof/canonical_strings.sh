@@ -1,33 +1,50 @@
 #!/usr/bin/env bash
-# Compile the actual canonical Rust writer, observe every Unicode scalar and
-# check that the generated Lean table still matches the reviewed alphabet.
+# Observe every Unicode scalar value in the production writer of canonical
+# JSON and check that the generated Lean table still matches the reviewed
+# alphabet. A digest field and a value with every kind of node have an
+# expected spelling from another program and from the specification.
 set -euo pipefail
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 . "$here/runner/generate.sh"
-source_dir="$root/crates/makoto-base/src"
-cp "$source_dir/canon.rs" "$source_dir/digest.rs" "$here/runner/paths.txt" "$tmp/"
+work=$tmp
+. "$here/production/tools.sh"
+production_observer canonical_strings CANONICAL_STRINGS
 
-compile_writer() {
-    "$NATIVE_PROOF_AUDIT" writer "$1" > writer.rs || {
-        echo "Unrecognized Rust writer path or mutation site" >&2
-        exit 1
-    }
-    cat "$here/runner/writer.rs" >> writer.rs
-    rustc --edition=2021 -O writer.rs -o writer
+digest=$(printf 'makoto.goal.v1\0(claim)' | shasum -a 256)
+printf '"sha256:%s"\n' "${digest%% *}" > digest.expected
+printf '%s' '{"b":[1,-9223372036854775808,0],"a":{"z":null,"é":true,"y":false},"B":"x","":9223372036854775807,"aa":[],"ab":{}}' > value
+printf '%s\n' '{"":9223372036854775807,"B":"x","a":{"y":false,"z":null,"é":true},"aa":[],"ab":{},"b":[1,-9223372036854775808,0]}' > value.expected
+printf '9223372036854775808' > wide
+
+# Whether the observations of a writer are those of the reviewed table and
+# of the expected fields.
+observe_writer() {
+    "$1" > observed && "$1" digest '(claim)' > digest && "$1" value value > canonical
+}
+unchanged() {
+    "$NATIVE_PROOF_AUDIT" table > changed && cmp -s generated changed &&
+        cmp -s digest.expected digest && cmp -s value.expected canonical
 }
 
-compile_writer 0
-./writer > observed
+observe_writer "$CANONICAL_STRINGS"
 "$NATIVE_PROOF_AUDIT" table > generated || { echo "Incomplete Unicode traversal or escape table" >&2; exit 1; }
 check_source CanonicalStringSource
+unchanged || { echo "Another digest field or canonical value" >&2; exit 1; }
+if "$CANONICAL_STRINGS" value wide > /dev/null 2>&1; then echo "Accepted an integer above 64 bits" >&2; exit 1; fi
+
 if [[ $mutations = 1 ]]; then
-    for mutation in 1 2 3; do
-        compile_writer "$mutation"
-        if ./writer > observed 2> observed.err &&
-            "$NATIVE_PROOF_AUDIT" table > changed && cmp -s generated changed; then
-            echo "Unobserved string-writer mutation $mutation" >&2
+    count=0
+    mkdir replaced
+    while IFS=$'\t' read -r module file before after <&3; do
+        production_change "$root/toolchain/$file" "$before" "$after" > "replaced/$module.mkt"
+        writer=
+        production_observer canonical_strings writer "$module=$tmp/replaced/$module"
+        if observe_writer "$writer" 2> observed.err && unchanged; then
+            echo "Unobserved string-writer mutation $before" >&2
             exit 1
         fi
-    done
+        count=$((count + 1))
+    done 3< "$here/production/strings.tsv"
+    [[ $count = 9 ]]
 fi
-echo "Checked all 1,112,064 Unicode scalar values with the compiled Rust writer."
+echo "Checked all 1,112,064 Unicode scalar values with the production writer."

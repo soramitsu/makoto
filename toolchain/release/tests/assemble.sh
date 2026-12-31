@@ -17,7 +17,7 @@ gzip -dc "$here/tiny/tiny.gz" > tiny
 assemble() {
     in=$here/$1
     shift
-    "$program" assemble "$in/package.json" "$in/core.json" "$in/goals.json" "$in/toolchain.json" "$in/outcomes.json" "$@"
+    "$program" assemble "$in/package.json" "$in/core.json" "$in/goals.json" "$in/toolchain.json" --outcomes "$in/outcomes.json" "$@"
 }
 same() { cmp "$1" "$2" || { echo "assemble.sh: $1 differs from $2" >&2; exit 1; }; }
 
@@ -37,6 +37,6 @@ same open.ofuda failed.ofuda
 # Outcomes for other goals than the list has are no input.
 echo '[]' > none
 if "$program" assemble "$here/tiny/package.json" "$here/tiny/core.json" "$here/tiny/goals.json" "$here/tiny/toolchain.json" \
-    none "$here/tiny/native.json" tiny > none.ofuda 2> err; then echo "assemble.sh: assembled without outcomes" >&2; exit 1; fi
+    --outcomes none "$here/tiny/native.json" tiny > none.ofuda 2> err; then echo "assemble.sh: assembled without outcomes" >&2; exit 1; fi
 [ -s err ] && [ ! -s none.ofuda ]
 echo "assembled: 3 certificates"

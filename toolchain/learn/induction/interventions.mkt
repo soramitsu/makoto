@@ -3,18 +3,19 @@
 use search::Stats;
 use program::Step;
 
-// At most three passes of 64 rows. Each of three discoveries can restart
-// one row and use two bisection probes. Including the origin gives 202.
+// At most four passes. Each discovery can restart one row and use two
+// bisection probes. The origin brings the limit to 4*(256+3)+1.
+// The fixed-panel audit uses resume with 3*(64+3)+1 slots.
 struct Tape {
     task: usize,
     count: usize,
     replay: usize,
     external: bool,
-    answers: [u64;202],
+    answers: [u64;1037],
 }
 
 fn begin(task: usize) -> Tape {
-    Tape { task: task, count: 0, replay: 0, external: false, answers: [0u64;202] }
+    Tape { task: task, count: 0, replay: 0, external: false, answers: [0u64;1037] }
 }
 
 fn fits(x: u64, width: usize) -> bool {
@@ -24,7 +25,7 @@ fn fits(x: u64, width: usize) -> bool {
 fn observations(task: usize, x: &[u64], y: &[u64], widths: &[usize], output: usize) -> bool {
     let n = widths.len();
     if n == 0 || n > 3 || n != fixtures::fields(task) || output != fixtures::output(task)
-        || y.len() < 2 || y.len() > 64 || x.len() != n*y.len() { return false; }
+        || y.len() < 2 || y.len() > 256 || x.len() != n*y.len() { return false; }
     for j in 0usize..n {
         if widths[j] != fixtures::width(task,j) { return false; }
     }
@@ -66,7 +67,7 @@ fn bit(j: usize) -> usize { 1usize << (j as u32) }
 // half must be restored to its prior values before it can be subdivided.
 fn support(x: &[u64], y: &[u64], n: usize, t: &mut Tape,
            trace: &mut Vec<u64>) -> Option<usize> uses alloc {
-    let mut probe = [0u64;3];
+    let mut probe = [0u64;4];
     let origin = query(&mut t,&probe[0..n],&mut trace)?;
     let mut active = 0usize;
     let all = bit(n)-1;
@@ -159,11 +160,38 @@ pub fn learn(task: usize, x: &[u64], y: &[u64], widths: &[usize], output: usize,
 pub fn resume(x: &[u64], y: &[u64], widths: &[usize], output: usize, table: &[usize],
               answers: &[u64], queries: &mut Vec<u64>, stats: &mut Stats,
               code: &mut Vec<Step>) -> usize uses alloc {
+    if y.len() > 64 || answers.len() > 202 {
+        reset(&mut stats);
+        return bank::INVALID;
+    }
+    resume_ranked(&x,&y,&widths,output,2,16777216,&table,&answers,&mut queries,&mut stats,&mut code)
+}
+
+// Syntax-size order needs no cost model. A complete one-byte domain can
+// be supplied as initial observations without consuming any probe slots.
+pub fn resume_size(x: &[u64], y: &[u64], widths: &[usize], output: usize,
+                   answers: &[u64], queries: &mut Vec<u64>, stats: &mut Stats,
+                   code: &mut Vec<Step>) -> usize uses alloc {
+    resume_ranked(&x,&y,&widths,output,0,16777216,&widths[0..0],&answers,&mut queries,&mut stats,&mut code)
+}
+
+// Use the same ranking and work limits as learn. Replay is independent of
+// the ranking, so a retry cannot spend another teacher request.
+pub fn resume_ranked(x: &[u64], y: &[u64], widths: &[usize], output: usize,
+                     mode: usize, budget: usize, table: &[usize], answers: &[u64],
+                     queries: &mut Vec<u64>, stats: &mut Stats, code: &mut Vec<Step>) -> usize uses alloc {
+    reset(&mut stats);
+    if budget == 0 || budget > 16777216 || mode > 2 || (mode != 0 && table.len() == 0) {
+        return bank::INVALID;
+    }
+    if mode == 2 && widths.len() > 3 {
+        return bank::INVALID;
+    }
     let n = widths.len();
     let mut tape = begin(0);
-    if n == 0 || n > 3 || y.len() < 2 || y.len() > 64 || x.len() != y.len()*n
+    if n == 0 || n > 4 || y.len() < 2 || y.len() > 256 || x.len() != y.len()*n
         || output == 1 || !program::supported(output) || answers.len() > tape.answers.len()
-        || queries.len() != answers.len()*n || table.len() == 0 || !costs::valid(&table)
+        || queries.len() != answers.len()*n || !costs::valid(&table)
         || code.len() != 0 { return bank::INVALID; }
     for j in 0usize..n {
         if !program::supported(widths[j]) { return bank::INVALID; }
@@ -188,9 +216,8 @@ pub fn resume(x: &[u64], y: &[u64], widths: &[usize], output: usize, table: &[us
         },
     };
     if tape.count != answers.len() { return bank::INVALID; }
-    reset(&mut stats);
     stats.queries = tape.count;
-    project(&tape,active,&x,&y,&widths,output,2,16777216,&table,&mut stats,&queries,&mut code)
+    project(&tape,active,&x,&y,&widths,output,mode,budget,&table,&mut stats,&queries,&mut code)
 }
 
 fn project(tape: &Tape, active: usize, x: &[u64], y: &[u64], widths: &[usize],
@@ -202,13 +229,19 @@ fn project(tape: &Tape, active: usize, x: &[u64], y: &[u64], widths: &[usize],
     let mut m = 0usize;
     for j in 0usize..n {
         if (active & bit(j)) != 0 {
+            // The search bank supports three retained fields. Never drop a
+            // fourth witness to make the projected observation fit.
+            if m == columns.len() { return bank::SPACE; }
             types[m] = widths[j];
             columns[m] = j;
             m += 1;
         }
     }
-    let mut data = [0u64;798];
-    let mut labels = [0u64;266];
+    // Up to 256 original labels plus the answer tape.
+    let mut data = [0u64;3879];
+    let mut labels = [0u64;1293];
+    if tape.count > tape.answers.len() || y.len()+tape.count > labels.len()
+        || queries.len() != tape.count*n { return bank::INVALID; }
     for i in 0usize..y.len() {
         labels[i] = y[i];
         for j in 0usize..m { data[i*m+j] = x[i*n+columns[j]]; }

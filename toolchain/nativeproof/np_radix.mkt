@@ -1,0 +1,598 @@
+// Consequences of three checked recursive definitions: a fixed number of
+// marked digits, the length of a number in a base, and its shortest marked
+// encoding. A definition is compared with its form at distinct variables. The
+// calls then need the same list, start, value and base.
+use np_frame_parts::is_spec;
+use np_goal::Goal;
+use np_map::contains;
+use np_map::new_table;
+use np_map::pop;
+use np_map::set;
+use np_num::int_value;
+use np_num::is_int;
+use np_num::lit;
+use np_term::F_BAND;
+use np_term::F_BOR;
+use np_term::F_POW2;
+use np_term::F_UPDATE;
+use np_term::applies;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::DIV;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::INT_C;
+use ob_term::ITE;
+use ob_term::LE;
+use ob_term::LIST_C;
+use ob_term::LT;
+use ob_term::MOD;
+use ob_term::MUL;
+use ob_term::NE;
+use ob_term::PROP_C;
+use ob_term::SPECFN;
+use ob_term::SUB;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::and;
+use ob_term::app;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::imp;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::le;
+use ob_term::leaf;
+use ob_term::lt;
+use ob_term::mk3;
+use ob_term::num;
+use ob_term::push;
+use ob_term::seq_get;
+use ob_term::seq_len;
+use ob_term::var;
+use ob_unfold::Definitions;
+
+const OTHER: u64 = 0;
+const MARKED: u64 = 1;
+const LENGTH: u64 = 2;
+const SHORTEST: u64 = 3;
+const POWER: u64 = 4;
+
+#[derive(Copy)]
+struct Form { kind: u64, base: i128 }
+fn other() -> Form { Form { kind: OTHER, base: 0 } }
+fn is_form(f: Form, k: u64, base: i128) -> bool { f.kind == k && f.base == base }
+
+fn conjunct(a: u64, needed: u64, t: &Terms) -> bool {
+    if a == needed { return true; }
+    if !is_op(&t,a,AND) { return false; }
+    if conjunct(left(&t,a),needed,&t) { return true; }
+    conjunct(right(&t,a),needed,&t)
+}
+
+// The base of a comparison with a numeral from 2 to 65536, or 0.
+fn base_of(a: u64, t: &Terms) -> i128 {
+    if kind(&t,a) != ITE { return 0; }
+    let c = arg(&t,a,0);
+    if !is_op(&t,c,LT) { return 0; }
+    let b = int_value(&t,right(&t,c));
+    if b.good && b.v >= 2 && b.v <= 65536 { b.v } else { 0i128 }
+}
+
+// base^n: 1 for n = 0, and base times the power before it.
+fn power_body(f: u64, xs: &[u64], t: &mut Terms) -> u64 uses alloc {
+    let base = xs[0];
+    let n = xs[1];
+    let one = num(1,&mut t);
+    let zero = num(0,&mut t);
+    let positive = infix(GT,base,zero,&mut t);
+    let some = infix(GE,n,zero,&mut t);
+    let valid = and(positive,some,&mut t);
+    let args = [base, infix(SUB,n,one,&mut t)];
+    let tail = app(f,&args,&mut t);
+    let more = infix(MUL,base,tail,&mut t);
+    let empty = eq(n,zero,&mut t);
+    let own = mk3(ITE,empty,one,more,&mut t);
+    mk3(ITE,valid,own,zero,&mut t)
+}
+
+// The number of digits: 1 below the base, and one more than that of v/base.
+fn length_body(f: u64, v: u64, bound: u64, t: &mut Terms) -> u64 uses alloc {
+    let one = num(1,&mut t);
+    let zero = num(0,&mut t);
+    let args = [infix(DIV,v,bound,&mut t)];
+    let next = app(f,&args,&mut t);
+    let more = infix(ADD,one,next,&mut t);
+    let below = lt(v,bound,&mut t);
+    let own = mk3(ITE,below,one,more,&mut t);
+    let valid = infix(GE,v,zero,&mut t);
+    mk3(ITE,valid,own,zero,&mut t)
+}
+
+fn marked_body(f: u64, xs: &[u64], domain: u64, t: &mut Terms) -> u64 uses alloc {
+    let one = num(1,&mut t);
+    let zero = num(0,&mut t);
+    let yes = leaf(TRUE,&mut t);
+    let no = leaf(FALSE,&mut t);
+    let read = seq_get(xs[0],xs[1],&mut t);
+    let rest = infix(MOD,xs[5],xs[3],&mut t);
+    let mark = infix(ADD,xs[4],rest,&mut t);
+    let digit = eq(read,mark,&mut t);
+    let args = [xs[0], infix(ADD,xs[1],one,&mut t), infix(SUB,xs[2],one,&mut t), xs[3], xs[4], infix(DIV,xs[5],xs[3],&mut t)];
+    let tail = app(f,&args,&mut t);
+    let more = mk3(ITE,digit,tail,no,&mut t);
+    let empty = eq(xs[2],zero,&mut t);
+    let own = mk3(ITE,empty,yes,more,&mut t);
+    mk3(ITE,domain,own,no,&mut t)
+}
+
+// The body for a list of bytes. `bytes` is the premise about its cells.
+fn shortest_body(f: u64, xs: &[u64], bytes: u64, b: u64, t: &mut Terms) -> u64 uses alloc {
+    let one = num(1,&mut t);
+    let zero = num(0,&mut t);
+    let no = leaf(FALSE,&mut t);
+    let size = seq_len(xs[0],&mut t);
+    let read = seq_get(xs[0],xs[1],&mut t);
+    let rest = infix(MOD,xs[2],b,&mut t);
+    let mark = infix(ADD,b,rest,&mut t);
+    let digit = eq(read,mark,&mut t);
+    let args = [xs[0], infix(ADD,xs[1],one,&mut t), infix(DIV,xs[2],b,&mut t)];
+    let tail = app(f,&args,&mut t);
+    let more = mk3(ITE,digit,tail,no,&mut t);
+    let below = lt(xs[2],b,&mut t);
+    let last = eq(read,xs[2],&mut t);
+    let selected = mk3(ITE,below,last,more,&mut t);
+    let low = le(zero,xs[1],&mut t);
+    let high = lt(xs[1],size,&mut t);
+    let inside = mk3(ITE,low,high,no,&mut t);
+    let own = mk3(ITE,inside,selected,no,&mut t);
+    let positive = infix(GE,xs[2],zero,&mut t);
+    let valid = and(bytes,positive,&mut t);
+    mk3(ITE,valid,own,no,&mut t)
+}
+
+fn classify(d: &Definitions, f: u64, xs: &[u64], body: u64, t: &mut Terms) -> Form uses alloc {
+    if kind(&t,body) != ITE { return other(); }
+    let n = xs.len();
+    let result_kind = kind(&t,np_defs::result_carrier(&d,f));
+    let from = if n == 3 || n == 6 { 1usize } else { 0usize };
+    for i in from..n { if kind(&t,np_defs::param_carrier(&d,f,i)) != INT_C { return other(); } }
+    if n == 2 {
+        if result_kind != INT_C { return other(); }
+        return if power_body(f,&xs,&mut t) == body { Form { kind: POWER, base: 0 } } else { other() };
+    }
+    if n == 1 {
+        if result_kind != INT_C { return other(); }
+        let base = base_of(arg(&t,body,1),&t);
+        if base == 0 { return other(); }
+        let bound = lit(base,&mut t);
+        return if length_body(f,xs[0],bound,&mut t) == body { Form { kind: LENGTH, base: base } } else { other() };
+    }
+    let c = np_defs::param_carrier(&d,f,0);
+    if result_kind != PROP_C || kind(&t,c) != LIST_C { return other(); }
+    if kind(&t,arg(&t,c,0)) != INT_C { return other(); }
+    let domain = arg(&t,body,0);
+    if n == 6 {
+        let zero = num(0,&mut t);
+        let some = infix(GE,xs[2],zero,&mut t);
+        if !conjunct(domain,some,&t) { return other(); }
+        return if marked_body(f,&xs,domain,&mut t) == body { Form { kind: MARKED, base: 0 } } else { other() };
+    }
+    if !is_op(&t,domain,AND) { return other(); }
+    let bytes = left(&t,domain);
+    if !byte_list(bytes,xs[0],&mut t) || kind(&t,arg(&t,body,1)) != ITE { return other(); }
+    let base = base_of(arg(&t,arg(&t,body,1),1),&t);
+    if base == 0 { return other(); }
+    let b = lit(base,&mut t);
+    if shortest_body(f,&xs,bytes,b,&mut t) == body { Form { kind: SHORTEST, base: base } } else { other() }
+}
+
+// Whether a formula says that all cells of the list are from 0 to 255.
+fn byte_list(a: u64, s: u64, t: &mut Terms) -> bool uses alloc {
+    if kind(&t,a) != FORALL { return false; }
+    if kind(&t,arg(&t,a,1)) != INT_C { return false; }
+    let c = np_instances::cell_interval(arg(&t,a,0),arg(&t,a,2),&t);
+    if c.list != s { return false; }
+    c.end == seq_len(s,&mut t) && c.lo == 0 && c.hi == 255
+}
+fn known_bytes(g: &Goal, s: u64, t: &mut Terms) -> bool uses alloc {
+    for i in 0usize..g.hyps.len() { if byte_list(g.hyps[i],s,&mut t) { return true; } }
+    false
+}
+
+fn form(d: &Definitions, f: u64, t: &mut Terms) -> Form uses alloc {
+    if kind(&t,f) != SPECFN { return other(); }
+    if ob_unfold::recursive_refusal(&d,f,&mut t) != 0 { return other(); }
+    let n = np_defs::arity(&d,f);
+    if n != 1 && n != 2 && n != 3 && n != 6 { return other(); }
+    let mut outer = new_table();
+    let mut xs: Vec<u64> = vec_new();
+    for i in 0usize..n {
+        let b = ob_term::binder(b"argument",&mut t);
+        set(&mut outer,b,1);
+        push(&mut xs,var(b,&mut t));
+    }
+    let call = app(f,&xs,&mut t);
+    let body = ob_copy::observed_body(&d.bodies,call,&outer,&mut t);
+    if body == 0 { return other(); }
+    classify(&d,f,&xs,body,&mut t)
+}
+
+// The base of a function that counts the digits of a number, or 0.
+pub fn length_base(d: &Definitions, f: u64, t: &mut Terms) -> u64 uses alloc {
+    let a = form(&d,f,&mut t);
+    if a.kind == LENGTH { a.base as u64 } else { 0 }
+}
+
+// ---- Consequences ------------------------------------------------------------------------------------
+
+struct Seen { marked: Vec<u64>, shortest: Vec<u64>, lengths: Vec<u64>, probes: usize, work: usize }
+
+// The calls of the three forms in the premises. False at a limit.
+fn collect(d: &Definitions, g: &Goal, p: &mut Seen, t: &mut Terms) -> bool uses alloc {
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        if kind(&t,h) == APP && (count(&t,h) == 4 || count(&t,h) == 7) {
+            if p.probes == 0 { return false; }
+            p.probes -= 1;
+            let part1 = arg(&t,h,0); let own = form(&d,part1,&mut t);
+            if own.kind == MARKED { push(&mut p.marked,h); }
+            if own.kind == SHORTEST { push(&mut p.shortest,h); push(&mut p.shortest,own.base as u64); }
+        }
+        let mut stack: Vec<u64> = vec_new();
+        push(&mut stack,h);
+        while stack.len() > 0 {
+            let a = pop(&mut stack);
+            if p.work == 0 { return false; }
+            p.work -= 1;
+            if is_spec(a,&t) && count(&t,a) == 2 {
+                if p.probes == 0 { return false; }
+                p.probes -= 1;
+                let part2 = arg(&t,a,0); let own = form(&d,part2,&mut t);
+                let mut met = false;
+                let mut j = 0usize;
+                while j < p.lengths.len() { if p.lengths[j] == a { met = true; } j += 2; }
+                if own.kind == LENGTH && !met { push(&mut p.lengths,a); push(&mut p.lengths,own.base as u64); }
+            }
+            if is_op(&t,a,EQ) || is_op(&t,a,ADD) || is_op(&t,a,SUB) { push(&mut stack,left(&t,a)); push(&mut stack,right(&t,a)); }
+        }
+    }
+    p.marked.len() <= 4 && p.shortest.len() <= 8 && p.lengths.len() <= 8
+}
+
+fn has_upper(g: &Goal, v: u64, limit: i128, t: &Terms) -> bool {
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        if !is_op(&t,h,LT) && !is_op(&t,h,LE) { continue; }
+        if left(&t,h) != v { continue; }
+        let n = int_value(&t,right(&t,h));
+        if !n.good { continue; }
+        if is_op(&t,h,LT) { if n.v <= limit { return true; } } else if n.v < limit { return true; }
+    }
+    false
+}
+
+// For a number that is not negative, the length counts the divisions by the
+// base until the quotient is below it. In a shortest encoding every cell
+// before the last is at least the base, and the last is below it. A last
+// digit after others is positive, since the quotient before it was at least
+// the base. All cells of the marked prefix are at least the base.
+fn conclude(g: &mut Goal, call: u64, size: u64, mark: u64, b: i128, t: &mut Terms) uses alloc {
+    let list = arg(&t,mark,1);
+    let at = arg(&t,mark,2);
+    let k = arg(&t,mark,3);
+    let value = arg(&t,call,3);
+    let zero = num(0,&mut t);
+    let one = num(1,&mut t);
+    push(&mut g.hyps,lt(k,size,&mut t));
+    let offset = if is_op(&t,k,SUB) && right(&t,k) == at { left(&t,k) } else { infix(ADD,at,k,&mut t) };
+    let read = seq_get(list,offset,&mut t);
+    let some = lt(zero,k,&mut t);
+    let positive = le(one,read,&mut t);
+    push(&mut g.hyps,imp(some,positive,&mut t));
+    // With a digit before it, and a value below twice the power of the base,
+    // the last quotient is one.
+    let mut power = 1i128;
+    let mut i = 1u64;
+    while i <= 10 {
+        let p = np_num::mul(power,b);
+        if !p.good { return; }
+        power = p.v;
+        let limit = np_num::mul(power,2);
+        if !limit.good { return; }
+        if has_upper(&g,value,limit.v,&t) {
+            let n = num(i,&mut t);
+            let guard = eq(k,n,&mut t);
+            let last = eq(read,one,&mut t);
+            push(&mut g.hyps,imp(guard,last,&mut t));
+        }
+        i += 1;
+    }
+}
+
+// Add what follows from a shortest encoding with marked digits before its
+// last cell. The goal stays as it is when nothing follows.
+pub fn project(d: &Definitions, g: &mut Goal, t: &mut Terms) uses alloc {
+    if g.hyps.len() > 256 { return; }
+    let mut p = Seen { marked: vec_new(), shortest: vec_new(), lengths: vec_new(), probes: 32, work: 8192 };
+    if !collect(&d,&g,&mut p,&mut t) { return; }
+    let mut i = 0usize;
+    while i < p.shortest.len() {
+        let call = p.shortest[i];
+        let b = p.shortest[i+1];
+        i += 2;
+        if count(&t,call) != 4 { continue; }
+        let mut j = 0usize;
+        while j < p.lengths.len() {
+            let size = p.lengths[j];
+            let same = p.lengths[j+1] == b && arg(&t,size,1) == arg(&t,call,3);
+            j += 2;
+            if !same { continue; }
+            for m in 0usize..p.marked.len() {
+                let mark = p.marked[m];
+                if count(&t,mark) != 7 { continue; }
+                if arg(&t,mark,1) != arg(&t,call,1) || arg(&t,mark,2) != arg(&t,call,2) { continue; }
+                let least = int_value(&t,arg(&t,mark,5));
+                if !is_int(&t,arg(&t,mark,4),b as i128) || !least.good || least.v < (b as i128) { continue; }
+                conclude(&mut g,call,size,mark,b as i128,&mut t);
+                return;
+            }
+        }
+    }
+}
+
+// ---- Construction -------------------------------------------------------------------------------------
+
+fn all_of(parts: &[u64], t: &mut Terms) -> u64 uses alloc {
+    let mut out = parts[0];
+    for i in 1usize..parts.len() { out = and(out,parts[i],&mut t); }
+    out
+}
+fn is_power(d: &Definitions, a: u64, base: u64, k: u64, t: &mut Terms) -> bool uses alloc {
+    if kind(&t,a) != APP || count(&t,a) != 3 { return false; }
+    if arg(&t,a,1) != base || arg(&t,a,2) != k { return false; }
+    let part3 = arg(&t,a,0); form(&d,part3,&mut t).kind == POWER
+}
+
+// The implications for every observed call about `value` in `list` at `at`.
+fn conclusions(d: &Definitions, seen: &[u64], guard: u64, list: u64, at: u64, k: u64, value: u64, b: i128, out: &mut Vec<u64>, t: &mut Terms) uses alloc {
+    let one = num(1,&mut t);
+    for i in 0usize..seen.len() {
+        let call = seen[i];
+        let part4 = arg(&t,call,0); let own = form(&d,part4,&mut t);
+        if is_form(own,LENGTH,b) && count(&t,call) == 2 {
+            if arg(&t,call,1) != value { continue; }
+            let size = infix(ADD,k,one,&mut t);
+            let same = eq(call,size,&mut t);
+            push(&mut out,imp(guard,same,&mut t));
+        }
+        if is_form(own,SHORTEST,b) && count(&t,call) == 4 {
+            if arg(&t,call,1) == list && arg(&t,call,2) == at && arg(&t,call,3) == value { push(&mut out,imp(guard,call,&mut t)); }
+        }
+    }
+}
+
+// The packed word of an observed call, when it has the marked digits below
+// the masked last cell, or 0.
+fn packed_word(d: &Definitions, call: u64, list: u64, at: u64, k: u64, low: u64, pos: u64, b: i128, t: &mut Terms) -> u64 uses alloc {
+    let part5 = arg(&t,call,0); let own = form(&d,part5,&mut t);
+    let mut whole = 0u64;
+    if is_form(own,LENGTH,b) && count(&t,call) == 2 { whole = arg(&t,call,1); }
+    if is_form(own,SHORTEST,b) && count(&t,call) == 4 { if arg(&t,call,1) == list && arg(&t,call,2) == at { whole = arg(&t,call,3); } }
+    if whole == 0 || np_word_fields::word(whole,F_BOR,&t) == 0 { return 0; }
+    let product = arg(&t,whole,4);
+    if arg(&t,whole,3) != low || !is_op(&t,product,MUL) { return 0; }
+    let field = left(&t,product);
+    let scale = right(&t,product);
+    if applies(&t,scale,1) != F_POW2 { return 0; }
+    let mut bits = 0u64;
+    while np_word_fields::power_of_two(bits) < b { bits += 1; }
+    let n = num(bits,&mut t);
+    if arg(&t,scale,1) != infix(MUL,k,n,&mut t) { return 0; }
+    let width = np_word_fields::word(field,F_BAND,&t);
+    if width == 0 || width < b { return 0; }
+    let byte = seq_get(list,pos,&mut t);
+    if !is_int(&t,arg(&t,field,4),b-1) || arg(&t,field,3) != byte { return 0; }
+    whole
+}
+
+// A word from the marked digits before it and the last cell. The upper
+// product has a bound of its own, so the OR loses no bits. The lower part is
+// below the scale of the upper.
+fn read_construction(d: &Definitions, g: &Goal, mark: u64, seen: &[u64], t: &mut Terms) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let list = arg(&t,mark,1);
+    let at = arg(&t,mark,2);
+    let k = arg(&t,mark,3);
+    let base = arg(&t,mark,4);
+    let low = arg(&t,mark,6);
+    let b = int_value(&t,base);
+    if !b.good || b.v <= 1 || !np_word_fields::is_power_of_two(b.v) || !is_op(&t,k,SUB) { return out; }
+    let pos = left(&t,k);
+    if right(&t,k) != at || !known_bytes(&g,list,&mut t) { return out; }
+    let mut capacity = 0u64;
+    for i in 0usize..g.hyps.len() {
+        let h = g.hyps[i];
+        if capacity != 0 || !is_op(&t,h,LT) { continue; }
+        if left(&t,h) == low { let p = right(&t,h); if is_power(&d,p,base,k,&mut t) { capacity = p; } }
+    }
+    if capacity == 0 { return out; }
+    for i in 0usize..seen.len() {
+        let whole = packed_word(&d,seen[i],list,at,k,low,pos,b.v,&mut t);
+        if whole == 0 { continue; }
+        let product = arg(&t,whole,4);
+        let field = left(&t,product);
+        let exponent = arg(&t,right(&t,product),1);
+        let byte = arg(&t,field,3);
+        let w = np_num::value(&t,arg(&t,whole,1));
+        let width = lit(w.v,&mut t);
+        let most = lit(np_word_fields::power_of_two(w.v as u64),&mut t);
+        let zero = num(0,&mut t);
+        let size = seq_len(list,&mut t);
+        let shifted = infix(NE,exponent,zero,&mut t);
+        let some = infix(NE,field,zero,&mut t);
+        let parts = [le(zero,at,&mut t), le(at,pos,&mut t), lt(pos,size,&mut t), le(zero,low,&mut t), lt(low,capacity,&mut t),
+            le(zero,byte,&mut t), lt(byte,base,&mut t), imp(shifted,some,&mut t), le(exponent,width,&mut t), lt(product,most,&mut t)];
+        let guard = all_of(&parts,&mut t);
+        conclusions(&d,&seen,guard,list,at,k,whole,b.v,&mut out,&mut t);
+        return out;
+    }
+    out
+}
+
+// A write stores the quotient after k marked digits. When that is one digit,
+// and not zero for k > 0, the value has k+1 digits. The write does not change
+// the cells before it.
+fn stored(d: &Definitions, g: &Goal, mark: u64, term: u64, seen: &[u64], t: &mut Terms) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let list = arg(&t,mark,1);
+    let at = arg(&t,mark,2);
+    let k = arg(&t,mark,3);
+    let base = arg(&t,mark,4);
+    let value = arg(&t,mark,6);
+    let pos = left(&t,k);
+    if applies(&t,term,3) != F_UPDATE { return out; }
+    let digit = arg(&t,term,3);
+    if arg(&t,term,1) != list || arg(&t,term,2) != pos || !is_op(&t,digit,DIV) { return out; }
+    let power = right(&t,digit);
+    if left(&t,digit) != value || !is_power(&d,power,base,k,&mut t) || !known_bytes(&g,term,&mut t) { return out; }
+    let b = int_value(&t,base);
+    let zero = num(0,&mut t);
+    let n = seq_len(list,&mut t);
+    let after = infix(GT,pos,at,&mut t);
+    let positive = infix(GT,digit,zero,&mut t);
+    let parts = [le(zero,value,&mut t), le(zero,at,&mut t), le(at,pos,&mut t), lt(pos,n,&mut t), le(zero,digit,&mut t), lt(digit,base,&mut t), imp(after,positive,&mut t)];
+    let guard = all_of(&parts,&mut t);
+    conclusions(&d,&seen,guard,term,at,k,value,b.v,&mut out,&mut t);
+    if out.len() == 0 { return out; }
+    // A write keeps the length, whether its index is inside or not.
+    let size = seq_len(term,&mut t);
+    let same = eq(size,n,&mut t);
+    let yes = leaf(TRUE,&mut t);
+    push(&mut out,imp(yes,same,&mut t));
+    out
+}
+
+// The calls of these forms in the claim. False for none, for more than eight
+// and at a limit.
+fn observe(d: &Definitions, a: u64, out: &mut Vec<u64>, t: &mut Terms) -> bool uses alloc {
+    let mut stack: Vec<u64> = vec_new();
+    push(&mut stack,a);
+    let mut probes = 32usize;
+    let mut room = 8192usize;
+    while stack.len() > 0 {
+        let x = pop(&mut stack);
+        if room == 0 { return false; }
+        room -= 1;
+        if is_spec(x,&t) && (count(&t,x) == 2 || count(&t,x) == 4) {
+            if probes == 0 { return false; }
+            probes -= 1;
+            if !contains(&out,x) { let part6 = arg(&t,x,0); if form(&d,part6,&mut t).kind != OTHER { push(&mut out,x); } }
+        }
+        let more = np_cases::children(x,&t);
+        np_map::append(&mut stack,&more);
+    }
+    out.len() > 0 && out.len() <= 8
+}
+
+// Implications whose premises the caller has to prove again before it uses a
+// conclusion about a recursive call. None is an empty list.
+pub fn construction(d: &Definitions, g: &Goal, t: &mut Terms) -> Vec<u64> uses alloc {
+    let mut seen: Vec<u64> = vec_new();
+    let none: Vec<u64> = vec_new();
+    if !observe(&d,g.claim,&mut seen,&mut t) { return none; }
+    for i in 0usize..g.hyps.len() {
+        let mark = g.hyps[i];
+        if kind(&t,mark) != APP || count(&t,mark) != 7 { continue; }
+        let base = arg(&t,mark,4);
+        let b = int_value(&t,base);
+        if !b.good || base != arg(&t,mark,5) || b.v < 2 || b.v > 65536 { continue; }
+        let part7 = arg(&t,mark,0); if form(&d,part7,&mut t).kind != MARKED { continue; }
+        let read = read_construction(&d,&g,mark,&seen,&mut t);
+        if read.len() > 0 { return read; }
+        let k = arg(&t,mark,3);
+        if !is_op(&t,k,SUB) { continue; }
+        if right(&t,k) != arg(&t,mark,2) { continue; }
+        for j in 0usize..g.hyps.len() {
+            let h = g.hyps[j];
+            if !is_op(&t,h,EQ) { continue; }
+            for side in 1usize..3 {
+                let part8 = arg(&t,h,side); let own = stored(&d,&g,mark,part8,&seen,&mut t);
+                if own.len() > 0 { return own; }
+            }
+        }
+    }
+    none
+}
+
+// The cells of a value below 2^63 in a base: low digits first, each but the
+// last with the base added.
+fn written(value: u64, base: u64, out: &mut [u64; 16]) -> usize {
+    let mut x = value;
+    let mut n = 0usize;
+    while x >= base && n < 15 { out[n] = base+x%base; x = x/base; n += 1; }
+    out[n] = x;
+    n+1
+}
+
+// The marked prefix of a word and its last digit are its value split at a
+// power of the base, for every word of up to eight bits.
+#[test]
+fn words_test() {
+    let mut seen = 0u64;
+    for width in 1u32..9 {
+        let modulus = 1u64 << width;
+        for shift in 1u32..4 {
+            let base = 1u64 << shift;
+            let mut power = 1u64;
+            let mut k = 0usize;
+            while power <= modulus {
+                for low in 0u64..power {
+                    for digit in 0u64..base {
+                        if digit*power >= modulus || (k > 0 && digit == 0) { continue; }
+                        let value = (low|(digit*power))%modulus;
+                        let mut cells = [0u64; 16];
+                        let n = written(value,base,&mut cells);
+                        assert n == k+1;
+                        let mut part = low;
+                        for i in 0usize..k { assert cells[i] == base+part%base; part = part/base; }
+                        assert cells[k] == digit;
+                        assert value/power == digit;
+                        seen += 1;
+                    }
+                }
+                power = power*base;
+                k += 1;
+            }
+        }
+    }
+    assert seen > 0;
+}
+
+// The cell after a marked prefix is the last one or marked too, never zero,
+// and 1 below twice the power of the base.
+#[test]
+fn cells_test() {
+    for base in 2u64..10 {
+        for value in 0u64..2048 {
+            let mut cells = [0u64; 16];
+            let n = written(value,base,&mut cells);
+            let mut power = 1u64;
+            for k in 1usize..n+1 {
+                if cells[k-1] < base { break; }
+                power = power*base;
+                assert k < n;
+                assert cells[k] >= 1;
+                if value < 2*power { assert cells[k] == 1; }
+            }
+        }
+    }
+}

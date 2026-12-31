@@ -6,8 +6,8 @@ import subprocess
 import sys
 import tempfile
 
-from check import check_record_comparisons, compile_driver
-from libraries.studies.qualification import isolated_env, require
+from check import check_record_comparisons, compile_driver, run_driver
+from libraries.studies.qualification import require
 from report import inventory
 
 
@@ -27,7 +27,14 @@ def checked_inputs(vectors):
     for name in sorted(files - {"-"}):
         digest.update(name.encode() + b"\0" + hashlib.sha256((vectors / name).read_bytes()).digest())
     require(digest.hexdigest() == VECTORS, "Review the Rust directory vectors")
-    return cases
+    # The driver reads no files. Put the pinned contents in place of their names.
+    rows = []
+    for line in cases.decode().splitlines():
+        label, wire, used, key, scratch, capacity, expected = line.split()
+        wire, key, expected = ["-" if name == "-" else (vectors / name).read_bytes().hex() or "-"
+                               for name in (wire, key, expected)]
+        rows.append(f"{label} {wire} {used} {key} {scratch} {capacity} {expected}\n")
+    return "".join(rows).encode()
 
 
 def generate(source, deps, work):
@@ -92,7 +99,7 @@ def main():
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--deps", type=Path, help="Iroha target/debug/deps built with the active rustc")
     inputs.add_argument("--vectors", type=Path, help="previously generated Rust cases for offline replay")
-    parser.add_argument("--driver", type=Path, help="previously built schema.rs")
+    parser.add_argument("--driver", type=Path, help="program built by driver.sh with schema.mkt")
     args = parser.parse_args()
     source = args.export.resolve()
     name, _, tree = inventory(source)
@@ -100,13 +107,12 @@ def main():
     print(f"Source tree {tree}", flush=True)
     with tempfile.TemporaryDirectory(prefix="makoto-keyed-") as tmp:
         work = Path(tmp).resolve()
-        driver = args.driver.resolve() if args.driver else compile_driver(work, "schema")
+        driver = args.driver.resolve() if args.driver else compile_driver(work, "schema", source / name, tree)
         vectors = args.vectors.resolve() if args.vectors else work
         if args.deps:
             generate(source, args.deps.resolve(), work)
-        output = subprocess.check_output([driver, source / name, tree], cwd=vectors, input=checked_inputs(vectors),
-                                         env=isolated_env(work)).decode()
-        check_record_comparisons(output, "97 directory cases passed (15 accepted, 97 with contracts, ")
+        output = run_driver(driver, "schema", tree, checked_inputs(vectors), work)
+        check_record_comparisons(output, "97 directory cases passed (15 accepted, 97 with contracts)")
         print(output, end="")
 
 

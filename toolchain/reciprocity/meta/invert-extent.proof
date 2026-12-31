@@ -1,0 +1,51 @@
+; Sizes are independent of parsing. In particular, the rest of a
+; well-spelled input occupies enough space for each separating byte.
+(def IrFits (-> IlText Prop)
+  (fn t IlText (Pi s ByteStream i BiI z BiI (-> (t s i z) (BiLe i z)))))
+(def IrSize (-> IbWord Prop)
+  (fn w IbWord (Pi t IlText (-> (IrFits t) (IrFits (w t))))))
+(thm IrSuffix
+  (Pi t IlText (-> (ItBoundary t) (IrFits t)))
+  (fn t IlText b (ItBoundary t) s ByteStream i BiI z BiI h (t s i z)
+    (BlEndBound s z i BlDelimiter (b s i z h))))
+(thm IrOne
+  (Pi c BiI (IrSize (ItByte c)))
+  (fn c BiI t IlText fit (IrFits t) s ByteStream i BiI z BiI h (IlByte c t s i z)
+    (BlBefore i z (fit s (BiS i) z (right (BiEq (s i) c) (t s (BiS i) z) h)))))
+(thm IrWord
+  (Pi w IbWord n MdName (-> (ItSpells w n) (IrSize w)))
+  (fn w IbWord n MdName spell (ItSpells w n) t IlText fit (IrFits t)
+      s ByteStream i BiI z BiI text (w t s i z)
+    (spell s i z t text (BiLe i z)
+      (fn j BiI head (IyLetter (s i)) lt (BiLt i j) all (BlInterval s i j IwPlain)
+          slice (BnSlice s i j n) rest (t s j z)
+        (BiTrans i j z (BlBefore i j lt) (fit s j z rest))))))
+(thm IrSpace
+  (Pi w IbWord v IbWord (-> (IrSize w) (IrSize v) (IrSize (IbSpace w v))))
+  (fn w IbWord v IbWord a (IrSize w) b (IrSize v) t IlText fit (IrFits t)
+    (a (IlByte BlSpace (v t)) (IrOne BlSpace (v t) (b t fit)))))
+(thm IrParen
+  (Pi w IbWord (-> (IrSize w) (IrSize (IbParen w))))
+  (fn w IbWord a (IrSize w) t IlText fit (IrFits t)
+    (IrOne BlOpen (w (IlByte BlClose t)) (a (IlByte BlClose t) (IrOne BlClose t fit)))))
+(thm IrDelim
+  (Pi c BiI t IlText (-> (BlDelimiter c) (IrFits t) (ItBoundary (IlByte c t))))
+  (fn c BiI t IlText delim (BlDelimiter c) fit (IrFits t) s ByteStream i BiI z BiI
+      obs (IlByte c t s i z)
+    (inr (BiEq i z) (And (BiLt i z) (BlDelimiter (s i)))
+      (pair (BiLt i z) (BlDelimiter (s i))
+        (fit s (BiS i) z (right (BiEq (s i) c) (t s (BiS i) z) obs))
+        (BiSym (s i) c (left (BiEq (s i) c) (t s (BiS i) z) obs) BlDelimiter delim)))))
+(thm IrGap
+  (Pi t IlText (-> (IrFits t) (ItBoundary (IlByte BlSpace t))))
+  (fn t IlText (IrDelim BlSpace t
+    (inl (BiLe BlSpace BlSpace)
+      (Or (BiEq BlSpace BlOpen) (Or (BiEq BlSpace BlClose) (BiEq BlSpace BlMark)))
+      (BiSelf BlSpace)))))
+(thm IrClose
+  (Pi t IlText (-> (IrFits t) (ItBoundary (IlByte BlClose t))))
+  (fn t IlText (IrDelim BlClose t
+    (inr (BiLe BlClose BlSpace)
+      (Or (BiEq BlClose BlOpen) (Or (BiEq BlClose BlClose) (BiEq BlClose BlMark)))
+      (inr (BiEq BlClose BlOpen) (Or (BiEq BlClose BlClose) (BiEq BlClose BlMark))
+        (inl (BiEq BlClose BlClose) (BiEq BlClose BlMark) (BiRefl BlClose)))))))

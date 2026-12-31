@@ -1,0 +1,647 @@
+// The replay base: the generated modules MakotoPkg.Defs and MakotoPkg.Goals,
+// elaborated and audited by the pinned Lean (kotowari/04 section 5).
+//
+// Only Ukehi supplies Lean text here. After the audit the manifest is
+// sealed in the receipt directory of the local toolchain. A live build
+// issues no receipt and publishes no copy.
+//
+// Interface
+//   build(t, workdir, defs, goals, ids, keep, list)
+//       RECEIPT      the receipt, so that the directory can be opened later
+//       CACHE        the receipt and a copy, which a later build reuses
+//       LIVE         neither
+//   open(t, directory, list)       a frozen directory with a local receipt
+//   handed(t, directory, text)     the base of a parent process
+//   snapshot(t, base, path)        a clean import root of the attested files
+//   revoke(t, base)                withdraw the receipt: 1, 0 or an error
+//   goal(base, id), goal_digest(base, i), goal_id(base, i), goals(base)
+//
+// Problems are texts, `W0003 message`.
+use cert_text::List;
+use cert_text::byte;
+use cert_text::copy;
+use cert_text::put;
+use cert_value::Doc;
+use diag::Diagnostics;
+use ln_toolchain::Toolchain;
+use src_object::below;
+use std::byte_index::compare;
+
+pub const RECEIPT: usize = 0;
+pub const CACHE: usize = 1;
+pub const LIVE: usize = 2;
+
+const TERMINATION: [u8; 24] = b"Makoto.Proof.Termination";
+const ACCESS: [u8; 58] = b"W0009 could not access a required verifier file or process";
+
+pub struct Base {
+    pub good: bool,
+    pub directory: Vec<u8>,
+    pub digest: Vec<u8>,
+    pub definitions: Vec<u8>,
+    // The canonical bytes of base.json.
+    pub manifest: Vec<u8>,
+    ids: List,
+    goals: List,
+    files: List,
+    sizes: Vec<usize>,
+    hashes: List,
+}
+
+pub fn missing() -> Base uses alloc {
+    Base { good: false, directory: vec_new(), digest: vec_new(), definitions: vec_new(), manifest: vec_new(), ids: cert_text::list(),
+        goals: cert_text::list(), files: cert_text::list(), sizes: vec_new(), hashes: cert_text::list() }
+}
+
+fn is(a: &[u8], b: &[u8]) -> bool { compare(&a,&b) == 0 }
+
+pub fn goals(b: &Base) -> usize { cert_text::entries(&b.ids) }
+pub fn goal_id(b: &Base, i: usize) -> Vec<u8> uses alloc { cert_text::entry(&b.ids,i) }
+pub fn goal_digest(b: &Base, i: usize) -> Vec<u8> uses alloc { cert_text::entry(&b.goals,i) }
+
+// The index of an obligation. The module calls it G<index+1>.
+pub fn goal(b: &Base, id: &[u8]) -> Option<usize> {
+    for i in 0usize..cert_text::entries(&b.ids) { if cert_text::compare_entry(&b.ids,i,&id) == 0 { return Some(i); } }
+    None
+}
+
+// The generated modules. These readers describe the fixed layout of Ukehi
+// and are no parser for Lean text of a user.
+const DEFS_HEADER: [u8; 97] = b"import Makoto.Prelude\nimport Makoto.Proof.Termination\n\nnamespace MakotoPkg\nnoncomputable section\n";
+const DEFS_FOOTER: [u8; 18] = b"end\nend MakotoPkg\n";
+const GOALS_HEADER: [u8; 49] = b"import MakotoPkg.Defs\n\nnamespace MakotoPkg.Goals\n";
+const GOALS_FOOTER: [u8; 20] = b"end MakotoPkg.Goals\n";
+
+struct Range { start: usize, end: usize }
+
+// The declarations between the header and the footer, with one blank line
+// around each.
+fn body(text: &[u8], header: &[u8], footer: &[u8], problem: &mut Vec<u8>) -> Range uses alloc {
+    let nothing = Range { start: 0, end: 0 };
+    if text.len() < header.len()+footer.len()+1 || !rc_base::starts(&text,&header) || !rc_base::ends(&text,&footer) {
+        put(&mut problem,b"W0003 unexpected generated module prologue or footer");
+        return nothing;
+    }
+    let start = header.len();
+    let end = text.len()-footer.len();
+    if end-start == 1 && text[start] == 10 { return nothing; }
+    if end-start < 3 || text[start] != 10 || text[end-1] != 10 || text[end-2] != 10 {
+        put(&mut problem,b"W0003 unexpected spacing around generated declarations");
+        return nothing;
+    }
+    for i in start..end {
+        if text[i] == 9 || text[i] == 13 || (text[i] == 10 && text[i-1] == 32) {
+            put(&mut problem,b"W0003 unexpected whitespace in generated declarations");
+            return nothing;
+        }
+    }
+    Range { start: start+1, end: end-2 }
+}
+
+// The end of the declaration at `from`, which is before a blank line.
+fn block_end(text: &[u8], from: usize, end: usize) -> usize {
+    let mut i = from;
+    while i+1 < end decreases end-i { if text[i] == 10 && text[i+1] == 10 { return i; } i += 1; }
+    end
+}
+
+fn line_end(text: &[u8], from: usize, end: usize) -> usize {
+    let mut i = from;
+    while i < end && text[i] != 10 decreases end-i { i += 1; }
+    i
+}
+
+fn is_name(s: &[u8], prefix: &[u8]) -> bool {
+    if s.len() <= prefix.len() || !rc_base::starts(&s,&prefix) { return false; }
+    let first = s[prefix.len()];
+    if !cert_text::is_letter(first) && first != 95 { return false; }
+    for i in prefix.len()..s.len() { if !cert_text::is_letter(s[i]) && !cert_text::is_digit(s[i]) && s[i] != 95 { return false; } }
+    true
+}
+
+fn body_line(line: &[u8], is_def: bool) -> bool {
+    if rc_base::starts(&line,b"  ") { return true; }
+    if is_def { return rc_base::starts(&line,b"termination_by ") || is(&line,b"decreasing_by makoto_decreasing"); }
+    is(&line,b"deriving DecidableEq") || rc_base::starts(&line,b"instance : Inhabited ")
+}
+
+fn declaration(block: &[u8], d: &mut Doc, all: usize, problem: &mut Vec<u8>) uses alloc {
+    let first = line_end(&block,0,block.len());
+    let mut cut = 0usize;
+    while cut < first && block[cut] != 32 decreases first-cut { cut += 1; }
+    if cut == first { put(&mut problem,b"W0003 missing generated declaration"); return; }
+    let is_def = is(&block[0..cut],b"def");
+    if !is_def && !is(&block[0..cut],b"structure") && !is(&block[0..cut],b"inductive") {
+        put(&mut problem,b"W0003 command not supported in 0.1 generated definitions");
+        return;
+    }
+    let start = cut+1;
+    let mut end = start;
+    while end < first && block[end] != 32 && block[end] != 58 && block[end] != 40 decreases first-end { end += 1; }
+    let mut dot = start;
+    while dot < end && block[dot] != 46 decreases end-dot { dot += 1; }
+    if dot == end { put(&mut problem,b"W0003 invalid generated name"); return; }
+    let prefix = rc_base::either(is_def,b"sf_",b"T_");
+    if !is_name(&block[start..dot],b"m_") || !is_name(&block[dot+1..end],&prefix) {
+        put(&mut problem,b"W0003 invalid generated declaration name");
+        return;
+    }
+    let mut at = first+1;
+    while at <= block.len() && first < block.len() decreases block.len()+1-at {
+        let stop = line_end(&block,at,block.len());
+        if !body_line(&block[at..stop],is_def) { put(&mut problem,b"W0003 unexpected generated declaration body"); return; }
+        at = stop+1;
+    }
+    let row = cert_value::array(&mut d);
+    let mut name = copy(b"MakotoPkg.");
+    put(&mut name,&block[start..end]);
+    cert_value::push_text(&mut d,row,&name);
+    let kind = rc_base::either(is_def,b"def",b"induct");
+    cert_value::push_text(&mut d,row,&kind);
+    cert_value::push(&mut d,all,row);
+}
+
+// The canonical list of [name, kind] that the audit expects, or a problem.
+pub fn definitions(text: &[u8], problem: &mut Vec<u8>) -> Vec<u8> uses alloc {
+    let mut d = cert_value::new();
+    let all = cert_value::array(&mut d);
+    let inside = body(&text,&DEFS_HEADER,&DEFS_FOOTER,&mut problem);
+    let mut at = inside.start;
+    while at < inside.end && problem.len() == 0 {
+        let stop = block_end(&text,at,inside.end);
+        declaration(&text[at..stop],&mut d,all,&mut problem);
+        at = stop+2;
+    }
+    cert_value::canonical(&d,all)
+}
+
+fn statement(block: &[u8], ordinal: usize, problem: &mut Vec<u8>) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut header = copy(b"def G");
+    cert_text::number(&mut header,ordinal as u64);
+    put(&mut header,b" : Prop :=");
+    let first = line_end(&block,0,block.len());
+    if !is(&block[0..first],&header) { put(&mut problem,b"W0003 goal definitions must be consecutive starting at G1"); return out; }
+    if first == block.len() { put(&mut problem,b"W0003 missing generated goal statement"); return out; }
+    let mut at = first+1;
+    while at <= block.len() decreases block.len()+1-at {
+        let stop = line_end(&block,at,block.len());
+        if stop < at+3 || block[at] != 32 || block[at+1] != 32 { put(&mut problem,b"W0003 invalid generated goal body"); return out; }
+        if out.len() > 0 { byte(&mut out,10); }
+        put(&mut out,&block[at+2..stop]);
+        at = stop+1;
+    }
+    out
+}
+
+// The statements of G1, G2 and so on, or a problem.
+pub fn statements(text: &[u8], problem: &mut Vec<u8>) -> List uses alloc {
+    let mut out = cert_text::list();
+    let inside = body(&text,&GOALS_HEADER,&GOALS_FOOTER,&mut problem);
+    let mut at = inside.start;
+    while at < inside.end && problem.len() == 0 {
+        let stop = block_end(&text,at,inside.end);
+        let words = statement(&text[at..stop],cert_text::entries(&out)+1,&mut problem);
+        cert_text::push(&mut out,&words);
+        at = stop+2;
+    }
+    out
+}
+
+// The size of a file in a frozen directory. Links, directories and devices
+// are refused before anything is opened.
+struct Input { good: bool, size: usize }
+
+fn regular(path: &[u8], problem: &mut Vec<u8>) -> Input uses alloc,fs {
+    let nothing = Input { good: false, size: 0 };
+    let there = match host::look(&path,false) {
+        Ok(f) => f,
+        Err(code) => {
+            if code == 0-2 { put(&mut problem,b"W0003 missing verifier base file"); } else { put(&mut problem,&ACCESS); }
+            return nothing;
+        },
+    };
+    if there.kind != host::REGULAR { put(&mut problem,b"W0003 expected a regular verifier base file"); return nothing; }
+    Input { good: true, size: there.size as usize }
+}
+
+fn hashed(path: &[u8], kind: &[u8], output: i64, problem: &mut Vec<u8>) -> Vec<u8> uses alloc,fs {
+    let digest = ln_measure::hash_file(&path,&kind,output);
+    if digest.len() == 0 { put(&mut problem,b"W0003 verifier base file changed while reading"); }
+    digest
+}
+
+fn push_pair(d: &mut Doc, all: usize, a: &[u8], b: &[u8]) uses alloc {
+    let row = cert_value::array(&mut d);
+    cert_value::push_text(&mut d,row,&a);
+    cert_value::push_text(&mut d,row,&b);
+    cert_value::push(&mut d,all,row);
+}
+
+// The members that the identity and the manifest share.
+fn put_identity(d: &mut Doc, n: usize, t: &Toolchain, b: &Base) uses alloc {
+    cert_value::put_text(&mut d,n,b"kernel",&t.kernel);
+    cert_value::put_text(&mut d,n,b"prelude",&t.prelude);
+    cert_value::put_text(&mut d,n,b"definitions",&b.definitions);
+    let support = cert_value::put_array(&mut d,n,b"support");
+    push_pair(&mut d,support,&TERMINATION,&t.termination);
+    let all = cert_value::put_array(&mut d,n,b"goals");
+    for i in 0usize..cert_text::entries(&b.ids) {
+        let id = cert_text::entry(&b.ids,i);
+        let digest = cert_text::entry(&b.goals,i);
+        push_pair(&mut d,all,&id,&digest);
+    }
+}
+
+fn identity(t: &Toolchain, b: &Base) -> Vec<u8> uses alloc {
+    let mut d = cert_value::new();
+    let n = cert_value::table(&mut d);
+    put_identity(&mut d,n,&t,&b);
+    let text = cert_value::canonical(&d,n);
+    cert_digest::of(b"base",&text)
+}
+
+fn manifest(t: &Toolchain, b: &Base) -> Vec<u8> uses alloc {
+    let mut d = cert_value::new();
+    let n = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,n,b"base",&b.digest);
+    put_identity(&mut d,n,&t,&b);
+    let all = cert_value::put_table(&mut d,n,b"artifacts");
+    for i in 0usize..cert_text::entries(&b.files) {
+        let name = cert_text::entry(&b.files,i);
+        let digest = cert_text::entry(&b.hashes,i);
+        let one = cert_value::put_table(&mut d,all,&name);
+        cert_value::put_integer(&mut d,one,b"bytes",b.sizes[i] as i64);
+        cert_value::put_text(&mut d,one,b"digest",&digest);
+    }
+    cert_value::canonical(&d,n)
+}
+
+// Where the receipt of this manifest is, or would be.
+fn seal(t: &Toolchain, b: &Base) -> Vec<u8> uses alloc {
+    let folder = ln_toolchain::receipts(&t,b.manifest.len());
+    let digest = cert_digest::of(b"tool",&b.manifest);
+    let name = ln_toolchain::digits(&digest);
+    below(&folder,&name)
+}
+
+// Never import from a directory of a caller. The search root is made of
+// exactly the attested bytes, without other modules, side files or links.
+pub fn snapshot(t: &Toolchain, b: &Base, path: &[u8]) -> Vec<u8> uses alloc,env,fs,time { attested(&t,&b,&b.directory,&path) }
+
+fn attested(t: &Toolchain, b: &Base, directory: &[u8], path: &[u8]) -> Vec<u8> uses alloc,env,fs,time {
+    let mut problem = ln_toolchain::check_support(&t);
+    if problem.len() > 0 { return problem; }
+    let target = below(&path,b"MakotoPkg");
+    let source = below(&directory,b"MakotoPkg");
+    if host::create_directories(&target) < 0 { return copy(&ACCESS); }
+    for i in 0usize..cert_text::entries(&b.files) {
+        let name = cert_text::entry(&b.files,i);
+        let from = below(&source,&name);
+        let there = regular(&from,&mut problem);
+        if !there.good { return problem; }
+        if there.size != b.sizes[i] { return copy(b"W0003 compiled module size mismatch"); }
+        let to = below(&target,&name);
+        let h = host_calls::sys_create(&to,0o666);
+        if h < 0 { return copy(&ACCESS); }
+        let digest = hashed(&from,b"artifact",h,&mut problem);
+        let closed = os_close(h);
+        if problem.len() > 0 { return problem; }
+        if closed < 0 { return copy(&ACCESS); }
+        if cert_text::compare_entry(&b.hashes,i,&digest) != 0 { return copy(b"W0003 compiled module digest mismatch"); }
+    }
+    copy(b"")
+}
+
+fn text_at(d: &Doc, n: usize, name: &[u8]) -> Vec<u8> uses alloc {
+    let v = cert_value::find(&d,n,&name);
+    if v == cert_value::NONE || cert_value::kind(&d,v) != cert_value::STRING { return copy(b""); }
+    cert_value::text(&d,v)
+}
+
+fn has_kind(d: &Doc, n: usize, kind: usize) -> bool { n != cert_value::NONE && cert_value::kind(&d,n) == kind }
+
+// One [name, digest] of a list.
+fn pair(d: &Doc, row: usize, names: &mut List, digests: &mut List) -> bool uses alloc {
+    if !has_kind(&d,row,cert_value::ARRAY) || cert_value::size(&d,row) != 2 { return false; }
+    let a = cert_value::first(&d,row);
+    let b = cert_value::next(&d,a);
+    if !has_kind(&d,a,cert_value::STRING) || !has_kind(&d,b,cert_value::STRING) { return false; }
+    let name = cert_value::text(&d,a);
+    let digest = cert_value::text(&d,b);
+    if !cert_digest::is_digest(&digest) { return false; }
+    cert_text::push(&mut names,&name);
+    cert_text::push(&mut digests,&digest);
+    true
+}
+
+// Read a sealed manifest. Its canonical text must come out again.
+fn read_manifest(t: &Toolchain, text: &[u8], b: &mut Base) -> bool uses alloc {
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let n = cert_json::read(&text,&mut d,&mut problem);
+    if problem.len() > 0 || !has_kind(&d,n,cert_value::TABLE) { return false; }
+    let base = text_at(&d,n,b"base");
+    let definitions = text_at(&d,n,b"definitions");
+    if !cert_digest::is_digest(&base) || !cert_digest::is_digest(&definitions) { return false; }
+    put(&mut b.digest,&base);
+    put(&mut b.definitions,&definitions);
+    let all = cert_value::find(&d,n,b"goals");
+    let files = cert_value::find(&d,n,b"artifacts");
+    if !has_kind(&d,all,cert_value::ARRAY) || !has_kind(&d,files,cert_value::TABLE) { return false; }
+    let mut g = cert_value::first(&d,all);
+    while g != cert_value::NONE {
+        let good = pair(&d,g,&mut b.ids,&mut b.goals);
+        if !good { return false; }
+        g = cert_value::next(&d,g);
+    }
+    let mut f = cert_value::first(&d,files);
+    while f != cert_value::NONE {
+        if !has_kind(&d,f,cert_value::TABLE) { return false; }
+        let digest = text_at(&d,f,b"digest");
+        let size = cert_value::find(&d,f,b"bytes");
+        if !cert_digest::is_digest(&digest) || !has_kind(&d,size,cert_value::INTEGER) || cert_value::value(&d,size) < 0 { return false; }
+        let name = cert_value::key(&d,f);
+        cert_text::push(&mut b.files,&name);
+        cert_text::push(&mut b.hashes,&digest);
+        cert_text::cell(&mut b.sizes,cert_value::value(&d,size) as usize);
+        f = cert_value::next(&d,f);
+    }
+    // This compares the kernel, the prelude and the support as well.
+    let again = manifest(&t,&b);
+    put(&mut b.manifest,&again);
+    true
+}
+
+const UNKNOWN: [u8; 40] = b"W0003 base has no local verifier receipt";
+const INVALID: [u8; 36] = b"W0003 invalid local verifier receipt";
+
+// The base.json of the directory is only a key. What is read is the copy
+// that this machine's verifier sealed. The directory is not recorded.
+fn opened(t: &Toolchain, directory: &[u8], problem: &mut Vec<u8>) -> Base uses alloc,env,fs {
+    let mut b = missing();
+    let path = below(&directory,b"base.json");
+    let there = regular(&path,&mut problem);
+    if !there.good { return b; }
+    // Only sizes of manifests that were sealed here have a directory. Other
+    // files are refused without reading them.
+    let issued = ln_toolchain::receipts(&t,there.size);
+    let known = match host::look(&issued,true) { Ok(f) => f.kind == host::DIRECTORY, Err(_) => false, };
+    if !known { put(&mut problem,&UNKNOWN); return b; }
+    let key = hashed(&path,b"tool",0-1,&mut problem);
+    if problem.len() > 0 { return b; }
+    let name = ln_toolchain::digits(&key);
+    let local = below(&issued,&name);
+    let mut ignored: Vec<u8> = vec_new();
+    let sealed = regular(&local,&mut ignored);
+    if !sealed.good { put(&mut problem,&UNKNOWN); return b; }
+    let mut text: Vec<u8> = vec_new();
+    let wrong = ln_process::read_regular(&local,1073741824,&mut text);
+    if wrong.len() > 0 { put(&mut problem,&wrong); return b; }
+    let digest = cert_digest::of(b"tool",&text);
+    if text.len() != there.size || !is(&digest,&key) { put(&mut problem,&INVALID); return b; }
+    let good = read_manifest(&t,&text,&mut b);
+    if !good { put(&mut problem,&INVALID); return b; }
+    if !is(&b.manifest,&text) { put(&mut problem,b"W0003 base and running toolchain differ"); return b; }
+    b.good = true;
+    b
+}
+
+pub fn open(t: &Toolchain, directory: &[u8], list: &mut Diagnostics) -> Base uses alloc,env,fs {
+    let mut problem: Vec<u8> = vec_new();
+    let mut b = opened(&t,&directory,&mut problem);
+    if problem.len() > 0 { ln_toolchain::report(&mut list,&problem); return b; }
+    let whole = match host::canonical(&directory) { Ok(p) => p, Err(_) => { ln_toolchain::report(&mut list,&ACCESS); b.good = false; return b; }, };
+    put(&mut b.directory,&whole);
+    b
+}
+
+// A base that the parent of this process has open. The manifest came with
+// the request and not from a file, so no receipt is needed. `snapshot`
+// still compares every module with it.
+pub fn handed(t: &Toolchain, directory: &[u8], text: &[u8]) -> Base uses alloc {
+    let mut b = missing();
+    let good = read_manifest(&t,&text,&mut b);
+    if !good || !is(&b.manifest,&text) { return b; }
+    put(&mut b.directory,&directory);
+    b.good = true;
+    b
+}
+
+// Without the receipt no later run opens a copy of these modules, and the
+// base is elaborated again. For a caller that learns that the kernel
+// installation changed while the base was in use.
+pub fn revoke(t: &Toolchain, b: &Base) -> i64 uses alloc,fs {
+    let path = seal(&t,&b);
+    let folder = rc_base::parent(&path);
+    let h = host_calls::sys_folder(0-1,&folder,false);
+    if h == 0-2 { return 0; }
+    if h < 0 { return h; }
+    let code = host_calls::sys_unlink_in(h,&path[folder.len()+1..path.len()]);
+    let _shut = os_close(h);
+    if code == 0-2 { return 0; }
+    if code < 0 { return code; }
+    1
+}
+
+fn write(folder: &[u8], name: &[u8], text: &[u8]) -> bool uses alloc,fs {
+    let path = below(&folder,&name);
+    host::write_mode(&path,&text,0o666) >= 0
+}
+
+// A copy that is used again gets the same private search root as a new
+// base. Only files with a receipt enter it, beside the sources of Ukehi.
+fn reuse(t: &Toolchain, cache: &[u8], workdir: &[u8], expected: &[u8], defs: &[u8], goals: &[u8]) -> Base uses alloc,env,fs,time {
+    let mut problem: Vec<u8> = vec_new();
+    let mut b = opened(&t,&cache,&mut problem);
+    if !b.good || !is(&b.digest,&expected) { return missing(); }
+    let stage = ln_process::scratch(&workdir);
+    if stage.len() == 0 { return missing(); }
+    // The files come from the copy. After that the base is the new one.
+    let wrong = attested(&t,&b,&cache,&stage);
+    let own = below(&stage,b"MakotoPkg");
+    if wrong.len() > 0 || !write(&own,b"Defs.lean",&defs) || !write(&own,b"Goals.lean",&goals) || !write(&stage,b"base.json",&b.manifest) {
+        ln_process::remove(&stage);
+        return missing();
+    }
+    put(&mut b.directory,&stage);
+    b
+}
+
+// Complete directories appear at once. Another build can be first, and a
+// failure leaves the new base usable.
+fn publish(t: &Toolchain, b: &Base, workdir: &[u8], cache: &[u8]) uses alloc,env,fs,time {
+    let stage = ln_process::scratch(&workdir);
+    if stage.len() == 0 { return; }
+    let wrong = snapshot(&t,&b,&stage);
+    let good = wrong.len() == 0 && write(&stage,b"base.json",&b.manifest) && host_calls::sys_rename(&stage,&cache,false) == 0;
+    if !good { ln_process::remove(&stage); }
+}
+
+fn elaborate(t: &Toolchain, stage: &[u8], module: &[u8], text: &[u8], list: &mut Diagnostics) -> bool uses alloc,env,fs,time {
+    let source = cert_text::fill(b"MakotoPkg/{}.lean",&module,b"",b"");
+    let compiled = cert_text::fill(b"MakotoPkg/{}.olean",&module,b"",b"");
+    let name = cert_text::fill(b"MakotoPkg.{}",&module,b"",b"");
+    if !write(&stage,&source,&text) { ln_toolchain::report(&mut list,&ACCESS); return false; }
+    let mut c = ln_process::command(&t.frontend,&stage);
+    host::arg(&mut c,&t.library);
+    host::arg(&mut c,&t.support);
+    host::arg(&mut c,&stage);
+    host::arg(&mut c,&name);
+    host::arg(&mut c,&source);
+    host::arg(&mut c,&compiled);
+    let done = ln_process::run(&c,b"",0);
+    if done.problem.len() > 0 { ln_toolchain::report(&mut list,&done.problem); return false; }
+    if ln_process::is_clean(&done) { return true; }
+    // The frontend always gets a relative path, so no path of this machine
+    // is in its messages. They name generated items. A caller with Ukehi's
+    // table can map them to the source.
+    let words = cert_text::fill(b"W0003 generated {} did not elaborate with a clean diagnostic log",&name,b"",b"");
+    ln_toolchain::report(&mut list,&words);
+    let lines = ln_process::frontend_messages(&source,&done.err);
+    for i in 0usize..cert_text::entries(&lines) { let line = cert_text::entry(&lines,i); diag::note(&mut list,&line); }
+    false
+}
+
+fn audit(t: &Toolchain, stage: &[u8], count: usize, expected: &[u8], list: &mut Diagnostics) -> bool uses alloc,env,fs,time {
+    if !write(&stage,b"expected.json",&expected) { ln_toolchain::report(&mut list,&ACCESS); return false; }
+    let path = below(&stage,b"expected.json");
+    let mut size: Vec<u8> = vec_new();
+    cert_text::number(&mut size,count as u64);
+    let mut c = ln_process::command(&t.replay,&stage);
+    host::arg(&mut c,b"audit-base");
+    host::arg(&mut c,&t.library);
+    host::arg(&mut c,&t.support);
+    host::arg(&mut c,&stage);
+    host::arg(&mut c,&size);
+    host::arg(&mut c,&path);
+    let done = ln_process::run(&c,b"",0);
+    if done.problem.len() > 0 { ln_toolchain::report(&mut list,&done.problem); return false; }
+    let v = ln_verdict::answer(&done);
+    if v.kind == ln_verdict::ACCEPTED { return true; }
+    let mut words = copy(b"W0003 ");
+    let reason = ln_process::message(&v.problem);
+    put(&mut words,&reason);
+    ln_toolchain::report(&mut list,&words);
+    false
+}
+
+const FILES: [u8; 115] = b"Defs.ir Defs.olean Defs.olean.private Defs.olean.server Goals.ir Goals.olean Goals.olean.private Goals.olean.server";
+
+fn attest(b: &mut Base, stage: &[u8], problem: &mut Vec<u8>) uses alloc,fs {
+    let folder = below(&stage,b"MakotoPkg");
+    for i in 0usize..8 {
+        let name = cert_text::word(&FILES,i);
+        let path = below(&folder,&name);
+        // Lean makes the other files only for some modules.
+        if i != 1 && i != 5 && !host::present(&path) { continue; }
+        let there = regular(&path,&mut problem);
+        if !there.good { return; }
+        let digest = hashed(&path,b"artifact",0-1,&mut problem);
+        if problem.len() > 0 { return; }
+        cert_text::push(&mut b.files,&name);
+        cert_text::cell(&mut b.sizes,there.size);
+        cert_text::push(&mut b.hashes,&digest);
+    }
+}
+
+// The verifier's own copy appears at once, also when the same base is built
+// twice. A caller that can write to the base cannot reach it.
+fn issue(t: &Toolchain, b: &Base) -> bool uses alloc,env,fs {
+    let path = seal(&t,&b);
+    let folder = rc_base::parent(&path);
+    if host::create_directories(&folder) < 0 { return false; }
+    let pending = ln_process::scratch(&folder);
+    if pending.len() == 0 { return false; }
+    let record = below(&pending,b"record");
+    let good = host::write_mode(&record,&b.manifest,0o666) >= 0 && host_calls::sys_rename(&record,&path,false) == 0;
+    ln_process::remove(&pending);
+    good
+}
+
+fn compile(t: &Toolchain, b: &mut Base, stage: &[u8], defs: &[u8], goals: &[u8], expected: &[u8], keep: usize, list: &mut Diagnostics) -> bool uses alloc,env,fs,time {
+    let folder = below(&stage,b"MakotoPkg");
+    if host_calls::sys_mkdir(&folder,0o777) < 0 { ln_toolchain::report(&mut list,&ACCESS); return false; }
+    let first = elaborate(&t,&stage,b"Defs",&defs,&mut list);
+    if !first { return false; }
+    let second = elaborate(&t,&stage,b"Goals",&goals,&mut list);
+    if !second { return false; }
+    let checked = audit(&t,&stage,cert_text::entries(&b.ids),&expected,&mut list);
+    if !checked { return false; }
+    let mut problem: Vec<u8> = vec_new();
+    attest(&mut b,&stage,&mut problem);
+    if problem.len() > 0 { ln_toolchain::report(&mut list,&problem); return false; }
+    let text = manifest(&t,&b);
+    put(&mut b.manifest,&text);
+    let written = write(&stage,b"base.json",&text) && (keep == LIVE || issue(&t,&b));
+    if !written { ln_toolchain::report(&mut list,&ACCESS); return false; }
+    put(&mut b.directory,&stage);
+    true
+}
+
+fn distinct(ids: &List) -> bool uses alloc {
+    let all = cert_text::sorted(&ids);
+    for i in 0usize..cert_text::entries(&all) {
+        let id = cert_text::entry(&all,i);
+        let wrong = cert_names::id_problem(&id);
+        if wrong.len() > 0 { return false; }
+        if i > 0 && cert_text::compare_entry(&all,i-1,&id) == 0 { return false; }
+    }
+    true
+}
+
+// What the texts say, before Lean sees them.
+fn identify(t: &Toolchain, b: &mut Base, defs: &[u8], goals: &[u8], ids: &List, problem: &mut Vec<u8>) -> Vec<u8> uses alloc {
+    let expected = definitions(&defs,&mut problem);
+    if problem.len() > 0 { return expected; }
+    let texts = statements(&goals,&mut problem);
+    if problem.len() > 0 { return expected; }
+    if cert_text::entries(&ids) != cert_text::entries(&texts) || !distinct(&ids) {
+        put(&mut problem,b"W0003 expected one distinct regenerated obligation ID per goal");
+        return expected;
+    }
+    let digest = cert_digest::of(b"definitions",&defs);
+    put(&mut b.definitions,&digest);
+    for i in 0usize..cert_text::entries(&ids) {
+        let id = cert_text::entry(&ids,i);
+        let words = cert_text::entry(&texts,i);
+        let mut d = cert_value::new();
+        let n = cert_value::table(&mut d);
+        cert_value::put_integer(&mut d,n,b"rules",1);
+        cert_value::put_text(&mut d,n,b"prelude",&t.prelude);
+        cert_value::put_text(&mut d,n,b"definitions",&digest);
+        cert_value::put_text(&mut d,n,b"statement",&words);
+        let text = cert_value::canonical(&d,n);
+        let own = cert_digest::of(b"goal",&text);
+        cert_text::push(&mut b.ids,&id);
+        cert_text::push(&mut b.goals,&own);
+    }
+    let whole = identity(&t,&b);
+    put(&mut b.digest,&whole);
+    expected
+}
+
+// Both texts and the ids come from the same run of Ukehi. The directory of
+// the result is new, also when several builds share a work directory.
+pub fn build(t: &Toolchain, workdir: &[u8], defs: &[u8], goals: &[u8], ids: &List, keep: usize, list: &mut Diagnostics) -> Base uses alloc,env,fs,time {
+    let mut b = missing();
+    let mut problem = ln_toolchain::check_support(&t);
+    if problem.len() > 0 { ln_toolchain::report(&mut list,&problem); return b; }
+    let expected = identify(&t,&mut b,&defs,&goals,&ids,&mut problem);
+    if problem.len() > 0 { ln_toolchain::report(&mut list,&problem); return b; }
+    if host::create_directories(&workdir) < 0 { ln_toolchain::report(&mut list,&ACCESS); return b; }
+    let own = ln_toolchain::digits(&b.digest);
+    let name = cert_text::fill(b"audited-{}-{}",&t.builder,&own,b"");
+    let cache = below(&workdir,&name);
+    if keep == CACHE {
+        let hit = reuse(&t,&cache,&workdir,&b.digest,&defs,&goals);
+        if hit.good { return hit; }
+    }
+    let stage = ln_process::scratch(&workdir);
+    if stage.len() == 0 { ln_toolchain::report(&mut list,&ACCESS); return b; }
+    let good = compile(&t,&mut b,&stage,&defs,&goals,&expected,keep,&mut list);
+    if !good { ln_process::remove(&stage); return b; }
+    b.good = true;
+    if keep == CACHE { publish(&t,&b,&workdir,&cache); }
+    b
+}

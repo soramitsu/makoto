@@ -1,0 +1,76 @@
+// Describe the scalar feature matrix in the order consumed by the fitter.
+// The digest names the original inputs, including repeated observations.
+use std::byte_writer::put;
+use std::byte_writer::integer;
+use element::Kind;
+use inputs::Table;
+
+pub fn describe(k: Kind, graph: bool, folds: bool, table: &Table) -> Option<Vec<u8>> uses alloc {
+    if k.low > k.high || k.low < -2147483648 || k.high > 4294967295 { return None; }
+    let n = table.ends.len();
+    let width = layout::width(k,graph,folds);
+    if n < 2 || n > 4096 || width > 16 || width != table.width || n*width != table.rows.len() { return None; }
+    let graphs = if graph { n } else { 0usize };
+    if table.roots.len() != graphs || table.edge_ends.len() != graphs { return None; }
+    let _key = std::makoto_digest::key(&table.input_digest)?;
+    let mut out = std::byte_writer::writer();
+    put(&mut out,b"{\"input_digest\":\"");
+    put(&mut out,&table.input_digest);
+    put(&mut out,b"\",\"names\":[");
+    for j in 0usize..width {
+        let name = layout::name(k,graph,j)?;
+        if j > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&name);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"],\"bounds\":[");
+    let mut lows = [0i64;16];
+    let mut highs = [0i64;16];
+    for j in 0usize..width {
+        lows[j] = layout::low(k,graph,j);
+        highs[j] = layout::high(k,graph,j);
+        if j > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        integer(&mut out,lows[j]);
+        put(&mut out,b",");
+        integer(&mut out,highs[j]);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"],\"rows\":[");
+    let mut batch: Vec<u8> = vec_new();
+    for i in 0usize..n {
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        for j in 0usize..width {
+            let x = table.rows[i*width+j] as% i64;
+            if x < lows[j] || x > highs[j] { return None; }
+            if j > 0 { put(&mut out,b","); }
+            integer(&mut out,x);
+        }
+        put(&mut out,b"]");
+        inputs::append_row(&mut batch,&mut out)?;
+    }
+    if !vec_try_reserve(&mut batch,2) { return None; }
+    vec_extend_from_slice(&mut batch,b"]}");
+    Some(batch)
+}
+
+fn check() -> Option<()> uses alloc {
+    let signed = element::kind(b"i8")?;
+    let unsigned = element::kind(b"u8")?;
+    let t = inputs::load(signed,false,b"[[],[-1,0,1]]",false)?;
+    let bytes = describe(signed,false,false,&t)?;
+    assert std::bytes::find(&bytes,b"[-524288,520192]",0) < bytes.len();
+    assert std::bytes::find(&bytes,b"[3,-1,1,-1,1,2,0]",0) < bytes.len();
+    let wrong_width = describe(signed,false,true,&t);
+    match wrong_width { Some(_) => { return None; }, None => {}, }
+    let wrong_sign = describe(unsigned,false,false,&t);
+    match wrong_sign { Some(_) => { return None; }, None => {}, }
+    Some(())
+}
+
+#[test]
+fn signed_matrix_checks_the_selected_layout_and_range() uses alloc {
+    assert check() == Some(());
+}

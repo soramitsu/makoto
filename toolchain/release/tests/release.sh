@@ -22,7 +22,7 @@ release() {
     shift
     status=0
     "$program" --json release "$work/root" package.json "$in/core.json" "$in/${kind}goals.json" "$in/toolchain.json" \
-        "$in/${kind}outcomes.json" "$in/native.json" built "$in/${kind}plans.json" "$evidence" "$@" > answer 2> errors || status=$?
+        --outcomes "$in/${kind}outcomes.json" "$in/native.json" built "$in/${kind}plans.json" "$evidence" "$@" > answer 2> errors || status=$?
     [ ! -s errors ] || { cat errors >&2; exit 1; }
     sed "s!$work/root!@!g;s/^/$label /" answer >> answers
     echo "$label exit $status" >> answers

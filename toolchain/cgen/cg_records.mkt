@@ -1,0 +1,74 @@
+// The writer that hands the records of a fixed-size producer to the memory
+// that the caller reserves for them. The caller supplies the packing and the
+// reservation. Only it knows where each record may be written and which
+// ones to skip.
+//
+// Interface
+//   parse(shape)       ROWSxWORDS, both positive, at most 64 words in all
+//   valid(shape)       whether parse accepts it, for the usage error
+//   append(out, l)     the writer `mk_store_records`
+use cert_text::fill;
+use cert_text::number;
+use cert_text::put;
+
+const WORDS: usize = 64;
+
+#[derive(Copy)]
+pub struct Layout { pub rows: usize, pub words: usize }
+
+// A decimal number with an optional plus sign, or 0. Every number above the
+// limit is as wrong as 0.
+fn count(s: &[u8]) -> usize {
+    let mut at = 0usize;
+    if s.len() > 0 && s[0] == 43 { at = 1; }
+    if at == s.len() { return 0; }
+    let mut n = 0usize;
+    for i in at..s.len() {
+        if !cert_text::is_digit(s[i]) { return 0; }
+        n = n*10+((s[i]-48) as usize);
+        if n > WORDS { n = WORDS+1; }
+    }
+    if n > WORDS { 0 } else { n }
+}
+
+pub fn parse(shape: &[u8]) -> Option<Layout> {
+    let mut at = 0usize;
+    while at < shape.len() && shape[at] != 120 decreases shape.len()-at { at += 1; }
+    if at == shape.len() { return None; }
+    let rows = count(&shape[0..at]);
+    let words = count(&shape[at+1..shape.len()]);
+    if rows == 0 || words == 0 || rows*words > WORDS { return None; }
+    Some(Layout { rows: rows, words: words })
+}
+
+pub fn valid(shape: &[u8]) -> bool { match parse(&shape) { Some(_) => true, None => false, } }
+
+fn decimal(n: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    number(&mut out,n as u64);
+    out
+}
+
+// The exact length is a part of the Metal signature. One reservation and its
+// writes stay together, for the places can overlap.
+pub fn append(out: &mut Vec<u8>, l: Layout) uses alloc {
+    let n = decimal(l.rows*l.words);
+    let head = fill(b"\ntemplate<class Sink>\nstatic inline __attribute__((always_inline)) void mk_store_records(thread const uint (&words)[{}], thread Sink &sink) {\n",&n,b"",b"");
+    put(&mut out,&head);
+    for i in 0usize..l.rows {
+        let row = decimal(i);
+        let from = decimal(i*l.words);
+        let place = fill(b"    device uint *dst{} = sink.reserve(words + {}u, {}u);\n",&row,&from,&row);
+        let guard = fill(b"    if (dst{} != nullptr) {\n",&row,b"",b"");
+        put(&mut out,&place);
+        put(&mut out,&guard);
+        for j in 0usize..l.words {
+            let to = decimal(j);
+            let word = decimal(i*l.words+j);
+            let store = fill(b"        dst{}[{}] = words[{}];\n",&row,&to,&word);
+            put(&mut out,&store);
+        }
+        put(&mut out,b"    }\n");
+    }
+    put(&mut out,b"}\n");
+}

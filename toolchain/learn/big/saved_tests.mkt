@@ -54,7 +54,8 @@ fn recheck_the_lowest_retained_measurement_before_replay() uses alloc, time, io 
             vec_push(&mut requested,open());
         }
         let output = open();
-        let prepared = saved::box_history(&raw,&id,&axes,&output,&requested,&mut bounds,&mut prior,&mut outside);
+        let mut issue = saved::Issue { reason: 0 };
+        let prepared = saved::box_history(&raw,&id,&axes,&output,&requested,&mut bounds,&mut prior,&mut outside,&mut issue);
         match prepared {
             None => { assert false; },
             Some(review) => {
@@ -91,11 +92,53 @@ fn reject_box(raw: &[u8], id: &[u8], axes: &[Axis], requested: &[Axis]) uses all
     let mut prior: Vec<BigInt> = vec_new();
     let mut outside: Vec<BigInt> = vec_new();
     let output = closed(0,255);
-    match saved::box_history(&raw,&id,&axes,&output,&requested,&mut bounds,&mut prior,&mut outside) {
+    let mut issue = saved::Issue { reason: 0 };
+    match saved::box_history(&raw,&id,&axes,&output,&requested,&mut bounds,&mut prior,&mut outside,&mut issue) {
         Some(_) => { assert false; },
         None => {},
     }
     assert bounds.len() == 0 && prior.len() == 0 && outside.len() == 0;
+}
+
+fn check_types(axes: &[Axis], output: &Axis, requested: &[Axis], expected: usize) uses alloc {
+    let id = b"{\"item\":\"cost::loss\",\"teacher_model\":\"sha256:12\",\"input_types\":[\"BigInt\",\"[i8; 1]\"],\"output_type\":\"BigInt\"}";
+    let mut raw: Vec<u8> = vec_new();
+    add(&mut raw,b"{\"schema\":\"makoto.learn.observations.v1\",");
+    add(&mut raw,&id[1..id.len()-1]);
+    add(&mut raw,b",\"domain\":{\"kind\":\"box\",\"min\":[null,null],\"max\":[null,null]},");
+    add(&mut raw,b"\"observations\":[{\"input\":[\"1\",\"3\"],\"value\":\"5\"}],\"outside_domain\":[]}");
+    let mut bounds: Vec<Axis> = vec_new();
+    let mut prior: Vec<BigInt> = vec_new();
+    let mut outside: Vec<BigInt> = vec_new();
+    let mut issue = saved::Issue { reason: usize::MAX };
+    let prepared = saved::box_history(&raw,&id,&axes,&output,&requested,&mut bounds,&mut prior,&mut outside,&mut issue);
+    assert issue.reason == expected;
+    match prepared {
+        Some(review) => {
+            assert expected == 0 && review.best == Some(0usize);
+            assert bounds.len() == 2 && outside.len() == 0;
+            assert prior.len() == 3 && prior[0] == 1 && prior[1] == 3 && prior[2] == 5;
+        },
+        None => {
+            assert expected != 0;
+            assert bounds.len() == 0 && prior.len() == 0 && outside.len() == 0;
+        },
+    }
+}
+
+#[test]
+fn a_saved_value_must_fit_the_declared_types() uses alloc {
+    let any = open();
+    let low = Axis { lo: 0, hi: 4, lower: false, upper: true };
+    let wide = [any,any];
+    let small = [any,closed(-128,127)];
+    check_types(&wide,&any,&wide[0..0],0);
+    check_types(&small,&any,&wide[0..0],saved::DOMAIN);
+    check_types(&wide,&low,&wide[0..0],saved::MEASUREMENT);
+    // Narrowing cannot repair an open saved box. If both checks fail,
+    // the bad measurement takes precedence.
+    check_types(&small,&any,&small,saved::DOMAIN);
+    check_types(&small,&low,&small,saved::MEASUREMENT);
 }
 
 #[test]
@@ -148,7 +191,8 @@ fn reject_pool(raw: &[u8], id: &[u8], axes: &[Axis], rows: &[BigInt]) uses alloc
     let mut ids: Vec<usize> = vec_new();
     let mut costs: Vec<BigInt> = vec_new();
     let output = closed(0,255);
-    match saved::pool_history(&raw,&id,&axes,&output,&rows,2,&mut ids,&mut costs) {
+    let mut issue = saved::Issue { reason: 0 };
+    match saved::pool_history(&raw,&id,&axes,&output,&rows,2,&mut ids,&mut costs,&mut issue) {
         Some(_) => { assert false; },
         None => {},
     }
@@ -177,10 +221,11 @@ fn pools_must_match_the_original_candidates_and_their_domain_description() uses 
     for mode in 0usize..2 {
         let mut ids: Vec<usize> = vec_new();
         let mut costs: Vec<BigInt> = vec_new();
+        let mut issue = saved::Issue { reason: 0 };
         let prepared = if mode == 0 {
-            saved::pool_history(&raw,&id,&axes,&output,&rows,2,&mut ids,&mut costs)
+            saved::pool_history(&raw,&id,&axes,&output,&rows,2,&mut ids,&mut costs,&mut issue)
         } else {
-            saved::pool_history(&seq,&seq_id,&axes[0..0],&output,&rows,2,&mut ids,&mut costs)
+            saved::pool_history(&seq,&seq_id,&axes[0..0],&output,&rows,2,&mut ids,&mut costs,&mut issue)
         };
         match prepared {
             Some(review) => {

@@ -1,0 +1,455 @@
+// `makotoc`: the compiler driver as a component tool, on a package
+// directory. The package is loaded exactly as `kamotsu` loads it. All of its
+// obligations are proved before anything is emitted or executed, except for
+// `obligations`, which only lists them.
+//
+// Interface
+//   MARK                 the argument of `kamotsu` that makes it this tool.
+//                        The program `makotoc` passes it on
+//   run()                the exit status for the arguments after it
+//
+// Exit status: 0 on success, 1 on a failed check, 2 on a usage error, 3 on
+// inconclusive infrastructure conditions. `run` exits like `kamotsu run`.
+use cert_text::List;
+use cert_text::copy;
+use cert_text::entry;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cert_value::text;
+use cmd_report::Reporter;
+use dr_load::Package;
+use dr_stage::Stages;
+use src_object::Object;
+
+pub const MARK: [u8; 9] = b"--makotoc";
+const MAKOTOC: [u8; 7] = b"Makotoc";
+const METAL: [u8; 15] = b"core-emit-metal";
+const FAILURE: i32 = 1;
+const USAGE: i32 = 2;
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+
+fn help() -> Vec<u8> uses alloc {
+    let mut out = copy(b"makotoc \xe2\x80\x94 the Makoto compiler driver (toolchain 0.1.0, stage S0)\n\nusage: makotoc [--classroom] [--message-format human|json] <command> [options] [<package dir>]\n\n");
+    put(&mut out,b"  --classroom       add short examples and drawings to common diagnostics\n\ncommands:\n");
+    put(&mut out,b"  check                 check the package and prove its obligations\n");
+    put(&mut out,b"  emit-core [--pretty]  prove the package and print Core\n");
+    put(&mut out,b"  emit-metal --release --item module::function [--library-json] [--unroll]\n");
+    put(&mut out,b"                        emit a Metal map kernel or --device-function\n");
+    put(&mut out,b"                        standalone maps accept --items-per-thread 1|2|4\n");
+    put(&mut out,b"                        --profile-generate emits JSON training variants\n");
+    put(&mut out,b"                        --schedule-arithmetic profiles independent iteration and call schedules\n");
+    put(&mut out,b"                        --mixed-rotations profiles rotation lowering by shift distance\n");
+    put(&mut out,b"                        --profile-use FILE recompiles with measured feedback\n");
+    put(&mut out,b"                        --record-sink ROWSxWORDS adds a fixed uint record writer to a device function\n");
+    put(&mut out,b"  emit-c [--release] [--library]  print proved C with a binary entry or the public library ABI\n");
+    put(&mut out,b"  emit-c --header       print a proved library\xe2\x80\x99s public C11 ABI declarations\n");
+    put(&mut out,b"  emit-c --library-json [--release]  print a JSON object with source and header from one proof replay\n");
+    put(&mut out,b"  emit-c --release --tune portable|arm64|metal  select instruction scheduling\n");
+    put(&mut out,b"  emit-c --release --library-json --kernels  include available ARM64 and Metal SHA-256 helpers\n");
+    put(&mut out,b"  obligations           list every obligation in goal order (Ukehi)\n");
+    put(&mut out,b"  run                   prove the package and execute it in the reference interpreter\n");
+    out
+}
+
+fn usage(message: &[u8]) -> i32 uses alloc,io {
+    let mut out = copy(b"error[K0001]: ");
+    put(&mut out,&message);
+    put(&mut out,b"\n\n");
+    let words = help();
+    put(&mut out,&words);
+    put(&mut out,b"\n");
+    eprint_bytes(&out);
+    USAGE
+}
+
+// ---- Arguments -------------------------------------------------------------
+
+struct Asked {
+    json: bool, classroom: bool,
+    // A usage problem, or the wish for the help text.
+    problem: Vec<u8>, helped: bool,
+    flags: List, places: List,
+    // The values of --record-sink, --profile-use, --item, --items-per-thread
+    // and --tune. Empty without the option.
+    sink: Vec<u8>, profile: Vec<u8>, item: Vec<u8>, factor: Vec<u8>, tune: Vec<u8>, sunk: bool
+}
+
+fn flagged(a: &Asked, name: &[u8]) -> bool uses alloc {
+    for i in 0usize..cert_text::entries(&a.flags) { let own = entry(&a.flags,i); if is(&own,&name) { return true; } }
+    false
+}
+
+fn is_value(word: &[u8]) -> bool { word.len() > 0 && word[0] != 45 }
+
+fn one_of(names: &[u8], word: &[u8]) -> bool uses alloc { match cert_text::word_index(&names,&word) { Some(_) => true, None => false, } }
+
+// Take the value of an option that can stand once.
+fn once(problem: &mut Vec<u8>, seen: bool, good: bool, name: &[u8], wrong: &[u8]) uses alloc {
+    if seen { let words = fill(b"specify {} only once",&name,b"",b""); put(&mut problem,&words); return; }
+    if !good { put(&mut problem,&wrong); }
+}
+
+// How many words the option at the front used.
+fn take(a: &mut Asked, arg: &[u8], value: &[u8]) -> usize uses alloc {
+    if is(&arg,b"--record-sink") {
+        once(&mut a.problem,a.sunk,value.len() == 0 || value[0] != 45,&arg,b"expected ROWSxWORDS after --record-sink");
+        a.sunk = true;
+        put(&mut a.sink,&value);
+        return 2;
+    }
+    if is(&arg,b"--profile-use") {
+        once(&mut a.problem,a.profile.len() > 0,is_value(&value),&arg,b"expected profile path after --profile-use");
+        put(&mut a.profile,&value);
+        return 2;
+    }
+    if is(&arg,b"--item") {
+        once(&mut a.problem,a.item.len() > 0,is_value(&value),&arg,b"expected module::function after --item");
+        put(&mut a.item,&value);
+        return 2;
+    }
+    if is(&arg,b"--items-per-thread") {
+        once(&mut a.problem,a.factor.len() > 0,one_of(b"1 2 4",&value),&arg,b"--items-per-thread takes 1, 2 or 4");
+        put(&mut a.factor,&value);
+        return 2;
+    }
+    if is(&arg,b"--tune") {
+        once(&mut a.problem,a.tune.len() > 0,one_of(b"portable arm64 metal",&value),&arg,b"--tune takes portable, arm64 or metal");
+        put(&mut a.tune,&value);
+        return 2;
+    }
+    if is(&arg,b"--classroom") {
+        if a.classroom { put(&mut a.problem,b"supply --classroom once"); }
+        a.classroom = true;
+        return 1;
+    }
+    if is(&arg,b"--message-format") {
+        a.json = is(&value,b"json");
+        if !a.json && !is(&value,b"human") { put(&mut a.problem,b"--message-format takes `human` or `json`"); }
+        return 2;
+    }
+    if one_of(b"-h --help help",&arg) { a.helped = true; return 1; }
+    if arg.len() > 1 && arg[0] == 45 && arg[1] == 45 { cert_text::push(&mut a.flags,&arg); return 1; }
+    cert_text::push(&mut a.places,&arg);
+    1
+}
+
+fn argument(i: usize, out: &mut Vec<u8>) -> bool uses alloc,env {
+    let mut words = [0u8;4096];
+    let n = os_arg(i,&mut words);
+    if n < 0 { return false; }
+    put(&mut out,&words[0..n as usize]);
+    true
+}
+
+fn arguments(a: &mut Asked) uses alloc,env {
+    let mut i = 2usize;
+    while a.problem.len() == 0 && !a.helped {
+        let mut arg: Vec<u8> = vec_new();
+        let there = argument(i,&mut arg);
+        if !there { return; }
+        let mut value: Vec<u8> = vec_new();
+        let more = argument(i+1,&mut value);
+        // --record-sink is the one option that takes an empty value.
+        if !more && is(&arg,b"--record-sink") { put(&mut value,b"-"); }
+        let used = take(&mut a,&arg,&value);
+        i += used;
+    }
+}
+
+fn allowed(command: &[u8], flag: &[u8]) -> bool uses alloc {
+    if is(&command,b"emit-core") { return is(&flag,b"--pretty"); }
+    if is(&command,b"emit-metal") { return one_of(b"--release --device-function --library-json --unroll --profile-generate --schedule-arithmetic --mixed-rotations",&flag); }
+    if is(&command,b"emit-c") { return one_of(b"--release --library --header --library-json --kernels",&flag); }
+    false
+}
+
+// What is wrong with the options of a command. Empty when nothing is.
+fn unfit(a: &Asked, command: &[u8]) -> Vec<u8> uses alloc {
+    if !one_of(b"emit-core emit-metal emit-c check obligations run",&command) { return fill(b"unknown command `{}`",&command,b"",b""); }
+    for i in 0usize..cert_text::entries(&a.flags) {
+        let flag = entry(&a.flags,i);
+        if !allowed(&command,&flag) { return fill(b"unknown option `{}` for `makotoc {}`",&flag,&command,b""); }
+    }
+    let metal = is(&command,b"emit-metal");
+    let release = flagged(&a,b"--release");
+    let pair = flagged(&a,b"--library-json");
+    if !metal && a.sunk { return copy(b"--record-sink applies to emit-metal only"); }
+    if !metal && a.profile.len() > 0 { return copy(b"--profile-use applies to emit-metal only"); }
+    if !metal && (a.item.len() > 0 || a.factor.len() > 0) { return copy(b"--item and --items-per-thread apply to emit-metal only"); }
+    if a.tune.len() > 0 && !(is(&command,b"emit-c") && release) { return copy(b"--tune requires emit-c --release"); }
+    if flagged(&a,b"--kernels") && !(pair && release) { return copy(b"--kernels requires emit-c --release --library-json"); }
+    if pair && (flagged(&a,b"--header") || flagged(&a,b"--library")) { return copy(b"--library-json selects both library outputs and takes no other output selector"); }
+    if metal { return unfit_metal(&a); }
+    vec_new()
+}
+
+// A positive number without a sign, or zero.
+fn count(word: &[u8]) -> usize {
+    if word.len() == 0 { return 0; }
+    let mut n = 0usize;
+    for i in 0usize..word.len() {
+        if word[i] < 48 || word[i] > 57 { return 0; }
+        // More than any shape can have.
+        n = n*10+(word[i]-48) as usize;
+        if n > 100000 { n = 100000; }
+    }
+    n
+}
+
+// ROWSxWORDS with at most 64 words. A number can have a plus sign.
+fn is_shape(word: &[u8]) -> bool {
+    let mut at = 0usize;
+    while at < word.len() && word[at] != 120 decreases word.len()-at { at += 1; }
+    if at == word.len() { return false; }
+    let from = if word[0] == 43 { 1usize } else { 0usize };
+    let mut second = at+1;
+    if second < word.len() && word[second] == 43 { second += 1; }
+    let rows = count(&word[from..at]);
+    let words = count(&word[second..word.len()]);
+    rows > 0 && words > 0 && rows*words <= 64
+}
+
+fn unfit_metal(a: &Asked) -> Vec<u8> uses alloc {
+    let device = flagged(&a,b"--device-function");
+    let generate = flagged(&a,b"--profile-generate");
+    let schedule = flagged(&a,b"--schedule-arithmetic");
+    let mixed = flagged(&a,b"--mixed-rotations");
+    let profiled = generate || a.profile.len() > 0;
+    if a.item.len() == 0 { return copy(b"emit-metal requires --item module::function"); }
+    if !flagged(&a,b"--release") { return copy(b"emit-metal requires --release"); }
+    if a.sunk && !device { return copy(b"--record-sink requires --device-function"); }
+    if a.sunk && !is_shape(&a.sink) { return copy(b"--record-sink expects positive ROWSxWORDS, at most 64 words total"); }
+    if device && a.factor.len() > 0 { return copy(b"--items-per-thread is for standalone maps only"); }
+    if schedule && mixed { return copy(b"choose --schedule-arithmetic or --mixed-rotations"); }
+    if (schedule || mixed) && !profiled { return copy(b"Metal policy selection requires --profile-generate or --profile-use"); }
+    if generate && a.profile.len() > 0 { return copy(b"choose --profile-generate or --profile-use"); }
+    if profiled && (flagged(&a,b"--unroll") || a.factor.len() > 0) { return copy(b"Metal profiling controls --unroll and --items-per-thread"); }
+    vec_new()
+}
+
+// ---- The commands ----------------------------------------------------------
+
+fn loaded(r: &mut Reporter, root: &[u8], command: &[u8], carried: &Object) -> Option<Package> uses alloc,env,fs,io,time {
+    let f = cmd_flags::flags();
+    let o = cmd_approval::operation(&command,cmd_inputs::ANY,false);
+    let mut unused = cmd_history::start(&root,false);
+    dr_load::load(&mut r,&root,&f,&o,false,&carried,&mut unused)
+}
+
+fn pretty(r: &mut Reporter, p: &Package) -> i32 uses alloc,io {
+    let core = match dr_build::image_of(&p.core) { Some(made) => made, None => { cmd_report::refuse(&mut r,b"K0101",b"the checked program cannot be read again"); return dr_stage::INFRASTRUCTURE; }, };
+    let words = val_print::print_program(&core);
+    print_bytes(&words);
+    0
+}
+
+fn core(r: &mut Reporter, p: &Package, a: &Asked) -> i32 uses alloc,io {
+    if flagged(&a,b"--pretty") { return pretty(&mut r,&p); }
+    print_bytes(&p.core);
+    print_bytes(b"\n");
+    0
+}
+
+// The option of the C program for each module of the [library] table. False
+// after a report.
+fn modules(r: &mut Reporter, p: &Package, c: &mut host::Command) -> bool uses alloc,io {
+    let list = cmd_graph::of_manifest(&p.t,p.node,b"library");
+    if list == NONE || cert_value::kind(&p.t.g.d,list) != cert_value::ARRAY {
+        cmd_report::refuse(&mut r,b"K0001",b"native library emission requires a [library] manifest");
+        return false;
+    }
+    let mut n = first(&p.t.g.d,list);
+    while n != NONE {
+        let name = text(&p.t.g.d,n);
+        host::arg(&mut c,b"--module");
+        host::arg(&mut c,&name);
+        n = next(&p.t.g.d,n);
+    }
+    true
+}
+
+// Print what a program wrote into the file `path`.
+fn printed(r: &mut Reporter, path: &[u8]) -> i32 uses alloc,env,fs,io {
+    let bytes = match std::file_snapshot::read(&path,4294967296) { Ok(data) => data, Err(e) => {
+        let why = host::message(e);
+        let words = fill(b"cannot read {}: {}",&path,&why,b"");
+        cmd_report::refuse(&mut r,b"K0002",&words);
+        return FAILURE;
+    }, };
+    print_bytes(&bytes);
+    0
+}
+
+fn emitted(r: &mut Reporter, p: &mut Package, s: &Stages, dir: &[u8], a: &Asked) -> i32 uses alloc,env,fs,io {
+    let release = flagged(&a,b"--release");
+    let pair = flagged(&a,b"--library-json");
+    let header = flagged(&a,b"--header");
+    let library = flagged(&a,b"--library");
+    if header && release { return usage(b"a C header has no execution mode"); }
+    let made = src_object::below(&dir,b"emitted");
+    if !pair && !header && !library {
+        let code = dr_build::emitted_for(&mut r,&mut p,&s,&dir,&made,release,&a.tune);
+        if code != 0 { return code; }
+        if release { cmd_report::status(&r,&MAKOTOC,b"C generated by the trusted back end (release mode, stage S0)"); }
+        else { cmd_report::status(&r,&MAKOTOC,b"C generated by the trusted back end (checked mode, stage S0)"); }
+        return printed(&mut r,&made);
+    }
+    let input = src_object::below(&dir,b"core.json");
+    let mut c = dr_stage::command(&s,&dr_build::EMITTER);
+    host::arg(&mut c,&input);
+    if pair { host::arg(&mut c,b"--library-json"); }
+    else if header { host::arg(&mut c,b"--header"); }
+    else { host::arg(&mut c,b"--library"); }
+    if flagged(&a,b"--kernels") { host::arg(&mut c,b"--kernels"); }
+    if release { host::arg(&mut c,b"--release"); }
+    if a.tune.len() > 0 { host::arg(&mut c,b"--tune"); host::arg(&mut c,&a.tune); }
+    if !modules(&mut r,&p,&mut c) { return FAILURE; }
+    let code = dr_build::translated(&mut r,&p,&s,&c,&dir,&made);
+    if code != 0 { return code; }
+    if pair { cmd_report::status(&r,&MAKOTOC,b"C implementation and public C11 header generated from the proved library"); }
+    else if header { cmd_report::status(&r,&MAKOTOC,b"public C11 header generated from the proved library"); }
+    else if release { cmd_report::status(&r,&MAKOTOC,b"C generated by the trusted back end (release mode, stage S0)"); }
+    else { cmd_report::status(&r,&MAKOTOC,b"C generated by the trusted back end (checked mode, stage S0)"); }
+    printed(&mut r,&made)
+}
+
+fn metal(r: &mut Reporter, s: &Stages, dir: &[u8], a: &Asked) -> i32 uses alloc,env,fs,io {
+    let input = src_object::below(&dir,b"core.json");
+    let mut c = dr_stage::command(&s,&METAL);
+    host::arg(&mut c,&input);
+    host::arg(&mut c,&a.item);
+    for i in 0usize..cert_text::entries(&a.flags) { let flag = entry(&a.flags,i); if !is(&flag,b"--release") { host::arg(&mut c,&flag); } }
+    if a.factor.len() > 0 { host::arg(&mut c,b"--items-per-thread"); host::arg(&mut c,&a.factor); }
+    if a.profile.len() > 0 { host::arg(&mut c,b"--profile-use"); host::arg(&mut c,&a.profile); }
+    if a.sunk { host::arg(&mut c,b"--record-sink"); host::arg(&mut c,&a.sink); }
+    host::arg(&mut c,b"--message-format");
+    if a.json { host::arg(&mut c,b"json"); } else { host::arg(&mut c,b"human"); }
+    dr_stage::pass(&mut r,&s,&c,&METAL)
+}
+
+// The class in the identity of an obligation, ITEM#sN.CLASS.K or
+// ITEM#CLASS.K.
+fn class(id: &[u8]) -> Vec<u8> uses alloc {
+    let mut hi = id.len();
+    while hi > 0 && id[hi-1] != 46 decreases hi { hi -= 1; }
+    if hi == 0 { return vec_new(); }
+    let end = hi-1;
+    let mut lo = end;
+    while lo > 0 && id[lo-1] != 46 && id[lo-1] != 35 decreases lo { lo -= 1; }
+    copy(&id[lo..end])
+}
+
+fn told(r: &Reporter, g: &cert_value::Doc, row: usize, number: usize) uses alloc,io {
+    let id = text(&g,find(&g,row,b"id"));
+    let goal = text(&g,find(&g,row,b"goal"));
+    let which = class(&id);
+    let somewhere = cert_value::kind(&g,find(&g,row,b"place")) != cert_value::NULL;
+    let mut place: Vec<u8> = vec_new();
+    if somewhere { let words = text(&g,find(&g,row,b"span")); put(&mut place,&words); }
+    if !r.json {
+        if !somewhere { put(&mut place,b"<generated>"); }
+        let mut out = copy(b"G");
+        cert_text::number(&mut out,number as u64);
+        let words = fill(b" {} {} {} ",&id,&which,&place);
+        put(&mut out,&words);
+        put(&mut out,&goal);
+        put(&mut out,b"\n");
+        print_bytes(&out);
+        return;
+    }
+    let claim = text(&g,find(&g,row,b"description"));
+    let mut d = cert_value::new();
+    let t = cert_value::table(&mut d);
+    cert_value::put_integer(&mut d,t,b"number",number as i64);
+    cert_value::put_text(&mut d,t,b"id",&id);
+    cert_value::put_text(&mut d,t,b"class",&which);
+    if somewhere { cert_value::put_text(&mut d,t,b"span",&place); }
+    else { let none = cert_value::null(&mut d); cert_value::member(&mut d,t,b"span",none); }
+    cert_value::put_text(&mut d,t,b"goal",&goal);
+    cert_value::put_text(&mut d,t,b"claim",&claim);
+    let on = cert_value::put_array(&mut d,t,b"depends_on");
+    let mut n = first(&g,find(&g,row,b"depends_on"));
+    while n != NONE { let name = text(&g,n); cert_value::push_text(&mut d,on,&name); n = next(&g,n); }
+    cmd_report::record(&r,b"obligation",&mut d,t);
+}
+
+fn listed(r: &mut Reporter, p: &Package, s: &Stages, dir: &[u8]) -> i32 uses alloc,env,fs,io {
+    let code = dr_prove::answer(&mut r,&p,&s,&dir,b"",b"--goals",b"goals",false,false);
+    if code != 0 { return code; }
+    let mut g = cert_value::new();
+    let goals = dr_prove::read(&mut r,&dir,b"goals/goals.json",&mut g);
+    if goals == NONE { return dr_stage::INFRASTRUCTURE; }
+    let list = find(&g,goals,b"obligations");
+    let definitions = text(&g,find(&g,goals,b"definitions"));
+    let mut words = copy(b"generated ");
+    cert_text::number(&mut words,cert_value::size(&g,list) as u64);
+    let more = fill(b" obligations (definitions {}); ledger: ",&definitions,b"",b"");
+    put(&mut words,&more);
+    cert_text::number(&mut words,cert_value::size(&g,find(&g,goals,b"ledger")) as u64);
+    put(&mut words,b" entries");
+    // The status of a listing for people comes first.
+    if !r.json { cmd_report::status(&r,b"Ukehi",&words); }
+    let mut n = first(&g,list);
+    let mut number = 1usize;
+    while n != NONE { told(&r,&g,n,number); number += 1; n = next(&g,n); }
+    if r.json { cmd_report::status(&r,b"Ukehi",&words); }
+    0
+}
+
+fn answered(r: &mut Reporter, p: &mut Package, s: &Stages, dir: &[u8], root: &[u8], command: &[u8], a: &Asked) -> i32 uses alloc,env,fs,io {
+    if is(&command,b"obligations") { return listed(&mut r,&p,&s,&dir); }
+    let code = dr_prove::compile(&mut r,&p,&s,&dir,&root);
+    if code != 0 { return code; }
+    if is(&command,b"emit-core") { return core(&mut r,&p,&a); }
+    if is(&command,b"emit-metal") { return metal(&mut r,&s,&dir,&a); }
+    emitted(&mut r,&mut p,&s,&dir,&a)
+}
+
+fn done(r: &mut Reporter, root: &[u8], command: &[u8], a: &Asked) -> i32 uses alloc,env,fs,io,time {
+    let mut problem: Vec<u8> = vec_new();
+    let carried = rc_archive::load(&mut problem);
+    if problem.len() > 0 { cmd_report::refuse(&mut r,b"K0002",&problem); return FAILURE; }
+    if is(&command,b"check") { let f = cmd_flags::flags(); return dr_build::check(&mut r,&root,&f,&carried); }
+    if is(&command,b"run") { let f = cmd_flags::flags(); return dr_run::run(&mut r,&root,&f,&carried); }
+    let s = dr_stage::stages(&carried);
+    let mut p = match loaded(&mut r,&root,&command,&carried) { Some(made) => made, None => { return FAILURE; }, };
+    let dir = dr_prove::prepare(&mut r,&p,&root,b"proof");
+    if dir.len() == 0 { return FAILURE; }
+    let code = answered(&mut r,&mut p,&s,&dir,&root,&command,&a);
+    dr_stage::remove(&dir);
+    code
+}
+
+// The directory without links, or as it was given if that fails.
+fn canonical(path: &[u8]) -> Vec<u8> uses alloc,fs {
+    let whole = match host::canonical(&path) { Ok(found) => found, Err(_) => { return copy(&path); }, };
+    whole
+}
+
+pub fn run() -> i32 uses alloc,env,fs,io,time {
+    let flags = cert_text::list();
+    let places = cert_text::list();
+    let mut a = Asked { json: false, classroom: false, problem: vec_new(), helped: false, flags: flags, places: places,
+        sink: vec_new(), profile: vec_new(), item: vec_new(), factor: vec_new(), tune: vec_new(), sunk: false };
+    arguments(&mut a);
+    if a.problem.len() > 0 { return usage(&a.problem); }
+    if a.helped { let words = help(); print_bytes(&words); return 0; }
+    let count = cert_text::entries(&a.places);
+    if count == 0 { return usage(b"no command given"); }
+    if count > 2 { return usage(b"at most one package directory"); }
+    let command = entry(&a.places,0);
+    let why = unfit(&a,&command);
+    if why.len() > 0 { return usage(&why); }
+    let mut path = copy(b".");
+    if count == 2 { let given = entry(&a.places,1); cert_text::reset(&mut path,&given); }
+    let whole = canonical(&path);
+    let mut r = cmd_report::reporter(a.json,a.classroom);
+    // The standard output of these is a program's or one document.
+    r.json_on_errors = is(&command,b"run") || is(&command,b"emit-metal") || flagged(&a,b"--library-json");
+    done(&mut r,&whole,&command,&a)
+}

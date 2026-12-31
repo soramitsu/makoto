@@ -1,11 +1,12 @@
 # The case of sixteen intersecting triples
 
-**Unreviewed hand draft. No new bound is claimed.** This investigates
+**Hand draft for review. No new bound is claimed.** This investigates
 the next case after [the matching argument at fifteen](MATCH-FIFTEEN.md).
 The two large deletion cases below use direct matchings. Individual
 exposability in a matching missing two vertices gives no guarantee of
 joint exposability. The argument and inherited hypotheses still need
-independent checking. There is no Makoto replay of this case here.
+independent checking. A [Makoto check](deletions16/README.md) covers the two
+large deletion cases. The other steps are by hand.
 
 ## Hypotheses and counts
 
@@ -383,5 +384,6 @@ usable. This would leave no possible required edge in S. The draft
 depends on the earlier cut reductions and matching argument. Review
 should check the isolated-full case, the two-root matching lemma,
 the arithmetic of (1), and the simultaneous matching construction
-at k = 6. No increase to a lower bound or prize result is recorded
+at k = 6. Two matching implementations agree on the relaxed cuts
+in the [table](deletions16/expected.txt). No increase to a lower bound or prize result is recorded
 here.

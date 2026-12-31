@@ -1,0 +1,217 @@
+// The pinned sources that a release ships beside its certificate: the second
+// half of `a_staged_generation_requires_ordinary_entries_and_the_bound_sidecar`
+// in crates/kamotsu/src/release.rs, and what the same check refuses. The
+// words for changed bundles are those of kamotsu in
+// toolchain/commands/tests/bundle.txt.
+use cert_expect::contains;
+use cert_expect::text;
+use cert_expect::that;
+use cert_text::copy;
+use cert_text::fill;
+use cert_value::Doc;
+use cert_value::NONE;
+
+fn main() {}
+
+fn at(dir: &[u8], name: &[u8]) -> Vec<u8> uses alloc { fill(b"{}/{}",&dir,&name,b"") }
+
+fn canonical(path: &[u8]) -> Vec<u8> uses alloc,fs {
+    let whole = match host::canonical(&path) { Ok(p) => p, Err(_) => { that(false); return vec_new(); }, };
+    whole
+}
+
+fn directory(path: &[u8]) uses fs { that(host::create_directories(&path) == 0); }
+
+fn write(path: &[u8], bytes: &[u8]) uses alloc,fs {
+    if host::present(&path) { that(host::remove_tree(&path,9) == 0); }
+    that(host::write_new(&path,&bytes,0o666) == 0);
+}
+
+const LEAF: [u8; 119] = b"[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[toolchain]\nmakoto = \"0.1.0\"\n\n[library]\nmodules = [\"leaf\"]\n";
+const ROOT: [u8; 130] = b"[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[toolchain]\nmakoto = \"0.1.0\"\n\n[dependencies]\nleaf = { path = \"../leaf\" }\n";
+const LOCK: [u8; 308] = b"format = 1\nroot = \"p\"\n\n[packages.leaf]\nurl = \"https://github.com/example/leaf\"\nrevision = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nsha256 = \"{}\"\n\n[packages.p]\nurl = \"https://github.com/example/p\"\nrevision = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\nsha256 = \"{}\"\n\n[edges.leaf]\n\n[edges.p]\nleaf = \"../leaf\"\n";
+const ZERO: [u8; 71] = b"sha256:0000000000000000000000000000000000000000000000000000000000000000";
+
+// Store a package of two files and return the digest that pins it.
+fn stored(store: &[u8], manifest: &[u8], path: &[u8], source: &[u8]) -> Vec<u8> uses alloc,env,fs,io {
+    let mut o = src_object::empty();
+    src_object::add(&mut o,b"Kamotsu.toml",&manifest,false);
+    src_object::add(&mut o,&path,&source,false);
+    let hash = match src_object::digest(&o) { Some(h) => h, None => { that(false); return vec_new(); }, };
+    let name = copy(&hash);
+    let place = at(&store,&name);
+    let mut problem: Vec<u8> = vec_new();
+    let done = src_object::write_to(&o,&place,&mut problem);
+    text(&problem,b"");
+    that(done);
+    name
+}
+
+struct Pinned { target: Vec<u8>, store: Vec<u8>, d: Doc, lock: usize, digest: Vec<u8>, leaf: Vec<u8> }
+
+fn project(name: &[u8]) -> Pinned uses alloc,env,fs,io {
+    let own = fill(b"sidecar-{}",&name,b"",b"");
+    if host::present(&own) { that(host::remove_tree(&own,20) == 0); }
+    let below = at(&own,b"objects");
+    directory(&below);
+    let target = canonical(&own);
+    let store = at(&target,b"objects");
+    let leaf = stored(&store,&LEAF,b"src/leaf.mkt",b"pub fn value() -> u8 { 12 }\n");
+    let root = stored(&store,&ROOT,b"src/main.mkt",b"fn main() {}\n");
+    let source = fill(&LOCK,&leaf,&root,b"");
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let lock = src_lock::parse(&source,&mut d,&mut problem);
+    text(&problem,b"");
+    that(lock != NONE);
+    let digest = src_lock::digest(&d,lock);
+    Pinned { target: target, store: store, d: d, lock: lock, digest: digest, leaf: leaf }
+}
+
+// A staged generation with these sources.
+fn staged(p: &Pinned) -> Vec<u8> uses alloc,env,fs,io,time {
+    let out = at(&p.target,b"kamotsu/staging/s/out");
+    if host::present(&out) { that(host::remove_tree(&out,20) == 0); }
+    let evidence = at(&out,b"p.evidence");
+    directory(&evidence);
+    let program = at(&out,b"p");
+    write(&program,b"\x01");
+    let certificate = at(&out,b"p.ofuda");
+    write(&certificate,b"\x02");
+    let sources = at(&out,b"p.sources");
+    let mut problem: Vec<u8> = vec_new();
+    cmd_bundle::write(&p.d,p.lock,&p.store,&sources,&mut problem);
+    text(&problem,b"");
+    out
+}
+
+// The lock that a certificate of this format binds.
+fn bound(format: i64, digest: &[u8]) -> Vec<u8> uses alloc,io {
+    let mut m = cert_value::new();
+    let root = cert_sample::ofuda(&mut m);
+    if format != 1 {
+        let line = fill(b"set sources.lock \"{}\"",&digest,b"",b"");
+        cert_sample::edit(&mut m,root,&line);
+        if format == 2 { cert_sample::edit(&mut m,root,b"set ofuda 2"); } else { cert_sample::edit(&mut m,root,b"set ofuda 3"); }
+    }
+    let mut list = diag::diagnostics();
+    that(cert_ofuda::check(&m,root,&mut list));
+    rel_release::pinned(&m,root)
+}
+
+// The steps of the driver after the staging, with a certificate that binds
+// `digest`. The words of the refusal.
+fn attempt(p: &Pinned, out: &[u8], digest: &[u8]) -> Vec<u8> uses alloc,env,fs,io,time {
+    let mut problem: Vec<u8> = vec_new();
+    let from = rel_publish::stage(&out,&mut problem);
+    let mut s = rel_publish::session(&p.target,&from);
+    let begun = rel_publish::begin(&mut s,&from,&mut problem);
+    text(&problem,b"");
+    that(begun);
+    let lock = bound(2,&digest);
+    text(&lock,&digest);
+    let dest = at(&out,b"p.sources");
+    let sound = cmd_bundle::check(&dest,&lock,&mut problem);
+    that(sound == (problem.len() == 0));
+    if sound {
+        let mut r = rel_publish::refusal_record();
+        let done = rel_publish::install(&s,&digest[7..71],&mut r);
+        let words = rel_publish::refusal(&r);
+        text(&words,b"");
+        that(done);
+    } else {
+        // Nothing is published, and the words are those of the check.
+        let mut v = rel_release::release(false,false);
+        let k = cert_value::new();
+        let core = rel_core::empty();
+        that(!rel_release::publish(&mut v,&k,NONE,b"",&p.target,&problem,b"",&core));
+        contains(&v.log.err,b"error[K0306]: ");
+        contains(&v.log.err,&problem);
+    }
+    rel_publish::finish(&mut s);
+    problem
+}
+
+fn refused(p: &Pinned, out: &[u8], digest: &[u8], wanted: &[u8]) uses alloc,env,fs,io,time {
+    let problem = attempt(&p,&out,&digest);
+    contains(&problem,&wanted);
+    let link = at(&p.target,b"release");
+    that(!host::present(&link));
+    let own = fill(b"{}/releases/{}",&p.target,&digest[7..71],b"");
+    that(!host::present(&own));
+}
+
+#[test]
+fn only_the_certificate_of_a_pinned_root_binds_a_sidecar() uses alloc,io {
+    let none = bound(1,&ZERO);
+    text(&none,b"");
+    let lock = bound(2,&ZERO);
+    text(&lock,&ZERO);
+    let other = bound(3,&ZERO);
+    text(&other,b"");
+}
+
+#[test]
+fn a_sound_sidecar_is_published_with_the_release() uses alloc,env,fs,io,time {
+    let p = project(b"sound");
+    let out = staged(&p);
+    let problem = attempt(&p,&out,&p.digest);
+    text(&problem,b"");
+    let shipped = fill(b"{}/release/p.sources/objects/{}/src/leaf.mkt",&p.target,&p.leaf,b"");
+    that(host::present(&shipped));
+}
+
+#[test]
+fn a_staged_generation_requires_the_bound_sidecar() uses alloc,env,fs,io,time {
+    let p = project(b"bound");
+    let mut out = staged(&p);
+    let dest = at(&out,b"p.sources");
+    that(host::remove_tree(&dest,20) == 0);
+    let absent = fill(b"cannot inspect {}: ",&dest,b"",b"");
+    refused(&p,&out,&p.digest,&absent);
+    // The certificate binds other sources.
+    let again = staged(&p);
+    cert_text::reset(&mut out,&again);
+    let another = fill(b"source lock mismatch: expected {}, found {}",&ZERO,&p.digest,b"");
+    refused(&p,&out,&ZERO,&another);
+}
+
+#[test]
+fn a_changed_sidecar_is_never_published() uses alloc,env,fs,io,time {
+    let p = project(b"changed");
+    let out = at(&p.target,b"kamotsu/staging/s/out");
+    let dest = at(&out,b"p.sources");
+    let objects = at(&dest,b"objects");
+    let leaf = at(&objects,&p.leaf);
+    let lock = at(&dest,b"Kamotsu.sources.lock");
+    let clean = src_lock::bytes(&p.d,p.lock);
+
+    // One byte of a tracked file.
+    let _one = staged(&p);
+    let source = at(&leaf,b"src/leaf.mkt");
+    write(&source,b"pub fn value() -> u8 { 13 }\n");
+    refused(&p,&out,&p.digest,b"tracked-file SHA-256 mismatch for leaf at aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: expected ");
+    // An object that the lock does not name, and one that it does.
+    let _two = staged(&p);
+    let more = at(&objects,b"0000000000000000000000000000000000000000000000000000000000000001");
+    directory(&more);
+    let extra = fill(b"unexpected source object {}",&more,b"",b"");
+    refused(&p,&out,&p.digest,&extra);
+    let _three = staged(&p);
+    that(host::remove_tree(&leaf,20) == 0);
+    let missing = fill(b"missing bundled source object {}",&p.leaf,b"",b"");
+    refused(&p,&out,&p.digest,&missing);
+    // The lock in another spelling.
+    let _four = staged(&p);
+    let mut spelled = copy(&clean);
+    cert_text::put(&mut spelled,b"# text\n");
+    write(&lock,&spelled);
+    refused(&p,&out,&p.digest,b"Kamotsu.sources.lock is not canonical");
+    // Other edges than the manifests declare, also when the certificate binds
+    // this very lock.
+    let _five = staged(&p);
+    let edited = cert_expect::replaced(&clean,b"leaf = \"../leaf\"",b"leaf = \"../p\"");
+    write(&lock,&edited);
+    let digest = cert_digest::of(b"source",&edited);
+    refused(&p,&out,&digest,b"Kamotsu.sources.lock edges for `p` differ from its pinned Kamotsu.toml");
+}

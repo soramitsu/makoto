@@ -28,7 +28,7 @@ jobs=''
 if [ -z "${LEARN_PARTS:-}" ]; then
     LEARN_PARTS=$tmp/parts
     mkdir "$LEARN_PARTS"
-    for name in link "$family-learn-input" exam-input; do
+    for name in learn-publish link "$family-learn-input" exam-input; do
         sh "$here/build.sh" "$MAKOTO_TOOLS/makoto-seed" "$LEARN_PARTS/$name" "$name" & jobs="$jobs $!"
     done
     finish

@@ -1,0 +1,458 @@
+// Core nodes of one generated function. New nodes are appended to the image
+// of the program under test, and nothing that is already there changes until
+// every case has been built, because the interpreter reads the same image.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::set;
+use image::tag;
+use core_types::append;
+use core_types::put;
+use core_types::put_number;
+use val_diag::Check;
+use core_ids::CALLEE_FN;
+use core_ids::CONSTVAL_BYTES;
+use core_ids::CONSTVAL_INT;
+use core_ids::EFFECT_IO;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_EFFECTS;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_PUBLIC;
+use core_ids::FUNC_RET;
+use core_ids::FUNC_SIZE;
+use core_ids::FUNC_SPAN;
+use core_ids::INTRINSIC_HEAP;
+use core_ids::INTRINSIC_PRINTBIGINT;
+use core_ids::INTRINSIC_PRINTBIGUINT;
+use core_ids::INTRINSIC_PRINTSTR;
+use core_ids::LOCALORIGIN_SOURCE;
+use core_ids::LOCALORIGIN_TEMP;
+use core_ids::ARG_VALUE;
+use core_ids::OPERAND_CONST;
+use core_ids::OPERAND_COPY;
+use core_ids::OPERAND_MOVE;
+use core_ids::PLACE_LOCAL;
+use core_ids::PLACE_PROJ;
+use core_ids::PROGRAM_FNS;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_CAST;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_UNREACHABLE;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::STMTWHILE_BODY;
+use core_ids::STMTWHILE_HEAD;
+use core_ids::STMT_KIND;
+use core_ids::STMT_SITE;
+use core_ids::SWITCHARM_BODY;
+use core_ids::TY_UNIT;
+
+pub struct Gen {
+    pub kinds: Check,
+    // Every function of the program, then the records that cases have added.
+    // The position is the function's number while cases are being built.
+    pub fns: Vec<u64>,
+    // The numbers of the heap and big integer records among them.
+    known: Vec<u64>,
+    // The lengths of both without the records of this case. Those stay only
+    // once the whole case can run, since a record that is never called makes
+    // the program ill-formed (E0925).
+    kept: usize,
+    kept_known: usize,
+    // The locals of this case and their types.
+    locals: Vec<u64>,
+    pub types: Vec<u64>,
+    pub effects: u64,
+    // Whether the interpreter ran the case, and its result and final
+    // referents when it returned, as pairs of words. They bound the shape of
+    // the recursive owners that the harness visits. Tags, lengths and bytes
+    // always come from the compiled program.
+    pub observed: bool,
+    pub outputs: Vec<u64>,
+    // Whether a handle number can belong to the host. The Windows runtime
+    // has no reserved ones.
+    pub posix: bool,
+    // Why the case cannot run natively.
+    pub problem: Vec<u8>,
+    // The span of everything that is generated.
+    span: u64,
+}
+
+pub const DUMMY_FILE: u64 = 4294967295;
+
+pub fn gen(p: &mut Image, posix: bool) -> Gen uses alloc {
+    let row = [DUMMY_FILE,0u64,0u64];
+    let span = node(&mut p,&row);
+    let mut g = Gen { kinds: val_types::start(&p), fns: vec_new(), known: vec_new(), kept: 0, kept_known: 0, locals: vec_new(),
+        types: vec_new(), effects: 0, observed: false, outputs: vec_new(), posix: posix, problem: vec_new(), span: span };
+    let fns = get(&p,p.root,PROGRAM_FNS);
+    for i in 0usize..len(&p,fns) {
+        let f = item(&p,fns,i);
+        append(&mut g.fns,f);
+        if has_record(&p,f) { append(&mut g.known,i as u64); }
+    }
+    keep(&mut g);
+    g
+}
+
+fn has_record(p: &Image, f: u64) -> bool {
+    let op = get(&p,f,FUNC_INTRINSIC);
+    if op == 0 { return false; }
+    let k = tag(&p,op-1);
+    k == INTRINSIC_HEAP || k == INTRINSIC_PRINTBIGINT || k == INTRINSIC_PRINTBIGUINT
+}
+
+// Start a case.
+pub fn begin(g: &mut Gen) uses alloc {
+    int_heap::drain(&mut g.locals);
+    int_heap::drain(&mut g.types);
+    int_heap::drain(&mut g.outputs);
+    g.effects = core_types::effect_bit(EFFECT_IO);
+    g.observed = false;
+    let before = mem_replace(&mut g.problem,vec_new());
+}
+
+pub fn keep(g: &mut Gen) {
+    g.kept = g.fns.len();
+    g.kept_known = g.known.len();
+}
+
+// Give a case up, with the records that only it would have called.
+pub fn abandon(g: &mut Gen) {
+    let kept = g.kept;
+    let known = g.kept_known;
+    th_text::shorten(&mut g.fns,kept);
+    th_text::shorten(&mut g.known,known);
+}
+
+// Refuse the case. The first reason counts.
+pub fn refuse(g: &mut Gen, why: &[u8]) -> Option<u64> uses alloc {
+    if g.problem.len() == 0 { put(&mut g.problem,&why); }
+    None
+}
+
+// Refuse it because of a type, named after `why`.
+pub fn refuse_type(g: &mut Gen, p: &Image, why: &[u8], ty: u64) -> Option<u64> uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text,&why);
+    core_types::display(&p,ty,&mut text);
+    refuse(&mut g,&text)
+}
+
+// ---- Nodes ---------------------------------------------------------------------
+
+pub fn node(p: &mut Image, fields: &[u64]) -> u64 uses alloc {
+    match image::node(&mut p,&fields) { Some(at) => at, None => { assert false; 0 }, }
+}
+
+pub fn list(p: &mut Image, items: &[u64]) -> u64 uses alloc {
+    match image::list(&mut p,&items) { Some(at) => at, None => { assert false; 0 }, }
+}
+
+pub fn name_of(p: &mut Image, text: &[u8]) -> u64 uses alloc {
+    match image::intern(&mut p,&text) { Some(id) => id, None => { assert false; 0 }, }
+}
+
+pub fn pair(p: &mut Image, a: u64, b: u64) -> u64 uses alloc {
+    let row = [a,b];
+    node(&mut p,&row)
+}
+
+pub fn copied(p: &mut Image, l: u64) -> u64 uses alloc { pair(&mut p,OPERAND_COPY,l) }
+pub fn moved(p: &mut Image, l: u64) -> u64 uses alloc { pair(&mut p,OPERAND_MOVE,l) }
+
+pub fn constant(p: &mut Image, kind: u64, value: u64) -> u64 uses alloc {
+    let c = pair(&mut p,kind,value);
+    pair(&mut p,OPERAND_CONST,c)
+}
+
+// An integer constant from its decimal digits.
+pub fn literal(p: &mut Image, digits: &[u8], ty: u64) -> u64 uses alloc {
+    let text = name_of(&mut p,&digits);
+    let c = pair(&mut p,ty,text);
+    constant(&mut p,CONSTVAL_INT,c)
+}
+
+pub fn integer(p: &mut Image, n: u64, ty: u64) -> u64 uses alloc {
+    let mut digits: Vec<u8> = vec_new();
+    put_number(n,&mut digits);
+    literal(&mut p,&digits,ty)
+}
+
+// A name given by a word and a number.
+pub fn numbered(p: &mut Image, word: &[u8], n: u64) -> u64 uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text,&word);
+    put_number(n,&mut text);
+    name_of(&mut p,&text)
+}
+
+pub fn binary(p: &mut Image, op: u64, lhs: u64, rhs: u64) -> u64 uses alloc {
+    let row = [lhs,op,rhs];
+    let r = node(&mut p,&row);
+    pair(&mut p,RVALUE_BINARY,r)
+}
+
+pub fn cast(p: &mut Image, l: u64, to: u64) -> u64 uses alloc {
+    let x = copied(&mut p,l);
+    let row = [x,to,0u64];
+    let r = node(&mut p,&row);
+    pair(&mut p,RVALUE_CAST,r)
+}
+
+pub fn place(p: &mut Image, l: u64) -> u64 uses alloc { pair(&mut p,l,0) }
+
+// The place one step inside another.
+pub fn inside(p: &mut Image, at: u64, step: u64, value: u64) -> u64 uses alloc {
+    let mut steps: Vec<u64> = vec_new();
+    let before = get(&p,at,PLACE_PROJ);
+    for i in 0usize..len(&p,before) { append(&mut steps,item(&p,before,i)); }
+    let last = pair(&mut p,step,value);
+    append(&mut steps,last);
+    let all = list(&mut p,&steps);
+    let l = get(&p,at,PLACE_LOCAL);
+    pair(&mut p,l,all)
+}
+
+// ---- Locals and statements -------------------------------------------------------
+
+// Temporaries are immutable in Core, so mutable storage has a source name.
+pub fn local(g: &mut Gen, p: &mut Image, ty: u64, mutable: bool) -> u64 uses alloc {
+    let n = g.locals.len() as u64;
+    let mut origin = 0u64;
+    if mutable {
+        let name = numbered(&mut p,b"harness_arg",n);
+        let source = pair(&mut p,name,0);
+        origin = pair(&mut p,LOCALORIGIN_SOURCE,source);
+    } else { origin = pair(&mut p,LOCALORIGIN_TEMP,n); }
+    let row = [0u64,if mutable { 1u64 } else { 0u64 },origin,g.span,ty];
+    let decl = node(&mut p,&row);
+    append(&mut g.locals,decl);
+    append(&mut g.types,ty);
+    n
+}
+
+pub fn push(g: &Gen, p: &mut Image, out: &mut Vec<u64>, kind: u64, value: u64) uses alloc {
+    let k = pair(&mut p,kind,value);
+    let row = [k,0u64,g.span];
+    let s = node(&mut p,&row);
+    append(&mut out,s);
+}
+
+pub fn bind(g: &Gen, p: &mut Image, out: &mut Vec<u64>, l: u64, rv: u64) uses alloc {
+    let row = pair(&mut p,l,rv);
+    push(&g,&mut p,&mut out,STMTKIND_LET,row);
+}
+
+// A fresh local of type `ty` that holds a value.
+pub fn fresh(g: &mut Gen, p: &mut Image, out: &mut Vec<u64>, ty: u64, rv: u64) -> u64 uses alloc {
+    let l = local(&mut g,&mut p,ty,false);
+    bind(&g,&mut p,&mut out,l,rv);
+    l
+}
+
+pub fn dead_end(g: &Gen, p: &mut Image, out: &mut Vec<u64>) uses alloc { push(&g,&mut p,&mut out,STMTKIND_UNREACHABLE,0); }
+
+pub fn branch(g: &Gen, p: &mut Image, out: &mut Vec<u64>, cond: u64, yes: &[u64], no: &[u64]) uses alloc {
+    let c = copied(&mut p,cond);
+    let a = list(&mut p,&no);
+    let b = list(&mut p,&yes);
+    let row = [c,a,b];
+    let s = node(&mut p,&row);
+    push(&g,&mut p,&mut out,STMTKIND_IF,s);
+}
+
+// One arm of a switch. `value` is the content of the pattern, if any.
+pub fn arm(p: &mut Image, arms: &mut Vec<u64>, pattern: u64, value: u64, body: &[u64]) uses alloc {
+    let block = list(&mut p,&body);
+    let shape = pair(&mut p,pattern,value);
+    let a = pair(&mut p,block,shape);
+    append(&mut arms,a);
+}
+
+pub fn choose(g: &Gen, p: &mut Image, out: &mut Vec<u64>, scrutinee: u64, arms: &[u64]) uses alloc {
+    let all = list(&mut p,&arms);
+    let s = pair(&mut p,all,scrutinee);
+    push(&g,&mut p,&mut out,STMTKIND_SWITCH,s);
+}
+
+// `dst` is the local plus one, zero for none.
+pub fn call(g: &Gen, p: &mut Image, out: &mut Vec<u64>, dst: u64, f: u64, args: &[u64], ghosts: &[u64]) uses alloc {
+    let a = list(&mut p,&args);
+    let to = pair(&mut p,CALLEE_FN,f);
+    let more = list(&mut p,&ghosts);
+    let row = [a,to,dst,more];
+    let s = node(&mut p,&row);
+    push(&g,&mut p,&mut out,STMTKIND_CALL,s);
+}
+
+pub fn print(g: &Gen, p: &mut Image, out: &mut Vec<u64>, f: u64, operand: u64) uses alloc {
+    let value = pair(&mut p,ARG_VALUE,operand);
+    let args = [value];
+    let none: Vec<u64> = vec_new();
+    call(&g,&mut p,&mut out,0,f,&args,&none);
+}
+
+pub fn text(g: &Gen, p: &mut Image, out: &mut Vec<u64>, bytes: &[u8]) uses alloc {
+    let mut row: Vec<u64> = vec_new();
+    for i in 0usize..bytes.len() { append(&mut row,bytes[i] as u64); }
+    let all = list(&mut p,&row);
+    let c = constant(&mut p,CONSTVAL_BYTES,all);
+    print(&g,&mut p,&mut out,INTRINSIC_PRINTSTR,c);
+}
+
+// The value of a temporary for its only consumer. Ownership passes into the
+// enclosing value even when the finished argument is borrowed.
+pub fn consume(g: &Gen, p: &mut Image, l: u64) -> u64 uses alloc {
+    if val_types::is_copy(&p,&g.kinds,g.types[l as usize]) { copied(&mut p,l) } else { moved(&mut p,l) }
+}
+
+// ---- Records -----------------------------------------------------------------------
+
+// The number of the record of an operation, with the type argument `elem` or
+// zero. The program's own record is used if it has one. A new record is
+// built from the signature alone and has no proof clauses.
+pub fn record(g: &mut Gen, p: &mut Image, op: u64, elem: u64) -> Option<u64> uses alloc {
+    let mut source: Vec<u8> = vec_new();
+    core_types::intrinsic_name(&p,op,&mut source);
+    let mut text: Vec<u8> = vec_new();
+    let mut args: Vec<u64> = vec_new();
+    if elem != 0 { append(&mut args,elem); }
+    core_types::instance_name(&p,&source,&args,&mut text);
+    let name = name_of(&mut p,&text);
+    let effects = core_types::intrinsic_effects(&p,op);
+    for i in 0usize..g.known.len() {
+        let f = g.fns[g.known[i] as usize];
+        let other = get(&p,f,FUNC_INTRINSIC)-1;
+        if tag(&p,other) != tag(&p,op) || payload(&p,other) != payload(&p,op) { continue; }
+        if get(&p,get(&p,f,FUNC_NAME),1) == name { g.effects = g.effects | effects; return Some(g.known[i]); }
+    }
+    let found = core_types::signature(&mut p,op,elem);
+    match found {
+        Some(s) => {
+            g.effects = g.effects | effects;
+            Some(added(&mut g,&mut p,op,name,effects,&s))
+        },
+        None => {
+            let mut why: Vec<u8> = vec_new();
+            put(&mut why,b"cannot instantiate ");
+            put(&mut why,&source);
+            put(&mut why,b" for ");
+            refuse_type(&mut g,&p,&why,elem)
+        },
+    }
+}
+
+fn added(g: &mut Gen, p: &mut Image, op: u64, name: u64, effects: u64, s: &core_types::Signature) -> u64 uses alloc {
+    let mut locals: Vec<u64> = vec_new();
+    let mut params: Vec<u64> = vec_new();
+    for i in 0usize..s.types.len() {
+        let from = pair(&mut p,s.names[i],0);
+        let origin = pair(&mut p,LOCALORIGIN_SOURCE,from);
+        let row = [0u64,0u64,origin,g.span,s.types[i]];
+        let decl = node(&mut p,&row);
+        append(&mut locals,decl);
+        let param = pair(&mut p,i as u64,s.modes[i]);
+        append(&mut params,param);
+    }
+    let f = function(&g,&mut p,b"@builtin",name,&locals,effects,s.ret);
+    let all = list(&mut p,&params);
+    set(&mut p,f,FUNC_PARAMS,all);
+    set(&mut p,f,FUNC_PUBLIC,1);
+    set(&mut p,f,FUNC_INTRINSIC,op+1);
+    let id = g.fns.len() as u64;
+    append(&mut g.fns,f);
+    append(&mut g.known,id);
+    id
+}
+
+pub fn heap_record(g: &mut Gen, p: &mut Image, op: u64, elem: u64) -> Option<u64> uses alloc {
+    let which = pair(&mut p,INTRINSIC_HEAP,op);
+    record(&mut g,&mut p,which,elem)
+}
+
+// A private function without parameters, contracts or a body.
+fn function(g: &Gen, p: &mut Image, module: &[u8], name: u64, locals: &[u64], effects: u64, ret: u64) -> u64 uses alloc {
+    let mut row: Vec<u64> = vec_new();
+    for i in 0usize..FUNC_SIZE { append(&mut row,0); }
+    let home = name_of(&mut p,&module);
+    row[FUNC_NAME] = pair(&mut p,home,name);
+    row[FUNC_LOCALS] = list(&mut p,&locals);
+    let mut names: Vec<u64> = vec_new();
+    for e in 0u64..8 { if effects & core_types::effect_bit(e) != 0 { append(&mut names,e); } }
+    row[FUNC_EFFECTS] = list(&mut p,&names);
+    row[FUNC_RET] = ret;
+    row[FUNC_SPAN] = g.span;
+    node(&mut p,&row)
+}
+
+// ---- The finished function ------------------------------------------------------------
+
+// The levels that a reader of Core text has left at the first statement of a
+// function, and those that the content of one statement may take. A level is
+// one step into a value of the schema (image::decode).
+const LEVELS: usize = 251;
+const STATEMENT: usize = 24;
+
+// Number the statements of a block in the order of the text, and the blocks
+// inside it. False if they are nested too deeply for Core text.
+fn number(p: &mut Image, block: u64, next: &mut u64, fuel: usize) -> bool uses alloc
+    decreases fuel
+{
+    if fuel < STATEMENT+6 { return len(&p,block) == 0; }
+    for i in 0usize..len(&p,block) {
+        let s = item(&p,block,i);
+        set(&mut p,s,STMT_SITE,next);
+        next += 1;
+        let k = get(&p,s,STMT_KIND);
+        let v = payload(&p,k);
+        let mut good = true;
+        if tag(&p,k) == STMTKIND_IF {
+            let yes = get(&p,v,STMTIF_THEN_BLOCK);
+            let no = get(&p,v,STMTIF_ELSE_BLOCK);
+            good = number(&mut p,yes,&mut next,fuel-4);
+            if good { good = number(&mut p,no,&mut next,fuel-4); }
+        }
+        if tag(&p,k) == STMTKIND_WHILE {
+            let head = get(&p,v,STMTWHILE_HEAD);
+            let body = get(&p,v,STMTWHILE_BODY);
+            good = number(&mut p,head,&mut next,fuel-4);
+            if good { good = number(&mut p,body,&mut next,fuel-4); }
+        }
+        if tag(&p,k) == STMTKIND_SWITCH {
+            let arms = get(&p,v,STMTSWITCH_ARMS);
+            for j in 0usize..len(&p,arms) {
+                let body = get(&p,item(&p,arms,j),SWITCHARM_BODY);
+                if good { good = number(&mut p,body,&mut next,fuel-6); }
+            }
+        }
+        if !good { return false; }
+    }
+    true
+}
+
+// The harness with these statements. It is named when it joins the suite.
+pub fn finish(g: &mut Gen, p: &mut Image, body: &mut Vec<u64>) -> Option<u64> uses alloc {
+    let nothing = pair(&mut p,0,0);
+    push(&g,&mut p,&mut body,STMTKIND_RETURN,nothing);
+    let block = list(&mut p,&body);
+    let mut next = 0u64;
+    if !number(&mut p,block,&mut next,LEVELS) {
+        return refuse(&mut g,b"its observations are nested too deeply for Core text");
+    }
+    let unit = core_types::ty_unit(&mut p,TY_UNIT);
+    let f = function(&g,&mut p,b"main",0,&g.locals,g.effects,unit);
+    set(&mut p,f,FUNC_BODY,block+1);
+    Some(f)
+}

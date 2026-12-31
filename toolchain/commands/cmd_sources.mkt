@@ -1,7 +1,7 @@
 // The commands that choose, acquire and pack exact sources:
 //   registry digest | diff
 //   fetch
-//   bundle export
+//   bundle export | verify
 use cert_text::fill;
 use cert_text::put;
 use cert_value::Doc;
@@ -171,7 +171,7 @@ pub fn arguments(q: &mut Request, command: &[u8], args: &cert_text::List) -> Vec
 fn nothing() -> Vec<u8> uses alloc { cert_text::copy(b"") }
 
 // Read an index, which must be the reviewed one when a digest is given.
-fn read_index(path: &[u8], expected: &[u8], m: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs {
+pub fn read_index(path: &[u8], expected: &[u8], m: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs {
     let index = src_index::read(&path,&mut m,&mut problem);
     if index == NONE { return NONE; }
     let digest = member(&m,index,b"digest");
@@ -181,7 +181,7 @@ fn read_index(path: &[u8], expected: &[u8], m: &mut Doc, problem: &mut Vec<u8>) 
     NONE
 }
 
-fn same_registry(m: &Doc, index: usize, d: &Doc, selection: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+pub fn same_registry(m: &Doc, index: usize, d: &Doc, selection: usize, problem: &mut Vec<u8>) -> bool uses alloc {
     let held = member(&d,selection,b"name");
     let given = member(&m,index,b"registry");
     if is(&held,&given) { return true; }
@@ -600,12 +600,28 @@ pub fn run(r: &mut Reporter, control: &[u8], command: &[u8], args: &cert_text::L
         let count = cert_text::entries(&args);
         let mut op: Vec<u8> = vec_new();
         if count > 0 { let words = cert_text::entry(&args,0); put(&mut op,&words); }
-        if count != 2 || !is(&op,b"export") {
+        let mut expected: Vec<u8> = vec_new();
+        let mut good = count == 2 && (is(&op,b"export") || is(&op,b"verify"));
+        if count == 4 && is(&op,b"verify") {
+            let flag = cert_text::entry(&args,2);
+            good = is(&flag,b"--expect-source-lock");
+            let words = cert_text::entry(&args,3);
+            put(&mut expected,&words);
+            if good && !cert_digest::is_digest(&expected) {
+                cmd_help::usage(b"--expect-source-lock requires a sha256 digest");
+                return USAGE;
+            }
+        }
+        if !good {
             cmd_help::usage(b"use bundle export <new-dir> or bundle verify <dir> [--expect-source-lock <digest>]");
             return USAGE;
         }
-        let dest = cert_text::entry(&args,1);
-        cmd_bundle::export(&r,&control,&dest,&mut problem);
+        let dir = cert_text::entry(&args,1);
+        if is(&op,b"export") { cmd_bundle::export(&r,&control,&dir,&mut problem); }
+        else {
+            let carried = rc_archive::load(&mut problem);
+            if problem.len() == 0 { return dr_load::bundled(&mut r,&dir,&expected,&carried); }
+        }
     } else {
         let mut q = empty_request();
         let why = arguments(&mut q,&command,&args);

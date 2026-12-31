@@ -1,0 +1,644 @@
+// Draw calls, run them on both sides and compare. See native_claims.mkt.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use core_ids::EFFECT_ALLOC;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_EFFECTS;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_RET;
+use core_ids::PARAMMODE_GHOST;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PROGRAM_FNS;
+use core_ids::SPAN_FILE;
+use core_ids::SPAN_HI;
+use core_ids::SPAN_LO;
+use core_ids::STMT_SPAN;
+use core_ids::TY_VEC;
+use core_types::base;
+use core_types::put;
+use core_types::ty_child;
+use int_heap::V;
+use int_state::Exec;
+use so_driver::Cases;
+use so_driver::is_slice;
+use so_driver::parameter_mode;
+use so_driver::parameter_type;
+use so_input::FUEL;
+use so_input::Input;
+use so_input::LENGTHS;
+use so_input::keep;
+use so_input::owns;
+use so_input::pick;
+use so_input::push;
+use so_random::below;
+use so_random::chance;
+use so_text::num;
+use so_text::show;
+use so_compile::find;
+use std::file_args::path_argument;
+
+struct Options { mutations: u64, amount: u64, seed: u64, dir: Vec<u8>, plant: Vec<Vec<u8>>, files: Vec<Vec<u8>> }
+
+fn equal(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && std::byte_index::compare(&a,&b) == 0 }
+
+// ---- Reports -----------------------------------------------------------------
+
+// The rewrites of the back end: a name, `=` and the text that shows it in the
+// C of a program.
+fn rewrite(i: usize) -> Vec<u8> uses alloc {
+    let table = b"grouped sum=partial_sum\ngrouped count=matches +=\nwhole-slice order=memcmp(a, b,\ngrouped comparison=uint64_t different = 0;\ngrouped search=0x0101010101010101\nshared table=mk_table\nbulk map=&& mk_bulk_\nCRC-64=) return mk_crc64_xz(\nCRC-16=return mk_crc16_ccitt(\nUTF-8=|| mk_utf8_valid(\nSHA-256 block=    mk_sha256_block(v\nSHA-256 words=    mk_sha256_compress_words(v\nSHA-256 prefix=mk_sha256_try_prefix(v\ncarried copy=mk_hold_copy(\npredicate reuse=mk_reuse_fn\nprojected call=mk_project_fn\ninlined=always_inline\ntree fold=Explicit continuation stack\nvector loop pragma=#pragma clang loop";
+    so_mutate::part(&table,10,i)
+}
+const REWRITES: usize = 19;
+
+struct Report {
+    functions: u64, owning: u64, returned: u64, faults: u64, limited: u64, planted: u64,
+    // JSON strings with commas between them.
+    different: Vec<u8>, not_run: Vec<u8>,
+    rewrites: Vec<u64>,
+}
+
+fn report() -> Report uses alloc {
+    let mut r = Report { functions: 0, owning: 0, returned: 0, faults: 0, limited: 0, planted: 0,
+        different: vec_new(), not_run: vec_new(), rewrites: vec_new() };
+    for i in 0usize..REWRITES { push(&mut r.rewrites,0); }
+    r
+}
+
+// A JSON string. A text that is not UTF-8 keeps only its ASCII.
+fn quoted(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    if std::utf8::valid(&text) { cg_text::quote(&text,&mut out); return; }
+    let mut plain: Vec<u8> = vec_new();
+    put(&mut plain,&text);
+    for i in 0usize..plain.len() { if plain[i] >= 128 { plain[i] = 63; } }
+    cg_text::quote(&plain,&mut out);
+}
+
+fn listed(list: &mut Vec<u8>, text: &[u8]) uses alloc {
+    if list.len() > 0 { put(&mut list,b","); }
+    quoted(&mut list,&text);
+}
+
+fn cut(out: &mut Vec<u8>, text: &[u8]) uses alloc { put(&mut out,&text[0..so_compile::prefix(&text,160)]); }
+
+fn count(line: &mut Vec<u8>, name: &[u8], n: u64) uses alloc {
+    put(&mut line,b",\"");
+    put(&mut line,&name);
+    put(&mut line,b"\":");
+    num(&mut line,n);
+}
+
+fn print(name: &[u8], r: &Report) uses alloc,io {
+    let mut line: Vec<u8> = vec_new();
+    put(&mut line,b"{\"different\":[");
+    put(&mut line,&r.different);
+    put(&mut line,b"]");
+    count(&mut line,b"faults",r.faults);
+    count(&mut line,b"functions",r.functions);
+    put(&mut line,b",\"not_run\":[");
+    put(&mut line,&r.not_run);
+    put(&mut line,b"]");
+    count(&mut line,b"planted",r.planted);
+    put(&mut line,b",\"program\":");
+    cg_text::quote(&name,&mut line);
+    count(&mut line,b"returned",r.returned);
+    put(&mut line,b",\"rewrites\":{");
+    let mut first = true;
+    for i in 0usize..REWRITES {
+        if r.rewrites[i] == 0 { continue; }
+        if !first { put(&mut line,b","); }
+        first = false;
+        let row = rewrite(i);
+        cg_text::quote(&row[0..find(&row,b"=",0)],&mut line);
+        put(&mut line,b":");
+        num(&mut line,r.rewrites[i]);
+    }
+    put(&mut line,b"}");
+    count(&mut line,b"with_heap_values",r.owning);
+    count(&mut line,b"without_result",r.limited);
+    put(&mut line,b"}\n");
+    print_bytes(&line);
+}
+
+fn skipped(name: &[u8], why: &[u8]) uses alloc,io {
+    let mut line: Vec<u8> = vec_new();
+    put(&mut line,b"{\"program\":");
+    cg_text::quote(&name,&mut line);
+    put(&mut line,b",\"skipped\":");
+    quoted(&mut line,&why);
+    put(&mut line,b"}\n");
+    print_bytes(&line);
+}
+
+// ---- Calls of the interpreter ------------------------------------------------
+
+// Whether the search can call a function: it has parameters and no ghost
+// one, its types are ordinary ones, and it does nothing but allocate.
+fn callable(p: &Image, f: u64) -> bool uses alloc {
+    if get(&p,f,FUNC_INTRINSIC) != 0 || get(&p,f,FUNC_BODY) == 0 { return false; }
+    let effects = get(&p,f,FUNC_EFFECTS);
+    for i in 0usize..len(&p,effects) { if item(&p,effects,i) != EFFECT_ALLOC { return false; } }
+    let n = len(&p,get(&p,f,FUNC_PARAMS));
+    if n == 0 { return false; }
+    for k in 0usize..n {
+        if parameter_mode(&p,f,k) == PARAMMODE_GHOST { return false; }
+        let mut seen: Vec<u64> = vec_new();
+        let good = so_input::plain(&p,parameter_type(&p,f,k),&mut seen,FUEL);
+        if !good { return false; }
+    }
+    let mut seen: Vec<u64> = vec_new();
+    so_input::plain(&p,get(&p,f,FUNC_RET),&mut seen,FUEL)
+}
+
+fn is_long(p: &Image, ty: u64) -> bool { is_slice(&p,ty) || image::tag(&p,base(&p,ty)) == TY_VEC }
+
+// Arguments of a call, two words for each, in `out`. `shares` gets FIRST,
+// SECOND and AT of so_driver, which tell where two of them share memory.
+fn arguments(g: &mut Input, x: &mut Exec, p: &Image, f: u64, out: &mut Vec<u64>, shares: &mut Vec<u64>) uses alloc {
+    so_input::clear(&mut g.near);
+    push(&mut g.near,0);
+    // The explicit stack of a tree fold has 32 frames, and each further page 256.
+    g.spine = 0;
+    if chance(&mut g.r,12) {
+        let depths = [31usize, 32, 33, 34, 60, 288, 289, 290];
+        g.spine = pick(&mut g.r,&depths);
+        push(&mut g.near,g.spine as u64);
+    }
+    so_input::clear(&mut g.model);
+    g.size = pick(&mut g.r,&LENGTHS);
+    // Half of the calls take most of a slice, which the replaced loops need.
+    let window = chance(&mut g.r,50);
+    if window && chance(&mut g.r,60) { g.size += 129; }
+    so_input::clear(&mut g.window);
+    let from = out.len();
+    let n = len(&p,get(&p,f,FUNC_PARAMS));
+    for k in 0usize..2*n { push(&mut out,0); }
+    // Slices first, so that indices can be drawn near their lengths.
+    for pass in 0usize..2 {
+        if pass == 1 && window {
+            let size = g.near[g.near.len()-1];
+            let starts = [0usize, 0, 0, 1, 3, 8, 17];
+            let ends = [0usize, 0, 0, 1, 2, 9];
+            let mut start = pick(&mut g.r,&starts) as u64;
+            if start > size { start = size; }
+            let back = pick(&mut g.r,&ends) as u64;
+            let mut end = if back < size { size-back } else { 0 };
+            if end < start { end = start; }
+            so_input::clear(&mut g.window);
+            push(&mut g.window,start);
+            push(&mut g.window,end);
+        }
+        for k in 0usize..n {
+            let ty = parameter_type(&p,f,k);
+            if is_long(&p,ty) != (pass == 0) { continue; }
+            let v = so_input::value(&mut g,&mut x.h,&p,ty,FUEL);
+            out[from+2*k] = v.t;
+            out[from+2*k+1] = v.d;
+        }
+    }
+    share(&mut g,&mut x,&p,f,&mut out,from,n,&mut shares);
+}
+
+// Two shared slices may view the same memory: let one be a part of the other.
+fn share(g: &mut Input, x: &mut Exec, p: &Image, f: u64, out: &mut Vec<u64>, from: usize, n: usize, shares: &mut Vec<u64>) uses alloc {
+    let start = shares.len();
+    for k in 0usize..3 { push(&mut shares,0); }
+    let mut views: Vec<u64> = vec_new();
+    for k in 0usize..n {
+        let ty = parameter_type(&p,f,k);
+        if parameter_mode(&p,f,k) == PARAMMODE_REF && is_slice(&p,ty) && !owns(&p,ty_child(&p,base(&p,ty)),FUEL) { push(&mut views,k as u64); }
+    }
+    if views.len() < 2 { return; }
+    let often = chance(&mut g.r,20);
+    let a = views[0] as usize;
+    let b = views[1] as usize;
+    if !often || !core_types::same_type(&p,parameter_type(&p,f,a),parameter_type(&p,f,b)) { return; }
+    let whole = V { t: out[from+2*a], d: out[from+2*a+1] };
+    let size = int_heap::len(&x.h,whole.d);
+    let at = below(&mut g.r,size+1);
+    let mut count = size-at;
+    if !chance(&mut g.r,50) { count = below(&mut g.r,size-at+1); }
+    let mut d = 0u64;
+    if count > 0 {
+        d = int_heap::block(&mut x.h,2*count,count as u64);
+        for i in 0usize..count { let v = int_heap::copy_at(&mut x.h,whole.d,at+i); int_heap::set(&mut x.h,d,i,v); }
+    }
+    let before = V { t: out[from+2*b], d: out[from+2*b+1] };
+    int_heap::release(&mut x.h,before);
+    out[from+2*b] = int_heap::ARRAY;
+    out[from+2*b+1] = d;
+    shares[start] = (a+1) as u64;
+    shares[start+1] = b as u64;
+    shares[start+2] = at as u64;
+}
+
+// Where a run faulted: the fault's name and the place in the source.
+fn location(x: &Exec, p: &Image, out: &mut Vec<u8>) uses alloc {
+    int_run::put_fault(&x,&p,&mut out);
+    let span = get(&p,x.stop_statement,STMT_SPAN);
+    let file = get(&p,span,SPAN_FILE);
+    if file == 4294967295 { put(&mut out,b" <generated>"); return; }
+    put(&mut out,b" ");
+    core_types::put_text(&p,item(&p,get(&p,p.root,core_ids::PROGRAM_FILES),file as usize),&mut out);
+    put(&mut out,b":");
+    num(&mut out,get(&p,span,SPAN_LO));
+    put(&mut out,b"..");
+    num(&mut out,get(&p,span,SPAN_HI));
+}
+
+// What the C program has to print for the last run. False when the run ended
+// without a result.
+fn expected(x: &Exec, p: &Image, f: u64, returned: bool, out: &mut Vec<u8>) -> bool uses alloc {
+    if returned {
+        show(&x.h,x.returned,&mut out,FUEL);
+        for k in 0usize..len(&p,get(&p,f,FUNC_PARAMS)) {
+            if parameter_mode(&p,f,k) != PARAMMODE_REFMUT { continue; }
+            put(&mut out,b"|");
+            show(&x.h,int_run::referent(&x,&p,k),&mut out,FUEL);
+        }
+        return true;
+    }
+    if x.stop != int_state::FAULTED { return false; }
+    location(&x,&p,&mut out);
+    put(&mut out,b"\n!");
+    num(&mut out,x.stop_class);
+    true
+}
+
+// How often a fault text occurs already among the calls from row `from` on.
+fn before(c: &Cases, from: usize, text: &[u8]) -> usize {
+    let mut n = 0usize;
+    let mut row = from;
+    while row < c.rows.len() {
+        if c.rows[row+so_driver::FAULT] != 0 {
+            let a = c.rows[row+so_driver::TEXT] as usize;
+            let b = c.rows[row+so_driver::TEXT_END] as usize;
+            if equal(&c.text[a..b],&text) { n += 1; }
+        }
+        row += so_driver::CELLS;
+    }
+    n
+}
+
+// Draw the calls of one function and run them.
+fn calls(r: &mut Report, c: &mut Cases, x: &mut Exec, p: &Image, id: u64, seed: u64, amount: usize) uses alloc,io {
+    let f = so_driver::function(&p,id);
+    let mut g = so_input::input(seed ^ (id << 32));
+    let n = len(&p,get(&p,f,FUNC_PARAMS));
+    let mut drawn: Vec<u64> = vec_new();
+    let mut shares: Vec<u64> = vec_new();
+    for i in 0usize..amount {
+        arguments(&mut g,&mut x,&p,f,&mut drawn,&mut shares);
+    }
+    let start = c.rows.len();
+    let none = [0u64;1];
+    for i in 0usize..amount {
+        int_state::reset(&mut x);
+        let mut said: Vec<u8> = vec_new();
+        let from = 2*n*i;
+        let frame = int_run::prepare(&mut x,&p,id,&drawn[from..from+2*n],&none[0..0],&mut said);
+        if frame == 0 {
+            // The arguments fit, or none of these calls means anything.
+            let mut why: Vec<u8> = vec_new();
+            int_state::item_name(&p,f,&mut why);
+            put(&mut why,b": ");
+            put(&mut why,&said);
+            listed(&mut r.not_run,&why);
+            return;
+        }
+        let returned = int_run::call(&mut x,&p,frame,true);
+        let mut text: Vec<u8> = vec_new();
+        if !expected(&x,&p,f,returned,&mut text) { r.limited += 1; continue; }
+        if returned { r.returned += 1; }
+        else {
+            if before(&c,start,&text) >= 3 { continue; }
+            r.faults += 1;
+        }
+        push(&mut c.rows,id);
+        push(&mut c.rows,c.values.len() as u64);
+        push(&mut c.rows,c.text.len() as u64);
+        put(&mut c.text,&text);
+        push(&mut c.rows,c.text.len() as u64);
+        push(&mut c.rows,if int_run::contracts_ok(&x) { 1u64 } else { 0u64 });
+        push(&mut c.rows,if returned { 0u64 } else { 1u64 });
+        for k in 0usize..3 { push(&mut c.rows,shares[3*i+k]); }
+        for k in from..from+2*n { push(&mut c.values,drawn[k]); }
+    }
+    if c.rows.len() == start { return; }
+    r.functions += 1;
+    let mut heap = owns(&p,get(&p,f,FUNC_RET),FUEL);
+    for k in 0usize..n { if owns(&p,parameter_type(&p,f,k),FUEL) { heap = true; } }
+    if heap { r.owning += 1; }
+}
+
+// ---- Calls of the C code -----------------------------------------------------
+
+fn wrappers(out: &mut Vec<u8>) uses alloc {
+    put(&mut out,b"#include <setjmp.h>\n#include <stddef.h>\n#include <stdlib.h>\nstatic long cd_live;\n");
+    put(&mut out,b"static void *cd_malloc(size_t n) { void *p = malloc(n); cd_live += p != 0; return p; }\n");
+    put(&mut out,b"static void *cd_calloc(size_t n, size_t m) { void *p = calloc(n, m); cd_live += p != 0; return p; }\n");
+    put(&mut out,b"static void *cd_realloc(void *q, size_t n) { void *p = realloc(q, n); cd_live += p && !q; return p; }\n");
+    put(&mut out,b"static void cd_free(void *p) { cd_live -= p != 0; free(p); }\n");
+    put(&mut out,b"#define malloc cd_malloc\n#define calloc cd_calloc\n#define realloc cd_realloc\n#define free cd_free\n");
+    put(&mut out,b"static jmp_buf cd_back;\nstatic _Noreturn void cd_fault(const char *, size_t, int);\n");
+}
+
+// The text after the replacements of --plant from number `i` on, which has
+// two entries for each.
+fn planted(r: &mut Report, text: &[u8], plant: &[Vec<u8>], i: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if i+1 >= plant.len() { put(&mut out,&text); return out; }
+    let found = so_compile::substitute(&mut out,&text,&plant[i],&plant[i+1]);
+    if found { r.planted += 1; }
+    planted(&mut r,&out,&plant,i+2)
+}
+
+// The calls of each mode, one mode after the other, and where each ends.
+struct Orders { rows: Vec<u64>, ends: Vec<u64> }
+
+// Add one mode: its C with the driver behind it.
+fn add(r: &mut Report, s: &mut so_compile::Sources, orders: &mut Orders, x: &Exec, p: &Image, c: &Cases, mode: &[u8], text: &[u8], plant: &[Vec<u8>]) -> bool uses alloc {
+    let main = find(&text,b"int main(",0);
+    for i in 0usize..REWRITES {
+        let row = rewrite(i);
+        if cg_text::contains(&text[0..main],&row[find(&row,b"=",0)+1..row.len()]) { r.rewrites[i] = r.rewrites[i]+1; }
+    }
+    let release = !equal(&mode,b"checked");
+    // A fault returns to the driver, so that one process can run every case.
+    let mut named: Vec<u8> = vec_new();
+    let had_main = so_compile::substitute(&mut named,&text,b"int main(",b"static int cd_original_main(");
+    let mut whole: Vec<u8> = vec_new();
+    wrappers(&mut whole);
+    let exit = b"    (void)fwrite(message, 1, length, stderr);\n    exit(status);\n";
+    let had_exit = so_compile::substitute(&mut whole,&named,&exit,b"    cd_fault(message, length, status);\n");
+    if !release && !had_exit && cg_text::contains(&text,b"mk_checked_fault(") { return false; }
+    put(&mut whole,b"\nstatic _Noreturn void cd_fault(const char *m, size_t n, int s) { fwrite(m, 1, n, stdout); longjmp(cd_back, s); }\n");
+    so_driver::driver(&mut whole,&mut orders.rows,&p,&x.h,&c,release);
+    let changed = planted(&mut r,&whole,&plant,0);
+    let mut name: Vec<u8> = vec_new();
+    put(&mut name,&mode);
+    keep(&mut s.modes,&name);
+    keep(&mut s.texts,&changed);
+    push(&mut orders.ends,orders.rows.len() as u64);
+    true
+}
+
+// The next line of an output, or @missing at its end.
+fn line(out: &mut Vec<u8>, text: &[u8], at: usize) -> usize uses alloc {
+    if at >= text.len() { put(&mut out,b"@missing"); return at; }
+    let end = so_compile::line_end(&text,at);
+    let mut last = end;
+    if last > at && text[last-1] == 13 { last -= 1; }
+    put(&mut out,&text[at..last]);
+    end+1
+}
+
+fn differs(r: &mut Report, x: &Exec, p: &Image, c: &Cases, row: usize, label: &[u8], mode: &[u8], kind: &[u8], got: &[u8]) uses alloc {
+    let f = so_driver::function(&p,c.rows[row]);
+    let mut said: Vec<u8> = vec_new();
+    put(&mut said,&label);
+    put(&mut said,b" ");
+    int_state::item_name(&p,f,&mut said);
+    put(&mut said,b" ");
+    put(&mut said,&mode);
+    put(&mut said,b" ");
+    put(&mut said,&kind);
+    put(&mut said,b": C ");
+    cut(&mut said,&got);
+    put(&mut said,b" / interpreter ");
+    cut(&mut said,&c.text[c.rows[row+so_driver::TEXT] as usize..c.rows[row+so_driver::TEXT_END] as usize]);
+    put(&mut said,b" / arguments ");
+    let from = c.rows[row+so_driver::VALUES] as usize;
+    for k in 0usize..len(&p,get(&p,f,FUNC_PARAMS)) {
+        let mut one: Vec<u8> = vec_new();
+        show(&x.h,V { t: c.values[from+2*k], d: c.values[from+2*k+1] },&mut one,FUEL);
+        if k > 0 { put(&mut said,b" ; "); }
+        cut(&mut said,&one);
+    }
+    if c.rows[row+so_driver::FIRST] != 0 { put(&mut said,b" (shared)"); }
+    listed(&mut r.different,&said);
+}
+
+// The last line of everything that a run printed.
+fn last_line(r: &mut Report, texts: &[Vec<u8>]) uses alloc {
+    let mut all: Vec<u8> = vec_new();
+    for i in 0usize..texts.len() { put(&mut all,&texts[i]); }
+    let mut end = all.len();
+    if end > 0 && all[end-1] == 10 { end -= 1; }
+    let mut from = end;
+    while from > 0 && all[from-1] != 10 { from -= 1; }
+    let size = so_compile::prefix(&all[from..end],500);
+    listed(&mut r.different,&all[from..from+size]);
+}
+
+// Compare what every mode printed. The first mode that stopped early ends the
+// comparison, because the later ones then have no output.
+fn compare(r: &mut Report, x: &Exec, p: &Image, c: &Cases, label: &[u8], kind: &[u8], s: &so_compile::Sources, orders: &Orders, got: &[Vec<u8>]) uses alloc {
+    for m in 0usize..s.modes.len() {
+        let mut at = 0usize;
+        let first = if m == 0 { 0u64 } else { orders.ends[m-1] };
+        for i in first as usize..orders.ends[m] as usize {
+            let row = orders.rows[i] as usize;
+            let mut text: Vec<u8> = vec_new();
+            let next = line(&mut text,&got[m],at);
+            at = next;
+            // A faulting case prints two lines: the report and the exit status.
+            if c.rows[row+so_driver::FAULT] != 0 {
+                put(&mut text,b"\n");
+                let after = line(&mut text,&got[m],at);
+                at = after;
+            }
+            let from = c.rows[row+so_driver::TEXT] as usize;
+            let to = c.rows[row+so_driver::TEXT_END] as usize;
+            if equal(&text,&c.text[from..to]) { continue; }
+            differs(&mut r,&x,&p,&c,row,&label,&s.modes[m],&kind,&text);
+            if text.len() == 0 || cg_text::contains(&text,b"@") { last_line(&mut r,&got); return; }
+        }
+    }
+}
+
+// ---- Programs ----------------------------------------------------------------
+
+// Why a program was not compared, or nothing.
+fn check(r: &mut Report, p: &mut Image, label: &[u8], seed: u64, o: &Options) -> Option<Vec<u8>> uses alloc,env,fs,io,time {
+    let mut why: Vec<u8> = vec_new();
+    let mut said: Vec<u8> = vec_new();
+    let good = int_admit::admitted(&p,&mut said);
+    if !good { put(&mut why,b"not well formed: "); put(&mut why,&said); return Some(why); }
+    let b = so_emit::back(&mut p)?;
+    let mut x = int_state::exec(&p);
+    x.max_steps = 60000;
+    x.e.max_steps = 20000;
+    let mut c = so_driver::cases();
+    for i in 0usize..len(&p,get(&p,p.root,PROGRAM_FNS)) {
+        if callable(&p,so_driver::function(&p,i as u64)) { calls(&mut r,&mut c,&mut x,&p,i as u64,seed,o.amount as usize); }
+    }
+    if c.rows.len() == 0 { return Some(why); }
+    let mut s = so_compile::sources();
+    let mut orders = Orders { rows: vec_new(), ends: vec_new() };
+    for i in 0usize..3 {
+        if i == 2 && b.modules.len() == 0 { break; }
+        let mode = so_mutate::part(b"checked release library",32,i);
+        let mut text: Vec<u8> = vec_new();
+        let mut refusal: Vec<u8> = vec_new();
+        let mut done = false;
+        if i == 2 {
+            done = so_emit::library(&p,&b,&mut text,&mut refusal);
+            // Not every program has an interface that a library can have.
+            if !done { continue; }
+        } else {
+            let tune = if i == 1 && seed%2 == 1 { cg_unit::ARM64 } else { cg_unit::PORTABLE };
+            done = so_emit::program(&p,&b,i == 1,tune,&mut text,&mut refusal);
+        }
+        if !done {
+            put(&mut why,b"emission ");
+            put(&mut why,&mode);
+            put(&mut why,b": ");
+            put(&mut why,&refusal[0..so_compile::prefix(&refusal,280)]);
+            return Some(why);
+        }
+        let fits = add(&mut r,&mut s,&mut orders,&x,&p,&c,&mode,&text,&o.plant);
+        if !fits { put(&mut why,b"the fault exit has another form"); return Some(why); }
+    }
+    for i in 0usize..2 {
+        if o.plant.len() > 0 && r.different.len() > 0 { break; }
+        let kind: &[u8] = if i == 0 { b"O3" } else { b"sanitized" };
+        let flags: &[u8] = if i == 0 { b"-O3 -fno-builtin" } else { b"-O1 -fsanitize=address,undefined -fno-sanitize-recover=all -g1" };
+        let got = so_compile::compile(&o.dir,&kind,&s,&flags)?;
+        if !got.good {
+            let mut text: Vec<u8> = vec_new();
+            put(&mut text,&label);
+            put(&mut text,b" ");
+            put(&mut text,&kind);
+            put(&mut text,b": ");
+            put(&mut text,&got.why);
+            listed(&mut r.different,&text);
+            continue;
+        }
+        compare(&mut r,&x,&p,&c,&label,&kind,&s,&orders,&got.texts);
+    }
+    Some(why)
+}
+
+
+fn number(at: usize) -> Option<u64> uses env {
+    std::decimal::argument(at,18446744073709551615)
+}
+
+fn options() -> Option<Options> uses env,alloc {
+    let mut o = Options { mutations: 0, amount: 60, seed: 0, dir: vec_new(), plant: vec_new(), files: vec_new() };
+    let mut i = 1usize;
+    let mut last = [0u8;1];
+    while os_arg(i,&mut last) != -2 {
+        let word = path_argument(i)?;
+        i += 1;
+        if equal(&word,b"--mutations") { let n = number(i)?; o.mutations = n; }
+        else if equal(&word,b"--cases") { let n = number(i)?; o.amount = n; }
+        else if equal(&word,b"--seed") { let n = number(i)?; o.seed = n; }
+        else if equal(&word,b"--work") { let dir = path_argument(i)?; let gone = mem_replace(&mut o.dir,dir); }
+        else if equal(&word,b"--plant") {
+            let cut = path_argument(i)?;
+            i += 1;
+            let put_in = path_argument(i)?;
+            if cut.len() == 0 { return None; }
+            keep(&mut o.plant,&cut);
+            keep(&mut o.plant,&put_in);
+        }
+        else { keep(&mut o.files,&word); continue; }
+        i += 1;
+    }
+    if o.dir.len() == 0 || o.mutations > 1000000 || o.amount > 1000000 { return None; }
+    Some(o)
+}
+
+fn text_of(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let text = match std::fs::read(&path,268435456) { Ok(data) => data, Err(_) => { return None; }, };
+    if !std::utf8::valid(&text) { return None; }
+    Some(text)
+}
+
+// Compare one program and print its line. A program with a difference is kept
+// in the work directory.
+fn one(o: &Options, label: &[u8], seed: u64, text: &[u8], found: &mut so_program::Found) -> Option<()> uses alloc,env,fs,io,time {
+    if !found.good { skipped(&label,&found.why); return Some(()); }
+    let mut r = report();
+    let why = check(&mut r,&mut found.p,&label,seed,&o)?;
+    if why.len() > 0 { skipped(&label,&why); return Some(()); }
+    if r.different.len() > 0 {
+        let mut path: Vec<u8> = vec_new();
+        put(&mut path,&o.dir);
+        put(&mut path,b"/found-");
+        put(&mut path,&label);
+        if host::write_mode(&path,&text,420) < 0 { return None; }
+    }
+    print(&label,&r);
+    Some(())
+}
+
+// Small changes of a module until the front end accepts one.
+fn mutated(name: &[u8], source: &[u8], at: u64, text: &mut Vec<u8>) -> Option<so_program::Found> uses alloc,env {
+    let mut r = so_random::Random { s: at ^ (name.len() as u64) };
+    for i in 0usize..40 {
+        let n = 1+below(&mut r,2);
+        let changed = so_mutate::mutate(&mut r,&source,n);
+        let found = so_program::from_source(&changed)?;
+        if found.good { put(&mut text,&changed); return Some(found); }
+    }
+    let mut none = so_program::from_core(b"")?;
+    let gone = mem_replace(&mut none.why,vec_new());
+    put(&mut none.why,b"no accepted change");
+    Some(none)
+}
+
+fn original(json: bool, source: &[u8]) -> Option<so_program::Found> uses alloc,env {
+    if json { return so_program::from_core(&source); }
+    so_program::from_source(&source)
+}
+
+fn file(o: &Options, path: &[u8]) -> Option<()> uses alloc,env,fs,io,time {
+    let name = std::path::file_name(&path)?;
+    let source = match text_of(&path) { Some(text) => text, None => {
+        eprint_bytes(b"native_claims: cannot read ");
+        eprint_bytes(&path);
+        eprint_bytes(b"\n");
+        return None;
+    }, };
+    let json = std::bytes::ends_with(&name,b".json");
+    let first = o.seed *% 1000003;
+    let mut start = original(json,&source)?;
+    let done = one(&o,&name,first,&source,&mut start)?;
+    if json { return Some(()); }
+    for m in 0u64..o.mutations {
+        let at = first +% (m+1);
+        let mut label: Vec<u8> = vec_new();
+        put(&mut label,&name);
+        put(&mut label,b"~");
+        num(&mut label,at);
+        let mut text: Vec<u8> = vec_new();
+        let mut found = mutated(&name,&source,at,&mut text)?;
+        let next = one(&o,&label,at,&text,&mut found)?;
+    }
+    Some(())
+}
+
+fn files(o: &Options) -> Option<()> uses alloc,env,fs,io,time {
+    for i in 0usize..o.files.len() { let done = file(&o,&o.files[i])?; }
+    Some(())
+}
+
+fn all() -> Option<()> uses alloc,env,fs,io,time {
+    let o = options()?;
+    if host::create_directories(&o.dir) < 0 { return None; }
+    files(&o)
+}
+
+pub fn run() -> u8 uses alloc,env,fs,io,time {
+    match all() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"native_claims: wrong arguments, or a file cannot be read or written\n"); 2 },
+    }
+}

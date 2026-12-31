@@ -5,13 +5,8 @@ use std::bytes::find;
 use std::decimal::argument;
 use std::decimal::parse_u64;
 use std::fs::read;
-use std::json::end;
-use std::json::field;
-use std::json::is_value;
-use std::json_text::compact;
 use std::sha256::hex;
 use std::source_text::replace_unique;
-use std::json_string::decode;
 
 fn input(i: usize) -> Option<Vec<u8>>
     uses env, fs, alloc
@@ -25,80 +20,6 @@ fn input(i: usize) -> Option<Vec<u8>>
         Ok(data) => Some(data),
         Err(_) => None,
     }
-}
-
-// Select by Cargo target name and extension, never by a glob over the
-// dependency directory, which may contain libraries from another build.
-fn artifact(row: &[u8], lib: &[u8]) -> Option<[usize; 2]> {
-    if !is_value(&row, field(&row, 0, b"reason"), b"\"compiler-artifact\"") {
-        return None;
-    }
-    let target = field(&row, 0, b"target");
-    let name = field(&row, target, b"name");
-    let stop = end(&row, name);
-    if name >= stop
-        || stop > row.len()
-        || stop - name < 2
-        || !equal(&row[name + 1..stop - 1], &lib) {
-        return None;
-    }
-    let files = field(&row, 0, b"filenames");
-    if files >= row.len() || row[files] != 91 {
-        return None;
-    }
-    let mut p = files + 1;
-    while p < row.len()
-        decreases row.len() - p
-    {
-        if row[p] != 34 {
-            return None;
-        }
-        let n = end(&row, p);
-        if n <= p || n >= row.len() {
-            return None;
-        }
-        if n - p >= 7 && equal(&row[n - 6..n], b".rlib\"") {
-            return Some([p, n]);
-        }
-        if row[n] != 44 {
-            return None;
-        }
-        p = n + 1;
-    }
-    None
-}
-
-fn library(log: &[u8], lib: &[u8]) -> Option<bool>
-    uses alloc, io
-{
-    let mut p = 0usize;
-    let mut path: Vec<u8> = vec_new();
-    while p < log.len()
-        decreases log.len() - p
-    {
-        let stop = find(&log, b"\n", p);
-        if stop <= p || stop >= log.len() {
-            return None;
-        }
-        let row = compact(&log[p..stop])?;
-        match artifact(&row, &lib) {
-            Some(r) => {
-                if r[0] >= r[1] || r[1] > row.len() {
-                    return None;
-                }
-                path = decode(&row[r[0]..r[1]])?;
-            },
-            None => {},
-        }
-        p = stop + 1;
-    }
-    if path.len() == 0
-        || find(&path, b"\x00", 0) < path.len()
-        || find(&path, b"\n", 0) < path.len() {
-        return None;
-    }
-    print_bytes(&path);
-    Some(true)
 }
 
 fn unique(s: &[u8], needle: &[u8]) -> Option<usize> {
@@ -119,67 +40,6 @@ fn changed(s: &[u8], before: &[u8], after: &[u8]) -> Option<bool>
     print_bytes(&s[0..p]);
     print_bytes(&after);
     print_bytes(&s[p + before.len()..s.len()]);
-    Some(true)
-}
-
-// A module nested inside the generated observer cannot contain inner
-// doc comments in the middle of its source.
-fn prefix(s: &[u8]) -> bool
-    uses io
-{
-    let mut p = 0usize;
-    while p < s.len()
-        decreases s.len() - p
-    {
-        let j = find(&s, b"//!", p);
-        if j < p || j > s.len() {
-            return false;
-        }
-        print_bytes(&s[p..j]);
-        if j == s.len() {
-            return true;
-        }
-        if s.len() - j < 3 {
-            return false;
-        }
-        print_str("//");
-        p = j + 3;
-    }
-    true
-}
-
-fn declarations(lower: &[u8], observer: &[u8], variants: usize) -> Option<bool>
-    uses io
-{
-    let limit = unique(&lower, b"fn directions(")?;
-    let start = unique(&lower, b"fn translate(goal:")?;
-    let a = find(&lower, b"    if goal.binders.len() > MAX_BINDERS", start);
-    let b = find(&lower, b"    // The conclusion must translate", a);
-    if a >= b || b >= lower.len() || limit > lower.len() || variants > 7 {
-        return None;
-    }
-    print_str("#![allow(unused_imports, dead_code)]\n");
-    for i in 0usize..variants {
-        print_str("mod m");
-        print_uint(i as u64);
-        print_str(" {\n");
-        if !prefix(&lower[0..limit]) {
-            return None;
-        }
-        print_str("\nfn extracted(goal: &Goal) -> Result<Lowering<'_>> {\n");
-        let ok = declaration_body(&lower[a..b], i);
-        ok?;
-        print_str("\nOk(ctx)\n}\n");
-        print_bytes(&observer);
-        print_str("\n}\n");
-    }
-    print_str("fn main(){\n");
-    for i in 0usize..variants {
-        print_str("m");
-        print_uint(i as u64);
-        print_str("::cases();\n");
-    }
-    print_str("}\n");
     Some(true)
 }
 
@@ -233,24 +93,28 @@ fn declaration_body(s: &[u8], i: usize) -> Option<bool>
             print_bytes(&s);
             Some(true)
         },
-        1 => changed(&s, b"goal.binders.len() > MAX_BINDERS", b"goal.binders.len() >= MAX_BINDERS"),
-        2 => changed(&s, b"goal.hyps.len() > MAX_HYPS", b"goal.hyps.len() >= MAX_HYPS"),
+        1 => changed(&s, b"binders > MAX_BINDERS", b"binders >= MAX_BINDERS"),
+        2 => changed(&s, b"g.hyps.len() > MAX_HYPS", b"g.hyps.len() >= MAX_HYPS"),
         3 => changed(
             &s,
-            b"goal.binders.len().min(MAX_VARS) + 1",
-            b"goal.binders.len().min(MAX_VARS) + 2",
+            b"if binders < MAX_VARS { binders+1 } else { MAX_VARS+1 }",
+            b"if binders < MAX_VARS { binders+2 } else { MAX_VARS+2 }",
         ),
         4 => changed(
             &s,
-            b"ctx.bound.insert(binder.bv.id, (i, sort)).is_some()",
-            b"ctx.bound.insert(binder.bv.id, (i, sort)).is_some() && false",
+            b"if get(&s.bound,id) != 0 { return refuse(&mut out,b\"duplicate native proof binder\",&mut t); }",
+            b"",
         ),
         5 => changed(
             &s,
-            b"goal.binders.iter().enumerate()",
-            b"goal.binders.iter().rev().enumerate()",
+            b"set(&mut s.bound,id,(i as u64)+1);",
+            b"set(&mut s.bound,g.binders[BIND*(binders-1-i)],(i as u64)+1);",
         ),
-        6 => changed(&s, b"Carrier::Prop => Sort::Prop", b"Carrier::Prop => Sort::Bool"),
+        6 => changed(
+            &s,
+            b"set(&mut s.bound,id,(i as u64)+1);",
+            b"set(&mut s.bound,id,if kind(&t,g.binders[BIND*i+1]) == PROP_C && i > 0 { i as u64 } else { (i as u64)+1 });",
+        ),
         _ => None,
     }
 }
@@ -264,89 +128,75 @@ fn logical_body(s: &[u8], i: usize) -> Option<bool>
         },
         1 => changed(
             &s,
-            b"let a = self.term(left, child)?;\n                let b = self.term(right, child)?;",
-            b"let b = self.term(right, child)?;\n                let a = self.term(left, child)?;",
+            b"let x = operand_value(&mut s,&g,a,1,child,&mut t);\n        if x.kind == NOTHING { return x; }\n        let y = operand_value(&mut s,&g,a,2,child,&mut t);",
+            b"let y = operand_value(&mut s,&g,a,2,child,&mut t);\n        if y.kind == NOTHING { return y; }\n        let x = operand_value(&mut s,&g,a,1,child,&mut t);\n        if x.kind == NOTHING { return x; }",
         ),
         2 => changed(
             &s,
-            b"Formula::Or(self.insert(Formula::Not(a)), b)",
-            b"Formula::Or(self.insert(Formula::Not(b)), a)",
+            b"let n = negate(&mut s,a.a); e = gate(&mut s,DISJUNCTION,n,b.a);",
+            b"let n = negate(&mut s,b.a); e = gate(&mut s,DISJUNCTION,n,a.a);",
         ),
         3 => changed(
             &s,
-            b"let eq = self.insert(Formula::Iff(a, b));\n                Ok(Value::Prop(if op == Op::Ne {",
-            b"let eq = self.insert(Formula::Iff(a, b));\n                Ok(Value::Prop(if op == Op::Eq {",
+            b"let mut e = gate(&mut s,EQUIVALENCE,a.a,b.a);\n        if op == NE {",
+            b"let mut e = gate(&mut s,EQUIVALENCE,a.a,b.a);\n        if op == EQ {",
         ),
         4 => changed(
             &s,
-            b"Ok(Value::Bool(self.term(&args[0], child)?.prop()?))",
-            b"let id = self.term(&args[0], child)?.prop()?; Ok(Value::Bool(self.insert(Formula::Not(id))))",
+            b"return truth_value(BOOLEAN,v.a);",
+            b"let id = negate(&mut s,v.a);\n            return truth_value(BOOLEAN,id);",
         ),
         _ => None,
     }
 }
 
-// Each line in terms.txt carries an expected sort and one prefix term.
-// The same walk supplies both Rust inputs and independent Lean expressions.
-fn emit(lean: bool, rust: &[u8], model: &[u8])
-    uses io
-{
-    if lean {
-        print_bytes(&model);
-    } else {
-        print_bytes(&rust);
-    }
-}
-
-fn token(t: &[u8], lean: bool) -> Option<usize>
+// Each line in terms.txt carries an expected sort and one prefix term. The
+// observer reads the same line.
+fn token(t: &[u8]) -> Option<usize>
     uses io
 {
     if t.len() == 1 && t[0] >= 48 && t[0] <= 51 {
-        emit(lean, b"ids[", b"(.var ");
+        print_bytes(b"(.var ");
         print_bytes(&t);
-        emit(lean, b"].var()", b")");
+        print_bytes(b")");
     } else if equal(&t, b"true") {
-        emit(lean, b"Term::True", b"(.prop true)");
+        print_bytes(b"(.prop true)");
     } else if equal(&t, b"false") {
-        emit(lean, b"Term::False", b"(.prop false)");
+        print_bytes(b"(.prop false)");
     } else if equal(&t, b"btrue") {
-        emit(lean, b"Term::BTrue", b"(.bool true)");
+        print_bytes(b"(.bool true)");
     } else if equal(&t, b"bfalse") {
-        emit(lean, b"Term::BFalse", b"(.bool false)");
+        print_bytes(b"(.bool false)");
     } else if equal(&t, b"wrongArity") {
-        emit(
-            lean,
-            b"app(Term::Const(\"decide\"), vec![Term::True, Term::False])",
-            b"(.app (.const \"decide\") [.prop true, .prop false])",
-        );
+        print_bytes(b"(.app (.const \"decide\") [.prop true, .prop false])");
     } else if equal(&t, b"unbound") {
-        emit(lean, b"Bv::new(\"unbound\").var()", b"(.var 4)");
+        print_bytes(b"(.var 4)");
     } else if equal(&t, b"not") {
-        emit(lean, b"Term::Not(Box::new(", b"(.unary .notP ");
+        print_bytes(b"(.unary .notP ");
         return Some(1);
     } else if equal(&t, b"bnot") {
-        emit(lean, b"Term::BNot(Box::new(", b"(.unary .notB ");
+        print_bytes(b"(.unary .notB ");
         return Some(1);
     } else if equal(&t, b"decide") {
-        emit(lean, b"app1(\"decide\", ", b"(.app (.const \"decide\") [");
+        print_bytes(b"(.app (.const \"decide\") [");
         return Some(2);
     } else if equal(&t, b"toBool") {
-        emit(lean, b"app1(\"Makoto.toBool\", ", b"(.app (.const \"Makoto.toBool\") [");
+        print_bytes(b"(.app (.const \"Makoto.toBool\") [");
         return Some(2);
     } else {
-        emit(lean, b"infix(Op::", b"(.infixOp .");
+        print_bytes(b"(.infixOp .");
         if equal(&t, b"and") {
-            emit(lean, b"And, ", b"and ");
+            print_bytes(b"and ");
         } else if equal(&t, b"or") {
-            emit(lean, b"Or, ", b"or ");
+            print_bytes(b"or ");
         } else if equal(&t, b"iff") {
-            emit(lean, b"Iff, ", b"iff ");
+            print_bytes(b"iff ");
         } else if equal(&t, b"imp") {
-            emit(lean, b"Imp, ", b"imp ");
+            print_bytes(b"imp ");
         } else if equal(&t, b"ne") {
-            emit(lean, b"Ne, ", b"ne ");
+            print_bytes(b"ne ");
         } else if equal(&t, b"eq") {
-            emit(lean, b"Eq, ", b"eq ");
+            print_bytes(b"eq ");
         } else {
             return None;
         }
@@ -355,7 +205,7 @@ fn token(t: &[u8], lean: bool) -> Option<usize>
     Some(0)
 }
 
-fn term(data: &[u8], lean: bool, depth: usize) -> Option<usize>
+fn term(data: &[u8], depth: usize) -> Option<usize>
     uses io
     decreases depth
 {
@@ -366,85 +216,36 @@ fn term(data: &[u8], lean: bool, depth: usize) -> Option<usize>
     if stop == 0 || stop > data.len() {
         return None;
     }
-    let kind = token(&data[0..stop], lean)?;
+    let kind = token(&data[0..stop])?;
     if kind == 0 {
         return Some(stop);
     }
     if stop >= data.len() {
         return None;
     }
-    let first = term(&data[stop + 1..data.len()], lean, depth - 1)?;
+    let first = term(&data[stop + 1..data.len()], depth - 1)?;
     if first > data.len() - stop - 1 {
         return None;
     }
     let pos = stop + 1 + first;
     if kind == 1 {
-        emit(lean, b"))", b")");
+        print_bytes(b")");
         return Some(pos);
     }
     if kind == 2 {
-        emit(lean, b")", b"])");
+        print_bytes(b"])");
         return Some(pos);
     }
     if pos >= data.len() || data[pos] != 32 {
         return None;
     }
-    emit(lean, b", ", b" ");
-    let second = term(&data[pos + 1..data.len()], lean, depth - 1)?;
+    print_bytes(b" ");
+    let second = term(&data[pos + 1..data.len()], depth - 1)?;
     if second > data.len() - pos - 1 {
         return None;
     }
     print_str(")");
     Some(pos + 1 + second)
-}
-
-fn rust(lower: &[u8], template: &[u8], terms: &[u8], variant: usize) -> Option<bool>
-    uses io
-{
-    let limit = unique(&lower, b"fn directions(")?;
-    let place = unique(&template, b"CASES")?;
-    if limit >= lower.len() || place >= template.len() || template.len() - place < 5 {
-        return None;
-    }
-    print_str("#![allow(dead_code,unused_imports)]\nmod visitor {\n");
-    if variant == 0 {
-        if !prefix(&lower[0..limit]) {
-            return None;
-        }
-    } else {
-        // Only the documentation before the first import contains inner
-        // comments. The mutation site must be unique in the visitor.
-        let split = find(&lower, b"use ", 0);
-        if split >= limit || !prefix(&lower[0..split]) {
-            return None;
-        }
-        logical_body(&lower[split..limit], variant)?;
-    }
-    print_bytes(&template[0..place]);
-    print_str("[");
-    let mut p = 0usize;
-    for i in 0usize..48 {
-        let stop = find(&terms, b"\n", p);
-        let space = find(&terms, b" ", p);
-        if space >= stop || stop >= terms.len() {
-            return None;
-        }
-        if i > 0 {
-            print_str(",\n");
-        }
-        let used = term(&terms[space + 1..stop], false, 32)?;
-        if used != stop - space - 1 {
-            return None;
-        }
-        p = stop + 1;
-    }
-    if p != terms.len() {
-        return None;
-    }
-    print_str("]");
-    print_bytes(&template[place + 5..template.len()]);
-    print_str("\n}\nfn main() { visitor::observations(); }\n");
-    Some(true)
 }
 
 fn example_row(line: &[u8], row: &[u8], reject: bool) -> Option<bool>
@@ -461,7 +262,7 @@ fn example_row(line: &[u8], row: &[u8], reject: bool) -> Option<bool>
     print_str("example : observe .");
     print_bytes(&line[start..space]);
     print_str(" ");
-    let used = term(&line[space + 1..line.len()], true, 32)?;
+    let used = term(&line[space + 1..line.len()], 32)?;
     if used != line.len() - space - 1 {
         return None;
     }
@@ -715,19 +516,6 @@ fn ground(header: &[u8], claims: &[u8], footer: &[u8]) -> Option<bool>
     Some(true)
 }
 
-// Compile private classifier arms from the same source as the public crate.
-fn extract(source: &[u8], first: &[u8], stop: &[u8]) -> Option<bool>
-    uses io
-{
-    let lo = unique(&source, &first)?;
-    let hi = unique(&source, &stop)?;
-    if lo >= hi || hi >= source.len() {
-        return None;
-    }
-    print_bytes(&source[lo..hi]);
-    Some(true)
-}
-
 fn radix_edit(data: &[u8], i: u64) -> Option<bool>
     uses io, alloc
 {
@@ -868,13 +656,6 @@ fn run(mode: &[u8]) -> Option<bool>
     uses env, alloc, fs, io
 {
     let data = input(2)?;
-    if equal(&mode, b"classifier") {
-        return extract(&data, b"#[derive(Clone, Copy", b"fn add(g:");
-    }
-    if equal(&mode, b"interval") {
-        extract(&data, b"fn read(t:", b"fn reads<'")?;
-        return extract(&data, b"pub(super) fn cell_interval<'", b"// A list of integers reads");
-    }
     if equal(&mode, b"radix-edit") {
         return radix_edit(&data, argument(3, 4)?);
     }
@@ -925,13 +706,12 @@ fn run(mode: &[u8]) -> Option<bool>
         print_uint(n as u64 + 2);
         return Some(true);
     }
-    if equal(&mode, b"library") {
-        let mut name = [0u8; 256];
-        let n = os_arg(3, &mut name);
-        if n <= 0 {
-            return None;
-        }
-        return library(&data, &name[0..n as usize]);
+    // The copies of the lowerer with one of their edits.
+    if equal(&mode, b"logical") {
+        return logical_body(&data, argument(3, 4)? as usize);
+    }
+    if equal(&mode, b"declared") {
+        return declaration_body(&data, argument(3, 6)? as usize);
     }
     let other = input(3)?;
     if equal(&mode, b"cases") {
@@ -940,16 +720,9 @@ fn run(mode: &[u8]) -> Option<bool>
     if equal(&mode, b"diff") {
         return Some(differences(&data, &other));
     }
-    if equal(&mode, b"rust") {
-        let terms = input(4)?;
-        return rust(&data, &other, &terms, argument(5, 4)? as usize);
-    }
     let n = argument(4, 7)? as usize;
     if n != 1 && n != 7 {
         return None;
-    }
-    if equal(&mode, b"declarations") {
-        return declarations(&data, &other, n);
     }
     if equal(&mode, b"tables") {
         return Some(tables(&data, &other, n));

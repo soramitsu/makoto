@@ -16,8 +16,8 @@ absolute() { case $1 in /*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "$PWD" "$1
 native=$(cd -- "$(dirname "$0")/.." && pwd -P)
 root=$(cd -- "$native/../.." && pwd -P)
 release=$native/release
-compiler=$root/target/release/makotoc
-verifier=$root/target/release/kamotsu
+compiler=${MAKOTOC:-makotoc}
+verifier=${KAMOTSU:-kamotsu}
 package=$root/libraries/norito
 out= image= core= policy= reviews= previous= action=
 while [[ $# -gt 0 ]]; do
@@ -77,6 +77,7 @@ else
     MAKOTO_CORE_TABLES=${MAKOTO_CORE_TABLES:-$(literal_build core_tables)}
     MAKOTO_IMAGE_READER=${MAKOTO_IMAGE_READER:-$(literal_build image)}
     export MAKOTO_CORE_TABLES MAKOTO_IMAGE_READER
+    case $verifier in */*) verifier=$(realpath "$verifier") ;; esac
     stage=$work/proofs
     leaf=proofs-${work##*-}
     mkdir -p "$stage/source" "$work/ready/build"

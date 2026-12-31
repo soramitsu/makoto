@@ -1,0 +1,178 @@
+// Equations and ranges of integer functions of the specification at the
+// calls of a goal. A range for a box of arguments keeps the box as its
+// condition unless the range rules establish it.
+use np_cases::children;
+use np_cases::is_closed;
+use np_cases::tidy;
+use np_compute::Rules;
+use np_goal::Goal;
+use np_goal::copy_goal;
+use np_goal::fail;
+use np_map::append;
+use np_map::get;
+use np_map::new_table;
+use np_map::pop;
+use np_map::set;
+use np_num::high;
+use np_num::int_value;
+use np_num::lit;
+use np_num::low;
+use np_rows::Branches;
+use np_rows::branch_count;
+use np_rows::no_branches;
+use np_rows::refuse_with;
+use np_rows::settled;
+use ob_term::APP;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::SPECFN;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::and;
+use ob_term::arg;
+use ob_term::conj;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::imp;
+use ob_term::kind;
+use ob_term::le;
+use ob_term::push;
+
+// Whether a function has only integer parameters and an integer result.
+fn whole(r: &Rules, f: u64, t: &Terms) -> bool {
+    if np_defs::arity(&r.d,f) == np_defs::NONE { return false; }
+    if kind(&t,np_defs::result_carrier(&r.d,f)) != INT_C { return false; }
+    for i in 0usize..np_defs::arity(&r.d,f) { if kind(&t,np_defs::param_carrier(&r.d,f,i)) != INT_C { return false; } }
+    true
+}
+
+fn between(lo: i128, a: u64, hi: i128, t: &mut Terms) -> u64 uses alloc {
+    let first = lit(lo,&mut t);
+    let last = lit(hi,&mut t);
+    let above = le(first,a,&mut t);
+    let below = le(a,last,&mut t);
+    and(above,below,&mut t)
+}
+
+fn put(out: &mut Vec<u64>, lo: i128, hi: i128) uses alloc {
+    push(&mut out,low(lo));
+    push(&mut out,high(lo));
+    push(&mut out,low(hi));
+    push(&mut out,high(hi));
+}
+
+// The range of a call for arguments from 0 to `cap`. Answer whether the box
+// has no condition, so that another cap adds nothing.
+fn image(r: &Rules, check: &mut Goal, a: u64, cap: i128, facts: &mut Vec<u64>, t: &mut Terms) -> bool uses alloc {
+    let mut inputs: Vec<u64> = vec_new();
+    let mut guards: Vec<u64> = vec_new();
+    for i in 1usize..count(&t,a) {
+        let x = arg(&t,a,i);
+        if kind(&t,x) == INT {
+            let n = int_value(&t,x);
+            if !n.good { return false; }
+            put(&mut inputs,n.v,n.v);
+        } else {
+            put(&mut inputs,0,cap);
+            push(&mut guards,between(0,x,cap,&mut t));
+        }
+    }
+    let f = arg(&t,a,0);
+    let s = ob_interval::integer_image(&r.d.bodies,f,&inputs,&mut t);
+    if !s.good { return false; }
+    let guard = conj(&guards,&mut t);
+    let mut law = 0u64;
+    if s.lo == s.hi { let v = lit(s.lo,&mut t); law = eq(a,v,&mut t); } else { law = between(s.lo,a,s.hi,&mut t); }
+    check.claim = guard;
+    let free = kind(&t,guard) == TRUE;
+    let mut holds = free;
+    if !holds { holds = np_ranges::establish(&check,&t); }
+    if !holds { law = imp(guard,law,&mut t); }
+    push(&mut facts,law);
+    free
+}
+
+// The laws of the calls of a goal. The precise form takes the bounds that
+// the premises give for the arguments, and smaller boxes.
+fn laws(r: &Rules, g: &mut Goal, precise: bool, facts: &mut Vec<u64>, t: &mut Terms) -> bool uses alloc {
+    let outer = np_goal::outer_table(&g);
+    let mut todo = np_goal::duplicate(&g.hyps);
+    push(&mut todo,g.claim);
+    let mut seen = new_table();
+    let mut calls = 0usize;
+    let mut check = copy_goal(&g);
+    let mut room = 30000usize;
+    while todo.len() > 0 {
+        let a = pop(&mut todo);
+        if room == 0 { return fail(&mut g,b"native proof limit: integer function observations",&mut t); }
+        room -= 1;
+        let parts = children(a,&t);
+        append(&mut todo,&parts);
+        if kind(&t,a) != APP { continue; }
+        let f = arg(&t,a,0);
+        if kind(&t,f) != SPECFN { continue; }
+        if !whole(&r,f,&t) || calls >= 16 || !is_closed(a,&outer,128,&t) { continue; }
+        if get(&seen,a) != 0 { continue; }
+        set(&mut seen,a,1);
+        calls += 1;
+        let body = ob_copy::observed_body(&r.d.bodies,a,&outer,&mut t);
+        if body != 0 { push(&mut facts,eq(a,body,&mut t)); }
+        if precise {
+            let mut xs: Vec<u64> = vec_new();
+            for i in 1usize..count(&t,a) { push(&mut xs,arg(&t,a,i)); }
+            let mut bounds: Vec<u64> = vec_new();
+            if np_ranges::argument_box(&g,&xs,&t,&mut bounds) {
+                let s = ob_interval::integer_image(&r.d.bodies,f,&bounds,&mut t);
+                if s.good { push(&mut facts,between(s.lo,a,s.hi,&mut t)); }
+            }
+        }
+        let small = [7u64,8,10,64];
+        let wide = [18446744073709551615u64,10];
+        let mut free = false;
+        for i in 0usize..4 {
+            if free || (!precise && i >= 2) { continue; }
+            let cap = if precise { small[i] } else { wide[i] };
+            free = image(&r,&mut check,a,cap as i128,&mut facts,&mut t);
+        }
+    }
+    true
+}
+
+// The branches of the propositional abstraction.
+pub fn abstracted(r: &Rules, g: &mut Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if !np_abstract::prepare(&r.d,&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+    np_lower::lower(&g,&mut out,&mut t)
+}
+
+pub fn matrices(r: &Rules, g: &mut Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if !tidy(&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+    let mut facts: Vec<u64> = vec_new();
+    if !laws(&r,&mut g,false,&mut facts,&mut t) { return refuse_with(&mut out,g.why); }
+    if facts.len() == 0 { return np_rows::refuse(&mut out,b"no observed integer-valued specification call",&mut t); }
+    append(&mut g.hyps,&facts);
+    if np_ranges::establish(&g,&t) { return settled(&mut out); }
+    if np_congruence::ordered(&g,&mut t) { return settled(&mut out); }
+    if !np_integers::facts(&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+    if np_congruence::ordered(&g,&mut t) { return settled(&mut out); }
+    abstracted(&r,&mut g,&mut out,&mut t)
+}
+
+// The same laws with the bounds of the operands, for the high part of a
+// packed word.
+pub fn words(r: &Rules, g: &mut Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    np_guards::simplify(&mut g,&mut t);
+    if !tidy(&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+    if !np_context::simplify(&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+    let mut facts: Vec<u64> = vec_new();
+    if !laws(&r,&mut g,true,&mut facts,&mut t) { return refuse_with(&mut out,g.why); }
+    if facts.len() == 0 { return np_rows::refuse(&mut out,b"no observed integer declaration in word bounds",&mut t); }
+    append(&mut g.hyps,&facts);
+    if !np_packed::normalize(&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+    if !np_integers::facts(&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+    let mut own = no_branches();
+    if np_arithmetic_classes::matrices(&r.d,&g,false,&mut own,&mut t) {
+        for i in 0usize..branch_count(&own) { np_rows::add_branch(&mut out,&own,i); }
+        return true;
+    }
+    abstracted(&r,&mut g,&mut out,&mut t)
+}

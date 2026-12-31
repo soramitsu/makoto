@@ -1,0 +1,75 @@
+; A prediction constrains every successful call, including calls
+; whose entry cursor still points at a preceding separator.
+(type ImForm (-> PaLeaf PaCtx KT IrSpan))
+(def ImRead (-> PaLeaf PaCtx BiI KT IrSpan)
+  (fn A PaLeaf L PaCtx m BiI x KT s ByteStream z BiI i BiI j BiI
+    (Pi d BiI a BiI b BiI y KT (-> (ItFocus s z a i)
+      (PsSyntax s z PkKey A d L m a b y) (And (BiEq j b) (McSame x y))))))
+(def ImBare (-> ByteStream BiI BiI BiI Prop)
+  (fn s ByteStream z BiI i BiI j BiI
+    (Pi p Prop (-> (Pi n MdName (-> (ItToken s z i j n) (PkOther n) p)) p))))
+(def ImHead IrSpan
+  (fn s ByteStream z BiI i BiI j BiI (Or (BiEq (s i) BlOpen) (ImBare s z i j))))
+(def ImTerm ImForm
+  (fn A PaLeaf L PaCtx x KT s ByteStream z BiI i BiI j BiI
+    (And (ImHead s z i j) (ImRead A L BiZ x s z i j))))
+(def ImLead (-> ByteStream BiI Prop)
+  (fn s ByteStream i BiI (And (BlVisible (s i)) (BiNe (s i) BlClose))))
+(thm ImLetter
+  (Pi s ByteStream i BiI (-> (IyLetter (s i)) (ImLead s i)))
+  (fn s ByteStream i BiI h (IyLetter (s i))
+    (pair (BlVisible (s i)) (BiNe (s i) BlClose)
+      (left (BlVisible (s i)) (IwPlain (s i)) h) (ItNotClose (s i) h))))
+(thm ImFirst
+  (-> BiInj BiSep (Pi s ByteStream z BiI i BiI j BiI
+    (-> (ImHead s z i j) (ImLead s i))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI i BiI j BiI head (ImHead s z i j)
+    (head (ImLead s i)
+      (fn open (BiEq (s i) BlOpen)
+        (BiSym (s i) BlOpen open (fn c BiI (And (BlVisible c) (BiNe c BlClose)))
+          (pair (BlVisible BlOpen) (BiNe BlOpen BlClose) (IyOpen inj sep) (IyDiff inj sep))))
+      (fn bare (ImBare s z i j)
+        (bare (ImLead s i)
+          (fn n MdName token (ItToken s z i j n) other (PkOther n)
+            (ImLetter s i (left (IyLetter (s i)) (And (BiLt i j) (ItScan s z i j n)) token))))))))
+(def ImLeaf (-> PaLeaf PaCtx MdName KT Prop)
+  (fn A PaLeaf L PaCtx n MdName x KT (Pi y KT (-> (A L n y) (McSame x y)))))
+(thm ImAtom
+  (-> BiInj BiSep (Pi w IbWord n MdName A PaLeaf L PaCtx x KT
+    (-> (ItSpells w n) (PkOther n) (ImLeaf A L n x) (IrRender w (ImTerm A L x)))))
+  (fn inj BiInj sep BiSep w IbWord n MdName A PaLeaf L PaCtx x KT
+      spell (ItSpells w n) other (PkOther n) leaf (ImLeaf A L n x)
+    (IrLift w (IrName n) (ImTerm A L x) (IrToken inj sep w n spell)
+      (fn s ByteStream z BiI i BiI j BiI ni (BiNat i) nz (BiNat z) lt (BiLt i j) le (BiLe j z)
+          tok (ItToken s z i j n)
+        (pair (ImHead s z i j) (ImRead A L BiZ x s z i j)
+          (inr (BiEq (s i) BlOpen) (ImBare s z i j)
+            (fn p Prop give (Pi m MdName (-> (ItToken s z i j m) (PkOther m) p))
+              (give n tok other)))
+          (fn d BiI a BiI b BiI y KT at (ItFocus s z a i)
+              parse (PsSyntax s z PkKey A d L BiZ a b y)
+            (ItAtom sep s z PkKey A d L a i j n b y at tok parse
+              (And (BiEq j b) (McSame x y))
+              (fn end (BiEq j b) read (A L n y)
+                (pair (BiEq j b) (McSame x y) end (leaf y read))))))))))
+(thm ImFinish
+  (-> BiInj BiSep (Pi U V w IbWord x KT
+    (-> (Pi map MjMap
+          (IrRender w (ImTerm (PkSmallLeaf U PdNumber (PzGlobals MdEmpty map)) PaEmpty x)))
+        (IbParses U (w IlEnd) x))))
+  (fn inj BiInj sep BiSep U V w IbWord x KT
+      render (Pi map MjMap
+        (IrRender w (ImTerm (PkSmallLeaf U PdNumber (PzGlobals MdEmpty map)) PaEmpty x)))
+      s ByteStream z BiI M MjMap y KT obs (w IlEnd s BiZ z) nz (BiNat z)
+      parse (PqParsed s z (PkSmallLeaf U PdNumber (PzGlobals MdEmpty M)) BiZ z y)
+    (let A (PkSmallLeaf U PdNumber (PzGlobals MdEmpty M))
+    (let D (ImTerm A PaEmpty x)
+      (right (IrSize w) (IrRun w D) (render M) s z BiZ IlEnd (BiSelf BiZ) nz ItEof obs
+        (McSame x y)
+        (fn j BiI lt (BiLt BiZ j) le (BiLe j z) end (IlEnd s j z) term (D s z BiZ j)
+          (term (McSame x y)
+            (fn head (ImHead s z BiZ j) predict (ImRead A PaEmpty BiZ x s z BiZ j)
+              (let see (left (BlVisible (s BiZ)) (BiNe (s BiZ) BlClose)
+                (ImFirst inj sep s z BiZ j head))
+                (right (BiEq j z) (McSame x y)
+                  (predict BiZ BiZ z y (ItAt s z BiZ see) parse)))))))))))

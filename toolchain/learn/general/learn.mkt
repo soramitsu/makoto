@@ -31,6 +31,7 @@ mod bounded;
 mod boosted;
 mod write;
 mod search;
+mod parameters;
 mod describe;
 mod distinct;
 mod pool;
@@ -284,7 +285,7 @@ fn number_at(s: &Search, k: usize, rank: usize) -> usize {
 }
 
 // The report line of one choice, with its errors on the observations.
-fn chosen(s: &Search, trials: &[Trial], kept: &Models, ranks: &[usize], c: &Config, r: &Rows, boxes: &[Box]) uses io {
+fn chosen(s: &Search, trials: &[Trial], kept: &Models, ranks: &[usize], c: &Config, r: &Rows, boxes: &[Box]) -> bool uses io, alloc {
     let outputs = ranks.len();
     print_str("\"model\":{");
     if outputs > 1 { print_str("\"family\":\"product\",\"outputs\":[{"); }
@@ -293,7 +294,9 @@ fn chosen(s: &Search, trials: &[Trial], kept: &Models, ranks: &[usize], c: &Conf
         let from = if k == 0 { 0 } else { s.ranked_ends[k - 1] };
         let first = if k == 0 { 0 } else { s.trial_ends[k - 1] };
         let one = number_at(&s, k, ranks[k]);
-        describe::output(&kept.cells[model::first(&kept, one)..kept.ends[one]], &trials, first, s.trial_ends[k], &s.ranked[from..s.ranked_ends[k]], ranks[k], s.training, s.validation);
+        if !describe::output(&kept.cells[model::first(&kept, one)..kept.ends[one]], boxes[k].count,
+                             &trials, first, s.trial_ends[k], &s.ranked[from..s.ranked_ends[k]],
+                             ranks[k], s.training, s.validation) { return false; }
     }
     if outputs > 1 { print_str("}]"); }
     print_str(",\"architecture\":\"");
@@ -333,6 +336,7 @@ fn chosen(s: &Search, trials: &[Trial], kept: &Models, ranks: &[usize], c: &Conf
     print_str(",\"total_error\":");
     print_uint(total);
     print_str("}\n");
+    true
 }
 
 fn ranges(k: usize) -> Box {
@@ -404,7 +408,7 @@ fn learned(r: &Rows, wanted: &Config) -> bool uses io, alloc {
             }
             print_str("\n");
         }
-        chosen(&s, &trials, &kept, &choices[i * outputs..(i + 1) * outputs], &wanted, &r, &boxes);
+        if !chosen(&s, &trials, &kept, &choices[i * outputs..(i + 1) * outputs], &wanted, &r, &boxes) { return false; }
     }
     true
 }

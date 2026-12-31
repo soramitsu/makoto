@@ -1,0 +1,112 @@
+// The commands that need the front end, the proof checker or the C emitter.
+//
+// Interface
+//   run(r, root, command, f)      the exit status. `f` has the options that
+//                                 several commands share, and f.rest those of
+//                                 this one
+//   build(r, root, f, o, workspace, remarks, carried)
+//                                 `kamotsu build` for one package. `o` has its
+//                                 options, which name no other profile and no
+//                                 lock without --release
+//
+// A command or an option that is not here yet is refused with K0001 and
+// status 2. Nothing is ever handed to another implementation.
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use cmd_flags::Flags;
+use cmd_report::Reporter;
+use src_object::Object;
+
+const USAGE: i32 = 2;
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+
+fn usage(message: &[u8]) -> i32 uses alloc,io { cmd_help::usage(&message); USAGE }
+
+fn absent(r: &mut Reporter, what: &[u8]) -> i32 uses alloc,io {
+    let words = fill(b"`kamotsu {}` is not part of this program yet",&what,b"",b"");
+    cmd_report::refuse(&mut r,b"K0001",&words);
+    USAGE
+}
+
+fn prove_options(args: &List, problem: &mut Vec<u8>) -> dr_prove::Asked uses alloc {
+    let mut a = dr_prove::Asked { item: vec_new(), export: vec_new(), report: vec_new(), profile: cmd_inputs::ANY };
+    let mut chosen = false;
+    let count = cert_text::entries(&args);
+    let mut i = 0usize;
+    while i < count && problem.len() == 0 decreases count-i {
+        let arg = cert_text::entry(&args,i);
+        i += 1;
+        if is(&arg,b"--native-proofs") || is(&arg,b"--lean-proofs") {
+            if chosen { put(&mut problem,b"select a single proof profile"); }
+            chosen = true;
+            a.profile = if is(&arg,b"--lean-proofs") { cmd_inputs::LEAN } else { cmd_inputs::LINEAR };
+            continue;
+        }
+        if is(&arg,b"--search") { put(&mut problem,b"`kamotsu prove --search` (running an Omoikane/Naobi provider) is not supported in 0.1"); continue; }
+        let known = is(&arg,b"--item") || is(&arg,b"--export") || is(&arg,b"--report");
+        if !known || i == count { let words = fill(b"unexpected `{}` for `kamotsu prove`",&arg,b"",b""); put(&mut problem,&words); continue; }
+        let value = cert_text::entry(&args,i);
+        i += 1;
+        // The last one of a repeated option counts.
+        if is(&arg,b"--item") { cert_text::reset(&mut a.item,&value); }
+        if is(&arg,b"--export") { cert_text::reset(&mut a.export,&value); }
+        if is(&arg,b"--report") { cert_text::reset(&mut a.report,&value); }
+    }
+    a
+}
+
+fn prove(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    let mut problem: Vec<u8> = vec_new();
+    let a = prove_options(&f.rest,&mut problem);
+    if problem.len() > 0 { return usage(&problem); }
+    let s = dr_stage::stages(&carried);
+    let o = cmd_approval::operation(b"prove",cmd_inputs::ANY,false);
+    let mut unused = cmd_history::start(&root,false);
+    let made = match dr_load::load(&mut r,&root,&f,&o,false,&carried,&mut unused) { Some(found) => found, None => { return 1; }, };
+    let dir = dr_prove::prepare(&mut r,&made,&root,b"proof");
+    if dir.len() == 0 { return 1; }
+    let code = dr_prove::prove(&mut r,&made,&s,&dir,&root,&a);
+    dr_stage::remove(&dir);
+    code
+}
+
+pub fn build(r: &mut Reporter, root: &[u8], f: &Flags, o: &cmd_plan::Options, workspace: bool, remarks: bool, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    if remarks { return absent(&mut r,b"build --explain-performance"); }
+    if !o.release { return dr_build::build(&mut r,&root,&f,&carried); }
+    let a = dr_release::Asked { locked: o.locked, asked: o.asked, grouped: workspace };
+    dr_release::release(&mut r,&root,&f,&a,&carried)
+}
+
+pub fn run(r: &mut Reporter, root: &[u8], command: &[u8], f: &Flags) -> i32 uses alloc,env,fs,io,time {
+    let mut problem: Vec<u8> = vec_new();
+    let carried = rc_archive::load(&mut problem);
+    if problem.len() > 0 { cmd_report::refuse(&mut r,b"K0002",&problem); return 1; }
+    let count = cert_text::entries(&f.rest);
+    if is(&command,b"check") {
+        if count == 0 { return dr_build::check(&mut r,&root,&f,&carried); }
+        for i in 0usize..count {
+            let word = cert_text::entry(&f.rest,i);
+            if std::bytes::starts_with(&word,b"--") && !is(&word,b"--strict-dependencies") {
+                let text = cert_text::fill(b"unknown option `{}` for `kamotsu check`",&word,b"",b"");
+                return usage(&text);
+            }
+        }
+        let word = cert_text::entry(&f.rest,0);
+        if count == 1 && is(&word,b"--strict-dependencies") { return dr_strict::check(&mut r,&root,&f,&carried); }
+        return usage(b"`kamotsu check` takes only --strict-dependencies");
+    }
+    if is(&command,b"prove") { return prove(&mut r,&root,&f,&carried); }
+    if is(&command,b"run") { return dr_run::run(&mut r,&root,&f,&carried); }
+    if is(&command,b"proof-coverage") { return dr_explain::coverage(&mut r,&root,&f,&carried); }
+    if is(&command,b"audit") { return dr_audit::audit(&mut r,&root,&f,&carried); }
+    if is(&command,b"review") { return dr_audit::review(&mut r,&root,&f,&carried); }
+    if is(&command,b"verify") { return dr_verify::verify(&mut r,&root,&f,&carried); }
+    if is(&command,b"lint") { return dr_run::lint(&mut r,&root,&f,&carried); }
+    if is(&command,b"test") {
+        for i in 0usize..count { let word = cert_text::entry(&f.rest,i); if is(&word,b"--bounds") { return dr_bounds::bounds(&mut r,&root,&f,&carried); } }
+        return dr_run::test(&mut r,&root,&f,&carried);
+    }
+    absent(&mut r,&command)
+}

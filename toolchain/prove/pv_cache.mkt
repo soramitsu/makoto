@@ -105,6 +105,13 @@ fn try_lease(store: &[u8], key: &[u8]) -> Slot uses alloc,fs {
     Slot { held: if same < 0 { same } else { MISSING }, path: path }
 }
 
+// What an error on the object means for the store.
+fn unread(code: i64) -> usize {
+    if code == MISSING { return MISS; }
+    if code == TOO_LARGE || code == INVALID { return REJECTED; }
+    UNAVAILABLE
+}
+
 // The witness of the key. A link, another kind of file or one that is too
 // large is refused unread.
 pub fn read(s: &Slot, data: &mut Vec<u8>) -> usize uses alloc,fs {
@@ -114,14 +121,12 @@ pub fn read(s: &Slot, data: &mut Vec<u8>) -> usize uses alloc,fs {
     if there < 0 { return UNAVAILABLE; }
     if load64(&words,0) & 0o170000 != host::REGULAR { return REJECTED; }
     if load64(&words,48) > LARGEST as u64 { return REJECTED; }
-    match host::read_in(s.held,&EVIDENCE,LARGEST) {
-        Ok(bytes) => { cert_text::put(&mut data,&bytes); return HIT; },
-        Err(code) => {
-            if code == MISSING { return MISS; }
-            if code == TOO_LARGE || code == INVALID { return REJECTED; }
-            return UNAVAILABLE;
-        },
-    }
+    let bytes = match host::read_in(s.held,&EVIDENCE,LARGEST) {
+        Ok(all) => all,
+        Err(code) => { return unread(code); },
+    };
+    cert_text::put(&mut data,&bytes);
+    HIT
 }
 
 pub fn discard(s: &Slot) -> bool uses fs { host_calls::sys_unlink_in(s.held,&EVIDENCE) == 0 }

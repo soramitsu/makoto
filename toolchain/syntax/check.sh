@@ -27,12 +27,18 @@ modules='toolchain/base/diag toolchain/syntax/syn_ast toolchain/syntax/syn_codes
     toolchain/syntax/syn_unicode toolchain/syntax/syn_lex toolchain/syntax/syn_check
     toolchain/syntax/syn_parse toolchain/syntax/syn_format toolchain/syntax/syn_utf8'
 
-# The diagnostic list and its two renderers.
+# The diagnostic list and its two renderers, canonical JSON and digests.
 base() {
     printf 'fn main() {}\n' > "$tmp/base.mkt"
     build "$tmp/base.mkt" "$tmp/base" --tests "$tmp/base-tests" -- \
         toolchain/base/diag toolchain/base/diag_test
     "$tmp/base-tests"
+    build "$tmp/base.mkt" "$tmp/canon" --tests "$tmp/canon-tests" \
+        --std "bytes byte_index decimal hex unicode json json_string utf8 fs path file_buffer little_endian byte_writer
+            float_shortest binary64 sha256 file_snapshot" -- \
+        toolchain/base/diag toolchain/certify/cert_text toolchain/certify/cert_number toolchain/certify/cert_value \
+        toolchain/certify/cert_json toolchain/certify/cert_digest toolchain/base/canon_test
+    "$tmp/canon-tests"
 }
 
 # The unit tests, the case files and the stored sources.

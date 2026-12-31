@@ -1,0 +1,122 @@
+// The programs that the search observers read: one Makoto module, or a Core
+// program in JSON. Everything here is production's own reading of them.
+use image::Image;
+use core_types::put;
+
+pub struct Found {
+    // False when the program is refused. `why` then says so, and `p` is empty.
+    pub good: bool,
+    pub p: Image,
+    pub why: Vec<u8>,
+}
+
+pub fn holds(text: &[u8], part: &[u8]) -> bool { cg_text::contains(&text,&part) }
+
+// The contracts of the built-in functions, which build.sh puts into this
+// program. The front end takes them from no other place.
+fn contracts() -> Option<Vec<u8>> uses alloc,env {
+    let mut all: Vec<u8> = vec_new();
+    let mut part = [0u8;32768];
+    let mut size = host_calls::sys_embedded(0,&mut part);
+    while size > 0 {
+        put(&mut all,&part[0..size as usize]);
+        size = host_calls::sys_embedded(all.len() as u64,&mut part);
+    }
+    if size < 0 || all.len() == 0 { return None; }
+    Some(all)
+}
+
+// The codes and messages of a refusal, cut to 200 characters.
+fn reasons(e: &fr_state::Env) -> Vec<u8> uses alloc {
+    let list = fr_declare::sorted(&e.diags);
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while i < diag::count(&list) && out.len() < 1024 {
+        if i > 0 { put(&mut out,b"; "); }
+        diag::put_code(&mut out,&list,i);
+        put(&mut out,b" ");
+        diag::put_message(&mut out,&list,i);
+        i += 1;
+    }
+    let mut end = 0usize;
+    let mut chars = 0usize;
+    while end < out.len() {
+        if out[end] < 128 || out[end] >= 192 {
+            if chars == 200 { break; }
+            chars += 1;
+        }
+        end += 1;
+    }
+    let mut first: Vec<u8> = vec_new();
+    put(&mut first,&out[0..end]);
+    first
+}
+
+fn refused(why: &[u8]) -> Option<Found> uses alloc {
+    let nothing = image::empty()?;
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text,&why);
+    let f = Found { good: false, p: nothing, why: text };
+    Some(f)
+}
+
+pub fn from_core(text: &[u8]) -> Option<Found> uses alloc {
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let p = match image::decode(&s,ty,&text) { Some(p) => p, None => { return refused(b"not a Core program"); }, };
+    let none: Vec<u8> = vec_new();
+    let f = Found { good: true, p: p, why: none };
+    Some(f)
+}
+
+// A single module has no manifest that names its language, so the older one
+// comes first. The later one then gives the reasons of a refusal.
+fn check(text: &[u8], package: &[u8], v02: bool, given: &[u8], core: &mut Vec<u8>, why: &mut Vec<u8>) -> Option<bool> uses alloc {
+    let mut e = fr_state::env(v02)?;
+    let mut input = diag::sources();
+    let file = diag::add_source(&mut input,b"src/main.mkt",&text);
+    let names = fr_load::Names { linked: vec_new(), std: vec_new(), legacy: vec_new() };
+    let accepted = fr_load::load(&mut e,&input,&names) && fr_program::check(&mut e,&package,&given);
+    if !accepted {
+        if v02 { let words = reasons(&e); put(&mut why,&words); }
+        return Some(false);
+    }
+    let json = fr_program::core_json(&e)?;
+    put(&mut core,&json);
+    Some(true)
+}
+
+// The Core of one module of a package in one version of the language. The
+// answer is false when that version refuses it.
+pub fn core_of(text: &[u8], package: &[u8], v02: bool, core: &mut Vec<u8>) -> Option<bool> uses alloc,env {
+    let given = contracts()?;
+    let mut why: Vec<u8> = vec_new();
+    check(&text,&package,v02,&given,&mut core,&mut why)
+}
+
+// A module without an entry point gets an empty one.
+pub fn from_source(text: &[u8]) -> Option<Found> uses alloc,env {
+    let given = contracts()?;
+    let mut whole: Vec<u8> = vec_new();
+    put(&mut whole,&text);
+    if !holds(&text,b"fn main(") { put(&mut whole,b"\nfn main() {}\n"); }
+    let mut core: Vec<u8> = vec_new();
+    let mut why: Vec<u8> = vec_new();
+    let mut good = check(&whole,b"cdiff",false,&given,&mut core,&mut why)?;
+    if !good { good = check(&whole,b"cdiff",true,&given,&mut core,&mut why)?; }
+    if !good { return refused(&why); }
+    from_core(&core)
+}
+
+// The modules with a public function, as identities of their names.
+pub fn public_modules(p: &Image) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let fns = image::get(&p,p.root,core_ids::PROGRAM_FNS);
+    for i in 0usize..image::len(&p,fns) {
+        let f = image::item(&p,fns,i);
+        if image::get(&p,f,core_ids::FUNC_PUBLIC) == 0 { continue; }
+        let name = image::get(&p,image::get(&p,f,core_ids::FUNC_NAME),core_ids::QNAME_MODULE);
+        if !cg_unit::has(&out,name) { cg_unit::push(&mut out,name); }
+    }
+    out
+}

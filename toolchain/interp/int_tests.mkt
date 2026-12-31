@@ -78,7 +78,8 @@ fn shapes() -> Option<Image> uses alloc {
     put_local(&mut t,b"{\"Array\":[{\"Int\":\"U8\"},1]}",false);
     put_local(&mut t,b"{\"Int\":\"U8\"}",false);
     put_local(&mut t,b"{\"Array\":[{\"Int\":\"U32\"},1]}",false);
-    put(&mut t,b"],\"name\":{\"module\":\"main\",\"name\":\"shapes\"},\"params\":[{\"local\":7,\"mode\":\"Value\"},{\"local\":8,\"mode\":\"Value\"}],\"public\":false,\"requires\":[],\"ret\":\"Unit\",\"span\":{\"file\":0,\"hi\":0,\"lo\":0},\"test\":false}],");
+    put(&mut t,b"],\"name\":{\"module\":\"main\",\"name\":\"shapes\"},\"params\":[{\"local\":7,\"mode\":\"Value\"},{\"local\":8,\"mode\":\"Value\"}],\"public\":false,\"requires\":[],\"ret\":\"Unit\",\"span\":{\"file\":0,\"hi\":0,\"lo\":0},\"test\":false},");
+    put(&mut t,b"{\"body\":null,\"decreases\":[],\"effects\":[],\"ensures\":[],\"intrinsic\":\"PrintInt\",\"locals\":[],\"name\":{\"module\":\"@builtin\",\"name\":\"print_int\"},\"params\":[],\"public\":true,\"requires\":[],\"ret\":\"Unit\",\"span\":{\"file\":0,\"hi\":0,\"lo\":0},\"test\":false}],");
     put(&mut t,b"\"lemmas\":[],\"package\":\"shapes\",\"spec_fns\":[],\"types\":[{\"Enum\":{\"name\":{\"module\":\"main\",\"name\":\"Color\"},\"span\":{\"file\":0,\"hi\":0,\"lo\":0},\"variants\":[\"Red\",\"Green\"]}},");
     put(&mut t,b"{\"Struct\":{\"copy\":true,\"fields\":[{\"name\":\"color\",\"ty\":{\"Enum\":0}},{\"name\":\"enabled\",\"ty\":\"Bool\"}],\"name\":{\"module\":\"main\",\"name\":\"Pair\"},\"span\":{\"file\":0,\"hi\":0,\"lo\":0}}}]}");
     let s = image::schema()?;
@@ -124,6 +125,8 @@ fn check(p: &Image, x: &mut int_state::Exec, v: V, k: usize, good: bool) uses al
 fn shape_cases() -> Option<bool> uses alloc {
     let p = shapes()?;
     let mut x = int_state::exec(&p);
+    // The state itself holds the shared reason of unchecked contracts.
+    let held = x.h.live;
     let unit = int_heap::plain(int_heap::UNIT);
     check(&p,&mut x,unit,UNIT,true);
     let inner = record(&mut x.h,1,2);
@@ -145,7 +148,7 @@ fn shape_cases() -> Option<bool> uses alloc {
     let long = bytes(&mut x.h);
     check(&p,&mut x,long,ONE,false);
     check(&p,&mut x,int_heap::number(core_ids::INTTY_U8,256),BYTE,false);
-    assert x.h.live == 0;
+    assert x.h.live == held;
     Some(true)
 }
 
@@ -190,4 +193,50 @@ fn argument_cases() -> Option<bool> uses alloc {
 fn arguments_of_another_type_are_refused_before_the_call() uses alloc {
     let done = match argument_cases() { Some(b) => b, None => false, };
     assert done;
+}
+
+// A call that cannot begin says why.
+fn stopped(p: &Image, x: &mut int_state::Exec, fid: u64, cells: usize, text: &[u8]) uses alloc {
+    let mut args: Vec<u64> = vec_new();
+    let ok = vec_try_reserve(&mut args,cells);
+    assert ok;
+    for i in 0usize..cells { vec_push(&mut args,0); }
+    let none: Vec<u64> = vec_new();
+    let mut message: Vec<u8> = vec_new();
+    let frame = int_run::prepare(&mut x,&p,fid,&args,&none,&mut message);
+    assert frame == 0;
+    assert message.len() == text.len();
+    for i in 0usize..text.len() { assert message[i] == text[i]; }
+}
+
+fn call_cases() -> Option<bool> uses alloc {
+    let p = shapes()?;
+    let mut x = int_state::exec(&p);
+    stopped(&p,&mut x,999,0,b"no function #999");
+    stopped(&p,&mut x,1,0,b"bad arguments: @builtin::print_int is an intrinsic");
+    stopped(&p,&mut x,0,0,b"bad arguments: main::shapes takes 2 executable and 0 ghost arguments, given 0 and 0");
+    stopped(&p,&mut x,0,6,b"bad arguments: main::shapes takes 2 executable and 0 ghost arguments, given 3 and 0");
+    Some(true)
+}
+
+#[test]
+fn a_call_that_cannot_begin_says_why() uses alloc {
+    let done = match call_cases() { Some(b) => b, None => false, };
+    assert done;
+}
+
+// The record of the options, against the lines that the reference printed.
+fn recorded(sched_seed: u64, how: u64, n: u64, world: &[u8], text: &[u8]) uses alloc {
+    let record = int_record::options_record(sched_seed,how,n,&world);
+    match record { Some(line) => { assert std::byte_index::compare(&line,&text) == 0; }, None => { assert false; }, }
+}
+
+#[test]
+fn the_options_are_recorded_unless_all_are_defaults() uses alloc {
+    recorded(0,int_record::NOTHING_FAILS,0,b"",b"");
+    recorded(7,int_record::NUMBER_FAILS,3,b"",b"{\"alloc_fail\":{\"at\":3},\"kind\":\"interpreter-options\",\"sched_seed\":7,\"schema\":\"makoto.kamotsu.message.v0\",\"world\":null}\n");
+    recorded(0,int_record::SEED_FAILS,5,b"",b"{\"alloc_fail\":{\"seed\":5},\"kind\":\"interpreter-options\",\"sched_seed\":0,\"schema\":\"makoto.kamotsu.message.v0\",\"world\":null}\n");
+    recorded(0,int_record::NOTHING_FAILS,0,b"w.json",b"{\"alloc_fail\":null,\"kind\":\"interpreter-options\",\"sched_seed\":0,\"schema\":\"makoto.kamotsu.message.v0\",\"world\":\"w.json\"}\n");
+    let wrong = int_record::options_record(0,3,0,b"");
+    match wrong { Some(_) => { assert false; }, None => {}, }
 }

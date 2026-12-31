@@ -28,7 +28,9 @@ pub fn field(p: &Image, members: u64, i: usize) -> u64 {
     get(&p,item(&p,members,i),core_ids::FIELDDEF_TY)
 }
 
-pub fn read(p: &Image, index: usize) -> Option<Tree> {
+// Finite comparison enumerates records directly, including trees whose
+// only variation is their shape. It does not use the learner's sample row.
+pub fn finite(p: &Image, index: usize) -> Option<Tree> {
     let output = row_layout::teacher(&p,index,false,true)?;
     let f = item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),index);
     if get(&p,f,core_ids::FUNC_INTRINSIC) != 0 { return None; }
@@ -50,7 +52,25 @@ pub fn read(p: &Image, index: usize) -> Option<Tree> {
     }
     let root = get(&p,item(&p,locals,0),core_ids::LOCALDECL_TY);
     if tag(&p,root) != core_ids::TY_STRUCT { return None; }
-    let id = payload(&p,root);
+    let r = shape(&p,payload(&p,root))?;
+    Some(Tree { fields: r.fields, links: r.links, steps: n == 2, output: output, id: r.id, members: r.members })
+}
+
+// A scalar readout and a row writer can take the same recursive argument.
+// Only the writer needs an output layout or a step parameter.
+#[derive(Copy)]
+pub struct Shape {
+    pub fields: usize,
+    pub links: usize,
+    pub id: u64,
+    pub members: u64,
+}
+
+fn structure(t: Tree) -> Shape {
+    Shape { fields: t.fields, links: t.links, id: t.id, members: t.members }
+}
+
+pub fn shape(p: &Image, id: u64) -> Option<Shape> {
     if id >= core_types::type_count(&p) as u64 { return None; }
     let def = core_types::type_def(&p,id);
     if tag(&p,def) != core_ids::TYPEDEF_STRUCT { return None; }
@@ -69,8 +89,31 @@ pub fn read(p: &Image, index: usize) -> Option<Tree> {
         links += 1;
     }
     let fields = len(&p,members)-links;
-    if fields == 0 || fields > 16 || links == 0 || links > 2 { return None; }
-    Some(Tree { fields: fields, links: links, steps: n == 2, output: output, id: id, members: members })
+    if links == 0 || links > 2 { return None; }
+    Some(Shape { fields: fields, links: links, id: id, members: members })
+}
+
+// visit() decodes a sample into 16 payload slots and at most two links.
+fn sample_width(t: Tree) -> bool {
+    t.fields >= 1 && t.fields <= 16 && t.links >= 1 && t.links <= 2
+}
+
+pub fn read(p: &Image, index: usize) -> Option<Tree> {
+    let t = finite(&p,index)?;
+    if !sample_width(t) { return None; }
+    Some(t)
+}
+
+// Check the counts against the declaration before using them in offsets.
+pub fn checked_stride(p: &Image, t: Tree) -> Option<usize> {
+    stride_of(&p,structure(t))
+}
+
+fn stride_of(p: &Image, t: Shape) -> Option<usize> {
+    if t.links == 0 || t.links > 2 || t.members >= p.cells.len() as u64 { return None; }
+    let n = len(&p,t.members);
+    if n < t.links || n-t.links != t.fields || n > p.cells.len()-1-(t.members as usize) { return None; }
+    Some(n)
 }
 
 pub fn fits(p: &Image, ty: u64, value: i64) -> bool {
@@ -82,8 +125,8 @@ pub fn fits(p: &Image, ty: u64, value: i64) -> bool {
 
 // Check that the postorder data describes a single tree. Reading the
 // links backwards must consume exactly the pending child subtrees.
-fn valid(p: &Image, t: Tree, nodes: &[u64]) -> bool uses alloc {
-    let stride = t.fields+t.links;
+fn valid(p: &Image, t: Shape, nodes: &[u64]) -> bool uses alloc {
+    let stride = match stride_of(&p,t) { Some(n) => n, None => { return false; }, };
     if nodes.len() == 0 || nodes.len()%stride != 0 || nodes.len()/stride > 8192 { return false; }
     let mut pending: Vec<usize> = vec_new();
     if !vec_try_reserve(&mut pending,nodes.len()/stride) { return false; }
@@ -96,6 +139,7 @@ fn valid(p: &Image, t: Tree, nodes: &[u64]) -> bool uses alloc {
                 pos += 1;
             }
         }
+        if pos != i*stride+t.fields { return false; }
         for j in 0usize..t.links {
             let child = nodes[(i+1)*stride-1-j];
             if child != u64::MAX {
@@ -110,7 +154,7 @@ fn valid(p: &Image, t: Tree, nodes: &[u64]) -> bool uses alloc {
 
 // Each node except the root transfers ownership to exactly one parent.
 // Keep the descendant addresses borrowed for fixed-output subtree queries.
-fn build(h: &mut Heap, p: &Image, t: Tree, nodes: &[u64], base: usize) -> Option<Vec<V>> uses alloc {
+fn build(h: &mut Heap, p: &Image, t: Shape, nodes: &[u64], base: usize) -> Option<Vec<V>> uses alloc {
     let stride = t.fields+t.links;
     let mut records: Vec<V> = vec_new();
     if !vec_try_reserve(&mut records,nodes.len()/stride) { return None; }
@@ -140,14 +184,23 @@ fn build(h: &mut Heap, p: &Image, t: Tree, nodes: &[u64], base: usize) -> Option
     Some(records)
 }
 
+// Take ownership of the root only after checking every payload and child
+// index. The parent owns the descendants, including their boxes.
+pub fn materialize(h: &mut Heap, p: &Image, id: u64, nodes: &[u64]) -> Option<V> uses alloc {
+    let t = shape(&p,id)?;
+    if !valid(&p,t,&nodes) { return None; }
+    let records = build(&mut h,&p,t,&nodes,0)?;
+    Some(records[records.len()-1])
+}
+
 // Replays supply one tree with local child indices and keep the returned
 // arguments alive across executions. Release them once after the last run.
 pub fn arguments(h: &mut Heap, p: &Image, t: Tree, nodes: &[u64], steps: Option<u64>)
     -> Option<Vec<u64>> uses alloc {
-    if t.steps != (steps != None) || !valid(&p,t,&nodes) { return None; }
+    if t.steps != (steps != None) || !valid(&p,structure(t),&nodes) { return None; }
     let mut args: Vec<u64> = vec_new();
     if !vec_try_reserve(&mut args,4) { return None; }
-    let records = build(&mut h,&p,t,&nodes,0)?;
+    let records = build(&mut h,&p,structure(t),&nodes,0)?;
     let root = records[records.len()-1];
     vec_push(&mut args,root.t);
     vec_push(&mut args,root.d);
@@ -220,7 +273,7 @@ fn visit(p: &Image, t: Tree, doc: &[u8], pos: usize, depth: usize, forest: &mut 
 }
 
 pub fn decode(p: &Image, t: Tree, data: &[u8]) -> Option<Forest> uses alloc {
-    if data.len() > 16777216 { return None; }
+    if !sample_width(t) || data.len() > 16777216 { return None; }
     let doc = std::json_text::compact(&data)?;
     if doc.len() < 2 || doc[0] != 91 { return None; }
     let mut forest = Forest { nodes: vec_new(), roots: vec_new(), steps: vec_new(),
@@ -275,7 +328,7 @@ pub fn collect(x: &mut int_state::Exec, p: &Image, index: usize, data: &[u8], mo
     let mut base = 0usize;
     for i in 0usize..forest.roots.len() {
         let end = forest.roots[i]+1;
-        let records = build(&mut x.h,&p,t,&forest.nodes[base*stride..end*stride],base)?;
+        let records = build(&mut x.h,&p,structure(t),&forest.nodes[base*stride..end*stride],base)?;
         let last = records.len()-1;
         let start = if t.output.owned { last } else { 0usize };
         let steps = if t.steps { forest.steps[i] } else { 0u64 };

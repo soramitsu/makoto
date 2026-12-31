@@ -87,12 +87,14 @@ fn sized(a: i64, b: i64) -> i64 { if a < b { b - a } else { a - b } }
 // Divide by 256 to 65,535. A power of two within the error limit wins, then
 // less error in total, then the smaller divisor.
 pub fn divisor(x: &[u64], y: &[u64], error: i64) -> i64 uses alloc {
+    if x.len() == 0 || x.len() != y.len() || error < 0 { return 0; }
     let limit = if error > 255 { 255 } else { error };
     let mut low = 256i64;
     let mut high = 65535i64;
     for i in 0usize..y.len() {
         // The quotient stays at least `least` up to one divisor, and at most
         // `most` from another.
+        if x[i] > 65535 || y[i] > 255 { return 0; }
         let value = x[i] as i64;
         let label = y[i] as i64;
         let least = if label > limit { label - limit } else { 0 };
@@ -141,9 +143,30 @@ fn note(kinds: &mut Vec<Kind>, family: usize, capacity: usize, limit: usize) use
     vec_push(&mut kinds, kind);
 }
 
+// Keep the first exact column as a separate affine trial. On binary
+// sequences, for instance, a fitted combination of several counters may
+// agree with drops on the training set and disagree on longer sequences.
+fn projection(x: &[u64], y: &[u64], d: usize, out: &mut Models) uses alloc {
+    let mut m = [0u64;21];
+    for j in 0usize..d {
+        let mut i = 0usize;
+        while i < y.len() && x[i*d+j] == y[i] { i += 1; }
+        if i == y.len() {
+            m[0] = 5;
+            m[1] = d as u64;
+            m[2] = 1;
+            m[5+j] = 1;
+            model::push(&mut out,&m[0..5+d]);
+            return;
+        }
+    }
+    // Keep the trial aligned with its refit even if no column matched.
+    model::push(&mut out,&m[0..0]);
+}
+
 // Fit all kinds to some rows. Trees with an error limit see `all` of them,
 // because one missing output can already move their intervals.
-fn propose(x: &[u64], y: &[u64], all_x: &[u64], all_y: &[u64], b: &Box, c: &Config, out: &mut Models, kinds: &mut Vec<Kind>) uses alloc {
+fn propose(x: &[u64], y: &[u64], all_x: &[u64], all_y: &[u64], b: &Box, c: &Config, columns: bool, out: &mut Models, kinds: &mut Vec<Kind>) uses alloc {
     let d = b.count;
     let auto = c.family == AUTO;
     if auto || c.family == CONSTANT {
@@ -180,6 +203,10 @@ fn propose(x: &[u64], y: &[u64], all_x: &[u64], all_y: &[u64], b: &Box, c: &Conf
     if auto || c.family == DEEP {
         network::deep(&x, &y, d, b.low, b.high, b.lows[0] + (b.highs[0] - b.lows[0] + 1) / 2, &mut out);
         for i in 2usize..5 { note(&mut kinds, DEEP, i, 0); }
+    }
+    if columns && (auto || c.family == AFFINE) {
+        projection(&x,&y,d,&mut out);
+        note(&mut kinds, AFFINE, 0, 0);
     }
     if auto || c.family == TREE || c.family == ERROR_TREE {
         bounded::fit(&all_x, &all_y, d, c.error, &mut out);
@@ -297,8 +324,43 @@ fn equal(a: &Models, i: usize, b: &Models, k: usize) -> bool {
     model::same(&a.cells[model::first(&a, i)..a.ends[i]], &b.cells[model::first(&b, k)..b.ends[k]])
 }
 
-// Search for one output and add its trials.
+fn supported(low: i64, high: i64) -> bool {
+    low >= -2147483648 && low <= high && high <= 4294967295
+}
+
+// Validate the whole table before partitioning it. A held-out row or a
+// row beyond the fitting limit must still have the declared types.
+fn valid(x: &[u64], y: &[u64], b: &Box) -> bool {
+    let d = b.count;
+    if d == 0 || d > 16 || y.len() == 0 || y.len() > 65536 || x.len() != y.len() * d
+        || !supported(b.low, b.high) { return false; }
+    for j in 0usize..d {
+        if !supported(b.lows[j], b.highs[j]) { return false; }
+    }
+    for i in 0usize..y.len() {
+        let label = signed(y[i]);
+        if label < b.low || label > b.high { return false; }
+        for j in 0usize..d {
+            let value = signed(x[i * d + j]);
+            if value < b.lows[j] || value > b.highs[j] { return false; }
+        }
+    }
+    true
+}
+
+// Search for one output and add its trials. An invalid table adds no
+// choices and leaves earlier outputs intact.
 pub fn run(x: &[u64], y: &[u64], b: &Box, c: &Config, s: &mut Search, trials: &mut Vec<Trial>, kept: &mut Models) uses alloc {
+    fit_table(&x,&y,&b,&c,false,&mut s,&mut trials,&mut kept);
+}
+
+// Sequence fits also try a single input column on each split independently.
+pub fn ordered(x: &[u64], y: &[u64], b: &Box, c: &Config, s: &mut Search, trials: &mut Vec<Trial>, kept: &mut Models) uses alloc {
+    fit_table(&x,&y,&b,&c,true,&mut s,&mut trials,&mut kept);
+}
+
+fn fit_table(x: &[u64], y: &[u64], b: &Box, c: &Config, columns: bool, s: &mut Search, trials: &mut Vec<Trial>, kept: &mut Models) uses alloc {
+    if !valid(&x, &y, &b) { return; }
     let d = b.count;
     let rows = y.len();
     let order = shuffled(rows);
@@ -315,10 +377,10 @@ pub fn run(x: &[u64], y: &[u64], b: &Box, c: &Config, s: &mut Search, trials: &m
     let mut last = model::empty();
     let mut kinds: Vec<Kind> = vec_new();
     let mut again: Vec<Kind> = vec_new();
-    propose(&tx[0..split * d], &ty[0..split], &tx[0..split * d], &ty[0..split], &b, &c, &mut first, &mut kinds);
+    propose(&tx[0..split * d], &ty[0..split], &tx[0..split * d], &ty[0..split], &b, &c, columns, &mut first, &mut kinds);
     let wide = c.family == SCALE || c.family == ERROR_TREE;
-    if wide { propose(&x, &y, &x, &y, &b, &c, &mut last, &mut again); }
-    else { propose(&tx, &ty, &x, &y, &b, &c, &mut last, &mut again); }
+    if wide { propose(&x, &y, &x, &y, &b, &c, columns, &mut last, &mut again); }
+    else { propose(&tx, &ty, &x, &y, &b, &c, columns, &mut last, &mut again); }
 
     let names = plain(d);
     let begin = s.ranked.len();
@@ -359,6 +421,38 @@ pub fn run(x: &[u64], y: &[u64], b: &Box, c: &Config, s: &mut Search, trials: &m
     assert vec_try_reserve(&mut s.trial_ends, 1) && vec_try_reserve(&mut s.ranked_ends, 1);
     vec_push(&mut s.trial_ends, trials.len());
     vec_push(&mut s.ranked_ends, s.ranked.len());
+}
+
+#[test]
+fn projection_chooses_again_after_validation() uses alloc {
+    let b = Box { count: 2, lows: [0i64;16], highs: [1i64;16], low: 0, high: 1 };
+    let mut x = [0u64;10];
+    let mut y = [0u64;5];
+    let order = shuffled(5);
+    let held = order[4];
+    // Both columns agree on the training partition. Only the second
+    // agrees on the last row, so validation must record a miss.
+    y[held] = 1;
+    x[2*held+1] = 1;
+    let c = Config { family: AFFINE, objective: LATENCY, error: 0 };
+    let mut s = start();
+    let mut trials: Vec<Trial> = vec_new();
+    let mut kept = model::empty();
+    ordered(&x,&y,&b,&c,&mut s,&mut trials,&mut kept);
+    assert trials.len() == 2 && s.training == 4 && s.validation == 1;
+    let t = trials[1];
+    assert t.validated && t.before_most == 1 && t.before_exact == 0;
+    assert t.exact == 5 && t.most == 0;
+    let direct = [5u64,2,1,0,0,0,1];
+    assert model::same(&kept.cells[model::first(&kept,t.model)..kept.ends[t.model]],&direct);
+    x[2*held+1] = 0;
+    ordered(&x,&y,&b,&c,&mut s,&mut trials,&mut kept);
+    assert trials.len() == 4 && trials[3].outcome == NO_FIT;
+    run(&x,&y,&b,&c,&mut s,&mut trials,&mut kept);
+    assert trials.len() == 5;
+    let constant = Config { family: CONSTANT, objective: LATENCY, error: 0 };
+    ordered(&x,&y,&b,&constant,&mut s,&mut trials,&mut kept);
+    assert trials.len() == 6;
 }
 
 #[test]

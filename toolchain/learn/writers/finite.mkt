@@ -10,6 +10,7 @@ use std::byte_writer::put;
 use std::byte_writer::number;
 use image::Image;
 use paired::Stats;
+use std::byte_writer::Writer;
 
 pub struct Domain {
     tree: bool,
@@ -46,6 +47,7 @@ pub fn domain(input: &[u8]) -> Option<Domain> uses alloc {
         let item = element(&doc,pos)?;
         let v = std::json_value::signed(&doc,pos)?;
         if (!tree && (v < 0 || v > 255)) || (v == 0 && doc[pos] == 45) { return None; }
+        for j in 0usize..values.len() { if values[j] == v { return None; } }
         vec_push(&mut values,v);
         pos = item.next;
     }
@@ -63,6 +65,12 @@ pub fn domain(input: &[u8]) -> Option<Domain> uses alloc {
             }
         },
         None => {},
+    }
+    if steps.len() > 1 {
+        let mut sorted: Vec<u64> = vec_new();
+        if !vec_try_reserve(&mut sorted,steps.len()) { return None; }
+        for i in 0usize..steps.len() { vec_push(&mut sorted,steps[i]); }
+        if std::statistics::distinct_u64(&mut sorted) != steps.len() { return None; }
     }
     let mut all = false;
     match take(&mut keys,b"allocation") {
@@ -106,44 +114,99 @@ pub fn describe(out: &mut std::byte_writer::Writer, d: &Domain) uses alloc {
     put(&mut out,b"}");
 }
 
-// Step count is the low digit of the domain rank. It does not affect
-// the input columns, so the references remain valid across those calls.
-fn run(x: &mut int_state::Exec, p: &Image, pair: paired::Pair, args: &mut [u64], d: &Domain,
-       before: Stats) -> Option<Stats> uses alloc, io {
-    if d.steps.len() == 0 { return paired::compare(&mut x,&p,pair,&args,before); }
+// The horizon is the low digit of each rank. Hold the input columns
+// across the inner loop, then release them even on a failed comparison.
+fn step(d: &Domain, index: usize) -> Option<u64> {
+    if d.steps.len() == 0 { return None; }
+    Some(d.steps[index])
+}
+
+fn run(x: &mut int_state::Exec, p: &Image, pair: paired::Pair, args: &mut [u64],
+       d: &Domain, before: Stats, index: &mut usize, detail: &mut Writer)
+    -> Option<Stats> uses alloc, io {
+    if d.steps.len() == 0 { return paired::checked(&mut x,&p,pair,&args,before,&mut detail); }
     let last = args.len()-1;
     let mut total = before;
     for i in 0usize..d.steps.len() {
+        index = i;
         args[last] = d.steps[i];
-        let updated = paired::compare(&mut x,&p,pair,&args,total)?;
+        let updated = paired::checked(&mut x,&p,pair,&args,total,&mut detail)?;
         total = updated;
     }
     Some(total)
 }
 
-fn first(d: &Domain) -> Option<u64> {
-    if d.steps.len() == 0 { return None; }
-    Some(d.steps[0])
+// Match the graph and tree input readers. Reserve the optional comma,
+// the closing bracket and the newline added by the file command.
+fn fits_listing(written: usize, next: usize, comma: bool) -> bool {
+    let extra = if comma { 3usize } else { 2usize };
+    let limit = 16777216usize-extra;
+    written <= limit && next <= limit-written
 }
 
-fn graphs(p: &Image, pair: paired::Pair, c: graph_args::Channels, d: &Domain)
+fn append(out: &mut Writer, input: &[u8], totals: &mut Stats) -> Option<()> uses alloc {
+    let written = std::byte_writer::length(&out)?;
+    if !fits_listing(written,input.len(),totals.inputs != 0) { return None; }
+    if totals.inputs != 0 { put(&mut out,b","); }
+    put(&mut out,&input);
+    totals.inputs += 1;
+    Some(())
+}
+
+#[test]
+fn listing_reserves_its_delimiters() {
+    assert fits_listing(1,16777213,false);
+    assert !fits_listing(1,16777214,false);
+    assert fits_listing(16777211,2,true);
+    assert !fits_listing(16777211,3,true);
+    assert !fits_listing(usize::MAX,0,true);
+    assert !fits_listing(0,usize::MAX,false);
+}
+
+// The listing and the proof walk the same ranks. Listing has no pair to
+// execute and cannot issue a comparison report. In the proof path, render
+// only a failing case, using the original packed arguments.
+fn graphs(p: &Image, entries: Option<paired::Pair>, c: graph_args::Channels, d: &Domain, out: &mut Writer)
     -> Option<Stats> uses alloc, io {
     if c.rooted || c.steps != (d.steps.len() != 0) { return None; }
     let mut values: Vec<u8> = vec_new();
     if !vec_try_reserve(&mut values,d.values.len()) { return None; }
     for i in 0usize..d.values.len() { vec_push(&mut values,d.values[i] as u8); }
-    let count = graph_domain::count(c.nodes,c.edges,d.nodes,d.edges,&values,&d.steps)?;
+    let count = match graph_domain::count(c.nodes,c.edges,d.nodes,d.edges,&values,&d.steps) {
+        Some(n) => n,
+        None => { put(&mut out,b"invalid graph domain or more than 65536 inputs"); return None; },
+    };
     let mut x = observe::session(&p)?;
     let mut totals = paired::start();
+    let repeats = if c.steps { d.steps.len() } else { 1usize };
     for n in 1usize..d.nodes+1 {
         for m in 0usize..d.edges+1 {
             let size = graph_domain::block_count(c.nodes,c.edges,n,m,values.len(),0)?;
             for rank in 0usize..size {
                 let g = graph_domain::graph(c.nodes,c.edges,n,m,&values,rank)?;
-                let mut args = graph_args::arguments(&mut x.h,c,&g,first(&d))?;
-                let answer = run(&mut x,&p,pair,&mut args,&d,totals);
-                graph_args::release(&mut x.h,&args);
-                match answer { Some(stats) => { totals = stats; }, None => { return None; }, }
+                match entries {
+                    None => {
+                        for j in 0usize..repeats {
+                            let input = case_text::graph(c,&g,step(&d,j))?;
+                            append(&mut out,&input,&mut totals)?;
+                        }
+                    },
+                    Some(pair) => {
+                        let mut args = graph_args::arguments(&mut x.h,c,&g,step(&d,0))?;
+                        let mut at = 0usize;
+                        let answer = run(&mut x,&p,pair,&mut args,&d,totals,&mut at,&mut out);
+                        graph_args::release(&mut x.h,&args);
+                        match answer {
+                            Some(stats) => { totals = stats; },
+                            None => {
+                                let input = case_text::graph(c,&g,step(&d,at))?;
+                                put(&mut out,b" on ");
+                                put(&mut out,&input);
+                                return None;
+                            },
+                        }
+                    },
+                }
             }
         }
     }
@@ -151,42 +214,79 @@ fn graphs(p: &Image, pair: paired::Pair, c: graph_args::Channels, d: &Domain)
     Some(totals)
 }
 
-fn trees(p: &Image, pair: paired::Pair, t: tree_input::Tree, d: &Domain)
+fn trees(p: &Image, entries: Option<paired::Pair>, t: tree_input::Tree, d: &Domain, out: &mut Writer)
     -> Option<Stats> uses alloc, io {
-    // The bootstrap compiler borrows signed slices from a local array.
+    if t.steps != (d.steps.len() != 0) { return None; }
     let mut values = [0i64;256];
     for i in 0usize..d.values.len() { values[i] = d.values[i]; }
-    let plan = tree_domain::plan(&p,t,d.nodes,&values[0..d.values.len()],&d.steps)?;
+    let plan = match tree_domain::plan(&p,t,d.nodes,&values[0..d.values.len()],&d.steps) {
+        Some(v) => v,
+        None => { put(&mut out,b"invalid tree domain or more than 65536 inputs"); return None; },
+    };
     let mut x = observe::session(&p)?;
     let mut totals = paired::start();
+    let repeats = if t.steps { d.steps.len() } else { 1usize };
     for n in 1usize..d.nodes+1 {
         for rank in 0usize..plan.sizes[n] {
             let nodes = tree_domain::tree(&p,t,&plan,n,&values[0..d.values.len()],rank)?;
-            let mut args = tree_input::arguments(&mut x.h,&p,t,&nodes,first(&d))?;
-            let answer = run(&mut x,&p,pair,&mut args,&d,totals);
-            tree_input::release(&mut x.h,&args);
-            match answer { Some(stats) => { totals = stats; }, None => { return None; }, }
+            match entries {
+                None => {
+                    for j in 0usize..repeats {
+                        let input = case_text::tree(&p,t,&nodes,step(&d,j))?;
+                        append(&mut out,&input,&mut totals)?;
+                    }
+                },
+                Some(pair) => {
+                    let mut args = tree_input::arguments(&mut x.h,&p,t,&nodes,step(&d,0))?;
+                    let mut at = 0usize;
+                    let answer = run(&mut x,&p,pair,&mut args,&d,totals,&mut at,&mut out);
+                    tree_input::release(&mut x.h,&args);
+                    match answer {
+                        Some(stats) => { totals = stats; },
+                        None => {
+                            let input = case_text::tree(&p,t,&nodes,step(&d,at))?;
+                            put(&mut out,b" on ");
+                            put(&mut out,&input);
+                            return None;
+                        },
+                    }
+                },
+            }
         }
     }
     if totals.inputs == 0 || totals.inputs != plan.total { return None; }
     Some(totals)
 }
 
+fn walk(p: &Image, teacher: usize, entries: Option<paired::Pair>, d: &Domain, out: &mut Writer)
+    -> Option<Stats> uses alloc, io {
+    if d.tree {
+        let t = tree_input::finite(&p,teacher)?;
+        return trees(&p,entries,t,&d,&mut out);
+    }
+    let c = graph_args::read(&p,teacher)?;
+    graphs(&p,entries,c,&d,&mut out)
+}
+
+pub fn cases(p: &Image, teacher: usize, d: &Domain) -> Option<Vec<u8>> uses alloc, io {
+    let mut out = std::byte_writer::writer();
+    put(&mut out,b"[");
+    let _stats = walk(&p,teacher,None,&d,&mut out)?;
+    put(&mut out,b"]");
+    std::byte_writer::finish(out)
+}
+
 pub fn replay(p: &Image, teacher: usize, candidate: usize, input: &[u8])
     -> Option<Stats> uses alloc, io {
     let d = domain(&input)?;
-    evaluate(&p,teacher,candidate,&d)
+    let mut detail = std::byte_writer::writer();
+    evaluate(&p,teacher,candidate,&d,&mut detail)
 }
 
-pub fn evaluate(p: &Image, teacher: usize, candidate: usize, d: &Domain)
+pub fn evaluate(p: &Image, teacher: usize, candidate: usize, d: &Domain, detail: &mut Writer)
     -> Option<Stats> uses alloc, io {
     let pair = paired::pair(&p,teacher,candidate,d.all)?;
-    if d.tree {
-        let t = tree_input::read(&p,teacher)?;
-        return trees(&p,pair,t,&d);
-    }
-    let c = graph_args::read(&p,teacher)?;
-    graphs(&p,pair,c,&d)
+    walk(&p,teacher,Some(pair),&d,&mut detail)
 }
 
 fn rejected(input: &[u8]) -> bool uses alloc {
@@ -195,6 +295,8 @@ fn rejected(input: &[u8]) -> bool uses alloc {
 
 #[test]
 fn refuse_ambiguous_or_incomplete_domains() uses alloc {
+    assert rejected(b"{\"kind\":\"tree\",\"max_nodes\":1,\"values\":[1,1]}");
+    assert rejected(b"{\"kind\":\"tree\",\"max_nodes\":1,\"values\":[1],\"steps\":[42,1,42]}");
     assert rejected(b"{\"kind\":\"tree\",\"max_nodes\":1,\"values\":[1],\"steps\":null}");
     assert rejected(b"{\"kind\":\"tree\",\"max_nodes\":1,\"values\":[1],\"steps\":[]}");
     assert rejected(b"{\"kind\":\"tree\",\"max_nodes\":1,\"values\":[1],\"allocation\":\"always\"}");

@@ -1,0 +1,348 @@
+// The record of a checked package that review, release and verification work
+// on. rel_package defines its form.
+//
+// Interface
+//   table(t, n, library, e, kept, d, list) -> node
+//       the record of node n of a loaded graph as a table in `d`, or NONE
+//       with the reasons in `list`. `library` has the paths of the carried
+//       files that the graph needs, and `e` and `kept` are what the check of
+//       n left (fr_package::check_kept). Every package that n links has
+//       passed its own check before
+//
+// `components` is empty here. The recipe of the build measures the runtime,
+// and the caller puts that array in its place.
+use cert_sources::Snapshot;
+use cert_text::List;
+use cert_text::entries;
+use cert_text::entry;
+use cert_text::fill;
+use cert_text::push;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cert_value::text;
+use cmd_graph::Loaded;
+use diag::Diagnostics;
+use diag::Sources;
+use fr_package::Kept;
+use fr_state::Env;
+use src_graph::Graph;
+
+const STANDARD: [u8;3] = b"std";
+
+fn fault(list: &mut Diagnostics, words: &[u8]) uses alloc { diag::error(&mut list,b"K0101",diag::generated(),&words); }
+
+fn module_text(e: &Env, m: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    fr_state::put_text(&mut out,&e.tree,fr_state::module_name(&e,m));
+    out
+}
+
+fn has(names: &List, name: &[u8]) -> bool { match cert_text::locate(&names,&name) { Some(_) => true, None => false, } }
+
+fn move_text(d: &mut Doc, made: usize, name: &[u8], from: &Doc, n: usize) uses alloc { let words = text(&from,n); cert_value::put_text(&mut d,made,&name,&words); }
+fn move_value(d: &mut Doc, made: usize, name: &[u8], from: &Doc, n: usize) uses alloc { let copied = cert_value::graft(&mut d,&from,n); cert_value::member(&mut d,made,&name,copied); }
+fn put_null(d: &mut Doc, made: usize, name: &[u8]) uses alloc { let none = cert_value::null(&mut d); cert_value::member(&mut d,made,&name,none); }
+fn put_names(d: &mut Doc, made: usize, name: &[u8], names: &List) uses alloc {
+    let list = cert_value::put_array(&mut d,made,&name);
+    let ranked = cert_text::sorted(&names);
+    for i in 0usize..entries(&ranked) { let words = entry(&ranked,i); cert_value::push_text(&mut d,list,&words); }
+}
+
+// ---- Linked packages -------------------------------------------------------
+
+fn of_manifest(g: &Graph, n: usize, name: &[u8]) -> usize { find(&g.d,find(&g.d,n,b"manifest"),&name) }
+
+// The linked modules of the carried library. A package in language 0.1 has
+// none.
+pub fn standard_modules(e: &Env) -> List uses alloc {
+    let mut out = cert_text::list();
+    for m in 0usize..e.mods.len() {
+        if fr_state::h(&e,e.mods[m],fr_state::MOD_STD) != 0 { let name = module_text(&e,m); push(&mut out,&name); }
+    }
+    cert_text::sorted(&out)
+}
+
+fn own_modules(g: &Graph, n: usize, out: &mut List) uses alloc {
+    let mut c = first(&g.d,of_manifest(&g,n,b"library"));
+    while c != NONE { let name = text(&g.d,c); push(&mut out,&name); c = next(&g.d,c); }
+}
+
+// The modules of a linked package and of everything that it links itself.
+fn all_modules(g: &Graph, n: usize, standard: &List) -> List uses alloc {
+    let mut out = cert_text::list();
+    own_modules(&g,n,&mut out);
+    let linked = fr_package::closure(&g,n);
+    for i in 0usize..entries(&linked) { let name = entry(&linked,i); own_modules(&g,src_graph::node(&g,&name),&mut out); }
+    if fr_package::language_02(&g,n) { for i in 0usize..entries(&standard) { let name = entry(&standard,i); push(&mut out,&name); } }
+    cert_text::sorted(&out)
+}
+
+fn put_record(d: &mut Doc, rows: usize, path: &[u8], role: usize, bytes: &[u8]) uses alloc {
+    let made = cert_value::table(&mut d);
+    let digest = cert_digest::of(b"source",&bytes);
+    let word = cert_text::word(&cert_sources::ROLES,role);
+    cert_value::put_text(&mut d,made,b"digest",&digest);
+    cert_value::put_text(&mut d,made,b"path",&path);
+    cert_value::put_text(&mut d,made,b"role",&word);
+    cert_value::push(&mut d,rows,made);
+}
+
+// The records of the files of these modules, from those of the whole check.
+fn part(kept: &Kept, modules: &List, out: &mut Doc) -> usize uses alloc {
+    let rows = cert_value::array(&mut out);
+    let mut c = first(&kept.d,kept.rows);
+    while c != NONE {
+        let path = text(&kept.d,find(&kept.d,c,b"path"));
+        let module = src_graph::source_module(&path);
+        if module.len() > 0 && has(&modules,&module) { let made = cert_value::graft(&mut out,&kept.d,c); cert_value::push(&mut out,rows,made); }
+        c = next(&kept.d,c);
+    }
+    rows
+}
+
+// The source tree of a linked package, which is the one of its own
+// certificate. All its sources were linked, so their records are in `kept`.
+fn tree(g: &Graph, n: usize, name: &[u8], library: &List, kept: &Kept, modules: &List) -> Vec<u8> uses alloc {
+    let mut own = fr_package::kept();
+    let rows = part(&kept,&modules,&mut own.d);
+    own.rows = rows;
+    let mut p = first(&g.d,find(&g.d,n,b"paths"));
+    while p != NONE {
+        let path = text(&g.d,p);
+        p = next(&g.d,p);
+        let module = src_graph::source_module(&path);
+        if module.len() > 0 { continue; }
+        let role = if std::byte_index::compare(&path,b"Kamotsu.toml") == 0 { cert_sources::MANIFEST } else { cert_sources::POLICY };
+        let place = src_object::below(&name,&path);
+        match src_object::find(&g.files,&place) {
+            Some(k) => { let bytes = src_object::contents(&g.files,k); put_record(&mut own.d,rows,&path,role,&bytes); },
+            None => {},
+        }
+    }
+    let mut all = cert_value::new();
+    let made = fr_package::certified(&g,n,&library,&own,&mut all);
+    cert_inventory::tree_digest(&all,made)
+}
+
+fn put_granted(d: &mut Doc, row: usize, from: &Doc, n: usize) uses alloc {
+    let sets = cert_value::put_table(&mut d,row,b"capabilities");
+    move_value(&mut d,sets,b"granted",&from,n);
+}
+
+// The carried library is linked like a package that grants every effect.
+fn put_standard(d: &mut Doc, row: usize, library: &List, kept: &Kept, modules: &List, list: &mut Diagnostics) -> bool uses alloc {
+    let source = fr_package::standard_manifest(&library);
+    let nowhere = diag::generated();
+    let mut m = cert_value::new();
+    let model = cert_manifest::read(&source,nowhere.file,&mut list,&mut m);
+    if model == NONE { return false; }
+    put_granted(&mut d,row,&m,find(&m,model,b"capabilities"));
+    put_names(&mut d,row,b"modules",&modules);
+    cert_value::put_text(&mut d,row,b"name",&STANDARD);
+    let policy = cert_policy::package(&mut d,&m,model,NONE);
+    cert_value::member(&mut d,row,b"policy",policy);
+    let mut own = cert_value::new();
+    let rows = part(&kept,&modules,&mut own);
+    put_record(&mut own,rows,b"Kamotsu.toml",cert_sources::MANIFEST,&source);
+    let digest = cert_inventory::tree_digest(&own,rows);
+    cert_value::put_text(&mut d,row,b"tree",&digest);
+    true
+}
+
+fn dependencies(d: &mut Doc, made: usize, g: &Graph, n: usize, library: &List, kept: &Kept, standard: &List, list: &mut Diagnostics) -> bool uses alloc {
+    let rows = cert_value::put_array(&mut d,made,b"dependencies");
+    let mut names = fr_package::closure(&g,n);
+    if entries(&standard) > 0 { push(&mut names,&STANDARD); }
+    let ranked = cert_text::sorted(&names);
+    for i in 0usize..entries(&ranked) {
+        let name = entry(&ranked,i);
+        let row = cert_value::table(&mut d);
+        cert_value::push(&mut d,rows,row);
+        // Where the carried library is linked, no package has its name.
+        if entries(&standard) > 0 && std::byte_index::compare(&name,&STANDARD) == 0 {
+            let good = put_standard(&mut d,row,&library,&kept,&standard,&mut list);
+            if !good { return false; }
+            continue;
+        }
+        let m = src_graph::node(&g,&name);
+        let modules = all_modules(&g,m,&standard);
+        put_granted(&mut d,row,&g.d,of_manifest(&g,m,b"capabilities"));
+        put_names(&mut d,row,b"modules",&modules);
+        cert_value::put_text(&mut d,row,b"name",&name);
+        move_value(&mut d,row,b"policy",&g.d,find(&g.d,m,b"policy"));
+        let digest = tree(&g,m,&name,&library,&kept,&modules);
+        cert_value::put_text(&mut d,row,b"tree",&digest);
+    }
+    true
+}
+
+// ---- The checked program ---------------------------------------------------
+
+fn put_effects(d: &mut Doc, made: usize, name: &[u8], bits: u64) uses alloc {
+    let mut names = cert_text::list();
+    for k in 0u64..8 {
+        if bits & core_types::effect_bit(k) == 0 { continue; }
+        let mut word: Vec<u8> = vec_new();
+        core_types::effect_name(k,&mut word);
+        push(&mut names,&word);
+    }
+    put_names(&mut d,made,&name,&names);
+}
+
+fn capabilities(d: &mut Doc, made: usize, g: &Graph, n: usize, e: &Env, standard: &List) uses alloc {
+    let mut lines: Vec<u8> = vec_new();
+    for i in 0usize..entries(&standard) { let name = entry(&standard,i); put(&mut lines,&name); put(&mut lines,b"\n"); }
+    let facts = fr_facts::effects(&e,&lines);
+    let sets = cert_value::put_table(&mut d,made,b"capabilities");
+    move_value(&mut d,sets,b"granted",&g.d,of_manifest(&g,n,b"capabilities"));
+    put_effects(&mut d,sets,b"reachable",facts.reachable);
+    put_effects(&mut d,sets,b"used",facts.used);
+}
+
+fn path_of(files: &Sources, i: usize) -> Vec<u8> uses alloc { cert_text::copy(&files.paths[i]) }
+
+// The digests of the modules that have a specification file.
+fn interfaces(d: &mut Doc, made: usize, e: &Env, s: &Snapshot, list: &mut Diagnostics) -> bool uses alloc {
+    let mut w = cert_value::new();
+    let inputs = cert_value::array(&mut w);
+    for m in 0usize..e.mods.len() {
+        let file = fr_state::module_file(&e,m,syn_ast::ROLE_SPEC);
+        if file == 0 { continue; }
+        let path = path_of(&e.src,file-1);
+        let i = match cert_sources::find(&s,&path) { Some(found) => found, None => { fault(&mut list,b"a checked specification file is missing"); return false; }, };
+        let bytes = cert_sources::contents(&s,i);
+        let name = module_text(&e,m);
+        let row = cert_value::table(&mut w);
+        cert_value::push(&mut w,inputs,row);
+        cert_value::put_text(&mut w,row,b"module",&name);
+        cert_value::put_text(&mut w,row,b"spec",&bytes);
+        let others = fr_facts::uses_of(&e,m);
+        let used = cert_value::put_array(&mut w,row,b"uses");
+        for k in 0usize..others.len() { let other = module_text(&e,others[k]); cert_value::push_text(&mut w,used,&other); }
+    }
+    let rows = cert_inventory::interface_digests(&cert_names::EDITION,&w,inputs,&mut list,&mut d);
+    if rows == NONE { return false; }
+    cert_value::member(&mut d,made,b"interfaces",rows);
+    true
+}
+
+// Public functions by module and name. When a name repeats, its last
+// declaration counts.
+fn contracts(d: &mut Doc, made: usize, e: &mut Env) uses alloc {
+    let all = fr_review::public_functions(&e);
+    let mut names = cert_text::list();
+    let mut keys = cert_text::list();
+    let mut i = 0usize;
+    while i < all.len() {
+        let f = fr_state::def(fr_state::DEF_FN,all[i]);
+        let mut name: Vec<u8> = vec_new();
+        fr_facts::put_name(&mut e,f,&mut name);
+        let module = module_text(&e,fr_state::def_module(&e,f));
+        // A module comes before a longer one that begins with its name.
+        let mut key = cert_text::copy(&module);
+        cert_text::byte(&mut key,0);
+        put(&mut key,&name[module.len()..name.len()]);
+        push(&mut names,&name);
+        push(&mut keys,&key);
+        i += 2;
+    }
+    let order = cert_text::order(&keys);
+    let rows = cert_value::put_array(&mut d,made,b"contracts");
+    for k in 0usize..order.len() {
+        let name = entry(&names,order[k]);
+        if k+1 < order.len() && cert_text::compare_entry(&names,order[k+1],&name) == 0 { continue; }
+        let row = cert_value::table(&mut d);
+        cert_value::put_text(&mut d,row,b"function",&name);
+        cert_value::put_flag(&mut d,row,b"sealed",all[order[k]*2+1] != 0);
+        cert_value::push(&mut d,rows,row);
+    }
+}
+
+// Sorted by name and each name once: the reference collects them in a set
+// (public_fns_outside_spec_files), and the refusals and the function that
+// `review` names first follow this order. The front end gives them in the
+// order of the program. The case `open` in dr_table_cases.txt holds this.
+fn unsealed(d: &mut Doc, made: usize, e: &Env) uses alloc {
+    let rows = cert_value::put_array(&mut d,made,b"unsealed");
+    let open = fr_review::undeclared(&e);
+    let fns = fr_core::at(&e,e.img.root,core_ids::PROGRAM_FNS);
+    let mut names = cert_text::list();
+    for i in 0usize..open.len() {
+        let f = fr_core::item(&e,fns,fr_state::fn_id(open[i]) as usize);
+        let mut name: Vec<u8> = vec_new();
+        core_types::put_name(&e.img,fr_core::at(&e,f,core_ids::FUNC_NAME),&mut name);
+        push(&mut names,&name);
+    }
+    let order = cert_text::order(&names);
+    for k in 0usize..order.len() {
+        let name = entry(&names,order[k]);
+        if k+1 < order.len() && cert_text::compare_entry(&names,order[k+1],&name) == 0 { continue; }
+        cert_value::push_text(&mut d,rows,&name);
+    }
+}
+
+fn traits(d: &mut Doc, made: usize, e: &mut Env, list: &mut Diagnostics) -> bool uses alloc {
+    let found = match fr_review::trait_review(&mut e) { Some(r) => r, None => { fault(&mut list,b"there is not enough memory to review the trait implementations"); return false; }, };
+    if found.state == fr_review::REVIEW_NONE { put_null(&mut d,made,b"traits"); return true; }
+    if found.state == fr_review::REVIEW_DIGEST {
+        let digest = fill(b"sha256:{}",&found.digest,b"",b"");
+        cert_value::put_text(&mut d,made,b"traits",&digest);
+        return true;
+    }
+    let row = cert_value::put_table(&mut d,made,b"traits");
+    cert_value::put_text(&mut d,row,b"unresolved",&found.missing);
+    true
+}
+
+// ---- The whole table -------------------------------------------------------
+
+fn from_manifest(d: &mut Doc, made: usize, g: &Graph, n: usize) uses alloc {
+    if src_graph::is_library(&g,n) { cert_value::put_text(&mut d,made,b"kind",b"lib"); } else { cert_value::put_text(&mut d,made,b"kind",b"bin"); }
+    move_text(&mut d,made,b"language",&g.d,of_manifest(&g,n,b"language"));
+    move_text(&mut d,made,b"name",&g.d,of_manifest(&g,n,b"name"));
+    move_value(&mut d,made,b"policy",&g.d,find(&g.d,n,b"policy"));
+    move_value(&mut d,made,b"proof_profile",&g.d,of_manifest(&g,n,b"proof_profile"));
+    move_text(&mut d,made,b"version",&g.d,of_manifest(&g,n,b"version"));
+    let mut m = cert_value::new();
+    let model = cert_value::graft(&mut m,&g.d,find(&g.d,n,b"manifest"));
+    let runtime = cert_manifest::runtime(&mut m,model);
+    if runtime == NONE { put_null(&mut d,made,b"runtime"); } else { move_value(&mut d,made,b"runtime",&m,runtime); }
+}
+
+fn source_lock(d: &mut Doc, made: usize, t: &Loaded) uses alloc {
+    if t.lock == NONE { put_null(&mut d,made,b"source_lock"); return; }
+    let row = cert_value::put_table(&mut d,made,b"source_lock");
+    let digest = src_lock::digest(&t.d,t.lock);
+    cert_value::put_text(&mut d,row,b"digest",&digest);
+    cert_value::put_flag(&mut d,row,b"editable",src_lock::is_editable(&t.d,t.lock));
+}
+
+pub fn table(t: &Loaded, n: usize, library: &List, e: &mut Env, kept: &Kept, d: &mut Doc, list: &mut Diagnostics) -> usize uses alloc {
+    if kept.rows == NONE { fault(&mut list,b"the package has not passed the front end"); return NONE; }
+    let made = cert_value::table(&mut d);
+    let standard = standard_modules(&e);
+    from_manifest(&mut d,made,&t.g,n);
+    source_lock(&mut d,made,&t);
+    capabilities(&mut d,made,&t.g,n,&e,&standard);
+    let _measured = cert_value::put_array(&mut d,made,b"components");
+    let linked = dependencies(&mut d,made,&t.g,n,&library,&kept,&standard,&mut list);
+    if !linked { return NONE; }
+    let known = interfaces(&mut d,made,&e,&kept.s,&mut list);
+    if !known { return NONE; }
+    contracts(&mut d,made,&mut e);
+    unsealed(&mut d,made,&e);
+    let reviewed = traits(&mut d,made,&mut e,&mut list);
+    if !reviewed { return NONE; }
+    let files = fr_package::certified(&t.g,n,&library,&kept,&mut d);
+    cert_value::member(&mut d,made,b"files",files);
+    let digest = cert_inventory::tree_digest(&d,files);
+    cert_value::put_text(&mut d,made,b"tree",&digest);
+    let mut problem: Vec<u8> = vec_new();
+    let good = rel_package::check(&d,made,&mut problem);
+    if !good { fault(&mut list,&problem); return NONE; }
+    made
+}

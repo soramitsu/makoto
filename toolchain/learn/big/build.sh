@@ -20,9 +20,18 @@ case $mode in
     case|tests)
         entry=$example.mkt
         standard='binary64 bytes decimal' ;;
+    box-tests)
+        entry=$learn/big/box_tests.mkt
+        standard='bytes' ;;
+    fixed-tests)
+        entry=$learn/big/fixed_tests.mkt
+        standard="$json binary64" ;;
     replay-tests)
         entry=$learn/big/replay.mkt
         standard="$json" ;;
+    checkpoint-cases)
+        entry=$learn/big/checkpoint_cases.mkt
+        standard="$json fs" ;;
     inspect)
         entry=$learn/big/inspect.mkt
         standard="$json fs" ;;
@@ -99,7 +108,7 @@ for name in $modules; do
         search*:score) file=$learn/big/lesson.mkt ;;
         # The linked objective owns history, and the exact solver owns
         # line and pool. Give the three fixed-width modules local names.
-        search*:fixed_history|search*:fixed_line|search*:fixed_pool|search*:point|search*:blocks|search*:regions|search*:schedule|search*:early|search*:later|search*:projection|search*:minimize)
+        *:fixed_history|*:fixed_line|*:fixed_pool|*:point|*:blocks|*:regions|*:schedule|*:early|*:later|*:projection|*:minimize|fixed-tests:probe_cost)
             sed 's/history::/fixed_history::/g; s/line::/fixed_line::/g' \
                 "$learn/${name#fixed_}.mkt" > "$tmp/$name.mkt"
             continue ;;
@@ -130,6 +139,8 @@ for name in $modules; do
         search*:codec)
             file=$root/examples/codec/src/codec.mkt
             cp "$root/examples/codec/src/codec.spec.mkt" "$root/examples/codec/src/codec.proof.mkt" "$tmp/" ;;
+        box-tests:score) file=$learn/big/box_score.mkt ;;
+        fixed-tests:score) file=$learn/big/fixed_score.mkt ;;
         replay-tests:score) file=$learn/big/replay_score.mkt ;;
         *:real) file=$learn/real.mkt ;;
         *:score|*:families|*:legacy) file=$example/$name.mkt ;;
@@ -251,7 +262,7 @@ fi
 case $mode in *tests) set -- -DMAKOTO_TEST ;; *) set -- ;; esac
 driver=$tmp/driver.c
 case $mode in
-    search*)
+    search*|checkpoint-cases)
         if [ "$isolate" = true ]; then
             sh "$learn/big/bind.sh" "$driver" "$tmp/bound.c" --guide
         else

@@ -1,0 +1,116 @@
+// Produce native evidence for the obligations of a Core program.
+//
+//   native-search [--rules=1|2] [--id=ID] KERNEL BUILD CORE
+//
+// KERNEL holds the Core of the audited arithmetic checker (np_audited).
+// BUILD holds the digest of the build that the evidence names, as 64
+// hexadecimal digits on its first line. The answer is that line and then the
+// evidence of each obligation in order, which native-proof can replay. An
+// obligation without accepted evidence gives a line `open ID: REASON`, and
+// the program aborts after its answer. --id selects one obligation.
+use np_audited::ACCEPTED;
+use np_audited::Kernel;
+use ob_items::OB;
+use ob_term::cat;
+use ob_world::World;
+use ob_world::name_text;
+use std::bytes::equal;
+use std::file_args::path_argument;
+
+struct Options { rules: u64, id: Vec<u8>, kernel: Vec<u8>, build: Vec<u8>, core: Vec<u8> }
+
+fn options() -> Option<Options> uses alloc,env {
+    let mut o = Options { rules: 1, id: vec_new(), kernel: vec_new(), build: vec_new(), core: vec_new() };
+    for i in 1usize..6 {
+        let a = path_argument(i)?;
+        if equal(&a,b"--rules=1") { o.rules = 1; continue; }
+        if equal(&a,b"--rules=2") { o.rules = 2; continue; }
+        if a.len() > 5 && equal(&a[0..5],b"--id=") { cat(&mut o.id,&a[5..a.len()]); continue; }
+        if a[0] == 45 { return None; }
+        if o.kernel.len() == 0 { cat(&mut o.kernel,&a); continue; }
+        if o.build.len() == 0 { cat(&mut o.build,&a); continue; }
+        let mut tail = [0u8;1];
+        if os_arg(i+1,&mut tail) != -2 { return None; }
+        cat(&mut o.core,&a);
+        return Some(o);
+    }
+    None
+}
+
+fn read_file(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = match std::file_snapshot::read(&path,268435456) {
+        Ok(found) => found,
+        Err(_) => { return None; },
+    };
+    Some(data)
+}
+
+// The number of open obligations.
+fn produce(k: &mut Kernel, w: &mut World, build: &[u8], o: &Options, out: &mut Vec<u8>) -> Option<u64> uses alloc,io {
+    if build.len() < 64 || build.len() > 64 && build[64] != 10 { return None; }
+    let _sound = ob_contract::check(&mut w)?;
+    let obligations = ob_items::enumerate(&mut w)?;
+    let words = ob_defs::defs_text(&mut w)?;
+    let seal = ob_report::seal(&words)?;
+    let r = np_compute::rules(&mut w,&obligations)?;
+    let bound = np_base::bindings(&mut w,&obligations,&seal,&build[0..64])?;
+    if np_compute::unadmitted(&w,&r,&mut out) > 0 { return None; }
+    if o.id.len() == 0 { cat(&mut out,&build[0..64]); cat(&mut out,b"\n"); }
+    let mut open = 0u64;
+    let mut seen = 0u64;
+    for i in 0usize..obligations.list.len()/OB {
+        let id = np_base::id_of(&bound,i);
+        if o.id.len() > 0 && !equal(&o.id,&id) { continue; }
+        seen += 1;
+        let mut evidence: Vec<u8> = vec_new();
+        let mut why: Vec<u8> = vec_new();
+        let mut replays = 0usize;
+        let mut verdict = ns_search::search(&mut k,&mut w,&r,&obligations,&bound,i,&mut evidence,&mut why,&mut replays);
+        if verdict != ACCEPTED {
+            let before = verdict;
+            verdict = ns_search::last(&mut k,&mut w,&r,&obligations,&bound,i,before,&mut evidence,&mut why,&mut replays);
+        }
+        if verdict == ACCEPTED { cat(&mut out,&evidence); cat(&mut out,b"\n"); continue; }
+        open += 1;
+        cat(&mut out,b"open ");
+        cat(&mut out,&id);
+        cat(&mut out,b": ");
+        cat(&mut out,&why);
+        cat(&mut out,b"\n");
+    }
+    if o.id.len() > 0 && seen == 0 { cat(&mut out,b"native-search: there is no such obligation\n"); return None; }
+    Some(open)
+}
+
+fn run(out: &mut Vec<u8>) -> Option<u64> uses alloc,env,fs,io {
+    let o = options()?;
+    let program = read_file(&o.kernel)?;
+    if !np_audited::is_audited(&program) { cat(&mut out,b"native-search: the arithmetic checker is not the audited one\n"); return None; }
+    let mut k = np_audited::kernel(&program)?;
+    let build = read_file(&o.build)?;
+    let core = read_file(&o.core)?;
+    let mut w = ob_world::load(&core,o.rules)?;
+    let mut open: Option<u64> = None;
+    match produce(&mut k,&mut w,&build,&o,&mut out) { Some(n) => { open = Some(n); }, None => {}, }
+    if w.failed {
+        let code = name_text(&w,w.code);
+        let words = name_text(&w,w.message);
+        cat(&mut out,b"native-search: the program is refused: ");
+        if code.len() > 0 { cat(&mut out,&code); cat(&mut out,b": "); }
+        cat(&mut out,&words);
+        cat(&mut out,b"\n");
+        return None;
+    }
+    open
+}
+
+fn main() uses alloc,env,fs,io {
+    let mut out: Vec<u8> = vec_new();
+    let mut complete = false;
+    match run(&mut out) {
+        Some(open) => { complete = open == 0; },
+        None => { if out.len() == 0 { cat(&mut out,b"native-search: the arguments, the build or the program are not valid\n"); } },
+    }
+    print_bytes(&out);
+    assert complete;
+}

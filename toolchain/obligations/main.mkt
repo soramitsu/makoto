@@ -1,6 +1,6 @@
 // List the obligations of a Core program.
 //
-//   core-obligations [--rules=1|2] [--sources=DIR] [FORM] FILE
+//   core-obligations [--rules=1|2] [--closed-tests] [--sources=DIR] [FORM] FILE
 //
 // The forms are the list of `makotoc obligations` (the default), --json for
 // its JSON records, --definitions and --goals for the generated Lean
@@ -11,6 +11,8 @@
 // --explain=ID describes one obligation, --request=ID is the request for its
 // proof, --names maps generated names to source names and --report=VERDICTS
 // combines the list with the verdicts of a proof checker (ob_report.mkt).
+// --closed-tests gives --explain, --request and --report the goals of closed
+// tests. It needs --rules=2, and only the root manifest may ask for them (makoto-linear/5).
 // Locations name a line and column when DIR holds the sources and a byte
 // offset otherwise.
 // A program that is refused prints an error and no part of the list.
@@ -48,13 +50,13 @@ const NAMES: u64 = 9;
 const REPORT: u64 = 10;
 
 // `subject` is an obligation or the path of the verdicts.
-struct Options { form: u64, rules: u64, sources: Vec<u8>, path: Vec<u8>, subject: Vec<u8> }
+struct Options { form: u64, rules: u64, closed: bool, sources: Vec<u8>, path: Vec<u8>, subject: Vec<u8> }
 
 fn after(text: &[u8], prefix: &[u8]) -> bool { text.len() > prefix.len() && equal(&text[0..prefix.len()],&prefix) }
 
 fn options() -> Option<Options> uses alloc,env {
-    let mut o = Options { form: LIST, rules: 1, sources: vec_new(), path: vec_new(), subject: vec_new() };
-    for i in 1usize..6 {
+    let mut o = Options { form: LIST, rules: 1, closed: false, sources: vec_new(), path: vec_new(), subject: vec_new() };
+    for i in 1usize..7 {
         let a = path_argument(i)?;
         if equal(&a,b"--json") { o.form = JSON; continue; }
         if equal(&a,b"--archive") { o.form = ARCHIVE; continue; }
@@ -64,6 +66,7 @@ fn options() -> Option<Options> uses alloc,env {
         if equal(&a,b"--digests") { o.form = DIGESTS; continue; }
         if equal(&a,b"--rules=1") { o.rules = 1; continue; }
         if equal(&a,b"--rules=2") { o.rules = 2; continue; }
+        if equal(&a,b"--closed-tests") { o.closed = true; continue; }
         if equal(&a,b"--names") { o.form = NAMES; continue; }
         if o.subject.len() == 0 && after(&a,b"--explain=") { o.form = EXPLAIN; cat(&mut o.subject,&a[10..a.len()]); continue; }
         if o.subject.len() == 0 && after(&a,b"--request=") { o.form = REQUEST; cat(&mut o.subject,&a[10..a.len()]); continue; }
@@ -73,6 +76,7 @@ fn options() -> Option<Options> uses alloc,env {
         let mut tail = [0u8;1];
         if os_arg(i+1,&mut tail) != -2 { return None; }
         cat(&mut o.path,&a);
+        if o.closed && o.rules != 2 { return None; }
         return Some(o);
     }
     None
@@ -96,7 +100,7 @@ fn find_goal(w: &mut World, o: &Obligations, id: &[u8]) -> Option<usize> uses al
 }
 
 // Build the output of one form and the status line.
-fn produce(w: &mut World, form: u64, subject: &[u8], s: &Sources, out: &mut Vec<u8>, status: &mut Vec<u8>) -> Option<()> uses alloc {
+fn produce(w: &mut World, form: u64, tests: bool, subject: &[u8], s: &Sources, out: &mut Vec<u8>, status: &mut Vec<u8>) -> Option<()> uses alloc {
     let o = ob_items::enumerate(&mut w)?;
     let l = ob_ledger::ledger(&mut w);
     let count = o.list.len()/OB;
@@ -118,14 +122,22 @@ fn produce(w: &mut World, form: u64, subject: &[u8], s: &Sources, out: &mut Vec<
         return Some(());
     }
     let c = ob_report::seal(&defs)?;
+    let mut core: Vec<u8> = vec_new();
+    let mut closed: Vec<u64> = vec_new();
+    if tests {
+        let digest = ob_closed::program(&w)?;
+        cat(&mut core,&digest);
+        let rows = ob_closed::rows(&mut w,&o)?;
+        for i in 0usize..rows.len() { ob_term::push(&mut closed,rows[i]); }
+    }
     if form == EXPLAIN || form == REQUEST {
         let found = find_goal(&mut w,&o,&subject)?;
         if form == EXPLAIN {
-            let text = ob_report::explain(&mut w,&o,&l,&c,&s,found)?;
+            let text = ob_report::explain(&mut w,&o,&l,&c,&s,found,&core,&closed)?;
             cat(&mut out,&text);
             return Some(());
         }
-        let text = ob_report::request(&mut w,&o,&l,&c,&s,&defs,found,b"null",b"[]")?;
+        let text = ob_report::request(&mut w,&o,&l,&c,&s,&defs,found,b"null",b"[]",&core,&closed)?;
         cat(&mut out,&text);
         cat(&mut out,b"\n");
         return Some(());
@@ -137,7 +149,7 @@ fn produce(w: &mut World, form: u64, subject: &[u8], s: &Sources, out: &mut Vec<
         return Some(());
     }
     if form == REPORT {
-        let text = ob_report::proof_report(&mut w,&o,&l,&c,&s,&subject)?;
+        let text = ob_report::proof_report(&mut w,&o,&l,&c,&s,&subject,&core,&closed)?;
         cat(&mut out,&text);
         cat(&mut out,b"\n");
         return Some(());
@@ -239,7 +251,9 @@ fn run() -> Option<()> uses alloc,env,fs,io {
     let mut out: Vec<u8> = vec_new();
     let mut status: Vec<u8> = vec_new();
     let mut good = false;
-    match produce(&mut w,o.form,&subject,&s,&mut out,&mut status) { Some(_) => { good = true; }, None => {}, }
+    let mut checked = false;
+    match ob_contract::check(&mut w) { Some(_) => { checked = true; }, None => {}, }
+    if checked { match produce(&mut w,o.form,o.closed,&subject,&s,&mut out,&mut status) { Some(_) => { good = true; }, None => {}, } }
     if !good { explain(&w,&s); return None; }
     if o.form == LIST {
         eprint_bytes(b"       Ukehi  ");

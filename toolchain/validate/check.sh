@@ -17,23 +17,35 @@ modules="toolchain/core/wire toolchain/core/declarations toolchain/core/executio
 sh toolchain/build-tool.sh "$compiler" $here/main.mkt "$tmp/core-check" --std "$std" -- $modules
 sh toolchain/build-tool.sh "$compiler" $here/cases.mkt "$tmp/core-cases" --tests "$tmp/tests" \
     --std "$std" -- $modules $here/val_asm $here/val_test_types
-"$tmp/tests" > "$tmp/out" 2>&1 || { cat "$tmp/out" >&2; exit 1; }
+
+# Run a command with a limit of 60 s of processor time, so that a computation
+# that does not end is a failure and a busy machine is not.
+limited() { (ulimit -t 60; exec "$@") < /dev/null; }
+
+limited "$tmp/tests" > "$tmp/out" 2>&1 || { cat "$tmp/out" >&2; exit 1; }
 
 # The stored programs come from the compiler, so all of them are well formed.
+# cases/listings holds the listings that the reference compiler prints
+# (emit-core --pretty) for the packages it can still build into these programs.
 golden=crates/makoto-core/tests/golden
 count=0
+listings=0
 while read -r name digest; do
-    "$tmp/core-check" validate "$golden/$name.core.json" > "$tmp/out" || {
+    limited "$tmp/core-check" validate "$golden/$name.core.json" > "$tmp/out" || {
         cat "$tmp/out" >&2; echo "check.sh: refused $name" >&2; exit 1; }
     test ! -s "$tmp/out"
-    "$tmp/core-check" print "$golden/$name.core.json" > "$tmp/listing"
+    limited "$tmp/core-check" print "$golden/$name.core.json" > "$tmp/listing"
     head -1 "$tmp/listing" | grep '^package ' > /dev/null
+    if [ -f $here/cases/listings/"$name".txt ]; then
+        cmp "$tmp/listing" $here/cases/listings/"$name".txt || { echo "check.sh: another listing of $name" >&2; exit 1; }
+        listings=$((listings+1))
+    fi
     count=$((count+1))
 done < "$golden/digests.txt"
-test "$count" = 8
+test "$count $listings" = "8 7"
 
 # Every rule, with the code and the text of its refusal.
-"$tmp/core-cases" run $here/cases/samples.txt $here/cases/core.txt $here/cases/malformed.txt \
+limited "$tmp/core-cases" run $here/cases/samples.txt $here/cases/core.txt $here/cases/malformed.txt \
     $here/cases/profile_02.txt $here/cases/predicate_cycles.txt $here/cases/reject.txt \
     $here/cases/print.txt $here/cases/rules.txt
 
@@ -69,10 +81,63 @@ for n in 65535 65536; do
         *) echo "check.sh: wrong answer for a string of $n bytes" >&2; exit 1 ;;
     esac
 done
+# Specification expressions may nest without a bound: `not`, `match` and `let`
+# in turn, 3,000 levels. At the bottom stands the variable of the outermost
+# `let`, or one that is not bound.
+printf '%s\n' 'base deep' '(package deep)' '(spec main::value ((b bool)) bool (is b))' end > "$tmp/deep.txt"
+"$tmp/core-cases" emit "$tmp/deep.txt" deep > "$tmp/flat.json"
+for bottom in 2 5000; do
+    awk -v bottom=$bottom '{
+        at = index($0,"\"body\":{")+6
+        b = substr($0,at+1); b = substr(b,1,index(b,"\"Bool\"}")+6)
+        tail = substr(b,index(b,",\"span\":"))
+        printf "%s", substr($0,1,at)
+        for (i = 0; i < 3000; i++) {
+            if (i%3 == 0) printf "{\"kind\":{\"Not\":"
+            if (i%3 == 1) printf "{\"kind\":{\"Match\":[%s,[{\"body\":", b
+            if (i%3 == 2) printf "{\"kind\":{\"Let\":[{\"id\":%d,\"name\":\"c\",\"range\":null,\"ty\":\"Bool\"},%s,", i, b
+        }
+        printf "{\"kind\":{\"Bound\":%d}%s", bottom, tail
+        while (i-- > 0) {
+            if (i%3 == 1) printf ",\"pattern\":{\"Bool\":true}},{\"body\":%s,\"pattern\":\"Wildcard\"}]]", b
+            if (i%3 == 2) printf "]"
+            printf "}%s", tail
+        }
+        print substr($0,at+1+length(b)) }' "$tmp/flat.json" > "$tmp/deep.json"
+    if limited "$tmp/core-check" partial "$tmp/deep.json" > "$tmp/out" 2> "$tmp/err"; then accepted=yes; else accepted=no; fi
+    case "$bottom $accepted $(cat "$tmp/out")" in
+        "2 yes ") ;;
+        '5000 no error[E0903]: internal compiler error: ill-formed Core: main::value: in `$5000`: bound variable $5000 is not in scope') ;;
+        *) head -c 1000 "$tmp/out" "$tmp/err" >&2; echo "check.sh: wrong answer for 3,000 levels" >&2; exit 1 ;;
+    esac
+done
+# The listing of the same expression.
+awk 'BEGIN {
+    printf "  = "
+    for (i = 0; i < 3000; i++) { if (i%3 == 0) printf "!"; if (i%3 == 1) printf "(match b#0 { true => "; if (i%3 == 2) printf "(let c$%d: bool = b#0; ", i }
+    printf "$5000"
+    while (i-- > 0) { if (i%3 == 1) printf ", _ => b#0 })"; if (i%3 == 2) printf ")" }
+    print "" }' > "$tmp/want"
+limited "$tmp/core-check" print "$tmp/deep.json" | grep '^  = !(match ' > "$tmp/out"
+cmp "$tmp/out" "$tmp/want"
+# Slices of slices reach the rules. A type may have 1,024 levels, and the
+# validator stops beyond that.
+for levels in 1000 2000; do
+    awk -v levels=$levels '{ at = index($0,"\"ty\":")+4; open = ""; shut = ""
+        for (i = 0; i < levels; i++) { open = open "{\"Slice\":"; shut = shut "}" }
+        end = at+index(substr($0,at+1),"}")
+        print substr($0,1,at) open substr($0,at+1,end-at) shut substr($0,end+1) }' "$golden/fill.core.json" > "$tmp/deep.json"
+    if limited "$tmp/core-check" validate "$tmp/deep.json" > "$tmp/out" 2> "$tmp/err"; then
+        echo "check.sh: accepted $levels slices of slices" >&2; exit 1; fi
+    case "$levels $(grep -c '^error\[E0901\] 1:363..364: internal compiler error: ill-formed Core: buffer::@example1: ' "$tmp/out")" in
+        "1000 1"|"2000 0") ;;
+        *) echo "check.sh: wrong answer for $levels slices of slices" >&2; exit 1 ;;
+    esac
+done
 echo '{}' > "$tmp/bad.json"
 for mode in validate print; do
     if "$tmp/core-check" $mode "$tmp/bad.json" > "$tmp/out" 2> "$tmp/err"; then
         echo "check.sh: accepted an empty object" >&2; exit 1; fi
     test ! -s "$tmp/out"
 done
-echo "Core validator: 8 stored programs, every case"
+echo "Core validator: 8 stored programs, 7 listings, every case"

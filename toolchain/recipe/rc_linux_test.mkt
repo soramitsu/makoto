@@ -1,0 +1,1221 @@
+// The Linux recipes with stand-ins for the loader, clang, LLD and musl. The
+// tests are built from the copies of placed.sh, so the fixed places of a
+// Linux system are below one directory and every host can run them. The
+// commands and records come from the constants of the Rust recipe, not from
+// this code.
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use diag::Diagnostics;
+use rc_base::is;
+use rc_base::member;
+use rc_stand_in_test::array;
+use rc_stand_in_test::at;
+use rc_stand_in_test::once;
+use rc_stand_in_test::once_about;
+use rc_stand_in_test::root;
+use rc_stand_in_test::save;
+use rc_target::LINUX_ARM64;
+use rc_target::LINUX_X86_64;
+use src_object::Object;
+
+const CLANG_FLAGS: [u8; 261] = b"--no-default-config -std=c11 -O3 -fwrapv -fno-strict-aliasing -Wall -Wextra -Werror -Wdate-time -Wno-infinite-recursion -fno-stack-protector -fno-builtin -fno-modules -fno-autolink -fno-gnu-inline-asm -fno-pic -fno-pie -fintegrated-cc1 -fintegrated-as -nostdinc";
+const PROGRAM: [u8; 53] = b"#include <stdint.h>\nint main(void) {\n    return 0;\n}\n";
+const LLVM: [u8; 16] = b"usr/lib/llvm-19/";
+const RESOURCE: [u8; 28] = b"usr/lib/llvm-19/lib/clang/19";
+
+fn architecture(target: usize) -> Vec<u8> uses alloc { rc_base::either(target == LINUX_ARM64,b"aarch64",b"x86_64") }
+
+fn loader(target: usize) -> Vec<u8> uses alloc { rc_base::either(target == LINUX_ARM64,b"lib/ld-linux-aarch64.so.1",b"lib64/ld-linux-x86-64.so.2") }
+
+fn machine(target: usize) -> usize { if target == LINUX_ARM64 { rc_elf::AARCH64 } else { rc_elf::X86_64 } }
+
+// The files of musl and the compiler, each with its own name as its text.
+fn musl_header(target: usize, name: &[u8]) -> Vec<u8> uses alloc { let own = architecture(target); fill(b"usr/include/{}-linux-musl/{}",&own,&name,b"") }
+
+fn musl_file(target: usize, name: &[u8]) -> Vec<u8> uses alloc { let own = architecture(target); fill(b"usr/lib/{}-linux-musl/{}",&own,&name,b"") }
+
+fn object(target: usize, mark: &[u8]) -> Vec<u8> uses alloc {
+    let mut b = rc_elf_test::unit(machine(target));
+    put(&mut b,&mark);
+    b
+}
+
+// The loader starts a tool or lists its libraries. A file below the root
+// changes the list or makes the loader fail.
+fn loader_text() -> Vec<u8> uses alloc {
+    let own = root();
+    let head = fill(b"#!/bin/sh\n[ \"$1\" = --inhibit-cache ] || exit 9\nshift\nroot={}\necho \"$LC_ALL $SOURCE_DATE_EPOCH ${HOME-none} $PWD\" >> \"$root/settings\"\n",&own,b"",b"");
+    let rest = b"if [ \"$1\" = --list ]; then\n    [ ! -f \"$root/stop\" ] || exit 3\n    [ ! -f \"$root/list\" ] || exec cat \"$root/list\"\n    printf '\\tlinux-vdso.so.1 (0x00007fff)\\n\\tlibx.so.1 => %s/usr/lib/libx.so (0x00ff)\\n' \"$root\"\n    exit 0\nfi\nexec \"$@\"\n";
+    fill(b"{}{}",&head,&rest,b"")
+}
+
+// Compilers that write what the files below the root hold. `more` is shell
+// text that runs first.
+fn clang_text(target: usize, more: &[u8]) -> Vec<u8> uses alloc {
+    let own = root();
+    let name = architecture(target);
+    let head = fill(b"#!/bin/sh\nroot={}\nmusl={}-linux-musl\necho \"clang $*\" >> \"$root/log\"\n",&own,&name,b"");
+    let body = b"case \"$*\" in\n*--version) echo 'Debian clang version 19.1.7'; echo /usr/bin; exit 0 ;;\n*' -x c -') cat > \"$root/probe\"\n    printf 'program.o: - %s/usr/lib/llvm-19/lib/clang/19/include/stddef.h \\\\\\n  %s/usr/include/%s/stdio.h\\n' \"$root\" \"$root\" \"$musl\"\n    exit 0 ;;\nesac\nlast= out= report= name= list= own=clang-include system=musl-include\nfor word; do\n    case \"$last\" in -o) out=$word ;; -MF) report=$word ;; esac\n    case \"$word\" in *.c|*.S) name=$word ;; -M) list=1 own=$root/usr/lib/llvm-19/lib/clang/19/include system=$root/usr/include/$musl ;; esac\n    last=$word\ndone\ncase \"$name\" in program.c) files=\"$own/stddef.h $system/stdio.h\" ;; *.S) files= ;; *) files=\"./rt_abi.h $system/stdio.h $system/unistd.h\" ;; esac\ncase \"$*\" in *-DMK_OPENSSL*|*-DMK_TLS*) files=\"$files $own/stddef.h\" ;; esac\n[ ! -d host-libs ] || files=\"$files host-libs/openssl/include/openssl/ssl.h\"\nif [ -n \"$list\" ]; then echo \"program.o: $name $files\"; exit 0; fi\n[ -z \"$report\" ] || echo \"program.o: $name $files\" > \"$report\"\ncat \"$root/unit\" > \"$out\"\n";
+    fill(b"{}{}{}",&head,&more,&body)
+}
+
+fn lld_text(more: &[u8]) -> Vec<u8> uses alloc {
+    let own = root();
+    let head = fill(b"#!/bin/sh\nroot={}\necho \"ld.lld $*\" >> \"$root/log\"\n",&own,b"",b"");
+    let body = b"case \"$*\" in --version) echo 'Debian LLD 19.1.7 (compatible with GNU linkers)'; exit 0 ;; esac\nfiles=\nfor word; do case \"$word\" in *.o|*.a) files=\"$files $word\" ;; esac; done\n{ echo \"program:$files\"; for file in $files; do printf '\\n%s:\\n' \"$file\"; done; } > link.d\ncat \"$root/image\" > program\n";
+    fill(b"{}{}{}",&head,&more,&body)
+}
+
+// What the recipe names on a Linux system.
+fn system(target: usize, more: &[u8]) -> bool uses alloc,fs {
+    if !rc_stand_in_test::clear() { return false; }
+    let start = loader_text();
+    let one = clang_text(target,&more);
+    let two = lld_text(&more);
+    let own = loader(target);
+    if !save(&own,&start,0o755) || !save(b"usr/lib/llvm-19/bin/clang",&one,0o755) || !save(b"usr/bin/ld.lld",&two,0o755) { return false; }
+    if host_calls::sys_symlink(b"../lib/llvm-19/bin/clang",&rc_linux::CLANG) < 0 { return false; }
+    let mut names = copy(b"usr/lib/libx.so usr/lib/liby.so usr/lib/llvm-19/lib/clang/19/include/stddef.h ");
+    for i in 0usize..2 { let name = cert_text::word(b"stdio.h unistd.h",i); let path = musl_header(target,&name); put(&mut names,&path); put(&mut names,b" "); }
+    if !rc_stand_in_test::save_named(&names) { return false; }
+    for i in 0usize..3 {
+        let name = cert_text::word(b"crt1.o crti.o crtn.o",i);
+        let path = musl_file(target,&name);
+        let bytes = object(target,&name);
+        if !save(&path,&bytes,0o644) { return false; }
+    }
+    let library = musl_file(target,b"libc.a");
+    let name = architecture(target);
+    let builtins = fill(b"{}/lib/linux/libclang_rt.builtins-{}.a",&RESOURCE,&name,b"");
+    let unit = object(target,b"unit");
+    let image = rc_elf_test::image(machine(target));
+    save(&library,b"!<arch>\nlibc",0o644) && save(&builtins,b"!<arch>\nbuiltins",0o644) && save(b"unit",&unit,0o644) && save(b"image",&image,0o644)
+}
+
+fn row(d: &mut Doc, table: usize, name: &[u8], file: &[u8], bytes: &[u8]) uses alloc {
+    let path = at(&file);
+    let made = rc_base::text_digest(&bytes);
+    let own = cert_value::put_table(&mut d,table,&name);
+    cert_value::put_text(&mut d,own,b"path",&path);
+    cert_value::put_text(&mut d,own,b"digest",&made);
+}
+
+fn tool(d: &mut Doc, tools: usize, name: &[u8], version: &[u8], bytes: &[u8]) uses alloc {
+    let own = cert_value::put_table(&mut d,tools,&name);
+    let made = rc_base::text_digest(&bytes);
+    cert_value::put_text(&mut d,own,b"version",&version);
+    cert_value::put_text(&mut d,own,b"digest",&made);
+}
+
+fn rows_text(d: &Doc, table: usize, names: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = copy(b"[");
+    let mut i = 0usize;
+    while true {
+        let name = cert_text::word(&names,i);
+        if name.len() == 0 { break; }
+        if i > 0 { put(&mut out,b","); }
+        let made = member(&d,find(&d,table,&name),b"digest");
+        let line = fill(b"[\"{}\",\"{}\"]",&name,&made,b"");
+        put(&mut out,&line);
+        i += 1;
+    }
+    put(&mut out,b"]");
+    out
+}
+
+// The arguments of clang for a target in a stage, up to those of one file.
+fn staged(target: usize) -> Vec<u8> uses alloc {
+    let own = root();
+    let name = rc_base::either(target == LINUX_ARM64,b"aarch64-unknown-linux-musl -march=armv8-a",b"x86_64-unknown-linux-musl -march=x86-64");
+    fill(b"--inhibit-cache {}/usr/bin/clang {} -target {} -resource-dir . -isystem clang-include -isystem musl-include",&own,&CLANG_FLAGS,&name)
+}
+
+fn linking(target: usize, objects: &[u8], archives: &[u8]) -> Vec<u8> uses alloc {
+    let own = root();
+    let kind = rc_base::either(target == LINUX_ARM64,b"aarch64linux -z max-page-size=65536",b"elf_x86_64 -z max-page-size=4096");
+    let head = fill(b"--inhibit-cache {}/usr/bin/ld.lld -m {} --static --no-undefined --fatal-warnings --build-id=none -z noexecstack -e _start --dependency-file=link.d -o program crt1.o crti.o program.o",&own,&kind,b"");
+    fill(b"{}{}{} libc.a builtins.a crtn.o",&head,&objects,&archives)
+}
+
+// The recipe that `rc_linux::measure` makes of the stand-ins, by hand.
+fn recipe(d: &mut Doc, target: usize, more: &[u8]) -> usize uses alloc,env {
+    let r = cert_value::table(&mut d);
+    let id = rc_target::recipe(rc_target::PLAIN);
+    let name = rc_target::name_of(target);
+    cert_value::put_text(&mut d,r,b"id",&id);
+    cert_value::put_text(&mut d,r,b"target",&name);
+    let own = loader(target);
+    let start = at(&own);
+    let library = at(b"usr/lib/libx.so");
+    for i in 0usize..2 {
+        let key = cert_text::word(b"compiler_libraries linker_libraries",i);
+        let list = cert_value::put_array(&mut d,r,&key);
+        cert_value::push_text(&mut d,list,&start);
+        cert_value::push_text(&mut d,list,&library);
+    }
+    let loads = cert_value::put_table(&mut d,r,b"tool_libraries");
+    let text = loader_text();
+    let first = rc_base::text_digest(&text);
+    let second = rc_base::text_digest(b"usr/lib/libx.so");
+    cert_value::put_text(&mut d,loads,&start,&first);
+    cert_value::put_text(&mut d,loads,&library,&second);
+    let resource = at(&RESOURCE);
+    cert_value::put_text(&mut d,r,b"resource",&resource);
+    let headers = cert_value::put_table(&mut d,r,b"headers");
+    let stddef = fill(b"{}/include/stddef.h",&RESOURCE,b"",b"");
+    let stdio = musl_header(target,b"stdio.h");
+    row(&mut d,headers,b"clang-include/stddef.h",&stddef,&stddef);
+    row(&mut d,headers,b"musl-include/stdio.h",&stdio,&stdio);
+    let inputs = cert_value::put_table(&mut d,r,b"link_inputs");
+    for i in 0usize..3 {
+        let file = cert_text::word(b"crt1.o crti.o crtn.o",i);
+        let path = musl_file(target,&file);
+        let bytes = object(target,&file);
+        row(&mut d,inputs,&file,&path,&bytes);
+    }
+    let libc = musl_file(target,b"libc.a");
+    let shown = architecture(target);
+    let builtins = fill(b"{}/lib/linux/libclang_rt.builtins-{}.a",&RESOURCE,&shown,b"");
+    row(&mut d,inputs,b"libc.a",&libc,b"!<arch>\nlibc");
+    row(&mut d,inputs,b"builtins.a",&builtins,b"!<arch>\nbuiltins");
+    let tools = cert_value::put_table(&mut d,r,b"tools");
+    let one = clang_text(target,&more);
+    let two = lld_text(&more);
+    tool(&mut d,tools,b"cc",b"Debian clang version 19.1.7",&one);
+    tool(&mut d,tools,b"linker",b"Debian LLD 19.1.7 (compatible with GNU linkers)",&two);
+    let measured = rows_text(&d,headers,b"clang-include/stddef.h musl-include/stdio.h");
+    let linked = rows_text(&d,inputs,b"builtins.a crt1.o crti.o crtn.o libc.a");
+    let kit = fill(b"{\"headers\":{},\"link_inputs\":{}}",&measured,&linked,b"");
+    tool(&mut d,tools,b"sdk",b"musl+compiler-rt/1",&kit);
+    let inspector = rc_base::text_digest(b"the inspector");
+    cert_value::put_text(&mut d,r,b"inspector",&inspector);
+    let record = plain_record(&d,r,target);
+    let made = cert_digest::of(b"recipe",&record);
+    cert_value::put_text(&mut d,r,b"digest",&made);
+    r
+}
+
+// The record of a recipe without a runtime, with its names in order.
+fn plain_record(d: &Doc, r: usize, target: usize) -> Vec<u8> uses alloc,env {
+    let own = loader(target);
+    let start = at(&own);
+    let library = at(b"usr/lib/libx.so");
+    let both = fill(b"{} {}",&start,&library,b"");
+    let loads = array(&both);
+    let mut compile = staged(target);
+    put(&mut compile,b" -MD -MF compile.d -MT program.o -c program.c -o program.o");
+    let compiled = array(&compile);
+    let inspector = member(&d,r,b"inspector");
+    let mut out = fill(b"{\"compile\":{},\"compiler_libraries\":{},\"elf_inspector\":\"{}\",",&compiled,&loads,&inspector);
+    let id = member(&d,r,b"id");
+    let link = linking(target,b"",b"");
+    let linked = array(&link);
+    let more = fill(b"\"environment\":[[\"LC_ALL\",\"C\"],[\"SOURCE_DATE_EPOCH\",\"0\"]],\"id\":\"{}\",\"link\":{},\"linker_libraries\":{},",&id,&linked,&loads);
+    put(&mut out,&more);
+    let name = member(&d,r,b"target");
+    let table = find(&d,r,b"tool_libraries");
+    let first = member(&d,table,&start);
+    let second = member(&d,table,&library);
+    let libraries = fill(b"[\"{}\",\"{}\"],",&start,&first,b"");
+    let others = fill(b"[\"{}\",\"{}\"]",&library,&second,b"");
+    let next = fill(b"\"stage\":\"S0\",\"target\":\"{}\",\"tool_libraries\":[{}{}],",&name,&libraries,&others);
+    put(&mut out,&next);
+    let words = fill(b"\"tool_loader\":[\"{}\",\"--inhibit-cache\"],\"tools\":[",&start,b"",b"");
+    put(&mut out,&words);
+    let tools = find(&d,r,b"tools");
+    for i in 0usize..3 {
+        let key = cert_text::word(b"cc linker sdk",i);
+        let t = find(&d,tools,&key);
+        let version = member(&d,t,b"version");
+        let made = member(&d,t,b"digest");
+        let file = rc_base::either(i == 0,b"usr/bin/clang",b"usr/bin/ld.lld");
+        let path = at(&file);
+        let shown = rc_base::either(i < 2,&path,b"sysroot");
+        if i > 0 { put(&mut out,b","); }
+        let line = fill(b"[\"{}\",\"{}\",\"{}\"]",&shown,&version,&made);
+        put(&mut out,&line);
+    }
+    put(&mut out,b"]}");
+    out
+}
+
+// The commands of the runtime's units, one on each line.
+fn unit_lines(target: usize, provider: bool) -> Vec<u8> uses alloc {
+    let own = root();
+    let head = staged(target);
+    let mut out: Vec<u8> = vec_new();
+    let tail = b" -MD -MF compile.d -MT program.o ";
+    for i in 0usize..6 {
+        let mut flags = rc_base::either(i == 3,b" -Wno-unused-command-line-argument",b" -fstack-clash-protection");
+        let mut rest: Vec<u8> = vec_new();
+        if i == 0 { if provider { put(&mut flags,b" -DMK_OPENSSL -I host-libs/openssl/include"); } put(&mut rest,b"-c host.c -o host.o"); }
+        if i == 1 { if provider { put(&mut flags,b" -DMK_TLS -I host-libs/openssl/include"); } put(&mut rest,b"-c host_net.c -o host_net.o"); }
+        if i == 2 { put(&mut flags,b" -I. -DMK_MIMALLOC"); put(&mut rest,b"-c rt_sched.c -o rt_sched.o"); }
+        if i == 3 {
+            let words = rc_base::either(target == LINUX_ARM64,b"-E -P rt_switch_arm64.S -o switch.s",b"-E -P rt_switch_x86_64.S -o switch.s");
+            put(&mut rest,&words);
+        }
+        if i == 4 { put(&mut flags,b" -I. -DNDEBUG -DMI_STATIC_LIB -fgnu-inline-asm"); put(&mut rest,b"-c static.c -o allocator.o"); }
+        if i == 5 {
+            if !provider { continue; }
+            put(&mut flags,b" -I host-libs/openssl/include");
+            put(&mut rest,b"-c host_crypto.c -o host_crypto.o");
+        }
+        put(&mut out,&head);
+        put(&mut out,&flags);
+        put(&mut out,&tail);
+        put(&mut out,&rest);
+        put(&mut out,b"\n");
+        if i == 3 {
+            let name = rc_target::name_of(target);
+            let words = fill(b"--inhibit-cache {}/usr/bin/clang -cc1as -triple {} -filetype obj -o rt_switch.o switch.s\n",&own,&name,b"");
+            put(&mut out,&words);
+        }
+    }
+    out
+}
+
+fn program_line(target: usize) -> Vec<u8> uses alloc {
+    let mut out = staged(target);
+    put(&mut out,b" -fstack-clash-protection");
+    if target == LINUX_ARM64 { put(&mut out,b" -mno-outline-atomics"); }
+    put(&mut out,b" -MD -MF compile.d -MT program.o -c program.c -o program.o");
+    out
+}
+
+const OWN_SOURCES: [u8; 68] = b"rt_abi.h rt_internal.h mimalloc.h host_io.c host_net.c host_crypto.c";
+
+fn components_text(target: usize, lock: &[u8]) -> Vec<u8> uses alloc {
+    let id = rc_base::either(target == LINUX_ARM64,b"context-switch-arm64/1",b"context-switch-x86_64/1");
+    let source = rc_base::either(target == LINUX_ARM64,b"rt_switch_arm64.S",b"rt_switch_x86_64.S");
+    let switch = rc_stand_in_test::component(&id,&source);
+    let host = rc_stand_in_test::component(b"host-runtime/2",&OWN_SOURCES);
+    let mut files = rc_units::headers(rc_units::ALLOCATOR,target);
+    put(&mut files,b" static.c");
+    let allocator = rc_stand_in_test::component(b"mimalloc/3.0.1",&files);
+    let scheduler = rc_stand_in_test::component(b"scheduler/1",b"rt_sched.c");
+    let mut out = fill(b"[[\"{}\",\"{}\"],[\"host-runtime/2\",\"{}\"],",&id,&switch,&host);
+    let more = fill(b"[\"mimalloc/3.0.1\",\"{}\"],[\"scheduler/1\",\"{}\"]",&allocator,&scheduler,b"");
+    put(&mut out,&more);
+    if lock.len() > 0 { let own = fill(b",[\"unix-static-crypto/1\",\"{}\"]",&lock,b"",b""); put(&mut out,&own); }
+    put(&mut out,b"]");
+    out
+}
+
+// The record of an extended recipe over `base`. A lock makes it recipe 3.
+fn extended_record(target: usize, base: &[u8], headers: &[u8], lock: &[u8]) -> Vec<u8> uses alloc,env {
+    let provided = lock.len() > 0;
+    let parts = components_text(target,&lock);
+    let id = rc_target::recipe(if provided { rc_target::PROVIDER } else { rc_target::SERVICES });
+    let mut out = fill(b"{\"base\":\"{}\",\"components\":{},\"headers\":\"{}\",",&base,&parts,&headers);
+    let objects = rc_base::either(provided,b" host.o host_net.o rt_sched.o rt_switch.o allocator.o host_crypto.o",b" host.o host_net.o rt_sched.o rt_switch.o allocator.o");
+    let archives = rc_base::either(provided,b" host-libs/openssl/lib/libssl.a host-libs/openssl/lib/libcrypto.a",b"");
+    let link = linking(target,&objects,&archives);
+    let linked = array(&link);
+    let line = program_line(target);
+    let program = array(&line);
+    let more = fill(b"\"id\":\"{}\",\"link\":{},\"program\":{},",&id,&linked,&program);
+    put(&mut out,&more);
+    if provided { let own = fill(b"\"provider\":\"{}\",",&lock,b"",b""); put(&mut out,&own); }
+    put(&mut out,b"\"runtime\":[");
+    let lines = unit_lines(target,provided);
+    let mut i = 0usize;
+    while true {
+        let words = cert_text::line(&lines,i);
+        if words.len() == 0 { break; }
+        if i > 0 { put(&mut out,b","); }
+        let shown = array(&words);
+        put(&mut out,&shown);
+        i += 1;
+    }
+    put(&mut out,b"]}");
+    out
+}
+
+// A measurement of the runtime with the inventory that the stand-ins give.
+fn measured_runtime(d: &mut Doc, target: usize) -> usize uses alloc {
+    let h = rc_host::empty(&mut d);
+    rc_stand_in_test::set_needs(&mut d,h,rc_target::RUNTIME);
+    let units = rc_units::reachable(rc_target::RUNTIME,target);
+    for i in 0usize..units.len() {
+        let name = rc_units::name(units[i],target);
+        let table = find(&d,h,b"units");
+        let u = cert_value::put_table(&mut d,table,&name);
+        let files = cert_value::put_table(&mut d,u,b"files");
+        let logical = cert_value::put_table(&mut d,u,b"logical");
+        cert_value::put_table(&mut d,u,b"staged");
+        if units[i] == rc_units::SWITCH { continue; }
+        for k in 0usize..2 {
+            let own = cert_text::word(b"stdio.h unistd.h",k);
+            let file = musl_header(target,&own);
+            let path = at(&file);
+            let made = rc_base::text_digest(&file);
+            let short = fill(b"musl-include/{}",&own,b"",b"");
+            cert_value::put_text(&mut d,files,&path,&made);
+            cert_value::put_text(&mut d,logical,&short,&made);
+        }
+    }
+    h
+}
+
+fn same_text(a: &Doc, x: usize, b: &Doc, y: usize) -> bool uses alloc {
+    let one = cert_value::canonical(&a,x);
+    let two = cert_value::canonical(&b,y);
+    one.len() > 2 && is(&one,&two)
+}
+
+fn linked_as(report: &[u8]) -> bool uses alloc {
+    let mut names = cert_text::list();
+    rc_linux::listing(&mut names,b"crt1.o crti.o program.o libc.a builtins.a crtn.o");
+    rc_linux::link_inputs(&report,&names)
+}
+
+#[test]
+fn the_linker_report_names_exactly_the_staged_inputs() uses alloc {
+    let first = b"program: \\\n crt1.o \\\n crti.o \\\n program.o \\\n libc.a \\\n builtins.a \\\n crtn.o\n";
+    let rules = b"\ncrt1.o:\n\ncrti.o:\n\nprogram.o:\n\nlibc.a:\n\nbuiltins.a:\n\ncrtn.o:\n";
+    let good = fill(b"{}{}",&first,&rules,b"");
+    assert linked_as(&good);
+    // Another library, a rule less, a rule more, a rule twice.
+    let shared = fill(b"{}{}",b"program: crt1.o crti.o program.o libc.so builtins.a crtn.o\n",b"\ncrt1.o:\n\ncrti.o:\n\nprogram.o:\n\nlibc.so:\n\nbuiltins.a:\n\ncrtn.o:\n",b"");
+    assert !linked_as(&shared);
+    let fewer = fill(b"{}{}",&first,b"\ncrt1.o:\n\nprogram.o:\n\nlibc.a:\n\nbuiltins.a:\n\ncrtn.o:\n",b"");
+    assert !linked_as(&fewer);
+    let more = fill(b"{}{}unknown.a:\n",&first,&rules,b"");
+    assert !linked_as(&more);
+    let twice = fill(b"{}{}crtn.o:\n",&first,&rules,b"");
+    assert !linked_as(&twice);
+    // The first rule alone names another file, or one less.
+    let other = fill(b"{}{}",b"program: crt1.o crti.o program.o libc.a builtins.a crtn.o other.o\n",&rules,b"");
+    assert !linked_as(&other);
+    let less = fill(b"{}{}",b"program: crt1.o crti.o program.o libc.a builtins.a\n",&rules,b"");
+    assert !linked_as(&less);
+    // Another target, a rule that is none, and bytes that are no text.
+    let target = fill(b"program.o:{}{}",&first[8..first.len()],&rules,b"");
+    assert !linked_as(&target);
+    let line = fill(b"{}{}crtn.o\n",&first,&rules,b"");
+    assert !linked_as(&line);
+    let bytes = fill(b"{}{}{}",&first,&rules,b"\xff:\n");
+    assert !linked_as(&bytes) && !linked_as(b"");
+    let wide = fill(b"{}{}",b"program:\tcrt1.o crti.o\r program.o libc.a builtins.a crtn.o",&rules,b"");
+    assert linked_as(&wide);
+}
+
+fn named(path: &[u8], expected: &[u8]) -> bool uses alloc { let made = rc_linux::staged_name(&path,b"/llvm/include",b"/musl/include"); is(&made,&expected) }
+
+#[test]
+fn a_header_is_staged_under_a_plain_name_and_checked_again() uses alloc,env,fs {
+    assert named(b"/musl/include/bits/stdint.h",b"musl-include/bits/stdint.h") && named(b"/llvm/include/stddef.h",b"clang-include/stddef.h");
+    assert named(b"/musl/include",b"") && named(b"/musl/include/",b"") && named(b"/musl/include/../stdint.h",b"") && named(b"/musl/include/bits/../stdint.h",b"");
+    assert named(b"/llvm/include/../stddef.h",b"") && named(b"/musl/include//stdint.h",b"") && named(b"/stdint.h",b"") && named(b"/musl/includes/stdint.h",b"");
+    assert rc_stand_in_test::clear() && save(b"stdint.h",b"typedef unsigned char uint8_t;\n",0o644);
+    let from = at(b"stdint.h");
+    let to = at(b"stage/musl-include/bits/stdint.h");
+    let words = b"could not stage it";
+    let want = rc_base::text_digest(b"typedef unsigned char uint8_t;\n");
+    let mut list = diag::diagnostics();
+    assert rc_linux::copy_input(&from,&want,&to,&words,&mut list) && diag::count(&list) == 0;
+    let staged = rc_stand_in_test::load(b"stage/musl-include/bits/stdint.h");
+    assert is(&staged,b"typedef unsigned char uint8_t;\n");
+    // A stage never holds a file twice.
+    assert !rc_linux::copy_input(&from,&want,&to,&words,&mut list) && once(&list,b"C0711",&words);
+    assert save(b"stdint.h",b"typedef unsigned short uint8_t;\n",0o644);
+    let other = at(b"stage/other.h");
+    let mut changed = diag::diagnostics();
+    assert !rc_linux::copy_input(&from,&want,&other,&words,&mut changed);
+    assert once(&changed,b"C0712",b"a Linux native input changed after recipe selection");
+    assert rc_stand_in_test::gone(b"stdint.h");
+    let mut missing = diag::diagnostics();
+    assert !rc_linux::copy_input(&from,&want,&other,&words,&mut missing);
+    assert once(&missing,b"C0711",b"could not read a measured Linux native input");
+    assert !host::present(&other);
+    let _swept = rc_stand_in_test::clear();
+}
+
+#[test]
+fn commands_name_only_staged_files() uses alloc {
+    for k in 0usize..2 {
+        let target = if k == 0 { LINUX_ARM64 } else { LINUX_X86_64 };
+        let mut plain = staged(target);
+        put(&mut plain,b" -MD -MF compile.d -MT program.o -c program.c -o program.o");
+        let compile = rc_linux::program_words(target,false);
+        assert is(&compile,&plain);
+        let services = rc_linux::program_words(target,true);
+        let line = program_line(target);
+        assert is(&services,&line);
+        let link = rc_linux::link_words(target,b"",b"");
+        let expected = linking(target,b"",b"");
+        let mut i = 0usize;
+        // The words matter, not the space between them.
+        while true {
+            let word = cert_text::word(&expected,i);
+            let made = cert_text::word(&link,i);
+            assert is(&word,&made) && !rc_base::starts(&word,b"-l");
+            if word.len() == 0 { break; }
+            i += 1;
+        }
+        assert i == 25;
+        for p in 0usize..2 {
+            let lines = unit_lines(target,p == 1);
+            let needs = if p == 1 { 7u64 } else { 1u64 };
+            let units = rc_units::compiled(needs,target);
+            let mut n = 0usize;
+            for u in 0usize..units.len() {
+                let own = rc_linux::unit_words(target,units[u]);
+                let want = cert_text::line(&lines,n);
+                assert is(&own,&want);
+                n += 1;
+                assert rc_linux::is_assembly(units[u]) == (u == 3);
+                if u != 3 { continue; }
+                let next = rc_linux::assembler_words(target,units[u]);
+                let second = cert_text::line(&lines,n);
+                assert is(&next,&second);
+                n += 1;
+            }
+            let rest = cert_text::line(&lines,n);
+            assert rest.len() == 0;
+        }
+    }
+}
+
+#[test]
+fn a_program_without_tls_keeps_recipe_2() uses alloc,env {
+    let o = rc_stand_in_test::carried();
+    for k in 0usize..4 {
+        let target = if k < 2 { LINUX_ARM64 } else { LINUX_X86_64 };
+        let mut d = cert_value::new();
+        let r = recipe(&mut d,target,b"");
+        let base = member(&d,r,b"digest");
+        let h = rc_stand_in_test::runtime(&mut d,target,b"headers");
+        let headers = rc_host::runtime_headers(&d,h,target);
+        let mut list = diag::diagnostics();
+        assert rc_linux::attach(&mut d,r,h,k%2 == 0,&o,&mut list) && diag::count(&list) == 0;
+        let record = extended_record(target,&base,&headers,b"");
+        assert headers.len() == 71 && rc_stand_in_test::digest_is(&d,r,&record);
+        let id = member(&d,r,b"id");
+        let want = rc_target::recipe(rc_target::SERVICES);
+        assert is(&id,&want) && same_text(&d,find(&d,r,b"host"),&d,h);
+        // A second runtime, and one whose headers nobody read.
+        assert !rc_linux::attach(&mut d,r,h,false,&o,&mut list) && once(&list,b"C0712",b"the Linux recipe already has a runtime");
+        let mut other = cert_value::new();
+        let s = recipe(&mut other,target,b"");
+        let bare = rc_host::empty(&mut other);
+        rc_stand_in_test::set_needs(&mut other,bare,1);
+        let mut why = diag::diagnostics();
+        assert !rc_linux::attach(&mut other,s,bare,false,&o,&mut why) && once(&why,b"C0712",b"missing Linux runtime header inventory");
+    }
+}
+
+const ONLY_RUNTIME: [u8; 65] = b"the Linux services recipe requires only the embedded host runtime";
+
+#[test]
+fn a_recipe_links_the_provider_of_its_target_or_nothing() uses alloc,env,fs {
+    assert rc_stand_in_test::clear();
+    let o = rc_stand_in_test::carried();
+    for k in 0usize..2 {
+        let target = if k == 0 { LINUX_ARM64 } else { LINUX_X86_64 };
+        let foreign = if k == 0 { LINUX_X86_64 } else { LINUX_ARM64 };
+        assert rc_stand_in_test::provider(b"own",target,b"one") && rc_stand_in_test::provider(b"other",foreign,b"one");
+        let list = rc_stand_in_test::naming(b"own",target);
+        let mut d = cert_value::new();
+        let r = recipe(&mut d,target,b"");
+        let base = member(&d,r,b"digest");
+        let h = rc_stand_in_test::provided(&mut d,b"own",target,&list,7);
+        assert h != NONE;
+        let lock = member(&d,find(&d,h,b"provider"),b"lock");
+        let headers = rc_host::runtime_headers(&d,h,target);
+        let record = extended_record(target,&base,&headers,&lock);
+        // A provider that nobody named can be tried in a checked build. It has
+        // the same recipe there, and no release.
+        let unnamed = rc_stand_in_test::provided(&mut d,b"own",target,b"",7);
+        let mut refused = diag::diagnostics();
+        assert !rc_linux::attach(&mut d,r,unnamed,true,&o,&mut refused);
+        let place = at(b"own");
+        let words = fill(b"the static OpenSSL provider in {} is not one this compiler names for releases (lock {}); its lock binds its bytes and does not show that they were built from the pinned source",&place,&lock,b"");
+        assert once(&refused,b"C0712",&words);
+        // An installed OpenSSL with the same bytes, nothing, another target,
+        // and BLS signing beside the provider.
+        let installed = rc_stand_in_test::copied(&mut d,h);
+        rc_stand_in_test::drop_member(&mut d,installed,b"provider");
+        let nothing = rc_host::empty(&mut d);
+        let theirs = rc_stand_in_test::naming(b"other",foreign);
+        let elsewhere = rc_stand_in_test::provided(&mut d,b"other",foreign,&theirs,7);
+        let signing = rc_stand_in_test::copied(&mut d,h);
+        rc_stand_in_test::set_needs(&mut d,signing,15);
+        for i in 0usize..8 {
+            let which = i/2;
+            let used = if which == 0 { installed } else if which == 1 { nothing } else if which == 2 { elsewhere } else { signing };
+            assert used != NONE;
+            let mut why = diag::diagnostics();
+            assert !rc_linux::attach(&mut d,r,used,i%2 == 0,&o,&mut why) && once(&why,b"C0712",&ONLY_RUNTIME);
+        }
+        let mut kept = cert_value::new();
+        let s = recipe(&mut kept,target,b"");
+        let tried = cert_value::graft(&mut kept,&d,unnamed);
+        let mut none = diag::diagnostics();
+        assert rc_linux::attach(&mut kept,s,tried,false,&o,&mut none) && rc_stand_in_test::digest_is(&kept,s,&record);
+        assert rc_linux::attach(&mut d,r,h,true,&o,&mut none) && diag::count(&none) == 0 && rc_stand_in_test::digest_is(&d,r,&record);
+        let id = member(&d,r,b"id");
+        let want = rc_target::recipe(rc_target::PROVIDER);
+        assert is(&id,&want);
+    }
+    let _swept = rc_stand_in_test::clear();
+}
+
+// How a unit's report is read: the code and the words, or nothing.
+fn read_as(report: &[u8], unit: usize, others: &[u8]) -> bool uses alloc {
+    let mut list = diag::diagnostics();
+    let read = rc_linux::unit_paths(&report,unit,LINUX_ARM64,&mut list);
+    let mut names = cert_text::list();
+    rc_linux::listing(&mut names,&others);
+    read.good && diag::count(&list) == 0 && rc_linux::same(&read.others,&names)
+}
+
+#[test]
+fn a_unit_depends_on_its_source_and_foreign_headers() uses alloc {
+    assert read_as(b"program.o: host.c ./rt_internal.h rt_abi.h mimalloc.h musl-include/stdlib.h musl-include/stdlib.h\n",rc_units::HOST,b"musl-include/stdlib.h");
+    assert read_as(b"program.o: ./rt_switch_arm64.S\n",rc_units::SWITCH,b"");
+    assert read_as(b"program.o: rt_switch_arm64.S rt_abi.h\n",rc_units::SWITCH,b"rt_abi.h");
+    let mut list = diag::diagnostics();
+    let other = rc_linux::unit_paths(b"program.o: other.c rt_abi.h\n",rc_units::HOST,LINUX_ARM64,&mut list);
+    assert !other.good && once(&list,b"C0712",b"missing source in Linux runtime dependency report");
+    let mut why = diag::diagnostics();
+    let bad = rc_linux::unit_paths(b"other.o: host.c\n",rc_units::HOST,LINUX_ARM64,&mut why);
+    assert !bad.good && once(&why,b"C0712",b"unrecognized compiler dependency inventory");
+}
+
+// What a report of the loader names, or nothing.
+fn loads(report: &[u8], expected: &[u8]) -> bool uses alloc,fs {
+    let out = rc_linux::loaded(&report,b"/loader");
+    let mut names = cert_text::list();
+    let mut i = 0usize;
+    while true {
+        let name = cert_text::word(&expected,i);
+        if name.len() == 0 { break; }
+        let path = at(&name);
+        if i == 0 { cert_text::push(&mut names,b"/loader"); } else { cert_text::push(&mut names,&path); }
+        i += 1;
+    }
+    out.good == (i > 0) && rc_linux::same(&out.paths,&names)
+}
+
+fn line(path: &[u8]) -> Vec<u8> uses alloc { let own = root(); fill(b"\tx.so.1 => {}/{} (0x00Ff)\n",&own,&path,b"") }
+
+#[test]
+fn a_tool_loads_only_libraries_of_the_system() uses alloc,env,fs {
+    assert rc_stand_in_test::clear() && rc_stand_in_test::save_named(b"usr/lib/a.so lib/b.so lib64/c.so opt/d.so");
+    let own = root();
+    let link = at(b"lib/link.so");
+    assert host_calls::sys_symlink(b"../usr/lib/a.so",&link) == 0;
+    let first = line(b"usr/lib/a.so");
+    let second = line(b"lib/b.so");
+    let third = fill(b"\t{}/lib64/c.so (0x1)\n",&own,b"",b"");
+    let all = fill(b"\tlinux-vdso.so.1 (0x00007fff)\n{}{}",&first,&second,b"");
+    let more = fill(b"{}{} (0x0)\n",&all,&third,b"");
+    assert loads(&more,b"- usr/lib/a.so lib/b.so lib64/c.so");
+    let through = line(b"lib/link.so");
+    assert loads(&through,b"- usr/lib/a.so");
+    // No library, another place, a missing file, another form.
+    let outside = line(b"opt/d.so");
+    let missing = line(b"usr/lib/none.so");
+    assert loads(b"",b"") && loads(b"\tlinux-vdso.so.1 (0x1)\n",b"") && loads(&outside,b"") && loads(&missing,b"");
+    assert loads(b"\tx.so.1 => not found\n",b"") && loads(b"\tx.so.1 => a.so (0x1)\n",b"") && loads(b"\tstatically linked\n",b"") && loads(b"\xff",b"");
+    for i in 0usize..4 {
+        let ending = cert_text::line(b"(0x)\n(0x1g)\n(0x1\n(0x1) more",i);
+        let bad = fill(b"{}\ty.so => {}/lib/b.so {}\n",&first,&own,&ending);
+        assert loads(&bad,b"");
+    }
+    let _swept = rc_stand_in_test::clear();
+}
+
+#[test]
+fn a_preloaded_library_stops_the_tools() uses alloc,env,fs {
+    assert rc_stand_in_test::clear();
+    let words = b"the Linux native recipe requires an empty system loader preload configuration";
+    let mut list = diag::diagnostics();
+    assert rc_linux::empty_preload(&mut list);
+    assert save(b"etc/ld.so.preload",b"",0o644) && rc_linux::empty_preload(&mut list) && diag::count(&list) == 0;
+    assert save(b"etc/ld.so.preload",b"\n",0o644) && !rc_linux::empty_preload(&mut list) && once(&list,b"C0710",&words);
+    // A file that cannot be read is no empty one.
+    assert rc_stand_in_test::gone(b"etc/ld.so.preload") && save(b"etc/ld.so.preload/x",b"",0o644);
+    let mut why = diag::diagnostics();
+    assert !rc_linux::empty_preload(&mut why) && once(&why,b"C0710",&words);
+    let _swept = rc_stand_in_test::clear();
+}
+
+// The version that a tool prints is taken, or refused with these words.
+fn version(tool: &[u8], more: &[u8], code: &[u8], words: &[u8]) -> bool uses alloc,env,fs,time {
+    if !system(LINUX_ARM64,&more) { return false; }
+    let mut d = cert_value::new();
+    let table = cert_value::table(&mut d);
+    let mut list = diag::diagnostics();
+    let clang = is(&tool,&rc_linux::CLANG);
+    let marker = rc_base::either(clang,b"clang version ",b"LLD ");
+    let good = rc_linux::identify(&mut d,table,b"it",LINUX_ARM64,&tool,&marker,&mut list);
+    if code.len() > 0 { return !good && once(&list,&code,&words); }
+    let one = clang_text(LINUX_ARM64,&more);
+    let two = lld_text(&more);
+    let text = rc_base::either(clang,&one,&two);
+    let mut other = cert_value::new();
+    let want = cert_value::table(&mut other);
+    tool_as(&mut other,want,&words,&text);
+    good && diag::count(&list) == 0 && same_text(&d,table,&other,want)
+}
+
+fn tool_as(d: &mut Doc, table: usize, version: &[u8], bytes: &[u8]) uses alloc { tool(&mut d,table,b"it",&version,&bytes); }
+
+#[test]
+fn a_tool_names_its_version_in_one_plain_line() uses alloc,env,fs,time {
+    let clang = copy(&rc_linux::CLANG);
+    let lld = copy(&rc_linux::LLD);
+    assert version(&clang,b"",b"",b"Debian clang version 19.1.7") && version(&lld,b"",b"",b"Debian LLD 19.1.7 (compatible with GNU linkers)");
+    assert version(&clang,b"printf 'clang version 20\\r\\nmore\\n'; exit 0\n",b"",b"clang version 20");
+    let log = rc_stand_in_test::load(b"log");
+    let settings = rc_stand_in_test::load(b"settings");
+    assert is(&log,b"clang --no-default-config --version\n") && is(&settings,b"C 0 none /\n");
+    let words = b"unrecognized Linux native tool version";
+    assert version(&clang,b"echo 'gcc version 20'; echo 'clang version 20'; exit 0\n",b"C0710",&words);
+    assert version(&clang,b"echo 'clang version 20 /opt'; exit 0\n",b"C0710",&words);
+    assert version(&clang,b"printf 'clang version 20 \\303\\251\\n'; exit 0\n",b"C0710",&words);
+    assert version(&lld,b"exit 0\n",b"C0710",&words);
+    assert version(&lld,b"echo LLD 19; exit 4\n",b"C0710",b"could not identify the selected Linux native tool");
+    let _swept = rc_stand_in_test::clear();
+}
+
+fn resource(expected: &[u8]) -> bool uses alloc,fs {
+    let mut list = diag::diagnostics();
+    let made = rc_linux::resource_directory(&mut list);
+    if expected.len() == 0 { return made.len() == 0 && once(&list,b"C0710",b"unrecognized Linux Clang resource directory"); }
+    let want = at(&expected);
+    is(&made,&want) && diag::count(&list) == 0
+}
+
+fn linked_clang(name: &[u8]) -> bool uses alloc,fs {
+    let _gone = rc_stand_in_test::gone(b"usr/bin/clang");
+    if !save(&name,b"clang",0o755) || !save(b"usr/bin/x",b"",0o644) { return false; }
+    let from = at(&name);
+    host_calls::sys_symlink(&from,&rc_linux::CLANG) == 0
+}
+
+#[test]
+fn clang_has_one_versioned_directory() uses alloc,env,fs {
+    assert rc_stand_in_test::clear() && resource(b"");
+    assert linked_clang(b"usr/lib/llvm-19/bin/clang") && resource(b"");
+    assert rc_stand_in_test::save_named(b"usr/lib/llvm-19/lib/clang/19/include/stddef.h usr/lib/llvm-19/lib/clang/18/include/other.h");
+    assert resource(b"usr/lib/llvm-19/lib/clang/19");
+    // A second one that holds the header, or a header that is a directory.
+    assert save(b"usr/lib/llvm-19/lib/clang/20/include/stddef.h/x",b"",0o644) && resource(b"usr/lib/llvm-19/lib/clang/19");
+    assert save(b"usr/lib/llvm-19/lib/clang/18/include/stddef.h",b"",0o644) && resource(b"");
+    assert rc_stand_in_test::gone(b"usr/lib/llvm-19/lib/clang") && resource(b"");
+    assert save(b"usr/lib/llvm-19/lib/clang/1 9/include/stddef.h",b"",0o644) && resource(b"");
+    // Clang in another place, or in a directory with another name.
+    let names = b"usr/lib/llvm-19/sub/bin/clang\nopt/llvm-19/bin/clang\nusr/lib/gcc-19/bin/clang\nusr/lib/llvm- 19/bin/clang";
+    for i in 0usize..4 {
+        let name = cert_text::line(&names,i);
+        let above = rc_base::parent(&name);
+        let prefix = rc_base::parent(&above);
+        let header = fill(b"{}/lib/clang/19/include/stddef.h",&prefix,b"",b"");
+        assert linked_clang(&name) && save(&header,b"",0o644) && resource(b"");
+    }
+    let _swept = rc_stand_in_test::clear();
+}
+
+// The headers of the prelude are taken, or refused with these words.
+fn collected(more: &[u8], code: &[u8], words: &[u8]) -> bool uses alloc,env,fs,time {
+    if !system(LINUX_ARM64,&more) { return false; }
+    let mut d = cert_value::new();
+    let table = cert_value::table(&mut d);
+    let mut list = diag::diagnostics();
+    let place = at(b"usr/lib/llvm-19/lib/clang/19");
+    let good = rc_linux::collect_headers(&mut d,table,LINUX_ARM64,&place,&mut list);
+    if code.len() > 0 { return !good && once(&list,&code,&words); }
+    let mut other = cert_value::new();
+    let r = recipe(&mut other,LINUX_ARM64,&more);
+    good && diag::count(&list) == 0 && same_text(&d,table,&other,find(&other,r,b"headers"))
+}
+
+#[test]
+fn the_headers_of_the_prelude_are_measured() uses alloc,env,fs,time {
+    assert collected(b"",b"",b"");
+    let probe = rc_stand_in_test::load(b"probe");
+    assert is(&probe,b"#include <stdint.h>\n#include <stddef.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <limits.h>\n#include <string.h>\n#include <stdbool.h>\n");
+    let log = rc_stand_in_test::load(b"log");
+    let own = root();
+    let want = fill(b"clang {} -target aarch64-unknown-linux-musl -march=armv8-a -resource-dir {}/usr/lib/llvm-19/lib/clang/19 ",&CLANG_FLAGS,&own,b"");
+    let rest = fill(b"-isystem {}/usr/lib/llvm-19/lib/clang/19/include -isystem {}/usr/include/aarch64-linux-musl -M -MT program.o -x c -\n",&own,&own,b"");
+    let line = fill(b"{}{}",&want,&rest,b"");
+    assert is(&log,&line);
+    let none = b"could not inventory Linux Clang and musl headers";
+    assert collected(b"exit 3\n",b"C0710",&none) && collected(b"echo 'program.o: -'; exit 0\n",b"C0710",&none);
+    assert collected(b"echo 'other.o: -'; exit 0\n",b"C0712",b"unrecognized compiler dependency inventory");
+    assert collected(b"echo 'program.o: - /elsewhere/x.h'; exit 0\n",b"C0710",b"a Linux native header is outside the selected sysroot");
+    let path = at(b"usr/include/aarch64-linux-musl/none.h");
+    let words = fill(b"cannot read Linux native input {}",&path,b"",b"");
+    assert collected(b"echo \"program.o: - $root/usr/include/$musl/none.h\"; exit 0\n",b"C0710",&words);
+    let _swept = rc_stand_in_test::clear();
+}
+
+// Which refusal a change of the system makes in a measurement of the tools.
+fn listing_says(name: &[u8], text: &[u8], words: &[u8]) -> bool uses alloc,env,fs,time {
+    let mut list = diag::diagnostics();
+    if !save(&name,&text,0o644) { return false; }
+    let out = rc_linux::libraries(LINUX_ARM64,&rc_linux::LLD,&mut list);
+    !out.good && once(&list,b"C0710",&words) && rc_stand_in_test::gone(&name)
+}
+
+#[test]
+fn a_measurement_is_made_of_the_whole_system() uses alloc,env,fs,time {
+    assert system(LINUX_ARM64,b"");
+    assert listing_says(b"stop",b"",b"could not identify libraries loaded by the Linux native tool");
+    assert listing_says(b"list",b"statically linked\n",b"unrecognized Linux tool loader inventory");
+    // The recipe itself is measured on its own system alone.
+    let host = rc_target::native();
+    let o = rc_stand_in_test::carried();
+    for k in 0usize..4 {
+        let target = if k == 0 { LINUX_ARM64 } else if k == 1 { LINUX_X86_64 } else if k == 2 { rc_target::MACOS_ARM64 } else { rc_target::WINDOWS_X86_64 };
+        let mut d = cert_value::new();
+        let mut list = diag::diagnostics();
+        if target != host || k > 1 {
+            assert rc_linux::measure(&mut d,target,&o,&mut list) == NONE && once(&list,b"C0710",b"the selected Linux native recipe requires a matching Linux host");
+            continue;
+        }
+        assert system(target,b"");
+        let r = rc_linux::measure(&mut d,target,&o,&mut list);
+        let mut other = cert_value::new();
+        let want = recipe(&mut other,target,b"");
+        assert r != NONE && diag::count(&list) == 0 && same_text(&d,r,&other,want);
+        for i in 0usize..12 { assert unmeasured(target,i); }
+    }
+    let _swept = rc_stand_in_test::clear();
+}
+
+// One thing that is missing on a Linux system.
+fn unmeasured(target: usize, act: usize) -> bool uses alloc,env,fs,time {
+    let chosen = if act > 8 { act-9 } else { 9usize };
+    let more = cert_text::line(b"case \"$*\" in *' -x c -') exit 1 ;; esac\ncase \"$*\" in *-config?--version) exit 1 ;; esac\ncase \"$*\" in --version) exit 1 ;; esac",chosen);
+    let whole = fill(b"{}\n",&more,b"",b"");
+    if !system(target,&whole) { return false; }
+    let mut words: Vec<u8> = vec_new();
+    let left_out = rc_base::either(act == 8,b"recipe/rc_elf.mkt",b"");
+    let o = rc_stand_in_test::carried_but(&left_out);
+    if act == 0 { let _made = save(b"etc/ld.so.preload",b"x",0o644); put(&mut words,b"the Linux native recipe requires an empty system loader preload configuration"); }
+    if act == 1 { let _made = save(b"stop",b"",0o644); put(&mut words,b"could not identify libraries loaded by the Linux native tool"); }
+    if act == 2 { let _gone = rc_stand_in_test::gone(b"usr/lib/llvm-19/lib/clang"); put(&mut words,b"unrecognized Linux Clang resource directory"); }
+    if act > 2 && act < 8 {
+        let own_name = architecture(target);
+        let header = musl_header(target,b"stdio.h");
+        let name = cert_text::word(b"- crt1.o crti.o libc.a -",act-3);
+        let library = musl_file(target,&name);
+        let builtins = fill(b"{}/lib/linux/libclang_rt.builtins-{}.a",&RESOURCE,&own_name,b"");
+        let other = rc_base::either(act == 7,&builtins,&library);
+        let file = rc_base::either(act == 3,&header,&other);
+        let _gone = rc_stand_in_test::gone(&file);
+        let path = at(&file);
+        let own = fill(b"cannot read Linux native input {}",&path,b"",b"");
+        put(&mut words,&own);
+    }
+    if act == 8 { put(&mut words,b"this toolchain does not carry the source of its ELF inspector"); }
+    if act == 9 { put(&mut words,b"could not inventory Linux Clang and musl headers"); }
+    if act > 9 { put(&mut words,b"could not identify the selected Linux native tool"); }
+    let mut d = cert_value::new();
+    let mut list = diag::diagnostics();
+    rc_linux::measure(&mut d,target,&o,&mut list) == NONE && once(&list,b"C0710",&words)
+}
+
+#[test]
+fn an_inventory_holds_what_each_unit_reads() uses alloc,env,fs,time {
+    let o = rc_stand_in_test::carried();
+    for k in 0usize..2 {
+        let target = if k == 0 { LINUX_ARM64 } else { LINUX_X86_64 };
+        assert system(target,b"");
+        let mut d = cert_value::new();
+        let r = recipe(&mut d,target,b"");
+        let h = rc_host::empty(&mut d);
+        rc_stand_in_test::set_needs(&mut d,h,1);
+        let want = measured_runtime(&mut d,target);
+        let mut list = diag::diagnostics();
+        assert !rc_linux::inventory(&mut d,r,h,3,&o,&mut list) && once(&list,b"C0712",b"the host runtime can be inventoried only against host libraries that were measured");
+        let mut none = diag::diagnostics();
+        assert rc_linux::inventory(&mut d,r,h,1,&o,&mut none) && diag::count(&none) == 0;
+        assert same_text(&d,h,&d,want);
+        // Nothing is read a second time.
+        assert rc_stand_in_test::gone(b"log") && rc_linux::inventory(&mut d,r,h,1,&o,&mut none);
+        let log = rc_stand_in_test::load(b"log");
+        assert log.len() == 0;
+    }
+    let _swept = rc_stand_in_test::clear();
+}
+
+#[test]
+fn variants_of_one_object_have_their_own_inventory() uses alloc,env,fs,time {
+    let o = rc_stand_in_test::carried();
+    let target = LINUX_ARM64;
+    assert system(target,b"") && rc_stand_in_test::provider(b"provider",target,b"one");
+    let mut d = cert_value::new();
+    let r = recipe(&mut d,target,b"");
+    let h = rc_host::empty(&mut d);
+    let mut list = diag::diagnostics();
+    let place = at(b"provider");
+    assert rc_provider::measure_at(&mut d,h,&place,target,b"",&o,&mut list);
+    assert rc_linux::inventory(&mut d,r,h,7,&o,&mut list) && diag::count(&list) == 0;
+    let units = find(&d,h,b"units");
+    assert cert_value::size(&d,units) == 8;
+    let object = rc_units::object(rc_units::HOST);
+    let other = rc_units::object(rc_units::HOST_OPENSSL);
+    assert is(&object,&other);
+    let plain = find(&d,units,b"host.c");
+    let tls = find(&d,units,b"host.c -DMK_OPENSSL");
+    assert cert_value::size(&d,find(&d,plain,b"logical")) == 2 && cert_value::size(&d,find(&d,plain,b"staged")) == 0;
+    assert cert_value::size(&d,find(&d,tls,b"logical")) == 3 && find(&d,find(&d,tls,b"logical"),b"clang-include/stddef.h") != NONE;
+    let staged = find(&d,tls,b"staged");
+    assert cert_value::size(&d,staged) == 1 && find(&d,staged,b"host-libs/openssl/include/openssl/ssl.h") != NONE;
+    // The switch reads nothing at all.
+    let switch = find(&d,units,b"rt_switch_arm64.S");
+    assert cert_value::size(&d,find(&d,switch,b"files")) == 0;
+    let _swept = rc_stand_in_test::clear();
+}
+
+// An inventory that is refused with these words.
+fn uninventoried(act: usize, more: &[u8], code: &[u8], words: &[u8]) -> bool uses alloc,env,fs,time {
+    let target = LINUX_ARM64;
+    if !system(target,&more) { return false; }
+    let left_out = rc_base::either(act == 3,b"runtime/rt_internal.h",b"");
+    let o = rc_stand_in_test::carried_but(&left_out);
+    let mut d = cert_value::new();
+    let r = recipe(&mut d,target,&more);
+    let mut h = rc_host::empty(&mut d);
+    rc_stand_in_test::set_needs(&mut d,h,1);
+    if act == 1 { rc_stand_in_test::set_needs(&mut d,h,9); }
+    if act == 2 && !save(b"usr/lib/libx.so",b"other",0o644) { return false; }
+    if act == 4 {
+        // One unit was measured before a header changed.
+        h = measured_runtime(&mut d,target);
+        let units = find(&d,h,b"units");
+        rc_stand_in_test::drop_member(&mut d,units,b"host_net.c");
+        let path = musl_header(target,b"unistd.h");
+        if !save(&path,b"changed",0o644) { return false; }
+    }
+    let mut list = diag::diagnostics();
+    let part = if act == 1 { 9u64 } else { 1u64 };
+    !rc_linux::inventory(&mut d,r,h,part,&o,&mut list) && once(&list,&code,&words)
+}
+
+#[test]
+fn every_step_of_an_inventory_can_be_refused() uses alloc,env,fs,time {
+    assert uninventoried(1,b"",b"C0712",&ONLY_RUNTIME);
+    assert uninventoried(2,b"",b"C0712",b"a Linux native tool or loaded library changed after recipe selection");
+    assert uninventoried(3,b"",b"C0711",b"could not stage a host runtime source");
+    assert uninventoried(4,b"",b"C0712",b"musl-include/unistd.h, a header of the host runtime, changed while the runtime was inventoried");
+    assert uninventoried(0,b"exit 3\n",b"C0710",b"could not inventory Linux runtime headers");
+    assert uninventoried(0,b"echo 'program.o: rt_abi.h'; exit 0\n",b"C0712",b"missing source in Linux runtime dependency report");
+    assert uninventoried(0,b"echo 'program.o: host.c /elsewhere/x.h'; exit 0\n",b"C0710",b"a Linux runtime header is outside the measured sysroot");
+    let path = at(b"usr/include/aarch64-linux-musl/none.h");
+    let words = fill(b"cannot read Linux native input {}",&path,b"",b"");
+    assert uninventoried(0,b"echo \"program.o: host.c $root/usr/include/$musl/none.h\"; exit 0\n",b"C0710",&words);
+    let _swept = rc_stand_in_test::clear();
+}
+
+// The lines of a log with the root in front of each program.
+fn logged(text: &[u8]) -> bool uses alloc,fs { let log = rc_stand_in_test::load(b"log"); is(&log,&text) }
+
+#[test]
+fn a_program_takes_two_commands() uses alloc,env,fs,time {
+    for k in 0usize..2 {
+        let target = if k == 0 { LINUX_ARM64 } else { LINUX_X86_64 };
+        assert system(target,b"");
+        let o = rc_stand_in_test::carried();
+        let mut d = cert_value::new();
+        let r = recipe(&mut d,target,b"");
+        let mut list = diag::diagnostics();
+        let out = at(b"out");
+        let made = rc_linux::build(&d,r,NONE,0,&PROGRAM,&o,&out,rc_macos::NO_SANITIZER,&mut list);
+        assert made.good && diag::count(&list) == 0;
+        // Only the program is left, under the name of its own bytes.
+        let image = rc_elf_test::image(machine(target));
+        let want = cert_digest::of(b"artifact",&image);
+        let unit = cert_digest::of(b"generated-c",&PROGRAM);
+        let name = fill(b"out/program-{}",&want[7..want.len()],b"",b"");
+        let path = at(&name);
+        let bytes = rc_stand_in_test::load(&name);
+        assert is(&made.path,&path) && is(&made.digest,&want) && is(&made.generated_c,&unit) && made.size == image.len() && is(&bytes,&image);
+        assert rc_stand_in_test::entries(b"out") == 1;
+        let mut compile = staged(target);
+        put(&mut compile,b" -MD -MF compile.d -MT program.o -c program.c -o program.o");
+        let link = linking(target,b"",b"");
+        let own = root();
+        // The loader takes its own argument and the name of the tool.
+        let skip = own.len()+32;
+        let text = fill(b"clang {}\nld.lld {}\n",&compile[skip..compile.len()],&link[skip+1..link.len()],b"");
+        assert logged(&text);
+        // Needs without the runtime are those of a program without needs.
+        let again = rc_linux::build(&d,r,NONE,1,&PROGRAM,&o,&out,rc_macos::NO_SANITIZER,&mut list);
+        assert again.good && is(&again.digest,&made.digest) && rc_stand_in_test::entries(b"out") == 1;
+    }
+    let _swept = rc_stand_in_test::clear();
+}
+
+#[test]
+fn a_runtime_is_built_from_its_own_copies() uses alloc,env,fs,time {
+    for k in 0usize..2 {
+        let target = if k == 0 { LINUX_ARM64 } else { LINUX_X86_64 };
+        let provider = k == 1;
+        // The stage holds the archives when the linker runs.
+        let more = b"case \"$*\" in *program.c*) ls musl-include > \"$root/seen\" ;; *libc.a*) cat host-libs/openssl/lib/libssl.a host-libs/openssl/lib/libcrypto.a > \"$root/archives\" 2> /dev/null ;; *host_net.c*) case \"$*\" in *' -M '*) ;; *) ls . musl-include > \"$root/unit-seen\" ;; esac ;; esac\n";
+        assert system(target,&more);
+        let o = rc_stand_in_test::carried();
+        let mut d = cert_value::new();
+        let r = recipe(&mut d,target,&more);
+        let mut list = diag::diagnostics();
+        let mut h = rc_host::empty(&mut d);
+        let mut needs = 1u64;
+        rc_stand_in_test::set_needs(&mut d,h,1);
+        if provider {
+            needs = 7;
+            assert rc_stand_in_test::provider(b"provider",target,b"one");
+            let place = at(b"provider");
+            h = rc_host::empty(&mut d);
+            assert rc_provider::measure_at(&mut d,h,&place,target,b"",&o,&mut list);
+        }
+        assert rc_linux::inventory(&mut d,r,h,needs,&o,&mut list) && rc_stand_in_test::gone(b"log");
+        let out = at(b"out");
+        let made = rc_linux::build(&d,r,h,needs,&PROGRAM,&o,&out,rc_macos::NO_SANITIZER,&mut list);
+        assert made.good && diag::count(&list) == 0 && rc_stand_in_test::entries(b"out") == 1;
+        assert find(&d,r,b"host") == NONE;
+        let own = root();
+        let skip = own.len()+32;
+        let line = program_line(target);
+        let mut text = fill(b"clang {}\n",&line[skip..line.len()],b"",b"");
+        let units = unit_lines(target,provider);
+        let mut i = 0usize;
+        while true {
+            let words = cert_text::line(&units,i);
+            if words.len() == 0 { break; }
+            let shown = fill(b"clang {}\n",&words[skip..words.len()],b"",b"");
+            put(&mut text,&shown);
+            i += 1;
+        }
+        let objects = rc_base::either(provider,b" host.o host_net.o rt_sched.o rt_switch.o allocator.o host_crypto.o",b" host.o host_net.o rt_sched.o rt_switch.o allocator.o");
+        let archives = rc_base::either(provider,b" host-libs/openssl/lib/libssl.a host-libs/openssl/lib/libcrypto.a",b"");
+        let link = linking(target,&objects,&archives);
+        let mut words = copy(b"ld.lld");
+        let mut n = 2usize;
+        while true {
+            let word = cert_text::word(&link,n);
+            if word.len() == 0 { break; }
+            put(&mut words,b" ");
+            put(&mut words,&word);
+            n += 1;
+        }
+        put(&mut text,&words);
+        put(&mut text,b"\n");
+        assert logged(&text);
+        // The program sees the prelude's headers, a unit its own.
+        let seen = rc_stand_in_test::load(b"seen");
+        assert is(&seen,b"stdio.h\n");
+        let unit = rc_stand_in_test::load(b"unit-seen");
+        assert cert_text::has(&unit,b"unistd.h\n") && cert_text::has(&unit,b"host_net.c\n") && cert_text::has(&unit,b"host-libs\n") == provider;
+        let bytes = rc_stand_in_test::load(b"archives");
+        let both = rc_base::either(provider,b"!<arch>\nssl!<arch>\none",b"");
+        assert is(&bytes,&both);
+        // The same runtime as part of a release recipe gives the same program.
+        assert rc_linux::attach(&mut d,r,h,false,&o,&mut list);
+        let again = rc_linux::build(&d,r,NONE,0,&PROGRAM,&o,&out,rc_macos::NO_SANITIZER,&mut list);
+        assert again.good && is(&again.digest,&made.digest) && diag::count(&list) == 0;
+    }
+    let _swept = rc_stand_in_test::clear();
+}
+
+// A build that is refused at once.
+#[test]
+fn a_build_has_one_runtime_and_no_sanitizer() uses alloc,env,fs,time {
+    assert rc_stand_in_test::clear();
+    let o = rc_stand_in_test::carried();
+    let out = at(b"out");
+    for k in 0usize..6 {
+        let mut d = cert_value::new();
+        let r = recipe(&mut d,LINUX_ARM64,b"");
+        let h = rc_stand_in_test::runtime(&mut d,LINUX_ARM64,b"headers");
+        let mut list = diag::diagnostics();
+        let mut used = NONE;
+        let mut needs = 1u64;
+        let mut sanitizer = rc_macos::NO_SANITIZER;
+        let source = rc_base::either(k == 0,b"#include \"other.h\"\n",&PROGRAM);
+        let all = b"unsupported compiler input in generated C\nthe static Linux recipe cannot run a sanitizer build or reuse a release runtime\nthe static Linux recipe cannot run a sanitizer build or reuse a release runtime\nthe Linux runtime requirements differ from the measured inputs\nthe Linux services recipe requires only the embedded host runtime\na Linux native tool or loaded library changed after recipe selection";
+        let words = cert_text::line(&all,k);
+        if k == 1 { sanitizer = rc_macos::ADDRESS; }
+        if k == 2 { assert rc_linux::attach(&mut d,r,h,false,&o,&mut list); used = h; }
+        if k == 3 { used = h; needs = 3; }
+        if k == 4 {
+            used = h;
+            needs = 9;
+            rc_stand_in_test::set_needs(&mut d,h,9);
+        }
+        if k == 5 { used = h; }
+        let made = rc_linux::build(&d,r,used,needs,&source,&o,&out,sanitizer,&mut list);
+        assert !made.good && once(&list,b"C0712",&words) && !host::present(&out);
+    }
+    let _swept = rc_stand_in_test::clear();
+}
+
+fn add_row(d: &mut Doc, r: usize, table: &[u8], name: &[u8], file: &[u8]) uses alloc,fs {
+    let rows = find(&d,r,&table);
+    let bytes = rc_stand_in_test::load(&file);
+    row(&mut d,rows,&name,&file,&bytes);
+}
+
+// A build in which one thing goes wrong after the recipe was selected, with
+// its only diagnostic. Nothing may be left in the output directory but what
+// the last case puts there itself.
+fn refuses(runtime: bool, act: usize, more: &[u8], code: &[u8], words: &[u8]) -> bool uses alloc,env,fs,time {
+    let target = LINUX_ARM64;
+    if !system(target,&more) { return false; }
+    let o = rc_stand_in_test::carried();
+    let mut d = cert_value::new();
+    let r = recipe(&mut d,target,&more);
+    let mut list = diag::diagnostics();
+    if runtime {
+        let h = measured_runtime(&mut d,target);
+        if !rc_linux::attach(&mut d,r,h,false,&o,&mut list) { return false; }
+    }
+    let stdio = b"usr/include/aarch64-linux-musl/stdio.h";
+    let crt = b"usr/lib/aarch64-linux-musl/crt1.o";
+    let mut good = true;
+    if act == 1 { good = save(b"etc/ld.so.preload",b"x",0o644); }
+    if act == 2 { good = save(b"usr/lib/llvm-19/bin/clang",b"#!/bin/sh\n",0o755); }
+    if act == 3 { good = save(b"usr/bin/ld.lld",b"#!/bin/sh\n",0o755); }
+    if act == 4 { good = save(b"usr/lib/libx.so",b"changed",0o644); }
+    if act == 5 { let own = root(); let text = fill(b"\tliby.so.1 => {}/usr/lib/liby.so (0x1)\n",&own,b"",b""); good = save(b"list",&text,0o644); }
+    if act == 6 { good = save(b"list",b"statically linked\n",0o644); }
+    if act == 7 { good = save(b"out",b"file",0o644); }
+    if act == 8 { good = rc_stand_in_test::gone(&stdio); }
+    if act == 9 { good = save(&stdio,b"changed",0o644); }
+    if act == 10 { add_row(&mut d,r,b"headers",b"musl-include/stdio.h/x",&stdio); }
+    if act == 11 { add_row(&mut d,r,b"headers",b"program.c",&stdio); }
+    if act == 12 { good = rc_stand_in_test::gone(&crt); }
+    if act == 13 { good = save(&crt,b"changed",0o644); }
+    if act == 14 { add_row(&mut d,r,b"link_inputs",b"program.o",&crt); }
+    if act == 15 { add_row(&mut d,r,b"link_inputs",b"libc2.a",&crt); }
+    if act == 16 { add_row(&mut d,r,b"link_inputs",b"crt2.o",b"usr/lib/aarch64-linux-musl/libc.a"); }
+    if act == 17 { add_row(&mut d,r,b"headers",b"host_net.o",&stdio); }
+    if act == 18 {
+        let host = find(&d,r,b"host");
+        let units = find(&d,host,b"units");
+        rc_stand_in_test::drop_member(&mut d,units,b"host_net.c");
+    }
+    if act > 18 && act < 22 {
+        let host = find(&d,r,b"host");
+        let u = find(&d,find(&d,host,b"units"),b"host_net.c");
+        let files = find(&d,u,b"files");
+        let logical = find(&d,u,b"logical");
+        let made = rc_base::text_digest(b"another");
+        if act == 19 { cert_value::put_text(&mut d,files,b"/elsewhere/x.h",&made); }
+        if act == 20 { let node = cert_value::string(&mut d,&made); cert_value::set(&mut d,logical,b"musl-include/unistd.h",node); }
+        // A name that no file of the inventory stands behind.
+        if act == 21 { cert_value::put_text(&mut d,logical,b"musl-include/other.h",&made); }
+    }
+    if act == 22 { good = save(b"usr/include/aarch64-linux-musl/unistd.h",b"changed",0o644); }
+    if !good { return false; }
+    let out = at(b"out");
+    let left_out = rc_base::either(act == 23,b"runtime/host_net.c",b"");
+    let used = rc_stand_in_test::carried_but(&left_out);
+    let made = rc_linux::build(&d,r,NONE,0,&PROGRAM,&used,&out,rc_macos::NO_SANITIZER,&mut list);
+    if made.good || !once(&list,&code,&words) { return false; }
+    let left = if act == 24 { 1usize } else { 0usize };
+    act == 7 || rc_stand_in_test::entries(b"out") == left
+}
+
+const CHANGED: [u8; 68] = b"a Linux native tool or loaded library changed after recipe selection";
+const INPUT_CHANGED: [u8; 51] = b"a Linux native input changed after recipe selection";
+const INVENTORY: [u8; 42] = b"unrecognized compiler dependency inventory";
+const LINKED: [u8; 46] = b"unrecognized Linux linker dependency inventory";
+
+#[test]
+fn a_changed_tool_or_library_stops_the_build() uses alloc,env,fs,time {
+    assert refuses(false,1,b"",b"C0710",b"the Linux native recipe requires an empty system loader preload configuration");
+    assert refuses(false,2,b"",b"C0712",&CHANGED) && refuses(false,3,b"",b"C0712",&CHANGED);
+    assert refuses(false,4,b"",b"C0712",&CHANGED) && refuses(false,5,b"",b"C0712",&CHANGED);
+    assert refuses(false,6,b"",b"C0710",b"unrecognized Linux tool loader inventory");
+    assert refuses(false,7,b"",b"C0711",b"could not create artifact directory");
+    let _swept = rc_stand_in_test::clear();
+}
+
+#[test]
+fn every_step_of_a_compilation_can_be_refused() uses alloc,env,fs,time {
+    assert refuses(false,8,b"",b"C0711",b"could not read a measured Linux native input");
+    assert refuses(false,9,b"",b"C0712",&INPUT_CHANGED);
+    assert refuses(false,10,b"",b"C0711",b"could not stage a measured Linux native header");
+    assert refuses(false,11,b"",b"C0711",b"could not stage generated C for Linux");
+    assert refuses(false,0,b"case \"$*\" in *program.c*) exit 3 ;; esac\n",b"C0712",b"Clang did not compile the generated C for Linux");
+    assert refuses(false,0,b"case \"$*\" in *program.c*) exit 0 ;; esac\n",b"C0711",b"could not read Linux compiler dependencies");
+    assert refuses(false,0,b"case \"$*\" in *program.c*) echo 'x.o: program.c' > compile.d; exit 0 ;; esac\n",b"C0712",&INVENTORY);
+    let unmeasured = b"Linux Clang read an unmeasured input";
+    assert refuses(false,0,b"case \"$*\" in *program.c*) echo 'program.o: program.c /etc/hosts' > compile.d; exit 0 ;; esac\n",b"C0712",&unmeasured);
+    assert refuses(false,0,b"case \"$*\" in *program.c*) echo 'program.o: clang-include/stddef.h' > compile.d; exit 0 ;; esac\n",b"C0712",&unmeasured);
+    assert refuses(false,0,b"case \"$*\" in *program.c*) echo 'program.o: program.c' > compile.d; exit 0 ;; esac\n",b"C0711",b"could not read the generated Linux object");
+    // The program asks for a function outside the closed set.
+    assert refuses(false,0,b"case \"$*\" in *program.c*) echo 'program.o: program.c' > compile.d; sed 's/memcpy/getpid/' \"$root/unit\" > program.o; exit 0 ;; esac\n",b"C0713",b"generated Linux object references an unsupported external symbol");
+    let _swept = rc_stand_in_test::clear();
+}
+
+#[test]
+fn every_step_of_a_link_can_be_refused() uses alloc,env,fs,time {
+    assert refuses(false,12,b"",b"C0711",b"could not read a measured Linux native input");
+    assert refuses(false,13,b"",b"C0712",&INPUT_CHANGED);
+    assert refuses(false,14,b"",b"C0711",b"could not stage a measured Linux linker input");
+    let regular = b"a Linux runtime input is not a regular archive or a relocatable ELF object for the target";
+    assert refuses(false,15,b"",b"C0712",&regular) && refuses(false,16,b"",b"C0712",&regular);
+    assert refuses(false,0,b"case \"$*\" in *libc.a*) exit 3 ;; esac\n",b"C0712",b"LLD did not link the selected Linux ELF executable");
+    assert refuses(false,0,b"case \"$*\" in *libc.a*) exit 0 ;; esac\n",b"C0711",b"could not read the Linux linker dependency inventory");
+    assert refuses(false,0,b"case \"$*\" in *libc.a*) echo 'program: /usr/lib/libc.a' > link.d; exit 0 ;; esac\n",b"C0712",&LINKED);
+    assert refuses(false,0,b"case \"$*\" in *libc.a*) { echo 'program: crt1.o crti.o program.o libc.a builtins.a crtn.o'; printf '%s:\\n' crt1.o crti.o program.o libc.a builtins.a crtn.o; } > link.d; exit 0 ;; esac\n",b"C0711",b"could not read the linked Linux executable");
+    assert refuses(false,0,b"case \"$*\" in *libc.a*) echo text > \"$root/image\" ;; esac\n",b"C0713",b"not a little-endian ELF64 executable");
+    // Something else has the name of the program.
+    let image = rc_elf_test::image(rc_elf::AARCH64);
+    let made = cert_digest::of(b"artifact",&image);
+    let more = fill(b"case \"$*\" in *libc.a*) mkdir -p \"$root/out/program-{}/x\" ;; esac\n",&made[7..made.len()],b"",b"");
+    assert refuses(false,24,&more,b"C0711",b"could not publish generated artifact");
+    let _swept = rc_stand_in_test::clear();
+}
+
+#[test]
+fn every_step_of_a_unit_can_be_refused() uses alloc,env,fs,time {
+    let other = b"Linux runtime read a different set of headers";
+    assert refuses(true,17,b"",b"C0711",b"could not stage Linux runtime object");
+    assert refuses(true,18,b"",b"C0712",b"missing measured Linux unit");
+    assert refuses(true,19,b"",b"C0712",b"unrecognized measured Linux header");
+    assert refuses(true,20,b"",b"C0712",b"Linux runtime header identity changed");
+    assert refuses(true,21,b"",b"C0712",&other);
+    assert refuses(true,22,b"",b"C0712",&INPUT_CHANGED);
+    assert refuses(true,23,b"",b"C0711",b"could not stage a host runtime source");
+    assert refuses(true,0,b"case \"$*\" in *host_net.c*) exit 3 ;; esac\n",b"C0712",b"could not compile host_net.c");
+    assert refuses(true,0,b"case \"$*\" in *host_net.c*) exit 0 ;; esac\n",b"C0711",b"missing Linux runtime dependency inventory");
+    assert refuses(true,0,b"case \"$*\" in *host_net.c*) echo 'program.o: a\\\\ b' > compile.d; exit 0 ;; esac\n",b"C0712",&INVENTORY);
+    assert refuses(true,0,b"case \"$*\" in *host_net.c*) echo 'program.o: host_net.c musl-include/stdio.h' > compile.d; exit 0 ;; esac\n",b"C0712",&other);
+    assert refuses(true,0,b"case \"$*\" in *-cc1as*) exit 3 ;; esac\n",b"C0712",b"could not assemble the Linux context switch");
+    assert refuses(true,0,b"case \"$*\" in *-cc1as*) exit 0 ;; esac\n",b"C0711",b"missing Linux runtime object");
+    assert refuses(true,0,b"case \"$*\" in *-cc1as*) echo text > rt_switch.o; exit 0 ;; esac\n",b"C0713",b"Linux runtime object is for the wrong target");
+    let _swept = rc_stand_in_test::clear();
+}
+
+#[test]
+fn a_changed_archive_of_the_provider_is_not_linked() uses alloc,env,fs,time {
+    let target = LINUX_ARM64;
+    assert system(target,b"") && rc_stand_in_test::provider(b"provider",target,b"one");
+    let o = rc_stand_in_test::carried();
+    let mut d = cert_value::new();
+    let r = recipe(&mut d,target,b"");
+    let mut list = diag::diagnostics();
+    let h = rc_host::empty(&mut d);
+    let place = at(b"provider");
+    assert rc_provider::measure_at(&mut d,h,&place,target,b"",&o,&mut list) && rc_linux::inventory(&mut d,r,h,7,&o,&mut list);
+    assert save(b"provider/lib/libssl.a",b"!<arch>\nother",0o644);
+    let out = at(b"out");
+    let made = rc_linux::build(&d,r,h,7,&PROGRAM,&o,&out,rc_macos::NO_SANITIZER,&mut list);
+    assert !made.good && rc_stand_in_test::entries(b"out") == 0;
+    assert once_about(&list,b"C0712",b"lib/libssl.a of the openssl library in {} changed after it was measured",b"provider");
+    let _swept = rc_stand_in_test::clear();
+}

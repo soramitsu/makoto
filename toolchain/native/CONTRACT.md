@@ -248,7 +248,7 @@ depend on it.
 
 | Value | Form |
 | --- | --- |
-| Scalar | A register |
+| Scalar | A register. A call that borrows it gets the `ptr` to a slot with its value, and after an exclusive loan the register is loaded again |
 | Slice | Two registers, `ptr` and `u64` length |
 | Array, vector, struct, option, enum | A slot holding the layout above. A parameter or argument is a `ptr` to it, by value or by reference alike. Nothing writes the storage of a by-value argument during the call |
 | Result that is not a scalar | The caller passes a `ptr` to its slot as the first parameter, and the function returns `void` |
@@ -403,7 +403,9 @@ any script.
 | Test | What must hold | Script |
 | --- | --- | --- |
 | Programs | The native executable and the one from the seed's C agree on standard output, standard error, exit status and every allocation and release, for each program that `main.mkt` accepts. Programs that allocate run again with the first allocations, one in the middle and the last one failing. The C written from Core is the seed's | `check.sh`, `tests/case.sh` |
-| Generated programs | The same, for programs at three levels: scalars, then arrays, slices, vectors and up to 16 parameters, then structs, options, enums, `match`, `?` and `for`. Programs that the seed refuses are left out, at most 5 % | `check.sh`, `tests/generate.mkt` |
+| Generated programs | The same, for programs at three levels: scalars, then arrays, slices, vectors and up to 16 parameters, then structs, options, enums, `match`, `?` and `for`. Functions have `requires`, `ensures` and `decreases` at random, some of which fail. Programs that the seed refuses are left out, at most 5 % | `check.sh`, `tests/generate.mkt` |
+| Generated owners | The same, for the paths on which owned values are released: options, matches, `?`, assignments, moves, loops, early returns and failed clauses. Native code may release what a match has bound earlier than the C does, at the end of the arm. Another order is accepted. Another set of releases is not | `check.sh`, `tests/owners.mkt` |
+| Core programs | Each program of the core tests, and each operation on vectors, arrays, structs, options and enums at every type, either compiles or is refused with the message of the core compiler | `check.sh`, `tests/case.sh` |
 | Refusals | One line that starts with `native: byte N:`, status 1 and no output | `check.sh`, `tests/refused.txt` |
 | Loop measures | Loops with many forms of measure fault for the same arguments as the seed's C | `tests/measures.sh` |
 | Layout | `extent.mkt` gives every type the size, alignment and offsets that it has in the seed's C. The C compiler judges | `tests/layout.sh` |
@@ -411,7 +413,7 @@ any script.
 | Stack | Endless recursion stops at the guard page with a signal and no output, with small frames, frames of many pages and arguments on the stack. Where it stops is outside the comparison with C | `tests/deep.sh` |
 | The compiler | `toolchain/src`, built natively, writes the pinned snapshot, passes the suites of `toolchain/bootstrap.sh` and refuses what the C build refuses, with the same messages and status | `self.sh` |
 | The native tools | Built through C, they compile their own source to an object. The tools made from that object write the same object, and the two executables are identical | `twice.sh` |
-| Deliberate errors | Each error in `tests/mutations.txt` is noticed by the named program, and each one in `tests/broken.txt` makes the native compiler write other C than the snapshot | `tests/mutations.sh` |
+| Deliberate errors | Each error in `tests/mutations.txt` is noticed by the named program, and each one in `tests/broken.txt` keeps the native compiler from writing the snapshot | `tests/mutations.sh` |
 | Linking | The same object and tools give the same executable twice. A changed byte of code, relocation or import is refused | `runtime/check.sh` |
 
 `check.sh` runs the rows down to the stack, and the errors in

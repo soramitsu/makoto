@@ -1065,3 +1065,129 @@ fn printer_cases() -> Option<()> uses alloc {
 fn printer_test() uses alloc {
     match printer_cases() { Some(_) => {}, None => { assert false; }, }
 }
+
+// The texts that crates/ukehi/src/term.rs expects.
+fn is_text(a: u64, want: &[u8], t: &Terms) -> bool uses alloc {
+    match text(a,&t) { Some(s) => std::bytes::equal(&s,&want), None => false, }
+}
+fn text_cases() -> Option<()> uses alloc {
+    let mut t = new_terms()?;
+    let n = leaf(INT_C,&mut t);
+    let list = mk1(LIST_C,n,&mut t);
+    let zero = num(0,&mut t);
+    let one = num(1,&mut t);
+    let two = num(2,&mut t);
+    let three = num(3,&mut t);
+    let yes = leaf(TRUE,&mut t);
+    let no = leaf(FALSE,&mut t);
+    // Literals have their type.
+    let five = num(5,&mut t);
+    assert is_text(five,b"(5 : Int)",&t);
+    let low = int_text(b"-5",&mut t);
+    assert is_text(low,b"(-5 : Int)",&t);
+    let four = natural(4,&mut t);
+    assert is_text(four,b"(4 : Nat)",&t);
+    let none = mk1(NONE,n,&mut t);
+    assert is_text(none,b"(none : Option Int)",&t);
+    let empty = mk1(LIST,list,&mut t);
+    assert is_text(empty,b"([] : List (List Int))",&t);
+    // An operand is atomic.
+    let a = binder(b"x0_a",&mut t);
+    let x = var(a,&mut t);
+    let size = seq_len(x,&mut t);
+    let bound = le(zero,size,&mut t);
+    let all = mk3(FORALL,a,list,bound,&mut t);
+    assert is_text(all,b"∀ x0_a : List Int, (0 : Int) ≤ (Makoto.Seq.len x0_a)",&t);
+    let minus = mk1(NEG,x,&mut t);
+    let same = eq(x,minus,&mut t);
+    let differ = not(same,&mut t);
+    let every = mk3(FORALL,a,n,differ,&mut t);
+    assert is_text(every,b"∀ x0_a : Int, ¬(x0_a = (-x0_a))",&t);
+    assert !is_text(x,b"x0_a",&t);
+    // Connectives of a list nest to the right.
+    let parts = [no, yes, no, no];
+    let c = conj(&parts,&mut t);
+    assert is_text(c,b"False ∧ (False ∧ False)",&t);
+    let nothing: Vec<u64> = vec_new();
+    assert conj(&nothing,&mut t) == yes;
+    assert disj(&nothing,&mut t) == no;
+    let either = [yes, no, yes];
+    let d = disj(&either,&mut t);
+    assert is_text(d,b"True ∨ (False ∨ True)",&t);
+    // Two scopes beside each other do not collide.
+    let b = binder(b"w0",&mut t);
+    let e = binder(b"w0",&mut t);
+    let u = var(b,&mut t);
+    let v = var(e,&mut t);
+    let uu = eq(u,u,&mut t);
+    let vv = eq(v,v,&mut t);
+    let first = mk3(FORALL,b,n,uu,&mut t);
+    let second = mk3(FORALL,e,n,vv,&mut t);
+    let both = and(first,second,&mut t);
+    assert is_text(both,b"(∀ w0 : Int, w0 = w0) ∧ (∀ w0 : Int, w0 = w0)",&t);
+    // Witnesses have numbers in the order of the text.
+    let m = binder(b"x0_n",&mut t);
+    let y = var(m,&mut t);
+    let w1 = witness(&mut t);
+    let w2 = witness(&mut t);
+    let y1 = lt(y,one,&mut t);
+    let y0 = lt(y,zero,&mut t);
+    let inner = mk4(DITE,w2,y1,one,two,&mut t);
+    let outer = mk4(DITE,w1,y0,inner,three,&mut t);
+    let whole = eq(outer,zero,&mut t);
+    let closed = mk3(FORALL,m,n,whole,&mut t);
+    assert is_text(closed,b"∀ x0_n : Int, (if c1 : x0_n < (0 : Int) then (if c2 : x0_n < (1 : Int) then (1 : Int) else (2 : Int)) else (3 : Int)) = (0 : Int)",&t);
+    // A projection of a name is atomic.
+    let geo = name(b"geo",&mut t);
+    let point = name(b"Point",&mut t);
+    let ty = mk2(NAMED_C,geo,point,&mut t);
+    let p = binder(b"x0_p",&mut t);
+    let q = var(p,&mut t);
+    let fx = name(b"f_x",&mut t);
+    let fy = name(b"f_y",&mut t);
+    let px = proj(q,fx,&mut t);
+    let at = seq_get(q,zero,&mut t);
+    let py = proj(at,fy,&mut t);
+    let order = le(px,py,&mut t);
+    let points = mk3(FORALL,p,ty,order,&mut t);
+    assert is_text(points,b"∀ x0_p : MakotoPkg.m_geo.T_Point, x0_p.f_x ≤ ((Makoto.Seq.get x0_p (0 : Int)).f_y)",&t);
+    // A new name skips the names that the goal has.
+    let z0 = binder(b"z0",&mut t);
+    let x1 = binder(b"x",&mut t);
+    let z1 = binder(b"z1",&mut t);
+    let x2 = binder(b"x",&mut t);
+    let l = var(z0,&mut t);
+    let r = var(x2,&mut t);
+    let claim = eq(l,r,&mut t);
+    let binders = [z0, n, x1, n, z1, n, x2, n];
+    let long = statement(&binders,&nothing,claim,&t)?;
+    assert long.len() > 9;
+    let from = long.len()-9;
+    let end = copy(&long[from..long.len()]);
+    assert std::bytes::equal(&end,b"  z0 = z2");
+    Some(())
+}
+
+#[test]
+fn text_test() uses alloc {
+    match text_cases() { Some(_) => {}, None => { assert false; }, }
+}
+
+// The spellings of names of specification functions in names.rs.
+#[test]
+fn spelling_test() uses alloc {
+    let s = spec_spelling(b"count");
+    assert std::bytes::equal(&s,b"count");
+    let s1 = spec_spelling(b"view");
+    assert std::bytes::equal(&s1,b"view");
+    let s2 = spec_spelling(b"count<key::Key>");
+    assert std::bytes::equal(&s2,b"0636f756e743c6b65793a3a4b65793e");
+    let s3 = spec_spelling(b"main::S::view");
+    assert std::bytes::equal(&s3,b"06d61696e3a3a533a3a76696577");
+    let s4 = spec_spelling(b"main::S<u8>::view");
+    assert std::bytes::equal(&s4,b"06d61696e3a3a533c75383e3a3a76696577");
+    let s5 = spec_spelling(b"string::String::view");
+    assert std::bytes::equal(&s5,b"0737472696e673a3a537472696e673a3a76696577");
+    let s6 = spec_spelling(b"collections::HashMap<string::String,Vec<u8>>::view");
+    assert std::bytes::equal(&s6,b"0636f6c6c656374696f6e733a3a486173684d61703c737472696e673a3a537472696e672c5665633c75383e3e3a3a76696577");
+}

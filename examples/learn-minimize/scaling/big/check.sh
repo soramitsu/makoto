@@ -14,7 +14,7 @@ sh "$root/toolchain/maintainer/signed-bytes/build.sh" "$seed" "$stage" check
 sh "$root/toolchain/learn/big/build.sh" "$seed" "$tmp/layout" layout "$stage"
 sh "$here/layout/check.sh" "$tmp/layout"
 sh "$here/layout/links-check.sh" "$tmp/layout" "$seed" "$stage/checked"
-for mode in tests replay-tests plan-tests search-tests checked-tests trace-tests; do
+for mode in tests box-tests fixed-tests replay-tests plan-tests search-tests checked-tests trace-tests; do
     sh "$root/toolchain/learn/big/build.sh" "$seed" "$tmp/$mode" "$mode" "$stage"
     "$tmp/$mode"
 done
@@ -34,6 +34,8 @@ sh "$here/guide-check.sh" "$tmp/search" "$tmp/inspect"
 # Inspection reads a saved trace without loading the package or measuring
 # a point. Keep the exact report for an empty run, including the guide.
 sh "$root/toolchain/learn/big/build.sh" "$seed" "$tmp/learn" trace
+sh "$root/toolchain/learn/big/build.sh" "$seed" "$tmp/checkpoints" checkpoint-cases
+sh "$here/checkpoint-cases.sh" "$tmp/checkpoints" "$tmp/inspect" "$tmp/learn"
 cat > "$tmp/saved" <<'JSON'
 {"item":"cost::loss","guide":"cost::near","schema":"makoto.learn.observations.v1",
  "domain":{"kind":"box","min":["-3"],"max":[null]},"teacher_model":"m",

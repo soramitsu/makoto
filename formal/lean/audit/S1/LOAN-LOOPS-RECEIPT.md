@@ -109,7 +109,7 @@ The [Makoto emitter](loan_cases/src/claims.mkt) reads the 27- and
 29-goal inventories in order and places the first sixteen statements of
 each list in the borrower section. To compare these Lean files with the
 original source digests using freshly generated inventories, run
-`sh formal/lean/audit/S1/loan_cases/check.sh --rust`.
+`sh formal/lean/audit/S1/loan_cases/check.sh --live`.
 
 Use Bash and Kamotsu from this checkout. Set `prior` to the extracted
 Sail qualification, `s` to the dispatch qualification's `s1` directory,

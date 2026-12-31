@@ -1,0 +1,123 @@
+// Check the emitted reductions with the reference interpreter. Arguments
+// come from the original observations, including repeats and empty slices.
+// The model's training rows supply only the expected results.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use int_heap::V;
+use int_heap::Heap;
+use inputs::Table;
+use element::Kind;
+
+pub fn integer(k: Kind) -> u64 {
+    if k.low == -128 { return core_ids::INTTY_I8; }
+    if k.low == -32768 { return core_ids::INTTY_I16; }
+    if k.low < 0 { return core_ids::INTTY_I32; }
+    if k.high == 255 { return core_ids::INTTY_U8; }
+    if k.high == 65535 { return core_ids::INTTY_U16; }
+    core_ids::INTTY_U32
+}
+
+// Require the declared element type even when every observation is empty.
+fn shape(p: &Image, index: usize, k: Kind, graph: bool, vector: bool, width: usize) -> bool {
+    let f = item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),index);
+    let ret = get(&p,f,core_ids::FUNC_RET);
+    if image::tag(&p,ret) != core_ids::TY_ARRAY || core_types::ty_ordinal(&p,ret) != width as u64
+        || !core_types::is_int(&p,core_types::ty_child(&p,ret),core_ids::INTTY_I64)
+        || get(&p,f,core_ids::FUNC_INTRINSIC) != 0 { return false; }
+    accepts(&p,f,k,graph,vector)
+}
+
+pub fn accepts(p: &Image, f: u64, k: Kind, graph: bool, vector: bool) -> bool {
+    let params = get(&p,f,core_ids::FUNC_PARAMS);
+    let locals = get(&p,f,core_ids::FUNC_LOCALS);
+    let n = if graph { 4usize } else { 1usize };
+    if len(&p,params) != n || len(&p,locals) < n { return false; }
+    for i in 0usize..n {
+        let param = item(&p,params,i);
+        let mode = get(&p,param,core_ids::PARAM_MODE);
+        if get(&p,param,core_ids::PARAM_LOCAL) != i as u64 { return false; }
+        let ty = get(&p,item(&p,locals,i),core_ids::LOCALDECL_TY);
+        if i == 3 {
+            if mode != core_ids::PARAMMODE_VALUE || !core_types::is_int(&p,ty,core_ids::INTTY_U32) { return false; }
+        } else {
+            let expected = if vector { core_ids::TY_VEC } else { core_ids::TY_SLICE };
+            if mode != core_ids::PARAMMODE_REF || image::tag(&p,ty) != expected { return false; }
+            let child = core_types::ty_child(&p,ty);
+            if i != 0 {
+                if !core_types::is_int(&p,child,core_ids::INTTY_U32) { return false; }
+            } else if k.boolean {
+                if image::tag(&p,child) != core_ids::TY_BOOL { return false; }
+            } else if !core_types::is_int(&p,child,integer(k)) { return false; }
+        }
+    }
+    true
+}
+
+fn argument(h: &mut Heap, t: &Table, row: usize, column: usize, k: Kind, vector: bool) -> V uses alloc {
+    if column == 3 { return int_heap::number(core_ids::INTTY_U32,t.roots[row] as u64); }
+    let mut first = 0usize;
+    let mut end = t.ends[row];
+    if column == 0 {
+        if row != 0 { first = t.ends[row-1]; }
+    } else {
+        end = t.edge_ends[row];
+        if row != 0 { first = t.edge_ends[row-1]; }
+    }
+    let n = end-first;
+    let d = int_heap::block(&mut h,2*n,n as u64);
+    for i in 0usize..n {
+        let at = first+i;
+        let v = if column == 1 { int_heap::number(core_ids::INTTY_U32,t.src[at] as u64) }
+            else if column == 2 { int_heap::number(core_ids::INTTY_U32,t.dst[at] as u64) }
+            else if k.boolean { int_heap::boolean(t.values[at] != 0) }
+            else { int_heap::integer(&mut h,integer(k),t.values[at] as i128) };
+        int_heap::set(&mut h,d,i,v);
+    }
+    if vector {
+        h.cells[(d as usize)+int_heap::EXTRA] = n as u64;
+        return V { t: int_heap::VECTOR, d: d };
+    }
+    V { t: int_heap::ARRAY, d: d }
+}
+
+fn matches(h: &Heap, answer: V, t: &Table, row: usize) -> bool {
+    if int_heap::kind(answer) != int_heap::ARRAY || int_heap::len(&h,answer.d) != t.width { return false; }
+    for j in 0usize..t.width {
+        let v = int_heap::at(&h,answer.d,j);
+        if int_heap::kind(v) != int_heap::INT || int_heap::int_type(v) != core_ids::INTTY_I64
+            || int_heap::small(v) != (t.rows[row*t.width+j] as% i64) as i128 { return false; }
+    }
+    true
+}
+
+pub fn verify(raw: &[u8], t: &Table, k: Kind, graph: bool, vector: bool) -> Option<()> uses alloc, io {
+    let doc = std::json_text::compact(&raw)?;
+    let p = checked_core::checked(&doc)?;
+    let id = checked_core::resolve(&p,b"main::features")?;
+    if !shape(&p,id,k,graph,vector,t.width) { return None; }
+    let mut x = observe::session(&p)?;
+    for i in 0usize..t.ends.len() {
+        if !run(&mut x,&p,id,&t,i,k,graph,vector) || !matches(&x.h,x.returned,&t,i) { return None; }
+    }
+    Some(())
+}
+
+// The interpreter retains any reference returned by the call. Drop the
+// caller's copies on both success and failure before processing another row.
+pub fn run(x: &mut int_state::Exec, p: &Image, id: usize, t: &Table, row: usize,
+           k: Kind, graph: bool, vector: bool) -> bool uses alloc, io {
+    let n = if graph { 4usize } else { 1usize };
+    let mut args = [0u64;8];
+    for j in 0usize..n {
+        let v = argument(&mut x.h,&t,row,j,k,vector);
+        args[2*j] = v.t;
+        args[2*j+1] = v.d;
+    }
+    let ran = observe::run(&mut x,&p,id,&args[0..2*n]);
+    for j in 0usize..n {
+        int_heap::release(&mut x.h,V { t: args[2*j], d: args[2*j+1] });
+    }
+    ran
+}

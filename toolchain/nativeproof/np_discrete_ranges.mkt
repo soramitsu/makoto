@@ -1,0 +1,349 @@
+// Contracts for every index after the cases of a small number. A universal
+// premise is taken at the same arbitrary index as the claim.
+use np_cases::children;
+use np_cases::is_closed;
+use np_compute::Rules;
+use np_goal::BIND;
+use np_goal::Goal;
+use np_goal::binder_count;
+use np_goal::copy_goal;
+use np_goal::fail;
+use np_goal::outer_of;
+use np_goal::outer_table;
+use np_instantiate::consequent;
+use np_instantiate::instance;
+use np_instantiate::one;
+use np_instantiate::stopped;
+use np_instantiate::work_left;
+use np_instantiate::work_of;
+use np_map::append;
+use np_map::contains;
+use np_map::get;
+use np_map::pop;
+use np_num::int_value;
+use np_num::lit;
+use np_term::F_GET;
+use np_term::F_UPDATE;
+use np_term::applies;
+use np_term::choice;
+use np_term::is_op;
+use np_term::is_var;
+use np_term::left;
+use np_term::right;
+use ob_induction::Goals;
+use ob_induction::add_goal;
+use ob_induction::goal_at;
+use ob_induction::new_goals;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::CITE;
+use ob_term::DIV;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::FORALL;
+use ob_term::IMP;
+use ob_term::INT_C;
+use ob_term::ITE;
+use ob_term::LT;
+use ob_term::MATCH;
+use ob_term::MOD;
+use ob_term::MUL;
+use ob_term::NE;
+use ob_term::NOT;
+use ob_term::OR;
+use ob_term::PROP_C;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::and;
+use ob_term::arg;
+use ob_term::eq;
+use ob_term::imp;
+use ob_term::infix;
+use ob_term::kind;
+use ob_term::le;
+use ob_term::lt;
+use ob_term::mk3;
+use ob_term::num;
+use ob_term::push;
+use ob_term::seq_get;
+use ob_term::seq_len;
+use ob_term::var;
+
+fn is_test(a: u64, t: &Terms) -> bool { if kind(&t,a) == ITE { return true; } if kind(&t,a) != CITE { return false; } kind(&t,arg(&t,a,0)) == PROP_C }
+
+// The parts of a conjunction. A part at the limit stays whole.
+fn conjuncts(a: u64, out: &mut Vec<u64>, depth: usize, t: &Terms) uses alloc {
+    if depth < 24 && out.len() < 256 {
+        let mut x = 0u64;
+        let mut y = 0u64;
+        if is_op(&t,a,AND) { x = left(&t,a); y = right(&t,a); }
+        else if is_test(a,&t) {
+            let at = choice(kind(&t,a));
+            if kind(&t,arg(&t,a,at+2)) == FALSE { x = arg(&t,a,at); y = arg(&t,a,at+1); }
+        }
+        if x != 0 { conjuncts(x,&mut out,depth+1,&t); conjuncts(y,&mut out,depth+1,&t); return; }
+    }
+    push(&mut out,a);
+}
+
+// Take every universal at an index of the claim. Answer the first bound of
+// that index in the condition of an equation, or 0.
+fn observe(g: &mut Goal, index: u64, t: &mut Terms) -> u64 uses alloc {
+    let mut facts: Vec<u64> = vec_new();
+    let mut boundary = 0u64;
+    for i in 0usize..g.hyps.len() {
+        let mut parts: Vec<u64> = vec_new();
+        conjuncts(g.hyps[i],&mut parts,0,&t);
+        for j in 0usize..parts.len() {
+            let p = parts[j];
+            if kind(&t,p) != FORALL { continue; }
+            let c = arg(&t,p,1);
+            if kind(&t,c) != INT_C { continue; }
+            let mut f = ob_copy::new_fuel(8192);
+            let part1 = arg(&t,p,0); let part2 = arg(&t,p,2); let fact = ob_equations::instantiate_scoped(&g,part1,c,part2,index,&mut f,&mut t);
+            if fact != 0 {
+                if boundary == 0 { boundary = bound_in(fact,index,&t); }
+                push(&mut facts,fact);
+            }
+            if facts.len() >= 32 { break; }
+        }
+        if facts.len() >= 32 { break; }
+    }
+    append(&mut g.hyps,&facts);
+    boundary
+}
+fn bound_in(fact: u64, index: u64, t: &Terms) -> u64 uses alloc {
+    if !is_op(&t,fact,IMP) { return 0; }
+    if !is_op(&t,right(&t,fact),EQ) { return 0; }
+    let mut parts: Vec<u64> = vec_new();
+    conjuncts(left(&t,fact),&mut parts,0,&t);
+    for i in 0usize..parts.len() { if is_op(&t,parts[i],LT) { if is_var(&t,left(&t,parts[i]),index) { return right(&t,parts[i]); } } }
+    0
+}
+
+// ---- Quotients --------------------------------------------------------------------------------------
+
+// Quotients and remainders with a positive numeral, as the operation, the
+// first operand and the numeral.
+const ITEM: usize = 3;
+fn quotients(g: &Goal, t: &Terms) -> Vec<u64> uses alloc {
+    let outer = outer_table(&g);
+    let mut items: Vec<u64> = vec_new();
+    let mut todo: Vec<u64> = vec_new();
+    push(&mut todo,g.claim);
+    let mut i = g.hyps.len();
+    while i > 0 { i -= 1; push(&mut todo,g.hyps[i]); }
+    let mut room = 24000usize;
+    while todo.len() > 0 && room > 0 && items.len() < 24*ITEM {
+        let a = pop(&mut todo);
+        room -= 1;
+        if is_op(&t,a,DIV) || is_op(&t,a,MOD) {
+            let k = int_value(&t,right(&t,a));
+            if k.good && k.v > 0 {
+                let mut met = false;
+                let mut j = 0usize;
+                while j < items.len() { if items[j] == arg(&t,a,0) && items[j+1] == left(&t,a) && items[j+2] == right(&t,a) { met = true; } j += ITEM; }
+                if !met && is_closed(left(&t,a),&outer,96,&t) { push(&mut items,arg(&t,a,0)); push(&mut items,left(&t,a)); push(&mut items,right(&t,a)); }
+            }
+        }
+        let parts = children(a,&t);
+        append(&mut todo,&parts);
+    }
+    items
+}
+
+// A multiple stays one after the addition of a multiple. A numerator that is
+// larger by k*t has a quotient that is larger by t.
+pub fn quotient_facts(g: &mut Goal, t: &mut Terms) uses alloc {
+    let outer = outer_table(&g);
+    let items = quotients(&g,&t);
+    let mut facts: Vec<u64> = vec_new();
+    // The quotient is also a value for a universal of a contract that is
+    // refuted. Its condition stays.
+    if kind(&t,g.claim) == FALSE {
+        for i in 0usize..g.hyps.len() {
+            let h = g.hyps[i];
+            if kind(&t,h) != FORALL { continue; }
+            if kind(&t,arg(&t,h,1)) != INT_C { continue; }
+            let mut j = 0usize;
+            while j < items.len() {
+                if items[j] == DIV && facts.len() < 32 {
+                    let q = infix(DIV,items[j+1],items[j+2],&mut t);
+                    let mut w = work_of(512);
+                    let part3 = arg(&t,h,2); let part4 = one(arg(&t,h,0),q); let fact = instance(part3,part4,&outer,0,&mut w,&mut t);
+                    if fact != 0 && !stopped(&w) { push(&mut facts,fact); }
+                }
+                j += ITEM;
+            }
+        }
+    }
+    let zero = num(0,&mut t);
+    let mut i = 0usize;
+    while i < items.len() {
+        let n = items[i+1];
+        let by_term = items[i+2];
+        let k = int_value(&t,by_term).v;
+        let quotient = items[i] == DIV;
+        i += ITEM;
+        if !quotient { continue; }
+        let q = infix(DIV,n,by_term,&mut t);
+        let mut j = 0usize;
+        while j < items.len() {
+            let op = items[j];
+            let m = items[j+1];
+            let same = items[j+2] == by_term;
+            j += ITEM;
+            if !same || facts.len() >= 96 { continue; }
+            let d = np_affine::multiple(&g,n,m,-1,k,&mut t);
+            if op == DIV {
+                if n == m || d == 0 { continue; }
+                let p = infix(DIV,m,by_term,&mut t);
+                let sum = infix(ADD,p,d,&mut t);
+                push(&mut facts,eq(q,sum,&mut t));
+                continue;
+            }
+            let mut related = d != 0;
+            if !related { related = np_affine::multiple(&g,n,m,1,k,&mut t) != 0; }
+            if !related { continue; }
+            let rest = infix(MOD,m,by_term,&mut t);
+            let whole = eq(rest,zero,&mut t);
+            let product = infix(MUL,q,by_term,&mut t);
+            let exact = eq(product,n,&mut t);
+            push(&mut facts,imp(whole,exact,&mut t));
+        }
+    }
+    append(&mut g.hyps,&facts);
+}
+
+// ---- Reads in the claim -------------------------------------------------------------------------------
+
+// The contract for cells outside of a write at the index of each read of the
+// claim. The position in the array can differ from the number of an element.
+fn at_claim_indices(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let ints = outer_of(&g,&t,INT_C);
+    let outer = outer_table(&g);
+    let mut todo: Vec<u64> = vec_new();
+    push(&mut todo,g.claim);
+    let mut room = 2048usize;
+    let mut places: Vec<u64> = vec_new();
+    let mut facts: Vec<u64> = vec_new();
+    while todo.len() > 0 && room > 0 && places.len() < 12 {
+        let a = pop(&mut todo);
+        room -= 1;
+        let parts = children(a,&t);
+        append(&mut todo,&parts);
+        if applies(&t,a,2) != F_GET { continue; }
+        let s = arg(&t,a,1);
+        let i = arg(&t,a,2);
+        if !np_instantiate::integer_index(i,&ints,&t) { continue; }
+        if !contains(&places,i) { push(&mut places,i); }
+        if applies(&t,s,3) != F_UPDATE || !is_closed(s,&outer,256,&t) { continue; }
+        let base = arg(&t,s,1);
+        let at = arg(&t,s,2);
+        let v = arg(&t,s,3);
+        let zero = num(0,&mut t);
+        let n = seq_len(base,&mut t);
+        let same = eq(i,at,&mut t);
+        let low = le(zero,i,&mut t);
+        let high = lt(i,n,&mut t);
+        let inside = and(low,high,&mut t);
+        let hit = and(same,inside,&mut t);
+        let value = eq(a,v,&mut t);
+        push(&mut facts,imp(hit,value,&mut t));
+        let other = infix(NE,i,at,&mut t);
+        let before = seq_get(base,i,&mut t);
+        let kept = eq(a,before,&mut t);
+        push(&mut facts,imp(other,kept,&mut t));
+        let m = seq_len(s,&mut t);
+        push(&mut facts,eq(m,n,&mut t));
+    }
+    if places.len() == 0 { return true; }
+    let mut w = work_of(16384);
+    for h in 0usize..g.hyps.len() {
+        let mut parts: Vec<u64> = vec_new();
+        conjuncts(g.hyps[h],&mut parts,0,&t);
+        for j in 0usize..parts.len() {
+            let p = parts[j];
+            if kind(&t,p) != FORALL { continue; }
+            if kind(&t,arg(&t,p,1)) != INT_C || !is_op(&t,consequent(arg(&t,p,2),&t),EQ) || get(&outer,arg(&t,p,0)) != 0 { continue; }
+            for k in 0usize..places.len() {
+                if work_left(&w) < 256 || facts.len() >= 48 { break; }
+                let part5 = arg(&t,p,2); let part6 = one(arg(&t,p,0),places[k]); let fact = instance(part5,part6,&outer,0,&mut w,&mut t);
+                if stopped(&w) { return np_instantiate::refuse(&mut g,&w,&mut t); }
+                if fact != 0 { push(&mut facts,fact); }
+            }
+        }
+    }
+    append(&mut g.hyps,&facts);
+    true
+}
+
+// ---- Goals ----------------------------------------------------------------------------------------------
+
+// A universal whose condition is written as a test, with an implication.
+fn as_implication(a: u64, t: &mut Terms) -> u64 uses alloc {
+    if kind(&t,a) != FORALL { return a; }
+    let body = arg(&t,a,2);
+    if !is_test(body,&t) { return a; }
+    let at = choice(kind(&t,body));
+    if kind(&t,arg(&t,body,at+2)) != TRUE { return a; }
+    let guard = arg(&t,body,at);
+    let yes = arg(&t,body,at+1);
+    let whole = imp(guard,yes,&mut t);
+    let b = arg(&t,a,0);
+    let c = arg(&t,a,1);
+    mk3(FORALL,b,c,whole,&mut t)
+}
+
+fn add_part(g: &Goal, claim: u64, out: &mut Goals, t: &mut Terms) -> u64 uses alloc {
+    let mut leaf = copy_goal(&g);
+    leaf.claim = as_implication(claim,&mut t);
+    let before = binder_count(&leaf);
+    if !np_open::open_frames(&mut leaf,&mut t) { return leaf.why; }
+    if is_op(&t,leaf.claim,OR) || kind(&t,leaf.claim) == NOT { if !np_logic::refutation(&mut leaf,&mut t) { return leaf.why; } }
+    let mut indices: Vec<u64> = vec_new();
+    for i in before..binder_count(&leaf) { if kind(&t,leaf.binders[BIND*i+1]) == INT_C { push(&mut indices,leaf.binders[BIND*i]); } }
+    let mut index = 0u64;
+    let mut end = 0u64;
+    for i in 0usize..indices.len() {
+        let bound = observe(&mut leaf,indices[i],&mut t);
+        if bound != 0 && end == 0 { end = bound; index = var(indices[i],&mut t); }
+    }
+    quotient_facts(&mut leaf,&mut t);
+    if !at_claim_indices(&mut leaf,&mut t) { return leaf.why; }
+    let cases = if end == 0 { 1usize } else { 3usize };
+    for i in 0usize..cases {
+        let mut part = copy_goal(&leaf);
+        let mut first: Vec<u64> = vec_new();
+        if end != 0 && i == 0 { push(&mut first,lt(index,end,&mut t)); }
+        if end != 0 && i == 1 { push(&mut first,eq(index,end,&mut t)); }
+        if end != 0 && i == 2 { push(&mut first,lt(end,index,&mut t)); }
+        if !np_cases::simplify(&mut part,&first,&mut t) { return part.why; }
+        add_goal(&mut out,&part);
+    }
+    0
+}
+
+pub fn goals(r: &Rules, g: &mut Goal, out: &mut Goals, t: &mut Terms) -> bool uses alloc {
+    // This many goals are only for a claim about an array or a predicate.
+    let k = kind(&t,g.claim);
+    if k != FORALL && k != APP && k != MATCH && !is_op(&t,g.claim,AND) { return fail(&mut g,b"no pointwise or predicate conclusion",&mut t); }
+    let mut all = new_goals();
+    if !np_discrete::goals(&r,&mut g,&mut all,&mut t) { return false; }
+    let none: Vec<u64> = vec_new();
+    for i in 0usize..all.starts.len() {
+        let mut p = goal_at(&all,i);
+        let mut ok = np_predicates::expose(&r.d,&mut p,&mut t);
+        if ok { np_compute::compute(&r,&mut p,&mut t); ok = np_cases::simplify(&mut p,&none,&mut t); }
+        if !ok { if g.why == 0 { g.why = p.why; } return false; }
+        let mut parts: Vec<u64> = vec_new();
+        conjuncts(p.claim,&mut parts,0,&t);
+        for j in 0usize..parts.len() {
+            let why = add_part(&p,parts[j],&mut out,&mut t);
+            if why != 0 { if g.why == 0 { g.why = why; } return false; }
+            if out.starts.len() > 128 { return fail(&mut g,b"native proof limit: pointwise width cases",&mut t); }
+        }
+    }
+    true
+}

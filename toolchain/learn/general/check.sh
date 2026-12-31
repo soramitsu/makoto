@@ -1,7 +1,7 @@
 #!/bin/sh
 # Check the general fitters against published and independent results, then
 # the launcher on functions with records, arrays and several outputs.
-# check.sh [DIRECTORY_WITH_THE_SELF_HOSTED_TOOLS]
+# check.sh [DIRECTORY_WITH_THE_SELF_HOSTED_TOOLS [--lookup [MAKOTOC LEARN_REPLAY]]]
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd "$here/../../.." && pwd -P)
@@ -13,6 +13,99 @@ trap 'exit 1' HUP INT TERM
 finish() { for job in $jobs; do wait "$job"; done; jobs=''; }
 jobs=''
 mkdir "$tmp/parts" "$tmp/out"
+LEARN_PARTS=$tmp/parts
+export LEARN_PARTS
+sh "$here/../plane/build.sh" "$MAKOTO_TOOLS/makoto-seed" "$tmp/parts/learn-publish" learn-publish "$tmp/publish-tests"
+"$tmp/publish-tests"
+sh "$here/../plane/build.sh" "$MAKOTO_TOOLS/makoto-seed" "$tmp/parts/general-lookup" general-lookup "$tmp/lookup-tests"
+"$tmp/lookup-tests"
+fixture=$root/examples/learn
+table=$fixture/keys.json
+lookup() {
+    package=$1 keys=$2 output=$3
+    shift 3
+    sh "$here/learn.sh" "$package" --item search::binary_search --as search::lookup \
+        --keys "$keys" --out "$output" "$@"
+}
+reject_lookup() {
+    expected=$1
+    shift
+    rc=0
+    lookup "$@" > "$tmp/stdout" 2> "$tmp/stderr" || rc=$?
+    if [ "$rc" -ne "$expected" ] || [ -s "$tmp/stdout" ] || [ ! -s "$tmp/stderr" ]; then
+        echo "unexpected lookup result ($rc) for $*" >&2
+        cat "$tmp/stderr" >&2
+        exit 1
+    fi
+}
+lookup "$fixture" "$table" "$tmp/search" --selection static --optimize latency
+for file in Kamotsu.toml src/tone.mkt src/tone.spec.mkt src/search.spec.mkt; do
+    cmp "$fixture/$file" "$tmp/search/$file"
+done
+grep -q 'target / 1000' "$tmp/search/src/search.mkt"
+jq -e '.schema == "makoto-lookup/1" and .teacher == "search::binary_search" and .target == "search::lookup"
+    and .model == {"family":"guarded-rank","divisor":1000,"observations":32,
+        "keys_digest":"sha256:edd507ed3c5a3e16688c31d3d549797cee3a371bf1f318fc1f7ff95166cb7c38"}
+    and .validation == {"inputs":32,"direct_hits":32,"probe_keys":32,"probe_queries":34}' "$tmp/search/learn.json" >/dev/null
+# Optional full front end and interpreter, built separately from the
+# bootstrap package driver. Measure the same fitted body on both panels.
+if [ "${2:-}" = --lookup ] && [ "$#" -gt 2 ]; then
+    test "$#" = 4 || exit 2
+    mkdir "$tmp/std"
+    cp "$root/std/intrinsics.spec.mkt" "$tmp/std/"
+    "$3" emit-core --std "$tmp/std" "$tmp/search" > "$tmp/search.core"
+    "$4" --lookup "$tmp/search.core" search::binary_search "$table" search::lookup > "$tmp/cost"
+    jq -e '. == {probe_keys:32, probe_queries:34, indices:[null,range(32),null],
+        teacher_steps:1840, candidate_steps:1146}' "$tmp/cost" >/dev/null
+    printf '%s\n' '[9,10,20,20,40]' > "$tmp/duplicates"
+    "$4" --lookup "$tmp/search.core" search::binary_search "$tmp/duplicates" search::lookup > "$tmp/cost"
+    jq -e '. == {probe_keys:5, probe_queries:6, indices:[null,0,1,2,4,null],
+        teacher_steps:183, candidate_steps:227}' "$tmp/cost" >/dev/null
+fi
+cp -R "$tmp/search" "$tmp/seed"
+cat "$here/../lookup/duplicates.mkt" >> "$tmp/seed/src/search.mkt"
+printf '%s\n' '[12,13,26,39,52,65,78,91,104,117,130,143,156,169,182,195,208,221,234,247,260,273,286,299,312,325,338,351,364,377,390,403]' > "$tmp/keys"
+lookup "$tmp/seed" "$tmp/keys" "$tmp/thirteen"
+grep -q 'target / 13)' "$tmp/thirteen/src/search.mkt"
+jq -e '.model.divisor == 13 and .validation.direct_hits == 32' "$tmp/thirteen/learn.json" >/dev/null
+printf '[9,10,20,20,40]' > "$tmp/keys"
+lookup "$fixture" "$tmp/keys" "$tmp/ties"
+jq -e '.model.divisor == 10 and .model.observations == 3
+    and .validation == {"inputs":5,"direct_hits":3,"probe_keys":5,"probe_queries":6}' "$tmp/ties/learn.json" >/dev/null
+reject_lookup 2 "$fixture" "$table" "$tmp/ties"
+grep -q 'target / 10)' "$tmp/ties/src/search.mkt"
+for bad in '[' '[]' '[7,4]' '[4,4]' '[0,-1]' '[0,4294967296]'; do
+    printf '%s' "$bad" > "$tmp/keys"
+    reject_lookup 1 "$fixture" "$tmp/keys" "$tmp/refused"
+done
+printf '%1048577s' '[0]' > "$tmp/keys"
+reject_lookup 1 "$fixture" "$tmp/keys" "$tmp/refused"
+reject_lookup 2 "$fixture" "$table" "$tmp/refused" --max-error 0
+reject_lookup 2 "$fixture" "$table" "$tmp/refused" --selection native
+reject_lookup 2 "$fixture" "$table" "$tmp/refused" --expect-review ignored
+reject_lookup 2 "$fixture" "$table" "$tmp/refused" --optimize size
+reject_lookup 2 "$fixture" "$table" "$tmp/refused" --keys "$table"
+sed 's/data\[k\] == target/true/' "$fixture/src/search.spec.mkt" > "$tmp/seed/src/search.spec.mkt"
+reject_lookup 1 "$tmp/seed" "$table" "$tmp/refused"
+grep -q 'sealed membership contracts' "$tmp/stderr"
+sed 's/example lookup(\[0\], 0) admits/example lookup([0], 0) forbids/' "$fixture/src/search.spec.mkt" > "$tmp/seed/src/search.spec.mkt"
+reject_lookup 1 "$tmp/seed" "$table" "$tmp/refused"
+grep -q 'package test or example failed' "$tmp/stderr"
+cp "$fixture/src/search.spec.mkt" "$tmp/seed/src/"
+sed 's/return Some(mid)/return Some(lo)/' "$fixture/src/search.mkt" > "$tmp/seed/src/search.mkt"
+reject_lookup 1 "$tmp/seed" "$table" "$tmp/refused"
+grep -q 'lookup disagrees' "$tmp/stderr"
+[ ! -e "$tmp/refused" ]
+echo 'Guarded lookup fitting, exact fallback indices and publication checks passed.'
+if [ "${2:-}" = --lookup ]; then exit 0; fi
+# The table and teacher cases need the same checked example reader.
+# Share one private build across the parallel fits, as CI already does.
+if [ -z "${LEARN_EXAMPLE_TOOLS:-}" ]; then
+    LEARN_EXAMPLE_TOOLS=$tmp/examples
+    export LEARN_EXAMPLE_TOOLS
+    sh "$root/toolchain/maintainer/learner-examples/build.sh" "$MAKOTO_TOOLS/makoto-seed" "$LEARN_EXAMPLE_TOOLS" check &
+    jobs="$jobs $!"
+fi
 for part in link exam-input general-rows general-learn-input general-digests; do
     sh "$here/../plane/build.sh" "$MAKOTO_TOOLS/makoto-seed" "$tmp/parts/$part" "$part" & jobs="$jobs $!"
 done
@@ -24,9 +117,6 @@ finish
 # An independent implementation found the same models, errors, costs and
 # order in each of these searches.
 [ "$("$tmp/study" 0 360 | cksum)" = '4264634229 355291' ]
-LEARN_PARTS=$tmp/parts
-export LEARN_PARTS
-
 printf '%s\n' '[[0,0],[1,true],[200,1],[7,false],[99,1],[100,1],[3,1]]' > "$tmp/inputs.json"
 printf '%s\n' '[[0,[0,3]],[70,[1,2]],[130,[2,1]],[250,[3,0]]]' > "$tmp/bands.json"
 printf '%s\n' '{"input_types":["u8","u8"],"output_type":"u32","examples":[[0,0,0],[1,0,70000],[0,1,9],[255,255,17852295],[9,9,630081]]}' > "$tmp/gains.json"
@@ -70,6 +160,10 @@ learn probed "$here/cases" --item shades::even --as shades::probed --probes 24 &
 learn given "$here/cases" --item shades::even --as shades::given --inputs "$tmp/inputs.json" --architecture error-tree & jobs="$jobs $!"
 learn tone "$root/examples/learn" --item tone::exact --as tone::preview --max-error 1 --compare & jobs="$jobs $!"
 finish
+lookup "$tmp/out/tone" "$table" "$tmp/both"
+cmp "$tmp/out/tone/src/tone.mkt" "$tmp/both/src/tone.mkt"
+cmp "$tmp/search/src/search.mkt" "$tmp/both/src/search.mkt"
+cmp "$tmp/search/learn.json" "$tmp/both/learn.json"
 learn channels "$root/examples/learn-shapes" --item channels::brightest --as channels::preview --samples 1024 --compare & jobs="$jobs $!"
 learn corrected "$root/examples/learn-general" --item calibration::corrected --max-error 1 & jobs="$jobs $!"
 learn bands --examples "$tmp/bands.json" --as bands::cut --architecture boosted & jobs="$jobs $!"
@@ -145,6 +239,8 @@ expect 1 'same features and results' link learn split learned_shade
 expect 1 'needs an ensures' link learn stripes bare
 [ "$(link known split learned_split)" = yes ]
 [ "$(link known split fresh)" = no ]
+[ "$(link route shade learned_shade)" = yes ]
+[ "$(link route sequence sequence)" = dynamic ]
 [ "$(link types shade shade)" = 'bool,u8,u8>u16,bool' ]
 expect 1 'accept every input' link types guarded guarded
 expect 1 'needs an ensures' link types bare bare
@@ -181,6 +277,14 @@ write() {
 }
 write stripes '5 1 64 0 0 1' > "$tmp/written"
 grep -qx '    vt = ((vt as u64) / 64u64) as i64;' "$tmp/written"
+for d in 256 65535; do
+    write spike "5 1 $d 0 0 1" > "$tmp/written"
+    grep -Fqx "    (a / $d) as u8" "$tmp/written"
+done
+for m in '255 0 0 1' '65536 0 0 1' '256 0 1 1' '256 0 0 2'; do
+    write spike "5 1 $m" > "$tmp/written"
+    grep -Fqx '    let vx0 = a as i64;' "$tmp/written"
+done
 write split "$(printf '1 3\n8 1 1 9 0 0 0 1')" > "$tmp/written"
 grep -qx '    let v0t = 3i64;' "$tmp/written"
 for text in '' 1 '1 2 3' '1 x' '1  2' '1 9223372036854775808' '5 2 64 0 0 1' '5 1 0 0 0 1' '5 1 1 0 0' '5 1 1 1 0 1 2 0' \

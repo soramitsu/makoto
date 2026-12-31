@@ -1,6 +1,9 @@
 // Operating system calls for the Makoto tools, included by bind.sh after
 // the generated runtime. Paths are byte strings without NUL. Starting a
 // program needs the ordinary single-threaded entry point.
+#ifdef _WIN32
+#include "host_windows.h"
+#else
 #include <signal.h>
 #include <spawn.h>
 #include <sys/file.h>
@@ -9,6 +12,9 @@
 #include <time.h>
 #ifdef M_TASK_PERMITS
 #error "host.h requires a single-threaded program"
+#endif
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
 #endif
 #if defined(__linux__)
 #include <sys/syscall.h>
@@ -32,6 +38,7 @@ static const char *tool_field(m_slice request, uint64_t *at) {
 
 static int tool_stream(m_i64 h, int number) {
     if (h == -1) return number;
+    if (h == -2) return 2;
     int i = handle_slot(h);
     if (!i || !streams[i] || stream_mode[i] == 3) return -EBADF;
     if (stream_mode[i] == 1 && fflush(streams[i])) return -EIO;
@@ -464,6 +471,26 @@ m_i64 HOST_CWD(m_bytes out) {
     return getcwd(text, sizeof text) ? tool_copy(out, text, strlen(text)) : -errno;
 }
 
+m_i64 HOST_PROGRAM(m_bytes out) {
+    char name[4096];
+#if defined(__APPLE__)
+    uint32_t size = sizeof name;
+    if (_NSGetExecutablePath(name, &size)) return -ENAMETOOLONG;
+#elif defined(__linux__)
+    ssize_t size = readlink("/proc/self/exe", name, sizeof name);
+    if (size < 0) return -errno;
+    if ((size_t)size == sizeof name) return -ENAMETOOLONG;
+    name[size] = 0;
+#else
+    return -ENOSYS;
+#endif
+    char *text = realpath(name, NULL);
+    if (!text) return -errno;
+    m_i64 n = tool_copy(out, text, strlen(text));
+    free(text);
+    return n;
+}
+
 m_i64 HOST_ENV(m_slice name, m_bytes out) {
     char key[4096];
     int rc = tool_path(key, name);
@@ -512,3 +539,4 @@ m_i64 HOST_MESSAGE(m_i64 code, m_bytes out) {
     const char *text = strerror((int)-code);
     return tool_copy(out, text, strlen(text));
 }
+#endif

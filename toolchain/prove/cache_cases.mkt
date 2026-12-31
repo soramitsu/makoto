@@ -24,6 +24,12 @@ fn is(a: &[u8], b: &[u8]) -> bool { compare(&a,&b) == 0 }
 
 fn say(words: &[u8]) uses io { print_bytes(&words); println(); }
 
+fn store(s: &pv_cache::Slot, file: &[u8]) uses alloc,fs,io {
+    let bytes = match std::fs::read(&file,2097152) { Ok(all) => all, Err(_) => { say(b"open"); return; }, };
+    let kept = pv_cache::publish(&s,&bytes);
+    if kept { say(b"stored"); } else { say(b"not stored"); }
+}
+
 fn produce(store: &[u8], key: &[u8], file: &[u8]) uses alloc,fs,io {
     let s = pv_cache::acquire(&store,&key);
     if s.held < 0 { say(b"no lock"); return; }
@@ -34,10 +40,7 @@ fn produce(store: &[u8], key: &[u8], file: &[u8]) uses alloc,fs,io {
     if found == pv_cache::HIT { say(&data); }
     if found == pv_cache::REJECTED { let _gone = pv_cache::discard(&s); }
     if found != pv_cache::HIT {
-        match std::fs::read(&file,2097152) {
-            Ok(bytes) => { if pv_cache::publish(&s,&bytes) { say(b"stored"); } else { say(b"not stored"); } },
-            Err(_) => { say(b"open"); },
-        }
+        store(&s,&file);
     }
     pv_cache::release(&s);
 }
@@ -47,7 +50,7 @@ fn hold(store: &[u8], key: &[u8], marker: &[u8]) uses alloc,fs,io,time {
     if s.held < 0 { say(b"no lock"); return; }
     let h = host_calls::sys_create(&marker,0o600);
     if h >= 0 { let _shut = os_close(h); }
-    while host::present(&marker) { os_sleep_ms(10); }
+    while host::present(&marker) { let _slept = os_sleep_ms(10); }
     pv_cache::release(&s);
 }
 
@@ -70,8 +73,8 @@ fn folder(name: &[u8]) -> Vec<u8> uses alloc,env,fs {
 }
 
 fn holds(path: &[u8], expected: &[u8]) -> bool uses alloc,fs {
-    match std::fs::read(&path,4096) { Ok(bytes) => { return is(&bytes,&expected); }, Err(_) => {}, }
-    false
+    let bytes = match std::fs::read(&path,4096) { Ok(all) => all, Err(_) => { return false; }, };
+    is(&bytes,&expected)
 }
 
 // What the lock covers follows the open directory, not its name.

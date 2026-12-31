@@ -1,0 +1,61 @@
+; Climb back through the sequence with the same final decoder.
+; Restriction supplies the missing equation at each earlier state.
+(thm DzHistory
+  (Pi d MsDecode S MsState
+    (-> (DzBuilt d) (DzChain S) (McDecode d S) (PnReach d S)))
+  (fn d MsDecode S MsState built (DzBuilt d) chain (DzChain S) final (McDecode d S)
+      P McInv init (Pi s MsState (-> (McDecode d s) (IaOnly s) (P s)))
+      step (Pi s MsState u MsState (-> (P s) (McExtend s u) (McDecode d u) (P u)))
+    (let Q (fn s MsState (And (DzLive s) (-> (McDecode d s) (P s))))
+    (let all (chain Q
+          (fn s MsState seed (DzSeed s)
+            (DzSeedFacts s seed (Q s)
+              (fn only (IaOnly s) rest (And (DzLive s) (McDecode DzBase s))
+                (pair (DzLive s) (-> (McDecode d s) (P s))
+                  (left (DzLive s) (McDecode DzBase s) rest)
+                  (fn dec (McDecode d s) (init s dec only))))))
+          (fn s MsState u MsState prev (Q s) more (McExtend s u)
+            (prev (Q u)
+              (fn earlier (DzLive s) prior (-> (McDecode d s) (P s))
+                (pair (DzLive u) (-> (McDecode d u) (P u))
+                  (DzLiveStep s u earlier more)
+                  (fn read (McDecode d u)
+                    (earlier (P u)
+                      (fn zero (McLive s McZero) closed (DzClosed s)
+                        (step s u (prior (DzRestrict d s u built closed zero (McOld s u more) read))
+                          more read)))))))))
+      (right (DzLive S) (-> (McDecode d S) (P S)) all final)))))
+(def DzHas McInv
+  (fn S MsState (Pi R Prop (-> (Pi d MsDecode (-> (DzBuilt d) (McDecode d S) R)) R))))
+(thm DzConstruct
+  (Pi S MsState (-> (DzChain S) (DzHas S)))
+  (fn S MsState chain (DzChain S)
+    (let Q (fn s MsState (And (DzLive s) (DzHas s)))
+    (let all (chain Q
+          (fn s MsState seed (DzSeed s)
+            (let both (And (DzLive s) (McDecode DzBase s))
+              (right (IaOnly s) both (DzSeedFacts s seed) (Q s)
+                (fn live (DzLive s) base (McDecode DzBase s)
+                  (pair (DzLive s) (DzHas s) live
+                    (fn R Prop use (Pi e MsDecode (-> (DzBuilt e) (McDecode e s) R))
+                      (use DzBase DzBegin base)))))))
+          (fn s MsState u MsState prev (Q s) more (McExtend s u)
+            (prev (Q u)
+              (fn live (DzLive s) has (DzHas s)
+                (pair (DzLive u) (DzHas u) (DzLiveStep s u live more)
+                  (fn R Prop use (Pi e MsDecode (-> (DzBuilt e) (McDecode e u) R))
+                    (has R
+                      (fn d MsDecode built (DzBuilt d) dec (McDecode d s)
+                        (live R
+                          (fn zero (McLive s McZero) closed (DzClosed s)
+                            (use (DzLift d) (DzMore d built)
+                              (DzAdvance d s u built closed zero dec more))))))))))))
+      (right (DzLive S) (DzHas S) all)))))
+(thm DzComplete
+  (Pi S MsState (-> (DzChain S)
+    (Pi R Prop (-> (Pi d MsDecode (-> (DzBuilt d) (McDecode d S) (PnReach d S) R)) R))))
+  (fn S MsState chain (DzChain S)
+      R Prop use (Pi d MsDecode (-> (DzBuilt d) (McDecode d S) (PnReach d S) R))
+    (DzConstruct S chain R
+      (fn d MsDecode built (DzBuilt d) dec (McDecode d S)
+        (use d built dec (DzHistory d S built chain dec))))))

@@ -489,7 +489,7 @@ transition as the parser to establish the value at scale 28. The
 writer contract then determines the length and every output byte.
 
 Two additional probes compare the production arithmetic with Python integers.
-Two further probes check Quantity and numeric frames at the interpreter's default limits.
+Two further probes check Quantity and numeric frames with every contract enabled.
 
 ```sh
 study=libraries/studies/host-callers/diagnostics
@@ -524,7 +524,7 @@ negative decimals. The comparisons also cover quantities and positive
 decimals. Complete replay of the current contracts does not establish
 an equivalence for every parser input.
 
-The [Quantity interpreter probe](diagnostics/quantity.rs) checks 12 calls
+The [Quantity probe](diagnostics/quantity.mkt) checks 12 calls
 on the linked package, including a carry into the sign bit, a borrow across
 63 bytes, multiplication by the maximum 64-bit count and a 155-byte decimal
 spelling. Subtracting equal amounts at scale 28 forces all 28 reductions.

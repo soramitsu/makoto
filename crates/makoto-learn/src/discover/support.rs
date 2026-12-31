@@ -142,34 +142,3 @@ pub(super) fn infer(
     }
     Ok(supports)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn arbitrary_positions_and_different_parent_counts() {
-        let rows: Vec<_> = (0..68u64).map(|i| vec![i & 2, (i & 1) << 63]).collect();
-        let labels: Vec<_> = rows
-            .iter()
-            .map(|r| {
-                let high = r[1] >> 63;
-                4 | high | (r[0] & (high << 1))
-            })
-            .collect();
-        let a = Bit { column: 0, bit: 1 };
-        let b = Bit { column: 1, bit: 63 };
-        assert_eq!(
-            infer(&rows, &[8, 64], &labels, 3).unwrap(),
-            [vec![b], vec![a, b], vec![]]
-        );
-    }
-
-    #[test]
-    fn rejects_unknown_assignments_and_conflicting_rows() {
-        let rows = [vec![0], vec![1], vec![2]];
-        let err = infer(&rows, &[2], &[0, 1, 1], 1).unwrap_err();
-        assert!(err.contains("incomplete coverage"));
-        assert!(infer(&[vec![0], vec![0]], &[1], &[0, 1], 1).is_err());
-    }
-}

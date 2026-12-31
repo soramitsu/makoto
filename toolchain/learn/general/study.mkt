@@ -18,6 +18,10 @@ mod boosted;
 mod write;
 mod search;
 mod distinct;
+mod ordered;
+mod ordered_tests;
+mod parameters;
+mod parameter_tests;
 use model::Models;
 use model::bits;
 use model::signed;
@@ -757,6 +761,11 @@ fn divides(x: &[u64], y: &[u64], error: i64, wanted: i64) -> bool uses alloc { s
 fn published_divisors() uses alloc {
     let top = [65535u64];
     let middle = [200u64];
+    assert divides(&top[0..0], &middle[0..0], 255, 0);
+    assert divides(&top[0..0], &middle, 1, 0) && divides(&top, &middle[0..0], 1, 0);
+    assert divides(&top, &middle, -1, 0) && divides(&top, &top, 255, 0);
+    let wide = [65536u64];
+    assert divides(&wide, &middle, 255, 0);
     assert divides(&top, &middle, 55, 256) && divides(&top, &middle, 54, 327) && divides(&top, &middle, 0, 327);
     let zero = [0u64];
     assert divides(&top, &zero, 0, 0) && divides(&zero, &zero, 255, 256);
@@ -775,6 +784,19 @@ fn published_divisors() uses alloc {
     let ends = [65535u64, 65535, 65535];
     let pair = [200u64, 204, 200];
     assert divides(&ends[0..2], &pair[0..2], 5, 320) && divides(&ends, &pair, 5, 327);
+}
+
+#[test]
+fn all_channel_values() uses alloc {
+    let mut x: Vec<u64> = vec_new();
+    let mut y: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut x,65536) && vec_try_reserve(&mut y,65536);
+    for i in 0usize..65536 {
+        let v = i as u64;
+        vec_push(&mut x,v);
+        vec_push(&mut y,(v+128)/257);
+    }
+    assert divides(&x,&y,1,256) && divides(&x,&y,0,0);
 }
 
 // Try every divisor.
@@ -812,8 +834,27 @@ fn divisors_match_a_full_enumeration() uses alloc {
             x[i] = (state >> 16) as u64;
             y[i] = x[i] / scale;
         }
-        for e in 0usize..4 { assert divides(&x, &y, errors[e], tried(&x, &y, errors[e])); }
+        for e in 0usize..4 {
+            let expected = tried(&x, &y, errors[e]);
+            assert divides(&x, &y, errors[e], expected);
+            for i in 0usize..6 {
+                let a = x[i];
+                let b = y[i];
+                x[i] = x[12-i];
+                y[i] = y[12-i];
+                x[12-i] = a;
+                y[12-i] = b;
+            }
+            assert divides(&x, &y, errors[e], expected);
+        }
     }
+}
+
+// Use the same structural check as the package linker before naming inputs.
+fn emits(m: &[u64], b: &Box, expected: &[u8]) -> bool uses alloc {
+    if !model::complete(&m, b.count) { return false; }
+    let text = written(&m, &b);
+    match text { Some(t) => std::bytes::equal(&t, &expected), None => false }
 }
 
 #[test]
@@ -823,12 +864,20 @@ fn code_costs_count_splits_and_sums() uses alloc {
     let tree_cells = [8i64, 2, 1, 3, 0, 8, 2, 3, 0, 5, 0, 9];
     let tree = model::listed(&tree_cells);
     assert write::plan(&tree, &b).fits && write::plan(&tree, &b).cost == 6;
+    // The last leaf supplies the default. The second split belongs only
+    // to the right branch of the first one.
+    assert emits(&tree, &b, b"\n    let mut vt = 9i64;\n    if x0 <= 3i64 {\n        vt = 8i64;\n    } else {\n        if x1 <= 3i64 {\n            vt = 5i64;\n        }\n    }");
     let sum_cells = [7i64, 2, 2, 0, 1, 3, 0, 8, 2, 3, 0, 5, 0, 9, 0, -2];
     let sum = model::listed(&sum_cells);
-    assert write::plan(&sum, &b).cost == 7;
+    assert write::plan(&sum, &b).fits && write::plan(&sum, &b).cost == 7;
+    assert emits(&sum, &b, b"\n    let mut vt = 0i64;\n    if x0 <= 3i64 {\n        vt += 8i64;\n    } else {\n        if x1 <= 3i64 {\n            vt += 5i64;\n        } else {\n            vt += 9i64;\n        }\n    }\n    vt -= 2i64;");
     let missing_cells = [8i64, 2, 3, 3, 0, 1, 0, 2];
     let missing = model::listed(&missing_cells);
     assert !model::complete(&missing, 2) && model::complete(&tree, 2) && model::complete(&sum, 2);
+    // A complete left subtree cannot hide a missing feature on the right.
+    let nested_cells = [8i64, 2, 1, 3, 1, 3, 0, 8, 2, 3, 0, 5, 0, 9, 3, 3, 0, 1, 0, 2];
+    let nested = model::listed(&nested_cells);
+    assert !model::complete(&nested, 2);
 }
 
 #[test]
@@ -842,6 +891,10 @@ fn only_the_final_sum_stops_at_the_range() uses alloc {
     let q = [0i64, 2];
     let r = [2i64, 0];
     assert gives(&all, 0, &p, 0, 255, 190) && gives(&all, 0, &q, 0, 255, 0) && gives(&all, 0, &r, 0, 255, 255);
+    let row = [0u64, 2, 1];
+    assert model::predict(&sum, &row[0..1], 0, 255) == None;
+    assert model::predict(&sum, &row, 0, 255) == None;
+    assert model::predict(&sum, &row[0..2], 1, 0) == None;
     let plan = write::plan(&sum, &b);
     assert plan.fits && plan.cost == 12;
     let text = written(&sum, &b);
@@ -884,6 +937,46 @@ fn small_code_prefers_a_sum_of_steps() uses alloc {
     assert tree && twice;
 }
 
+fn refuses_rows(x: &[u64], y: &[u64], b: &Box) uses alloc {
+    let c = Config { family: search::AUTO, objective: search::LATENCY, error: 0 };
+    let mut s = search::start();
+    let mut kept = model::empty();
+    let mut trials: Vec<Trial> = vec_new();
+    search::run(&x, &y, &b, &c, &mut s, &mut trials, &mut kept);
+    assert s.training == 0 && s.validation == 0 && s.ranked.len() == 0;
+    assert s.trial_ends.len() == 0 && s.ranked_ends.len() == 0;
+    assert trials.len() == 0 && model::count(&kept) == 0;
+}
+
+#[test]
+fn search_refuses_malformed_rows_before_partitioning() uses alloc {
+    let b = bytes(1);
+    let x = [0u64, 256];
+    let y = [1u64, bits(-1)];
+    refuses_rows(&x[0..0], &y[0..0], &b);
+    refuses_rows(&x[0..0], &y[0..1], &b);
+    refuses_rows(&x[0..1], &y[1..2], &b);
+    refuses_rows(&x[1..2], &x[0..1], &b);
+    let pair = [1u64, 2];
+    let three = [3u64];
+    refuses_rows(&pair, &three, &b);
+    refuses_rows(&pair, &y, &b);
+    refuses_rows(&x, &pair, &b);
+    let reversed = same_range(1, 2, 1, 0, 255);
+    let below = same_range(1, -2147483649, 1, 0, 255);
+    let above = same_range(1, 0, 255, 0, 4294967296);
+    refuses_rows(&x[0..1], &three, &reversed);
+    refuses_rows(&x[0..1], &three, &below);
+    refuses_rows(&x[0..1], &three, &above);
+}
+
+fn same_trial(a: Trial, b: Trial) -> bool {
+    a.family == b.family && a.capacity == b.capacity && a.limit == b.limit && a.refit == b.refit
+        && a.model == b.model && a.outcome == b.outcome && a.validated == b.validated
+        && a.before_most == b.before_most && a.before_total == b.before_total && a.before_exact == b.before_exact
+        && a.most == b.most && a.total == b.total && a.exact == b.exact && a.cost == b.cost && a.size == b.size
+}
+
 #[test]
 fn the_goal_decides_between_a_constant_and_a_step() uses alloc {
     let mut x: Vec<u64> = vec_new();
@@ -901,7 +994,26 @@ fn the_goal_decides_between_a_constant_and_a_step() uses alloc {
         let t = trials[best];
         if goal == search::ACCURACY {
             assert t.exact == 256 && t.validated && s.training + s.validation == 256;
+            let mut tree = false;
+            for i in 0usize..trials.len() {
+                let u = trials[i];
+                if u.family == search::TREE && u.exact == 256 && u.most == 0 { tree = true; }
+            }
+            assert tree;
         } else { assert cell(&kept, best, 0) == model::CONSTANT && cell(&kept, best, 1) == 6; }
+        if goal == search::LATENCY {
+            let mut again = search::start();
+            let mut models = model::empty();
+            let mut other: Vec<Trial> = vec_new();
+            search::run(&x, &y, &b, &c, &mut again, &mut other, &mut models);
+            assert again.training == s.training && again.validation == s.validation;
+            assert s.ranked.len() == again.ranked.len() && trials.len() == other.len();
+            assert model::count(&kept) == model::count(&models);
+            for i in 0usize..s.ranked.len() { assert s.ranked[i] == again.ranked[i]; }
+            for i in 0usize..trials.len() {
+                assert same_trial(trials[i], other[i]) && equal(&kept, i, &models, i);
+            }
+        }
     }
 }
 
@@ -936,6 +1048,11 @@ fn one_unit_becomes_one_comparison() uses alloc {
         let m = model::listed(&m_cells);
         let b = if k == 1 { bytes(2) } else { same_range(2, 0, 255, -255, 0) };
         assert compares(&m, &b) == 1;
+        if sign > 0 {
+            assert emits(&m, &b, b"\n    let mut vt = x1 - x0;\n    if x0 >= x1 { vt = x0 - x1; }");
+        } else {
+            assert emits(&m, &b, b"\n    let mut vt = x0 - x1;\n    if x0 >= x1 { vt = x1 - x0; }");
+        }
         for ii in 0usize..65536 {
             let i = ii as i64;
             let row = [(i / 256) as u64, (i % 256) as u64];
@@ -945,9 +1062,16 @@ fn one_unit_becomes_one_comparison() uses alloc {
     let wide_cells = [5i64, 1, 9223372036854775807, 0, 9223372036854775807, 1];
     let wide = model::listed(&wide_cells);
     let one = bytes(1);
+    let x = [0u64, 1, 255, 4];
+    assert model::predict(&wide, &x[0..1], 0, 255) == Some(1i64);
+    assert model::predict(&wide, &x[1..2], 0, 255) == None;
     assert !write::plan(&wide, &one).fits;
     // (7x - 20) / 3 leaves the bytes at both ends.
     let line_cells = [5i64, 1, 3, 0, -20, 7];
     let line = model::listed(&line_cells);
+    assert model::predict(&line, &x[0..1], 0, 255) == Some(0i64);
+    assert model::predict(&line, &x[2..3], 0, 255) == Some(255i64);
+    assert model::predict(&line, &x[3..4], 0, 255) == Some(2i64);
     assert compares(&line, &one) == 2;
+    assert emits(&line, &one, b"\n    let mut vt = -20i64 + x0 * 7i64;\n    vt = vt / 3i64;\n    if vt < 0i64 { vt = 0i64; }\n    if vt > 255i64 { vt = 255i64; }");
 }

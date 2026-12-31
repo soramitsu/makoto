@@ -4,7 +4,7 @@
 //
 // Interface
 //   tools(needs)                 nothing is measured yet
-//   native(t, ...), host(t, ...), kernel(t)
+//   native(t, ...), host(t, ...), kernel(t, carried)
 //   binds_host(d, r, needs)      whether a record binds the host runtime
 //   bound(d, r, needs)           which needs its native identity binds
 //   complete(t, base, r, ...)    a copy of a record with its tools, or NONE
@@ -102,13 +102,16 @@ pub fn host(t: &mut Tools, base: &Doc, r: usize, carried: &Object) uses alloc,en
     t.host = MEASURED;
 }
 
-pub fn kernel(t: &mut Tools) uses alloc {
+pub fn kernel(t: &mut Tools, carried: &Object) uses alloc,env,fs,time {
     if t.kernel != UNMEASURED { return; }
-    // Saniwa's driver is not written in Makoto yet, so no Lean kernel is run.
-    rc_base::fail(&mut t.kernel_why,b"K0101",b"the pinned kernel toolchain (Lean 4.30.0 and Saniwa's replay tools) is not available on this host");
-    diag::note(&mut t.kernel_why,b"this is an infrastructure condition, not a verdict on the program");
-    diag::note(&mut t.kernel_why,b"this toolchain replays the makoto-linear profiles; replay of saniwa/0.1 is not part of it yet");
-    t.kernel = FAILED;
+    let found = ln_toolchain::required(&carried,&mut t.kernel_why);
+    if !found.good { t.kernel = FAILED; return; }
+    let row = cert_value::table(&mut t.d);
+    cert_value::put_text(&mut t.d,row,b"name",b"lean4");
+    cert_value::put_text(&mut t.d,row,b"version",b"4.30.0");
+    cert_value::put_text(&mut t.d,row,b"build",&found.kernel);
+    t.lean = row;
+    t.kernel = MEASURED;
 }
 
 // The member `native` of a plan record.
@@ -167,7 +170,7 @@ pub fn complete(t: &mut Tools, base: &Doc, r: usize, runs_native: bool, runs_ker
         if missing.len() == 0 { put_native(&t,with_host,&mut d,out); }
     }
     if runs_kernel {
-        kernel(&mut t);
+        kernel(&mut t,&carried);
         if t.kernel == FAILED { add(&mut missing,&LEAN_KERNEL); }
         else { let copy = cert_value::graft(&mut d,&t.d,t.lean); cert_value::set(&mut d,out,b"kernel",copy); }
     }

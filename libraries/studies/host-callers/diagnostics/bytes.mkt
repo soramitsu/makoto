@@ -1,0 +1,251 @@
+// Modules: subtle arrayvec ed25519
+// Exhaustive byte choices, checked slice operations and Ed25519 wire
+// comparisons. The expected values come from ranges and constants here,
+// never from the library. Each call receives fresh storage.
+use subtle::Choice;
+use arrayvec::Vector;
+use ed25519::Signature;
+
+const EXTENTS: [usize; 7] = [0, 1, 2, 3, 4, 5, 18446744073709551615];
+
+// The range [start, start + count) lies inside a slice of this length.
+fn inside(length: usize, start: usize, count: usize) -> bool {
+    return start <= length && count <= length - start;
+}
+
+fn choices() uses io {
+    let mut n: usize = 0;
+    for bit in 0usize..2 {
+        let shown: bool = subtle::reveal(subtle::trial_choice(bit == 1));
+        trial::check(shown == (bit == 1), b"subtle::reveal", &mut n);
+    }
+    trial::matched(b"subtle::reveal", n);
+    n = 0;
+    for a in 0usize..256 {
+        let mut good: bool = false;
+        match subtle::from_byte(a as u8) {
+            Some(c) => { good = a <= 1 && subtle::trial_value(c) as usize == a; }
+            None => { good = a > 1; }
+        }
+        trial::check(good, b"subtle::from_byte", &mut n);
+    }
+    trial::matched(b"subtle::from_byte", n);
+    n = 0;
+    for a in 0usize..256 {
+        for b in 0usize..256 {
+            let value: u8 = subtle::trial_value(subtle::byte_equal(a as u8, b as u8));
+            trial::check((a == b && value == 1) || (a != b && value == 0), b"subtle::byte_equal", &mut n);
+        }
+    }
+    trial::matched(b"subtle::byte_equal", n);
+    n = 0;
+    for a in 0usize..256 {
+        for b in 0usize..256 {
+            let first: u8 = subtle::select_byte(a as u8, b as u8, subtle::trial_choice(false));
+            trial::check(first as usize == a, b"subtle::select_byte", &mut n);
+            let second: u8 = subtle::select_byte(a as u8, b as u8, subtle::trial_choice(true));
+            trial::check(second as usize == b, b"subtle::select_byte", &mut n);
+        }
+    }
+    trial::matched(b"subtle::select_byte", n);
+}
+
+// Equality of two ranges, by position. The library folds differences.
+fn agree(a: &[u8; 4], i: usize, b: &[u8; 4], j: usize, count: usize) -> bool {
+    let mut k: usize = 0;
+    while k < count
+        decreases count - k
+    {
+        if a[i + k] != b[j + k] { return false; }
+        k += 1;
+    }
+    return true;
+}
+
+fn equality() uses io {
+    let a: [u8; 4] = [0, 128, 255, 0];
+    let b: [u8; 4] = [128, 255, 0, 1];
+    let mut n: usize = 0;
+    // Every subslice of a against every subslice of a.
+    for i in 0usize..5 {
+        for x in i..5 {
+            for j in 0usize..5 {
+                for y in j..5 {
+                    let value: u8 = subtle::trial_value(subtle::equal(&a[i..x], &a[j..y]));
+                    let same: bool = x - i == y - j && agree(&a, i, &a, j, x - i);
+                    trial::check((same && value == 1) || (!same && value == 0), b"subtle::equal", &mut n);
+                }
+            }
+        }
+    }
+    trial::matched(b"subtle::equal", n);
+    n = 0;
+    for i in 0usize..7 {
+        for j in 0usize..7 {
+            for k in 0usize..7 {
+                let start: usize = EXTENTS[i];
+                let other: usize = EXTENTS[j];
+                let count: usize = EXTENTS[k];
+                let value: u8 = subtle::trial_value(subtle::equal_range(&a, start, &b, other, count));
+                let same: bool = inside(4, start, count) && inside(4, other, count)
+                    && agree(&a, start, &b, other, count);
+                trial::check((same && value == 1) || (!same && value == 0), b"subtle::equal_range", &mut n);
+            }
+        }
+    }
+    trial::matched(b"subtle::equal_range", n);
+}
+
+// A caller may supply storage shorter than the declared capacity. Check
+// every byte, including the prefix and the tail after the new elements.
+fn extended(dst: &[u8], src: &[u8; 4], length: usize, at: usize, start: usize, count: usize) -> bool {
+    for i in 0usize..6 {
+        let mut want: u8 = 0;
+        if i < length { want = (0x91 + i) as u8; }
+        if i >= at && i - at < count { want = src[start + i - at]; }
+        if dst[i] != want { return false; }
+    }
+    return true;
+}
+
+fn filled(length: usize) -> [u8; 6] {
+    let mut dst: [u8; 6] = [0; 6];
+    for i in 0..length { dst[i] = (0x91 + i) as u8; }
+    return dst;
+}
+
+fn vectors() uses io {
+    let src: [u8; 4] = [0, 127, 128, 255];
+    let capacities: [usize; 6] = [0, 1, 2, 3, 4, 18446744073709551615];
+    let mut made: usize = 0;
+    let mut sized: usize = 0;
+    let mut pushed: usize = 0;
+    let mut popped: usize = 0;
+    let mut cut: usize = 0;
+    let mut grown: usize = 0;
+    for c in 0usize..6 {
+        let capacity: usize = capacities[c];
+        let empty: Vector = arrayvec::new(capacity);
+        trial::check(arrayvec::trial_is(&empty, 0, capacity), b"arrayvec::new", &mut made);
+        let mut most: usize = 4;
+        if capacity < 4 { most = capacity; }
+        for count in 0..most + 1 {
+            let full: Vector = arrayvec::trial_vector(count, capacity);
+            trial::check(arrayvec::len(&full) == count, b"arrayvec::len", &mut sized);
+            for e in 0usize..7 {
+                let mut v: Vector = arrayvec::trial_vector(count, capacity);
+                arrayvec::truncate(&mut v, EXTENTS[e]);
+                let mut want: usize = count;
+                if EXTENTS[e] < count { want = EXTENTS[e]; }
+                trial::check(arrayvec::trial_is(&v, want, capacity), b"arrayvec::truncate", &mut cut);
+            }
+            for length in 0usize..6 {
+                let fits: bool = capacity <= length;
+                let mut v: Vector = arrayvec::trial_vector(count, capacity);
+                let mut dst: [u8; 6] = filled(length);
+                let more: bool = arrayvec::try_push(&mut v, &mut dst[0..length], 0xe3);
+                let room: bool = fits && count < capacity;
+                let mut want: [u8; 6] = filled(length);
+                let mut next: usize = count;
+                if room { want[count] = 0xe3; next = count + 1; }
+                trial::check(more == room && arrayvec::trial_is(&v, next, capacity) && dst == want,
+                    b"arrayvec::try_push", &mut pushed);
+
+                let mut w: Vector = arrayvec::trial_vector(count, capacity);
+                let start: [u8; 6] = filled(length);
+                let some: bool = fits && count > 0;
+                let mut good: bool = false;
+                match arrayvec::pop(&mut w, &start[0..length]) {
+                    Some(b) => { good = some && b as usize == 0x91 + count - 1; }
+                    None => { good = !some; }
+                }
+                let mut left: usize = count;
+                if some { left = count - 1; }
+                trial::check(good && arrayvec::trial_is(&w, left, capacity), b"arrayvec::pop", &mut popped);
+
+                for i in 0usize..7 {
+                    for j in 0usize..7 {
+                        let from: usize = EXTENTS[i];
+                        let add: usize = EXTENTS[j];
+                        let mut u: Vector = arrayvec::trial_vector(count, capacity);
+                        let mut out: [u8; 6] = filled(length);
+                        let accepted: bool = arrayvec::try_extend_from_slice(&mut u, &mut out[0..length], &src, from, add);
+                        let allowed: bool = fits && inside(4, from, add) && add <= capacity - count;
+                        let mut taken: usize = 0;
+                        let mut first: usize = 0;
+                        if allowed { taken = add; first = from; }
+                        trial::check(accepted == allowed && arrayvec::trial_is(&u, count + taken, capacity)
+                            && extended(&out, &src, length, count, first, taken),
+                            b"arrayvec::try_extend_from_slice", &mut grown);
+                    }
+                }
+            }
+        }
+    }
+    trial::matched(b"arrayvec::new", made);
+    trial::matched(b"arrayvec::len", sized);
+    trial::matched(b"arrayvec::try_push", pushed);
+    trial::matched(b"arrayvec::pop", popped);
+    trial::matched(b"arrayvec::truncate", cut);
+    trial::matched(b"arrayvec::try_extend_from_slice", grown);
+}
+
+fn split_as(s: &Signature, wire: &[u8; 64]) -> bool {
+    for i in 0usize..32 {
+        if s.r[i] != wire[i] || s.s[i] != wire[32 + i] { return false; }
+    }
+    return true;
+}
+
+// Sweep every byte value at each wire position. Compare both directions with
+// the same positions so a compensating swap cannot pass.
+fn signatures() uses io {
+    let mut joined: usize = 0;
+    let mut fixed: usize = 0;
+    let mut sliced: usize = 0;
+    let mut encoded: usize = 0;
+    for seed in 0usize..256 {
+        let mut wire: [u8; 64] = [0; 64];
+        let mut r: [u8; 32] = [0; 32];
+        let mut s: [u8; 32] = [0; 32];
+        for i in 0usize..64 {
+            wire[i] = ((seed + 73 * i) % 256) as u8;
+            if i < 32 { r[i] = wire[i]; } else { s[i - 32] = wire[i]; }
+        }
+        let built: Signature = ed25519::from_components(&r, &s);
+        trial::check(split_as(&built, &wire), b"ed25519::from_components", &mut joined);
+        let read: Signature = ed25519::from_bytes(&wire);
+        trial::check(split_as(&read, &wire), b"ed25519::from_bytes", &mut fixed);
+        let mut good: bool = false;
+        match ed25519::from_slice(&wire) {
+            Some(x) => { good = split_as(&x, &wire); }
+            None => {}
+        }
+        trial::check(good, b"ed25519::from_slice", &mut sliced);
+        let mine: Signature = Signature { r: r, s: s };
+        let bytes: [u8; 64] = ed25519::to_bytes(&mine);
+        trial::check(bytes == wire, b"ed25519::to_bytes", &mut encoded);
+    }
+    let long: [u8; 128] = [0xa5; 128];
+    for n in 0usize..129 {
+        if n != 64 {
+            let mut refused: bool = false;
+            match ed25519::from_slice(&long[0..n]) {
+                Some(x) => {}
+                None => { refused = true; }
+            }
+            trial::check(refused, b"ed25519::from_slice", &mut sliced);
+        }
+    }
+    trial::matched(b"ed25519::from_components", joined);
+    trial::matched(b"ed25519::from_bytes", fixed);
+    trial::matched(b"ed25519::from_slice", sliced);
+    trial::matched(b"ed25519::to_bytes", encoded);
+}
+
+pub fn run() uses io {
+    choices();
+    equality();
+    vectors();
+    signatures();
+}

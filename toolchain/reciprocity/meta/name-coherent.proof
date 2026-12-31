@@ -1,0 +1,123 @@
+
+; A single write has one initial vector and length and one final
+; vector and length. Retain this pairing through scopes and through
+; the global prefix, then derive both earlier histories together.
+(type NvBase (-> RwAddr BiI BiI Prop))
+(type NvState (-> RwAddr BiI BiI BiI Prop))
+(def NvBegin (-> NvBase Prop)
+  (fn R NvBase (Pi F RwAddr (R F BiZ BiZ))))
+(def NvInstall (-> NvPut NvBase Prop)
+  (fn op NvPut R NvBase
+    (Pi F RwAddr len BiI n BiI a BiI b BiI x MsWord role Prop H RwAddr after BiI next BiI
+      (-> (R F len n) (BiNat a) (BiLe a b) (op F len n a b x role H after next)
+          (R H after next)))))
+(def NvClosed (-> NvPut NvBase Prop)
+  (fn op NvPut R NvBase
+    (Pi F RwAddr len BiI n BiI H RwAddr after BiI
+      (-> (R F len n) (NvBalanced op F len n H after n) (R H after n)))))
+(def NvPrefix (-> NvPut NvBase)
+  (fn op NvPut F RwAddr len BiI n BiI
+    (Pi R NvBase (-> (NvBegin R) (NvInstall op R) (NvClosed op R) (R F len n)))))
+(def NvEnter (-> NvPut NvState Prop)
+  (fn op NvPut R NvState
+    (Pi F RwAddr len BiI n BiI (-> (NvPrefix op F len n) (R F len n n)))))
+(def NvOpen (-> NvPut NvState Prop)
+  (fn op NvPut R NvState
+    (Pi F RwAddr len BiI g BiI n BiI a BiI b BiI x MsWord role Prop H RwAddr after BiI next BiI
+      (-> (R F len g n) (BiNat a) (BiLe a b) (op F len n a b x role H after next)
+          (R H after g next)))))
+(def NvReturn (-> NvPut NvState Prop)
+  (fn op NvPut R NvState
+    (Pi F RwAddr len BiI g BiI n BiI H RwAddr after BiI m BiI
+      (-> (R F len g n) (NvBalanced op F len n H after m) (R H after g m)))))
+(def NvPath (-> NvPut NvState)
+  (fn op NvPut F RwAddr len BiI g BiI n BiI
+    (Pi R NvState (-> (NvEnter op R) (NvOpen op R) (NvReturn op R) (R F len g n)))))
+
+
+(thm NvEmptySize
+  (Pi at JfAddr w BiI (NyHistory at w BiZ BiZ))
+  (fn at JfAddr w BiI R NyState init (R BiZ BiZ) add (NyGrow at w R) pop (NyShrink R) init))
+(def NvTop (-> NpAdd JfAddr BiI NvBase)
+  (fn put NpAdd at JfAddr w BiI F RwAddr len BiI n BiI
+    (And (NtPrefix put F n) (NyHistory at w len n))))
+(thm NvPrefixOk
+  (Pi op NvPut put NpAdd at JfAddr w BiI F RwAddr len BiI n BiI
+    (-> (NvGood op put at w) (NvPrefix op F len n)
+      (And (NtPrefix put F n) (NyHistory at w len n))))
+  (fn op NvPut put NpAdd at JfAddr w BiI F RwAddr len BiI n BiI
+      good (NvGood op put at w) raw (NvPrefix op F len n)
+    (let P (NvTop put at w)
+    (let size (NyHistory at w)
+      (raw P
+        (fn G RwAddr (pair (NtPrefix put G BiZ) (size BiZ BiZ)
+          (fn R NtBase begin (NtBegin R) add (NtInstall put R) skip (NtBalanced put R)
+            (begin G))
+          (NvEmptySize at w)))
+        (fn G RwAddr before BiI k BiI a BiI b BiI x MsWord role Prop H RwAddr after BiI next BiI
+            prev (P G before k) na (BiNat a) le (BiLe a b)
+            write (op G before k a b x role H after next)
+          (let out (P H after next)
+            (prev out (fn history (NtPrefix put G k) lengths (size before k)
+              (NvAdvance op put at w G before k a b x role H after next good lengths write out
+                (fn step (put G k a b x role H next) now (size after next)
+                  (pair (NtPrefix put H next) (size after next)
+                    (fn R NtBase begin (NtBegin R) add (NtInstall put R) skip (NtBalanced put R)
+                      (add G k a b x role H next (history R begin add skip) na le step))
+                    now)))))))
+        (fn G RwAddr before BiI k BiI H RwAddr after BiI
+            prev (P G before k) calls (NvBalanced op G before k H after k)
+          (let out (P H after k)
+            (prev out (fn history (NtPrefix put G k) lengths (size before k)
+              (NvErase op put at w G before k H after k good lengths calls out
+                (fn skip (NbCalls put G k H k) now (size after k)
+                  (pair (NtPrefix put H k) (size after k)
+                    (fn R NtBase start (NtBegin R) add (NtInstall put R) close (NtBalanced put R)
+                      (close G k H (history R start add close) skip))
+                    now))))))))))))
+
+
+(def NvCurrent (-> NpAdd JfAddr BiI NvState)
+  (fn put NpAdd at JfAddr w BiI F RwAddr len BiI g BiI n BiI
+    (And (NtPath put F g n) (NyHistory at w len n))))
+(thm NvPathOk
+  (Pi op NvPut put NpAdd at JfAddr w BiI F RwAddr len BiI g BiI n BiI
+    (-> (NvGood op put at w) (NvPath op F len g n)
+      (And (NtPath put F g n) (NyHistory at w len n))))
+  (fn op NvPut put NpAdd at JfAddr w BiI F RwAddr len BiI g BiI n BiI
+      good (NvGood op put at w) raw (NvPath op F len g n)
+    (let P (NvCurrent put at w)
+    (let size (NyHistory at w)
+      (raw P
+        (fn G RwAddr before BiI k BiI prefix (NvPrefix op G before k)
+          (NvPrefixOk op put at w G before k good prefix (P G before k k)
+            (fn path (NtPrefix put G k) counts (size before k)
+              (pair (NtPath put G k k) (size before k)
+                (fn R NtState top (NtEnter put R) add (NtOpen put R) skip (NtReturn put R)
+                  (top G k path)) counts))))
+        (fn G RwAddr before BiI h BiI k BiI a BiI b BiI x MsWord role Prop H RwAddr after BiI next BiI
+            prev (P G before h k) na (BiNat a) le (BiLe a b)
+            write (op G before k a b x role H after next)
+          (let out (P H after h next)
+            (prev out (fn history (NtPath put G h k) lengths (size before k)
+              (NvAdvance op put at w G before k a b x role H after next good lengths write out
+                (fn step (put G k a b x role H next) now (size after next)
+                  (pair (NtPath put H h next) (size after next)
+                    (fn R NtState top (NtEnter put R) add (NtOpen put R) skip (NtReturn put R)
+                      (add G h k a b x role H next (history R top add skip) na le step))
+                    now)))))))
+        (fn G RwAddr before BiI h BiI k BiI H RwAddr after BiI m BiI
+            prev (P G before h k) calls (NvBalanced op G before k H after m)
+          (let out (P H after h m)
+            (prev out (fn history (NtPath put G h k) lengths (size before k)
+              (NvErase op put at w G before k H after m good lengths calls out
+                (fn skip (NbCalls put G k H m) now (size after m)
+                  (pair (NtPath put H h m) (size after m)
+                    (fn R NtState top (NtEnter put R) add (NtOpen put R) close (NtReturn put R)
+                      (close G h k H m (history R top add close) skip))
+                    now))))))))))))
+
+
+
+
+

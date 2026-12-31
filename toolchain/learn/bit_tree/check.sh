@@ -123,3 +123,10 @@ cat "$wide/cases/payload.spec.mkt" >> "$tmp/reading/src/tone.spec.mkt"
 reading payload projected history 28 'r.history.value[1]'
 grep -Fq 'match r.history' "$tmp/history/src/tone.mkt"
 echo 'Bit trees matched the independent fitter and all 20,096 package observations.'
+
+# The other two learners share the layout, optional fields and held-out panels.
+# Reuse the checked compiler that just handled the Reading fixture.
+MEMORY_ARRAY_TOOLS=$(dirname "$MAKOTO_BIT_TREE_CHECKED") \
+    sh "$here/../discover/check.sh" "$MAKOTO_TOOLS"
+MEMORY_ARRAY_TOOLS=$(dirname "$MAKOTO_BIT_TREE_CHECKED") \
+    sh "$here/../representation/check.sh" "$MAKOTO_TOOLS"

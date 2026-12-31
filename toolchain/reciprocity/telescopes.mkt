@@ -2,7 +2,8 @@
 // recognizes a closed subset of the source language. The default and
 // syntax modes emit only definitions. The separate proof mode emits
 // untrusted HOL proof terms for replay against both translations.
-// No source text or source name is interpolated into the output.
+// No source text or source name is interpolated into HOL. The rows
+// mode emits raw ASCII only for comparison with the C literal reader.
 mod prooflex;
 use prooflex::Scan;
 use prooflex::matches;
@@ -112,6 +113,8 @@ struct Tree {
     left: [usize;512],
     right: [usize;512],
     roots: [usize;11],
+    starts: [usize;11],
+    stops: [usize;11],
 }
 fn node(t: &mut Tree, k: usize, x: usize, y: usize) -> Option<usize> {
     if t.size == t.kinds.len() { return None; }
@@ -230,6 +233,8 @@ fn load(s: &[u8], t: &mut Tree) -> Option<()> {
         let root = parse(&s[a..p.at-1],&mut t,i+1,0,0,0)?;
         if t.at != p.at-1-a { return None; }
         t.roots[i] = root;
+        t.starts[i] = a;
+        t.stops[i] = p.at-1;
         if i < 10 {
             if !matches(&s,&mut p,b")?;") { return None; }
         } else if !matches(&s,&mut p,b")}") { return None; }
@@ -342,12 +347,33 @@ fn bridge(t: &Tree, i: usize) uses io {
     derive(&t,t.roots[i],0);
     print_str(")))\n");
 }
+// Quote the actual bytes, including spaces and binder spellings.
+// IlEnd forces the length to be exactly the number of quoted bytes.
+fn spell(s: &[u8], i: usize) uses io {
+    print_str("(def IlLit"); print_uint((i+1) as u64);
+    print_str(" IlText\n ");
+    for j in 0usize..s.len() {
+        let n = s[j] as usize;
+        print_str(" (IlByte ");
+        for k in 0usize..n/64 { print_str("(BlP64 "); }
+        for k in 0usize..(n%64)/8 { print_str("(BlP8 "); }
+        for k in 0usize..n%8 { print_str("(BiS "); }
+        print_str("BiZ");
+        for k in 0usize..(n/64+(n%64)/8+n%8) { print_str(")"); }
+        if j%4 == 3 { print_str("\n "); }
+    }
+    print_str(" IlEnd");
+    for j in 0usize..s.len() { print_str(")"); }
+    print_str(")\n");
+}
 fn main() -> u8 uses io, alloc, env {
     let mut option = [0u8;8];
     let len = os_arg(1,&mut option);
     let quote = len == 6 && same(&option[0..6],b"syntax");
     let produce = len == 5 && same(&option[0..5],b"proof");
-    if (!quote && !produce && len != -2) || os_arg(2,&mut option) != -2 { return 2; }
+    let rows = len == 4 && same(&option[0..4],b"rows");
+    let text = len == 4 && same(&option[0..4],b"text");
+    if (!quote && !produce && !rows && !text && len != -2) || os_arg(2,&mut option) != -2 { return 2; }
     let mut s: Vec<u8> = vec_new();
     while true {
         match read_byte() {
@@ -359,10 +385,15 @@ fn main() -> u8 uses io, alloc, env {
         }
     }
     let mut t = Tree { at: 0, size: 0, names: [0usize;64], ends: [0usize;64],
-        kinds: [0usize;512], left: [0usize;512], right: [0usize;512], roots: [0usize;11] };
+        kinds: [0usize;512], left: [0usize;512], right: [0usize;512], roots: [0usize;11],
+        starts: [0usize;11], stops: [0usize;11] };
     if load(&s,&mut t) == None { return 1; }
     for i in 0usize..11 {
-        if quote {
+        if rows {
+            print_bytes(&s[t.starts[i]..t.stops[i]]); print_str("\n");
+        } else if text {
+            spell(&s[t.starts[i]..t.stops[i]],i);
+        } else if quote {
             print_str("(def Tq"); print_uint((i+1) as u64);
             print_str(" (-> V KT) (fn U V ");
             syntax(&t,t.roots[i],0); print_str("))\n");
@@ -380,7 +411,8 @@ fn main() -> u8 uses io, alloc, env {
 #[test]
 fn scoped_parameter() {
     let mut t = Tree { at: 0, size: 0, names: [0usize;64], ends: [0usize;64],
-        kinds: [0usize;512], left: [0usize;512], right: [0usize;512], roots: [0usize;11] };
+        kinds: [0usize;512], left: [0usize;512], right: [0usize;512], roots: [0usize;11],
+        starts: [0usize;11], stops: [0usize;11] };
     assert parse(b"(Pi A Type A)",&mut t,1,0,0,0) == Some(2usize);
     assert t.kinds[2] == PROD;
     t.at = 0;

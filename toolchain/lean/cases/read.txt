@@ -1,0 +1,18 @@
+  let cwd ← IO.currentDir
+  allowed "read the producer's own wrapper" (do let _ ← IO.FS.readFile "Wrapper.lean")
+  allowed "read an imported module" do
+    let _ ← IO.FS.readBinFile ((cwd.parent.getD cwd) / "imports" / "MakotoPkg" / "Goals.olean")
+  let secrets : List (String × System.FilePath) := [
+    ("home directory", "@HOME_SECRET@"), ("temporary directory", "@TEMP_SECRET@"),
+    ("caller's base directory", "@CALLER_MODULE@")]
+  for (place, path) in secrets do
+    denied s!"read a file in the {place}" (do let _ ← IO.FS.readBinFile path)
+    denied s!"list a directory in the {place}" (do let _ ← (path.parent.getD path).readDir)
+  denied "list the home directory" (do let _ ← System.FilePath.readDir "@HOME_DIRECTORY@")
+  -- Known limits of the profile. A change of either one fails here until
+  -- the comments of producer.sb are updated.
+  unless (← System.FilePath.pathExists "@HOME_SECRET@") do
+    fail "limitation changed: metadata outside the allow-list is now hidden"
+  match ← (System.FilePath.readDir "/").toBaseIO with
+  | .ok _ => pure ()
+  | .error _ => fail "limitation changed: the root directory can no longer be listed"

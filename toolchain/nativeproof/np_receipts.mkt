@@ -1,0 +1,219 @@
+// The evidence of a closed test under makoto-linear/5. The goal of a direct
+// assertion of a closed test is the ordinary statement, or that the assertion
+// holds at every visit of the one run of the checked program (ob_closed). The
+// receipt names neither a program nor a path. The checker runs the test of
+// the program that it was given and compares the counts of its own run.
+//
+// Only the caller opts in, for the root package. A profile that evidence
+// names never selects these goals.
+//
+// Interface
+//   tests(w, o, closed)  the eligible obligations, none of them without
+//                        `closed`. None if they are not exactly those that
+//                        the program has, or outside rules 2
+//   site(tests, i)       whether obligation i has such a goal
+//   check(...)           NOT_A_RECEIPT leaves the evidence to the ordinary
+//                        rules, which refuse every other form
+//   receipt(...)         the evidence that the run of this checker supports
+use cert_value::INTEGER;
+use cert_value::NONE;
+use cert_value::STRING;
+use cert_value::TABLE;
+use cert_value::first;
+use cert_value::key_is;
+use cert_value::kind;
+use cert_value::next;
+use cert_value::text;
+use cert_value::text_is;
+use cert_value::value;
+use core_ids::PROGRAM_FNS;
+use image::get;
+use image::len;
+use int_state::Exec;
+use np_audited::ACCEPTED;
+use np_audited::REJECTED;
+use np_cert::equal_bytes;
+use ob_items::OB;
+use ob_items::Obligations;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_term::push;
+use ob_world::World;
+
+pub const NOT_A_RECEIPT: u64 = 3;
+
+const WAITING: u64 = 0;
+const OPEN: u64 = 1;
+const REDUCED: u64 = 2;
+
+pub struct Tests {
+    // The digest of the program with its prefix. Empty without closed tests,
+    // whose goals alone name it.
+    pub core: Vec<u8>,
+    // ROW words per obligation: the function plus one, or 0, and the site.
+    pub rows: Vec<u64>,
+    x: Exec,
+    // For each function whether it ran, and the statements of its run.
+    states: Vec<u64>,
+    steps: Vec<u64>,
+    // The visits of the assertion of each obligation.
+    visits: Vec<u64>,
+}
+
+pub fn tests(w: &mut World, o: &Obligations, closed: bool) -> Option<Tests> uses alloc {
+    if closed && w.rules != 2 { return None; }
+    let mut core: Vec<u8> = vec_new();
+    if closed { let digest = ob_closed::program(&w)?; cat(&mut core,&digest); }
+    let n = o.list.len()/OB;
+    let count = len(&w.p,get(&w.p,w.p.root,PROGRAM_FNS));
+    let mut rows: Vec<u64> = vec_new();
+    let mut visits: Vec<u64> = vec_new();
+    if closed { let found = ob_closed::rows(&mut w,&o)?; for i in 0usize..found.len() { push(&mut rows,found[i]); } }
+    for i in 0usize..n {
+        if !closed { for j in 0usize..ob_closed::ROW { push(&mut rows,0); } }
+        push(&mut visits,0);
+    }
+    let mut states: Vec<u64> = vec_new();
+    let mut steps: Vec<u64> = vec_new();
+    for f in 0usize..count { push(&mut states,WAITING); push(&mut steps,0); }
+    let x = int_state::exec(&w.p);
+    let c = Tests { core: core, rows: rows, x: x, states: states, steps: steps, visits: visits };
+    Some(c)
+}
+
+pub fn site(c: &Tests, i: usize) -> bool { c.rows[np_base::ROW*i] != 0 }
+
+// Run the test of obligation `i` once under the bounds of a proof.
+fn run(c: &mut Tests, w: &World, i: usize) -> bool uses alloc,io {
+    let row = c.rows[np_base::ROW*i];
+    let f = (row-1) as usize;
+    if c.states[f] == WAITING {
+        c.states[f] = OPEN;
+        if int_normal::normalize(&mut c.x,&w.p,row-1) {
+            c.states[f] = REDUCED;
+            c.steps[f] = c.x.steps;
+            for k in 0usize..c.visits.len() {
+                if c.rows[np_base::ROW*k] != row { continue; }
+                let s = c.rows[np_base::ROW*k+1] as usize;
+                if s < c.x.visits.len() { c.visits[k] = c.x.visits[s]; }
+            }
+        }
+    }
+    c.states[f] == REDUCED
+}
+
+struct Receipt { profile: Vec<u8>, base: Vec<u8>, id: Vec<u8>, goal: Vec<u8>, steps: u64, visits: u64 }
+
+fn encode(r: &Receipt) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"{\"base\":");
+    ob_goals::quoted(&mut out,&r.base);
+    cat(&mut out,b",\"goal\":");
+    ob_goals::quoted(&mut out,&r.goal);
+    cat(&mut out,b",\"id\":");
+    ob_goals::quoted(&mut out,&r.id);
+    cat(&mut out,b",\"profile\":");
+    ob_goals::quoted(&mut out,&r.profile);
+    cat(&mut out,b",\"test_reduction\":{\"steps\":");
+    cat_number(&mut out,r.steps);
+    cat(&mut out,b",\"visits\":");
+    cat_number(&mut out,r.visits);
+    cat(&mut out,b"},\"translation\":\"closed_test\"}");
+    out
+}
+
+// Whether the bytes hold a receipt in any layout. Counts of 2^63 and more are
+// not read. No run within the bounds reaches them.
+fn decode(bytes: &[u8], r: &mut Receipt) -> bool uses alloc {
+    let bad = cert_json::utf8_problem(&bytes);
+    if bad.len() != 0 { return false; }
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let root = cert_json::parse(&bytes,&mut d,&mut problem);
+    if root == NONE || kind(&d,root) != TABLE { return false; }
+    let mut found = 0u64;
+    let mut m = first(&d,root);
+    while m != NONE {
+        found += 1;
+        if key_is(&d,m,b"test_reduction") {
+            if kind(&d,m) != TABLE || cert_value::size(&d,m) != 2 { return false; }
+            let mut n = first(&d,m);
+            while n != NONE {
+                if kind(&d,n) != INTEGER || value(&d,n) < 0 { return false; }
+                let v = value(&d,n) as u64;
+                if key_is(&d,n,b"steps") { r.steps = v; }
+                else if key_is(&d,n,b"visits") { r.visits = v; }
+                else { return false; }
+                n = next(&d,n);
+            }
+        } else {
+            if kind(&d,m) != STRING { return false; }
+            let words = text(&d,m);
+            if key_is(&d,m,b"profile") { cat(&mut r.profile,&words); }
+            else if key_is(&d,m,b"id") { cat(&mut r.id,&words); }
+            else if key_is(&d,m,b"translation") { if !text_is(&d,m,b"closed_test") { return false; } }
+            else {
+                if !cert_digest::is_digest(&words) { return false; }
+                if key_is(&d,m,b"base") { cat(&mut r.base,&words); }
+                else if key_is(&d,m,b"goal") { cat(&mut r.goal,&words); }
+                else { return false; }
+            }
+        }
+        m = next(&d,m);
+    }
+    found == 6
+}
+fn blank() -> Receipt uses alloc {
+    let r = Receipt { profile: vec_new(), base: vec_new(), id: vec_new(), goal: vec_new(), steps: 0, visits: 0 };
+    r
+}
+fn because(why: &mut Vec<u8>, message: &[u8]) -> u64 uses alloc { cat(&mut why,&message); REJECTED }
+
+// The verdict on a receipt for obligation `i`, whose identity, goal and base
+// the caller regenerated.
+pub fn check(c: &mut Tests, w: &World, i: usize, base: &[u8], id: &[u8], goal: &[u8], bytes: &[u8], why: &mut Vec<u8>) -> u64 uses alloc,io {
+    if !site(&c,i) { return NOT_A_RECEIPT; }
+    if bytes.len() > np_cert::MAX_BYTES { return because(&mut why,b"native proof exceeds the evidence byte limit"); }
+    let mut r = blank();
+    if !decode(&bytes,&mut r) { return NOT_A_RECEIPT; }
+    if !equal_bytes(&r.profile,b"makoto-linear/5") || !equal_bytes(&r.base,&base) || !equal_bytes(&r.goal,&goal) || !equal_bytes(&r.id,&id) {
+        return because(&mut why,b"closed-test evidence does not match the regenerated profile, base or obligation");
+    }
+    let again = encode(&r);
+    if !equal_bytes(&again,&bytes) { return because(&mut why,b"noncanonical closed-test evidence"); }
+    if !run(&mut c,&w,i) { return because(&mut why,b"test did not reduce completely with true assertions"); }
+    if r.steps != c.steps[(c.rows[np_base::ROW*i]-1) as usize] || r.visits != c.visits[i] { return because(&mut why,b"closed-test reduction differs from the checked execution"); }
+    ACCEPTED
+}
+
+// The receipt for obligation `i`, or None when it has no such goal or its
+// test does not reduce. It still has to pass `check`.
+pub fn receipt(c: &mut Tests, w: &World, i: usize, base: &[u8], id: &[u8], goal: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if !site(&c,i) { return None; }
+    if !run(&mut c,&w,i) { return None; }
+    let mut r = blank();
+    cat(&mut r.profile,b"makoto-linear/5");
+    cat(&mut r.base,&base);
+    cat(&mut r.id,&id);
+    cat(&mut r.goal,&goal);
+    r.steps = c.steps[(c.rows[np_base::ROW*i]-1) as usize];
+    r.visits = c.visits[i];
+    let bytes = encode(&r);
+    Some(bytes)
+}
+
+#[test]
+fn receipt_layout_test() uses alloc {
+    let good = b"{\"base\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"goal\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"id\":\"window::case#s8.assert.1\",\"profile\":\"makoto-linear/5\",\"test_reduction\":{\"steps\":13,\"visits\":1},\"translation\":\"closed_test\"}";
+    let mut r = blank();
+    let read = decode(&good,&mut r);
+    assert read && r.steps == 13 && r.visits == 1;
+    let same = encode(&r);
+    assert equal_bytes(&same,&good);
+    let mut other = blank();
+    let weights = decode(b"{\"base\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"goal\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"id\":\"a\",\"profile\":\"makoto-linear/5\",\"test_reduction\":{\"steps\":13,\"visits\":1},\"translation\":\"closed_test\",\"weights\":[[1]]}",&mut other);
+    assert !weights;
+    let mut half = blank();
+    let missing = decode(b"{\"base\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"goal\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"id\":\"a\",\"profile\":\"makoto-linear/5\",\"test_reduction\":{\"steps\":13},\"translation\":\"closed_test\"}",&mut half);
+    assert !missing;
+}

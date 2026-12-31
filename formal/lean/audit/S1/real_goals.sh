@@ -101,11 +101,8 @@ mkdir "$files"
 if [ -n "$compiler" ]; then
     case "$suite" in windows-services|windows-release) sh "$pkg/services.sh" "$work/services";; esac
 fi
-tree=$work/source
-sh "$root/formal/native/raw_runs/prepare_goal.sh" "$root" "$tree"
-examples=$tree/crates/ukehi/examples
-cp "$here/real_goals.rs" "$examples/"
-"$driver" rust-printer "$examples/data_goal.rs" >"$examples/real_goals_printer.inc"
+# The report keeps the older name of this member for the production sources.
+sh "$here/observers/goals.sh" "$root" "$work/source" "$work/observe" >"$tmp/rust"
 set --
 options=$profile
 if [ "$compare" = --declarations ]; then set -- --declarations; options="$options declarations"; fi
@@ -130,11 +127,8 @@ if [ -n "$libraries" ]; then
     "$driver" libraries "$root/libraries" "$libraries" >"$tmp/after-pins"
     cmp "$tmp/libraries" "$tmp/after-pins"
 fi
-(
-    cd "$tree"
-    CARGO_TARGET_DIR=$tree/target cargo run -q --locked --offline -j "$jobs" -p ukehi --example real_goals -- "$@"
-)
-"$driver" rust "$tree" >"$tmp/rust"
+"$work/observe" releases "$@"
+sh "$here/observers/freeze.sh" check "$root" "$work/source"
 set --
 if [ "$compare" = --declarations ]; then set -- --declarations; fi
 for name in $names; do set -- "$@" "$files/$name.json"; done

@@ -1,0 +1,251 @@
+// Run the Windows entries in the interpreter of toolchain/interp on every
+// input that they can tell apart.
+//   pair-audit CORE_DIGEST CORE_FILE    `pair` alone
+//   pair-audit --suite REPORT CORES     all ten entries
+// REPORT is results.json of refine.py and CORES holds NAME.json for each
+// entry, as `makotoc emit-core` prints it. `makotoc` proves a package, or
+// replays its stored proofs, before it prints Core. This program does not
+// look at proofs. It requires well-formed Core with the digest of the report
+// and then checks each run: status, output, no output on standard error, the
+// number of reads, the bytes left unread, and that every contract holds.
+// Reading at the end of the input counts as a read. With --suite, an input
+// that ends with the last read is repeated with two more bytes, which have
+// to stay unread.
+// Standard output gets the 65,793 exit statuses of `pair`, in the order of
+// PairSweep.lean, once every check has passed.
+use cert_value::Doc;
+use image::Image;
+use int_state::Exec;
+use std::file_args::path_argument;
+
+const COUNT: usize = 10;
+const PACKAGES: [u8; 66] = b"transfer search divrem mask codec fill ledger octet workspace pair";
+const STATUSES: usize = 65793;
+
+struct Entry { name: Vec<u8>, core: Vec<u8>, output: Vec<u8>, status: u64, reads: u64 }
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a, &b) == 0 }
+
+fn put(out: &mut Vec<u8>, bytes: &[u8]) uses alloc {
+    let room = vec_try_reserve(&mut out, bytes.len());
+    assert room;
+    vec_extend_from_slice(&mut out, &bytes);
+}
+
+fn copy(bytes: &[u8]) -> Vec<u8> uses alloc { let mut out: Vec<u8> = vec_new(); put(&mut out, &bytes); out }
+
+fn put_hex(out: &mut Vec<u8>, bytes: &[u8]) uses alloc {
+    let digits = b"0123456789abcdef";
+    for i in 0usize..bytes.len() {
+        let pair = [digits[(bytes[i] / 16) as usize], digits[(bytes[i] % 16) as usize]];
+        put(&mut out, &pair);
+    }
+}
+
+// Every refusal names the entry.
+fn refuse(name: &[u8], what: &[u8]) -> Option<()> uses alloc, io {
+    let mut line = copy(b"pair-audit: ");
+    put(&mut line, &name);
+    put(&mut line, b": ");
+    put(&mut line, &what);
+    put(&mut line, b"\n");
+    eprint_bytes(&line);
+    None
+}
+
+fn contents(name: &[u8], path: &[u8]) -> Option<Vec<u8>> uses alloc, fs, io {
+    let data = match std::file_snapshot::read(&path, 268435456) {
+        Ok(found) => found,
+        Err(_) => { refuse(&name, b"cannot read a file")?; return None; },
+    };
+    Some(data)
+}
+
+fn named(name: &[u8]) -> Entry uses alloc {
+    let own = copy(&name);
+    Entry { name: own, core: vec_new(), output: vec_new(), status: 0, reads: 0 }
+}
+
+// What this program knows about an entry: the reads of a run and the status
+// after empty input. The other seven only write.
+fn shape(e: &mut Entry) -> u64 {
+    if is(&e.name, b"pair") { e.reads = 2; return 16; }
+    if is(&e.name, b"octet") { e.reads = 1; return 77; }
+    if is(&e.name, b"workspace") { return 36; }
+    0
+}
+
+fn writes(e: &Entry) -> bool { !is(&e.name, b"pair") && !is(&e.name, b"octet") && !is(&e.name, b"workspace") }
+
+struct Audit { runs: u64, statuses: Vec<u8> }
+
+// Run the entry point on `given[0..n]`.
+fn observe(x: &mut Exec, p: &Image, e: &Entry, given: [u8; 4], n: usize, status: u64) -> Option<()> uses alloc, io {
+    int_state::reset(&mut x);
+    x.given = given;
+    x.supplied = n;
+    x.taken = 0;
+    x.reads = 0;
+    let entry = image::get(&p, p.root, core_ids::PROGRAM_ENTRY);
+    if entry == 0 { return refuse(&e.name, b"the program has no entry point"); }
+    let frame = int_state::new_frame(&mut x, &p, entry - 1);
+    let returned = int_run::call(&mut x, &p, frame, false);
+    let mut line = copy(b"input ");
+    put_hex(&mut line, &given[0..n]);
+    put(&mut line, b": ");
+    if !returned { put(&mut line, b"the run did not return"); return refuse(&e.name, &line); }
+    if int_run::exit_status(&x) != status { put(&mut line, b"another exit status"); return refuse(&e.name, &line); }
+    let rest = if n > e.reads as usize { n - e.reads as usize } else { 0 };
+    if x.reads != e.reads || x.supplied - x.taken != rest { put(&mut line, b"another number of reads"); return refuse(&e.name, &line); }
+    let mut seen: Vec<u8> = vec_new();
+    put_hex(&mut seen, &x.out);
+    if !is(&seen, &e.output) || x.err.len() > 0 { put(&mut line, b"another output"); return refuse(&e.name, &line); }
+    let clean = int_run::contracts_ok(&x) && x.unknown == 0 && x.undecided.len() == 0 && x.conformance.len() == 0 && x.dropped == 0;
+    if !clean { put(&mut line, b"a contract failed or was not decided"); return refuse(&e.name, &line); }
+    Some(())
+}
+
+// One input, and the same with two bytes that must stay unread.
+fn case(a: &mut Audit, x: &mut Exec, p: &Image, e: &Entry, given: [u8; 4], n: usize, status: u64, suffixes: bool) -> Option<()> uses alloc, io {
+    observe(&mut x, &p, &e, given, n, status)?;
+    a.runs += 1;
+    if suffixes && n == e.reads as usize {
+        let mut longer = given;
+        longer[n] = 0;
+        longer[n + 1] = 255;
+        observe(&mut x, &p, &e, longer, n + 2, status)?;
+        a.runs += 1;
+    }
+    if is(&e.name, b"pair") {
+        let one = [status as u8];
+        put(&mut a.statuses, &one);
+    }
+    Some(())
+}
+
+fn program(text: &[u8]) -> Option<Image> uses alloc {
+    let s = image::schema()?;
+    let ty = wire::named(&s, b"Program")?;
+    let p = image::decode(&s, ty, &text)?;
+    let again = image::encode(&s, ty, &p, p.root)?;
+    if !is(&again, &text) { return None; }
+    Some(p)
+}
+
+fn audit(a: &mut Audit, e: &Entry, suffixes: bool, path: &[u8]) -> Option<()> uses alloc, fs, io {
+    let text = contents(&e.name, &path)?;
+    // `makotoc emit-core` ends the canonical text with a line feed.
+    let mut n = text.len();
+    if n > 0 && text[n - 1] == 10 { n -= 1; }
+    let digest = image::core_digest(&text[0..n])?;
+    let mut own = copy(b"sha256:");
+    put(&mut own, &digest);
+    if !is(&own, &e.core) { return refuse(&e.name, b"the Core digest is not the one of the report"); }
+    let p = match program(&text[0..n]) { Some(found) => found, None => { return refuse(&e.name, b"no canonical Core"); }, };
+    let mut message: Vec<u8> = vec_new();
+    if !int_admit::admitted(&p, &mut message) { return refuse(&e.name, &message); }
+    let mut x = int_state::exec(&p);
+    let mut given = [0u8; 4];
+    if is(&e.name, b"pair") {
+        for first in 0u64..256 {
+            for second in 0u64..256 {
+                given = [first as u8, second as u8, 0u8, 0u8];
+                case(&mut a, &mut x, &p, &e, given, 2, (256 + first - second) % 256, suffixes)?;
+            }
+        }
+        for first in 0u64..256 {
+            given = [first as u8, 0u8, 0u8, 0u8];
+            case(&mut a, &mut x, &p, &e, given, 1, (256 + first - 7) % 256, suffixes)?;
+        }
+    }
+    if is(&e.name, b"octet") {
+        for first in 0u64..256 {
+            given = [first as u8, 0u8, 0u8, 0u8];
+            case(&mut a, &mut x, &p, &e, given, 1, (first + 1) % 256, suffixes)?;
+        }
+    }
+    given = [0u8; 4];
+    case(&mut a, &mut x, &p, &e, given, 0, e.status, suffixes)
+}
+
+fn text_of(d: &Doc, table: usize, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let n = cert_value::find(&d, table, &name);
+    if n == cert_value::NONE || cert_value::kind(&d, n) != cert_value::STRING { return None; }
+    let words = cert_value::text(&d, n);
+    Some(words)
+}
+
+fn reported(d: &Doc, entries: usize, e: &mut Entry) -> Option<()> uses alloc, io {
+    let n = cert_value::find(&d, entries, &e.name);
+    if n == cert_value::NONE || cert_value::kind(&d, n) != cert_value::TABLE { return refuse(&e.name, b"not an entry of the report"); }
+    let core = match text_of(&d, n, b"core") { Some(words) => words, None => { return refuse(&e.name, b"no Core digest in the report"); }, };
+    let output = match text_of(&d, n, b"stdout_hex") { Some(words) => words, None => { return refuse(&e.name, b"no output in the report"); }, };
+    put(&mut e.core, &core);
+    put(&mut e.output, &output);
+    let status = cert_value::find(&d, n, b"exit_status");
+    let known = shape(&mut e);
+    let whole = status != cert_value::NONE && cert_value::kind(&d, status) == cert_value::INTEGER;
+    if !whole || cert_value::value(&d, status) != known as i64 { return refuse(&e.name, b"another exit status in the report"); }
+    e.status = known;
+    if !writes(&e) && e.output.len() > 0 { return refuse(&e.name, b"output in the report of an entry without any"); }
+    Some(())
+}
+
+fn suite(a: &mut Audit, report: &[u8], cores: &[u8]) -> Option<()> uses alloc, fs, io {
+    let text = contents(b"report", &report)?;
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let root = cert_json::parse(&text, &mut d, &mut problem);
+    if root == cert_value::NONE { return refuse(b"report", &problem); }
+    if cert_value::kind(&d, root) != cert_value::TABLE { return refuse(b"report", b"not an object"); }
+    let entries = cert_value::find(&d, root, b"entries");
+    if entries == cert_value::NONE || cert_value::kind(&d, entries) != cert_value::TABLE || cert_value::size(&d, entries) != COUNT {
+        return refuse(b"report", b"expected ten entries");
+    }
+    for i in 0usize..COUNT {
+        let name = cert_text::word(&PACKAGES, i);
+        let mut e = named(&name);
+        reported(&d, entries, &mut e)?;
+        let mut path = copy(&cores);
+        put(&mut path, b"/");
+        put(&mut path, &e.name);
+        put(&mut path, b".json");
+        audit(&mut a, &e, true, &path)?;
+    }
+    Some(())
+}
+
+fn usage() -> Option<()> uses io {
+    eprint_bytes(b"usage: pair-audit CORE_DIGEST CORE_FILE | --suite REPORT CORES\n");
+    None
+}
+
+fn work() -> Option<()> uses alloc, env, fs, io {
+    let mut a = Audit { runs: 0, statuses: vec_new() };
+    let first = match path_argument(1) { Some(word) => word, None => { return usage(); }, };
+    let second = match path_argument(2) { Some(word) => word, None => { return usage(); }, };
+    let mut last = [0u8; 1];
+    if is(&first, b"--suite") {
+        let third = match path_argument(3) { Some(word) => word, None => { return usage(); }, };
+        if os_arg(4, &mut last) != -2 { return usage(); }
+        suite(&mut a, &second, &third)?;
+    } else {
+        if os_arg(3, &mut last) != -2 { return usage(); }
+        let mut e = named(b"pair");
+        put(&mut e.core, &first);
+        let known = shape(&mut e);
+        e.status = known;
+        audit(&mut a, &e, false, &second)?;
+    }
+    assert a.statuses.len() == STATUSES;
+    print_bytes(&a.statuses);
+    let mut line = copy(b"pair-audit: checked ");
+    int_heap::put_word(&mut line, a.runs);
+    put(&mut line, b" runs\n");
+    eprint_bytes(&line);
+    Some(())
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    match work() { Some(_) => 0, None => 1, }
+}

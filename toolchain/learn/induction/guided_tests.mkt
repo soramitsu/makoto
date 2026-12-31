@@ -1,0 +1,117 @@
+// The suggestions package is lowered by the front end before this test.
+// Keep the teacher's comparison order independent of the query oracle.
+use program::Step;
+
+const WORK: usize = 16777216;
+
+fn selection(image: &[u8], point: &[u64]) -> Option<usize> uses alloc {
+    let fns = std::json::field(&image,0,b"fns");
+    let count = match std::json::count(&image,fns) { Some(n) => n, None => 0usize };
+    if count < 2 { return None; }
+    let mut pos = fns+1;
+    let mut root = count;
+    let mut decoy = false;
+    let mut values = [0u64;32];
+    for i in 0usize..count {
+        let entry = std::json::element(&image,pos)?;
+        pos = entry.next;
+        let path = std::json::field(&image,entry.start,b"name");
+        let name = std::json::field(&image,path,b"name");
+        if std::json::is_value(&image,name,b"\"teacher\"") {
+            if root != count { return None; }
+            root = i;
+        }
+        if std::json::is_value(&image,name,b"\"other\"") {
+            if decoy || operands::values(&image,i,&mut values) != Some(1usize)
+                || values[0] != 432198765 { return None; }
+            decoy = true;
+        }
+    }
+    if !decoy || root == count || operands::values(&image,root,&mut values) != Some(2usize)
+        || values[0] != point[1] || values[1] != point[0] { return None; }
+    Some(root)
+}
+
+// Check complete pairs in a separate log, without the learner's row cache.
+fn contains(log: &[u64], x: u64, y: u64) -> bool {
+    for i in 0usize..log.len()/2 {
+        if log[2*i] == x && log[2*i+1] == y { return true; }
+    }
+    false
+}
+
+fn missing_teacher(widths: &[usize], rows: &[u64], labels: &[u64]) uses alloc {
+    let mut s = checked::start(&widths,&rows,&labels,64,0,WORK,&widths[0..0],
+                               checked::GUIDED,&widths[0..0]);
+    let mut row = [0u64;2];
+    assert checked::next(&mut s,&mut row) == bank::INVALID;
+    assert std::bytes::equal(&s.error,b"guided counterexamples require a checked teacher");
+    assert s.stats.work == 0 && s.stats.size_work == 0 && s.stats.selected == 0;
+    assert s.stats.candidates == 0 && s.stats.peak_classes == 0 && s.stats.queries == 0;
+    assert s.stats.rounds == 0 && s.stats.fallbacks == 0;
+    assert s.coverage.checked == 0 && s.coverage.queries == 0 && !s.coverage.exhaustive;
+    assert s.coverage.grid_side == 0 && s.coverage.found == 0;
+    assert s.coverage.guidance_values == 0 && s.coverage.guided_queries == 0 && s.coverage.guided_found == 0;
+    assert s.coverage.probe_values == 0 && s.coverage.value_queries == 0 && s.coverage.value_found == 0;
+    assert s.coverage.opaque_queries == 0 && s.coverage.opaque_found == 0;
+    assert s.coverage.feedback_queries == 0 && s.coverage.feedback_found == 0 && s.coverage.feedback_bits == 0;
+    assert s.coverage.range_guards == 0 && s.coverage.shift_guards == 0;
+    assert s.coverage.corrections == 0 && s.coverage.refits == 0;
+    let mut code: Vec<Step> = vec_new();
+    assert !checked::publish(&s,&mut code);
+}
+
+pub fn check(image: &[u8]) -> bool uses alloc {
+    let point = [9123456789012345678u64,17123456789012345678u64];
+    let root = match selection(&image,&point) { Some(index) => index, None => return false };
+    guided_probes_only_suggest_inputs_and_never_supply_labels(&image,root,&point);
+    true
+}
+
+fn guided_probes_only_suggest_inputs_and_never_supply_labels(image: &[u8], root: usize, point: &[u64]) uses alloc {
+    let widths = [64usize;2];
+    let rows = [803u64,456, 900,1000, 1,2, 4121,1312];
+    let mut labels = [0u64;4];
+    let mut log: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut log,rows.len());
+    for i in 0usize..labels.len() {
+        labels[i] = rows[2*i] ^ rows[2*i+1];
+        vec_push(&mut log,rows[2*i]);
+        vec_push(&mut log,rows[2*i+1]);
+    }
+    let mut table = [0usize;600];
+    corpus::train(&mut table);
+    let mut s = checked::guided(&widths,&rows,&labels,64,2,WORK,&table,&widths[0..0],&image,root);
+    let mut row = [0u64;2];
+    while true {
+        let status = checked::next(&mut s,&mut row);
+        if status == bank::FOUND { break; }
+        assert status == bank::OPEN && log.len()/2 < labels.len()+65536;
+        assert !contains(&log,row[0],row[1]);
+        assert vec_try_reserve(&mut log,2);
+        vec_push(&mut log,row[0]);
+        vec_push(&mut log,row[1]);
+        // The inspected source returns 111 here. Only the caller supplies 222.
+        let at_point = row[0] == point[0] && row[1] == point[1];
+        let answer = if at_point { 222u64 } else { row[0] ^ row[1] };
+        assert checked::answer(&mut s,answer);
+    }
+    let mut code: Vec<Step> = vec_new();
+    assert checked::publish(&s,&mut code);
+    assert program::predict(&code,&point) == 222;
+    assert s.coverage.guidance_values == 2 && s.coverage.guided_found == 1;
+    assert s.coverage.guided_queries > 0 && s.coverage.guided_queries <= s.coverage.queries;
+    assert s.coverage.corrections == 1 && !s.coverage.exhaustive && s.coverage.grid_side == 0;
+    assert log.len()/2 == s.coverage.checked && log.len()/2 == labels.len()+s.stats.queries;
+    for i in 0usize..3 {
+        row[0] = point[0]-1+(i as u64);
+        for j in 0usize..3 {
+            row[1] = point[1]-1+(j as u64);
+            assert contains(&log,row[0],row[1]);
+            if i != 1 || j != 1 {
+                assert program::predict(&code,&row) == (row[0] ^ row[1]) as u128;
+            }
+        }
+    }
+    missing_teacher(&widths,&rows,&labels);
+}

@@ -5,6 +5,9 @@ use image::get;
 use image::item;
 use image::len;
 use int_state::Exec;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
 
 #[derive(Copy)]
 pub struct Pair {
@@ -61,32 +64,75 @@ pub fn pair(p: &Image, left: usize, right: usize, all: bool) -> Option<Pair> {
     Some(Pair { left: left, right: right, shape: shape, all: all })
 }
 
+fn difference(detail: &mut Writer, a: &[u8], b: &[u8], width: usize) uses alloc {
+    put(&mut detail,b"equivalence counterexample");
+    let mut k = 0usize;
+    while k < a.len() && k < b.len() && a[k] == b[k] { k += 1; }
+    put(&mut detail,b" at row ");
+    number(&mut detail,(k/width) as u64);
+    put(&mut detail,b": teacher returned ");
+    number(&mut detail,(a.len()/width) as u64);
+    put(&mut detail,b" rows, candidate returned ");
+    number(&mut detail,(b.len()/width) as u64);
+    put(&mut detail,b" rows");
+    if k < a.len() && k < b.len() {
+        put(&mut detail,b", byte ");
+        number(&mut detail,(k%width) as u64);
+        put(&mut detail,b" differs (");
+        number(&mut detail,a[k] as u64);
+        put(&mut detail,b" vs ");
+        number(&mut detail,b[k] as u64);
+        put(&mut detail,b")");
+    }
+}
+
 // Copy the teacher bytes before the second run resets the interpreter.
 // A successful zero-length vector must never match an allocation error.
-fn path(x: &mut Exec, p: &Image, entries: Pair, args: &[u64], totals: &mut Stats)
+fn path(x: &mut Exec, p: &Image, entries: Pair, args: &[u64], totals: &mut Stats, detail: &mut Writer)
     -> Option<u64> uses alloc, io {
-    if totals.paths >= 1000000 || !observe::run(&mut x,&p,entries.left,&args) { return None; }
+    if totals.paths >= 1000000 {
+        put(&mut detail,b"allocation equivalence exceeds 1000000 path pairs");
+        return None;
+    }
+    if !observe::run(&mut x,&p,entries.left,&args) {
+        put(&mut detail,b"teacher failed, unknown or incomplete interpreter checks");
+        return None;
+    }
     let mut queries = x.allocations;
     totals.teacher_steps += x.steps;
     let shape = entries.shape;
     let error = row_layout::allocation_error(&shape,&x.h,x.returned);
     let mut a: Vec<u8> = vec_new();
     if error {
-        if !entries.all { return None; }
+        if !entries.all { put(&mut detail,b"teacher allocation failed"); return None; }
     } else {
         let _rows = row_layout::rows(&shape,&x.h,x.returned,None,false,&mut a)?;
     }
-    if !observe::run(&mut x,&p,entries.right,&args) { return None; }
+    if !observe::run(&mut x,&p,entries.right,&args) {
+        put(&mut detail,b"candidate failed, unknown or incomplete interpreter checks");
+        return None;
+    }
     if x.allocations > queries { queries = x.allocations; }
     totals.candidate_steps += x.steps;
-    if totals.teacher_steps+totals.candidate_steps > 100000000
-        || row_layout::allocation_error(&shape,&x.h,x.returned) != error { return None; }
+    if totals.teacher_steps+totals.candidate_steps > 100000000 {
+        put(&mut detail,b"equivalence exceeds 100000000 combined interpreter steps");
+        return None;
+    }
+    if row_layout::allocation_error(&shape,&x.h,x.returned) != error {
+        if !entries.all { put(&mut detail,b"candidate allocation failed"); }
+        else if error { put(&mut detail,b"equivalence counterexample: only teacher returned AllocError"); }
+        else { put(&mut detail,b"equivalence counterexample: only candidate returned AllocError"); }
+        return None;
+    }
     if error {
         totals.errors += 1;
     } else {
         let mut b: Vec<u8> = vec_new();
         let n = row_layout::rows(&shape,&x.h,x.returned,None,false,&mut b)?;
-        if !std::bytes::equal(&a,&b) { return None; }
+        if !std::bytes::equal(&a,&b) {
+            difference(&mut detail,&a,&b,shape.width);
+            return None;
+        }
         totals.rows += n as u64;
     }
     if x.alloc_positions.len() > 1 { totals.multiple += 1; }
@@ -98,7 +144,7 @@ fn path(x: &mut Exec, p: &Image, entries: Pair, args: &[u64], totals: &mut Stats
 // The caller owns the arguments. A failed comparison publishes neither
 // a partial input count nor a partial path count. Restore the session
 // even on a failed check, exhausted budget or inconsistent prefix.
-pub fn compare(x: &mut Exec, p: &Image, entries: Pair, args: &[u64], totals: Stats)
+pub fn checked(x: &mut Exec, p: &Image, entries: Pair, args: &[u64], totals: Stats, detail: &mut Writer)
     -> Option<Stats> uses alloc, io {
     if x.alloc_mode != int_state::NEVER_FAILS || x.alloc_positions.len() != 0
         || totals.inputs >= 65536 || totals.teacher_steps > 100000000 || totals.candidate_steps > 100000000 {
@@ -115,7 +161,15 @@ pub fn compare(x: &mut Exec, p: &Image, entries: Pair, args: &[u64], totals: Sta
     while true {
         if !vec_try_reserve(&mut x.alloc_positions,walk.failures.len()) { break; }
         for i in 0usize..walk.failures.len() { vec_push(&mut x.alloc_positions,walk.failures[i]); }
-        let queries = path(&mut x,&p,entries,&args,&mut next);
+        let queries = path(&mut x,&p,entries,&args,&mut next,&mut detail);
+        if entries.all && queries == None {
+            put(&mut detail,b" with zero-based allocation failures [");
+            for i in 0usize..walk.failures.len() {
+                if i != 0 { put(&mut detail,b","); }
+                number(&mut detail,walk.failures[i]);
+            }
+            put(&mut detail,b"]");
+        }
         int_heap::drain(&mut x.alloc_positions);
         let n = match queries { Some(value) => value, None => { break; }, };
         if !entries.all { ok = true; break; }
@@ -131,4 +185,10 @@ pub fn compare(x: &mut Exec, p: &Image, entries: Pair, args: &[u64], totals: Sta
     if !ok { return None; }
     next.inputs += 1;
     Some(next)
+}
+
+pub fn compare(x: &mut Exec, p: &Image, entries: Pair, args: &[u64], totals: Stats)
+    -> Option<Stats> uses alloc, io {
+    let mut detail = std::byte_writer::writer();
+    checked(&mut x,&p,entries,&args,totals,&mut detail)
 }

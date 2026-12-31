@@ -1,0 +1,146 @@
+// Integer cuts. Two rows with opposite signs in a column cancel it. Then the
+// greatest common divisor of the other coefficients allows to round the
+// constant down. The evidence refutes the branches with their cuts.
+use np_grid::Grid;
+use np_grid::at;
+use np_grid::blank_row;
+use np_grid::gcd;
+use np_grid::height;
+use np_grid::new_grid;
+use np_grid::reduce_row;
+use np_grid::write;
+use np_num::magnitude;
+use np_rows::BRANCH;
+use np_rows::Branches;
+use np_rows::branch_count;
+use np_rows::open_branch;
+use np_rows::refuse;
+use ob_term::Terms;
+use ob_term::push;
+
+const MAX_ROWS: usize = 192;
+
+// The rounded row without column `k`, if rounding gains something.
+fn cancel(g: &Grid, a: usize, b: usize, k: usize, r: &mut Grid) -> bool uses alloc {
+    let u = at(&g,a,k);
+    let v = at(&g,b,k);
+    if u == 0 || v == 0 || (u < 0) == (v < 0) { return false; }
+    let x = magnitude(u);
+    let y = magnitude(v);
+    let common = gcd(x,y);
+    let edge = 170141183460469231731687303715884105728u128;
+    if y/common >= edge || x/common >= edge { return false; }
+    let m = (y/common) as% i128;
+    let n = (x/common) as% i128;
+    blank_row(&mut r);
+    for i in 0usize..g.width {
+        let p = np_num::mul(at(&g,a,i),m);
+        let q = np_num::mul(at(&g,b,i),n);
+        if !p.good || !q.good { return false; }
+        let s = np_num::add(p.v,q.v);
+        if !s.good { return false; }
+        write(&mut r,0,i,s.v);
+    }
+    let mut divisor = 0u128;
+    for i in 1usize..g.width { divisor = gcd(divisor,magnitude(at(&r,0,i))); }
+    if divisor <= 1 || magnitude(at(&r,0,0)) % divisor == 0 { return false; }
+    reduce_row(&mut r,0);
+    true
+}
+
+fn equal_forms(a: &Grid, i: usize, b: &Grid, j: usize) -> bool {
+    for k in 1usize..a.width { if at(&a,i,k) != at(&b,j,k) { return false; } }
+    true
+}
+
+// Keep the strongest cut for each form, in the order of the coefficients.
+fn improve(best: &mut Grid, order: &mut Vec<u64>, r: &Grid) uses alloc {
+    let mut lo = 0usize;
+    let mut hi = order.len();
+    while lo < hi {
+        let mid = lo+(hi-lo)/2;
+        let row = order[mid] as usize;
+        let mut k = 1usize;
+        while k < r.width && at(&best,row,k) == at(&r,0,k) { k += 1; }
+        if k == r.width {
+            if at(&r,0,0) < at(&best,row,0) { write(&mut best,row,0,at(&r,0,0)); }
+            return;
+        }
+        if at(&best,row,k) < at(&r,0,k) { lo = mid+1; } else { hi = mid; }
+    }
+    let id = height(&best) as u64;
+    np_map::append(&mut best.cells,&r.cells);
+    push(&mut order,id);
+    let mut i = order.len()-1;
+    while i > lo { order[i] = order[i-1]; i -= 1; }
+    order[lo] = id;
+}
+
+// Append the cuts that no row implies, those with few variables first.
+fn add_cuts(g: &mut Grid, best: &Grid, order: &[u64]) -> usize uses alloc {
+    let end = height(&g);
+    let mut fresh: Vec<u64> = vec_new();
+    for i in 0usize..order.len() {
+        let row = order[i] as usize;
+        let mut implied = false;
+        for j in 0usize..end { if at(&g,j,0) <= at(&best,row,0) && equal_forms(&g,j,&best,row) { implied = true; } }
+        if !implied { push(&mut fresh,row as u64); }
+    }
+    let mut room = 24usize;
+    if room > MAX_ROWS-end { room = MAX_ROWS-end; }
+    for size in 0usize..g.width {
+        for i in 0usize..fresh.len() {
+            let row = fresh[i] as usize;
+            let mut n = 0usize;
+            for k in 1usize..g.width { if at(&best,row,k) != 0 { n += 1; } }
+            if n != size || room == 0 { continue; }
+            np_map::append(&mut g.cells,&best.cells[2*row*g.width..2*(row+1)*g.width]);
+            room -= 1;
+        }
+    }
+    height(&g)-end
+}
+
+fn extend(g: &mut Grid, work: &mut usize) uses alloc {
+    let n = g.width;
+    if height(&g) == 0 || height(&g) > 128 || n > 65 { return; }
+    let mut start = 0usize;
+    for pass in 0usize..3 {
+        let end = height(&g);
+        let mut best = new_grid(n);
+        let mut order: Vec<u64> = vec_new();
+        for j in start..end {
+            for i in 0usize..j {
+                for k in 1usize..n {
+                    if work == 0 { continue; }
+                    work -= 1;
+                    let mut r = new_grid(n);
+                    if cancel(&g,i,j,k,&mut r) { improve(&mut best,&mut order,&r); }
+                }
+            }
+        }
+        if add_cuts(&mut g,&best,&order) == 0 { return; }
+        start = end;
+        if height(&g) == MAX_ROWS || work == 0 { return; }
+    }
+}
+
+// Append the branches with their cuts to `out`. At least one branch needs a
+// new cut.
+pub fn tighten(b: &Branches, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let mut work = 120000usize;
+    let mut found = false;
+    for i in 0usize..branch_count(&b) {
+        let first = 2*(b.list[BRANCH*i] as usize);
+        let rows = b.list[BRANCH*i+1] as usize;
+        let mut g = new_grid(b.list[BRANCH*i+2] as usize);
+        np_map::append(&mut g.cells,&b.cells[first..first+2*rows*g.width]);
+        extend(&mut g,&mut work);
+        if height(&g) > rows { found = true; }
+        open_branch(&mut out,height(&g),g.width);
+        np_map::append(&mut out.cells,&g.cells);
+    }
+    if !found { return refuse(&mut out,b"no tighter integer cuts",&mut t); }
+    if out.note == 0 { out.note = b.note; }
+    true
+}

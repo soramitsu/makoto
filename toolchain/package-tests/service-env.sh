@@ -1,0 +1,66 @@
+# The environment snapshot of std::env as native code: the capability, a
+# verified release that sees only the environment it is given, its rebuild
+# from the lock, and the examples in every native mode.
+. "$here/lib.sh"
+# The order of the accepted goals is part of the text.
+export KAMOTSU_JOBS=1
+name=s2_18b_env_snapshot
+note 'The import grants nothing'
+copy "$fixtures/services/$name" denied
+once denied/Kamotsu.toml 'env = true' 'env = false'
+run --package denied check
+
+note 'A release that prints what it read'
+copy "$fixtures/services/$name" read
+once read/Kamotsu.toml 'env = true' 'env = true
+io = true'
+source=read/src/main.mkt
+once $source '    uses env, alloc
+' '    uses env, alloc, io
+'
+once $source 'let mut a: [u8; 16] = [0u8; 16];' 'let mut a: [u8; 2] = [46u8; 2];'
+once $source 'assert n1 == n2;' 'assert n1 == n2; print_int(n1); print_bytes(&a);'
+policy read/verifier-policy.toml alloc env io
+cd read
+json build --release --unreviewed
+brief
+json verify --unreviewed --policy verifier-policy.toml "target/release/$name.ofuda" "target/release/$name"
+brief
+# The value, the length and what was written of it.
+child() { # EXPECTED [ENTRY]
+    status=0
+    env -i HOME2=other ${2+"$2"} "target/release/$name" > "$log/child" 2>&1 || status=$?
+    [ "$status:$(cat "$log/child")" = "0:$1" ] || { echo "$0: ${2:-no entry}: $status:$(cat "$log/child")" >&2; exit 1; }
+    note "${2:-no entry} gives $1"
+}
+child 5am HOME=amber
+child 3a= HOME=a=b
+child 0.. HOME=
+child -2..
+mkdir ../first
+cp Kamotsu.lock "target/release/$name" "target/release/$name.ofuda" ../first/
+rm -rf target
+run build --release --unreviewed --locked
+for path in Kamotsu.lock "target/release/$name" "target/release/$name.ofuda"; do must cmp "$path" "../first/${path##*/}"; done
+note 'The rebuilt program, certificate and lock are the same'
+cd ..
+
+note 'The examples in the interpreter and in native code'
+copy "$fixtures/services/$name" examples
+cd examples
+if [ "$(uname -sm)" = 'Darwin arm64' ]; then json test --native --sanitize; else json test --native; fi
+brief
+# Every mode runs the same examples, and none is skipped or fails. The
+# transcript keeps the names of one mode, because not every host has all.
+for mode in interpreter native asan tsan; do
+    sed -n "s/^example $mode \\(.*\\) passed\$/\\1/p" "$log/$step.out" | sort > "$log/$mode"
+done
+must grep -q '^env::@example1$' "$log/interpreter"
+must cmp "$log/interpreter" "$log/native"
+if [ "$(uname -sm)" = 'Darwin arm64' ]; then
+    must cmp "$log/interpreter" "$log/asan"
+    must cmp "$log/interpreter" "$log/tsan"
+fi
+must test "$(grep -c '^example' "$log/$step.out")" = "$(grep -c '^example.* passed$' "$log/$step.out")"
+grep -Ev '^(example|test) [at]san ' "$log/$step.out" > "$log/kept"
+mv "$log/kept" "$log/$step.out"

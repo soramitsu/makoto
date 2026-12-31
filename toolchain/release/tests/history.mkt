@@ -1,0 +1,392 @@
+// What a build remembers: the unit tests of crates/kamotsu/src/history.rs and
+// history/storage.rs, and those of approval.rs that bind the measured host
+// inputs. They run in an empty directory with one pipe named `pipe`.
+//   history ROOT build|release     one finished attempt, for a race of several
+use cert_expect::text;
+use cert_expect::that;
+use cert_text::copy;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cmd_history::Execution;
+use cmd_tools::Tools;
+use std::file_args::path_argument;
+
+const KEPT: [u8; 36] = b"target/kamotsu/build-history-v1.json";
+const HELD: [u8; 33] = b"target/kamotsu/build-history.lock";
+const LOCK: [u8; 18] = b"build-history.lock";
+const EMPTY: [u8; 30] = b"{\"baselines\":{},\"latest\":null}";
+
+fn main() uses alloc,env,fs,io {
+    let root = match path_argument(1) { Some(p) => p, None => { return; }, };
+    let mode = match path_argument(2) { Some(m) => m, None => { return; }, };
+    let release = std::bytes::equal(&mode,b"release");
+    let e = cmd_history::start(&root,release);
+    let mut r = cmd_report::reporter(false,false);
+    cmd_history::finish(&mut r,&e,&root,0);
+}
+
+fn below(root: &[u8], name: &[u8]) -> Vec<u8> uses alloc { cert_files::join(&root,&name) }
+
+// A new empty directory.
+fn made(root: &[u8]) uses alloc,env,fs {
+    if host::present(&root) { that(host::remove_tree(&root,8) == 0); }
+    that(host::create_directories(&root) == 0);
+}
+
+fn write(path: &[u8], bytes: &[u8]) uses fs { that(host::write_new(&path,&bytes,0o666) == 0); }
+
+fn holds(path: &[u8], bytes: &[u8]) uses alloc,fs,io {
+    let data = match std::fs::read(&path,65536) { Ok(b) => b, Err(_) => { that(false); return; }, };
+    text(&data,&bytes);
+}
+
+fn finished(e: &Execution, root: &[u8], code: i32) uses alloc,env,fs,io {
+    let mut r = cmd_report::reporter(false,false);
+    r.quiet = true;
+    cmd_history::finish(&mut r,&e,&root,code);
+}
+
+// An attempt that saw these files.
+fn attempt(root: &[u8], files: &[u8]) -> Execution uses alloc {
+    let mut e = cmd_history::start(&root,false);
+    if files.len() > 0 {
+        let line = cert_text::fill(b"set files {}",&files,b"",b"");
+        cert_sample::edit(&mut e.d,e.t,&line);
+    }
+    e
+}
+
+// The member `name` of the last attempt that is recorded below root.
+fn latest(root: &[u8], name: &[u8], wanted: &[u8]) uses alloc,env,fs,io {
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let h = cmd_history::read(&root,&mut d,&mut problem);
+    text(&problem,b"");
+    that(h != NONE);
+    let words = cert_value::canonical(&d,find(&d,find(&d,h,b"latest"),&name));
+    text(&words,&wanted);
+}
+
+fn baselines(root: &[u8]) -> usize uses alloc,env,fs {
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let h = cmd_history::read(&root,&mut d,&mut problem);
+    that(h != NONE);
+    cert_value::size(&d,find(&d,h,b"baselines"))
+}
+
+// ---- history.rs -----------------------------------------------------------------
+
+const OLD: [u8; 59] = b"{\"b\":\"@901\",\"c\":\"@902\",\"deps/x/proofs/p\":\"@901\",\"f\":\"@902\"}";
+const NEW: [u8; 45] = b"{\"a\":\"@902\",\"b\":\"@902\",\"f\":\"@902\",\"g\":\"@901\"}";
+const ROWS: [u8; 358] = b"[{\"first_affected_step\":\"check\",\"input\":\"a\",\"new\":\"@902\",\"old\":null},{\"first_affected_step\":\"check\",\"input\":\"b\",\"new\":\"@902\",\"old\":\"@901\"},{\"first_affected_step\":\"check\",\"input\":\"c\",\"new\":null,\"old\":\"@902\"},{\"first_affected_step\":\"check\",\"input\":\"g\",\"new\":\"@901\",\"old\":null},{\"first_affected_step\":\"search\",\"input\":\"deps/x/proofs/p\",\"new\":null,\"old\":\"@901\"}]";
+
+#[test]
+fn merged_file_changes_preserve_step_order_and_both_digests() uses alloc,env,fs,io {
+    made(b"merged");
+    let prior = attempt(b"merged",&OLD);
+    let new = attempt(b"merged",&NEW);
+    finished(&prior,b"merged",0);
+    latest(b"merged",b"compared",b"false");
+    finished(&new,b"merged",0);
+    latest(b"merged",b"compared",b"true");
+    let rows = cert_sample::expand(&ROWS);
+    latest(b"merged",b"changes",&rows);
+    finished(&new,b"merged",0);
+    latest(b"merged",b"compared",b"true");
+    latest(b"merged",b"changes",b"[]");
+    // Without the files of the baseline nothing is known to have changed.
+    made(b"merged");
+    let none = attempt(b"merged",b"");
+    finished(&none,b"merged",0);
+    finished(&new,b"merged",0);
+    latest(b"merged",b"compared",b"true");
+    latest(b"merged",b"changes",b"[]");
+}
+
+// The race of two finishing builds is in toolchain/release/check.sh.
+#[test]
+fn both_baselines_are_kept_and_a_damaged_history_starts_anew() uses alloc,env,fs,io {
+    made(b"both");
+    let release = cmd_history::start(b"both",true);
+    let build = cmd_history::start(b"both",false);
+    finished(&release,b"both",0);
+    finished(&build,b"both",0);
+    that(baselines(b"both") == 2);
+    let path = below(b"both",&KEPT);
+    that(os_unlink(&path,path.len()) == 0);
+    write(&path,b"interrupted record");
+    finished(&release,b"both",1);
+    that(baselines(b"both") == 0);
+    latest(b"both",b"exit_code",b"1");
+}
+
+// ---- history/storage.rs ---------------------------------------------------------
+
+// What a query says about the history below root.
+fn unreadable(root: &[u8], wanted: &[u8]) uses alloc,env,fs,io {
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    that(cmd_history::read(&root,&mut d,&mut problem) == NONE);
+    text(&problem,&wanted);
+}
+
+fn opened(root: &[u8]) -> i64 uses fs {
+    let dir = cmd_history::folder(&root,true);
+    that(dir >= 0);
+    dir
+}
+
+#[test]
+fn queries_do_not_create_history_and_locks_are_single_link_files() uses alloc,env,fs,io {
+    made(b"query");
+    that(cmd_history::folder(b"query",false) < 0);
+    unreadable(b"query",b"");
+    that(!host::present(b"query/target"));
+    let dir = opened(b"query");
+    let path = below(b"query",&KEPT);
+    that(host_calls::sys_mkdir(&path,511) == 0);
+    unreadable(b"query",b"expected a regular file");
+    that(host::remove_tree(&path,2) == 0);
+    // The second name of another file is no lock.
+    write(b"query/other",b"original");
+    let above = host_calls::sys_folder(-1,b"query",false);
+    that(above >= 0);
+    that(host_calls::sys_link_in(above,b"other",dir,&LOCK) == 0);
+    that(host_calls::sys_open_in(dir,&LOCK,2,438) < 0);
+    let e = cmd_history::start(b"query",false);
+    finished(&e,b"query",0);
+    that(!host::present(&path));
+    holds(b"query/other",b"original");
+    that(os_close(above) == 0);
+    that(os_close(dir) == 0);
+}
+
+#[test]
+fn a_linked_target_is_refused_for_queries_and_writes() uses alloc,env,fs,io {
+    made(b"linked");
+    that(host_calls::sys_mkdir(b"linked/other",511) == 0);
+    that(host_calls::sys_symlink(b"other",b"linked/target") == 0);
+    that(cmd_history::folder(b"linked",false) < 0);
+    that(cmd_history::folder(b"linked",true) < 0);
+    let e = cmd_history::start(b"linked",false);
+    finished(&e,b"linked",0);
+    that(!host::present(b"linked/other/kamotsu"));
+}
+
+// A build opens the directory once and uses this handle for the lock, the
+// previous history and the new one.
+#[test]
+fn a_renamed_directory_keeps_the_lock_read_and_publication_together() uses alloc,env,fs,io {
+    made(b"renamed");
+    let dir = opened(b"renamed");
+    that(host_calls::sys_rename(b"renamed/target/kamotsu",b"renamed/original",true) == 0);
+    that(host_calls::sys_symlink(b"../../renamed",b"renamed/target/kamotsu") == 0);
+    that(cmd_history::folder(b"renamed",true) < 0);
+    let lock = host_calls::sys_open_in(dir,&LOCK,2,438);
+    that(lock >= 0);
+    that(host::publish_in(dir,&cmd_history::FILE,&EMPTY) >= 0);
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let mut state = [0i64;2];
+    that(cmd_history::read_from(dir,&mut d,&mut problem,&mut state) != NONE);
+    that(host::present(b"renamed/original/build-history.lock"));
+    holds(b"renamed/original/build-history-v1.json",&EMPTY);
+    that(!host::present(b"renamed/build-history.lock"));
+    that(!host::present(b"renamed/build-history-v1.json"));
+    that(os_close(lock) == 0);
+    that(os_close(dir) == 0);
+}
+
+#[test]
+fn a_history_never_follows_a_link_or_reads_a_pipe() uses alloc,env,fs,io {
+    made(b"piped");
+    let dir = opened(b"piped");
+    write(b"piped/other",&EMPTY);
+    let path = below(b"piped",&KEPT);
+    let held = below(b"piped",&HELD);
+    that(host_calls::sys_symlink(b"../../other",&path) == 0);
+    that(host_calls::sys_symlink(b"../../other",&held) == 0);
+    that(host_calls::sys_open_in(dir,&LOCK,2,438) < 0);
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let mut state = [0i64;2];
+    that(cmd_history::read_from(dir,&mut d,&mut problem,&mut state) == NONE);
+    that(problem.len() > 0);
+    that(host::publish_in(dir,&cmd_history::FILE,&EMPTY) < 0);
+    // Also with a lock of its own.
+    that(os_unlink(&held,held.len()) == 0);
+    let e = cmd_history::start(b"piped",false);
+    finished(&e,b"piped",0);
+    holds(b"piped/other",&EMPTY);
+    that(os_unlink(&path,path.len()) == 0);
+    that(host_calls::sys_rename(b"pipe",&path,true) == 0);
+    unreadable(b"piped",b"expected a regular file");
+    that(os_close(dir) == 0);
+}
+
+// ---- approval.rs ----------------------------------------------------------------
+
+const PLAN: [u8; 497] = b"set schema \"makoto.package-plan.record.v1\"\nset root \"app\"\nset operation \"release\"\nset profile \"makoto-linear/3\"\nset toolchain \"@911\"\nset recipe [\"cc-macos-arm64/1\",\"arm64-apple-macos\"]\nset locked true\nset lock_input \"@912\"\nset source_lock \"@913\"\nset replaced []\nset packages [{\"edges\":[[\"leaf\",\"../leaf\"]],\"files\":{\"Kamotsu.toml\":\"@914\",\"src/main.mkt\":\"@915\"},\"name\":\"app\",\"policy\":\"@916\"},{\"edges\":[],\"files\":{\"src/leaf.mkt\":\"@917\"},\"name\":\"leaf\",\"policy\":\"@918\"}]\nset native null\nset kernel null";
+const TOOLS: [u8; 131] = b"set recipe {\"digest\":\"@921\",\"inspector\":\"@925\",\"tools\":{\"cc\":{\"digest\":\"@922\"},\"linker\":{\"digest\":\"@923\"},\"sdk\":{\"digest\":\"@924\"}}}";
+const PLAIN: [u8; 53] = b"set runtime {\"libraries\":{},\"runtime_headers\":\"@931\"}";
+const SIGNER: [u8; 181] = b"set runtime {\"libraries\":{\"blst\":{\"archives\":{\"lib/libblst.a\":\"@932\"},\"headers\":\"@933\"},\"openssl\":{\"archives\":{\"lib/libcrypto.a\":\"@934\"},\"headers\":\"@935\"}},\"runtime_headers\":\"@931\"}";
+const NATIVE: [u8; 83] = b"{\"compiler\":\"@922\",\"inspector\":\"@925\",\"linker\":\"@923\",\"recipe\":\"@921\",\"sdk\":\"@924\"}";
+const LINKED: [u8; 146] = b"[{\"headers\":\"@933\",\"libraries\":{\"lib/libblst.a\":\"@932\"},\"name\":\"blst\"},{\"headers\":\"@935\",\"libraries\":{\"lib/libcrypto.a\":\"@934\"},\"name\":\"openssl\"}]";
+const FILES: u64 = 1;
+const SIGNS: u64 = 9;
+
+struct Record { d: Doc, r: usize }
+
+fn record(more: &[u8]) -> Record uses alloc {
+    let mut d = cert_value::new();
+    let r = cert_value::table(&mut d);
+    cert_sample::edits(&mut d,r,&PLAN);
+    cert_sample::edits(&mut d,r,&more);
+    Record { d: d, r: r }
+}
+
+fn build() -> Record uses alloc { record(b"set operation \"build\"") }
+
+// Tools that were measured before: these compilers, and this host.
+fn known(needs: u64, host: &[u8]) -> Tools uses alloc {
+    let mut t = cmd_tools::tools(needs);
+    let root = cert_value::table(&mut t.d);
+    cert_sample::edits(&mut t.d,root,&TOOLS);
+    t.recipe = find(&t.d,root,b"recipe");
+    t.native = cmd_tools::MEASURED;
+    if host.len() > 0 {
+        cert_sample::edits(&mut t.d,root,&host);
+        t.runtime = find(&t.d,root,b"runtime");
+        t.host = cmd_tools::MEASURED;
+    }
+    t
+}
+
+fn approval(host: &[u8], needs: u64, base: &Record, native: bool) -> Record uses alloc,env,fs,time {
+    let mut t = known(needs,&host);
+    let carried = src_object::empty();
+    let mut d = cert_value::new();
+    let mut missing: Vec<u8> = vec_new();
+    let r = cmd_tools::complete(&mut t,&base.d,base.r,native,false,&carried,&mut d,&mut missing);
+    that(r != NONE && missing.len() == 0);
+    Record { d: d, r: r }
+}
+
+fn same(a: &Record, b: &Record) -> bool uses alloc {
+    let x = cert_value::canonical(&a.d,a.r);
+    let y = cert_value::canonical(&b.d,b.r);
+    let p = cmd_record::approval_digest(&a.d,a.r);
+    let q = cmd_record::approval_digest(&b.d,b.r);
+    let one = std::bytes::equal(&x,&y);
+    that(one == std::bytes::equal(&p,&q));
+    one
+}
+
+// The one input that differs.
+fn differs(a: &Record, b: &Record, name: &[u8]) uses alloc,io {
+    that(!same(&a,&b));
+    let c = cmd_record::changes(&a.d,a.r,&b.d,b.r);
+    that(cert_value::size(&c,0) == 1);
+    let input = cert_value::text(&c,find(&c,cert_value::first(&c,0),b"input"));
+    text(&input,&name);
+}
+
+fn part(a: &Record, name: &[u8], wanted: &[u8]) uses alloc,io {
+    let words = cert_value::canonical(&a.d,find(&a.d,find(&a.d,a.r,b"native"),&name));
+    let whole = cert_sample::expand(&wanted);
+    text(&words,&whole);
+}
+
+fn native(a: &Record, wanted: &[u8]) uses alloc,io {
+    let words = cert_value::canonical(&a.d,find(&a.d,a.r,b"native"));
+    let whole = cert_sample::expand(&wanted);
+    text(&words,&whole);
+}
+
+fn absent(a: &Record, name: &[u8]) { that(find(&a.d,find(&a.d,a.r,b"native"),&name) == NONE); }
+
+#[test]
+fn checked_native_classes_bind_the_measured_host_inputs() uses alloc,env,fs,io,time {
+    let a = copy(&SIGNER);
+    let b = cert_expect::replaced(&SIGNER,b"@932",b"@942");
+    let c = cert_expect::replaced(&SIGNER,b"@931",b"@941");
+    let base = build();
+    let release = record(b"");
+    let first = approval(&a,SIGNS,&base,true);
+    part(&first,b"host_libraries",&LINKED);
+    part(&first,b"host_runtime",b"\"@931\"");
+    // Another archive, or other bytes in a header of the runtime.
+    let second = approval(&b,SIGNS,&base,true);
+    differs(&first,&second,b"host library blst lib/libblst.a");
+    let third = approval(&c,SIGNS,&base,true);
+    differs(&first,&third,b"host runtime headers");
+    // What runs no native tool, and a release without services, bind neither.
+    let checked = approval(&a,SIGNS,&base,false);
+    native(&checked,b"null");
+    let plain = approval(&a,SIGNS,&release,true);
+    native(&plain,&NATIVE);
+    let other = approval(&b,SIGNS,&base,false);
+    that(same(&checked,&other));
+    let next = approval(&c,SIGNS,&base,false);
+    that(same(&checked,&next));
+    let shipped = approval(&b,SIGNS,&release,true);
+    that(same(&plain,&shipped));
+    let again = approval(&c,SIGNS,&release,true);
+    that(same(&plain,&again));
+}
+
+#[test]
+fn a_root_that_only_opens_files_binds_the_headers() uses alloc,env,fs,io,time {
+    let base = build();
+    let release = record(b"");
+    let one = copy(&PLAIN);
+    let two = cert_expect::replaced(&PLAIN,b"@931",b"@941");
+    let first = approval(&one,FILES,&base,true);
+    part(&first,b"host_runtime",b"\"@931\"");
+    absent(&first,b"host_libraries");
+    let second = approval(&two,FILES,&base,true);
+    differs(&first,&second,b"host runtime headers");
+    // Without such an operation nothing more is measured or bound.
+    let none = approval(b"",0,&base,true);
+    native(&none,&NATIVE);
+    that(!same(&first,&none));
+    let plain = approval(&one,FILES,&release,true);
+    let shipped = approval(&two,FILES,&release,true);
+    that(same(&plain,&shipped));
+    // The recipe with the services holds the runtime, also in a release.
+    let services = record(b"set recipe [\"cc-macos-arm64/2\",\"arm64-apple-macos\"]");
+    let third = approval(&one,FILES,&services,true);
+    part(&third,b"host_runtime",b"\"@931\"");
+    let fourth = approval(&two,FILES,&services,true);
+    differs(&third,&fourth,b"host runtime headers");
+}
+
+fn incomplete(t: &mut Tools, base: &Record, native: bool, wanted: &[u8]) uses alloc,env,fs,io,time {
+    let carried = src_object::empty();
+    let mut d = cert_value::new();
+    let mut missing: Vec<u8> = vec_new();
+    let r = cmd_tools::complete(&mut t,&base.d,base.r,native,false,&carried,&mut d,&mut missing);
+    text(&missing,&wanted);
+    that((r == NONE) == (wanted.len() > 0));
+    if r != NONE { return; }
+    let mut list = diag::diagnostics();
+    cmd_tools::reasons(&t,native,false,&mut list);
+    that(diag::count(&list) > 0);
+}
+
+#[test]
+fn a_missing_host_library_is_never_replaced_by_null() uses alloc,env,fs,io,time {
+    let base = build();
+    let release = record(b"");
+    for i in 0usize..2 {
+        let mut t = known(if i == 0 { SIGNS } else { FILES },b"");
+        t.host = cmd_tools::FAILED;
+        rc_base::fail(&mut t.host_why,b"K0101",b"no library `blst` was found");
+        incomplete(&mut t,&base,true,&cmd_tools::HOST_INPUTS);
+        // Classes that link no installed library stay complete.
+        incomplete(&mut t,&base,false,b"");
+        incomplete(&mut t,&release,true,b"");
+    }
+}

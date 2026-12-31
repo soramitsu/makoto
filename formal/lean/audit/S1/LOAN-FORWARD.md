@@ -91,7 +91,7 @@ both an out-of-range leaf and an out-of-range post-call assignment.
 Changing a witness file was rejected with O0804. The ordinary and
 locked releases verified independently and matched.
 
-[loan_forward.rs](loan_forward.rs) uses the production validator and
+The [observer](observers/s1_vm.mkt) uses the production validator and
 interpreter on the same Core file. Each procedure receives 256 devices
 whose initial bytes vary at every position. All 1,280 replies returned
 unit and one well-shaped device. Their 17,664 interpreter steps include
@@ -125,20 +125,22 @@ The historical packet names the producer at revision
 The host measures `formal/lean/audit/NativeProof/interpreter_driver.py`
 from that exact revision with `git show` and checks its SHA-256. In an
 exported or shallow tree, supply the file in its original relative path
-under `S1_HISTORICAL_SOURCE`. For example, in a repository with the object,
+under `S1_HISTORICAL_SOURCE`. The observer of the archived trace,
+`formal/lean/audit/S1/loan_forward.rs`, comes from the same revision. For
+example, in a repository with the object,
 
 ```sh
 export S1_HISTORICAL_SOURCE=$(mktemp -d)
 git archive 75826d8bebaf4d58fb26e4975809433e58be82864cdcf63fac33b1cf3953cb5f \
-  formal/lean/audit/NativeProof/interpreter_driver.py | tar -x -C "$S1_HISTORICAL_SOURCE"
+  formal/lean/audit/NativeProof/interpreter_driver.py \
+  formal/lean/audit/S1/loan_forward.rs | tar -x -C "$S1_HISTORICAL_SOURCE"
 ```
 
-The host separately checks the current interpreter launcher, build script
-and probe source closure. The historical and current launchers linked
-byte-identical observers with the same Cargo artifacts and output paths.
-The `loan_forward` and `loan_counter` outputs matched their respective
-archived hashes. This qualification does not execute a new interpreter
-observation during offline reconstruction.
+The host separately checks the digest of the current [observer](observers/runs.mkt),
+its modules and its build script. It runs the Makoto interpreter. Its
+`forward` and `counter` outputs matched the hashes of the archived
+`loan_forward` and `loan_counter` traces. This qualification does not
+execute a new interpreter observation during offline reconstruction.
 
 ```sh
 audit=formal/lean/audit/S1/loan_lengths.sh
@@ -157,8 +159,8 @@ cmp "$work/report.json" "$artifacts/forward/report.json"
 
 For fresh production observations, add the frozen compiler, aggregate
 observer and native trace harness used by the parent packets. The
-interpreter probe builds offline in a new Cargo target directory. A fresh
-run records the measured current launcher digest. Check the two identities
+self-hosted compiler builds the interpreter observer in a new directory. A
+fresh run records the measured digest of the current observer. Check the two identities
 before comparing all other report fields.
 
 ```sh
@@ -166,7 +168,7 @@ nice -n 14 bash "$audit" --forward --bundle "$prior" --artifacts "$artifacts" \
   --packet "$work/new" --compiler "$compiler" --observer "$observer" \
   --harness "$harness" --report "$work/fresh.json"
 test "$(jq -r .inputs.production.interpreter.driver "$work/fresh.json")" = \
-  28be433e429a014d3fe46cb0a456eb4c4f1baab21e3ecebf29fb94799e62ad46
+  cbc3a5c4f86af74377de605b15344e5e5e644393742b711a19ad301e380e9bba
 test "$(jq -r .inputs.production.interpreter.driver "$artifacts/forward/report.json")" = \
   e8521bfa445a9b48fc152001f4e85c8002ed5bf3285dcbc5111ae5d94adc6bec
 jq -S 'del(.inputs.production.interpreter.driver)' "$work/fresh.json" > "$work/new-fields"

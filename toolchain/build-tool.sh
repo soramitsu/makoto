@@ -7,6 +7,8 @@
 # component is the module name, so names must be unique in one program.
 # --host adds toolchain/host and connects its operating system calls.
 # --embed puts the bytes of FILE into the program for host_calls::sys_embedded.
+# With MAKOTO_TOOL_SOURCES=FILE nothing is built. The paths of the sources of
+# the program are added to FILE, one on each line.
 set -eu
 usage() { echo "usage: build-tool.sh COMPILER MAIN.mkt NEW_PROGRAM [--tests NEW_TESTS] [--std NAMES] [--host] [--embed FILE] [--] MODULE_PATH ..." >&2; exit 2; }
 [ "$#" -ge 3 ] || usage
@@ -29,6 +31,7 @@ while [ "$#" -gt 0 ]; do
         *) break ;;
     esac
 done
+sources=${MAKOTO_TOOL_SOURCES:-}
 for path in "$out" ${tests:+"$tests"}; do
     if [ -e "$path" ] || [ -L "$path" ]; then echo "build-tool.sh: $path exists" >&2; exit 2; fi
 done
@@ -66,7 +69,9 @@ copy_module() {
     if [ ! -f "$1.mkt" ]; then echo "build-tool.sh: missing $1.mkt" >&2; exit 2; fi
     if [ -e "$tmp/src/$2.mkt" ]; then echo "build-tool.sh: two modules named $2" >&2; exit 2; fi
     for ext in .mkt .spec.mkt .proof.mkt; do
-        if [ -f "$1$ext" ]; then rename_std "$1$ext" > "$tmp/src/$2$ext"; fi
+        [ -f "$1$ext" ] || continue
+        if [ -n "$sources" ]; then echo "${1#"$root/"}$ext" >> "$tmp/sources"
+        else rename_std "$1$ext" > "$tmp/src/$2$ext"; fi
     done
     echo "mod $2;" >> "$tmp/src/main.mkt"
     names="$names $2"
@@ -79,6 +84,11 @@ if [ -n "$host" ]; then
     copy_module "$root/toolchain/host/host" host
 fi
 for path do copy_module "$path" "${path##*/}"; done
+if [ -n "$sources" ]; then
+    echo "${main#"$root/"}" >> "$tmp/sources"
+    cat "$tmp/sources" >> "$sources"
+    exit
+fi
 rename_std "$main" >> "$tmp/src/main.mkt"
 # Every module name passed the check in copy_module.
 sh "$root/toolchain/input.sh" "$tmp/src" $names > "$tmp/in"

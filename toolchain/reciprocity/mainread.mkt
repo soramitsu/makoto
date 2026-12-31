@@ -1,0 +1,367 @@
+// Project the entry point from the C11 that the compiler generated for
+// kernel.mkt. The whole of f_main, the byte comparison it calls and the
+// production wrapper are recognized before anything is printed.
+mod prooflex;
+mod cpattern;
+use prooflex::Scan;
+use cpattern::Names;
+use cpattern::Shape;
+use cpattern::Spans;
+use cpattern::digits;
+use cpattern::temporary;
+use cpattern::function;
+use cpattern::eat;
+use cpattern::number;
+use cpattern::shape;
+use cpattern::keep;
+use cpattern::once;
+use cpattern::mentions;
+use cpattern::hygiene;
+use cpattern::directive;
+use cpattern::gap;
+use cpattern::lex;
+use cpattern::line;
+
+struct Entry {
+    size: usize, first: usize, second: usize, count: usize, word: usize,
+    absent: usize, last: usize, limit: usize, strict: bool, copy: bool, byte: usize, mode: bool,
+}
+// A comparison operand is -2, written as a checked negation, or a small
+// nonnegative result. The code is zero for -2 and n+2 for length n.
+fn code(s: &[u8], p: &mut Scan, n: &mut Names, negate: &[u8]) -> Option<usize> {
+    let v = number(&s,&mut p,b"ULL")?;
+    if v > 16 || !eat(&s,&mut p,&mut n,b";") { return None; }
+    if eat(&s,&mut p,&mut n,b"m_i64") {
+        if v != 2 || !eat(&s,&mut p,&mut n,&negate) { return None; }
+        return Some(0);
+    }
+    Some(v+2)
+}
+fn arguments(s: &[u8], p: &mut Scan, n: &mut Names, e: &mut Entry) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"m_u8 buf_option[") { return None; }
+    let size = number(&s,&mut p,b"")?;
+    if !eat(&s,&mut p,&mut n,b"] = {0}; m_slice v_option = {buf_option,") { return None; }
+    // Shorter buffers would stop at the range check below.
+    if number(&s,&mut p,b"")? != size || size < 4 || size > 16 { return None; }
+    if !eat(&s,&mut p,&mut n,b"}; m_usize D1 =") { return None; }
+    let first = number(&s,&mut p,b"ULL")?;
+    if first > 16
+        || !eat(&s,&mut p,&mut n,b"; m_bytes D2 = (m_bytes){buf_option,v_option.len};")
+        || !eat(&s,&mut p,&mut n,b"m_i64 D3 = f_os_arg(T1,T2); m_i64 v_len = T3;")
+        || !eat(&s,&mut p,&mut n,b"m_i64 D4 = v_len; m_i64 D5 =") { return None; }
+    let count = number(&s,&mut p,b"ULL")?;
+    if count > 16
+        || !eat(&s,&mut p,&mut n,b"; m_bool D6 = (m_int)T4==(m_int)T5; m_bool D7 = T6; if (T7) {")
+        || !eat(&s,&mut p,&mut n,b"m_usize D8 = 0ULL; m_usize D9 = 4ULL;")
+        || !eat(&s,&mut p,&mut n,b"m_slice D10 = range(v_option,T8,T9); m_slice D11 = LIT(") { return None; }
+    let word = lex(&s,&mut p)?;
+    if p.at-word != 6 || s[word] != 34 { return None; }
+    for i in 1usize..5 { if s[word+i] < 97 || s[word+i] > 122 { return None; } }
+    if !eat(&s,&mut p,&mut n,b"); m_bool D12 = Xsame(T10,T11); T7 = T12; } m_bool v_cert = T7;")
+        || !eat(&s,&mut p,&mut n,b"m_bool D13 = v_cert; m_bool D14 = !T13; m_bool D15 = T14; if (T15) {")
+        || !eat(&s,&mut p,&mut n,b"m_i64 D16 = v_len; m_i64 D17 =") { return None; }
+    let absent = code(&s,&mut p,&mut n,b"D18 = sneg(T17);")?;
+    if !eat(&s,&mut p,&mut n,b"m_bool D19 = (m_int)T16!=(m_int)") { return None; }
+    if absent == 0 {
+        if !eat(&s,&mut p,&mut n,b"T18") { return None; }
+    } else if !eat(&s,&mut p,&mut n,b"T17") { return None; }
+    if !eat(&s,&mut p,&mut n,b"; T15 = T19; } m_bool D20 = T15; m_bool D21 = T20; if (!T21) { m_usize D22 =") {
+        return None;
+    }
+    let second = number(&s,&mut p,b"ULL")?;
+    if second > 16
+        || !eat(&s,&mut p,&mut n,b"; m_bytes D23 = (m_bytes){buf_option,v_option.len};")
+        || !eat(&s,&mut p,&mut n,b"m_i64 D24 = f_os_arg(T22,T23); m_i64 D25 =") { return None; }
+    let last = code(&s,&mut p,&mut n,b"D26 = sneg(T25);")?;
+    if !eat(&s,&mut p,&mut n,b"m_bool D27 = (m_int)T24!=(m_int)") { return None; }
+    if last == 0 {
+        if !eat(&s,&mut p,&mut n,b"T26") { return None; }
+    } else if !eat(&s,&mut p,&mut n,b"T25") { return None; }
+    if !eat(&s,&mut p,&mut n,b"; T21 = T27; } if (T21) { m_u8 D28 = 2ULL; return T28; } else { }") { return None; }
+    e.size = size;
+    e.first = first;
+    e.count = count;
+    e.word = word+1;
+    e.absent = absent;
+    e.second = second;
+    e.last = last;
+    Some(())
+}
+fn buffer(s: &[u8], p: &mut Scan, n: &mut Names, e: &mut Entry) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"m_vec v_buf = {0}; { m_bool entered = 0; m_z previous = {0}; for (;;) {")
+        || !eat(&s,&mut p,&mut n,b"m_bool D29 = 1; if (!T29) break; m_opt_u8 D30 = f_read_byte();")
+        || !eat(&s,&mut p,&mut n,b"if (T30.some) { m_u8 v_c = T30.value; m_usize D31 = v_buf.len; m_usize D32 =") {
+        return None;
+    }
+    let limit = number(&s,&mut p,b"ULL")?;
+    if limit < 10 || !eat(&s,&mut p,&mut n,b"; m_bool D33 = (m_int)T31") { return None; }
+    let strict = eat(&s,&mut p,&mut n,b">=");
+    if !strict && !eat(&s,&mut p,&mut n,b">") { return None; }
+    if !eat(&s,&mut p,&mut n,b"(m_int)T32; m_bool D34 = T33; if (!T34) { m_vec *D35 = &v_buf; m_usize D36 = 1ULL;")
+        || !eat(&s,&mut p,&mut n,b"m_bool D37 = f_vec_try_reserve(T35,T36); m_bool D38 = !T37; T34 = T38; }")
+        || !eat(&s,&mut p,&mut n,b"if (T34) { m_u8 D39 = 1ULL; free(v_buf.data); return T39; } else { }")
+        || !eat(&s,&mut p,&mut n,b"m_vec *D40 = &v_buf; m_u8 D41 =") { return None; }
+    let copy = eat(&s,&mut p,&mut n,b"v_c");
+    let mut byte = 0usize;
+    if !copy {
+        let v = number(&s,&mut p,b"ULL")?;
+        if v > 16 { return None; }
+        byte = v;
+    }
+    if !eat(&s,&mut p,&mut n,b"; f_vec_push(T40,T41); } else { break; } } }")
+        || !eat(&s,&mut p,&mut n,b"m_slice D42 = view(v_buf); m_bool D43 = v_cert;") { return None; }
+    let flip = eat(&s,&mut p,&mut n,b"m_bool");
+    if flip {
+        if !eat(&s,&mut p,&mut n,b"D44 = !T43; m_u8 D45 = Xrun(T42,T44);") { return None; }
+    } else if !eat(&s,&mut p,&mut n,b"m_u8 D45 = Xrun(T42,T43);") { return None; }
+    if !eat(&s,&mut p,&mut n,b"free(v_buf.data); return T45; }") { return None; }
+    e.limit = limit;
+    e.strict = strict;
+    e.copy = copy;
+    e.byte = byte;
+    e.mode = !flip;
+    Some(())
+}
+fn comparison(s: &[u8], p: &mut Scan, n: &mut Names) -> bool {
+    for k in 0usize..240 { n.end[k] = 0; }
+    eat(&s,&mut p,&mut n,b"m_usize D1 = v_x.len; m_usize D2 = v_y.len; m_bool D3 = (m_int)T1!=(m_int)T2;")
+        && eat(&s,&mut p,&mut n,b"if (T3) { m_bool D4 = 0; return T4; } else { }")
+        && eat(&s,&mut p,&mut n,b"{ m_usize D5 = 0ULL; m_usize D6 = v_x.len; for(m_usize v_i=T5;;v_i++){")
+        && eat(&s,&mut p,&mut n,b"if(v_i>=T6)break; m_usize D7 = v_i; m_u8 D8 = get(v_x,T7);")
+        && eat(&s,&mut p,&mut n,b"m_usize D9 = v_i; m_u8 D10 = get(v_y,T9); m_bool D11 = (m_int)T8!=(m_int)T10;")
+        && eat(&s,&mut p,&mut n,b"if (T11) { m_bool D12 = 0; return T12; } else { } } }")
+        && eat(&s,&mut p,&mut n,b"m_bool D13 = 1; return T13; }")
+}
+// The production build defines neither macro. Its call is the #else
+// branch, and nothing may follow the wrapper.
+fn wrapper(s: &[u8], p: &mut Scan, n: &mut Names) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"check(atexit(zfinish)==0);m_argc=argc;m_argv=argv;int code = 0;")
+        || !directive(&s,&mut p,&mut n,b"#ifdef M_TASK_PERMITS")
+        || !eat(&s,&mut p,&mut n,b"f_task_current();check(!atexit(m_depart));")
+        || !directive(&s,&mut p,&mut n,b"#endif")
+        || !directive(&s,&mut p,&mut n,b"#ifdef MAKOTO_TEST") { return None; }
+    while !directive(&s,&mut p,&mut n,b"#else") {
+        let i = lex(&s,&mut p)?;
+        let j = digits(&s[0..p.at],i+2);
+        if s[i] != 102 || j >= p.at || !function(&s[i..p.at],&s[j..p.at])
+            || !eat(&s,&mut p,&mut n,b"();") { return None; }
+    }
+    if !eat(&s,&mut p,&mut n,b"code = f_main();")
+        || !directive(&s,&mut p,&mut n,b"#endif")
+        || !eat(&s,&mut p,&mut n,b"check(fflush(stdout)==0);return code;}") { return None; }
+    let mut rest = Scan { at: p.at };
+    gap(&s,&mut rest)?;
+    if rest.at != s.len() { return None; }
+    Some(())
+}
+// The types and pure helpers named by the two functions. The four host
+// operations are bound by signature. Their bodies are not modeled here.
+fn runtime(s: &[u8], n: &mut Names, a: &mut Spans, before: usize) -> Option<()> {
+    let first = a.count;
+    once(&s,&mut n,&mut a,b"typedef int64_t m_i64;")?;
+    once(&s,&mut n,&mut a,b"typedef struct { uint8_t *data; uint64_t len; } m_bytes;")?;
+    once(&s,&mut n,&mut a,b"typedef _Bool m_bool;")?;
+    once(&s,&mut n,&mut a,b"typedef uint8_t m_u8;")?;
+    once(&s,&mut n,&mut a,b"typedef uint64_t m_u64, m_usize;")?;
+    once(&s,&mut n,&mut a,b"typedef __int128 m_int;")?;
+    once(&s,&mut n,&mut a,b"typedef struct { const m_u8 *data; m_usize len; } m_slice;")?;
+    once(&s,&mut n,&mut a,b"typedef struct { m_u8 *data; m_usize len,cap; } m_vec;")?;
+    once(&s,&mut n,&mut a,b"typedef struct { m_bool some; m_u8 value; } m_opt_u8;")?;
+    once(&s,&mut n,&mut a,b"typedef struct zstore {struct zstore *prev; m_usize len; m_usize *indices; m_u32 data[];} zstore;")?;
+    once(&s,&mut n,&mut a,b"static _Thread_local zstore *zhead;")?;
+    once(&s,&mut n,&mut a,b"static void zrestore(zstore *mark){while(zhead!=mark){zstore *p=zhead;zhead=p->prev;free(p->indices);free(p);}}")?;
+    once(&s,&mut n,&mut a,b"static void zfinish(void){zrestore(NULL);}")?;
+    once(&s,&mut n,&mut a,b"static void check(m_bool b){if(!b){fputs(\"Makoto runtime check failed\\n\",stderr);exit(101);}}")?;
+    once(&s,&mut n,&mut a,b"static m_slice range(m_slice s,m_usize a,m_usize b){check(a<=b && b<=s.len);return (m_slice){s.data+a,b-a};}")?;
+    once(&s,&mut n,&mut a,b"static m_u8 get(m_slice s,m_usize i){check(i<s.len);return s.data[i];}")?;
+    once(&s,&mut n,&mut a,b"static m_slice view(m_vec v){if(!v.len)return LIT(\"\");return (m_slice){v.data,v.len};}")?;
+    once(&s,&mut n,&mut a,b"static m_i64 sneg(m_i64 x){check(x!=INT64_MIN);return -x;}")?;
+    once(&s,&mut n,&mut a,b"static int m_argc;static char **m_argv;")?;
+    once(&s,&mut n,&mut a,b"static m_i64 f_os_arg(m_usize i,m_bytes out){")?;
+    once(&s,&mut n,&mut a,b"static m_opt_u8 f_read_byte(void){")?;
+    once(&s,&mut n,&mut a,b"static m_bool f_vec_try_reserve(m_vec *v,m_usize n){")?;
+    once(&s,&mut n,&mut a,b"static void f_vec_push(m_vec *v,m_u8 x){")?;
+    once(&s,&mut n,&mut a,b"m_bool Xsame(m_slice v_x, m_slice v_y);")?;
+    once(&s,&mut n,&mut a,b"m_u8 Xrun(m_slice v_s, m_bool v_cert);")?;
+    once(&s,&mut n,&mut a,b"m_u8 f_main(void);")?;
+    for k in first..a.count { if a.to[k] > before { return None; } }
+    Some(())
+}
+fn read(s: &[u8], e: &mut Entry) -> Option<()> {
+    let mut n = Names { at: [0usize;256], end: [0usize;256] };
+    let mut a = Spans { from: [0usize;64], to: [0usize;64], count: 0 };
+    let mut file = Shape { depth: 0, cond: 0, stack: [0usize;8], literal: 0, words: 0, rename: 0, entries: 0 };
+    shape(&s,&mut n,&mut file)?;
+    keep(&mut a,file.literal,line(&s,file.literal))?;
+    let body = once(&s,&mut n,&mut a,b"m_u8 f_main(void) {")?;
+    let mut p = Scan { at: body };
+    arguments(&s,&mut p,&mut n,&mut e)?;
+    buffer(&s,&mut p,&mut n,&mut e)?;
+    keep(&mut a,body,p.at)?;
+    runtime(&s,&mut n,&mut a,body)?;
+    if mentions(&s,n.at[240],n.end[240])? != 2 || mentions(&s,n.at[241],n.end[241])? != 2 { return None; }
+    once(&s,&mut n,&mut a,b"m_u8 Xrun(m_slice v_s, m_bool v_cert) {")?;
+    let compare = once(&s,&mut n,&mut a,b"m_bool Xsame(m_slice v_x, m_slice v_y) {")?;
+    p.at = compare;
+    if !comparison(&s,&mut p,&mut n) { return None; }
+    keep(&mut a,compare,p.at)?;
+    let host = once(&s,&mut n,&mut a,b"int main(int argc, char **argv){")?;
+    p.at = host;
+    wrapper(&s,&mut p,&mut n)?;
+    keep(&mut a,host,p.at)?;
+    hygiene(&s,&mut n,&a)
+}
+
+fn numeral(n: usize) uses io {
+    if n == 0 { print_str("BiZ"); }
+    else if n <= 6 { print_str("Pk"); print_uint(n as u64); }
+    else {
+        for i in 6usize..n { print_str("(BiS "); }
+        print_str("Pk6");
+        for i in 6usize..n { print_str(")"); }
+    }
+}
+// Lowercase letters, relative to the numerals in spelling.proof and
+// atoms.proof.
+fn letter(c: u8) uses io {
+    if c == 103 { print_str("(BiS Bn102)"); }
+    else if c == 106 { print_str("(BiS Pk105)"); }
+    else if c == 113 { print_str("(BiS Pk112)"); }
+    else if c == 119 { print_str("(BiS Pk118)"); }
+    else if c == 120 { print_str("(BiS (BiS Pk118))"); }
+    else if c == 122 { print_str("(BiS Pk121)"); }
+    else {
+        if (c >= 99 && c <= 102) || c == 104 || c == 107 || c == 109 || c == 116 { print_str("Bn"); }
+        else { print_str("Pk"); }
+        print_uint(c as u64);
+    }
+}
+fn successors(k: usize, base: &[u8]) uses io {
+    for i in 0usize..k { print_str("(BiS "); }
+    print_bytes(&base);
+    for i in 0usize..k { print_str(")"); }
+}
+// Write a limit in decimal, scaling once for every digit but the last.
+fn ceiling(limit: usize) uses io {
+    let names = b"abcdefgh";
+    let mut unit = 1usize;
+    let mut scales = 0usize;
+    while limit/unit >= 10 { unit = unit*10; scales += 1; }
+    print_str("(fn cap BiI (Pi p Prop (-> (Pi");
+    for i in 0usize..scales { print_str(" "); print_bytes(&names[i..i+1]); print_str(" BiI"); }
+    print_str(" (->");
+    for i in 0usize..scales {
+        print_str(" (PdScale ");
+        if i == 0 { print_str("Pk"); print_uint((limit/unit) as u64); }
+        else { successors(limit/unit%10,&names[i-1..i]); }
+        print_str(" "); print_bytes(&names[i..i+1]); print_str(")");
+        unit = unit/10;
+    }
+    print_str(" (BiEq "); successors(limit%10,&names[scales-1..scales]);
+    print_str(" cap) p)) p)))");
+}
+// An argument's index zero holds its result code and positions one to
+// four hold the bytes observed before the buffer is reused.
+fn emit(s: &[u8], e: &Entry) uses io {
+    print_str("(def HmFirst BiI "); numeral(e.first);
+    print_str(")\n(def HmSecond BiI "); numeral(e.second);
+    print_str(")\n(def HmSize BiI "); numeral(e.size);
+    print_str(")\n(def HmTest (-> EcArg Prop) (fn a EcArg (And (BiEq (a BiZ) "); numeral(e.count+2);
+    for i in 0usize..4 {
+        if i < 3 { print_str(") (And (BiEq (a Pk"); } else { print_str(") (BiEq (a Pk"); }
+        print_uint((i+1) as u64); print_str(") "); letter(s[e.word+i]);
+    }
+    print_str("))))))");
+    print_str(")\n(def HmAllow (-> EcArg EcArg Prop Prop) (fn a EcArg b EcArg cert Prop (And (Or cert (BiEq (a BiZ) ");
+    numeral(e.absent); print_str(")) (BiEq (b BiZ) "); numeral(e.last);
+    print_str("))))\n(def HmLimit (-> BiI Prop) "); ceiling(e.limit);
+    print_str(")\n(def HmRoom (-> BiI BiI Prop) ");
+    if e.strict { print_str("BiLt"); } else { print_str("BiLe"); }
+    print_str(")\n(def HmByte (-> BiI BiI) (fn c BiI ");
+    if e.copy { print_str("c"); } else { numeral(e.byte); }
+    print_str("))\n(def HmPass (-> Prop Prop) (fn cert Prop ");
+    if e.mode { print_str("cert"); } else { print_str("(Not cert)"); }
+    print_str("))\n");
+}
+
+fn main() -> u8 uses io, alloc {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    let mut e = Entry { size: 0, first: 0, second: 0, count: 0, word: 0, absent: 0, last: 0,
+        limit: 0, strict: false, copy: false, byte: 0, mode: false };
+    if read(&s,&mut e) == None { return 1; }
+    emit(&s,&e);
+    0
+}
+
+#[test]
+fn definitions() {
+    let mut n = Names { at: [0usize;256], end: [0usize;256] };
+    let s = b"m_u8 t1_2 = 0; m_u8 t1_2 = 1; m_u8 t3_4 = t1_2; return t9_9;";
+    let mut p = Scan { at: 0 };
+    // A use needs an earlier definition.
+    assert !eat(&s,&mut p,&mut n,b"m_u8 T1 = 0;");
+    assert p.at == 0;
+    assert eat(&s,&mut p,&mut n,b"m_u8 D1 = 0;");
+    // Neither the slot nor the name can be defined twice.
+    assert !eat(&s,&mut p,&mut n,b"m_u8 D1 = 1;");
+    assert !eat(&s,&mut p,&mut n,b"m_u8 D2 = 1;");
+    assert eat(&s,&mut p,&mut n,b"m_u8 T1 = 1; m_u8 D2 = T1;");
+    assert !eat(&s,&mut p,&mut n,b"return T2;");
+    assert !temporary(b"t1_") && !temporary(b"t_1") && !temporary(b"v_len") && !temporary(b"t1_2x");
+}
+#[test]
+fn functions() {
+    let mut n = Names { at: [0usize;256], end: [0usize;256] };
+    let s = b"f_12_same(f_13_same)";
+    let mut p = Scan { at: 0 };
+    assert eat(&s,&mut p,&mut n,b"Xsame(");
+    assert !eat(&s,&mut p,&mut n,b"Xsame");
+    assert !function(b"f_same",b"_same") && !function(b"f_12_same2",b"_same") && !function(b"g_12_same",b"_same");
+}
+#[test]
+fn tokens() {
+    let mut p = Scan { at: 0 };
+    assert number(b"010ULL",&mut p,b"ULL") == None;
+    p.at = 0;
+    assert number(b"10U",&mut p,b"ULL") == None;
+    p.at = 0;
+    assert number(b" 10ULL",&mut p,b"ULL") == Some(10usize);
+    p.at = 0;
+    assert lex(b"/* a\n */ x",&mut p) == None;
+    p.at = 0;
+    assert lex(b"<% x",&mut p) == None;
+    p.at = 0;
+    assert lex(b"\\\nx",&mut p) == None;
+    p.at = 0;
+    // The compiler refuses this trigraph in a literal, so spell the bytes.
+    let splice = [34u8,63u8,63u8,47u8,34u8];
+    assert lex(&splice,&mut p) == None;
+    p.at = 0;
+    assert lex(b"'\"' x",&mut p) == Some(0usize);
+    assert p.at == 3;
+}
+#[test]
+fn directives() {
+    let mut n = Names { at: [0usize;256], end: [0usize;256] };
+    let mut a = Shape { depth: 0, cond: 0, stack: [0usize;8], literal: 0, words: 0, rename: 0, entries: 0 };
+    let mut p = Scan { at: 0 };
+    assert !directive(b"#else x\n",&mut p,&mut n,b"#else");
+    assert !directive(b"#ifdef\nA\n",&mut p,&mut n,b"#ifdef A");
+    p.at = 2;
+    assert !directive(b"x #else\n",&mut p,&mut n,b"#else");
+    p.at = 0;
+    assert directive(b" # else \n",&mut p,&mut n,b"#else");
+    assert shape(b"#if A\n{\n#endif\n}",&mut n,&mut a) == None;
+    a.depth = 0;
+    a.cond = 0;
+    assert shape(b"#pragma weak f_main\n",&mut n,&mut a) == None;
+}

@@ -31,6 +31,29 @@ run. A matching digest supplies no signature, approval, proof replay
 or release authorization. The [review and release checks](../../../docs/specification-review.md)
 remain separate.
 
+## Review a fit
+
+For a numeric model or a [sorted lookup](../../../examples/learn/README.md),
+pass `--package-review` to `general/learn.sh`. This requires a complete
+review subject. Use `--expect-review DIGEST` to additionally pin the subject
+to a known `sha256:` value. The command accepts 64 lowercase hexadecimal
+digits after the prefix.
+
+The learner compares the input inventory to a private copy, including
+proof scripts. It excludes the previous proof lock. For a new function
+it checks the intended declaration before trying any fitted bodies.
+The candidate must keep that declaration's review digest. A user-supplied
+pin applies to the input and all later snapshots. Before publication
+the learner recomputes both the candidate inventory and the review.
+The report includes `input_sources` for existing packages, `output_sources`
+and `review_digest`. The digest identifies the interface even when
+source proofs have yet to run.
+
+Run `sh toolchain/learn/general/package-check.sh target/toolchain` to
+exercise the two-step fit, refusal of an edited companion and the rules
+for inferred names. The reference check below constructs both bodies
+separately and checks all four combinations of source inventories.
+
 ## How it works
 
 The [evaluator](../evaluate/evaluate.sh) checks the locked library before

@@ -1,0 +1,195 @@
+// Integer instances of the universal premises. Terms of a conclusion are
+// matched with terms of the claim. An instance keeps all guards before the
+// conclusion, also those before the quantifier.
+use np_cases::children;
+use np_goal::Goal;
+use np_instantiate::Values;
+use np_instantiate::Work;
+use np_instantiate::instance;
+use np_instantiate::spend;
+use np_instantiate::stopped;
+use np_instantiate::work_left;
+use np_map::Table;
+use np_map::contains;
+use np_map::get;
+use np_map::pop;
+use np_term::is_op;
+use np_term::left;
+use np_term::right;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::BNOT;
+use ob_term::FORALL;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::MOD;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::PROJ;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::count;
+use ob_term::imp;
+use ob_term::kind;
+use ob_term::push;
+
+const MAX_FACTS: usize = 48;
+
+// The calls, operations and projections of a term, at most `most`.
+fn observations(root: u64, most: usize, t: &Terms) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut todo: Vec<u64> = vec_new();
+    push(&mut todo,root);
+    let mut fuel = 1024usize;
+    while todo.len() > 0 && fuel > 0 && out.len() < most {
+        let a = pop(&mut todo);
+        fuel -= 1;
+        let k = kind(&t,a);
+        if k == APP || k == INFIX || k == PROJ { if !contains(&out,a) { push(&mut out,a); } }
+        let parts = children(a,&t);
+        // The head of a call is no observation.
+        let from = if k == APP { 1usize } else { 0usize };
+        for i in from..parts.len() { push(&mut todo,parts[i]); }
+    }
+    out
+}
+
+fn integer(a: u64, integers: &Table, fuel: &mut usize, t: &Terms) -> bool {
+    if fuel == 0 { return false; }
+    fuel -= 1;
+    let k = kind(&t,a);
+    if k == VAR { return get(&integers,arg(&t,a,0)) != 0; }
+    if k == INT { return true; }
+    if k == NEG { return integer(arg(&t,a,0),&integers,&mut fuel,&t); }
+    if k != INFIX || arg(&t,a,0) > MOD { return false; }
+    if !integer(left(&t,a),&integers,&mut fuel,&t) { return false; }
+    integer(right(&t,a),&integers,&mut fuel,&t)
+}
+
+struct Pass {
+    outer: Table,
+    integers: Table,
+    targets: Vec<u64>,
+    facts: Vec<u64>,
+    work: Work,
+}
+
+fn position(v: &[u64], x: u64) -> usize {
+    for i in 0usize..v.len() { if v[i] == x { return i; } }
+    np_defs::NONE
+}
+
+// Match a pattern with a term. `bound` has the value of each variable.
+fn matches(p: &mut Pass, a: u64, b: u64, vars: &[u64], bound: &mut Vec<u64>, t: &Terms) -> bool {
+    if !spend(&mut p.work) { return false; }
+    let k = kind(&t,a);
+    if k == VAR {
+        let i = position(&vars,arg(&t,a,0));
+        if i != np_defs::NONE {
+            let mut room = 32usize;
+            if !integer(b,&p.integers,&mut room,&t) { return false; }
+            if bound[i] == 0 { bound[i] = b; }
+            return bound[i] == b;
+        }
+    }
+    if a == b { return true; }
+    if kind(&t,b) != k { return false; }
+    let n = count(&t,a);
+    if k == APP {
+        if arg(&t,a,0) != arg(&t,b,0) || count(&t,b) != n { return false; }
+        for i in 1usize..n { if !matches(&mut p,arg(&t,a,i),arg(&t,b,i),&vars,&mut bound,&t) { return false; } }
+        return true;
+    }
+    if k == INFIX {
+        if arg(&t,a,0) != arg(&t,b,0) { return false; }
+        if !matches(&mut p,left(&t,a),left(&t,b),&vars,&mut bound,&t) { return false; }
+        return matches(&mut p,right(&t,a),right(&t,b),&vars,&mut bound,&t);
+    }
+    if k == PROJ { if arg(&t,a,1) != arg(&t,b,1) { return false; } }
+    else if k != NEG && k != NOT && k != BNOT { return false; }
+    matches(&mut p,arg(&t,a,0),arg(&t,b,0),&vars,&mut bound,&t)
+}
+
+// The conclusion with its guards at the same values. Answer false after a
+// failure that stops the pass.
+fn add_instance(p: &mut Pass, a: u64, v: Values, guards: &[u64], t: &mut Terms) -> bool uses alloc {
+    let mut fact = instance(a,v,&p.outer,0,&mut p.work,&mut t);
+    if fact == 0 { return !stopped(&p.work); }
+    let mut i = guards.len();
+    while i > 0 {
+        i -= 1;
+        let h = instance(guards[i],v,&p.outer,0,&mut p.work,&mut t);
+        if h == 0 { return !stopped(&p.work); }
+        fact = imp(h,fact,&mut t);
+    }
+    if !contains(&p.facts,fact) { push(&mut p.facts,fact); }
+    true
+}
+
+fn enough(p: &Pass) -> bool { work_left(&p.work) < 128 || p.facts.len() >= MAX_FACTS }
+
+fn conclusion(p: &mut Pass, a: u64, vars: &[u64], guards: &[u64], t: &mut Terms) -> bool uses alloc {
+    let patterns = observations(a,12,&t);
+    for i in 0usize..patterns.len() {
+        for j in 0usize..p.targets.len() {
+            if enough(&p) { return true; }
+            let mut bound: Vec<u64> = vec_new();
+            for k in 0usize..vars.len() { push(&mut bound,0); }
+            let target = p.targets[j];
+            if !matches(&mut p,patterns[i],target,&vars,&mut bound,&t) { continue; }
+            if contains(&bound,0) { continue; }
+            let mut v = np_instantiate::one(vars[0],bound[0]);
+            if vars.len() > 1 { v.second = vars[1]; v.y = bound[1]; }
+            if vars.len() > 2 { v.third = vars[2]; v.z = bound[2]; }
+            if !add_instance(&mut p,a,v,&guards,&mut t) { return false; }
+        }
+    }
+    true
+}
+
+fn project(p: &mut Pass, a: u64, vars: &mut Vec<u64>, guards: &mut Vec<u64>, depth: usize, t: &mut Terms) -> bool uses alloc {
+    if enough(&p) || depth > 48 { return true; }
+    let paid = spend(&mut p.work);
+    if kind(&t,a) == FORALL && vars.len() < 3 {
+        let b = arg(&t,a,0);
+        if kind(&t,arg(&t,a,1)) == INT_C && get(&p.outer,b) == 0 && !contains(&vars,b) {
+            push(&mut vars,b);
+            let part1 = arg(&t,a,2);
+            if !project(&mut p,part1,&mut vars,&mut guards,depth+1,&mut t) { return false; }
+            let gone = pop(&mut vars);
+            return true;
+        }
+    }
+    if is_op(&t,a,AND) {
+        let part2 = left(&t,a);
+        if !project(&mut p,part2,&mut vars,&mut guards,depth+1,&mut t) { return false; }
+        let part3 = right(&t,a);
+        return project(&mut p,part3,&mut vars,&mut guards,depth+1,&mut t);
+    }
+    if is_op(&t,a,IMP) {
+        push(&mut guards,left(&t,a));
+        let part4 = right(&t,a);
+        if !project(&mut p,part4,&mut vars,&mut guards,depth+1,&mut t) { return false; }
+        let gone = pop(&mut guards);
+        return true;
+    }
+    if vars.len() == 0 { return true; }
+    conclusion(&mut p,a,&vars,&guards,&mut t)
+}
+
+pub fn extend(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let outer = np_goal::outer_table(&g);
+    let integers = np_goal::outer_of(&g,&t,INT_C);
+    let targets = observations(g.claim,48,&t);
+    let mut p = Pass { outer: outer, integers: integers, targets: targets, facts: vec_new(), work: np_instantiate::work_of(65536) };
+    for i in 0usize..g.hyps.len() {
+        let mut vars: Vec<u64> = vec_new();
+        let mut guards: Vec<u64> = vec_new();
+        if !project(&mut p,g.hyps[i],&mut vars,&mut guards,0,&mut t) { return np_instantiate::refuse(&mut g,&p.work,&mut t); }
+    }
+    np_map::append(&mut g.hyps,&p.facts);
+    true
+}

@@ -30,6 +30,20 @@ same() { cmp -s "$1" "$2" || fail "$3"; }
 
 mkdir "$tmp/test"
 (cd "$tmp/test" && "$programs/makoto-wasm-test") || fail "a test of makoto-wasm failed"
+# The tests renamed directories that were already open and put a link or
+# another directory in their place. Only the open ones may have changed.
+holds() { [ "$(cat "$tmp/test/$1")" = "$2" ] || fail "a moved directory: $1 is not $2"; }
+lists() { [ "$(cd "$tmp/test/$1" && echo *)" = "$2" ] || fail "a moved directory: $1 has $(ls -A "$tmp/test/$1")"; }
+holds moved/src/out.mkt second
+lists moved/src out.mkt
+holds opened/src/out.mkt decoy
+lists opened/src out.mkt
+holds half/was/out.mkt new
+holds aside/out.mkt aside
+holds aside/stage/new-0 wrong
+lists aside 'out.mkt stage'
+lists aside/stage new-0
+[ -z "$(find "$tmp/test" -name '.kamotsu-*')" ] || fail "a stage was left"
 
 # A package whose generator copies input.txt to src/out.mkt. The digest of
 # the inputs is what `kamotsu generate --inputs-digest` printed for them.
@@ -184,6 +198,11 @@ sparse "$p/a" 33554432
 says '2cf619cabaf834e8148e412c7e2aac248c26a9cc0659137a090be4f2c047e2ce' generate "$p" --inputs-digest
 sparse "$p/b" 1
 refuses 'generator inputs exceed 32 MiB' generate "$p" --inputs-digest
+
+# An output of any size is replaced when its length is wrong.
+sparse "$tmp/whole/src/out.mkt" 33554433
+says 'reproduced 1 generated sources, updated 1' generate "$tmp/whole"
+same "$tmp/whole/src/out.mkt" "$tmp/source" "a large output was kept"
 
 # Manifests
 p=$tmp/manifests

@@ -245,12 +245,12 @@ fn expect_kind(p: &Image, v: &mut Check, e: u64, kind: u64, what: &[u8]) uses al
 // Check a whole expression that binds nothing outside itself.
 pub fn check_spec(p: &Image, v: &mut Check, cx: Cx, e: u64) uses alloc {
     v.depth = 0;
-    node(&p,&mut v,cx,EXPR,e,0,0,false,1024);
+    walk(&p,&mut v,cx,EXPR,e,0,0);
 }
 
 // The same below binders that are already in scope.
 pub fn check_in(p: &Image, v: &mut Check, cx: Cx, e: u64) uses alloc {
-    node(&p,&mut v,cx,EXPR,e,0,0,false,1024);
+    walk(&p,&mut v,cx,EXPR,e,0,0);
 }
 
 // Check a proposition and that it is Boolean.
@@ -267,13 +267,13 @@ pub fn measure_ty(p: &Image, v: &mut Check, m: u64) uses alloc {
 
 // Bring a binder into scope. `at` is the expression that errors name.
 pub fn bind(p: &Image, v: &mut Check, cx: Cx, binder: u64, ranged: bool, at: u64) uses alloc {
-    node(&p,&mut v,cx,BINDER,binder,at,0,ranged,1024);
+    walk(&p,&mut v,cx,BINDER,binder,at,if ranged { 1 } else { 0 });
 }
 
 // Bring the binders of a pattern on scrutinee `scrut` into scope. The
 // caller restores v.depth.
 pub fn spec_pattern(p: &Image, v: &mut Check, cx: Cx, scrut: u64, pattern: u64, at: u64) uses alloc {
-    node(&p,&mut v,cx,PATTERN,pattern,at,scrut,false,1024);
+    walk(&p,&mut v,cx,PATTERN,pattern,at,scrut);
 }
 
 fn push_scope(p: &Image, v: &mut Check, binder: u64) uses alloc {
@@ -290,74 +290,178 @@ fn push_scope(p: &Image, v: &mut Check, binder: u64) uses alloc {
     v.depth += 1;
 }
 
-const EXPR: usize = 0;
-const BINDER: usize = 1;
-const PATTERN: usize = 2;
+// The walk keeps what is left to do in a list, not in calls, so no nesting is
+// too deep for it. The last step comes first. Every node is checked and errors
+// do not stop the walk.
+#[derive(Copy)]
+struct Step {
+    what: u64,
+    e: u64,
+    // The expression that errors name, and a third argument.
+    at: u64,
+    x: u64,
+    inside_old: u64,
+}
+// Each step takes WIDTH words.
+struct Work { words: Vec<u64>, left: usize }
+const WIDTH: usize = 5;
+
+// Check an expression, a binder that may have a range if x is 1, or a pattern on
+// the scrutinee x.
+const EXPR: u64 = 0;
+const BINDER: u64 = 1;
+const PATTERN: u64 = 2;
+// What remains of e when its children are checked.
+const AFTER: u64 = 3;
+const OLD: u64 = 4;
+const LET: u64 = 5;
+const QUANTIFIER: u64 = 6;
+// The arms of match e, and the end of one with body e. Here, in LET and in
+// QUANTIFIER x is the number of binders in scope before.
+const ARMS: u64 = 7;
+const ARM: u64 = 8;
+// The type of the binder of let e, of the payload binder e of an enum or an
+// Option with content x, and of a range endpoint e.
+const LET_TYPE: u64 = 9;
+const FIELD_TYPE: u64 = 10;
+const SOME_TYPE: u64 = 11;
+const ENDPOINT: u64 = 12;
+// Binder e comes into scope.
+const SCOPE: u64 = 13;
+
+fn later(w: &mut Work, cx: Cx, what: u64, e: u64, at: u64, x: u64) uses alloc {
+    let k = w.left*WIDTH;
+    if k == w.words.len() { for i in 0usize..WIDTH { append(&mut w.words,0); } }
+    w.words[k] = what;
+    w.words[k+1] = e;
+    w.words[k+2] = at;
+    w.words[k+3] = x;
+    w.words[k+4] = cx.inside_old;
+    w.left += 1;
+}
+
+fn walk(p: &Image, v: &mut Check, cx: Cx, what: u64, e: u64, at: u64, x: u64) uses alloc {
+    let mut w = Work { words: vec_new(), left: 0 };
+    later(&mut w,cx,what,e,at,x);
+    while w.left > 0 {
+        w.left -= 1;
+        let k = w.left*WIDTH;
+        let s = Step { what: w.words[k], e: w.words[k+1], at: w.words[k+2], x: w.words[k+3], inside_old: w.words[k+4] };
+        let mut c = cx;
+        c.inside_old = s.inside_old;
+        if s.what == EXPR { expression(&p,&mut v,c,s.e,&mut w); }
+        else if s.what == AFTER { after(&p,&mut v,c,s.e); }
+        else if s.what == BINDER { one_binder(&p,&mut v,c,s.e,s.at,s.x == 1,&mut w); }
+        else if s.what == PATTERN { one_pattern(&p,&mut v,c,s.e,s.at,s.x,&mut w); }
+        else { rest(&p,&mut v,c,s,&mut w); }
+    }
+}
 
 // Questions about a string of decimal digits.
 fn decimal(p: &Image, id: u64) -> bool { canonical_decimal(&p.bytes[p.starts[id as usize]..p.starts[id as usize+1]]) }
 fn holds(p: &Image, k: u64, id: u64) -> bool { int_contains(k,&p.bytes[p.starts[id as usize]..p.starts[id as usize+1]]) }
 fn negative(p: &Image, id: u64) -> bool { p.bytes[p.starts[id as usize]] == 45 }
 
-// One recursive function over expressions, binders and patterns. Every
-// node is checked and errors do not stop the walk.
-fn node(p: &Image, v: &mut Check, cx: Cx, what: usize, e: u64, at: u64, scrut: u64, ranged: bool, fuel: usize) uses alloc
-    decreases fuel
-{
-    assert fuel > 0;
-    if what == BINDER {
-        let id = get(&p,e,BINDER_ID);
-        let name = get(&p,e,BINDER_NAME);
-        let ty = get(&p,e,BINDER_TY);
-        if !insert(&mut v.seen,id) { spec_err(&p,&mut v,903,at,b"bound variable $%n (`%s`) is bound twice in this item",id,name,0); }
-        let ok = wf_ty(&p,&mut v,ty,SPEC_SLICE,get(&p,at,SPEC_SPAN),b"%i: binder `%s`",name,0,0);
-        let range = get(&p,e,BINDER_RANGE);
-        if range != 0 {
-            if !ranged { spec_err(&p,&mut v,903,at,b"binder `%s` has a range outside a quantifier",name,0,0); }
-            if tag(&p,ty) != TY_MATHINT { spec_err(&p,&mut v,903,at,b"ranged binder `%s` must have type int",name,0,0); }
-            for i in 0usize..2 {
-                let end = get(&p,range-1,i);
-                node(&p,&mut v,cx,EXPR,end,0,0,false,fuel-1);
-                expect_kind(&p,&mut v,end,TY_MATHINT,b"quantifier range endpoint");
-            }
-        }
-        push_scope(&p,&mut v,e);
-        return;
+fn one_binder(p: &Image, v: &mut Check, cx: Cx, e: u64, at: u64, ranged: bool, w: &mut Work) uses alloc {
+    let id = get(&p,e,BINDER_ID);
+    let name = get(&p,e,BINDER_NAME);
+    let ty = get(&p,e,BINDER_TY);
+    if !insert(&mut v.seen,id) { spec_err(&p,&mut v,903,at,b"bound variable $%n (`%s`) is bound twice in this item",id,name,0); }
+    let ok = wf_ty(&p,&mut v,ty,SPEC_SLICE,get(&p,at,SPEC_SPAN),b"%i: binder `%s`",name,0,0);
+    let range = get(&p,e,BINDER_RANGE);
+    if range == 0 { push_scope(&p,&mut v,e); return; }
+    if !ranged { spec_err(&p,&mut v,903,at,b"binder `%s` has a range outside a quantifier",name,0,0); }
+    if tag(&p,ty) != TY_MATHINT { spec_err(&p,&mut v,903,at,b"ranged binder `%s` must have type int",name,0,0); }
+    later(&mut w,cx,SCOPE,e,0,0);
+    for i in 0usize..2 {
+        let end = get(&p,range-1,1-i);
+        later(&mut w,cx,ENDPOINT,end,0,0);
+        later(&mut w,cx,EXPR,end,0,0);
     }
-    if what == PATTERN {
-        let k = tag(&p,e);
-        let d = payload(&p,e);
-        let sty = get(&p,scrut,SPEC_TY);
-        if k == SPECPATTERN_BIND {
-            // One slot for each payload field of an enum variant. An Option
-            // is matched with Some and None.
-            let variant = get(&p,d,SPECBIND_VARIANT);
-            let slots = get(&p,d,SPECBIND_BINDERS);
-            let fields = row(&p,sty,variant);
-            if strip_tag(&p,sty) == TY_ENUM && row_ok(fields) && row_len(&p,fields) == len(&p,slots) {
-                for i in 0usize..len(&p,slots) {
-                    if item(&p,slots,i) == 0 { continue; }
-                    let b = item(&p,slots,i)-1;
-                    node(&p,&mut v,cx,BINDER,b,at,0,false,fuel-1);
-                    if !same_type(&p,get(&p,b,BINDER_TY),row_item(&p,fields,i)) {
-                        spec_err(&p,&mut v,908,at,b"payload binder `%s` has type `%t`, the field is `%t`",get(&p,b,BINDER_NAME),get(&p,b,BINDER_TY),row_item(&p,fields,i));
-                    }
-                }
-                return;
+}
+
+fn one_pattern(p: &Image, v: &mut Check, cx: Cx, e: u64, at: u64, scrut: u64, w: &mut Work) uses alloc {
+    let k = tag(&p,e);
+    let d = payload(&p,e);
+    let sty = get(&p,scrut,SPEC_TY);
+    if k == SPECPATTERN_BIND {
+        // One slot for each payload field of an enum variant. An Option
+        // is matched with Some and None.
+        let variant = get(&p,d,SPECBIND_VARIANT);
+        let slots = get(&p,d,SPECBIND_BINDERS);
+        let fields = row(&p,sty,variant);
+        let n = len(&p,slots);
+        if strip_tag(&p,sty) == TY_ENUM && row_ok(fields) && row_len(&p,fields) == n {
+            for i in 0usize..n {
+                let b = item(&p,slots,n-1-i);
+                if b == 0 { continue; }
+                later(&mut w,cx,FIELD_TYPE,b-1,at,row_item(&p,fields,n-1-i));
+                later(&mut w,cx,BINDER,b-1,at,0);
             }
-            spec_err(&p,&mut v,908,at,b"a binding pattern on variant %n with %n slots does not fit a scrutinee of type `%t` (an Option is matched with `Some`/`None`)",variant,len(&p,slots) as u64,sty);
-            for i in 0usize..len(&p,slots) { if item(&p,slots,i) != 0 { push_scope(&p,&mut v,item(&p,slots,i)-1); } }
             return;
         }
-        if k != SPECPATTERN_SOME || d == 0 { return; }
-        node(&p,&mut v,cx,BINDER,d-1,at,0,false,fuel-1);
-        if strip_tag(&p,sty) != TY_OPTION { return; }
-        let content = payload(&p,strip(&p,sty));
-        if !same_type(&p,get(&p,d-1,BINDER_TY),content) {
-            spec_err(&p,&mut v,908,at,b"payload binder `%s` has type `%t`, the payload is `%t`",get(&p,d-1,BINDER_NAME),get(&p,d-1,BINDER_TY),content);
+        spec_err(&p,&mut v,908,at,b"a binding pattern on variant %n with %n slots does not fit a scrutinee of type `%t` (an Option is matched with `Some`/`None`)",variant,n as u64,sty);
+        for i in 0usize..n { if item(&p,slots,i) != 0 { push_scope(&p,&mut v,item(&p,slots,i)-1); } }
+        return;
+    }
+    if k != SPECPATTERN_SOME || d == 0 { return; }
+    if strip_tag(&p,sty) == TY_OPTION { later(&mut w,cx,SOME_TYPE,d-1,at,payload(&p,strip(&p,sty))); }
+    later(&mut w,cx,BINDER,d-1,at,0);
+}
+
+// The steps that follow the check of some part.
+fn rest(p: &Image, v: &mut Check, cx: Cx, s: Step, w: &mut Work) uses alloc {
+    let e = s.e;
+    if s.what == SCOPE { push_scope(&p,&mut v,e); return; }
+    if s.what == ENDPOINT { expect_kind(&p,&mut v,e,TY_MATHINT,b"quantifier range endpoint"); return; }
+    if s.what == FIELD_TYPE || s.what == SOME_TYPE {
+        let ty = get(&p,e,BINDER_TY);
+        if same_type(&p,ty,s.x) { return; }
+        if s.what == FIELD_TYPE { spec_err(&p,&mut v,908,s.at,b"payload binder `%s` has type `%t`, the field is `%t`",get(&p,e,BINDER_NAME),ty,s.x); }
+        else { spec_err(&p,&mut v,908,s.at,b"payload binder `%s` has type `%t`, the payload is `%t`",get(&p,e,BINDER_NAME),ty,s.x); }
+        return;
+    }
+    if s.what == ARM {
+        expect_ty(&p,&mut v,e,get(&p,s.at,SPEC_TY),b"match arm");
+        v.depth = s.x as usize;
+        return;
+    }
+    let ty = get(&p,e,SPEC_TY);
+    let d = payload(&p,get(&p,e,SPEC_KIND));
+    if s.what == OLD { expect_ty(&p,&mut v,d,ty,b"operand of `old`"); return; }
+    if s.what == LET_TYPE {
+        let b = get(&p,d,SPECLET_0);
+        let x = get(&p,d,SPECLET_1);
+        if !same_type(&p,get(&p,b,BINDER_TY),get(&p,x,SPEC_TY)) {
+            spec_err(&p,&mut v,903,e,b"let binder `%s` of type `%t` bound to a `%t`",get(&p,b,BINDER_NAME),get(&p,b,BINDER_TY),get(&p,x,SPEC_TY));
         }
         return;
     }
+    if s.what == LET {
+        expect_ty(&p,&mut v,get(&p,d,SPECLET_2),ty,b"let body");
+        v.depth = s.x as usize;
+        return;
+    }
+    if s.what == QUANTIFIER {
+        expect_kind(&p,&mut v,get(&p,d,QUANTIFIER_1),TY_BOOL,b"quantifier body");
+        expect_kind(&p,&mut v,e,TY_BOOL,b"quantifier");
+        v.depth = s.x as usize;
+        return;
+    }
+    assert s.what == ARMS;
+    let scrut = get(&p,d,SPECMATCH_0);
+    let arms = get(&p,d,SPECMATCH_1);
+    check_arms(&p,&mut v,form(&p,get(&p,scrut,SPEC_TY)),arms,SPECARM_PATTERN,get(&p,e,SPEC_SPAN),true,b"%i",0);
+    let n = len(&p,arms);
+    for i in 0usize..n {
+        let a = item(&p,arms,n-1-i);
+        later(&mut w,cx,ARM,get(&p,a,SPECARM_BODY),e,s.x);
+        later(&mut w,cx,EXPR,get(&p,a,SPECARM_BODY),0,0);
+        later(&mut w,cx,PATTERN,get(&p,a,SPECARM_PATTERN),e,scrut);
+    }
+}
+
+fn expression(p: &Image, v: &mut Check, cx: Cx, e: u64, w: &mut Work) uses alloc {
     let span = get(&p,e,SPEC_SPAN);
     span_ok(&p,&mut v,span,b"%i",0,0);
     let ty = get(&p,e,SPEC_TY);
@@ -365,69 +469,60 @@ fn node(p: &Image, v: &mut Check, cx: Cx, what: usize, e: u64, at: u64, scrut: u
     let kind = get(&p,e,SPEC_KIND);
     let k = tag(&p,kind);
     let d = payload(&p,kind);
-    let h = tag(&p,ty);
+    let depth = v.depth as u64;
     if k == SPECKIND_OLD {
         if cx.old_ok == 0 { spec_err(&p,&mut v,913,e,b"`old` is not allowed here",0,0,0); }
         let mut inner = cx;
         inner.inside_old = 1;
-        node(&p,&mut v,inner,EXPR,d,0,0,false,fuel-1);
-        expect_ty(&p,&mut v,d,ty,b"operand of `old`");
+        later(&mut w,cx,OLD,e,0,0);
+        later(&mut w,inner,EXPR,d,0,0);
         return;
     }
     if k == SPECKIND_MATCH {
-        let s = get(&p,d,SPECMATCH_0);
-        let arms = get(&p,d,SPECMATCH_1);
-        node(&p,&mut v,cx,EXPR,s,0,0,false,fuel-1);
-        check_arms(&p,&mut v,form(&p,get(&p,s,SPEC_TY)),arms,SPECARM_PATTERN,span,true,b"%i",0);
-        for i in 0usize..len(&p,arms) {
-            let depth = v.depth;
-            let a = item(&p,arms,i);
-            let body = get(&p,a,SPECARM_BODY);
-            node(&p,&mut v,cx,PATTERN,get(&p,a,SPECARM_PATTERN),e,s,false,fuel-1);
-            node(&p,&mut v,cx,EXPR,body,0,0,false,fuel-1);
-            expect_ty(&p,&mut v,body,ty,b"match arm");
-            v.depth = depth;
-        }
+        later(&mut w,cx,ARMS,e,0,depth);
+        later(&mut w,cx,EXPR,get(&p,d,SPECMATCH_0),0,0);
         return;
     }
     if k == SPECKIND_LET {
-        let b = get(&p,d,SPECLET_0);
-        let x = get(&p,d,SPECLET_1);
-        let body = get(&p,d,SPECLET_2);
-        node(&p,&mut v,cx,EXPR,x,0,0,false,fuel-1);
-        let depth = v.depth;
-        node(&p,&mut v,cx,BINDER,b,e,0,false,fuel-1);
-        if !same_type(&p,get(&p,b,BINDER_TY),get(&p,x,SPEC_TY)) {
-            spec_err(&p,&mut v,903,e,b"let binder `%s` of type `%t` bound to a `%t`",get(&p,b,BINDER_NAME),get(&p,b,BINDER_TY),get(&p,x,SPEC_TY));
-        }
-        node(&p,&mut v,cx,EXPR,body,0,0,false,fuel-1);
-        expect_ty(&p,&mut v,body,ty,b"let body");
-        v.depth = depth;
+        later(&mut w,cx,LET,e,0,depth);
+        later(&mut w,cx,EXPR,get(&p,d,SPECLET_2),0,0);
+        later(&mut w,cx,LET_TYPE,e,0,0);
+        later(&mut w,cx,BINDER,get(&p,d,SPECLET_0),e,0);
+        later(&mut w,cx,EXPR,get(&p,d,SPECLET_1),0,0);
         return;
     }
     if k == SPECKIND_FORALL || k == SPECKIND_EXISTS {
         let binders = get(&p,d,QUANTIFIER_0);
-        let body = get(&p,d,QUANTIFIER_1);
+        let n = len(&p,binders);
         if cx.self_ty != 0 {
-            for i in 0usize..len(&p,binders) {
+            for i in 0usize..n {
                 if get(&p,item(&p,binders,i),BINDER_RANGE) != 0 { continue; }
                 spec_err(&p,&mut v,913,e,b"an unbounded quantifier in a refinement predicate",0,0,0);
                 break;
             }
         }
         if binders == 0 { spec_err(&p,&mut v,903,e,b"quantifier without binders",0,0,0); }
-        let depth = v.depth;
-        for i in 0usize..len(&p,binders) { node(&p,&mut v,cx,BINDER,item(&p,binders,i),e,0,true,fuel-1); }
-        node(&p,&mut v,cx,EXPR,body,0,0,false,fuel-1);
-        expect_kind(&p,&mut v,body,TY_BOOL,b"quantifier body");
-        expect_kind(&p,&mut v,e,TY_BOOL,b"quantifier");
-        v.depth = depth;
+        later(&mut w,cx,QUANTIFIER,e,0,depth);
+        later(&mut w,cx,EXPR,get(&p,d,QUANTIFIER_1),0,0);
+        for i in 0usize..n { later(&mut w,cx,BINDER,item(&p,binders,n-1-i),e,1); }
         return;
     }
     if k <= SPECKIND_BOUND || k == SPECKIND_SELFVALUE || k == SPECKIND_RESULT || k == SPECKIND_INT { leaf(&p,&mut v,cx,e); return; }
     let mut kids: Vec<u64> = vec_new();
     spec_children(&p,e,&mut kids);
-    for i in 0usize..kids.len() { node(&p,&mut v,cx,EXPR,kids[i],0,0,false,fuel-1); }
+    later(&mut w,cx,AFTER,e,0,0);
+    for i in 0usize..kids.len() { later(&mut w,cx,EXPR,kids[kids.len()-1-i],0,0); }
+}
+
+// An expression whose children are checked.
+fn after(p: &Image, v: &mut Check, cx: Cx, e: u64) uses alloc {
+    let ty = get(&p,e,SPEC_TY);
+    let kind = get(&p,e,SPEC_KIND);
+    let k = tag(&p,kind);
+    let d = payload(&p,kind);
+    let h = tag(&p,ty);
+    let mut kids: Vec<u64> = vec_new();
+    spec_children(&p,e,&mut kids);
     if k == SPECKIND_BINARY { binary(&p,&mut v,cx,e,get(&p,d,SPECBINARY_0),kids[0],kids[1]); return; }
     if k == SPECKIND_BOOL { expect_kind(&p,&mut v,e,TY_BOOL,b"boolean literal"); return; }
     if k == SPECKIND_UNIT { expect_kind(&p,&mut v,e,TY_UNIT,b"unit literal"); return; }

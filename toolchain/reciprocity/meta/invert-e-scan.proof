@@ -1,0 +1,47 @@
+; The successful path through node's bucket loop. Each failed guard
+; follows the link without inspecting the remaining key fields.
+(def ExScan (-> RwAddr JwIndex MsWord MsWord MsWord RwPairs)
+  (fn buf RwAddr idx JwIndex k MsWord x MsWord y MsWord first MsWord t MsWord
+    (let tag (fn i MsWord (McWordEq (buf (idx i)) k))
+    (let leftOk (fn i MsWord (McWordEq (buf (BiS (idx i))) x))
+    (let rightOk (fn i MsWord (McWordEq (buf (BiS (BiS (idx i)))) y))
+    (let link (fn i MsWord (buf (BiS (FsSix (idx i)))))
+      (Pi R RwPairs
+        (-> (Pi i MsWord
+              (-> (Not (McWordEq i McZero)) (tag i) (leftOk i) (rightOk i) (R i i)))
+            (Pi i MsWord j MsWord
+              (-> (Not (McWordEq i McZero)) (Not (tag i)) (R (link i) j) (R i j)))
+            (Pi i MsWord j MsWord
+              (-> (Not (McWordEq i McZero)) (tag i) (Not (leftOk i)) (R (link i) j) (R i j)))
+            (Pi i MsWord j MsWord
+              (-> (Not (McWordEq i McZero)) (tag i) (leftOk i) (Not (rightOk i))
+                  (R (link i) j) (R i j)))
+            (R first t)))))))))
+(thm ExSearch
+  (Pi raw DzRaw idx JwIndex S MsState k MsWord x MsWord y MsWord first MsWord t MsWord
+    (-> (ExScan (raw S) idx k x y first t)
+        (RwSeek (DzMemory raw idx S) Rw7 (EzProbe k x y) first t)))
+  (fn raw DzRaw idx JwIndex S MsState k MsWord x MsWord y MsWord first MsWord t MsWord
+      scan (ExScan (raw S) idx k x y first t) R RwPairs
+      hit (RwVisit (DzMemory raw idx S) (EzProbe k x y) R)
+      skip (RwSkip (DzMemory raw idx S) Rw7 (EzProbe k x y) R)
+    (let row (DzMemory raw idx S)
+    (let tag (fn i MsWord (McWordEq (row i Rw0) k))
+    (let a (fn i MsWord (McWordEq (row i Rw1) x))
+    (let b (fn i MsWord (McWordEq (row i Rw2) y))
+    (let both (fn i MsWord (And (a i) (b i)))
+    (let match (fn i MsWord (EzProbe k x y (row i)))
+      (scan R
+        (fn i MsWord nz (Not (McWordEq i McZero)) ok (tag i) u (a i) v (b i)
+          (hit i nz (pair (tag i) (both i) ok (pair (a i) (b i) u v))))
+        (fn i MsWord j MsWord nz (Not (McWordEq i McZero)) bad (Not (tag i))
+          (skip i j nz
+            (fn yes (match i) (bad (left (tag i) (both i) yes)))))
+        (fn i MsWord j MsWord nz (Not (McWordEq i McZero)) ok (tag i) bad (Not (a i))
+          (skip i j nz
+            (fn yes (match i)
+              (bad (left (a i) (b i) (right (tag i) (both i) yes))))))
+        (fn i MsWord j MsWord nz (Not (McWordEq i McZero)) ok (tag i) u (a i) bad (Not (b i))
+          (skip i j nz
+            (fn yes (match i)
+              (bad (right (a i) (b i) (right (tag i) (both i) yes)))))))))))))))

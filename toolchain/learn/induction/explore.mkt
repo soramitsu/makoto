@@ -1,223 +1,25 @@
-// Black-box proposals for pairs of 32- or 64-bit words. The cache handles
-// labels and repeats. Only disagreements steer the proposal sequence.
+// The paired studies use the same proposal sequence as mixed records.
+// The query cache owns all teacher interaction, including repeated rows.
 use program::Step;
 use queries::Cache;
+use exploration::Stream;
 
-struct Budget {
-    left: usize,
-    follow_up: usize,
-}
-
-// Retain two fifths for the small-value grid when the sweep is clean.
-// A sparse pair disagreement can release that allowance once.
-fn budget(limit: usize) -> Budget {
-    let cap = if limit < 46000 { limit } else { 46000usize };
-    let share = 3*(limit/5)+(3*(limit%5))/5;
-    let left = if share < cap { share } else { cap };
-    Budget { left: left, follow_up: cap-left }
-}
-
-fn mix(x: u64) -> u64 {
-    let a = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9;
-    let b = (a ^ (a >> 27)) *% 0x94d049bb133111eb;
-    b ^ (b >> 31)
-}
-
-// The twelve low bits in reverse order choose the bin. An odd stride
-// permutes those bins independently of the within-bin offsets.
-fn stratified(sample: u64, column: usize, w: usize) -> u64 {
-    let key = mix((column as u64)+1);
-    let mut order = 0u64;
-    for bit in 0usize..12 { order = (order << 1) | ((sample >> (bit as u32)) & 1); }
-    let bin = (order *% (key | 1)) +% (key >> 32);
-    let offset = mix(key ^ sample) >> 12;
-    ((bin <<% 52) | offset) >> ((64-w) as u32)
-}
-
-fn transform(x: u64, max: u64, k: usize, right: bool) -> u64 {
-    if right { return x >> (k as u32); }
-    (x <<% (k as u32)) & max
-}
-
-// Vary discarded bits independently. Alternating the lowest surviving
-// bit keeps both outcomes reachable even for a shift of width minus one.
-fn vary(x: u64, max: u64, k: usize, right: bool, n: usize) -> u64 {
-    let bit = if right { k as u32 } else { 0u32 };
-    let clear = u64::MAX ^ (1u64 << bit);
-    (x & max & clear) | (((n as u64) & 1) << bit)
-}
-
-fn fresh(c: &mut Cache, code: &[Step], b: &mut Budget, src: usize, base: u64,
-         max: u64, k: usize, right: bool) uses alloc {
-    let mut x = base;
-    for n in 0usize..8 {
-        if b.left == 0 { return; }
-        // Both fields are overwritten, so no surrounding row needs copying.
-        x = x +% 0x9e3779b97f4a7c15;
-        let value = vary(x,max,k,right,n);
-        let shifted = transform(value,max,k,right);
-        b.left -= 1;
-        let wrong = probes::send(&mut c,&code,src,value,shifted,k);
-    }
-}
-
-// The cheap pass already tried powers of two. For each other distance,
-// use up to three observations and one anchor with both end bits set.
-// Two directions, two fields, four bases and at most 57 distances fit
-// within the original 2048-attempt cap even before skipping zero shifts.
-fn shifts(c: &mut Cache, code: &[Step], w: usize, rows: &[u64],
-          b: &mut Budget) -> bool uses alloc {
-    let max = probes::mask(w);
-    let ends = 1u64 | (1u64 << ((w-1) as u32));
-    let anchor = [stratified(0,0,w) | ends,stratified(0,1,w) | ends];
-    let count = if rows.len() < 6 { rows.len()/2 } else { 3usize };
-    for k in 3usize..w {
-        if (k & (k-1)) == 0 { continue; }
-        for i in 0usize..2 {
-            for direction in 0usize..2 {
-                let right = direction == 0;
-                for r in 0usize..(count+1) {
-                    if b.left == 0 { return false; }
-                    let x = if r < count { rows[2*r+i] } else { anchor[i] };
-                    let other = if r < count { rows[2*r+1-i] } else { anchor[1-i] };
-                    let y = transform(x,max,k,right);
-                    if y == 0 || y == other { continue; }
-                    b.left -= 1;
-                    if probes::send(&mut c,&code,i,x,y,k) {
-                        fresh(&mut c,&code,&mut b,i,x,max,k,right);
-                        // A lossless shift also admits its inverse. Seed
-                        // that direction from the original opposite field.
-                        if transform(y,max,k,!right) == x {
-                            fresh(&mut c,&code,&mut b,1-i,other,max,k,!right);
-                        }
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
-fn axis(w: usize, high_end: bool, values: &mut [u64]) -> usize {
-    if high_end {
-        let max = probes::mask(w);
-        for d in 0usize..65 { values[d] = max-(d as u64); }
-        return 65;
-    }
-    // Descending powers, then each power's neighbors. From four upward
-    // the triples are disjoint. At two and one only 2, 1, 0 are new.
-    let mut n = 0usize;
-    for i in 0usize..(w-2) {
-        let x = 1u64 << ((w-1-i) as u32);
-        values[n] = x;
-        values[n+1] = x-1;
-        values[n+2] = x+1;
-        n += 3;
-    }
-    values[n] = 2;
-    values[n+1] = 1;
-    values[n+2] = 0;
-    n+3
-}
-
-// Walk the equal-width product diagonally. A high-end sweep has only
-// 65*65 pairs, already below its 8192-proposal allowance. Finish the
-// current family on sparse errors, stopping at the fifth disagreement.
-fn pairs(c: &mut Cache, code: &[Step], w: usize, high_end: bool,
-         b: &mut Budget) -> bool uses alloc {
-    let mut values = [0u64;189];
-    let n = axis(w,high_end,&mut values);
-    let mut found = 0usize;
-    for diagonal in 0usize..(2*n-1) {
-        let lo = if diagonal < n { 0usize } else { diagonal+1-n };
-        let end = if diagonal < n { diagonal+1 } else { n };
-        for i in lo..end {
-            if b.left == 0 { return found != 0; }
-            b.left -= 1;
-            if queries::visit(&mut c,&code,values[i],values[diagonal-i],0) {
-                found += 1;
-                if found == 1 { b.left += b.follow_up; }
-                if found > 4 { return true; }
-            }
-        }
-    }
-    found != 0
+fn visit(c: &mut Cache, code: &[Step], s: &mut Stream) -> bool uses alloc {
+    let mut row = [0u64;2];
+    let status = exploration::next(&mut s,&mut row);
+    if status == bank::FOUND { return false; }
+    assert status == bank::OPEN;
+    let wrong = queries::visit(&mut c,&code,row[0],row[1],s.shift);
+    assert exploration::answer(&mut s,wrong);
+    true
 }
 
 pub fn explore(c: &mut Cache, code: &[Step], w: usize, rows: &[u64],
                limit: usize) uses alloc {
-    if limit == 0 || (w != 32 && w != 64) || rows.len()%2 != 0 || rows.len() > 128 { return; }
-    let mut b = budget(limit);
-    if shifts(&mut c,&code,w,&rows,&mut b) { return; }
-    for i in 0usize..4096 {
-        if b.left == 0 { return; }
-        let x = stratified(i as u64,0,w);
-        let y = stratified(i as u64,1,w);
-        b.left -= 1;
-        if queries::visit(&mut c,&code,x,y,0) { return; }
-    }
-    if b.left == 0 || pairs(&mut c,&code,w,true,&mut b) { return; }
-    if b.left != 0 { let hit = pairs(&mut c,&code,w,false,&mut b); }
-}
-
-#[test]
-fn stratified_words_visit_every_bin_once_per_axis() {
-    assert stratified(0,0,64) == 0x61d7ab40e090f363;
-    assert stratified(0,1,64) == 0x89752ead7e36ea7f;
-    assert stratified(1035,0,64) == 0x2e7743d92355323b;
-    assert stratified(4095,1,64) == 0x40c102c48059d54a;
-    for column in 0usize..2 {
-        let mut seen = [false;4096];
-        for i in 0usize..4096 {
-            let wide = stratified(i as u64,column,64);
-            assert stratified(i as u64,column,32) == wide >> 32;
-            let bin = (wide >> 52) as usize;
-            assert !seen[bin];
-            seen[bin] = true;
-        }
-    }
-}
-
-#[test]
-fn pair_axes_include_extremes_and_distinct_power_neighbors() {
-    let mut values = [0u64;189];
-    assert axis(64,true,&mut values) == 65;
-    assert values[0] == u64::MAX && values[64] == u64::MAX-64;
-    for j in 1usize..3 {
-        let w = 32*j;
-        let n = axis(w,false,&mut values);
-        assert n == 3*w-3 && values[n-1] == 0;
-        assert values[0] == (1u64 << ((w-1) as u32));
-        for i in 0usize..n {
-            assert values[i] <= probes::mask(w);
-            for prior in 0usize..i { assert values[prior] != values[i]; }
-        }
-    }
-}
-
-#[test]
-fn very_long_shifts_alternate_the_surviving_bit() {
-    for j in 1usize..3 {
-        let k = 32*j-1;
-        let max = probes::mask(k+1);
-        for i in 0usize..8 {
-            let x = vary(max,max,k,true,i);
-            let y = vary(max,max,k,false,i);
-            assert transform(x,max,k,true) == (i%2) as u64;
-            assert transform(y,max,k,false) == (((i%2) as u64) << (k as u32));
-        }
-    }
-}
-
-#[test]
-fn proposal_allowance_keeps_the_small_grid_share_bounded() {
-    let tiny = budget(4);
-    assert tiny.left == 2 && tiny.follow_up == 2;
-    let normal = budget(65536);
-    assert normal.left == 39321 && normal.follow_up == 6679;
-    let large = budget(usize::MAX);
-    assert large.left == 46000 && large.follow_up == 0;
+    assert (w == 32 || w == 64) && rows.len()%2 == 0 && rows.len() <= 128;
+    let widths = [w,w];
+    let mut s = exploration::start(&widths,&rows,limit);
+    while visit(&mut c,&code,&mut s) {}
 }
 
 #[test]
@@ -243,10 +45,11 @@ fn shift_disagreement_tries_the_inverse_only_when_lossless() uses alloc {
 fn first_pair_error_releases_the_grid_share_and_fifth_stops() uses alloc {
     let mut c = queries::start(pairs::fixture(16),false,10);
     let one = [Step { op: program::LITERAL, width: 64, a: 1, b: 0, c: 0 }];
-    let mut b = Budget { left: 1, follow_up: 9 };
+    let widths = [64usize;2];
+    let mut s = exploration::diagonals(&widths,1,9);
     // Against XOR, the second and third proposals agree with one.
-    assert pairs(&mut c,&one,64,true,&mut b);
-    assert queries::size(&c) == 7 && c.count == 5 && b.left == 3;
+    while visit(&mut c,&one,&mut s) {}
+    assert queries::size(&c) == 7 && c.count == 5 && exploration::remaining(&s) == 3;
 }
 
 #[test]
@@ -257,8 +60,10 @@ fn clean_sweep_reaches_the_last_pair_of_both_families() uses alloc {
         Step { op: program::FIELD, width: 64, a: 1, b: 0, c: 0 },
         Step { op: program::XOR, width: 64, a: 0, b: 1, c: 0 },
     ];
-    let mut b = budget(131072);
-    assert !pairs(&mut c,&code,64,true,&mut b);
+    let widths = [64usize;2];
+    let mut s = exploration::diagonals(&widths,46000,0);
+    for i in 0usize..4225 { assert visit(&mut c,&code,&mut s); }
+    assert c.count == 0;
     assert queries::size(&c) == 4225;
     let first = queries::row(&c,1);
     let second = queries::row(&c,2);
@@ -266,9 +71,10 @@ fn clean_sweep_reaches_the_last_pair_of_both_families() uses alloc {
     assert first.x == u64::MAX && first.y == u64::MAX-1;
     assert second.x == first.y && second.y == first.x;
     assert far.x == u64::MAX-64 && far.y == far.x;
-    assert !pairs(&mut c,&code,64,false,&mut b);
+    while visit(&mut c,&code,&mut s) {}
+    assert c.count == 0;
     let count = 65usize*65+189*189;
-    assert queries::size(&c) == count && b.left == 46000-count;
+    assert queries::size(&c) == count && exploration::remaining(&s) == 46000-count;
     let origin = queries::row(&c,count-1);
     assert origin.x == 0 && origin.y == 0;
 }

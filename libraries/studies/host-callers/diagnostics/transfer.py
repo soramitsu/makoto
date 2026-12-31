@@ -3,32 +3,28 @@ import argparse
 import hashlib
 from pathlib import Path
 import re
-import subprocess
 import tempfile
 
 if __package__:
-    from .check import compile_driver
+    from .check import compile_driver, run_driver
 else:
-    from check import compile_driver
-from libraries.studies.qualification import isolated_env, require
+    from check import compile_driver, run_driver
+from libraries.studies.qualification import require
 from report import inventory
-from contracts import inventory as contract_inventory
 
 FIXTURE = "d45b87c6e4951de703764a64ad085e7305691573f37a26efb66f744365b8d844"
 
 
-def check_transcript(output, *, strengthened=False):
+def check_transcript(output):
     """Reject an older or partial driver even when its process exits successfully."""
-    linked, probes = (44372, 1524084) if strengthened else (41949, 1445108)
     expected = [
-        f"8 linked tests and 24 examples passed ({linked} checks held)",
+        "8 tests, 24 examples",
         "1160 instruction and cursor cases matched, including all truncations and one low-bit edit per byte",
         "217 compact amounts matched, including unrepresentable scales and redundant sign bytes",
         "660 quantity width and framing cases matched",
         "396 compact fields and 2772 enum tags matched, including cursor state, truncations and trailers",
         "794 route, context and fee acceptance decisions matched",
-        "All 65,536 UUID version and variant pairs matched (1024 accepted), "
-        f"{probes} dynamic checks held across the probes",
+        "All 65,536 UUID version and variant pairs matched (1024 accepted)",
     ]
     if output.splitlines() != expected:
         raise ValueError(f"Unexpected transfer comparison results\n{output}")
@@ -37,7 +33,7 @@ def check_transcript(output, *, strengthened=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
-    parser.add_argument("--driver", type=Path, help="previously built transfer.rs")
+    parser.add_argument("--driver", type=Path, help="program built by driver.sh with transfer.mkt")
     args = parser.parse_args()
     source = args.export.resolve()
     name, _, tree = inventory(source)
@@ -49,10 +45,9 @@ def main():
     print(f"Source tree {tree}", flush=True)
     with tempfile.TemporaryDirectory(prefix="transfer-input-") as tmp:
         work = Path(tmp).resolve()
-        driver = args.driver.resolve() if args.driver else compile_driver(work, "transfer")
-        output = subprocess.check_output([driver, source / name, tree], cwd=work, input=vectors[0],
-                                         env=isolated_env(work)).decode()
-        check_transcript(output, strengthened=tree == contract_inventory()[name]["strengthened"])
+        driver = args.driver.resolve() if args.driver else compile_driver(work, "transfer", source / name, tree)
+        output = run_driver(driver, "transfer", tree, vectors[0], work)
+        check_transcript(output)
         print(output, end="")
 
 

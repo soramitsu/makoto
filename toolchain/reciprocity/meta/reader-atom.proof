@@ -1,0 +1,219 @@
+; An atom sees the vector F and the two counters globals and used.
+; The row table and logical stack enter only in the refinement proof.
+(type NeRead (-> ByteStream BiI BiI MdName RwAddr BiI BiI MsState MsWord MsState Prop))
+(def NeBridge (-> NrTest Prop JwIndex JfAddr BiI NeRead PtRead Prop)
+  (fn test NrTest small Prop idx JwIndex at JfAddr w BiI raw NeRead atom PtRead
+    (Pi s ByteStream i BiI j BiI name MdName F RwAddr g BiI n BiI
+        A PlTable V PlStack S MsState x MsWord U MsState
+      (-> (NrView test small idx at w s F g n A V)
+          (raw s i j name F g n S x U) (atom s i j name A n S x U)))))
+(def NeIf (-> PtTest NeRead NeRead NeRead)
+  (fn cond PtTest yes NeRead no NeRead s ByteStream i BiI j BiI name MdName
+      F RwAddr g BiI n BiI S MsState x MsWord U MsState
+    (And (BiLt i j) (PkIf (cond (s i) name)
+      (yes s i j name F g n S x U) (no s i j name F g n S x U)))))
+(thm NeIfOk
+  (Pi test NrTest small Prop idx JwIndex at JfAddr w BiI cond PtTest
+      yes NeRead no NeRead first PtRead second PtRead
+    (-> (NeBridge test small idx at w yes first) (NeBridge test small idx at w no second)
+        (NeBridge test small idx at w (NeIf cond yes no) (PtIf cond first second))))
+  (fn test NrTest small Prop idx JwIndex at JfAddr w BiI cond PtTest
+      yes NeRead no NeRead first PtRead second PtRead
+      good (NeBridge test small idx at w yes first) bad (NeBridge test small idx at w no second)
+      s ByteStream i BiI j BiI name MdName F RwAddr g BiI n BiI A PlTable V PlStack
+      S MsState x MsWord U MsState view (NrView test small idx at w s F g n A V)
+      run (NeIf cond yes no s i j name F g n S x U)
+    (let guard (cond (s i) name)
+    (let Y (yes s i j name F g n S x U) (let Z (no s i j name F g n S x U)
+    (let H (first s i j name A n S x U) (let K (second s i j name A n S x U)
+      (run (And (BiLt i j) (PkIf guard H K))
+        (fn lt (BiLt i j) arm (PkIf guard Y Z)
+          (pair (BiLt i j) (PkIf guard H K) lt
+            (PtBranches guard guard Y Z H K
+              (pair (-> guard guard) (-> guard guard) (fn h guard h) (fn h guard h))
+              (good s i j name F g n A V S x U view)
+              (bad s i j name F g n A V S x U view) arm)))))))))))
+
+; These four branches never inspect the name vector. Each definition
+; repeats the actual witnesses of its PtRead counterpart, dispensing
+; with the unused table argument.
+(def NeFixed (-> PkTable PkEmit NeRead)
+  (fn table PkTable emit PkEmit s ByteStream i BiI j BiI name MdName
+      F RwAddr g BiI n BiI S MsState x MsWord U MsState
+    (Pi p Prop (-> (Pi k BiI a BiI (-> (table name k a) (emit k a S x U) p)) p))))
+(def NeLiteral (-> PkEmit NeRead)
+  (fn emit PkEmit s ByteStream i BiI j BiI name MdName
+      F RwAddr g BiI n BiI S MsState x MsWord U MsState
+    (Pi p Prop (-> (Pi len BiI v BiI
+      (-> (BiLt i j) (PdSmallGate (s i) len) (PdScan s i j len v) (emit Pk5 v S x U) p)) p))))
+(def NeCopy (-> PdGraph NeRead)
+  (fn write PdGraph s ByteStream i BiI j BiI name MdName
+      F RwAddr g BiI n BiI S MsState x MsWord U MsState
+    (Pi p Prop (-> (Pi len BiI pool ByteStream a BiI b BiI
+      (-> (BiLt i j) (PdJointGate (s i) len) (PdCopy s i j pool a b len) (write pool a len S x U) p)) p))))
+(def NeExternal (-> MsDecode RwMemory RwKey RwAddr PhTable PeCounts RwAddr RwAddr NeRead)
+  (fn d MsDecode m RwMemory key RwKey word RwAddr table PhTable arity PeCounts sorts RwAddr levels RwAddr
+      s ByteStream i BiI j BiI name MdName F RwAddr g BiI n BiI S MsState x MsWord U MsState
+    (Pi p Prop (-> (Pi text ByteStream z BiI stop BiI id MsWord first BiI count BiI
+      (-> (BiLt i j) (BiEq (s i) Pk64) (BnJointSame s i j text BiZ z)
+          (PeWalk table text z PxOffset PxRoot stop id)
+          (BiNat first) (PuLoop text stop z sorts levels first count)
+          (PeGuard table arity id count)
+          (PeEmit d m key word id first count S x U) p)) p))))
+(thm NeFixedOk
+  (Pi test NrTest small Prop idx JwIndex at JfAddr w BiI table PkTable emit PkEmit
+    (NeBridge test small idx at w
+      (NeFixed table emit) (PtFixed table emit)))
+  (fn test NrTest small Prop idx JwIndex at JfAddr w BiI table PkTable emit PkEmit
+      s ByteStream i BiI j BiI name MdName F RwAddr g BiI n BiI A PlTable V PlStack
+      S MsState x MsWord U MsState view (NrView test small idx at w s F g n A V)
+      run (NeFixed table emit s i j name F g n S x U) run))
+(thm NeLiteralOk
+  (Pi test NrTest small Prop idx JwIndex at JfAddr w BiI emit PkEmit
+    (NeBridge test small idx at w
+      (NeLiteral emit) (PtLiteral emit)))
+  (fn test NrTest small Prop idx JwIndex at JfAddr w BiI emit PkEmit
+      s ByteStream i BiI j BiI name MdName F RwAddr g BiI n BiI A PlTable V PlStack
+      S MsState x MsWord U MsState view (NrView test small idx at w s F g n A V)
+      run (NeLiteral emit s i j name F g n S x U) run))
+(thm NeCopyOk
+  (Pi test NrTest small Prop idx JwIndex at JfAddr w BiI write PdGraph
+    (NeBridge test small idx at w
+      (NeCopy write) (PtCopy write)))
+  (fn test NrTest small Prop idx JwIndex at JfAddr w BiI write PdGraph
+      s ByteStream i BiI j BiI name MdName F RwAddr g BiI n BiI A PlTable V PlStack
+      S MsState x MsWord U MsState view (NrView test small idx at w s F g n A V)
+      run (NeCopy write s i j name F g n S x U) run))
+(thm NeExternalOk
+  (Pi test NrTest small Prop idx JwIndex at JfAddr w BiI d MsDecode m RwMemory key RwKey word RwAddr
+      table PhTable arity PeCounts sorts RwAddr levels RwAddr
+    (NeBridge test small idx at w
+      (NeExternal d m key word table arity sorts levels) (PtExternal d m key word table arity sorts levels)))
+  (fn test NrTest small Prop idx JwIndex at JfAddr w BiI d MsDecode m RwMemory key RwKey word RwAddr
+      table PhTable arity PeCounts sorts RwAddr levels RwAddr
+      s ByteStream i BiI j BiI name MdName F RwAddr g BiI n BiI A PlTable V PlStack
+      S MsState x MsWord U MsState view (NrView test small idx at w s F g n A V)
+      run (NeExternal d m key word table arity sorts levels s i j name F g n S x U) run))
+
+; The parser passes a slice of s, so the array and needle have the
+; same backing stream. One id must account for both the search result
+; and the payload selected by the successful branch.
+(def NeSmallLookup (-> JwIndex JfAddr PzLocalCall PzOuterCall NeRead)
+  (fn idx JwIndex at JfAddr local PzLocalCall outer PzOuterCall
+      s ByteStream i BiI j BiI name MdName F RwAddr g BiI n BiI S MsState x MsWord U MsState
+    (Pi p Prop (-> (Pi id BiI
+      (-> (NsSmallFind idx at F s s i j n id)
+          (NqSmallBranch at F n g id local outer S x U) p)) p))))
+(thm NeSmallLookupOk
+  (-> BiInj BiSep (Pi idx JwIndex at JfAddr local PzLocalCall outer PzOuterCall
+    (NeBridge PlSmallTest MdTrue idx at MaFour
+      (NeSmallLookup idx at local outer) (PtLookup local outer))))
+  (fn inj BiInj sep BiSep idx JwIndex at JfAddr local PzLocalCall outer PzOuterCall
+      s ByteStream i BiI j BiI name MdName F RwAddr g BiI n BiI A PlTable V PlStack
+      S MsState x MsWord U MsState view (NrView PlSmallTest MdTrue idx at MaFour s F g n A V)
+      run (NeSmallLookup idx at local outer s i j name F g n S x U)
+    (let goal (PtLookup local outer s i j name A n S x U)
+      (run goal (fn id BiI find (NsSmallFind idx at F s s i j n id)
+          branch (NqSmallBranch at F n g id local outer S x U)
+        (branch goal
+          (fn d BiI read (NsSmallLocal n g id d) call (local d S x U)
+            (NsSmallBound inj sep idx at s F g n A V s i j id name local outer S x U d
+              view find read call))
+          (fn value MsWord read (NsSmallGlobal at F n g id value) call (outer value S x U)
+            (NsSmallOuter inj sep idx at s F g n A V s i j id name local outer S x U value
+              view find read call))))))))
+
+(def NeJointLookup (-> JwIndex JfAddr PzLocalCall PzOuterCall NeRead)
+  (fn idx JwIndex at JfAddr local PzLocalCall outer PzOuterCall
+      s ByteStream i BiI j BiI name MdName F RwAddr g BiI n BiI S MsState x MsWord U MsState
+    (Pi p Prop (-> (Pi id BiI
+      (-> (NsJointFind idx at F s s i j n id)
+          (NqJointBranch at F n g id local outer S x U) p)) p))))
+(thm NeJointLookupOk
+  (-> BiInj BiSep (Pi idx JwIndex at JfAddr local PzLocalCall outer PzOuterCall
+    (NeBridge PlJointTest False idx at MaThree
+      (NeJointLookup idx at local outer) (PtLookup local outer))))
+  (fn inj BiInj sep BiSep idx JwIndex at JfAddr local PzLocalCall outer PzOuterCall
+      s ByteStream i BiI j BiI name MdName F RwAddr g BiI n BiI A PlTable V PlStack
+      S MsState x MsWord U MsState view (NrView PlJointTest False idx at MaThree s F g n A V)
+      run (NeJointLookup idx at local outer s i j name F g n S x U)
+    (let goal (PtLookup local outer s i j name A n S x U)
+      (run goal (fn id BiI find (NsJointFind idx at F s s i j n id)
+          branch (NqJointBranch at F n g id local outer S x U)
+        (branch goal
+          (fn d BiI read (NsJointLocal n g id d) call (local d S x U)
+            (NsJointBound inj sep idx at s F g n A V s i j id name local outer S x U d
+              view find read call))
+          (fn value MsWord read (NsJointGlobal at F n g id value) call (outer value S x U)
+            (NsJointOuter inj sep idx at s F g n A V s i j id name local outer S x U value
+              view find read call))))))))
+
+; Keep the source priority between external references, builtin
+; spellings, digits and fallback. Both readers consume the same slice
+; and perform their own node operation on a name hit.
+(def NeNamed (-> PkTable PkEmit NeRead NeRead NeRead)
+  (fn table PkTable emit PkEmit number NeRead lookup NeRead
+    (NeIf (PtKnown table) (NeFixed table emit) (NeIf PtDigit number lookup))))
+(thm NeNamedOk
+  (Pi test NrTest small Prop idx JwIndex at JfAddr w BiI table PkTable emit PkEmit
+      number NeRead lookup NeRead num PtRead local PzLocalCall outer PzOuterCall
+    (-> (NeBridge test small idx at w number num)
+        (NeBridge test small idx at w lookup (PtLookup local outer))
+        (NeBridge test small idx at w
+          (NeNamed table emit number lookup) (PtNamed table emit num local outer))))
+  (fn test NrTest small Prop idx JwIndex at JfAddr w BiI table PkTable emit PkEmit
+      number NeRead lookup NeRead num PtRead local PzLocalCall outer PzOuterCall
+      digits (NeBridge test small idx at w number num)
+      find (NeBridge test small idx at w lookup (PtLookup local outer))
+    (NeIfOk test small idx at w (PtKnown table)
+      (NeFixed table emit) (NeIf PtDigit number lookup)
+      (PtFixed table emit) (PtIf PtDigit num (PtLookup local outer))
+      (NeFixedOk test small idx at w table emit)
+      (NeIfOk test small idx at w PtDigit number lookup num (PtLookup local outer) digits find))))
+(def NeCompact (-> JwIndex JfAddr MsDecode RwMemory RwKey RwFlag RwAddr MsState NeRead)
+  (fn idx JwIndex at JfAddr d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr base MsState
+    (let node (PnArena d m key flag word)
+      (NeNamed PkSmallFixed (PzEmit node word PkSmallFixed) (NeLiteral (PvLiteral node word))
+        (NeSmallLookup idx at (PzBound node word) (PzReuse d base))))))
+(thm NeCompactOk
+  (-> BiInj BiSep (Pi idx JwIndex at JfAddr d MsDecode m RwMemory key RwKey
+      flag RwFlag word RwAddr base MsState
+    (NeBridge PlSmallTest MdTrue idx at MaFour
+      (NeCompact idx at d m key flag word base) (PtCompact d m key flag word base))))
+  (fn inj BiInj sep BiSep idx JwIndex at JfAddr d MsDecode m RwMemory key RwKey
+      flag RwFlag word RwAddr base MsState
+    (let node (PnArena d m key flag word) (let emit (PvLiteral node word)
+    (let local (PzBound node word) (let outer (PzReuse d base)
+      (NeNamedOk PlSmallTest MdTrue idx at MaFour PkSmallFixed (PzEmit node word PkSmallFixed)
+        (NeLiteral emit) (NeSmallLookup idx at local outer) (PtLiteral emit) local outer
+        (NeLiteralOk PlSmallTest MdTrue idx at MaFour emit)
+        (NeSmallLookupOk inj sep idx at local outer))))))))
+(def NeGraph (-> JwIndex JfAddr MsDecode RwMemory RwKey RwAddr RwAddr ByteStream PhTable PeCounts RwAddr NeRead)
+  (fn idx JwIndex at JfAddr d MsDecode m RwMemory key RwKey word RwAddr sorts RwAddr pool ByteStream
+      table PhTable arity PeCounts levels RwAddr
+    (let node (PnGraph d m key word)
+      (NeIf PtAt (NeExternal d m key word table arity sorts levels)
+        (NeNamed PkJointFixed (PzEmit node sorts PkJointFixed)
+          (NeCopy (PvPool pool node word)) (NeJointLookup idx at (PzBound node word) (PzCst node)))))))
+(thm NeGraphOk
+  (-> BiInj BiSep (Pi idx JwIndex at JfAddr d MsDecode m RwMemory key RwKey word RwAddr
+      sorts RwAddr pool ByteStream table PhTable arity PeCounts levels RwAddr
+    (NeBridge PlJointTest False idx at MaThree
+      (NeGraph idx at d m key word sorts pool table arity levels)
+      (PtGraph d m key word sorts pool table arity levels))))
+  (fn inj BiInj sep BiSep idx JwIndex at JfAddr d MsDecode m RwMemory key RwKey word RwAddr
+      sorts RwAddr pool ByteStream table PhTable arity PeCounts levels RwAddr
+    (let node (PnGraph d m key word) (let write (PvPool pool node word)
+    (let local (PzBound node word) (let outer (PzCst node)
+    (let emit (PzEmit node sorts PkJointFixed)
+    (let lookup (NeJointLookup idx at local outer)
+      (NeIfOk PlJointTest False idx at MaThree PtAt
+        (NeExternal d m key word table arity sorts levels)
+        (NeNamed PkJointFixed emit (NeCopy write) lookup)
+        (PtExternal d m key word table arity sorts levels)
+        (PtNamed PkJointFixed emit (PtCopy write) local outer)
+        (NeExternalOk PlJointTest False idx at MaThree d m key word table arity sorts levels)
+        (NeNamedOk PlJointTest False idx at MaThree PkJointFixed emit
+          (NeCopy write) lookup (PtCopy write) local outer
+          (NeCopyOk PlJointTest False idx at MaThree write)
+          (NeJointLookupOk inj sep idx at local outer)))))))))))

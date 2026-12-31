@@ -1,0 +1,275 @@
+// Keep one label per distinct unsigned record in first-request order.
+// Training records and later queries share the index. Only the caller
+// knows where training ends and which new labels consume query budget.
+
+pub struct Ledger {
+    pub rows: Vec<u64>,
+    pub labels: Vec<u64>,
+    arity: usize,
+    widths: [usize;4],
+    direct: bool,
+    // One-based row indices. Zero is empty even when the key is all zero.
+    slots: Vec<usize>,
+}
+
+// Invalid widths or a failed allocation leave an inert ledger.
+pub fn new(widths: &[usize]) -> Ledger uses alloc {
+    let mut book = Ledger { rows: vec_new(), labels: vec_new(), arity: 0,
+                            widths: [0usize;4], direct: false, slots: vec_new() };
+    if widths.len() == 0 || widths.len() > 4 { return book; }
+    let mut bits = 0usize;
+    for j in 0usize..widths.len() {
+        if !program::supported(widths[j]) { return book; }
+        bits += widths[j];
+        book.widths[j] = widths[j];
+    }
+    let size = if bits <= 16 { 1usize << (bits as u32) } else { 16usize };
+    if !vec_try_reserve(&mut book.slots,size) { return book; }
+    for i in 0usize..size { vec_push(&mut book.slots,0usize); }
+    book.direct = bits <= 16;
+    book.arity = widths.len();
+    book
+}
+
+fn valid(book: &Ledger) -> bool {
+    book.arity > 0 && book.labels.len() <= search::MAX_ROWS && book.rows.len() == book.arity*book.labels.len()
+}
+
+fn bucket(row: &[u64], mask: usize) -> usize {
+    let mut h = 0x9e3779b185ebca87u64;
+    for j in 0usize..row.len() {
+        h = (h ^ row[j]) *% 0xc2b2ae3d27d4eb4f;
+        h = h ^ (h >> 32);
+    }
+    ((h ^ (h >> 19)) & (mask as u64)) as usize
+}
+
+// Return the occupied or vacant slot, or MAX for an invalid record.
+// Wider keys always compare every field before accepting a hit.
+fn locate(book: &Ledger, row: &[u64]) -> usize {
+    let d = book.arity;
+    if !valid(&book) || row.len() != d { return usize::MAX; }
+    let mut packed = 0usize;
+    for j in 0usize..d {
+        let bits = book.widths[j];
+        if row[j] > (u64::MAX >> ((64-bits) as u32)) { return usize::MAX; }
+        if book.direct { packed = (packed << (bits as u32)) | (row[j] as usize); }
+    }
+    if book.direct { return packed; }
+    let mask = book.slots.len()-1;
+    let mut at = bucket(&row,mask);
+    while book.slots[at] != 0 {
+        let base = (book.slots[at]-1)*d;
+        let mut k = 0usize;
+        while k < d && book.rows[base+k] == row[k] { k += 1; }
+        if k == d { return at; }
+        at = (at+1) & mask;
+    }
+    at
+}
+
+pub fn find(book: &Ledger, row: &[u64]) -> usize {
+    let at = locate(&book,&row);
+    if at == usize::MAX || book.slots[at] == 0 { return book.labels.len(); }
+    book.slots[at]-1
+}
+
+fn rebuild(slots: &mut [usize], rows: &[u64], d: usize) {
+    let mask = slots.len()-1;
+    for i in 0usize..slots.len() { slots[i] = 0; }
+    for id in 0usize..rows.len()/d {
+        let mut at = bucket(&rows[id*d..id*d+d],mask);
+        while slots[at] != 0 { at = (at+1) & mask; }
+        slots[at] = id+1;
+    }
+}
+
+fn place(slots: &mut [usize], at: usize, id: usize) { slots[at] = id+1; }
+
+pub fn add(book: &mut Ledger, row: &[u64], label: u64) -> bool uses alloc {
+    let id = book.labels.len();
+    if id >= search::MAX_ROWS { return false; }
+    let mut at = locate(&book,&row);
+    if at == usize::MAX || book.slots[at] != 0 { return false; }
+    if !vec_try_reserve(&mut book.rows,row.len()) || !vec_try_reserve(&mut book.labels,1) {
+        return false;
+    }
+    // Keep at least a quarter of the hash slots free. Resizing only
+    // rebuilds the index, leaving all row IDs and labels untouched.
+    let size = book.slots.len();
+    if !book.direct && 4*(id+1) > 3*size {
+        if !vec_try_reserve(&mut book.slots,size) { return false; }
+        for i in 0usize..size { vec_push(&mut book.slots,0usize); }
+        rebuild(&mut book.slots,&book.rows,book.arity);
+        at = locate(&book,&row);
+    }
+    for j in 0usize..row.len() { vec_push(&mut book.rows,row[j]); }
+    vec_push(&mut book.labels,label);
+    place(&mut book.slots,at,id);
+    true
+}
+
+pub fn less(book: &Ledger, a: usize, b: usize) -> bool {
+    let d = book.arity;
+    for j in 0usize..d {
+        let x = book.rows[a*d+j];
+        let y = book.rows[b*d+j];
+        if x != y { return x < y; }
+    }
+    false
+}
+
+fn sift(book: &Ledger, order: &mut [usize], root: usize, end: usize) {
+    let mut i = root;
+    let id = order[i];
+    while 2*i+1 < end {
+        let mut child = 2*i+1;
+        if child+1 < end && less(&book,order[child],order[child+1]) { child += 1; }
+        if !less(&book,id,order[child]) { break; }
+        order[i] = order[child];
+        i = child;
+    }
+    order[i] = id;
+}
+
+// Return absolute row IDs for the requested suffix. A caller expecting
+// observations must check the length before using this order for a refit.
+pub fn sorted(book: &Ledger, start: usize) -> Vec<usize> uses alloc {
+    let mut order: Vec<usize> = vec_new();
+    let n = book.labels.len();
+    if !valid(&book) || start >= n || !vec_try_reserve(&mut order,n-start) { return order; }
+    // Packed fields are most significant first, so dense enumeration
+    // already has the required unsigned lexicographic order.
+    if book.direct && book.slots.len() <= 8*(n-start) {
+        for i in 0usize..book.slots.len() {
+            let stored = book.slots[i];
+            if stored > start { vec_push(&mut order,stored-1); }
+        }
+        return order;
+    }
+    for i in start..n { vec_push(&mut order,i); }
+    let mut end = order.len();
+    let mut root = end/2;
+    while root > 0 {
+        root -= 1;
+        sift(&book,&mut order,root,end);
+    }
+    while end > 1 {
+        end -= 1;
+        let last = order[end];
+        order[end] = order[0];
+        order[0] = last;
+        sift(&book,&mut order,0,end);
+    }
+    order
+}
+
+#[test]
+fn exhaustive_byte_pairs_sort_only_the_new_rows() uses alloc {
+    let widths = [8usize,8];
+    let mut book = new(&widths);
+    assert book.direct && book.slots.len() == 65536;
+    let mut row = [0u64;2];
+    for i in 0usize..65536 {
+        // Insert in reverse lexicographic order, including both endpoints.
+        row[0] = 255-((i/256) as u64);
+        row[1] = 255-((i%256) as u64);
+        assert find(&book,&row) == i;
+        assert add(&mut book,&row,u64::MAX-(i as u64));
+    }
+    let order = sorted(&book,4);
+    assert order.len() == 65532;
+    for i in 0usize..order.len() {
+        let id = order[i];
+        assert id == 65535-i;
+        row[0] = (i/256) as u64;
+        row[1] = (i%256) as u64;
+        assert find(&book,&row) == id;
+        assert book.labels[id] == u64::MAX-(id as u64);
+    }
+    assert !add(&mut book,&row,0);
+    assert book.rows.len() == 131072 && book.labels.len() == 65536;
+}
+
+#[test]
+fn slot_collisions_wrap_without_changing_any_key_or_label() uses alloc {
+    let widths = [64usize,1,8,64];
+    let mut book = new(&widths);
+    let top = u64::MAX;
+    let rows = [0u64,1,255,32, 0,1,255,5, 0,1,255,43,
+                top,1,255,top, 0,0,255,top, 0,1,254,top,
+                1u64 << 63,0,0,0, 1,0,0,0];
+    assert !book.direct && book.slots.len() == 16;
+    for i in 0usize..3 { assert bucket(&rows[4*i..4*i+4],15) == 15; }
+    for i in 0usize..8 {
+        assert find(&book,&rows[4*i..4*i+4]) == book.labels.len();
+        assert add(&mut book,&rows[4*i..4*i+4],top-(i as u64));
+    }
+    assert !add(&mut book,&rows[4..8],top-1);
+    assert !add(&mut book,&rows[4..8],42);
+    let order = sorted(&book,1);
+    let expected = [4usize,5,1,2,7,6,3];
+    assert order.len() == expected.len();
+    for i in 0usize..expected.len() { assert order[i] == expected[i]; }
+    for i in 0usize..8 {
+        assert find(&book,&rows[4*i..4*i+4]) == i;
+        assert book.labels[i] == top-(i as u64);
+    }
+    for i in 0usize..rows.len() { assert book.rows[i] == rows[i]; }
+}
+
+#[test]
+fn growing_the_index_preserves_ids_up_to_the_answer_limit() uses alloc {
+    let widths = [64usize];
+    let mut book = new(&widths);
+    let mut row = [0u64];
+    for i in 0usize..search::MAX_ROWS {
+        row[0] = u64::MAX-(i as u64);
+        assert add(&mut book,&row,i as u64);
+    }
+    row[0] = 0;
+    assert find(&book,&row) == search::MAX_ROWS && !add(&mut book,&row,42);
+    assert book.labels.len() == search::MAX_ROWS && book.rows.len() == search::MAX_ROWS;
+    for i in 0usize..search::MAX_ROWS {
+        row[0] = u64::MAX-(i as u64);
+        assert find(&book,&row) == i && book.labels[i] == i as u64;
+    }
+    let last = sorted(&book,search::MAX_ROWS-19);
+    assert last.len() == 19;
+    for i in 0usize..19 { assert last[i] == search::MAX_ROWS-1-i; }
+}
+
+fn invalid(widths: &[usize]) uses alloc {
+    let mut book = new(&widths);
+    let row = [0u64;5];
+    assert book.slots.len() == 0;
+    assert !add(&mut book,&row[0..widths.len()],0);
+    assert find(&book,&row[0..widths.len()]) == 0;
+    assert book.rows.len() == 0 && book.labels.len() == 0;
+}
+
+#[test]
+fn malformed_widths_and_rows_cannot_alias_valid_queries() uses alloc {
+    let five = [8usize;5];
+    invalid(&five[0..0]);
+    invalid(&five);
+    let bad = [0usize,7,65,usize::MAX];
+    for i in 0usize..bad.len() {
+        let widths = [1usize,8,bad[i]];
+        invalid(&widths);
+    }
+    let types = [1usize,8,1];
+    let mut book = new(&types);
+    let row = [1u64,0,0,0];
+    assert add(&mut book,&row[0..3],42);
+    assert !add(&mut book,&row[0..2],42) && !add(&mut book,&row,42);
+    let too_wide = [0u64,256,0, 0,0,2, 2,0,0];
+    for i in 0usize..3 {
+        assert find(&book,&too_wide[3*i..3*i+3]) == 1;
+        assert !add(&mut book,&too_wide[3*i..3*i+3],99);
+    }
+    assert find(&book,&row[0..3]) == 0 && book.labels.len() == 1 && book.labels[0] == 42;
+    let empty = sorted(&book,1);
+    let past = sorted(&book,usize::MAX);
+    assert empty.len() == 0 && past.len() == 0;
+}

@@ -1,0 +1,44 @@
+; One successful primitive call. The arguments are the buffers,
+; counters and handles. The state interpretation after a write is
+; a parameter. No typing, logical lookup or inference occurs here.
+(def FgP256 (-> BiI BiI) (fn n BiI (BlP64 (BlP64 (BlP64 (BlP64 n))))))
+(def FgP1024 (-> BiI BiI) (fn n BiI (FgP256 (FgP256 (FgP256 (FgP256 n))))))
+(def FgLimit BiI (FgP1024 (FgP1024 BiZ)))
+(def FgLookup (-> RwAddr JwIndex RwAddr BiI BiI Prop)
+  (fn word RwAddr idx JwIndex buf RwAddr a BiI j BiI
+    (let x (idx (buf (BiS a)))
+      (Pi p Prop (-> (-> (McWordEq (buf a) (word LuTag)) (BiNe x LuZero)
+        (LuBound x Pk11) (PdPlus j LuPrev x) p) p)))))
+(type FgPost (-> RwAddr MsState Prop))
+(def FgBranches (-> RwAddr JwIndex RwAddr RwAddr BiI FgPost MsState MsWord PnOut)
+  (fn word RwAddr idx JwIndex buf RwAddr rules RwAddr len BiI post FgPost S MsState t MsWord
+      v MsWord U MsState
+    (let a (idx t) (let pos (FsSix a)
+      (Pi P PnOut
+        (-> (-> (Not (McWordEq (buf pos) McZero)) (P (buf pos) S))
+            (Pi j BiI out RwAddr W MsState
+              (-> (McWordEq (buf pos) McZero) (FgLookup word idx buf a j)
+                  (Not (McWordEq (rules j) McZero))
+                  (McWordEq (buf (FgThird (idx (rules j)))) McZero)
+                  (FgAssign word buf out len pos (rules j)) (post out W) (P (rules j) W)))
+            (P v U)))))))
+(def FgCall (-> RwAddr JwIndex RwAddr RwAddr BiI FgPost BiI BiI BiI MsState MsWord PnOut)
+  (fn word RwAddr idx JwIndex buf RwAddr rules RwAddr len BiI post FgPost
+      depth BiI b BiI mid BiI S MsState t MsWord v MsWord U MsState
+    (And (FgBegin FgLimit depth b mid buf (idx t))
+         (FgBranches word idx buf rules len post S t v U))))
+(thm FgLocate
+  (-> BiInj BiSep (Pi A RwAddr rules RwAddr word RwAddr idx JwIndex buf RwAddr
+        a BiI x BiI i BiI j BiI
+    (-> (NwVView rules Pk11 A) (IlLookup A Pk11 Pk13 x i (A i)) (JwRange word idx Pk13)
+        (FgValues buf a (word Pk13) (word x) McZero) (FgLookup word idx buf a j)
+        (And (BiLt j Pk11) (McWordEq (rules j) (A i))))))
+  (fn inj BiInj sep BiSep A RwAddr rules RwAddr word RwAddr idx JwIndex buf RwAddr
+      a BiI x BiI i BiI j BiI src (NwVView rules Pk11 A) hit (IlLookup A Pk11 Pk13 x i (A i))
+      range (JwRange word idx Pk13) values (FgValues buf a (word Pk13) (word x) McZero)
+      raw (FgLookup word idx buf a j)
+    (let y (idx (buf (BiS a)))
+      (raw (And (BiLt j Pk11) (McWordEq (rules j) (A i)))
+        (fn tag (McWordEq (buf a) (word LuTag)) nz (BiNe y LuZero) fit (LuBound y Pk11)
+            sub (PdPlus j LuPrev y)
+          (FgIndex inj sep A rules word idx buf a x i j src hit range values sub))))))

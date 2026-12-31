@@ -1,0 +1,132 @@
+// Measurement callbacks for the fixed-width tests. The solver sees only
+// the cost of the proposed row, never a prediction or a known minimum.
+use domain::Axis;
+
+pub const DISTANCE: usize = 0;
+pub const ANYTIME: usize = 1;
+pub const DESCEND: usize = 2;
+pub const FLAT: usize = 3;
+pub const OFFSET: usize = 4;
+pub const COLLISION: usize = 5;
+pub const PRODUCT: usize = 6;
+pub const ROTATED: usize = 7;
+pub const BAD: usize = 8;
+pub const SLOPE: usize = 9;
+pub const ONE: usize = 10;
+pub const TEXTURE: usize = 11;
+pub const HIT: usize = 12;
+pub const ZERO: usize = 13;
+pub const FAIL: usize = 14;
+pub const COUPLED: usize = 15;
+pub const PROBE: usize = 16;
+
+#[derive(Copy)]
+pub struct Source {
+    pub prefix: usize,
+    pub calls: usize,
+    pub kind: usize,
+    pub error: [u8;18],
+}
+
+pub fn new(kind: usize) -> Source {
+    Source { prefix: 0, calls: 0, kind: kind, error: [0u8;18] }
+}
+
+pub struct Inputs { pub width: usize }
+pub fn guided(s: &Source) -> bool { false }
+pub fn done(s: &Source) -> bool { false }
+pub fn predict(s: &mut Source, data: &[BigInt], x: &[BigInt]) -> Option<BigInt> uses alloc {
+    None
+}
+
+fn fail(s: &mut Source, message: &[u8]) -> Option<BigInt> {
+    for i in 0usize..18 {
+        s.error[i] = if i < message.len() { message[i] } else { 0u8 };
+    }
+    None
+}
+
+fn texture(x: &[BigInt]) -> BigInt {
+    let mut cost = u128::MAX;
+    for j in 1usize..x.len() {
+        let mut bits = (x[j-1] as u128) ^ (x[j] as u128);
+        while bits != 0 {
+            bits = bits & (bits-1);
+            cost -= 1;
+        }
+    }
+    cost as BigInt
+}
+
+pub fn observe(s: &mut Source, bounds: &[Axis], data: &[BigInt],
+               x: &[BigInt], base: usize) -> Option<BigInt> uses alloc {
+    s.calls += 1;
+    assert x.len() == bounds.len() && x.len() > 0;
+    for j in 0usize..x.len() {
+        assert x[j] >= bounds[j].lo && x[j] <= bounds[j].hi;
+    }
+    let max = u128::MAX as BigInt;
+    if s.kind == PROBE {
+        if s.calls == 75 { return fail(&mut s,b"probe failed"); }
+        let mut row: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut row,x.len());
+        for i in 0usize..x.len() { vec_push(&mut row,x[i] as u128); }
+        return Some(probe_cost::contrast(true,&row) as BigInt);
+    }
+    if s.kind == DISTANCE || s.kind == ANYTIME {
+        let d = domain::abs(x[0]-data[0]);
+        if s.kind == ANYTIME && d < max { return Some(d+1); }
+        return Some(d);
+    }
+    if s.kind == DESCEND { return Some(max-x[0]); }
+    if s.kind == FLAT { return Some(max); }
+    if s.kind == PRODUCT {
+        assert x.len() == 3;
+        let a = domain::abs(x[0]-123);
+        let b = domain::abs(x[1]-(max-100));
+        let c = domain::abs(x[2]-(1BigInt << 127));
+        return Some(a/4+b/4+c/4);
+    }
+    if s.kind == ROTATED {
+        assert x.len() == 2;
+        let a = x[0]-45678;
+        let b = x[1]-x[0]/2;
+        return Some(a*a+b*b);
+    }
+    if s.kind == BAD {
+        if s.calls == 2 { return fail(&mut s,b"bad data"); }
+        return Some(42BigInt);
+    }
+    if s.kind == SLOPE {
+        assert x.len() == 3;
+        return Some(domain::abs(x[1]-((1BigInt << 124)+900000))/100);
+    }
+    if s.kind == ONE { return Some(1BigInt); }
+    if s.kind == TEXTURE { return Some(texture(&x)); }
+    if s.kind == HIT || s.kind == ZERO || s.kind == FAIL {
+        assert data.len() == x.len();
+        for j in 0usize..x.len() {
+            if x[j] != data[j] { return Some(max); }
+        }
+        if s.kind == HIT { return Some(max-1); }
+        if s.kind == ZERO { return Some(0BigInt); }
+        return fail(&mut s,b"measurement failed");
+    }
+    if s.kind == COUPLED {
+        assert x.len() == 96;
+        if x[0] != x[95] || x[16] != x[32] { return Some(4BigInt); }
+        return Some(1BigInt+domain::abs(x[0]-1)+x[16]);
+    }
+    None
+}
+
+pub fn measure(s: &mut Source, axes: &[Axis], data: &[BigInt], x: &[BigInt],
+               table: &Inputs, index: usize) -> Option<BigInt> uses alloc {
+    s.calls += 1;
+    if s.kind == OFFSET { return Some((u128::MAX as BigInt)-(index as BigInt)); }
+    if s.kind == COLLISION {
+        let costs = [999u64, 1, 222, 77];
+        return Some(costs[index] as BigInt);
+    }
+    None
+}

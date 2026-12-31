@@ -2,7 +2,7 @@
 
 From a [bootstrapped checkout](../../README.md#start-without-rust), run
 `PATH=/usr/bin:/bin sh toolchain/learn/identity/check.sh target/toolchain`.
-For a library, use the [memory or bit-tree command](../../../docs/learn.md#measure-a-record-reader)
+For a library, use a [memory, bit-tree, discovery or numeric representation fit](../../../docs/learn.md#measure-a-record-reader)
 with `--measure-core`.
 
 ## Review an existing Core image
@@ -33,6 +33,14 @@ to compare several roots with reviewed definitions.
   normalizes locations.
 * `digest` prints the SHA-256 pin for those bytes with the Core domain
   prefix. A change to a reachable type or callee can change the pin.
+* `pair CORE TEACHER TARGET [EXPECTED_TEACHER]` resolves two distinct
+  qualified names in the same module. Both executable closures must be
+  total and pure. The teacher cannot call the target, even indirectly or
+  in a branch that no sample takes. Use the original Core to obtain the
+  teacher pin, then supply that exact pin with the edited Core. On success
+  the second call writes the JSON fields `teacher_model` and `candidate_model`
+  without enclosing braces or a trailing newline. The package command
+  checks Core admission, signatures and contracts separately.
 * `vector-model` writes canonical `makoto.vector-model.v1` bytes.
   `vector-digest` prints the corresponding Core pin. Even a pure function
   has a separate vector pin because the format is part of the bytes.

@@ -1,0 +1,84 @@
+; Every physical call carries both the current vector length and
+; the active count. The drop acts on the returned count alone. The
+; vector and its length are those left by the recursive call.
+(type NvTrace (-> RwAddr BiI BiI RwAddr BiI BiI Prop))
+(def NvIdle (-> NvTrace Prop)
+  (fn R NvTrace (Pi F RwAddr len BiI n BiI (R F len n F len n))))
+(def NvSequence (-> NvTrace Prop)
+  (fn R NvTrace (Pi F RwAddr len BiI n BiI H RwAddr mid BiI k BiI G RwAddr after BiI m BiI
+    (-> (R F len n H mid k) (R H mid k G after m) (R F len n G after m)))))
+(def NvScope (-> NvPut NvTrace Prop)
+  (fn op NvPut R NvTrace
+    (Pi F RwAddr len BiI n BiI a BiI b BiI x MsWord role Prop H RwAddr mid BiI next BiI
+        G RwAddr after BiI k BiI m BiI
+      (-> (op F len n a b x role H mid next) (R H mid next G after k)
+          (PtDrop (fn i BiI i) k m) (R F len n G after m)))))
+(def NvBalanced (-> NvPut NvTrace)
+  (fn op NvPut F RwAddr len BiI n BiI G RwAddr after BiI m BiI
+    (Pi R NvTrace (-> (NvIdle R) (NvSequence R) (NvScope op R) (R F len n G after m)))))
+
+(thm NvNoop
+  (Pi op NvPut F RwAddr len BiI n BiI (NvBalanced op F len n F len n))
+  (fn op NvPut F RwAddr len BiI n BiI R NvTrace idle (NvIdle R)
+      seq (NvSequence R) scope (NvScope op R)
+    (idle F len n)))
+(thm NvThen
+  (Pi op NvPut F RwAddr len BiI n BiI H RwAddr mid BiI k BiI G RwAddr after BiI m BiI
+    (-> (NvBalanced op F len n H mid k) (NvBalanced op H mid k G after m)
+        (NvBalanced op F len n G after m)))
+  (fn op NvPut F RwAddr len BiI n BiI H RwAddr mid BiI k BiI G RwAddr after BiI m BiI
+      first (NvBalanced op F len n H mid k) second (NvBalanced op H mid k G after m)
+      R NvTrace idle (NvIdle R) seq (NvSequence R) scope (NvScope op R)
+    (seq F len n H mid k G after m (first R idle seq scope) (second R idle seq scope))))
+(thm NvUnder
+  (Pi op NvPut F RwAddr len BiI n BiI a BiI b BiI x MsWord role Prop H RwAddr mid BiI next BiI
+      G RwAddr after BiI k BiI m BiI
+    (-> (op F len n a b x role H mid next) (NvBalanced op H mid next G after k)
+        (PtDrop (fn i BiI i) k m) (NvBalanced op F len n G after m)))
+  (fn op NvPut F RwAddr len BiI n BiI a BiI b BiI x MsWord role Prop H RwAddr mid BiI next BiI
+      G RwAddr after BiI k BiI m BiI write (op F len n a b x role H mid next)
+      body (NvBalanced op H mid next G after k) drop (PtDrop (fn i BiI i) k m)
+      R NvTrace idle (NvIdle R) seq (NvSequence R) scope (NvScope op R)
+    (scope F len n a b x role H mid next G after k m write (body R idle seq scope) drop)))
+
+; The history is needed only by the induction hypothesis. Erase lengths
+; from the calls while extending the history from the incoming pair
+; to the exact pair returned by each call.
+(def NvErased (-> NpAdd JfAddr BiI RwAddr BiI RwAddr BiI BiI Prop)
+  (fn put NpAdd at JfAddr w BiI F RwAddr n BiI G RwAddr after BiI m BiI
+    (And (NbCalls put F n G m) (NyHistory at w after m))))
+(def NvInvariant (-> NpAdd JfAddr BiI NvTrace)
+  (fn put NpAdd at JfAddr w BiI F RwAddr len BiI n BiI G RwAddr after BiI m BiI
+    (-> (NyHistory at w len n) (NvErased put at w F n G after m))))
+(thm NvErase
+  (Pi op NvPut put NpAdd at JfAddr w BiI F RwAddr len BiI n BiI G RwAddr after BiI m BiI
+    (-> (NvGood op put at w) (NyHistory at w len n) (NvBalanced op F len n G after m)
+        (And (NbCalls put F n G m) (NyHistory at w after m))))
+  (fn op NvPut put NpAdd at JfAddr w BiI F RwAddr len BiI n BiI G RwAddr after BiI m BiI
+      good (NvGood op put at w) prev (NyHistory at w len n) calls (NvBalanced op F len n G after m)
+    (let erased (NvErased put at w)
+    (let inv (NvInvariant put at w)
+      (calls inv
+        (fn U RwAddr size BiI i BiI old (NyHistory at w size i)
+          (pair (NbCalls put U i U i) (NyHistory at w size i) (NbNoop put U i) old))
+        (fn U RwAddr size BiI i BiI H RwAddr mid BiI k BiI V RwAddr end BiI j BiI
+            first (inv U size i H mid k) second (inv H mid k V end j)
+            old (NyHistory at w size i)
+          (first old (erased U i V end j)
+            (fn one (NbCalls put U i H k) more (NyHistory at w mid k)
+              (second more (erased U i V end j)
+                (fn two (NbCalls put H k V j) done (NyHistory at w end j)
+                  (pair (NbCalls put U i V j) (NyHistory at w end j)
+                    (NbThen put U i H k V j one two) done))))))
+        (fn U RwAddr size BiI i BiI a BiI b BiI x MsWord role Prop H RwAddr mid BiI next BiI
+            V RwAddr end BiI k BiI j BiI write (op U size i a b x role H mid next)
+            body (inv H mid next V end k) drop (PtDrop (fn u BiI u) k j)
+            old (NyHistory at w size i)
+          (NvAdvance op put at w U size i a b x role H mid next good old write
+            (erased U i V end j) (fn push (put U i a b x role H next) more (NyHistory at w mid next)
+              (body more (erased U i V end j)
+                (fn inner (NbCalls put H next V k) returned (NyHistory at w end k)
+                  (pair (NbCalls put U i V j) (NyHistory at w end j)
+                    (NbUnder put U i a b x role H next V k j push inner drop)
+                    (NvShrink at w end k j returned drop)))))))
+        prev)))))

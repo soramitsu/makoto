@@ -34,6 +34,9 @@
 //                                    private directory out, which stage, made
 //                                    by rel_publish::nowhere, then names
 //   ready(r, target, stage)          locks the store and fixes the modes
+//   sidecar(r) -> digest             the source lock that the staged
+//                                    NAME.sources must hold, empty when the
+//                                    release ships no sources
 //   publish(r, k, p, root, target, problem, s, core)
 //                                    installs it. problem says why the
 //                                    sources of a pinned release are bad
@@ -41,7 +44,8 @@
 // Each returns false when the release ends there, after it said why. Then
 // status(r) is the exit status: 1, or 3 when a tool or this machine failed.
 // refuse(r, list, files) and failed(r, code, words) report failures of the
-// caller's own steps, and close(r) ends every release, also after a failure:
+// caller's own steps, unavailable(r, list, files) those of a tool or of this
+// machine, and close(r) ends every release, also after a failure:
 // it gives up the lock of the store.
 //
 // The inputs are those of rel_assemble and rel_profile. In addition:
@@ -126,6 +130,11 @@ fn say(r: &mut Release, component: &[u8], words: &[u8]) uses alloc { rel_log::st
 
 pub fn refuse(r: &mut Release, list: &Diagnostics, files: &Sources) uses alloc { rel_log::diagnostics(&mut r.log,&list,&files); }
 
+pub fn unavailable(r: &mut Release, list: &Diagnostics, files: &Sources) uses alloc {
+    refuse(&mut r,&list,&files);
+    r.end = 3;
+}
+
 pub fn failed(r: &mut Release, code: &[u8], words: &[u8]) uses alloc {
     let mut list = diag::diagnostics();
     diag::error(&mut list,&code,diag::generated(),&words);
@@ -141,6 +150,13 @@ fn decimal(n: usize) -> Vec<u8> uses alloc {
 
 fn same(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
 fn named(k: &Doc, p: usize) -> Vec<u8> uses alloc { text(&k,find(&k,p,b"name")) }
+// The file of the program or, for a library, of its Core.
+fn artifact_name(r: &Release, k: &Doc, p: usize) -> Vec<u8> uses alloc {
+    let name = named(&k,p);
+    if rel_package::is_library(&k,p) { return name; }
+    let target = text(&r.d,at(&r.d,r.root,b"codegen.target"));
+    rel_windows::program(&name,&target)
+}
 fn profile(r: &Release) -> Vec<u8> uses alloc { text(&r.id,find(&r.id,r.identity,b"saniwa_profile")) }
 
 pub fn building(r: &mut Release, k: &Doc, p: usize) uses alloc {
@@ -414,7 +430,7 @@ uses alloc, env, fs {
 // The rules for contracts and examples, with every goal proved.
 fn passes_specification(r: &mut Release, k: &Doc, p: usize, s: &[u8], core: &Core, g: &Doc, goals: usize, files: &Sources) -> bool uses alloc {
     let mut e = cert_value::new();
-    let examples = rel_assemble::examples(&s,&core,&g,goals,true,&mut e);
+    let examples = rel_assemble::examples(&s,&core,&g,goals,rel_package::is_02(&k,p),&mut e);
     let mut ids = cert_text::list();
     let mut n = first(&g,find(&g,goals,b"obligations"));
     while n != NONE {
@@ -564,6 +580,13 @@ fn not_staged(r: &mut Release, why: &[u8]) -> bool uses alloc {
 
 pub fn staged(r: &mut Release, out: &[u8], k: &Doc, p: usize, bytes: &[u8], b: &Bundle, stage: &mut rel_publish::Stage) -> bool uses alloc, env, fs {
     let name = named(&k,p);
+    let own = artifact_name(&r,&k,p);
+    let mut invalid: Vec<u8> = vec_new();
+    if own.len() > name.len() && !rel_windows::component(&name,&mut invalid) {
+        let words = fill(b"invalid release filename: {}",&invalid,b"",b"");
+        failed(&mut r,b"K0306",&words);
+        return false;
+    }
     // Private until the publisher gives every entry its published mode.
     let mut rc = host_calls::sys_mkdir(&out,0o700);
     if rc < 0 { let why = host::message(rc); return not_staged(&mut r,&why); }
@@ -573,7 +596,7 @@ pub fn staged(r: &mut Release, out: &[u8], k: &Doc, p: usize, bytes: &[u8], b: &
     stage.device = made.device;
     stage.inode = made.inode;
     put(&mut stage.path,&out);
-    let program = fill(b"{}/{}",&out,&name,b"");
+    let program = fill(b"{}/{}",&out,&own,b"");
     let certificate = fill(b"{}/{}.ofuda",&out,&name,b"");
     rc = if rel_package::is_library(&k,p) { host::write_new(&program,&bytes,0o666) } else { host::write_mode(&program,&bytes,0o755) };
     if rc == 0 { rc = host::write_new(&certificate,&r.text,0o666); }
@@ -592,6 +615,16 @@ pub fn ready(r: &mut Release, target: &[u8], stage: &rel_publish::Stage) -> bool
     failed(&mut r,b"K0306",&problem);
     false
 }
+
+/// The digest of the source lock that a certificate of a pinned root binds.
+/// Empty for the other kinds, which ship no sources.
+pub fn pinned(d: &Doc, root: usize) -> Vec<u8> uses alloc {
+    if cert_ofuda::mode(&d,root) != cert_ofuda::PINNED { return vec_new(); }
+    text(&d,at(&d,root,b"sources.lock"))
+}
+
+/// The same of this release. The staged NAME.sources must hold this lock.
+pub fn sidecar(r: &Release) -> Vec<u8> uses alloc { pinned(&r.d,r.root) }
 
 fn divergent(r: &mut Release, name: &[u8], refusal: &rel_publish::Refusal) uses alloc {
     let mut d = cert_value::new();
@@ -642,7 +675,8 @@ pub fn publish(r: &mut Release, k: &Doc, p: usize, control: &[u8], target: &[u8]
     }
     let artifact = text(&r.d,at(&r.d,r.root,b"artifact.digest"));
     let kind = text(&r.d,at(&r.d,r.root,b"codegen.evidence_kind"));
-    let mut line = fill(b"published release {}/{} ({})",&link,&name,&artifact);
+    let file = artifact_name(&r,&k,p);
+    let mut line = fill(b"published release {}/{} ({})",&link,&file,&artifact);
     let more = fill(b" from generation {}; stage S0, back-end evidence {}",&refusal.place,&kind,b"");
     put(&mut line,&more);
     say(&mut r,b"Kamotsu",&line);

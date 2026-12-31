@@ -1,0 +1,90 @@
+; The generated for loop reads only when i < len. On exit i >= len.
+; The invariant i <= len converts this last guard to equality, so the
+; scan used by the dispatch proof has consumed precisely len bytes.
+(type DgState (-> BiI DsState))
+(def DgStart (-> BiI DgState Prop)
+  (fn len BiI S DgState (Pi a BiI b BiI c BiI
+    (-> (BiNat len) (DsFill len a b c) (S DrStart DrInit a b c)))))
+(def DgMiss (-> ByteStream BiI DgState Prop)
+  (fn s ByteStream len BiI S DgState (Pi i BiI m BiI a BiI b BiI c BiI
+    (-> (S i m a b c) (BiLt i len) (BiNe (s i) DrByte) (S (BiS i) m a b c)))))
+(def DgHit (-> Prop ByteStream BiI DgState Prop)
+  (fn mode Prop s ByteStream len BiI S DgState
+    (Pi i BiI m BiI a BiI b BiI c BiI u BiI v BiI w BiI
+      (-> (S i m a b c) (BiLt i len) (BiEq (s i) DrByte) (DrMark mode) (BiLt m DrMax)
+          (DsWrite m (DrPosition i) a b c u v w)
+          (S (BiS i) (DrIncrement m) u v w)))))
+(def DgFinish (-> Prop BiI DgState DsState Prop)
+  (fn mode Prop len BiI S DgState R DsState
+    (Pi i BiI m BiI a BiI b BiI c BiI
+      (-> (S i m a b c) (Not (BiLt i len)) (DrCount mode m) (R m a b c)))))
+(def DgScan (-> Prop ByteStream BiI DsState)
+  (fn mode Prop s ByteStream len BiI n BiI x BiI y BiI z BiI
+    (Pi R DsState S DgState
+      (-> (DgStart len S) (DgMiss s len S) (DgHit mode s len S)
+          (DgFinish mode len S R) (R n x y z)))))
+(thm DgExact
+  (Pi mode Prop s ByteStream len BiI n BiI x BiI y BiI z BiI
+    (-> (DgScan mode s len n x y z) (DsScan mode s len n x y z)))
+  (fn mode Prop s ByteStream len BiI n BiI x BiI y BiI z BiI scan (DgScan mode s len n x y z)
+      R DsState S DgState
+      start (Pi a BiI b BiI c BiI (-> (DsFill len a b c) (S DrStart DrInit a b c)))
+      miss (Pi i BiI m BiI a BiI b BiI c BiI
+        (-> (S i m a b c) (BiNe (s i) DrByte) (S (BiS i) m a b c)))
+      hit (Pi i BiI m BiI a BiI b BiI c BiI u BiI v BiI w BiI
+        (-> (S i m a b c) (BiEq (s i) DrByte) (DrMark mode) (BiLt m DrMax)
+            (DsWrite m (DrPosition i) a b c u v w) (S (BiS i) (DrIncrement m) u v w)))
+      end (Pi m BiI a BiI b BiI c BiI (-> (S len m a b c) (DrCount mode m) (R m a b c)))
+    (let Q (fn i BiI m BiI a BiI b BiI c BiI (And (BiLe i len) (S i m a b c)))
+      (scan R Q
+        (fn a BiI b BiI c BiI nat (BiNat len) fill (DsFill len a b c)
+          (pair (BiLe DrStart len) (S DrStart DrInit a b c) nat (start a b c fill)))
+        (fn i BiI m BiI a BiI b BiI c BiI pre (Q i m a b c) more (BiLt i len) nz (BiNe (s i) DrByte)
+          (pair (BiLe (BiS i) len) (S (BiS i) m a b c) more
+            (miss i m a b c (right (BiLe i len) (S i m a b c) pre) nz)))
+        (fn i BiI m BiI a BiI b BiI c BiI u BiI v BiI w BiI pre (Q i m a b c) more (BiLt i len)
+            zero (BiEq (s i) DrByte) yes (DrMark mode) room (BiLt m DrMax)
+            put (DsWrite m (DrPosition i) a b c u v w)
+          (pair (BiLe (BiS i) len) (S (BiS i) (DrIncrement m) u v w) more
+            (hit i m a b c u v w (right (BiLe i len) (S i m a b c) pre) zero yes room put)))
+        (fn i BiI m BiI a BiI b BiI c BiI pre (Q i m a b c) out (Not (BiLt i len))
+          (pre (-> (DrCount mode m) (R m a b c)) (fn le (BiLe i len) state (S i m a b c)
+            (end m a b c (DgBound i len le out (fn j BiI (S j m a b c)) state)))))))))
+; Construct all three writes from an initially zero-filled buffer.
+(thm DgFilled
+  (Pi len BiI (DsFill len len len len))
+  (fn len BiI R DsCells F DsState initial (F BiZ BiZ BiZ BiZ)
+      step (Pi j BiI a BiI b BiI c BiI u BiI v BiI w BiI
+        (-> (F j a b c) (BiLt j DrLimit) (DsWrite j (DrFill len) a b c u v w) (F (BiS j) u v w)))
+      end (Pi j BiI a BiI b BiI c BiI (-> (F j a b c) (BiLe DrLimit j) (R a b c)))
+    (let one (step BiZ BiZ BiZ BiZ len BiZ BiZ initial
+      (BiNext Pk1 Pk2 (BiNext Pk1 Pk1 (BiSelf Pk1)))
+      (fn Q DsState a (Q BiZ len BiZ BiZ) b (Q Pk1 BiZ len BiZ) c (Q Pk2 BiZ BiZ len) a))
+    (let two (step Pk1 len BiZ BiZ len len BiZ one (BiNext Pk2 Pk2 (BiSelf Pk2))
+      (fn Q DsState a (Q BiZ len BiZ BiZ) b (Q Pk1 len len BiZ) c (Q Pk2 len BiZ len) b))
+      (end Pk3 len len len
+        (step Pk2 len len BiZ len len len two (BiSelf Pk3)
+          (fn Q DsState a (Q BiZ len len BiZ) b (Q Pk1 len len BiZ) c (Q Pk2 len len len) c))
+        (BiSelf Pk3))))))
+; These are witnesses for framing alone. Neither stream contains a proof.
+(thm DgEmpty
+  (-> BiInj BiSep (Pi s ByteStream (DgScan False s BiZ BiZ BiZ BiZ BiZ)))
+  (fn inj BiInj sep BiSep s ByteStream R DsState S DgState
+      start (DgStart BiZ S) miss (DgMiss s BiZ S) hit (DgHit False s BiZ S)
+      done (DgFinish False BiZ S R)
+    (done BiZ BiZ BiZ BiZ BiZ (start BiZ BiZ BiZ (BiSelf BiZ) (DgFilled BiZ))
+      (BiStrict inj sep BiZ (BiSelf BiZ)) (fn bad False (bad (BiEq BiZ Pk2))))))
+(thm DgTwo
+  (-> BiInj BiSep (DgScan MdTrue (fn i BiI BiZ) Pk2 Pk2 BiZ Pk1 Pk2))
+  (fn inj BiInj sep BiSep R DsState S DgState
+      start (DgStart Pk2 S) miss (DgMiss (fn i BiI BiZ) Pk2 S) hit (DgHit MdTrue (fn i BiI BiZ) Pk2 S)
+      done (DgFinish MdTrue Pk2 S R)
+    (let nat (BiNext BiZ Pk1 (BiNext BiZ BiZ (BiSelf BiZ)))
+    (let room (BiNext Pk1 Pk1 (BiSelf Pk1))
+    (let one (hit BiZ BiZ Pk2 Pk2 Pk2 BiZ Pk2 Pk2 (start Pk2 Pk2 Pk2 nat (DgFilled Pk2))
+      room (BiRefl BiZ) (fn f False f) room
+      (fn Q DsState a (Q BiZ BiZ Pk2 Pk2) b (Q Pk1 Pk2 BiZ Pk2) c (Q Pk2 Pk2 Pk2 BiZ) a))
+      (done Pk2 Pk2 BiZ Pk1 Pk2
+        (hit Pk1 Pk1 BiZ Pk2 Pk2 BiZ Pk1 Pk2 one (BiSelf Pk2) (BiRefl BiZ) (fn f False f) (BiSelf Pk2)
+          (fn Q DsState a (Q BiZ Pk1 Pk2 Pk2) b (Q Pk1 BiZ Pk1 Pk2) c (Q Pk2 BiZ Pk2 Pk1) b))
+        (BiStrict inj sep Pk2 nat) (fn on MdTrue (BiRefl Pk2))))))))

@@ -1,0 +1,169 @@
+// Modules: account_id ctr32_be
+// Compact account controllers and big-endian block counters. The account
+// wires are framed here from their layout, independently of the library.
+
+// Compact single-account header, one minimal unsigned LEB128 field, then the
+// fixed little-endian count of framed bytes including the algorithm octet.
+fn wire(algorithm: u8, key: &[u8], out: &mut [u8; 16600]) -> usize {
+    for i in 0usize..4 { out[i] = 0; }
+    let n: usize = key.len() + 1;
+    let mut size: usize = 8 + 2 * n;
+    let mut at: usize = 4;
+    while size >= 128
+        decreases size
+    {
+        out[at] = (size % 128) as u8 + 128;
+        size = size / 128;
+        at += 1;
+    }
+    out[at] = size as u8;
+    at += 1;
+    let mut rest: usize = n;
+    for i in 0usize..8 {
+        out[at + i] = (rest % 256) as u8;
+        rest = rest / 256;
+    }
+    at += 8;
+    out[at] = 1;
+    out[at + 1] = algorithm;
+    for i in 0usize..key.len() {
+        out[at + 2 + 2 * i] = 1;
+        out[at + 3 + 2 * i] = key[i];
+    }
+    return at + 2 * n;
+}
+
+fn is32(answer: Option<[u8; 32]>, some: bool, key: &[u8; 32]) -> bool {
+    match answer {
+        Some(x) => { return some && x == key; }
+        None => { return !some; }
+    }
+}
+
+fn ed() uses io {
+    let mut key: [u8; 32] = [0; 32];
+    for i in 0usize..32 { key[i] = (i * 7 + 3) as u8; }
+    let mut data: [u8; 16600] = [0; 16600];
+    let size: usize = wire(0, &key, &mut data);
+    assert size == 79;
+    data[79] = 0xa5;
+    let mut n: usize = 0;
+    for used in 0usize..83 {
+        trial::check(is32(account_id::ed25519_key(&data[0..80], used), used == 79, &key),
+            b"account_id::ed25519_key", &mut n);
+    }
+    trial::check(is32(account_id::ed25519_key(&data[0..80], usize::MAX), false, &key),
+        b"account_id::ed25519_key", &mut n);
+    trial::matched(b"account_id::ed25519_key", n);
+    n = 0;
+    let starts: [usize; 4] = [0, 1, 7, 127];
+    for k in 0usize..4 {
+        let at: usize = starts[k];
+        let end: usize = at + 79;
+        let mut input: [u8; 256] = [0x92; 256];
+        for i in 0usize..80 { input[at + i] = data[i]; }
+        trial::check(is32(account_id::ed25519_key_at(&input[0..at + 80], at, end), true, &key),
+            b"account_id::ed25519_key_at", &mut n);
+        trial::check(is32(account_id::ed25519_key_at(&input[0..at + 80], at, end - 1), false, &key),
+            b"account_id::ed25519_key_at", &mut n);
+        trial::check(is32(account_id::ed25519_key_at(&input[0..at + 80], at, end + 1), false, &key),
+            b"account_id::ed25519_key_at", &mut n);
+        trial::check(is32(account_id::ed25519_key_at(&input[0..at + 80], usize::MAX, end), false, &key),
+            b"account_id::ed25519_key_at", &mut n);
+        for b in 0usize..4 {
+            input[at + b] = input[at + b] ^ 1;
+            trial::check(is32(account_id::ed25519_key_at(&input[0..at + 80], at, end), false, &key),
+                b"account_id::ed25519_key_at", &mut n);
+            input[at + b] = input[at + b] ^ 1;
+        }
+    }
+    trial::matched(b"account_id::ed25519_key_at", n);
+}
+
+fn secp() uses io {
+    let mut n: usize = 0;
+    let prefixes: [u8; 6] = [0, 1, 2, 3, 4, 255];
+    for p in 0usize..6 {
+        let mut key: [u8; 33] = [0x87; 33];
+        key[0] = prefixes[p];
+        let mut data: [u8; 16600] = [0; 16600];
+        let size: usize = wire(1, &key, &mut data);
+        assert size == 81;
+        for used in 80usize..83 {
+            let some: bool = used == 81 && (prefixes[p] == 2 || prefixes[p] == 3);
+            let mut good: bool = false;
+            match account_id::secp256k1_key(&data[0..81], used) {
+                Some(x) => { good = some && x == key; }
+                None => { good = !some; }
+            }
+            trial::check(good, b"account_id::secp256k1_key", &mut n);
+        }
+    }
+    trial::matched(b"account_id::secp256k1_key", n);
+}
+
+fn sm2() uses io {
+    // The framed body crosses 16,384 bytes at 8,187 key bytes.
+    let sizes: [usize; 7] = [66, 67, 68, 8186, 8187, 8258, 8259];
+    let mut n: usize = 0;
+    for k in 0usize..7 {
+        let size: usize = sizes[k];
+        let mut key: [u8; 8259] = [0; 8259];
+        for i in 0..size { key[i] = ((13 * i + 7) % 256) as u8; }
+        let mut data: [u8; 16600] = [0; 16600];
+        let total: usize = wire(10, &key[0..size], &mut data);
+        for form in 0usize..4 {
+            let mut capacity: usize = size;
+            if form == 1 || form == 3 { capacity = size + 2; }
+            if form == 2 { capacity = size - 1; }
+            let mut used: usize = total;
+            if form == 3 { used = total - 1; }
+            let some: bool = size >= 67 && size <= 8258 && capacity >= size && used == total;
+            let mut out: [u8; 8261] = [0xa5; 8261];
+            let mut good: bool = false;
+            match account_id::sm2_key(&data[0..total], used, &mut out[0..capacity]) {
+                Some(count) => { good = some && count == size; }
+                None => { good = !some; }
+            }
+            for i in 0usize..8261 {
+                let mut want: u8 = 0xa5;
+                if some && i < size { want = key[i]; }
+                if out[i] != want { good = false; }
+            }
+            trial::check(good, b"account_id::sm2_key", &mut n);
+        }
+    }
+    trial::matched(b"account_id::sm2_key", n);
+}
+
+fn counters() uses io {
+    let values: [u32; 12] = [0, 1, 2, 255, 256, 65535, 65536, 0xffffff, 0x1000000, 0x80000000, 0xfffffffe, 0xffffffff];
+    let mut n: usize = 0;
+    for a in 0usize..12 {
+        let mut block: [u8; 16] = [0; 16];
+        for i in 0usize..12 { block[i] = ((i * 29 + 7) % 256) as u8; }
+        let mut rest: u64 = values[a] as u64;
+        for i in 0usize..4 {
+            block[15 - i] = (rest % 256) as u8;
+            rest = rest / 256;
+        }
+        for b in 0usize..12 {
+            let mut want: [u8; 16] = block;
+            let mut sum: u64 = (values[a] as u64 + values[b] as u64) % 4294967296;
+            for i in 0usize..4 {
+                want[15 - i] = (sum % 256) as u8;
+                sum = sum / 256;
+            }
+            let answer: [u8; 16] = ctr32_be::block_at(&block, values[b]);
+            trial::check(answer == want, b"ctr32_be::block_at", &mut n);
+        }
+    }
+    trial::matched(b"ctr32_be::block_at", n);
+}
+
+pub fn run() uses io {
+    ed();
+    secp();
+    sm2();
+    counters();
+}

@@ -15,6 +15,14 @@ case $architecture in
         checked=${MAKOTO_BIT_TREE_CHECKED:-$tools/makoto-checked}
         parts=${BIT_TREE_PARTS:-}
         command=bit_tree ;;
+    discover)
+        checked=${MAKOTO_DISCOVER_CHECKED:-$tools/makoto-checked}
+        parts=${DISCOVER_PARTS:-}
+        command=discover ;;
+    representation)
+        checked=${MAKOTO_REPRESENTATION_CHECKED:-$tools/makoto-checked}
+        parts=${REPRESENTATION_PARTS:-}
+        command=representation ;;
     *) exit 2 ;;
 esac
 usage() {
@@ -65,6 +73,17 @@ file=src/$owner.mkt
 [ ! -L "$package/Kamotsu.toml" ] && [ ! -L "$package/src" ] || fail 'expected regular package sources'
 unusual=$(find "$package/src" ! -type f ! -type d -print)
 [ -z "$unusual" ] || fail 'refusing links or special files in package sources'
+[ ! -e "$package/Kamotsu.sources.lock" ] && [ ! -L "$package/Kamotsu.sources.lock" ] ||
+    fail 'a copied library cannot preserve pinned sources'
+if [ -e "$package/Kotowari.toml" ] || [ -L "$package/Kotowari.toml" ]; then
+    [ -f "$package/Kotowari.toml" ] && [ ! -L "$package/Kotowari.toml" ] ||
+        fail 'expected a regular package policy'
+fi
+if [ -e "$package/proofs" ] || [ -L "$package/proofs" ]; then
+    [ -d "$package/proofs" ] && [ ! -L "$package/proofs" ] || fail 'expected a regular proofs directory'
+    unusual=$(find "$package/proofs" ! -type f ! -type d -print)
+    [ -z "$unusual" ] || fail 'refusing links or special files in proofs'
+fi
 
 resolver=$tools/makoto-package
 [ -x "$checked" ] && [ -x "$resolver" ] || fail 'build the self-hosted tools or set MAKOTO_TOOLS'
@@ -79,6 +98,9 @@ trap 'exit 1' HUP INT TERM
 mkdir "$tmp/source"
 cp "$package/Kamotsu.toml" "$tmp/source/"
 cp -R "$package/src" "$tmp/source/src"
+# Retain review inputs. A proof lock belongs to the previous implementation.
+[ ! -f "$package/Kotowari.toml" ] || cp "$package/Kotowari.toml" "$tmp/source/"
+[ ! -d "$package/proofs" ] || cp -R "$package/proofs" "$tmp/source/proofs"
 [ ! -e "$tmp/source/src/main.mkt" ] || fail 'expected a library without src/main.mkt'
 if [ -z "$parts" ]; then
     parts=$tmp/parts
@@ -103,7 +125,8 @@ run_panel() {
     link join "$parts/runner" < "$tmp/$2.source" > "$tmp/$2.in"
     "$checked" < "$tmp/$2.in" > "$tmp/$2.c"
     compile "$tmp/$2.c" -o "$tmp/$2"
-    "$tmp/$2" "$2" "$samples" > "$tmp/$2.report"
+    mkdir "$tmp/$2.run"
+    (cd "$tmp/$2.run" && "../$2" "$2" "$samples") </dev/null > "$tmp/$2.report"
 }
 run_panel "$tmp/source" train "$package"
 [ "$(wc -l < "$tmp/train.report")" -eq 2 ] || fail 'incomplete training report'
@@ -132,9 +155,18 @@ fi
 
 # Run the package's own tests and examples independently of the learner.
 compile -DMAKOTO_TEST -DMAKOTO_REQUIRE_ALL_EXAMPLES "$tmp/validate.package.c" -o "$tmp/tests"
-"$tmp/tests" >&2
+mkdir "$tmp/tests.run"
+(cd "$tmp/tests.run" && ../tests) </dev/null >&2
 "$resolver" locked "$stage" "$tmp/validate.lock" > "$tmp/final"
 cmp "$tmp/final" "$tmp/validate.source"
+cmp "$tmp/source/Kamotsu.toml" "$stage/Kamotsu.toml"
+for entry in Kotowari.toml proofs; do
+    if [ -e "$tmp/source/$entry" ]; then
+        diff -r "$tmp/source/$entry" "$stage/$entry" || fail "changed package input $entry"
+    else
+        [ ! -e "$stage/$entry" ] && [ ! -L "$stage/$entry" ] || fail "unexpected package input $entry"
+    fi
+done
 {
     printf '{"schema":"makoto-%s/1","item":"%s","as":"%s","selection":"static","model":' "$architecture" "$teacher" "$target"
     sed -n '1p' "$tmp/validate.report" | tr -d '\n'
@@ -152,6 +184,9 @@ available
 # interrupted publication cannot be resolved as a complete package.
 mkdir -m 700 "$out" || fail "refusing to replace $out"
 mv "$stage/src" "$stage/learn.json" "$out/"
+for entry in Kotowari.toml proofs; do
+    [ ! -e "$stage/$entry" ] || mv "$stage/$entry" "$out/"
+done
 mv "$stage/Kamotsu.toml" "$out/"
 rmdir "$stage"
 stage=''

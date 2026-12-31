@@ -1,0 +1,145 @@
+; A name followed by a term cannot be the final result word. The
+; scanner reaches the term's first byte, which is never a close.
+(thm InContinue
+  (-> BiInj BiSep (Pi s ByteStream z BiI i BiI j BiI n MdName h BiI next BiI
+    (-> (ItToken s z i j n) (ItFocus s z j h) (ImLead s h)
+        (BpNext s z BpPi i next) (BiEq next BpPi))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI i BiI j BiI n MdName h BiI next BiI
+      tok (ItToken s z i j n) at (ItFocus s z j h) lead (ImLead s h)
+      mode (BpNext s z BpPi i next)
+    (let result (BiEq next BpPi)
+      (InPeek inj sep s z i next mode result
+        (fn open (BiEq (s i) BlOpen) stop (BiEq next BiZ)
+          (ItBare (s i) (left (IyLetter (s i)) (And (BiLt i j) (ItScan s z i j n)) tok)
+            open result))
+        (fn a BiI b BiI k BiI plain (BiNe (s i) BlOpen) word (BlWord s z i a b)
+            skip (BlSkip s z b k) read (InMark s z k next)
+          (let eq (InLocate s z i j n a b k h tok at word skip)
+            (read result
+              (fn hit (And (BpHit s z k BlClose) (BiEq next BiZ))
+                (let close (right (BiLt k z) (BiEq (s k) BlClose)
+                      (left (BpHit s z k BlClose) (BiEq next BiZ) hit))
+                  (right (BlVisible (s h)) (BiNe (s h) BlClose) lead
+                    (BiSym h k eq (fn r BiI (BiEq (s r) BlClose)) close) result)))
+              (fn miss (And (BpMiss s z k BlClose) result)
+                (right (BpMiss s z k BlClose) result miss)))))))))
+(thm InNamedRead
+  (-> BiInj BiSep (Pi A PaLeaf L PaCtx w KT s ByteStream z BiI i BiI j BiI
+      k BiI n MdName h BiI
+    (-> (ItToken s z i k n) (ItFocus s z k h) (ImLead s h)
+        (-> (BpHit s z j BlClose) (ImRead A L BpPi w s z i j))
+        (InNamed A L w s z i j))))
+  (fn inj BiInj sep BiSep A PaLeaf L PaCtx w KT s ByteStream z BiI i BiI j BiI
+      k BiI n MdName h BiI tok (ItToken s z i k n) at (ItFocus s z k h) lead (ImLead s h)
+      direct (-> (BpHit s z j BlClose) (ImRead A L BpPi w s z i j))
+    (let read (fn m BiI (ImRead A L m w s z i j))
+      (pair (InBody A L w s z i j) (-> (BpHit s z j BlClose) (read BpPi))
+        (pair (ImLead s i)
+          (Pi next BiI (-> (BpHit s z j BlClose) (BpNext s z BpPi i next) (read next)))
+          (ImLetter s i (left (IyLetter (s i)) (And (BiLt i k) (ItScan s z i k n)) tok))
+          (fn next BiI close (BpHit s z j BlClose) mode (BpNext s z BpPi i next)
+            (BiSym next BpPi (InContinue inj sep s z i k n h next tok at lead mode)
+              read (direct close))))
+        direct))))
+
+; The first two spans predict the name, the domain and the cursor
+; after the domain. No information about the body's parse is needed.
+(def InPrefix (-> PaLeaf PaCtx MdName KT IrSpan)
+  (fn A PaLeaf L PaCtx n MdName x KT s ByteStream z BiI i BiI h BiI
+    (Pi d BiI r BiI k BiI a BiI b BiI m MdName u BiI v BiI t KT
+      (-> (ItFocus s z r i) (PsEntry s z d r k) (BlWord s z k a b) (BnSlice s a b m)
+          (PsSyntax s z PkKey A (BiS d) L BiZ b u t) (BlSkip s z u v)
+          (And (BiSame n m) (And (BiEq h v) (McSame x t)))))))
+(thm InDomain
+  (Pi A PaLeaf L PaCtx n MdName x KT s ByteStream z BiI i BiI f BiI g BiI e BiI h BiI
+    (-> (ItToken s z i f n) (ItFocus s z f g) (ImRead A L BiZ x s z g e)
+        (ItFocus s z e h) (InPrefix A L n x s z i h)))
+  (fn A PaLeaf L PaCtx n MdName x KT s ByteStream z BiI i BiI f BiI g BiI e BiI h BiI
+      tok (ItToken s z i f n) begin (ItFocus s z f g) read (ImRead A L BiZ x s z g e)
+      after (ItFocus s z e h) d BiI r BiI k BiI a BiI b BiI m MdName u BiI v BiI t KT
+      at (ItFocus s z r i) entry (PsEntry s z d r k) word (BlWord s z k a b)
+      name (BnSlice s a b m) child (PsSyntax s z PkKey A (BiS d) L BiZ b u t)
+      skip (BlSkip s z u v)
+    (let eq (ItEntry s z r i d k at entry)
+    (let scan (InScan s z i f n tok a b (BiSym i k eq (fn l BiI (BlWord s z l a b)) word))
+    (let match (Pi l MdName (-> (BnSlice s a b l) (BiSame n l)))
+    (let out (right (BiEq i a) (And (BiEq f b) match) scan)
+    (let start (left (BiEq f b) match out (fn l BiI (ItFocus s z l g)) begin)
+    (let result (And (BiEq h v) (McSame x t))
+      (pair (BiSame n m) result (right (BiEq f b) match out m name)
+        (read (BiS d) b u t start child result
+          (fn end (BiEq e u) same (McSame x t)
+            (pair (BiEq h v) (McSame x t)
+              (end (fn l BiI (ItFocus s z l h)) after v skip) same))))))))))))
+(thm InDirect
+  (-> BiInj BiSep (Pi A PaLeaf L PaCtx n MdName x KT y KT s ByteStream z BiI i BiI h BiI j BiI
+    (-> (InPrefix A L n x s z i h) (InBody A (PaPush L n) y s z h j)
+        (BpHit s z j BlClose) (ImRead A L BpPi (KPi x y) s z i j))))
+  (fn inj BiInj sep BiSep A PaLeaf L PaCtx n MdName x KT y KT s ByteStream z BiI i BiI h BiI j BiI
+      pre (InPrefix A L n x s z i h) tail (InBody A (PaPush L n) y s z h j)
+      close (BpHit s z j BlClose) d BiI r BiI end BiI w KT at (ItFocus s z r i)
+      parse (PsSyntax s z PkKey A d L BpPi r end w)
+    (let R (PsSyntax s z PkKey A)
+    (let goal (And (BiEq j end) (McSame (KPi x y) w))
+    (let use (Pi q BiI (-> (BpHit s z j BlClose) (BpNext s z BpPi h q)
+        (ImRead A (PaPush L n) q y s z h j)))
+    (let see (left (BlVisible (s h)) (BiNe (s h) BlClose) (left (ImLead s h) use tail))
+      (IoPi inj sep s z PkKey A d L r end w parse goal
+        (fn k BiI a BiI b BiI m MdName u BiI v BiI next BiI t KT e KT
+            entry (PsEntry s z d r k) word (BlWord s z k a b) name (BnSlice s a b m)
+            child (R (BiS d) L BiZ b u t) skip (BlSkip s z u v) valid (BiLt v z)
+            mode (BpNext s z BpPi v next) rest (R (BiS d) (PaPush L m) next v end e)
+            root (McSame (KPi t e) w)
+          (pre d r k a b m u v t at entry word name child skip goal
+            (fn match (BiSame n m) both (And (BiEq h v) (McSame x t))
+              (both goal (fn pos (BiEq h v) domain (McSame x t)
+                (let peek (BiSym h v pos (fn l BiI (BpNext s z BpPi l next)) mode)
+                (let focus (pos (fn l BiI (ItFocus s z l h)) (ItAt s z h see))
+                (let body (BiRev n m match
+                    (fn l MdName (R (BiS d) (PaPush L l) next v end e)) rest)
+                  (right (ImLead s h) use tail next close peek (BiS d) v end e focus body goal
+                    (fn stop (BiEq j end) result (McSame y e)
+                      (pair (BiEq j end) (McSame (KPi x y) w) stop
+                        (fn P (-> KT Prop) yes (P (KPi x y))
+                          (root P (result (fn l KT (P (KPi t l)))
+                            (domain (fn l KT (P (KPi l y))) yes))))))))))))))))))))))
+
+(thm InGap
+  (-> BiInj BiSep (Pi s ByteStream z BiI i BiI f BiI j BiI
+    (-> (BiNat i) (BiLt i f) (BiEq (s f) BlSpace) (BiLt (BiS f) j) (BiLe j z)
+        (ImLead s (BiS f)) (ItFocus s z f (BiS f)))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI i BiI f BiI j BiI
+      ni (BiNat i) first (BiLt i f) gap (BiEq (s f) BlSpace) last (BiLt (BiS f) j) le (BiLe j z)
+      head (ImLead s (BiS f))
+    (ItGap inj sep s z f (BiTrans BiZ i f ni (BlBefore i f first))
+      (BiTrans (BiS f) j z (BlBefore (BiS f) j last) le) gap
+      (left (BlVisible (s (BiS f))) (BiNe (s (BiS f)) BlClose) head))))
+(thm InBind
+  (-> BiInj BiSep (Pi A PaLeaf L PaCtx n MdName x KT y KT
+    (IrMap (IrPair (IrName n) (IrPair (ImTerm A L x) (InBody A (PaPush L n) y)))
+           (InNamed A L (KPi x y)))))
+  (fn inj BiInj sep BiSep A PaLeaf L PaCtx n MdName x KT y KT
+    (let body (InBody A (PaPush L n) y)
+    (let rest (IrPair (ImTerm A L x) body)
+    (fn s ByteStream z BiI i BiI j BiI ni (BiNat i) nz (BiNat z) lt (BiLt i j) le (BiLe j z)
+        all (IrPair (IrName n) rest s z i j)
+      (let goal (InNamed A L (KPi x y) s z i j)
+        (all goal
+          (fn f BiI first (BiLt i f) gap (BiEq (s f) BlSpace) last (BiLt (BiS f) j)
+              tok (ItToken s z i f n) more (rest s z (BiS f) j)
+            (more goal
+              (fn e BiI domain (BiLt (BiS f) e) space (BiEq (s e) BlSpace) bound (BiLt (BiS e) j)
+                  term (ImTerm A L x s z (BiS f) e) tail (body s z (BiS e) j)
+                (let g (BiS f)
+                (let h (BiS e)
+                (let read (ImRead A L BiZ x s z g e)
+                (let lead (ImFirst inj sep s z g e (left (ImHead s z g e) read term))
+                (let at (InGap inj sep s z i f j ni first gap last le lead)
+                (let ng (BiNext BiZ f (BiTrans BiZ i f ni (BlBefore i f first)))
+                (let use (Pi q BiI (-> (BpHit s z j BlClose) (BpNext s z BpPi h q)
+                      (ImRead A (PaPush L n) q y s z h j)))
+                (let after (InGap inj sep s z g e j ng domain space bound le (left (ImLead s h) use tail))
+                (let pre (InDomain A L n x s z i f g e h tok at
+                      (right (ImHead s z g e) read term) after)
+                  (InNamedRead inj sep A L (KPi x y) s z i j f n g tok at lead
+                    (InDirect inj sep A L n x y s z i h j pre tail)))))))))))))))))))))

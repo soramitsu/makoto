@@ -870,6 +870,20 @@ fn lend(o: &mut Lower, c: &Core, s: &[u8], f: usize, x: usize, i: usize, sliced:
     return Loan { first: first, length: length_of(&mut o, &c, y) };
 }
 
+// Whether a reference names a local that is in a register. The call gets
+// the address of a slot with its value and may leave another one there.
+// Until the call returns, nothing else can use the local.
+fn away(o: &Lower, c: &Core, x: usize, i: usize) -> bool {
+    if core::arg_mode(&c, x, i) == core::BY_VALUE { return false; }
+    let p = core::arg(&c, x, i);
+    return core::step_count(&c, p) == 0 && home(&o, core::root(&c, p)) == HELD;
+}
+
+// A slot for a value of this type.
+fn added(o: &mut Lower, c: &Core, ty: usize) -> Spot uses alloc {
+    return Spot { slot: true, base: add_slot(&mut o, extent::size(&c, ty)), at: 0, ty: ty, length: NONE, wide: false };
+}
+
 // The register of an argument by value. A value in memory is passed by
 // its address. Nothing else writes to a temporary or an immutable local.
 fn pass(o: &mut Lower, c: &Core, f: usize, a: usize) -> usize uses alloc {
@@ -879,7 +893,7 @@ fn pass(o: &mut Lower, c: &Core, f: usize, a: usize) -> usize uses alloc {
     if simple(&c, ty) { return register(&mut o, &c, f, a); }
     let x = spot(&mut o, ty, l);
     if core::operand_kind(&c, a) == core::MOVE || !core::local_mutable(&c, f, l) { return address(&mut o, x); }
-    let copied = Spot { slot: true, base: add_slot(&mut o, extent::size(&c, ty)), at: 0, ty: ty, length: NONE, wide: false };
+    let copied = added(&mut o, &c, ty);
     transfer(&mut o, &c, copied, x);
     return address(&mut o, copied);
 }
@@ -901,6 +915,7 @@ fn call(o: &mut Lower, c: &Core, s: &[u8], f: usize, x: usize) uses alloc {
             used = 1;
         }
     }
+    let mut slots: [u64; 64] = [0; 64];
     let count = core::arg_count(&c, x);
     let mut i: usize = 0;
     while i < count && o.why == 0
@@ -912,6 +927,14 @@ fn call(o: &mut Lower, c: &Core, s: &[u8], f: usize, x: usize) uses alloc {
         if used + more > ARGUMENTS { let _ = stop(&mut o, PARAMETERS); return; }
         if value {
             list[used] = pass(&mut o, &c, f, core::arg(&c, x, i)) as u64;
+            used += 1;
+        } else if away(&o, &c, x, i) {
+            let from = core::root(&c, core::arg(&c, x, i));
+            let to = added(&mut o, &c, core::local_type(&c, f, from));
+            let r = home_at(&o, from);
+            store(&mut o, to, r);
+            list[used] = address(&mut o, to) as u64;
+            slots[i] = to.base as u64;
             used += 1;
         } else {
             let loan = lend(&mut o, &c, &s, f, x, i, sliced);
@@ -935,6 +958,19 @@ fn call(o: &mut Lower, c: &Core, s: &[u8], f: usize, x: usize) uses alloc {
         i += 1;
     }
     put(&mut o, b"\n");
+    i = 0;
+    while i < count && o.why == 0
+        decreases count - i
+    {
+        if core::arg_mode(&c, x, i) == core::MUT && away(&o, &c, x, i) {
+            let back = core::root(&c, core::arg(&c, x, i));
+            let ty = core::local_type(&c, f, back);
+            let from = Spot { slot: true, base: slots[i] as usize, at: 0, ty: ty, length: NONE, wide: false };
+            let r = home_at(&o, back);
+            load_to(&mut o, r, from);
+        }
+        i += 1;
+    }
 }
 
 fn print_slice(o: &mut Lower, c: &Core, s: &[u8], f: usize, x: usize, name: &[u8]) uses alloc {

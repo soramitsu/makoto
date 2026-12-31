@@ -11,6 +11,11 @@ use std::json_value::string;
 use std::json_order::sorted_utf8;
 use std::bytes::equal;
 
+// Only report type errors after checking the saved identity and schema.
+pub const DOMAIN: usize = 1;
+pub const MEASUREMENT: usize = 2;
+pub struct Issue { pub reason: usize }
+
 pub struct Review {
     // Position in the new prior history, after repartitioning.
     pub best: Option<usize>,
@@ -95,15 +100,17 @@ fn integer(doc: &[u8], at: usize) -> Option<BigInt> uses alloc {
     decimal(&digits)
 }
 
-fn cost(doc: &[u8], row: &Index, output: &Axis) -> Option<BigInt> uses alloc {
-    let at = get(&row,b"value")?;
+fn measured(doc: &[u8], at: usize, axis: &Axis, issue: &mut Issue) -> Option<BigInt> uses alloc {
     let y = integer(&doc,at)?;
-    if !within(&output,y) { return None; }
+    if !within(&axis,y) {
+        issue.reason = MEASUREMENT;
+        return None;
+    }
     Some(y)
 }
 
 fn intervals(doc: &[u8], root: &Index, axes: &[Axis],
-             requested: &[Axis]) -> Option<Vec<Axis>> uses alloc {
+             requested: &[Axis], issue: &mut Issue) -> Option<Vec<Axis>> uses alloc {
     let d = axes.len();
     if d == 0 || (requested.len() != 0 && requested.len() != d) { return None; }
     let at = get(&root,b"domain")?;
@@ -115,7 +122,7 @@ fn intervals(doc: &[u8], root: &Index, axes: &[Axis],
     let max_pos = get(&desc,b"max")?;
     let lo = array_offsets(&doc,min_pos)?;
     let hi = array_offsets(&doc,max_pos)?;
-    if lo.len() != d || hi.len() != d { return None; }
+    if lo.len() != d || hi.len() != d { issue.reason = DOMAIN; return None; }
     let mut bounds: Vec<Axis> = vec_new();
     if !vec_try_reserve(&mut bounds,d) { return None; }
     for j in 0usize..d {
@@ -124,7 +131,9 @@ fn intervals(doc: &[u8], root: &Index, axes: &[Axis],
         let mut b = Axis { lo: 0, hi: 0, lower: lower, upper: upper };
         if lower { b.lo = integer(&doc,lo[j])?; }
         if upper { b.hi = integer(&doc,hi[j])?; }
-        if !fits(&axes[j],&b) { return None; }
+        // A narrower request cannot repair a bad saved interval. Retain
+        // this error while checking for higher-priority bad measurements.
+        if !fits(&axes[j],&b) { issue.reason = DOMAIN; }
         if requested.len() != 0 {
             b = requested[j];
             if !fits(&axes[j],&b) { return None; }
@@ -144,12 +153,14 @@ fn append(dst: &mut Vec<BigInt>, src: &[BigInt]) -> Option<()> uses alloc {
 // contents on refusal. Even excluded costs and coordinates must be typed.
 pub fn box_history(raw: &[u8], identity: &[u8], axes: &[Axis], output: &Axis,
                    requested: &[Axis], bounds: &mut Vec<Axis>,
-                   prior: &mut Vec<BigInt>, outside: &mut Vec<BigInt>) -> Option<Review> uses alloc {
+                   prior: &mut Vec<BigInt>, outside: &mut Vec<BigInt>,
+                   issue: &mut Issue) -> Option<Review> uses alloc {
+    issue.reason = 0;
     if bounds.len() != 0 || prior.len() != 0 || outside.len() != 0 { return None; }
     let doc = checked(&raw)?;
     let teacher = checked(&identity)?;
     let root = validate(&doc,&teacher,false)?;
-    let selected = intervals(&doc,&root,&axes,&requested)?;
+    let selected = intervals(&doc,&root,&axes,&requested,&mut issue)?;
     let d = axes.len();
     let mut review = empty();
     let mut inside: Vec<BigInt> = vec_new();
@@ -168,13 +179,14 @@ pub fn box_history(raw: &[u8], identity: &[u8], axes: &[Axis], output: &Axis,
             if coords.len() != d { return None; }
             let mut keep = true;
             for j in 0usize..d {
-                let coordinate = integer(&doc,coords[j])?;
+                let coordinate = measured(&doc,coords[j],&axes[j],&mut issue)?;
                 x[j] = coordinate;
-                if !within(&axes[j],x[j]) { return None; }
                 let interval = selected[j];
                 if !within(&interval,x[j]) { keep = false; }
             }
-            let y = cost(&doc,&row,&output)?;
+            let value = get(&row,b"value")?;
+            let y = measured(&doc,value,&output,&mut issue)?;
+            if issue.reason == DOMAIN { continue; }
             x[d] = y;
             if keep {
                 consider(&mut review,inside.len()/(d+1),x[d]);
@@ -182,6 +194,7 @@ pub fn box_history(raw: &[u8], identity: &[u8], axes: &[Axis], output: &Axis,
             } else { append(&mut excluded,&x)?; }
         }
     }
+    if issue.reason != 0 { return None; }
     if !vec_try_reserve(&mut bounds,d) || !vec_try_reserve(&mut outside,excluded.len()) { return None; }
     append(&mut prior,&inside)?;
     append(&mut outside,&excluded)?;
@@ -194,7 +207,9 @@ pub fn box_history(raw: &[u8], identity: &[u8], axes: &[Axis], output: &Axis,
 // entire current domain (including digest and metadata) must match.
 pub fn pool_history(raw: &[u8], identity: &[u8], axes: &[Axis], output: &Axis,
                     features: &[BigInt], width: usize,
-                    ids: &mut Vec<usize>, values: &mut Vec<BigInt>) -> Option<Review> uses alloc {
+                    ids: &mut Vec<usize>, values: &mut Vec<BigInt>,
+                    issue: &mut Issue) -> Option<Review> uses alloc {
+    issue.reason = 0;
     if ids.len() != 0 || values.len() != 0 || width == 0 || features.len()%width != 0 { return None; }
     let n = features.len()/width;
     if n == 0 { return None; }
@@ -230,11 +245,12 @@ pub fn pool_history(raw: &[u8], identity: &[u8], axes: &[Axis], output: &Axis,
             let x = array_offsets(&doc,p)?;
             if x.len() != width { return None; }
             for j in 0usize..width {
-                let v = integer(&doc,x[j])?;
-                if !within(&axes[j],v) || v != features[k*width+j] { return None; }
+                let v = measured(&doc,x[j],&axes[j],&mut issue)?;
+                if v != features[k*width+j] { return None; }
             }
         } else if input != None { return None; }
-        let y = cost(&doc,&row,&output)?;
+        let value = get(&row,b"value")?;
+        let y = measured(&doc,value,&output,&mut issue)?;
         consider(&mut review,i,y);
         vec_push(&mut order,k);
         vec_push(&mut costs,y);

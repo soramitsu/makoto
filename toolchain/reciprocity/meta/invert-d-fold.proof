@@ -1,0 +1,41 @@
+; Start with constant top and repeatedly read the three children.
+; The same finite program works on any state. A step consults only
+; syntax keys, never a previous type or head memo.
+(def DzBase MsDecode (fn s MsState x MsWord KTop))
+(def DzLift (-> MsDecode MsDecode)
+  (fn d MsDecode s MsState x MsWord (McView d s (McRow s x))))
+(def DzBuilt (-> MsDecode Prop)
+  (fn d MsDecode (Pi P (-> MsDecode Prop)
+    (-> (P DzBase) (Pi e MsDecode (-> (P e) (P (DzLift e)))) (P d)))))
+(thm DzBegin
+  (DzBuilt DzBase)
+  (fn P (-> MsDecode Prop) base (P DzBase) step (Pi e MsDecode (-> (P e) (P (DzLift e))))
+    base))
+(thm DzMore
+  (Pi d MsDecode (-> (DzBuilt d) (DzBuilt (DzLift d))))
+  (fn d MsDecode built (DzBuilt d) P (-> MsDecode Prop) base (P DzBase)
+      step (Pi e MsDecode (-> (P e) (P (DzLift e))))
+    (step d (built P base step))))
+(thm DzKeep
+  (Pi d MsDecode S MsState U MsState
+    (-> (DzBuilt d) (DzClosed S) (McPrefix S U) (DzAgree d d S U)))
+  (fn d MsDecode S MsState U MsState built (DzBuilt d) closed (DzClosed S) prefix (McPrefix S U)
+    (built (fn e MsDecode (DzAgree e e S U))
+      (fn x MsWord live (McLive S x) P (-> KT Prop) yes (P KTop) yes)
+      (fn e MsDecode agree (DzAgree e e S U) x MsWord live (McLive S x)
+        (DzViewAt e e S U x agree prefix live (closed x live))))))
+(thm DzTop
+  (Pi d MsDecode S MsState (-> (McDecode d S) (McSame (d S McZero) KTop)))
+  (fn d MsDecode S MsState
+    (left (McSame (d S McZero) KTop)
+      (Pi x MsWord (-> (McLive S x) (McSame (d S x) (McView d S (McRow S x))))))))
+; One more expansion at a previously live row is already exact.
+(thm DzOldLift
+  (Pi d MsDecode S MsState U MsState
+    (-> (DzBuilt d) (DzClosed S) (McDecode d S) (McPrefix S U)
+        (DzAgree d (DzLift d) S U)))
+  (fn d MsDecode S MsState U MsState built (DzBuilt d) closed (DzClosed S)
+      dec (McDecode d S) prefix (McPrefix S U) x MsWord live (McLive S x)
+      P (-> KT Prop) yes (P (d S x))
+    (DzViewAt d d S U x (DzKeep d S U built closed prefix) prefix live (closed x live)
+      P (McUnfold d S x dec live P yes))))

@@ -256,10 +256,16 @@ fn presented(format: i64, c: &mut rel_verify::Check) uses alloc, env, fs, io {
     let codes = cert_expect::codes(&list);
     text(&codes,b"");
     write(b"p.ofuda",&bytes);
+    that(rel_verify::policy(&mut c,b""));
     that(rel_verify::decode(&mut c,b"p.ofuda"));
 }
 
 fn errors(l: &rel_log::Log) -> Vec<u8> uses alloc { copy(&l.err) }
+
+// Not every message names each digest.
+fn numbered(s: &[u8], digest: &[u8], number: &[u8]) -> Vec<u8> uses alloc {
+    if cert_text::has(&s,&digest) { cert_expect::replaced(&s,&digest,&number) } else { copy(&s) }
+}
 
 fn selects(format: i64, expected: u32, lock: u32, editable: bool, problem: &[u8], wanted: &[u8]) uses alloc, env, fs, io {
     let mut c = rel_verify::check(false);
@@ -278,8 +284,8 @@ fn selects(format: i64, expected: u32, lock: u32, editable: bool, problem: &[u8]
     let seven = cert_sample::d(7);
     let eight = cert_sample::d(8);
     let said = errors(&c.log);
-    let one = cert_expect::replaced(&said,&seven,b"#7");
-    let two = cert_expect::replaced(&one,&eight,b"#8");
+    let one = numbered(&said,&seven,b"#7");
+    let two = numbered(&one,&eight,b"#8");
     let line = fill(b"error[K0003]: {}\n",&wanted,b"",b"");
     contains(&two,&line);
     contains(&two,b"refused at verification step 2");
@@ -302,6 +308,47 @@ fn the_certificate_decides_which_sources_are_read() uses alloc, env, fs, io {
     selects(3,0,0,false,b"bad lock",b"bad lock; the certificate binds source lock #7");
     selects(3,0,7,false,b"",b"/w/Kamotsu.sources.lock is the format 1 or 2 lock #7 of a fully pinned root, but a version 3 certificate binds the format 3 lock #7 of an editable root");
     selects(3,0,8,true,b"",b"the project selects source lock #8 (/w/Kamotsu.sources.lock), but the certificate binds #7; verify it in a checkout with that lock and its objects");
+}
+
+// One call after the certificate was read and, for some, selected.
+fn too_early(call: usize, selected: bool, step: usize) uses alloc, env, fs, io {
+    let mut c = rel_verify::check(false);
+    presented(1,&mut c);
+    let none = rel_verify::Local { file: vec_new(), digest: vec_new(), editable: false, problem: vec_new() };
+    if selected { that(rel_verify::select(&mut c,b"",&none)); }
+    let k = cert_value::new();
+    let core = rel_core::empty();
+    let files = diag::sources();
+    let mut passed = false;
+    if call == 0 { passed = rel_verify::select(&mut c,b"",&none); }
+    if call == 1 { let mut b = cert_evidence::bundle(); passed = rel_verify::evidence(&mut c,b"p.ofuda",100usize,&mut b); }
+    if call == 2 { passed = rel_verify::replayed(&mut c,&k,0usize,&k,0usize,&files); }
+    if call == 3 { let asked = rel_review::request(); passed = rel_verify::policies(&mut c,&k,0usize,b"",&asked,&k,0usize,&k,0usize,&files); }
+    if call == 4 { rel_verify::pending(&mut c); }
+    if call == 5 { passed = rel_verify::rebuilt(&mut c,&k,0usize,b"",&core,b"",&k,0usize,b"",b"p.ofuda"); }
+    that(!passed);
+    that(rel_verify::status(&c) == rel_verify::REFUSED && c.step == step);
+    let said = errors(&c.log);
+    contains(&said,b"error[K0402]: an earlier step of this verification did not pass\n");
+}
+
+#[test]
+fn no_step_can_be_left_out() uses alloc, env, fs, io {
+    too_early(0,true,2);
+    too_early(1,true,5);
+    too_early(2,true,5);
+    too_early(3,true,6);
+    too_early(4,true,7);
+    too_early(5,true,7);
+    too_early(2,false,5);
+    too_early(4,false,7);
+    too_early(5,false,7);
+    // Without a policy or a certificate there is no verdict at all.
+    let mut c = rel_verify::check(false);
+    that(!rel_verify::decode(&mut c,b"p.ofuda"));
+    that(rel_verify::status(&c) == rel_verify::NO_VERDICT);
+    rel_verify::pending(&mut c);
+    that(rel_verify::status(&c) == rel_verify::REFUSED);
 }
 
 #[test]

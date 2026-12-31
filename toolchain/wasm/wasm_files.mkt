@@ -2,11 +2,13 @@
 // and a generator never reaches this module: it only names files that the
 // recipe lists. This is the port of crates/kamotsu/src/generator/fs.rs.
 //
-// The original holds a directory open and works relative to it. The host
-// calls take paths, so a file is looked at again after it was read, and it
-// is refused if another one has taken its place.
+// `lock` opens the package directory. The functions ending in `_in` take
+// that handle and resolve every name inside an open directory, so another
+// directory at the same path cannot receive a write or supply a read. The
+// functions that take a path open it once themselves.
 use host::DIRECTORY;
 use host::REGULAR;
+use std::little_endian::load64;
 use wasm_exec::Files;
 use wasm_exec::ROW_FILE;
 use wasm_exec::add_file;
@@ -21,6 +23,9 @@ pub const MAX_FILE: usize = 33554432;
 // The mode of a file that does not exist yet.
 pub const NEW: u64 = 65536;
 
+// No errno value.
+const NOT_REGULAR: i64 = -4096;
+
 // `problem` is empty when `data` is the content.
 pub struct Content { pub data: Vec<u8>, pub problem: Vec<u8> }
 
@@ -30,66 +35,108 @@ fn refused(words: &[u8]) -> Content uses alloc {
 }
 
 fn unread(code: i64) -> Content uses alloc,env {
+    if code == NOT_REGULAR { return refused(b"expected a regular file"); }
     let problem = host::message(code);
     Content { data: vec_new(), problem: problem }
 }
 
-fn below(parent: &[u8], child: &[u8]) -> Vec<u8> uses alloc {
-    let mut out = text(&parent);
-    wasm_vec::put8(&mut out,47u8);
-    put_bytes(&mut out,&child);
-    out
-}
-
-// Zero for a directory that is not a link, or an error.
-fn check_directory(path: &[u8]) -> i64 uses fs {
-    match host::look(&path,false) {
-        Ok(f) => { if f.kind == DIRECTORY { return 0; } return -20; },
-        Err(e) => { return e; },
+// Open a package directory, which must not be a link. The path is looked
+// at after it was opened, and must then name the open directory itself.
+pub fn open(root: &[u8]) -> i64 uses fs {
+    let dir = host_calls::sys_folder(-1,&root,false);
+    if dir < 0 { return dir; }
+    let mut own = [0u8;64];
+    let mut rc = os_file_stat(dir,&mut own);
+    if rc >= 0 {
+        match host::look(&root,false) {
+            Ok(f) => {
+                rc = 0;
+                if f.device != load64(&own,40) || f.inode != load64(&own,48) { rc = -5; }
+                if f.kind != DIRECTORY { rc = -20; }
+            },
+            Err(e) => { rc = e; },
+        }
     }
+    if rc < 0 { let _shut = os_close(dir); return rc; }
+    dir
 }
 
-// Wait for the lock of a package directory: alone to publish, or together
-// with others that only read. It lasts until os_close or the end of the
-// program. A negative number is an error.
+// Open a package directory and wait for its lock: alone to publish, or
+// together with others that only read. The lock lasts until os_close or the
+// end of the program. A negative number is an error.
 pub fn lock(root: &[u8], alone: bool) -> i64 uses fs {
-    let there = check_directory(&root);
-    if there < 0 { return there; }
-    if alone { return host_calls::sys_lock(&root,true); }
-    host_calls::sys_share(&root,true)
+    let dir = open(&root);
+    if dir < 0 { return dir; }
+    let mut rc = 0i64;
+    if alone { rc = host_calls::sys_hold(dir,true); } else { rc = host_calls::sys_hold_shared(dir,true); }
+    if rc < 0 { let _shut = os_close(dir); return rc; }
+    dir
+}
+
+fn open_regular(dir: i64, file: &[u8]) -> i64 uses fs {
+    let mut was = [0u8;80];
+    let found = host_calls::sys_stat_in(dir,&file,&mut was);
+    if found < 0 { return found; }
+    if load64(&was,0) & 0o170000 != REGULAR { return NOT_REGULAR; }
+    let h = host_calls::sys_open_in(dir,&file,0,0);
+    // The call looks at what it opened, and this is how it refuses.
+    if h == -22 { return NOT_REGULAR; }
+    h
+}
+
+// The snapshots hold the length and the times of the last changes.
+fn contents(h: i64) -> Content uses alloc,env,fs {
+    let mut before = [0u8;64];
+    let mut after = [0u8;64];
+    let first = os_file_snapshot(h,&mut before);
+    if first < 0 { return unread(first); }
+    let mut data: Vec<u8> = vec_new();
+    let mut piece = [0u8;32768];
+    let mut n = 1i64;
+    while n > 0 {
+        n = os_read(h,&mut piece,0,32768);
+        if n < 0 { return unread(n); }
+        if n as usize > MAX_FILE-data.len() { return refused(b"generator file exceeds 32 MiB"); }
+        put_bytes(&mut data,&piece[0..n as usize]);
+    }
+    let last = os_file_snapshot(h,&mut after);
+    if last < 0 { return unread(last); }
+    if !std::bytes::equal(&before,&after) { return refused(b"the file changed while it was read"); }
+    Content { data: data, problem: vec_new() }
+}
+
+fn is_step(part: &[u8]) -> bool {
+    if part.len() == 0 || part[0] != 46 { return part.len() > 0; }
+    part.len() > 2 || (part.len() == 2 && part[1] != 46)
 }
 
 // Read a file of the package. The error does not name the file.
-pub fn read_at(root: &[u8], path: &[u8]) -> Content uses alloc,env,fs {
-    if path.len() == 0 { return refused(b"empty generator path"); }
-    let mut dir = text(&root);
+pub fn read_in(root: i64, path: &[u8]) -> Content uses alloc,env,fs {
+    let mut at = root;
     let mut start = 0usize;
     for i in 0usize..path.len()+1 {
         if i < path.len() && path[i] != 47 { continue; }
-        let size = i-start;
-        if size == 0 || (path[start] == 46 && (size == 1 || (size == 2 && path[start+1] == 46))) {
-            return refused(b"expected a relative generator path");
-        }
-        let there = check_directory(&dir);
-        if there < 0 { return unread(there); }
-        wasm_vec::put8(&mut dir,47u8);
-        put_bytes(&mut dir,&path[start..i]);
+        let good = is_step(&path[start..i]);
+        let mut next = 0i64;
+        if good && i < path.len() { next = host_calls::sys_folder(at,&path[start..i],false); }
+        if good && i == path.len() { next = open_regular(at,&path[start..i]); }
+        if at != root { let _shut = os_close(at); }
+        if !good { return refused(b"expected a relative generator path"); }
+        if next < 0 { return unread(next); }
+        at = next;
         start = i+1;
     }
-    let before = match host::look(&dir,false) { Ok(f) => f, Err(e) => { return unread(e); }, };
-    if before.kind != REGULAR { return refused(b"expected a regular file"); }
-    let data = match std::file_snapshot::read(&dir,MAX_FILE) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            if e == -27 { return refused(b"generator file exceeds 32 MiB"); }
-            return unread(e);
-        },
-    };
-    let after = match host::look(&dir,false) { Ok(f) => f, Err(e) => { return unread(e); }, };
-    if after.kind != REGULAR || after.device != before.device || after.inode != before.inode {
-        return refused(b"the file was replaced while it was read");
-    }
-    Content { data: data, problem: vec_new() }
+    let c = contents(at);
+    let _shut = os_close(at);
+    c
+}
+
+pub fn read_at(root: &[u8], path: &[u8]) -> Content uses alloc,env,fs {
+    let dir = open(&root);
+    if dir < 0 { return unread(dir); }
+    let c = read_in(dir,&path);
+    let _shut = os_close(dir);
+    c
 }
 
 fn unreadable(path: &[u8], problem: &[u8]) -> Vec<u8> uses alloc {
@@ -101,11 +148,11 @@ fn unreadable(path: &[u8], problem: &[u8]) -> Vec<u8> uses alloc {
 }
 
 // Add the inputs of the recipe to `into`. The result is empty or an error.
-pub fn collect_inputs(root: &[u8], r: &Recipe, into: &mut Files) -> Vec<u8> uses alloc,env,fs {
+pub fn collect_inputs_in(root: i64, r: &Recipe, into: &mut Files) -> Vec<u8> uses alloc,env,fs {
     let mut left = wasm_run::MAX_INPUT;
     for i in 0usize..file_count(&r.inputs) {
         let path = name(&r.inputs,i);
-        let c = read_at(&root,&path);
+        let c = read_in(root,&path);
         if c.problem.len() > 0 { return unreadable(&path,&c.problem); }
         if c.data.len() > left { return text(b"generator inputs exceed 32 MiB"); }
         left -= c.data.len();
@@ -114,21 +161,37 @@ pub fn collect_inputs(root: &[u8], r: &Recipe, into: &mut Files) -> Vec<u8> uses
     text(b"")
 }
 
+pub fn collect_inputs(root: &[u8], r: &Recipe, into: &mut Files) -> Vec<u8> uses alloc,env,fs {
+    let dir = open(&root);
+    if dir < 0 { return host::message(dir); }
+    let problem = collect_inputs_in(dir,&r,&mut into);
+    let _shut = os_close(dir);
+    problem
+}
+
 // Run the recipe on the files of the package.
-pub fn generate(root: &[u8], r: &Recipe, made: &mut Files) -> Vec<u8> uses alloc,env,fs {
+pub fn generate_in(root: i64, r: &Recipe, made: &mut Files) -> Vec<u8> uses alloc,env,fs {
     let mut inputs = wasm_exec::no_files();
-    let missing = collect_inputs(&root,&r,&mut inputs);
+    let missing = collect_inputs_in(root,&r,&mut inputs);
     if missing.len() > 0 { return missing; }
-    let tool = read_at(&root,&r.tool);
+    let tool = read_in(root,&r.tool);
     if tool.problem.len() > 0 { return unreadable(&r.tool,&tool.problem); }
     wasm_generator::execute(&r,&tool.data,&inputs,&mut made)
 }
 
+pub fn generate(root: &[u8], r: &Recipe, made: &mut Files) -> Vec<u8> uses alloc,env,fs {
+    let dir = open(&root);
+    if dir < 0 { return host::message(dir); }
+    let problem = generate_in(dir,&r,&mut made);
+    let _shut = os_close(dir);
+    problem
+}
+
 // Compare the outputs with the sources in the package.
-pub fn check(root: &[u8], made: &Files) -> Vec<u8> uses alloc,env,fs {
+pub fn check_in(root: i64, made: &Files) -> Vec<u8> uses alloc,env,fs {
     for i in 0usize..file_count(&made) {
         let path = name(&made,i);
-        let c = read_at(&root,&path);
+        let c = read_in(root,&path);
         if c.problem.len() > 0 { return unreadable(&path,&c.problem); }
         if !wasm_generator::is_generated(&made,i,&c.data) {
             let mut out = text(b"generated source ");
@@ -138,6 +201,14 @@ pub fn check(root: &[u8], made: &Files) -> Vec<u8> uses alloc,env,fs {
         }
     }
     text(b"")
+}
+
+pub fn check(root: &[u8], made: &Files) -> Vec<u8> uses alloc,env,fs {
+    let dir = open(&root);
+    if dir < 0 { return host::message(dir); }
+    let problem = check_in(dir,&made);
+    let _shut = os_close(dir);
+    problem
 }
 
 pub struct Published { pub changed: usize, pub problem: Vec<u8> }
@@ -152,37 +223,37 @@ fn failed(code: i64) -> Published uses alloc,env {
     Published { changed: 0, problem: problem }
 }
 
-fn stage_name(stage: &[u8], kind: &[u8], i: usize) -> Vec<u8> uses alloc {
-    let mut out = below(&stage,&kind);
-    let mut digits = [0u8;20];
-    let mut at = 20usize;
-    let mut n = i;
-    for k in 0usize..20 {
-        at -= 1;
-        digits[at] = 48+(n%10) as u8;
-        n = n/10;
-        if n == 0 { break; }
-    }
-    put_bytes(&mut out,&digits[at..20]);
+fn about(path: &[u8], problem: &[u8]) -> Published uses alloc {
+    let mut out = text(&path);
+    put_bytes(&mut out,b": ");
+    put_bytes(&mut out,&problem);
+    Published { changed: 0, problem: out }
+}
+
+fn numbered(before: &[u8], n: usize) -> Vec<u8> uses alloc {
+    let mut out = text(&before);
+    let good = std::bytes::append_decimal(&mut out,n as u64);
+    assert good;
     out
 }
 
-fn target(src: &[u8], made: &Files, i: usize) -> Vec<u8> uses alloc {
+// The name of an output inside src/.
+fn leaf(made: &Files, i: usize) -> Vec<u8> uses alloc {
     let path = name(&made,i);
-    below(&src,&path[4..path.len()])
+    text(&path[4..path.len()])
 }
 
 // Put the first `count` files back, the last one first. The result is empty
 // or names the one that could not be restored.
-fn undo(src: &[u8], stage: &[u8], made: &Files, rows: &[usize], modes: &[u64], count: usize) -> Vec<u8> uses alloc,env,fs {
+fn undo(src: i64, stage: i64, made: &Files, rows: &[usize], modes: &[u64], count: usize) -> Vec<u8> uses alloc,env,fs {
     for k in 0usize..count {
         let i = count-1-k;
-        let to = target(&src,&made,rows[i]);
+        let to = leaf(&made,rows[i]);
         let mut rc = 0i64;
-        if modes[i] == NEW { rc = os_unlink(&to,to.len()); }
+        if modes[i] == NEW { rc = host_calls::sys_unlink_in(src,&to); }
         else {
-            let from = stage_name(&stage,b"old-",i);
-            rc = host_calls::sys_rename(&from,&to,false);
+            let from = numbered(b"old-",i);
+            rc = host_calls::sys_move_in(stage,&from,src,&to);
         }
         if rc < 0 {
             let path = name(&made,rows[i]);
@@ -197,51 +268,65 @@ fn undo(src: &[u8], stage: &[u8], made: &Files, rows: &[usize], modes: &[u64], c
     text(b"")
 }
 
-fn write_stage(src: &[u8], stage: &[u8], made: &Files, rows: &[usize], modes: &[u64]) -> i64 uses alloc,fs {
+// A new file with exactly the permissions of the one that it replaces. It
+// is on the disk before it gets its final name.
+fn write_new(dir: i64, file: &[u8], data: &[u8], mode: u64) -> i64 uses fs {
+    let mut bits = 0o644u32;
+    if mode != NEW { bits = mode as u32; }
+    let h = host_calls::sys_open_in(dir,&file,1,bits);
+    if h < 0 { return h; }
+    let mut rc = 0i64;
+    if mode != NEW { rc = host_calls::sys_chmod(h,bits); }
+    let mut at = 0usize;
+    while rc >= 0 && at < data.len() {
+        rc = os_write(h,&data,at,data.len()-at);
+        if rc == 0 { rc = -5; }
+        if rc > 0 { at += rc as usize; }
+    }
+    if rc >= 0 { rc = os_sync(h); }
+    let closed = os_close(h);
+    if rc < 0 { rc } else { closed }
+}
+
+fn write_stage(src: i64, stage: i64, made: &Files, rows: &[usize], modes: &[u64]) -> i64 uses alloc,fs {
     for i in 0usize..rows.len() {
         let row = rows[i]*ROW_FILE;
         let a = made.rows[row+2];
         let b = made.rows[row+3];
-        let temp = stage_name(&stage,b"new-",i);
-        if modes[i] == NEW {
-            let rc = host::write_new(&temp,&made.data[a..b],0o644);
-            if rc < 0 { return rc; }
-            continue;
+        let temp = numbered(b"new-",i);
+        let mut rc = write_new(stage,&temp,&made.data[a..b],modes[i]);
+        if rc >= 0 && modes[i] != NEW {
+            let from = leaf(&made,rows[i]);
+            let backup = numbered(b"old-",i);
+            rc = host_calls::sys_link_in(src,&from,stage,&backup);
         }
-        let rc = host::write_mode(&temp,&made.data[a..b],modes[i] as u32);
         if rc < 0 { return rc; }
-        let from = target(&src,&made,rows[i]);
-        let backup = stage_name(&stage,b"old-",i);
-        match std::fs::hard_link(&from,&backup) { Ok(_) => {}, Err(e) => { return e; }, }
     }
     0
 }
 
-// A name directly in src/.
-fn is_plain(path: &[u8]) -> bool {
-    if path.len() < 5 || !std::bytes::equal(&path[0..4],b"src/") { return false; }
-    for k in 4usize..path.len() { if path[k] == 47 { return false; } }
-    !(path[4] == 46 && (path.len() == 5 || (path.len() == 6 && path[5] == 46)))
-}
-
-fn about(path: &[u8], problem: &[u8]) -> Published uses alloc {
-    let mut out = text(&path);
-    put_bytes(&mut out,b": ");
-    put_bytes(&mut out,&problem);
-    Published { changed: 0, problem: out }
+// Remove what write_stage made and is still there.
+fn drop_stage(src: i64, stage: i64, called: &[u8], count: usize) uses alloc,fs {
+    for i in 0usize..count {
+        let temp = numbered(b"new-",i);
+        let backup = numbered(b"old-",i);
+        let _new = host_calls::sys_unlink_in(stage,&temp);
+        let _old = host_calls::sys_unlink_in(stage,&backup);
+    }
+    let _gone = host_calls::sys_rmdir_in(src,&called);
 }
 
 // Rename the staged files into `src`, or put everything back. Then remove
-// the stage.
-pub fn replace(src: &[u8], stage: &[u8], made: &Files, rows: &[usize], modes: &[u64]) -> Published uses alloc,env,fs {
+// the stage, which has the name `called` in `src`.
+pub fn replace_in(src: i64, stage: i64, called: &[u8], made: &Files, rows: &[usize], modes: &[u64]) -> Published uses alloc,env,fs {
     for i in 0usize..rows.len() {
-        let from = stage_name(&stage,b"new-",i);
-        let to = target(&src,&made,rows[i]);
-        let rc = host_calls::sys_rename(&from,&to,false);
+        let from = numbered(b"new-",i);
+        let to = leaf(&made,rows[i]);
+        let rc = host_calls::sys_move_in(stage,&from,src,&to);
         if rc >= 0 { continue; }
-        let lost = undo(&src,&stage,&made,&rows,&modes,i);
+        let lost = undo(src,stage,&made,&rows,&modes,i);
         if lost.len() == 0 {
-            let _gone = host::remove_tree(&stage,2);
+            drop_stage(src,stage,&called,rows.len());
             return failed(rc);
         }
         // The old files are only in the stage now, so it stays.
@@ -252,29 +337,88 @@ pub fn replace(src: &[u8], stage: &[u8], made: &Files, rows: &[usize], modes: &[
         put_bytes(&mut out,b": ");
         put_bytes(&mut out,&why);
         put_bytes(&mut out,&lost);
-        put_bytes(&mut out,b"; retained ");
-        put_bytes(&mut out,&stage);
+        put_bytes(&mut out,b"; retained src/");
+        put_bytes(&mut out,&called);
         return stop(&out);
     }
-    let _gone = host::remove_tree(&stage,2);
+    drop_stage(src,stage,&called,rows.len());
     let changed = rows.len();
     Published { changed: changed, problem: vec_new() }
 }
 
-// Replace the outputs that differ, all of them or none. Every file is
-// complete before the first one is replaced. A replaced file is a new one,
-// so another name of the old file keeps the old content.
-pub fn publish(root: &[u8], made: &Files) -> Published uses alloc,env,fs {
-    let here = check_directory(&root);
-    if here < 0 { return failed(here); }
-    let src = below(&root,b"src");
-    let mut there = check_directory(&src);
-    if there == -2 {
-        let rc = host_calls::sys_mkdir(&src,0o755);
-        if rc < 0 { return failed(rc); }
-        there = check_directory(&src);
+// The same for a stage directly inside `src`.
+pub fn replace(src: &[u8], stage: &[u8], made: &Files, rows: &[usize], modes: &[u64]) -> Published uses alloc,env,fs {
+    let mut cut = stage.len();
+    while cut > 0 && stage[cut-1] != 47 { cut -= 1; }
+    if cut != src.len()+1 || !std::bytes::equal(&stage[0..cut-1],&src) { return stop(b"the stage is not in its source directory"); }
+    let into = open(&src);
+    if into < 0 { return failed(into); }
+    let from = host_calls::sys_folder(into,&stage[cut..stage.len()],false);
+    if from < 0 { let _shut = os_close(into); return failed(from); }
+    let done = replace_in(into,from,&stage[cut..stage.len()],&made,&rows,&modes);
+    let _from = os_close(from);
+    let _into = os_close(into);
+    done
+}
+
+// A name directly in src/.
+fn is_plain(path: &[u8]) -> bool {
+    if path.len() < 5 || !std::bytes::equal(&path[0..4],b"src/") { return false; }
+    for k in 4usize..path.len() { if path[k] == 47 { return false; } }
+    is_step(&path[4..path.len()])
+}
+
+// `mode` is NEW without a file, and `problem` is empty without an error.
+struct Old { mode: u64, same: bool, problem: Vec<u8> }
+
+fn earlier(mode: u64, same: bool, words: &[u8]) -> Old uses alloc {
+    let problem = text(&words);
+    Old { mode: mode, same: same, problem: problem }
+}
+
+fn compare_open(h: i64, made: &Files, i: usize) -> Old uses alloc,env,fs {
+    let mut owner = [0u8;64];
+    let mut state = [0u8;64];
+    let mut rc = os_file_stat(h,&mut owner);
+    if rc >= 0 { rc = os_file_snapshot(h,&mut state); }
+    if rc < 0 { let why = host::message(rc); return earlier(NEW,false,&why); }
+    let mode = load64(&owner,0) & 0o777;
+    let row = i*ROW_FILE;
+    let size = made.rows[row+3]-made.rows[row+2];
+    if load64(&state,24) != size as u64 { return earlier(mode,false,b""); }
+    let c = contents(h);
+    let same = c.problem.len() == 0 && wasm_generator::is_generated(&made,i,&c.data);
+    earlier(mode,same,&c.problem)
+}
+
+// Compare an output with the file that has its name now. The mode is that
+// of the file whose content was read.
+fn compare(src: i64, made: &Files, i: usize) -> Old uses alloc,env,fs {
+    let file = leaf(&made,i);
+    let h = open_regular(src,&file);
+    if h == -2 { return earlier(NEW,false,b""); }
+    if h < 0 { let c = unread(h); return earlier(NEW,false,&c.problem); }
+    let found = compare_open(h,&made,i);
+    let _shut = os_close(h);
+    found
+}
+
+// Make a new private directory in `src`, open it and add its name to `called`.
+fn make_stage(src: i64, called: &mut Vec<u8>) -> i64 uses alloc,env,fs {
+    let mut own = numbered(b".kamotsu-generate-",host_calls::sys_process_id() as usize);
+    put_bytes(&mut own,b"-");
+    for n in 0usize..1000000 {
+        let whole = numbered(&own,n);
+        let rc = host_calls::sys_mkdir_in(src,&whole,0o700);
+        if rc == -17 { continue; }
+        if rc < 0 { return rc; }
+        put_bytes(&mut called,&whole);
+        return host_calls::sys_folder(src,&whole,false);
     }
-    if there < 0 { return failed(there); }
+    -17
+}
+
+fn publish_to(src: i64, made: &Files) -> Published uses alloc,env,fs {
     let mut rows: Vec<usize> = vec_new();
     let mut modes: Vec<u64> = vec_new();
     for i in 0usize..file_count(&made) {
@@ -284,31 +428,44 @@ pub fn publish(root: &[u8], made: &Files) -> Published uses alloc,env,fs {
             put_bytes(&mut out,&path);
             return stop(&out);
         }
-        let to = target(&src,&made,i);
-        let mut mode = NEW;
-        match host::look(&to,false) {
-            Ok(f) => { mode = f.mode & 0o777; },
-            Err(e) => {
-                if e != -2 { let why = host::message(e); return about(&path,&why); }
-            },
-        }
-        if mode != NEW {
-            let c = read_at(&root,&path);
-            if c.problem.len() > 0 { return about(&path,&c.problem); }
-            if wasm_generator::is_generated(&made,i,&c.data) { continue; }
-        }
+        let now = compare(src,&made,i);
+        if now.problem.len() > 0 { return about(&path,&now.problem); }
+        if now.same { continue; }
         wasm_vec::put(&mut rows,i);
-        wasm_vec::put64(&mut modes,mode);
+        wasm_vec::put64(&mut modes,now.mode);
     }
     if rows.len() == 0 { return stop(b""); }
-    let stage = match host::work_directory(&src,b".kamotsu-generate-") {
-        Ok(p) => p,
-        Err(e) => { return failed(e); },
-    };
-    let staged = write_stage(&src,&stage,&made,&rows,&modes);
-    if staged < 0 {
-        let _gone = host::remove_tree(&stage,2);
-        return failed(staged);
+    let mut called: Vec<u8> = vec_new();
+    let stage = make_stage(src,&mut called);
+    if stage < 0 { return failed(stage); }
+    let staged = write_stage(src,stage,&made,&rows,&modes);
+    let mut done = failed(-5);
+    if staged < 0 { drop_stage(src,stage,&called,rows.len()); done = failed(staged); }
+    else { done = replace_in(src,stage,&called,&made,&rows,&modes); }
+    let _shut = os_close(stage);
+    done
+}
+
+// Replace the outputs that differ, all of them or none. Every file is
+// complete before the first one is replaced. A replaced file is a new one,
+// so another name of the old file keeps the old content.
+pub fn publish_in(root: i64, made: &Files) -> Published uses alloc,env,fs {
+    let mut src = host_calls::sys_folder(root,b"src",false);
+    if src == -2 {
+        let rc = host_calls::sys_mkdir_in(root,b"src",0o755);
+        if rc < 0 { return failed(rc); }
+        src = host_calls::sys_folder(root,b"src",false);
     }
-    replace(&src,&stage,&made,&rows,&modes)
+    if src < 0 { return failed(src); }
+    let done = publish_to(src,&made);
+    let _shut = os_close(src);
+    done
+}
+
+pub fn publish(root: &[u8], made: &Files) -> Published uses alloc,env,fs {
+    let dir = open(&root);
+    if dir < 0 { return failed(dir); }
+    let done = publish_in(dir,&made);
+    let _shut = os_close(dir);
+    done
 }

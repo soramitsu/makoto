@@ -15,6 +15,10 @@ use ob_world::name_text;
 
 pub const DIGEST: usize = 71;
 
+// A row of `closed` below: 0, or another number for an assertion of a closed
+// test, and a word that is not read here.
+pub const ROW: usize = 2;
+
 pub struct Bindings {
     // The identities of the goals. Identity i ends at ends[i].
     pub ids: Vec<u8>,
@@ -35,6 +39,22 @@ pub fn goal_of(b: &Bindings, i: usize) -> Vec<u8> uses alloc { ob_term::copy(&b.
 // `kernel` is the digest of the build that the evidence names, as 64
 // hexadecimal digits. A goal that cannot be printed gives None.
 pub fn bindings(w: &mut World, o: &Obligations, c: &Seal, kernel: &[u8]) -> Option<Bindings> uses alloc {
+    let none: Vec<u64> = vec_new();
+    bind(&mut w,&o,&c,&kernel,b"",&none)
+}
+// The same with the goals of closed tests. `core` is the digest of the program
+// with its prefix, and `closed` has a row for each obligation (np_receipts).
+pub fn closed_bindings(w: &mut World, o: &Obligations, c: &Seal, kernel: &[u8], core: &[u8], closed: &[u64]) -> Option<Bindings> uses alloc {
+    if closed.len() != ROW*(o.list.len()/OB) { return None; }
+    bind(&mut w,&o,&c,&kernel,&core,&closed)
+}
+fn one_goal(rules: u64, c: &Seal, core: &[u8], id: &[u8], text: &[u8], of_test: bool) -> Option<[u8;64]> uses alloc {
+    if !of_test { return goal_digest(rules,&c.prelude,&c.definitions,&text); }
+    let mut both: Vec<u8> = vec_new();
+    ob_closed::statement(&mut both,&core,&id,&text);
+    ob_closed::statement_digest(&c.prelude,&c.definitions,&both)
+}
+fn bind(w: &mut World, o: &Obligations, c: &Seal, kernel: &[u8], core: &[u8], closed: &[u64]) -> Option<Bindings> uses alloc {
     let mut b = Bindings { ids: vec_new(), ends: vec_new(), goals: vec_new(), base: vec_new() };
     let rules = w.rules;
     let mut record: Vec<u8> = vec_new();
@@ -43,8 +63,9 @@ pub fn bindings(w: &mut World, o: &Obligations, c: &Seal, kernel: &[u8]) -> Opti
     cat(&mut record,b"\",\"goals\":[");
     for k in 0usize..o.list.len()/OB {
         let text = goal_statement(&mut w,&o,k)?;
-        let digest = goal_digest(rules,&c.prelude,&c.definitions,&text)?;
         let id = name_text(&w,o.list[OB*k+OB_ID]);
+        let of_test = closed.len() > 0 && closed[ROW*k] != 0;
+        let digest = one_goal(rules,&c,&core,&id,&text,of_test)?;
         if k > 0 { cat(&mut record,b","); }
         cat(&mut record,b"[");
         quoted(&mut record,&id);

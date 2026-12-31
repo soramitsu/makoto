@@ -1,0 +1,42 @@
+; Keep the telescope's synthesis call conditional on the decoded
+; states, the reachability of the input, and its emitted depth.
+(def FxTest (-> KSig MsState MsWord MsWord MsState Prop)
+  (fn D KSig T MsState a MsWord b MsWord r MsState
+    (Pi d MsDecode
+      (-> (DzBuilt d) (McDecode d T) (McDecode d r) (MmReach D KNil d T)
+          (BiEq LtSynth BiZ) (MmInfer D KNil d a T b r)))))
+(thm FxResult
+  (Pi D KSig d MsDecode T MsState a MsWord b MsWord r MsState
+    (-> (MmReach D KNil d T) (MmInfer D KNil d a T b r)
+        (And (McLive r b) (MmReach D KNil d r))))
+  (fn D KSig d MsDecode T MsState a MsWord b MsWord r MsState
+      start (MmReach D KNil d T) infer (MmInfer D KNil d a T b r)
+    (infer (And (McLive r b) (MmReach D KNil d r))
+      (fn src (McLive T a) path (MmPath D KNil d T r) dst (McLive r b)
+          typed (MxOpen (MmBasis D) KNil d r McI a b)
+        (pair (McLive r b) (MmReach D KNil d r) dst
+          (MmAfter D KNil d T r start path))))))
+(thm FxInferred
+  (Pi D KSig d MsDecode T MsState a MsWord b MsWord r MsState
+    (-> (FxTest D T a b r) (DzBuilt d) (McDecode d r) (McDecode d T)
+        (MmReach D KNil d T) (MmReach D KNil d r)))
+  (fn D KSig d MsDecode T MsState a MsWord b MsWord r MsState
+      test (FxTest D T a b r) built (DzBuilt d) after (McDecode d r)
+      before (McDecode d T) start (MmReach D KNil d T)
+    (right (McLive r b) (MmReach D KNil d r)
+      (FxResult D d T a b r start (test d built before after start (BiRefl BiZ))))))
+; Obtain a decoder for the final chain. Its restriction over the load
+; lets the synthesis call run with the same decoder at both ends.
+(thm FxLive
+  (Pi m RwMemory key RwKey flag RwFlag D KSig T MsState a MsWord b MsWord r MsState
+    (-> (FxTest D T a b r) (FxReach D T) (DzChain r) (FxBack m key flag T r)
+        (McLive r b)))
+  (fn m RwMemory key RwKey flag RwFlag D KSig T MsState a MsWord b MsWord r MsState
+      test (FxTest D T a b r) reach (FxReach D T) chain (DzChain r)
+      back (FxBack m key flag T r)
+    (DzComplete r chain (McLive r b)
+      (fn d MsDecode built (DzBuilt d) after (McDecode d r) history (PnReach d r)
+        (let before (left (McDecode d T) (IaLoad d m key flag T r) (back d built after))
+        (let start (reach d built before)
+          (left (McLive r b) (MmReach D KNil d r)
+            (FxResult D d T a b r start (test d built before after start (BiRefl BiZ))))))))))

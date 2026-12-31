@@ -13,8 +13,9 @@
 //                                     directories and files with one name, and
 //                                     sets the published modes: 0755 for
 //                                     directories and programs, else 0644
-//   install(s, hex, r) -> bool        hex is the digest of the Ofuda. Moves the stage into the store or, when
-//                                     the generation exists, compares it and
+//   install(s, hex, r) -> bool        hex is the digest of the Ofuda. Moves
+//                                     the stage into the store or, when the
+//                                     generation exists, compares it and
 //                                     discards the stage, then switches the
 //                                     link and prunes. r.place is the
 //                                     generation, or r says why not
@@ -318,6 +319,19 @@ fn read_stage(root: &[u8], t: &mut Tree, problem: &mut Vec<u8>) -> bool uses all
     false
 }
 
+/// Read what the stage holds now.
+pub fn survey(s: &mut Session, problem: &mut Vec<u8>) -> bool uses alloc, env, fs {
+    let root = cert_text::copy(&s.stage);
+    read_stage(&root,&mut s.entries,&mut problem)
+}
+
+/// Give the entries that were surveyed their published modes. An entry whose
+/// place was taken since then is left alone and refused.
+pub fn settle(s: &Session, problem: &mut Vec<u8>) -> bool uses alloc, env, fs {
+    let whole = match host::canonical(&s.stage) { Ok(p) => p, Err(e) => { system(&mut problem,b"cannot locate {}: {}",&s.stage,e); return false; }, };
+    set_modes(&s.stage,&whole,&s.entries,&mut problem)
+}
+
 fn prepare(s: &mut Session, from: &Stage, problem: &mut Vec<u8>) -> bool uses alloc, env, fs {
     let store = cert_text::copy(&s.store);
     let made = host::create_directories(&store);
@@ -343,7 +357,7 @@ fn prepare(s: &mut Session, from: &Stage, problem: &mut Vec<u8>) -> bool uses al
     }
     if !set_modes(&root,&whole,&before,&mut problem) { return false; }
     // What is published is what is read now.
-    if !read_stage(&root,&mut s.entries,&mut problem) { return false; }
+    if !survey(&mut s,&mut problem) { return false; }
     final_tree(&s.entries,&root,&from,&mut problem)
 }
 
@@ -471,7 +485,8 @@ fn compare(s: &Session, dest: &[u8], r: &mut Refusal) -> bool uses alloc, env, f
     true
 }
 
-fn is_generation(name: &[u8]) -> bool {
+/// Whether the store may remove an entry with this name.
+pub fn is_generation(name: &[u8]) -> bool {
     if name.len() == 64 {
         for i in 0usize..64 { if !cert_text::is_digit(name[i]) && (name[i] < 97 || name[i] > 102) { return false; } }
         return true;

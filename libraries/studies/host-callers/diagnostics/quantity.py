@@ -13,7 +13,7 @@ from report import inventory
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
-    parser.add_argument("--driver", type=Path, help="previously built quantity.rs")
+    parser.add_argument("--driver", type=Path, help="program built by driver.sh with quantity.mkt")
     args = parser.parse_args()
     source = args.export.resolve()
     name, _, tree = inventory(source)

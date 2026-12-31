@@ -177,6 +177,45 @@ fn read(code: &[usize], i: usize) -> Step {
     Step { op: code[at], width: code[at+1], a: code[at+2], b: code[at+3], c: code[at+4] }
 }
 
+// Adaptive probes need one prediction before they can choose the next
+// input. Decode a short saved program without allocating on every reply.
+pub fn prediction(words: &[usize], row: &[u64]) -> Option<u128> uses alloc {
+    if words.len() == 0 || words.len()%5 != 0 { return None; }
+    let count = words.len()/5;
+    if count <= 16 {
+        let first = read(&words,0);
+        let mut local = [first;16];
+        for i in 1usize..count { local[i] = read(&words,i); }
+        return Some(program::small(&local[0..count],&row));
+    }
+    let mut code: Vec<Step> = vec_new();
+    if !restore(&words,&mut code) { return None; }
+    Some(program::predict(&code,&row))
+}
+
+// Retain a compact program across teacher calls in the same five-word
+// representation as a bank entry. Only complete programs cross this boundary.
+pub fn save(code: &[Step], words: &mut Vec<usize>) -> bool uses alloc {
+    if words.len() != 0 || !program::valid(&code) || code.len() > usize::MAX/5
+        || !vec_try_reserve(&mut words,5*code.len()) { return false; }
+    for i in 0usize..code.len() {
+        let s = code[i];
+        vec_push(&mut words,s.op);
+        vec_push(&mut words,s.width);
+        vec_push(&mut words,s.a);
+        vec_push(&mut words,s.b);
+        vec_push(&mut words,s.c);
+    }
+    true
+}
+
+pub fn restore(words: &[usize], code: &mut Vec<Step>) -> bool uses alloc {
+    if code.len() != 0 || words.len() == 0 || words.len()%5 != 0
+        || !vec_try_reserve(&mut code,words.len()/5) { return false; }
+    for i in 0usize..words.len()/5 { vec_push(&mut code,read(&words,i)); }
+    true
+}
+
 // The successful root was inserted last. Its operands are earlier
 // representatives. Use the discarded hash index as the live-ID map.
 fn compact(code: &[usize], ids: &mut [usize], out: &mut Vec<Step>) -> bool uses alloc {

@@ -1,0 +1,141 @@
+// The size and the alignment of element types in the production interpreter.
+//   layouts CORE ELEMENTS   ELEMENTS is a JSON array of types of the program,
+//                           the output the array of their [size,alignment]
+// For any complete T, the size of struct { u8 tag; T value; } less the size
+// of T is the alignment of T under the assumed aggregate ABI. Both sizes are
+// those of an array element, so no private entry of the layout cache is read.
+// Each element has two structs behind the declared types of the program: the
+// wrapper, then one whose only field has the wrapper as its type. All stand
+// in the program before the first size is asked for, and a type must have
+// the same size with a new cache.
+use image::Image;
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::ends_with;
+use std::file_args::path_argument;
+
+fn text(path: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
+    match std::file_snapshot::read(&path, 268435456) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+// The program of canonical Core.
+fn decoded(input: &[u8]) -> Option<Image> uses alloc {
+    let s = image::schema()?;
+    let ty = wire::named(&s, b"Program")?;
+    let p = image::decode(&s, ty, &input)?;
+    let again = image::encode(&s, ty, &p, p.root)?;
+    if !equal(&again, &input) { return None; }
+    Some(p)
+}
+
+fn admitted(p: &Image) -> bool uses alloc, io {
+    let mut message: Vec<u8> = vec_new();
+    let good = int_admit::admitted(&p, &mut message);
+    if !good { eprint_bytes(&message); }
+    good
+}
+
+fn put(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    let done = append(&mut out, &data);
+    assert done;
+}
+fn digits(out: &mut Vec<u8>, n: u64) uses alloc {
+    let done = append_decimal(&mut out, n);
+    assert done;
+}
+
+fn named(out: &mut Vec<u8>, kind: &[u8], id: usize, span: &[u8]) uses alloc {
+    put(&mut out, b"],\"name\":{\"module\":\"layout_audit\",\"name\":\"");
+    put(&mut out, &kind);
+    digits(&mut out, id as u64);
+    put(&mut out, b"\"},\"span\":");
+    put(&mut out, &span);
+    put(&mut out, b"}}");
+}
+
+// The program with the two structs of every element. `types` is the last
+// member of canonical Core.
+fn extended(core: &[u8], elements: &[u8], first: usize, count: usize) -> Option<Vec<u8>> uses alloc {
+    if !ends_with(&core, b"]}") { return None; }
+    let at = find(&core, b"\"span\":", find(&core, b"\"fns\":[", 0));
+    if at >= core.len() { return None; }
+    let span = copy(&core[at + 7..std::json::end(&core, at + 7)])?;
+    let mut out = copy(&core[0..core.len() - 2])?;
+    let mut start = 1usize;
+    for i in 0usize..count {
+        let stop = std::json::end(&elements, start);
+        if stop <= start || stop >= elements.len() { return None; }
+        put(&mut out, b",{\"Struct\":{\"copy\":false,\"fields\":[{\"name\":\"tag\",\"ty\":{\"Int\":\"U8\"}},{\"name\":\"value\",\"ty\":");
+        put(&mut out, &elements[start..stop]);
+        put(&mut out, b"}");
+        named(&mut out, b"Wrap", first + 2 * i, &span);
+        put(&mut out, b",{\"Struct\":{\"copy\":false,\"fields\":[{\"name\":\"wrapped\",\"ty\":{\"Struct\":");
+        digits(&mut out, (first + 2 * i) as u64);
+        put(&mut out, b"}}");
+        named(&mut out, b"Site", first + 2 * i + 1, &span);
+        start = stop + 1;
+    }
+    put(&mut out, b"]}");
+    Some(out)
+}
+
+fn field_of(p: &Image, id: usize, i: usize) -> u64 {
+    int_types::field_type(&p, int_types::struct_fields(&p, id as u64), i)
+}
+
+// The size with the shared cache, which must be that with a new one.
+fn size(p: &Image, shared: &mut int_types::Layouts, ty: u64) -> Option<u64> uses alloc {
+    let mut own = int_types::layouts(&p);
+    let alone = int_builtin::stride(&p, &mut own, ty);
+    let n = int_builtin::stride(&p, &mut shared, ty);
+    if n == 0 || n != alone { return None; }
+    Some(n)
+}
+
+fn observe(p: &Image, first: usize, count: usize) -> Option<Vec<u8>> uses alloc {
+    let mut m = int_types::layouts(&p);
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, b"[");
+    for i in 0usize..count {
+        let element = size(&p, &mut m, field_of(&p, first + 2 * i, 1))?;
+        let whole = size(&p, &mut m, field_of(&p, first + 2 * i + 1, 0))?;
+        if whole <= element { return None; }
+        if i > 0 { put(&mut out, b","); }
+        put(&mut out, b"[");
+        digits(&mut out, element);
+        put(&mut out, b",");
+        digits(&mut out, whole - element);
+        put(&mut out, b"]");
+    }
+    put(&mut out, b"]\n");
+    Some(out)
+}
+
+fn run() -> Option<()> uses alloc, env, fs, io {
+    let path = path_argument(1)?;
+    let list = path_argument(2)?;
+    let core = text(&path)?;
+    let spaced = text(&list)?;
+    let elements = std::json_text::compact(&spaced)?;
+    let count = std::json::count(&elements, 0)?;
+    if count == 0 || elements[0] != 91 { return None; }
+    let p = decoded(&core)?;
+    if !admitted(&p) { return None; }
+    let first = image::len(&p, image::get(&p, p.root, core_ids::PROGRAM_TYPES));
+    let more = extended(&core, &elements, first, count)?;
+    let q = decoded(&more)?;
+    if !admitted(&q) { return None; }
+    let out = observe(&q, first, count)?;
+    print_bytes(&out);
+    Some(())
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"layouts: no observation of the element types\n"); 1 },
+    }
+}

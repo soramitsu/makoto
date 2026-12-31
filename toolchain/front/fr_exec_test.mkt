@@ -1,0 +1,128 @@
+// Properties of lowered bodies that a digest in cases_exec.txt does not show:
+// where values are released, which loop is unrolled, one constant for equal
+// literals, and what always_ok proves. The outlines are read off the Core
+// that the Rust front end (revision 48cecfbf) printed for the same source,
+// and always_ok answers as it accepted or refused the attribute.
+use fr_core::at;
+use fr_core::content;
+use fr_core::item;
+use fr_core::size;
+use fr_core::variant;
+use fr_state::Env;
+use fr_state::put;
+
+fn passed(r: Option<bool>) -> bool { match r { Some(ok) => ok, None => false, } }
+
+// The checked program of one source file, in profile 0.2.
+fn checked(source: &[u8]) -> Option<Env> uses alloc, fs {
+    let contracts = match std::file_snapshot::read(b"std/intrinsics.spec.mkt", 1048576) { Ok(data) => data, Err(_) => { return None; }, };
+    let mut e = fr_state::env(true)?;
+    let mut input = diag::sources();
+    let f = diag::add_source(&mut input, b"src/main.mkt", &source);
+    let names = fr_load::Names { linked: vec_new(), std: vec_new(), legacy: vec_new() };
+    if !fr_load::load(&mut e, &input, &names) { return None; }
+    if !fr_program::check(&mut e, b"a", &contracts) { return None; }
+    Some(e)
+}
+fn number_of(e: &Env, called: &[u8]) -> usize {
+    let fns = at(&e, e.img.root, core_ids::PROGRAM_FNS);
+    let mut i = 0usize;
+    while i < size(&e, fns) {
+        let f = item(&e, fns, i);
+        if image::is_text(&e.img, at(&e, at(&e, f, core_ids::FUNC_NAME), core_ids::QNAME_NAME), &called) { return i; }
+        i += 1;
+    }
+    i
+}
+
+fn put_number(out: &mut Vec<u8>, n: u64) uses alloc {
+    if n > 9 { put_number(&mut out, n / 10); }
+    let digit = [(48 + n % 10) as u8];
+    put(&mut out, &digit);
+}
+fn put_mark(out: &mut Vec<u8>, letter: &[u8], n: u64) uses alloc { put(&mut out, &letter); put_number(&mut out, n); put(&mut out, b" "); }
+// A block as marks: L and C give the local that a Let or a Call sets, A and D
+// the one that is assigned or released, k a constant that is lent, B the
+// loops that are left, R a return. `#` stands before a loop to unroll.
+fn outline(e: &Env, block: u64, out: &mut Vec<u8>) uses alloc {
+    let mut i = 0usize;
+    while i < size(&e, block) {
+        let k = variant(&e, at(&e, item(&e, block, i), core_ids::STMT_KIND));
+        let x = content(&e, at(&e, item(&e, block, i), core_ids::STMT_KIND));
+        i += 1;
+        if k == core_ids::STMTKIND_LET { put_mark(&mut out, b"L", at(&e, x, core_ids::STMTLET_DST)); }
+        else if k == core_ids::STMTKIND_CALL {
+            let dst = at(&e, x, core_ids::STMTCALL_DST);
+            if dst == 0 { put(&mut out, b"C "); } else { put_mark(&mut out, b"C", dst - 1); }
+            let args = at(&e, x, core_ids::STMTCALL_ARGS);
+            let mut j = 0usize;
+            while j < size(&e, args) {
+                let a = item(&e, args, j);
+                if variant(&e, a) == core_ids::ARG_CONST { put_mark(&mut out, b"k", content(&e, a)); }
+                j += 1;
+            }
+        }
+        else if k == core_ids::STMTKIND_ASSIGN { put_mark(&mut out, b"A", fr_core::root(&e, at(&e, x, core_ids::STMTASSIGN_PLACE))); }
+        else if k == core_ids::STMTKIND_DROP { put_mark(&mut out, b"D", fr_core::root(&e, at(&e, x, core_ids::STMTDROP_PLACE))); }
+        else if k == core_ids::STMTKIND_BREAK { put_mark(&mut out, b"B", at(&e, x, 0)); }
+        else if k == core_ids::STMTKIND_RETURN { put(&mut out, b"R "); }
+        else if k == core_ids::STMTKIND_IF {
+            put(&mut out, b"if { ");
+            outline(&e, at(&e, x, core_ids::STMTIF_THEN_BLOCK), &mut out);
+            put(&mut out, b"} { ");
+            outline(&e, at(&e, x, core_ids::STMTIF_ELSE_BLOCK), &mut out);
+            put(&mut out, b"} ");
+        }
+        else if k == core_ids::STMTKIND_WHILE {
+            if at(&e, x, core_ids::STMTWHILE_UNROLL) != 0 { put(&mut out, b"#"); }
+            put(&mut out, b"while { ");
+            outline(&e, at(&e, x, core_ids::STMTWHILE_HEAD), &mut out);
+            put(&mut out, b"} { ");
+            outline(&e, at(&e, x, core_ids::STMTWHILE_BODY), &mut out);
+            put(&mut out, b"} ");
+        }
+        else { put(&mut out, b"? "); }
+    }
+}
+fn has_outline(e: &Env, called: &[u8], expected: &[u8]) -> bool uses alloc {
+    let fns = at(&e, e.img.root, core_ids::PROGRAM_FNS);
+    let k = number_of(&e, &called);
+    if k >= size(&e, fns) { return false; }
+    let body = at(&e, item(&e, fns, k), core_ids::FUNC_BODY);
+    if body == 0 { return false; }
+    let mut out: Vec<u8> = vec_new();
+    outline(&e, body - 1, &mut out);
+    std::byte_index::compare(&out, &expected) == 0
+}
+
+fn release_body() -> Option<bool> uses alloc, fs {
+    let e = checked(b"struct S { v: Vec<u8>, n: u8 }\nfn take(v: Vec<u8>) {}\nfn show(x: &[u8]) {}\nfn f(a: Vec<u8>, b: S, stop: bool) { let c: Vec<u8> = vec_new(); if stop { return; } take(a); }\nfn g(n: u8) { let mut i = n; #[unroll] while i > 0 decreases i { let v: Vec<u8> = vec_new(); if i == 3 { break; } take(v); i = 0; } while i > 0 decreases i { i = 0; } }\nfn h() { show(\"one\"); show(\"two\"); show(\"one\"); }\nfn main() {}\n")?;
+    // The last owner goes first, and one that was moved away is not released.
+    assert has_outline(&e, b"f", b"C3 L4 if { D4 D1 D0 R } { } C D4 D1 R ");
+    // `break` releases what the round owns.
+    assert has_outline(&e, b"g", b"L1 #while { L2 } { C3 L4 L5 if { D4 B0 } { } C A1 } while { L6 } { A1 } R ");
+    // Equal literals share a constant.
+    assert has_outline(&e, b"h", b"C k0 C k1 C k0 R ");
+    assert !has_outline(&e, b"h", b"C k0 C k1 C k2 R ");
+    Some(size(&e, at(&e, e.img.root, core_ids::PROGRAM_CONSTS)) == 2)
+}
+#[test]
+fn releases_loops_and_literals_have_their_places() uses alloc, fs { assert passed(release_body()); }
+
+// The result of always_ok for the function `f`.
+fn proves(source: &[u8]) -> Option<bool> uses alloc, fs {
+    let mut e = checked(&source)?;
+    let k = number_of(&e, b"f");
+    Some(fr_exec_alloc::always_ok(&mut e, k as u64))
+}
+fn success_body() -> Option<bool> uses alloc, fs {
+    let plain = proves(b"fn f() -> Result<u8, AllocError> { Ok(7) }\nfn main() {}\n")?;
+    let error = proves(b"fn f() -> Result<u8, AllocError> { Err(AllocError) }\nfn main() {}\n")?;
+    let one_path = proves(b"fn f(b: bool) -> Result<u8, AllocError> { if b { return Err(AllocError); } Ok(7) }\nfn main() {}\n")?;
+    let guarded = proves(b"fn f() -> Result<u8, AllocError> uses alloc { let mut v: Vec<u8> = vec_new(); let ok = vec_try_reserve(&mut v, 1); if !ok { return Err(AllocError); } Ok(7) }\nfn main() {}\n")?;
+    let passed_on = proves(b"fn g() -> Result<u8, AllocError> { Ok(7) }\nfn f() -> Result<u8, AllocError> { let x = g()?; Ok(x) }\nfn main() {}\n")?;
+    assert plain && guarded && passed_on;
+    Some(!error && !one_path)
+}
+#[test]
+fn only_a_failed_reservation_may_lead_to_an_error() uses alloc, fs { assert passed(success_body()); }

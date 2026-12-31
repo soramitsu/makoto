@@ -1971,6 +1971,67 @@ authorized practice and scored files are `--practice-scout` and
 `--solve-scout`. Both experiments used private synthetic puzzles.
 No leaderboard score or prize eligibility follows from these totals.
 
+## Testing one channel change before generation
+
+[Pivot](src/forest.mkt) starts from Scout's choice. Try removing
+one selected channel at a time and greedily add a replacement.
+If replacing a two-register ratio with a one-register channel frees
+a register, also test each available difference in the free slot.
+Retain a strict improvement in the estimated graph value. A tie
+preserves the original choice. Generate programs in just one sweep
+of up to eight probes using the usual rewrites and fallback. The
+extra graph work matters when comparing time budgets.
+
+| Synthetic batch | Role | Orbit | Scout | Pivot |
+|---|---|---:|---:|---:|
+| Fraction | Development | 6,156 | 6,156 | 6,156 |
+| Refine | Development | 15,540 | — | 15,535 |
+| Quarter | Development | 24,258 | 23,863 | 23,786 |
+| Contest | Development | 16,772 | 16,758 | 16,713 |
+| [Reserve](validation/reserve.mkt) | Withheld, 80 puzzles | 23,938 | 23,938 | 23,938 |
+| [Fresh](FRESH.md) | Stress test, 48 puzzles | 12,540 | 12,497 | 12,497 |
+
+Lower totals mean shorter checked programs. Contest was withheld for
+Scout and became development data for Pivot. The gains there and on
+Quarter **did not recur** on the two new batches. Pivot and Scout
+emitted identical files on both. On Fresh they beat Orbit eight times
+and lost once. On puzzle 3 Orbit used two channels for 16 links and
+finished at 297 instructions. The other two used four channels for
+16 links and finished at 306. Generation settings differed too.
+Test a penalty for opening additional channels on new batches,
+retaining puzzle 3 as a regression case.
+
+### A second search on twenty of eighty
+
+The Reserve design and source inputs were frozen before inspecting
+the withheld generator or examples. It uses 5,200 distinct targets
+in eight families including translated and scaled values, disturbed
+chains, near-ceiling targets, additive cubes and scattered controls.
+Each row has 48 registers. Orbit, Scout and Pivot returned identical
+programs. Finish used 28,316 instructions. Even choosing the shorter
+of Scout and Finish on every row after both full searches cost 23,938.
+
+Before the Finish run, select 20 rows using Learn trained on the 24
+Fraction rows, chain frequency, Scout length and 16 seeded shuffles
+(914173 + 104729j for j from 0 to 15). This is an equal allocation
+of extra results. Compute times can differ. Extract only those rows
+for each method from the independent Finish searches, keeping Scout
+on ties. A separate run on Learn's 20 rows reproduced its extracted
+file. All 19 merged programs replayed at 23,938. These rows offer no
+way to distinguish the policies. A future routing test needs solvers
+with complementary wins. Truncated, mismatched and surplus answer
+sets were rejected.
+
+### Replay
+
+Run `sh examples/learn-prizes/check.sh elf-calculator` after building
+the self-hosted seed. The extended run writes `reserve-*`, `fresh-*`
+and the development comparisons. For a single example batch use
+`--example-pivot INPUT OUTPUT` followed by `--check-example INPUT OUTPUT`.
+Use `--audit-pivot` for a trace. The corresponding modes for authorized
+practice and scored files are `--practice-pivot` and `--solve-pivot`.
+The results above concern local synthetic examples only.
+
 ## How it works
 
 [Search](src/search.mkt) asks the self-hosted [Learn pool](../../toolchain/learn/pool.mkt)

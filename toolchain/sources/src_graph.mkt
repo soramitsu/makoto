@@ -466,7 +466,10 @@ fn metadata(g: &mut Graph, n: usize, source: &[u8], policy: &[u8], ruled: bool, 
     cert_value::member(&mut g.d,n,b"manifest",m);
     cert_value::member(&mut g.d,n,b"policy",kept);
     let edges = cert_value::put_array(&mut g.d,n,b"edges");
-    let mut p = first(&g.d,find(&g.d,m,b"dependencies"));
+    // Packages are visited by name, whatever the order in the manifest.
+    let declared = find(&g.d,m,b"dependencies");
+    src_strict::sort_names(&mut g.d,declared);
+    let mut p = first(&g.d,declared);
     while p != NONE {
         let e = cert_value::table(&mut g.d);
         cert_value::push(&mut g.d,edges,e);
@@ -1258,18 +1261,29 @@ pub fn confirm(g: &Graph, s: &Source, list: &mut Diagnostics) -> bool uses alloc
 
 // The modules that a package claims, as an array in `d`.
 pub fn put_modules(g: &Graph, n: usize, d: &mut Doc, list: usize) uses alloc {
+    // A module with a contract or a proof file has more than one path.
+    let all = cert_value::array(&mut d);
     let library = is_library(&g,n);
     let mut m = if library { first(&g.d,find(&g.d,find(&g.d,n,b"manifest"),b"library")) } else { first(&g.d,find(&g.d,n,b"paths")) };
     let mut rest = if library { NONE } else { first(&g.d,find(&g.d,n,b"missing")) };
     while m != NONE || rest != NONE {
         if m == NONE { m = rest; rest = NONE; }
         let words = text(&g.d,m);
-        if library { cert_value::push_text(&mut d,list,&words); }
+        if library { cert_value::push_text(&mut d,all,&words); }
         else {
             let module = source_module(&words);
-            if module.len() > 0 { cert_value::push_text(&mut d,list,&module); }
+            if module.len() > 0 { cert_value::push_text(&mut d,all,&module); }
         }
         m = next(&g.d,m);
+    }
+    cert_value::sort_texts(&mut d,all);
+    let mut before: Vec<u8> = vec_new();
+    let mut e = first(&d,all);
+    while e != NONE {
+        let words = text(&d,e);
+        if compare(&words,&before) != 0 { cert_value::push_text(&mut d,list,&words); }
+        cert_text::reset(&mut before,&words);
+        e = next(&d,e);
     }
 }
 

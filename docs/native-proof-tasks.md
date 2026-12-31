@@ -17,37 +17,309 @@ The [independent Makoto checker](../toolchain/reciprocity/meta.mkt)
 checks higher-order natural deduction without the theorem archive or
 Lean. The [soundness ledger](../toolchain/reciprocity/metatheory.md)
 describes the assumptions, source translations and open work.
-[PtProject](../toolchain/reciprocity/meta/parser-state.goal) and
-[PtRestored](../toolchain/reciprocity/meta/active-results.goal) thread
-the modeled name array through nested calls, including binder pushes,
-pops and lookahead. [PySound](../toolchain/reciprocity/meta/prefix-sound.goal)
-uses an empty name history at entry, derives the two declaration sections
-and checks the source intervals, typing and validity of logged requests.
-[PoPlainSound](../toolchain/reciprocity/meta/plain-sound.goal) covers
-interleaved declarations and checks. It proves existence of an installed
-theorem even when no checks occur. [JpArchive](../toolchain/reciprocity/meta/joint-prefix.goal)
-aligns the two modeled name histories and composes the three joint
-loops with archive replay under the graph and archive assumptions.
+[IgSound](../toolchain/reciprocity/meta/invert-sound.goal) proves
+typing and semantic membership for lookups from the loaded rule
+vector under the execution and model assumptions. It connects the
+eleven primitive registrations and the host callback through
+[IlSound](../toolchain/reciprocity/meta/loader-sound.goal) to
+[IaSound](../toolchain/reciprocity/meta/driver-start.goal) and
+[DxSound](../toolchain/reciprocity/meta/driver-sound.goal),
+which covers the generated entry point, marker array, trivia scans
+and numeric command loop in both small-kernel modes.
+[HkProject](../toolchain/reciprocity/meta/host-main.goal) derives
+the argument snapshots. [DxProject](../toolchain/reciprocity/meta/driver-call.goal)
+recovers the two reader traces inside the `EcMain` used by
+[NuSound](../toolchain/reciprocity/meta/reader-entry.goal).
+[OuSound](../toolchain/reciprocity/meta/plain-run.goal) covers
+interleaved checks and declarations. [CeProject](../toolchain/reciprocity/meta/cert-route.goal)
+derives the three certificate sections from the marker scan and a single
+loop with numeric proof and check counters.
+[NgSound](../toolchain/reciprocity/meta/reader-sound.goal) uses the
+joint append loop and one archive walk over the final graph. It derives
+the query history, final decoding, preservation of earlier term handles,
+typing for the final declaration vector and validity of the requests.
+The proof uses the modeled parse, graph writes and call traces.
 
-The first open step is constructing these traces from the production
-readers. Relate array writes and newest-first lookup on the actual
-three- and four-word rows to the functional updates. Prove initialization,
-the handle and decoder invariants and agreement of name encodings with
-the imported graph. The recursive checks, cache transitions, archive
-primitives and indexed family obligations also require implementation
-proofs before acceptance alone can imply soundness.
+[The name-array proofs](../toolchain/reciprocity/meta/name-combined.goal)
+construct one logical environment for all atom queries at a given
+point in a modeled path of flat writes and pops. [Declaration lookup](../toolchain/reciprocity/meta/name-report.goal)
+recovers absence or the stored handle across a balanced type parse.
+The small reader also recovers the theorem bit. [NvStable](../toolchain/reciprocity/meta/name-stable.goal)
+proves that balanced calls restore the active count, never shorten the
+vector and leave every earlier active field in bounds and unchanged.
+
+[NeReplay](../toolchain/reciprocity/meta/reader-replay.goal) derives
+a balanced history and packed parse from the same vector operations.
+The [plain](../toolchain/reciprocity/meta/reader-plain.goal),
+[certificate](../toolchain/reciprocity/meta/reader-cert.goal) and
+[joint](../toolchain/reciprocity/meta/reader-run.goal) loops start
+with empty name vectors. They reconstruct the name tables and
+request histories used by the existing soundness proofs. The two
+small-kernel results explicitly exclude a check of `∀ P : Prop, P`.
+
+[The generated entry point](../toolchain/reciprocity/mainread.mkt)
+and [host helper reader](../toolchain/reciprocity/hostread.mkt) take
+the translation unit used to build the executable. [HvAppend](../toolchain/reciprocity/meta/host-vector.goal)
+proves capacity and byte preservation through allocation and push.
+[HiDrain](../toolchain/reciprocity/meta/host-input.goal) recovers the
+read history and excludes a premature read error. [HnPlain and HnCert](../toolchain/reciprocity/meta/host-witness.goal)
+construct traces for the two modes given a driver result and permitted
+input size. The host contracts and the translation remain trusted.
+
+[The run reader](../toolchain/reciprocity/runread.mkt) and
+[skip reader](../toolchain/reciprocity/skipread.mkt) use the same
+translation unit. [DgExact](../toolchain/reciprocity/meta/driver-bounds.goal)
+and [DsCert](../toolchain/reciprocity/meta/driver-scan.goal) recover the
+final index, marker count and stop positions. [DgStop and DgOpen](../toolchain/reciprocity/meta/driver-skip.goal)
+derive the skip relation and cursor bounds at each successful driver
+continuation. [DdPlainLoop](../toolchain/reciprocity/meta/driver-plain.goal)
+and [DdCertLoop](../toolchain/reciprocity/meta/driver-cert.goal) derive
+the earlier physical command loops from one numeric loop.
+
+The [initializer reader](../toolchain/reciprocity/initread.mkt) checks
+the emitted arena construction and both empty-vector reservations and
+fills. [IaBoth](../toolchain/reciprocity/meta/driver-zero.goal) proves
+the bucket and row contents. [IaBase and IaLoaded](../toolchain/reciprocity/meta/driver-arena.goal)
+derive the starting arena invariant under explicit layout, sentinel,
+row-update and decoding premises.
+
+The [registration reader](../toolchain/reciprocity/telread.mkt)
+checks both generated loader bodies. The eleven literals must match
+the Makoto source in order. [IlEleven](../toolchain/reciprocity/meta/loader-batch.goal)
+derives the final rule cells from successful calls, including their
+parsed syntax and sort judgments. [IlIndex](../toolchain/reciprocity/meta/loader-lookup.goal)
+uses the guard and subtraction from [the generated primitive lookup](../toolchain/reciprocity/primread.mkt).
+[IbInspect](../toolchain/reciprocity/meta/loader-forms.goal) checks an
+independent rendering of all eleven spellings and de Bruijn trees.
+[IgGrammar and IgAgreement](../toolchain/reciprocity/meta/invert-grammar.goal)
+prove that every successful surface parse of each complete literal
+has the specified tree, using just the mathematical index and
+constructor assumptions. The proof covers the seven fixed names,
+eight variable names, nested binders, arrow tails and application
+order. It leaves parser success and the trace from execution open.
+[IpSequence](../toolchain/reciprocity/meta/loader-sequence.goal) allows
+each registration to rely on reads from the earlier vector.
+[IgDuring](../toolchain/reciprocity/meta/invert-lookup.goal) derives
+typing at the read state. [IgStable](../toolchain/reciprocity/meta/invert-stable.goal)
+extends the completed vector result to later states preserving the
+live syntax prefix and decoder contract.
+
+[IcBefore and IcLater](../toolchain/reciprocity/meta/invert-answer.goal)
+identify the decoded input and type handles for reads covered by
+those traces. [IcEntry](../toolchain/reciprocity/meta/invert-ready.goal)
+supplies the read property to a conditional command callback.
+[IcCreated](../toolchain/reciprocity/meta/invert-created.goal) derives
+the primitive row fields on both an interning hit and allocation.
+[IcFixed](../toolchain/reciprocity/meta/invert-range.goal) derives the
+in-range index from the fixed-name table after loading.
+[FvDirect](../toolchain/reciprocity/meta/invert-flat.goal) uses those
+results to prove the memoizing inference, independent typing and
+membership for a fixed primitive in the immediate result state.
+The successful store is described on the used part of a flat vector.
+[FvEdit](../toolchain/reciprocity/meta/invert-address.goal) proves that
+the address is in bounds, the type pointer changes as specified and
+the other live rows are preserved. The generated C reader now
+follows the primitive path through the common return and supplies the
+offset used by the proof.
+
+[FhSound and FhJoint](../toolchain/reciprocity/meta/invert-cached.goal)
+cover the early type-cache return under the small and joint starting
+signatures. They require a reachable cache and a live syntax handle.
+[FhDirect](../toolchain/reciprocity/meta/invert-twice.goal) handles an
+immediate second call on the fixed primitive without a separate
+cache reachability assumption. From the first call's nonzero result,
+the store and two address computations in its output vector, the
+proof derives the nonzero test, the reloaded handle and both calls'
+typing and membership.
+[FsDirect](../toolchain/reciprocity/meta/invert-backing.goal) computes
+the cache offset by six successor steps. It derives the two overflow
+guards and the buffer bound from the live row, layout and length
+before assuming any write. Given the assignment and preservation
+of the other live words, it derives the flat store and proves the
+result for the word read from the backing buffer.
+
+[FgEntered](../toolchain/reciprocity/meta/invert-entered.goal)
+uses the projected depth comparison, closure offset and budget charge.
+[FgAssigned](../toolchain/reciprocity/meta/invert-physical-write.goal)
+proves preservation of the other live cells from the physical write
+and the word codec. [FzPrimitive](../toolchain/reciprocity/meta/invert-executed.goal)
+uses the tag in the input buffer to rule out other branches of
+`synth`. Given a successful trace, it derives the exact budget
+decrease, input closure, inference, independent typing and membership.
+Only a nonzero cache word requires the hit invariant.
+[FzFresh](../toolchain/reciprocity/meta/invert-fresh.goal) proves
+that an allocated primitive whose address was absent before emission
+starts with an empty cache. A successful call must return the selected
+rule and store that same word in the type cache.
+[FbFresh](../toolchain/reciprocity/meta/invert-slice-fresh.goal)
+derives the buffer assignment and budget bounds from a successful
+trace over a single word-addressed heap.
+[FbEdit](../toolchain/reciprocity/meta/invert-slice-edit.goal)
+proves that the update also preserves a disjoint rule table.
+
+The `ops` mode of [primread.mkt](../toolchain/reciprocity/primread.mkt)
+projects seven instruction definitions from the generated primitive
+path. [CxExecuted](../toolchain/reciprocity/meta/invert-c-trace.goal)
+derives the successful heap observations from their execution.
+[CyPrimitive](../toolchain/reciprocity/meta/invert-c-primitive.goal)
+connects successful execution on an emitted fixed primitive to
+inference, independent typing and membership. A nonempty memo requires
+the cache invariant. [CyRegistered](../toolchain/reciprocity/meta/invert-c-registered.goal)
+gets the slot from registration and constructs two calls starting
+with an empty memo, including a previously interned handle. It uses
+the layout, closure, sentinel and budget conditions. The second call
+returns the same word from the heap computed by the first.
+[CyBoth](../toolchain/reciprocity/meta/invert-c-both.goal) also
+preserves the rule table given disjoint storage. Given the image of
+the updated heap it proves the arena transition and types both calls,
+including the second at the updated state, without a separate cache
+reachability assumption.
+[CyHit](../toolchain/reciprocity/meta/invert-c-hit.goal) constructs
+and types the early return for a live closed syntax row with an
+existing nonzero memo and a reachable cache.
+
+[DzComplete](../toolchain/reciprocity/meta/invert-d-complete.goal)
+constructs a finite decoder for a history of key-preserving
+extensions from a valid zero row. [DzUnique](../toolchain/reciprocity/meta/invert-d-unique.goal)
+proves agreement of solutions on every live handle.
+[DzSource](../toolchain/reciprocity/meta/invert-d-source.goal)
+recovers the initialized zero key through registration and emission.
+[DzSelect](../toolchain/reciprocity/meta/invert-d-select.goal)
+transfers the signature lookup from the loader's decoder to the
+constructed one. [DzPreserve](../toolchain/reciprocity/meta/invert-d-preserve.goal)
+proves the output image and preservation of old terms from either
+successful primitive exit under uniform raw heap representation laws.
+
+[DzObserved](../toolchain/reciprocity/meta/invert-d-observed.goal)
+starts with a successful projected call on a fresh or uncached fixed
+primitive. It derives the exact budget change, registered nonzero
+result, arena transition, inference, independent typing and membership.
+[DzComputed](../toolchain/reciprocity/meta/invert-d-computed.goal)
+constructs a miss and an immediate hit using the same decoder, given
+disjoint buffers, sufficient budget, an empty memo, a closed input
+and a nonzero closed rule. Both results derive their output images.
+The [representation laws](../toolchain/reciprocity/meta/invert-d-fields.proof)
+still need a concrete model.
+
+[The constructor reader](../toolchain/reciprocity/nodestore.mkt)
+projects the three comparisons and eight pushed operands of `node`.
+[EzAppended](../toolchain/reciprocity/meta/invert-e-append.goal)
+tracks reservation, the initialized prefix and the eight stored words.
+[ExSearch](../toolchain/reciprocity/meta/invert-e-scan.goal) handles the
+three short-circuit failures and the successful comparison.
+[ExFollow](../toolchain/reciprocity/meta/invert-e-followed.goal) derives
+bucket validity and the arena history from recorded edits and inserts.
+[EzRealize](../toolchain/reciprocity/meta/invert-e-realize.goal)
+constructs the decoder after the call and recovers the earlier reads.
+[ExObserved](../toolchain/reciprocity/meta/invert-e-verified.goal)
+links this history to the successful cold call and preserves agreement
+with registration through the memo write.
+[ExComputed](../toolchain/reciprocity/meta/invert-e-twice.goal)
+constructs both calls given the storage, budget and field conditions.
+These results derive the constructor and pointer premises. They still
+assume the loader's earlier decoding and inference steps, a fixed
+primitive code, the row representations and a physical trace.
+
+[FxInitial](../toolchain/reciprocity/meta/invert-f-initial.goal) obtains
+the seed and empty memos from the first row. [FxStopped](../toolchain/reciprocity/meta/invert-f-stop.goal)
+covers a head hit and a self-return with a store at offset five.
+[FxStep](../toolchain/reciprocity/meta/invert-f-step.goal) reconstructs
+one registration. [FyPrepared and FxLoaded](../toolchain/reciprocity/meta/invert-f-loaded.goal)
+assemble the eleven calls, their bucket history and cache reachability.
+[FxObserved](../toolchain/reciprocity/meta/invert-f-observed.goal) and
+[FxComputed](../toolchain/reciprocity/meta/invert-f-computed.goal)
+apply this to the primitive proofs above. For the command path,
+[FyLater](../toolchain/reciprocity/meta/invert-f-later.goal) constructs a
+decoder after the last row allocation. [FyLoaded](../toolchain/reciprocity/meta/invert-f-final.goal)
+replays the eleven calls with it and derives the rule table.
+[FySound](../toolchain/reciprocity/meta/invert-f-sound.goal) uses that
+decoder for the plain and certificate branches of a successful main trace.
+
+The first open steps are constructing `HkMain` with the
+[registration trace](../toolchain/reciprocity/meta/invert-f-loaded.proof),
+subsequent [bucket log](../toolchain/reciprocity/meta/invert-e-log.proof)
+and [command callback](../toolchain/reciprocity/meta/invert-f-visible.proof)
+from execution. Establish
+bucket indices, child liveness, the executed comparisons and link
+reads, metadata, reservation, the pushes and bucket publication.
+Establish the reserved word vectors and their mapping to syntax
+memory, the parser, synthesis and head observations of each
+[`FxCall`](../toolchain/reciprocity/meta/invert-f-step.proof),
+and the transitions of `declaration` at the generated
+call sites. Connect executed reads to the same vector throughout
+registration and command processing. Connect the production C
+execution to the [projected commands](../toolchain/reciprocity/meta/invert-c-machine.proof)
+and cover the remaining dispatch arms. Prove the raw arena layout,
+zero-key interpretation, bounded word representation, disjoint
+allocations, pointer arithmetic, index equality and address selection
+for updates under the host interpretation of unsigned arithmetic.
+Establish that the two early reads see the same
+vector and derive cache reachability for general hits.
+Derive `NgRun`, `MaAccepted` and `NeCall` from the corresponding
+production code. Prove that the word-vector runtime supplies the
+[finite buffer views and live writes](../toolchain/reciprocity/meta/reader-memory.goal)
+and establish word decoding, flat addresses and successful reservation.
+Prove initialization, the handle and decoder invariants and agreement
+of name encodings with the imported graph. The recursive checks, cache
+transitions, archive primitives and indexed family obligations also
+require implementation proofs before acceptance alone can imply soundness.
 
 ```sh
 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh metatheory
 SANITIZE=1 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh metatheory
 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh dependent
 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh
+# Requires the pinned target/reciprocity/exports/norm.ndjson
+PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native
 ```
 
-Normal and sanitizer replay each checked 1,697 theorems with 813
-required conclusions and rejected 293 invalid inputs. The separate
-dependent tests rejected 68 invalid certificates and six invalid
-plain streams. They accepted interleaved checks and declarations.
+Normal and sanitizer replay each checked 3,041 theorems with 1,851
+required conclusions. The [verification record](../toolchain/reciprocity/metatheory.md#verification-record)
+lists the staged runs.
+The first six covered 474 controls through `NvStable`. The next six added
+77 mutations of the parser, vector operations, command loops and entry
+proof. The next two added the generated entry point, host helpers and
+proofs constructing successful input traces. Including two additional
+macro refusals, these reached 616 controls. The numeric driver and
+initializer added 61 and 35 respectively. Four primitive registration
+stages added 102. The parse, decoded handle and flat store proofs
+added 81. Checking the generated return and cache store added 19.
+The cache-hit proofs added eleven and the generated early return
+added five. The checked addition and backing buffer tests added
+fourteen. The entry guards and physical assignment added eighteen,
+the primitive and fresh dispatch proofs added twenty and the heap
+proofs added twelve. Instruction semantics added twelve, command
+projection added 24, the two-call and reused-handle proofs each
+added ten, and the resumed frame and second result added five.
+The finite decoder added 13. Reading the raw heap, preserving its
+image, typing the two calls, selecting a decoder, constructing the
+executions and inverting a successful call added 41 more. These 41
+ran with the affected proof and goal files and their transitive
+dependencies. All seven stages replayed the full positive input.
+Two more checks changed only the required typing or membership
+conclusion on that complete input. The six constructor stages added
+58 proof and definition mutations with their dependencies, 12 refusals
+by the generated C reader, seven changed projections and two altered
+conclusions. Each stage replayed the complete positive input. The
+changed projections and conclusions ran against the full input at
+their respective stages. The eight further registration and command
+stages added 79 mutations with their dependencies. Four more tests
+changed the required membership, typing, plain endpoint and certificate
+boundaries on the complete input. The staged total is 1,273 per build.
+The independent checker exhausted its budget on the 2,844-theorem
+input. Enlarging its term table reduced collision scans while
+preserving the fuel, depth and node limits. Both rebuilt checkers
+replayed all derivations and required conclusions, the 28 logic
+controls, 64 earlier primitive reader cases and 61 new refusals.
+The other earlier refusals were checked at their respective stages.
+Rerunning the source and generated C readers in both builds produced
+the same 4,159,798-byte input. A separately rebuilt normal checker
+accepted that input too.
+The separate dependent tests rejected 68 invalid certificates and six
+invalid plain streams. Both builds accepted a theorem padded to exactly
+33,554,432 bytes, rejected one extra space and distinguished a closed
+input descriptor from clean EOF. A joint run verified both
+all-prime laws, including 2,757 native declarations and 49 required conclusions.
 These counts measure suite size. Executable path coverage remains
 an open proof obligation.
 
@@ -4889,25 +5161,28 @@ were identical and the 18,446-byte report had SHA-256
 The mixed and structured comparisons reproduced 319 and 249 module sources
 on reconstructed bundles. Replaying their historical packet is still open.
 
-The Rust `norito_native` example calls `span_goals.sh` directly for both
-portable writer modes. With a retained `7d46fe7a` library and matching
-2,810-obligation Norito Core and Ofuda, run the following with a fresh
-private base for each invocation.
+[`native_evidence.sh`](../formal/native/saniwa/native_evidence.sh) calls
+`span_goals.sh` for both portable writer modes and the
+[Makoto prover](../formal/native/saniwa/linked_proofs/main.mkt) for the
+Lean proofs. It replaces the Rust example `norito_native`. With a
+retained `7d46fe7a` library and matching 2,810-obligation Norito Core and
+Ofuda, run the following. Each work directory must be new.
 
 ```sh
 for family in spans span-transfer; do
-  for action in produce replay; do
-    base=$(mktemp -d)
-    cargo run --locked --offline --release -p saniwa --example norito_native -- \
-      "$action-$family" "$image" "$core" "$ofuda" "$base" "$work/$family.a2.json"
-  done
+  sh formal/native/saniwa/native_evidence.sh "$family" "$image" "$core" "$ofuda" "$work/$family"
+  sh formal/native/saniwa/native_evidence.sh "$family" "$image" "$core" "$ofuda" \
+    "$work/$family-replay" "$work/$family/native.a2.json"
 done
 ```
 
 Both caller decision proofs at `0x41a8` and `0x4268` passed without axioms.
 Both transfer proofs used `Classical.choice`, `Quot.sound` and `propext`.
-The run checked the Core digest and replayed the generated evidence.
-The example alone does not authenticate a source release or rerun the
+Those results come from the Rust example. On 31 December 2026 the Makoto
+prover accepted all twelve bundles kept from it, with 133 objects, and
+reproduced the bytes of the padding and span bundles. It refused three
+recorded forgeries and bundles whose objects had been exchanged.
+The program alone does not authenticate a source release or rerun the
 historical concrete writer qualification.
 
 ### Regenerated Sail callbacks
@@ -23746,7 +24021,7 @@ The separate release benchmark checked tree inference down to depth
 262,144. The C backend passed 206 tests on this Mac. The remaining
 Windows image test passed on Debian ARM64 with LLVM 19.1.7. Both ARM64
 and x86-64 PE images reproduced and the import control failed as expected.
-This checks cross-compilation only. The [identifier check](../crates/makoto-cgen/tests/fixed_names.rs)
+This checks cross-compilation only. The [identifier check](../crates/makoto-cgen/tests/fixed_names.sh)
 compared 269 fixed names against 32 templates, including the Metal
 functions and task resume labels, and detected deliberate collisions.
 
@@ -36387,8 +36662,8 @@ The chained million-row benchmark passed 17,867,493 checks and led the
 original optimized Rust columns implementation in 81/120 elapsed trials
 with median paired speedup 1.1264×. In two runs of 120 pairs per workload
 it beat that reference on all seven profiles. The [second Rust
-control](../crates/makoto-cgen/benchmarks/reconciliation/matched.rs)
-uses the same payment shortcut. See the [paired results](../crates/makoto-cgen/benchmarks/reconciliation/payment.md#results-on-13-december-2026)
+control](../crates/makoto-cgen/benchmarks/reconciliation/driver/reference.mkt),
+since ported to Makoto, uses the same payment shortcut. See the [paired results](../crates/makoto-cgen/benchmarks/reconciliation/payment.md#results-on-13-december-2026)
 for both references. With both implementations using that shortcut, Makoto led on retail,
 95% payment, late mismatch and late overflow in both runs. The combined
 elapsed gate remains open for balanced, 95% maintenance and carry-heavy

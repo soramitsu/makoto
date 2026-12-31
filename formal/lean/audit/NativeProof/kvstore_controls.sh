@@ -7,17 +7,18 @@ usage() {
     cat <<'EOF'
 usage: bash kvstore_controls.sh [--release] [--sanitize] [--lean [--export-history NEW_DIR]]
 
-Use --release for the Rust observers and --sanitize for ASan and UBSan.
+Use --sanitize for ASan and UBSan. --release is accepted for older command
+lines and has no effect.
 Use --lean from lake env for the table, allocator and caller proofs.
 EOF
 }
 invalid() { usage >&2; exit 2; }
-lean=0 release= sanitize=0 sanitizers= destination=
+lean=0 sanitize=0 sanitizers= destination=
 while (( $# )); do
     case $1 in
         --lean) lean=1 ;;
         --sanitize) sanitize=1 sanitizers=--sanitize ;;
-        --release) release=--release ;;
+        --release) ;;
         --export-history) [[ $# -ge 2 && -n $2 ]] || invalid
             destination=$2
             shift ;;
@@ -89,12 +90,6 @@ prove_arena() (
 project_table() {
     bash "$here/table_projection/check.sh" --core "$work/core.json" "$@"
 }
-store_observer() {
-    local name=$1 mode=$2
-    mkdir "$work/$name"
-    sh "$here/interpreter_driver.sh" --linked "$work/artifacts" "$here/$name.rs" "$work/$name/observe"
-    bash "$here/$mode.sh" --history "$work" --observer "$work/$name/observe" $sanitizers
-}
 table_controls() (
     local name file rejected
     cd "$work"
@@ -123,15 +118,18 @@ table_controls() (
     bash "$here/demo_projection/check.sh" --history "$work" --module DemoTable > body
     stage_lean_module DemoTable body
     echo "Reproduced all 29 Core traces from the empty table, writes, saved values and growth decisions."
-    store_observer retry_execution retry_execution
-    store_observer table_cases table_c
+    bash "$here/retry_execution.sh" --history "$work" --observer "$EXECUTION_OBSERVER" $sanitizers
+    bash "$here/table_c.sh" --history "$work" --observer "$EXECUTION_OBSERVER" $sanitizers
     prove_arena
 )
 build_capture_tool linked_controls LINKED_CONTROLS
 build_capture_tool collection_audit COLLECTION_AUDIT
 build_capture_tool linked_text LINKED_TEXT
 build_capture_tool reserve_audit RESERVE_AUDIT
-bash "$here/linked_text/observe.sh" "$work" $release > "$work/definitions"
+root=$(cd "$here/../../../.." && pwd -P)
+. "$here/production/tools.sh"
+production_observer execution EXECUTION_OBSERVER
+bash "$here/linked_text/observe.sh" "$work" > "$work/definitions"
 bash "$here/linked_controls/check.sh" --states "$work"
 if (( sanitize )); then
     bash "$here/reserve_audit/check.sh" wide_reserve --c "$work/process.c" --sanitize
@@ -148,7 +146,7 @@ if (( lean )); then
     build_capture_tool retry_ledger RETRY_LEDGER
     table_controls
 fi
-bash "$here/linked_controls/check.sh" --inputs "$work" $release > "$work/summary"
+bash "$here/linked_controls/check.sh" --inputs "$work" > "$work/summary"
 if (( lean )); then
     (
         cd "$work"

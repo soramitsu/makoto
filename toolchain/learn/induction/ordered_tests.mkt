@@ -1,0 +1,399 @@
+// The teacher constructs an ordered trace from comparisons it actually
+// reaches. Labels, including those at cached training rows, are independent.
+use checked::Session;
+use program::Step;
+
+const WORK: usize = 16777216;
+const LIMIT: usize = 65536;
+
+fn compare(x: u64, y: u64) -> u8 {
+    if x < y { 1 } else if x == y { 2 } else { 3 }
+}
+
+fn start(widths: &[usize], rows: &[u64], ordered: bool, work: usize, limit: usize) -> Session uses alloc {
+    let labels = [0u64;3];
+    let n = rows.len()/widths.len();
+    if ordered {
+        return checked::feedback(&widths,&rows,&labels[0..n],8,0,work,&widths[0..0],&widths[0..0],limit);
+    }
+    checked::opaque(&widths,&rows,&labels[0..n],8,0,work,&widths[0..0],&widths[0..0],&rows[0..0],limit)
+}
+
+// Combine the 32-bit and 16-bit fields losslessly for the independent
+// pair log. The middle field needs all 64 bits of the second word.
+fn packed(row: &[u64]) -> u64 {
+    assert row[0] <= 4294967295 && row[2] <= 65535;
+    (row[0] << 16) | row[2]
+}
+
+fn triple(row: &[u64], target: &[u64]) -> u64 {
+    if row[0] == target[0] && row[1] == target[1] && row[2] == target[2] { 23 } else { 0 }
+}
+
+#[test]
+fn comparison_feedback_reaches_nested_guards_with_reversed_operands_and_no_repeats() uses alloc {
+    let rows = [0u64,0,0, 98,201,42, 76,1,33];
+    let widths = [32usize,64,16];
+    let target = [0xa14c9377u64,0xded1000319384832,0x9dd7];
+    let mut seen = opaque_tests::observations(&rows[0..0]);
+    for i in 0usize..3 {
+        opaque_tests::record(&mut seen,packed(&rows[3*i..3*i+3]),rows[3*i+1]);
+    }
+    let mut s = start(&widths,&rows,true,WORK,LIMIT);
+    let mut row = [0u64;3];
+    while true {
+        let status = checked::next(&mut s,&mut row);
+        if status == bank::FOUND { break; }
+        assert status == bank::OPEN;
+        opaque_tests::record(&mut seen,packed(&row),row[1]);
+        // The first comparison is unrelated. The origin has no trace.
+        let mut orders = [3u8,compare(target[1],row[1]),0,0];
+        let mut n = 2usize;
+        if row[1] == target[1] {
+            orders[2] = compare(row[2],target[2]);
+            n = 3;
+            if row[2] == target[2] {
+                orders[3] = compare(target[0],row[0]);
+                n = 4;
+            }
+        }
+        assert checked::answer_orders(&mut s,triple(&row,&target),&orders[0..n]);
+    }
+    let mut code: Vec<Step> = vec_new();
+    assert checked::publish(&s,&mut code);
+    assert s.coverage.feedback_found == 1 && s.coverage.found == 1 && s.coverage.corrections == 1;
+    assert s.coverage.probe_values == 0 && s.coverage.guidance_values == 0 && s.coverage.refits == 0;
+    assert s.coverage.feedback_queries > 0 && s.coverage.feedback_queries <= 4096;
+    assert s.stats.queries+3 == seen.records.len()/3 && s.coverage.checked == seen.records.len()/3;
+    assert !s.coverage.exhaustive && s.stats.queries <= LIMIT;
+    for i in 0usize..seen.records.len()/3 {
+        row[0] = seen.records[3*i] >> 16;
+        row[1] = seen.records[3*i+1];
+        row[2] = seen.records[3*i] & 65535;
+        assert program::predict(&code,&row) == triple(&row,&target) as u128;
+    }
+    let diagonal = [target[0]+1,target[1]-1,target[2]+1];
+    assert opaque_tests::contains(&seen,packed(&target),target[1]);
+    assert opaque_tests::contains(&seen,packed(&diagonal),diagonal[1]);
+}
+
+#[test]
+fn feedback_is_advisory_and_a_label_only_teacher_cannot_reveal_an_unqueried_exception() uses alloc {
+    let widths = [64usize;2];
+    let rows = [11u64,27, 158,1];
+    let target = [0x4c834d9842c50071u64,0x8da442ad91f27051];
+    let mut plain: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut plain,2*LIMIT);
+    let mut reference = start(&widths,&rows,false,WORK,LIMIT);
+    let mut row = [0u64;2];
+    while true {
+        let status = checked::next(&mut reference,&mut row);
+        if status == bank::FOUND { break; }
+        assert status == bank::OPEN && plain.len()/2 < LIMIT;
+        vec_push(&mut plain,row[0]);
+        vec_push(&mut plain,row[1]);
+        assert checked::answer(&mut reference,0);
+    }
+    let mut base: Vec<Step> = vec_new();
+    assert checked::publish(&reference,&mut base);
+    for mode in 0usize..2 {
+        let mut s = start(&widths,&rows,true,WORK,LIMIT);
+        let mut calls = 0usize;
+        while true {
+            let status = checked::next(&mut s,&mut row);
+            if status == bank::FOUND { break; }
+            assert status == bank::OPEN && calls < LIMIT;
+            let label = if row[0] == target[0] && row[1] == target[1] { 1u64 } else { 0u64 };
+            let mut orders = [0u8;33];
+            if mode == 0 {
+                assert calls < plain.len()/2;
+                assert row[0] == plain[2*calls] && row[1] == plain[2*calls+1];
+                assert checked::answer_orders(&mut s,label,&orders[0..0]);
+            } else {
+                // Expose the second field only beyond the 32-comparison limit.
+                for k in 0usize..32 { orders[k] = compare(row[0],target[0]); }
+                orders[32] = compare(row[1],target[1]);
+                assert checked::answer_orders(&mut s,label,&orders);
+            }
+            calls += 1;
+        }
+        if mode == 0 { assert calls == plain.len()/2; }
+        assert s.stats.queries == calls && calls <= LIMIT;
+        assert s.coverage.feedback_queries <= 4096;
+        assert s.coverage.corrections == 0 && s.coverage.found == 0;
+        let mut code: Vec<Step> = vec_new();
+        assert checked::publish(&s,&mut code);
+        assert program::predict(&code,&target) == program::predict(&base,&target);
+        assert program::predict(&code,&target) == 0;
+    }
+}
+
+fn unused(s: &Session) {
+    assert s.stats.work == 0 && s.stats.size_work == 0 && s.stats.selected == 0;
+    assert s.stats.candidates == 0 && s.stats.peak_classes == 0 && s.stats.queries == 0;
+    assert s.stats.rounds == 0 && s.stats.fallbacks == 0;
+    assert s.coverage.checked == 0 && s.coverage.queries == 0 && s.coverage.found == 0;
+    assert !s.coverage.exhaustive && s.coverage.grid_side == 0;
+    assert s.coverage.guidance_values == 0 && s.coverage.guided_queries == 0 && s.coverage.guided_found == 0;
+    assert s.coverage.probe_values == 0 && s.coverage.value_queries == 0 && s.coverage.value_found == 0;
+    assert s.coverage.feedback_queries == 0 && s.coverage.feedback_found == 0 && s.coverage.feedback_bits == 0;
+    assert s.coverage.opaque_queries == 0 && s.coverage.opaque_found == 0;
+    assert s.coverage.range_guards == 0 && s.coverage.shift_guards == 0;
+    assert s.coverage.corrections == 0 && s.coverage.refits == 0;
+}
+
+#[test]
+fn feedback_requires_an_explicit_channel_and_checks_every_answer() uses alloc {
+    let widths = [32usize;2];
+    let rows = [123u64,12, 22,737];
+    let labels = [0u64;2];
+    let mut row = [0u64;2];
+    let mut missing = checked::start(&widths,&rows,&labels,8,0,WORK,&widths[0..0],
+                                     checked::FEEDBACK,&widths[0..0]);
+    assert checked::next(&mut missing,&mut row) == bank::INVALID;
+    assert std::bytes::equal(&missing.error,b"feedback counterexamples require a comparison teacher");
+    unused(&missing);
+    let mut large = start(&widths,&rows,true,WORK,131073);
+    assert checked::next(&mut large,&mut row) == bank::INVALID;
+    assert std::bytes::find(&large.error,b"query limit",0) < large.error.len();
+    unused(&large);
+    for mode in 0usize..2 {
+        let mut s = start(&widths,&rows,true,WORK,LIMIT);
+        let mut trace = [0u8;1];
+        while true {
+            assert checked::next(&mut s,&mut row) == bank::OPEN;
+            if row[0] == 0x8aaef142 && row[1] == 0 { break; }
+            trace[0] = compare(row[0],0x8aaef142);
+            assert checked::answer_orders(&mut s,0,&trace);
+        }
+        if mode == 0 {
+            assert checked::reject(&mut s,b"teacher unavailable");
+            assert std::bytes::equal(&s.error,b"teacher unavailable");
+        } else {
+            assert !checked::answer_orders(&mut s,256,&trace[0..0]);
+            assert std::bytes::equal(&s.error,b"counterexample exceeded the result type");
+        }
+        assert checked::next(&mut s,&mut row) == bank::INVALID;
+        assert s.coverage.feedback_queries > 0 && s.coverage.feedback_queries <= 32;
+        let mut code: Vec<Step> = vec_new();
+        assert !checked::publish(&s,&mut code);
+    }
+}
+
+const BLIND: usize = 0;
+const REVERSED: usize = 1;
+const SHARED: usize = 2;
+const DIRECT: usize = 3;
+
+// Different labels catch a repair that uses the wrong point's value.
+fn answer(points: &[u64], row: &[u64]) -> u64 {
+    for i in 0usize..points.len()/2 {
+        if row[0] == points[2*i] && row[1] == points[2*i+1] { return 31+(i as u64); }
+    }
+    0
+}
+
+fn chain(points: &[u64], mode: usize, row: &[u64], orders: &mut [u8]) -> usize {
+    let mut n = 0usize;
+    if mode == SHARED {
+        // One equality on x guards the whole chain of comparisons on y.
+        orders[0] = compare(row[0],points[0]);
+        n = 1;
+        if row[0] == points[0] {
+            for i in 0usize..points.len()/2 {
+                let y = points[2*i+1];
+                orders[n] = compare(y,row[1]);
+                n += 1;
+                if row[1] == y { break; }
+            }
+        }
+        return n;
+    }
+    for i in 0usize..points.len()/2 {
+        let x = points[2*i];
+        let y = points[2*i+1];
+        orders[n] = if mode == REVERSED { compare(x,row[0]) } else { compare(row[0],x) };
+        n += 1;
+        if row[0] == x {
+            orders[n] = compare(row[1],y);
+            n += 1;
+            if row[1] == y { break; }
+        }
+    }
+    n
+}
+
+fn neighbor(x: u64, i: usize) -> u64 {
+    if i == 0 && x > 0 { return x-1; }
+    if i == 2 && x < u64::MAX { return x+1; }
+    x
+}
+
+fn check_isolated_points(points: &[u64], mode: usize) -> Session uses alloc {
+    let widths = [64usize;2];
+    let rows = [23u64,47, 69,34, 512,401];
+    let mut seen = opaque_tests::observations(&rows);
+    let count = points.len()/2;
+    assert count <= 4 && points.len() == 2*count;
+    let mut s = start(&widths,&rows,mode != BLIND,WORK,LIMIT);
+    let mut row = [0u64;2];
+    let mut calls = 0usize;
+    while true {
+        let status = checked::next(&mut s,&mut row);
+        if status == bank::FOUND { break; }
+        assert status == bank::OPEN && calls < LIMIT;
+        opaque_tests::record(&mut seen,row[0],row[1]);
+        calls += 1;
+        let label = answer(&points,&row);
+        if mode == BLIND {
+            assert checked::answer(&mut s,label);
+        } else {
+            let mut orders = [0u8;8];
+            let n = chain(&points,mode,&row,&mut orders);
+            assert checked::answer_orders(&mut s,label,&orders[0..n]);
+        }
+    }
+    let mut code: Vec<Step> = vec_new();
+    assert checked::publish(&s,&mut code);
+    assert s.coverage.found == count && s.coverage.corrections == count;
+    assert s.coverage.refits == 0 && s.coverage.range_guards == 0 && s.coverage.shift_guards == 0;
+    assert s.coverage.guidance_values == 0 && s.coverage.probe_values == 0;
+    assert s.coverage.checked == seen.records.len()/3 && s.stats.queries+3 == seen.records.len()/3;
+    assert calls == s.stats.queries && s.coverage.feedback_queries+s.coverage.opaque_queries <= s.coverage.queries;
+    assert s.coverage.queries <= s.stats.queries && s.stats.queries <= LIMIT;
+    assert s.stats.work <= WORK && !s.coverage.exhaustive;
+    for k in 0usize..count {
+        let x = points[2*k];
+        let y = points[2*k+1];
+        for a in 0usize..3 {
+            for b in 0usize..3 {
+                assert opaque_tests::contains(&seen,neighbor(x,a),neighbor(y,b));
+            }
+        }
+        row[0] = x;
+        for j in 0usize..count {
+            row[1] = points[2*j+1];
+            assert program::predict(&code,&row) == answer(&points,&row) as u128;
+        }
+    }
+    // The third word in each log entry is a collision-chain link.
+    for i in 0usize..seen.records.len()/3 {
+        row[0] = seen.records[3*i];
+        row[1] = seen.records[3*i+1];
+        assert program::predict(&code,&row) == answer(&points,&row) as u128;
+    }
+    s
+}
+
+#[test]
+fn feedback_continues_past_boundary_and_bisected_exceptions() uses alloc {
+    let points = [0x5ab66822ab9cd0a1u64,0x9ba134d1a2456db5,
+                  0xb88ee9404371339c,0x5f6cd2c807ebc0be,
+                  0x07e4d891b3c7d71c,0xc8129aa3ee7140bf,
+                  0xf913eb02c9343427,0x70d49ca1d35ef055];
+    let all = check_isolated_points(&points,REVERSED);
+    assert all.coverage.feedback_found == 4;
+    assert all.coverage.feedback_queries > 0 && all.coverage.feedback_queries <= 4096;
+    let edge = [points[0],points[1],points[2],points[3],u64::MAX,u64::MAX];
+    let mixed = check_isolated_points(&edge,REVERSED);
+    assert mixed.coverage.feedback_found == 2;
+    assert mixed.coverage.feedback_queries > 0 && mixed.coverage.feedback_queries <= 4096;
+}
+
+#[test]
+fn feedback_reuses_one_equality_for_several_nested_matches() uses alloc {
+    let a = 0x8e5405b113a79861u64;
+    let points = [a,0x935b13b1fc678400, a,0x3d27bbe92991d665, a,0xa432356a61fe7329];
+    let s = check_isolated_points(&points,SHARED);
+    assert s.coverage.feedback_found == 3;
+}
+
+#[test]
+fn opaque_probes_follow_multiple_near_maximum_points_using_only_labels() uses alloc {
+    let m = u64::MAX;
+    let points = [m-7,m-36, m-49,m-63, m-54,m-11];
+    let s = check_isolated_points(&points,BLIND);
+    assert s.coverage.feedback_queries == 0 && s.coverage.feedback_found == 0;
+    assert s.coverage.opaque_found == 3;
+}
+
+#[test]
+fn opaque_power_hit_releases_the_unused_small_grid_budget() uses alloc {
+    let points = [(1u64 << 60)-1,1u64 << 57,
+                  1u64 << 12,(1u64 << 10)+1,
+                  (1u64 << 9)+1,(1u64 << 11)-1];
+    let s = check_isolated_points(&points,BLIND);
+    assert s.coverage.opaque_found == 3 && s.coverage.grid_side == 0;
+    assert s.coverage.opaque_queries > LIMIT*3/5;
+    assert s.coverage.opaque_queries <= 46000+2+8*(points.len()/2);
+}
+
+fn failed_repair(s: &Session, count: usize) uses alloc {
+    assert std::bytes::equal(&s.error,b"program induction exhausted its work budget");
+    assert s.coverage.found == count && s.coverage.corrections == 0 && s.coverage.refits == 1;
+    let mut code: Vec<Step> = vec_new();
+    assert !checked::publish(&s,&mut code);
+}
+
+#[test]
+fn feedback_rejects_a_second_disagreement_at_a_diagonal_neighbor() uses alloc {
+    let widths = [64usize;2];
+    let rows = [21u64,77, 980,214];
+    let x = 0x4a7668b3dd1953b8u64;
+    let y = 0x9e1ba243bafe0893u64;
+    let mut s = start(&widths,&rows,true,1,LIMIT);
+    let mut row = [0u64;2];
+    while true {
+        let status = checked::next(&mut s,&mut row);
+        if status == bank::WORK { break; }
+        assert status == bank::OPEN;
+        // Only the first exception supplies a comparison on the second axis.
+        let mut trace = [0u8;2];
+        trace[0] = compare(row[0],x);
+        let mut n = 1usize;
+        if row[0] == x { trace[1] = compare(row[1],y); n = 2; }
+        let hit = (row[0] == x && row[1] == y) || (row[0] == x+1 && row[1] == y-1);
+        let label = if hit { 1u64 } else { 0u64 };
+        assert checked::answer_orders(&mut s,label,&trace[0..n]);
+    }
+    failed_repair(&s,2);
+}
+
+#[test]
+fn feedback_handles_an_earlier_guard_at_the_midpoint_or_endpoint() uses alloc {
+    let mid = u64::MAX/2;
+    let edges = [mid,u64::MAX];
+    for i in 0usize..2 {
+        let points = [edges[i],0x1679, mid-11,0x1532, mid+29,0x4691];
+        let s = check_isolated_points(&points,DIRECT);
+        assert s.coverage.corrections == 3;
+    }
+}
+
+#[test]
+fn five_observed_exceptions_do_not_publish_a_partial_repair() uses alloc {
+    let widths = [64usize;2];
+    let rows = [19u64,71, 91,30];
+    let ys = [371u64,1711,671,8199,9045];
+    let mut s = start(&widths,&rows,true,1,LIMIT);
+    let mut row = [0u64;2];
+    while true {
+        let status = checked::next(&mut s,&mut row);
+        if status == bank::WORK { break; }
+        assert status == bank::OPEN;
+        let mut orders = [0u8;6];
+        orders[0] = compare(row[0],789456);
+        let mut n = 1usize;
+        let mut label = 0u64;
+        if row[0] == 789456 {
+            for i in 0usize..ys.len() {
+                orders[n] = compare(row[1],ys[i]);
+                n += 1;
+                if row[1] == ys[i] { label = 1; break; }
+            }
+        }
+        assert checked::answer_orders(&mut s,label,&orders[0..n]);
+    }
+    failed_repair(&s,5);
+    assert s.coverage.feedback_found == 5 && s.stats.queries < LIMIT;
+}

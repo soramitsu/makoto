@@ -65,11 +65,11 @@ S1_OPEN_DRIVER="$exe" sh "$here/check.sh"
 
 For the shared checker repeat the sequence with `here=formal/lean/audit/S1/loan_cases`,
 `exe=$work/target/release/s1_loan_cases` and the final command
-`S1_LOAN_DRIVER="$exe" sh "$here/check.sh" --rust`. Replace the initial
+`S1_LOAN_DRIVER="$exe" sh "$here/check.sh" --live`. Replace the initial
 source copy with `sh "$here/build.sh" "$work" "$KAMOTSU"` so that the
 temporary package also contains the shared Core tree library. Its tested
-build discharged 5,958 obligations. The Rust comparison needs the local Rust
-toolchain and the locked Cargo dependencies available offline.
+build discharged 5,958 obligations. The live comparison builds the observers
+of the production modules with the compiler named by `MAKOTO_SEED`.
 
 The archived reports identify the original scripts by digest. Their
 [historical fields](archive.json) remain unchanged. The release host

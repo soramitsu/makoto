@@ -1,0 +1,32 @@
+[
+  {
+    "start": "fn new_row(",
+    "stop": "fn is_constant(",
+    "expected": "fn new_row(s: &mut Lower, constant: i128) -> u64 uses alloc { let width = s.f.width; let row = s.f.cells.len()/(2*width); push(&mut s.f.cells,low(constant)); push(&mut s.f.cells,high(constant)); for i in 1usize..width { push(&mut s.f.cells,0); push(&mut s.f.cells,0); } row as u64 } fn at(s: &Lower, row: u64, i: usize) -> i128 { let k = 2*((row as usize)*s.f.width+i); join(s.f.cells[k],s.f.cells[k+1]) } fn put(s: &mut Lower, row: u64, i: usize, v: i128) { let k = 2*((row as usize)*s.f.width+i); s.f.cells[k] = low(v); s.f.cells[k+1] = high(v); }"
+  },
+  {
+    "start": "fn is_constant(",
+    "stop": "fn reduce_row(",
+    "expected": "fn is_constant(s: &Lower, row: u64) -> bool { for i in 1usize..s.f.width { if at(&s,row,i) != 0 { return false; } } true } const ROW_ADD: u64 = 0; const ROW_SUB: u64 = 1; const NO_ROW: u64 = 18446744073709551615; fn combine(s: &mut Lower, a: u64, b: u64, op: u64) -> u64 uses alloc { let row = new_row(&mut s,0); for i in 0usize..s.f.width { let x = at(&s,a,i); let y = at(&s,b,i); let r = if op == ROW_ADD { np_num::add(x,y) } else { np_num::sub(x,y) }; if !r.good { return NO_ROW; } put(&mut s,row,i,r.v); } row } fn scale(s: &mut Lower, a: u64, n: i128) -> u64 uses alloc { let row = new_row(&mut s,0); for i in 0usize..s.f.width { let r = np_num::mul(at(&s,a,i),n); if !r.good { return NO_ROW; } put(&mut s,row,i,r.v); } row }"
+  },
+  {
+    "start": "fn variable(",
+    "stop": "fn visit(",
+    "expected": "fn variable(s: &mut Lower, g: &Goal, id: u64, t: &mut Terms) -> Value uses alloc { let l = get(&s.locals,id); if l != 0 { return kept(&s,l); } let b = get(&s.bound,id); if b == 0 { return invalid(&mut s,b\"unbound variable in native proof goal\",&mut t); } let position = (b-1) as usize; let c = g.binders[BIND*position+1]; let k = kind(&t,c); if k == OPTION_C { return unsupported(&mut s,b\"unsupported option value\",&mut t); } if k == VECTOR_C { return unsupported(&mut s,b\"unsupported vector value\",&mut t); } if k == MAP_C || k == SET_C { return unsupported(&mut s,b\"unsupported mathematical collection\",&mut t); } if k == NAMED_C { return unsupported(&mut s,b\"unsupported record or enum value\",&mut t); } if k == UNIT_C { return unsupported(&mut s,b\"unsupported unit value\",&mut t); } if s.columns[position] != 0 { return kept(&s,s.held[position]); } if s.used >= MAX_VARS { return invalid(&mut s,b\"native proof limit: referenced variables\",&mut t); } let column = s.used+1; let row = new_row(&mut s,0); put(&mut s,row,column,1); let mut v = Value { kind: INTEGER, a: row, b: 0 }; if k == BOOL_C || k == PROP_C { let e = nonnegative(&mut s,row); let sort = if k == BOOL_C { BOOLEAN } else { PROPOSITION }; v = Value { kind: sort, a: e, b: 0 }; } else if k == LIST_C { // Every actual list has a length, which is not negative. let own = copy_row(&mut s,row); let fact = nonnegative(&mut s,own); push(&mut s.lengths,fact); v = Value { kind: SEQUENCE, a: row, b: arg(&t,c,0) }; } else if k != INT_C { return ill_sorted(&mut s,&mut t); } s.used = column; s.columns[position] = column as u64; let h = keep(&mut s,v); s.held[position] = h; v }"
+  },
+  {
+    "start": "fn integers(",
+    "stop": "fn binary(",
+    "expected": "fn integers(s: &mut Lower, op: u64, a: u64, b: u64, t: &mut Terms) -> Value uses alloc { if op >= EQ && op <= GE { return compare(&mut s,op,a,b,&mut t); } let mut row = NO_ROW; if op == ADD { row = combine(&mut s,a,b,ROW_ADD); } else if op == SUB { row = combine(&mut s,a,b,ROW_SUB); } else if op == MUL && is_constant(&s,a) { let n = at(&s,a,0); row = scale(&mut s,b,n); } else if op == MUL && is_constant(&s,b) { let n = at(&s,b,0); row = scale(&mut s,a,n); } else if op == MUL { return unsupported(&mut s,b\"unsupported nonlinear integer product\",&mut t); } else if op == DIV || op == MOD { return unsupported(&mut s,b\"unsupported integer division or remainder\",&mut t); } else { return ill_sorted(&mut s,&mut t); } if row == NO_ROW { return overflow(&mut s,&mut t); } Value { kind: INTEGER, a: row, b: 0 } }"
+  },
+  {
+    "start": "if !visit(&mut s,depth,&mut t)",
+    "stop": "if k == APP {",
+    "expected": "if !visit(&mut s,depth,&mut t) { return no_value(); } let child = depth+1; let k = kind(&t,a); if k == VAR { let id = arg(&t,a,0); return variable(&mut s,&g,id,&mut t); } if k == INT { let n = int_value(&t,a); if !n.good { return overflow(&mut s,&mut t); } let row = new_row(&mut s,n.v); return Value { kind: INTEGER, a: row, b: 0 }; } if k == TRUE || k == FALSE { let e = truth(&mut s,k == TRUE); return truth_value(PROPOSITION,e); } if k == BTRUE || k == BFALSE { let e = truth(&mut s,k == BTRUE); return truth_value(BOOLEAN,e); } if k == NOT || k == BNOT { let want = if k == NOT { PROPOSITION } else { BOOLEAN }; let v = part(&mut s,&g,a,0,child,want,&mut t); if v.kind == NOTHING { return v; } let e = negate(&mut s,v.a); return truth_value(want,e); } if k == NEG { let v = part(&mut s,&g,a,0,child,INTEGER,&mut t); if v.kind == NOTHING { return v; } let row = scale(&mut s,v.a,-1); if row == NO_ROW { return overflow(&mut s,&mut t); } return Value { kind: INTEGER, a: row, b: 0 }; } if k == INFIX { let x = operand_value(&mut s,&g,a,1,child,&mut t); if x.kind == NOTHING { return x; } let y = operand_value(&mut s,&g,a,2,child,&mut t); if y.kind == NOTHING { return y; } let op = arg(&t,a,0); return binary(&mut s,op,x,y,&mut t); }"
+  },
+  {
+    "start": "if k == LET {",
+    "stop": "if k == LIST {",
+    "expected": "if k == LET { let v = operand_value(&mut s,&g,a,2,child,&mut t); if v.kind == NOTHING { return v; } let id = arg(&t,a,0); if !has_carrier(v,arg(&t,a,1),&t) || get(&s.locals,id) != 0 || get(&s.bound,id) != 0 { return ill_sorted(&mut s,&mut t); } let h = keep(&mut s,v); set(&mut s.locals,id,h); let r = operand_value(&mut s,&g,a,3,child,&mut t); set(&mut s.locals,id,0); return r; }"
+  }
+]

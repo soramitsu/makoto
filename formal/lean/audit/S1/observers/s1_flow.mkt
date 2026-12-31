@@ -1,0 +1,471 @@
+// The initialization states of the production validator against the rows of
+// the Lean probes, and the states themselves for the reports that a Lean
+// program compares. The validator holds its states in private; the build
+// gives this module a copy of val_body.mkt that also keeps the state after
+// each nested statement (see build.sh).
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::PROGRAM_FNS;
+use core_ids::STMTIF_COND;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_IF;
+use core_ids::STMT_KIND;
+use core_ids::TY_BOOL;
+use s1_rows::contents;
+use s1_rows::core_path;
+use s1_rows::failed;
+use s1_rows::put;
+use s1_rows::put_number;
+use s1_rows::same_text;
+use s1_rows::state_text;
+use val_body::Body;
+use val_diag::Check;
+use val_flow::State;
+use wire::Layout;
+
+// ---- Reading rows ------------------------------------------------------------
+
+pub struct Log { text: Vec<u8>, next: usize }
+
+fn log(path: &[u8]) -> Option<Log> uses alloc,fs {
+    let text = contents(&path)?;
+    Some(Log { text: text, next: 0 })
+}
+// The next line in compact form. An empty row is one that is missing.
+fn row(l: &mut Log) -> Vec<u8> uses alloc {
+    let out: Vec<u8> = vec_new();
+    let from = l.next;
+    if from >= l.text.len() { return out; }
+    let to = s1_rows::line_end(&l.text,from);
+    l.next = to+1;
+    let words = match std::json_text::compact(&l.text[from..to]) { Some(words) => words, None => { return out; }, };
+    words
+}
+fn ended(l: &Log) -> bool { l.next >= l.text.len() }
+
+// "join mismatch at " and where, as WHAT NUMBER WHAT.
+fn mismatch(before: &[u8], n: u64, after: &[u8]) uses alloc,io {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,b"join mismatch at ");
+    put(&mut out,&before);
+    put_number(&mut out,n);
+    put(&mut out,&after);
+    failed(&out);
+}
+fn refused(before: &[u8], n: u64, p: &Image, v: &Check) uses alloc,io {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,&before);
+    put(&mut out,b" ");
+    put_number(&mut out,n);
+    put(&mut out,b": ");
+    let words = val_diag::render(&p,&v);
+    put(&mut out,&words);
+    failed(&out);
+}
+
+// ---- Joins -------------------------------------------------------------------
+
+const STATES: usize = 65;
+
+fn common(a: usize, b: usize) -> usize {
+    if a == 0 || (b > 0 && b < a) { b } else { a }
+}
+fn shorten(v: &mut Vec<u8>, n: usize) {
+    while v.len() > n { let last = v.len()-1; let cut = vec_remove(&mut v,last); }
+}
+// The first `locals` of a saved state that has `size` of them.
+fn part(kept: &val_flow::Store, at: usize, size: usize, locals: usize) -> State uses alloc {
+    let mut st = val_flow::load(&kept,at,if size == 0 { locals } else { size });
+    shorten(&mut st.whole,locals);
+    shorten(&mut st.maybe,locals);
+    st
+}
+
+pub fn joins(path: &[u8]) -> Option<()> uses alloc,fs,io {
+    let s = image::schema()?;
+    let place = wire::named(&s,b"Place")?;
+    let mut l = log(&path)?;
+    // The steps of the places in the rows lie in this image.
+    let mut p = image::decode(&s,place,b"{\"local\":0,\"proj\":[]}")?;
+    let mut kept = val_flow::new_store();
+    let mut at: Vec<usize> = vec_new();
+    let mut sizes: Vec<usize> = vec_new();
+    let mut texts: Vec<u8> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
+    core_types::append_index(&mut ends,0usize);
+    for i in 0usize..STATES {
+        let words = row(&mut l);
+        let st = s1_rows::read_state(&s,&mut p,&words)?;
+        let own = state_text(&s,&p,&st)?;
+        if !same_text(&own,&words) { failed(b"a state that is not in the form of the rows"); return None; }
+        if st.live == (i == 0) { failed(b"the first state alone is empty"); return None; }
+        for j in 0usize..i { if same_text(&texts[ends[j]..ends[j+1]],&own) { failed(b"repeated state"); return None; } }
+        put(&mut texts,&own);
+        let end = texts.len();
+        core_types::append_index(&mut ends,end);
+        let saved = val_flow::save(&mut kept,&st);
+        core_types::append_index(&mut at,saved);
+        core_types::append_index(&mut sizes,st.whole.len());
+    }
+    let mut count = 0u64;
+    for i in 0usize..STATES {
+        for j in 0usize..STATES {
+            // All states of one body have the same locals, and production joins
+            // no others. Where the sizes in the rows differ, the join is on the
+            // locals of both, and the empty state has those of its partner.
+            let locals = common(sizes[i],sizes[j]);
+            let mut left = part(&kept,at[i],sizes[i],locals);
+            let right = part(&kept,at[j],sizes[j],locals);
+            val_flow::join(&p,&mut left,&right);
+            let own = state_text(&s,&p,&left)?;
+            let words = row(&mut l);
+            if !same_text(&own,&words) {
+                let mut spot: Vec<u8> = vec_new();
+                put_number(&mut spot,i as u64);
+                put(&mut spot,b"/");
+                mismatch(&spot,j as u64,b"");
+                return None;
+            }
+            count += 1;
+        }
+    }
+    if !ended(&l) { failed(b"unexpected join rows"); return None; }
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,b"Checked ");
+    put_number(&mut out,count);
+    put(&mut out,b" joins on 65 optional states.\n");
+    print_bytes(&out);
+    Some(())
+}
+
+// ---- One body ----------------------------------------------------------------
+
+// Function i ready for its statements, as `val_items` prepares it.
+fn opened(p: &Image, v: &mut Check, i: usize) -> Body uses alloc {
+    let f = item(&p,get(&p,p.root,PROGRAM_FNS),i);
+    val_diag::enter(&p,&mut v,get(&p,f,FUNC_NAME),get(&p,f,FUNC_LOCALS));
+    let mut b = val_body::new_body(&p,&v,f,i as u64,len(&p,get(&p,f,FUNC_PARAMS)));
+    val_body::prescan(&p,&v,&mut b,get(&p,f,FUNC_BODY)-1);
+    val_body::check_inits(&p,&mut v,&b);
+    b
+}
+fn first_state(p: &Image, i: usize) -> State uses alloc {
+    let f = item(&p,get(&p,p.root,PROGRAM_FNS),i);
+    val_flow::new_state(len(&p,get(&p,f,FUNC_LOCALS)),len(&p,get(&p,f,FUNC_PARAMS)))
+}
+// Statement j of a list by itself.
+fn single(p: &mut Image, list: u64, j: usize) -> Option<u64> uses alloc {
+    let one = [item(&p,list,j)];
+    image::list(&mut p,&one)
+}
+fn valid(p: &Image) -> Check uses alloc {
+    let mut v = val_types::start(&p);
+    val_items::validate(&p,&mut v,val_items::PARTIAL);
+    v
+}
+
+// ---- Branches ----------------------------------------------------------------
+
+// Both marks of an arm's exit as a state that has no facts.
+fn exit_text(doc: &[u8], at: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let end = std::json::end(&doc,at);
+    if same_text(&doc[at..end],b"null") { put(&mut out,b"null"); return out; }
+    if end <= at+1 || end > doc.len() { return out; }
+    put(&mut out,&doc[at..end-1]);
+    put(&mut out,b",[],[],[]]");
+    out
+}
+fn agrees(s: &Layout, p: &Image, st: &State, doc: &[u8], at: usize, i: usize, what: &[u8]) -> Option<()> uses alloc,io {
+    let own = state_text(&s,&p,&st)?;
+    let words = exit_text(&doc,at);
+    if !same_text(&own,&words) { mismatch(b"branch ",i as u64,&what); return None; }
+    Some(())
+}
+
+pub struct Tally { seen: Vec<u8>, ends: Vec<usize>, programs: u64, accepted: u64, uninitialized: u64 }
+fn tally() -> Tally uses alloc {
+    let mut t = Tally { seen: vec_new(), ends: vec_new(), programs: 0, accepted: 0, uninitialized: 0 };
+    core_types::append_index(&mut t.ends,0usize);
+    t
+}
+// Count a program. Each one has to be new.
+fn fresh(t: &mut Tally, s: &Layout, p: &Image) -> Option<()> uses alloc,io {
+    let ty = wire::named(&s,b"Program")?;
+    let text = image::encode(&s,ty,&p,p.root)?;
+    for j in 0usize..t.programs as usize {
+        if same_text(&t.seen[t.ends[j]..t.ends[j+1]],&text) { failed(b"repeated program"); return None; }
+    }
+    put(&mut t.seen,&text);
+    let end = t.seen.len();
+    core_types::append_index(&mut t.ends,end);
+    t.programs += 1;
+    Some(())
+}
+
+// Exercise the operand and both arms on the emitted Core, then the real
+// dispatch of the If statement and the validator's verdict for the body.
+fn branch(t: &mut Tally, s: &Layout, doc: &[u8], i: usize) -> Option<()> uses alloc,io {
+    let at = std::json_value::array_offsets(&doc,0)?;
+    if at.len() != 5 { return None; }
+    let ty = wire::named(&s,b"Program")?;
+    let mut p = image::decode(&s,ty,&doc[at[0]..std::json::end(&doc,at[0])])?;
+    let expected = std::json_value::boolean(&doc,at[4])?;
+    let counted = fresh(&mut t,&s,&p)?;
+    let fns = get(&p,p.root,PROGRAM_FNS);
+    if len(&p,fns) != 6 { failed(b"another number of functions"); return None; }
+    let body = get(&p,item(&p,fns,5),FUNC_BODY);
+    if body == 0 { return None; }
+    let code = body-1;
+    if len(&p,code) == 0 { return None; }
+    let first = item(&p,code,0);
+    let kind = get(&p,first,STMT_KIND);
+    if tag(&p,kind) != STMTKIND_IF { failed(b"missing branch"); return None; }
+    let d = payload(&p,kind);
+    let joined = std::json::end(&doc,at[3]);
+    let returns = !same_text(&doc[at[3]..joined],b"null") && len(&p,code) > 1;
+    let whole = single(&mut p,code,0)?;
+
+    let mut v = val_types::start(&p);
+    let mut b = opened(&p,&mut v,5);
+    let mut yes = first_state(&p,5);
+    let cond = val_body::operand(&p,&mut v,&b,first,get(&p,d,STMTIF_COND),&mut yes);
+    if cond.kind != TY_BOOL { failed(b"a condition that is not Bool"); return None; }
+    let mut no = val_flow::copy_state(&yes);
+    val_body::block(&p,&mut v,&mut b,get(&p,d,STMTIF_THEN_BLOCK),&mut yes);
+    let one = agrees(&s,&p,&yes,&doc,at[1],i,b"/yes")?;
+    val_body::block(&p,&mut v,&mut b,get(&p,d,STMTIF_ELSE_BLOCK),&mut no);
+    let two = agrees(&s,&p,&no,&doc,at[2],i,b"/no")?;
+    let mut both = first_state(&p,5);
+    val_body::block(&p,&mut v,&mut b,whole,&mut both);
+    let three = agrees(&s,&p,&both,&doc,at[3],i,b"/joined")?;
+    if !val_diag::clean(&v) { refused(b"unexpected arm errors",i as u64,&p,&v); return None; }
+
+    let found = valid(&p);
+    let good = val_diag::clean(&found);
+    if good != expected { mismatch(b"branch ",i as u64,b"/verdict"); return None; }
+    if good { t.accepted += 1; return Some(()); }
+    let reason = if returns { 904u64 } else { 907u64 };
+    if found.diags.len() != 5 { refused(b"unexpected errors at branch",i as u64,&p,&found); return None; }
+    if found.diags[0] != reason { refused(b"wrong refusal at branch",i as u64,&p,&found); return None; }
+    if returns { t.uninitialized += 1; }
+    Some(())
+}
+pub fn branches(path: &[u8]) -> Option<()> uses alloc,fs,io {
+    let s = image::schema()?;
+    let mut l = log(&path)?;
+    let mut t = tally();
+    let mut i = 0usize;
+    while !ended(&l) {
+        let doc = row(&mut l);
+        let done = branch(&mut t,&s,&doc,i)?;
+        i += 1;
+    }
+    if t.programs != 48 || t.accepted != 21 || t.uninitialized != 7 { failed(b"other numbers of branches"); return None; }
+    print_bytes(b"Checked 48 If traces and function verdicts (21 accepted, 27 refused).\n");
+    Some(())
+}
+
+// ---- Verdicts on nested programs ---------------------------------------------
+
+fn nested_program(t: &mut Tally, s: &Layout, doc: &[u8], i: usize, reason: u64) -> Option<()> uses alloc,io {
+    let at = std::json_value::array_offsets(&doc,0)?;
+    if at.len() != 2 { return None; }
+    let ty = wire::named(&s,b"Program")?;
+    let p = image::decode(&s,ty,&doc[at[0]..std::json::end(&doc,at[0])])?;
+    let expected = std::json_value::boolean(&doc,at[1])?;
+    let counted = fresh(&mut t,&s,&p)?;
+    let found = valid(&p);
+    let good = val_diag::clean(&found);
+    if good != expected { mismatch(b"nested ",i as u64,b"/verdict"); return None; }
+    if good != (reason == 0) { refused(b"nested",i as u64,&p,&found); return None; }
+    let mut n = 0usize;
+    while n < found.diags.len() {
+        if found.diags[n] != reason { refused(b"nested",i as u64,&p,&found); return None; }
+        n += 5;
+    }
+    Some(())
+}
+pub fn nested(path: &[u8]) -> Option<()> uses alloc,fs,io {
+    let s = image::schema()?;
+    let mut l = log(&path)?;
+    let mut t = tally();
+    // Accepted, structure, loop depth, patterns, loop depth, structure.
+    let reasons = [0u64, 900, 922, 908, 922, 900];
+    for i in 0usize..6 {
+        let doc = row(&mut l);
+        let done = nested_program(&mut t,&s,&doc,i,reasons[i])?;
+    }
+    if !ended(&l) { failed(b"unexpected nested programs"); return None; }
+    print_bytes(b"Checked 6 nested verdicts (1 accepted, 5 refused).\n");
+    Some(())
+}
+
+// ---- Packages ----------------------------------------------------------------
+
+// The state after each outer statement of the packages in a directory. The
+// statements run on the original package without any expected field.
+pub struct Trace { out: Vec<u8>, packages: u64, slots: u64, exits: u64, levels: [u64;3] }
+fn trace() -> Trace uses alloc { Trace { out: vec_new(), packages: 0, slots: 0, exits: 0, levels: [0u64;3] } }
+
+const COMPARE: usize = 0;
+const SERVICE: usize = 1;
+const NESTED: usize = 2;
+
+fn put_row(out: &mut Vec<u8>, name: &[u8], slot: usize, numbers: &[u64], state: &[u8]) uses alloc {
+    put(&mut out,b"[\"");
+    put(&mut out,&name);
+    put(&mut out,b"\",");
+    put_number(&mut out,slot as u64);
+    for i in 0usize..numbers.len() { put(&mut out,b","); put_number(&mut out,numbers[i]); }
+    put(&mut out,b",");
+    put(&mut out,&state);
+    put(&mut out,b"]\n");
+}
+// One state of an outer statement: printed, or compared with the next row.
+fn outer(t: &mut Trace, l: &mut Log, form: usize, name: &[u8], slot: usize, position: usize, state: &[u8]) -> Option<()> uses alloc,io {
+    if form == NESTED { return Some(()); }
+    if form == SERVICE { let numbers = [position as u64]; put_row(&mut t.out,&name,slot,&numbers,&state); return Some(()); }
+    if ended(&l) { failed(b"join mismatch at windows length"); return None; }
+    let doc = row(&mut l);
+    let at = std::json_value::array_offsets(&doc,0)?;
+    if at.len() != 4 { return None; }
+    let package = std::json_value::string(&doc,at[0])?;
+    let i = std::json_value::unsigned(&doc,at[1])?;
+    let j = std::json_value::unsigned(&doc,at[2])?;
+    if !same_text(&package,&name) || i != slot as u64 || j != position as u64 { failed(b"join mismatch at windows identity"); return None; }
+    if !same_text(&doc[at[3]..std::json::end(&doc,at[3])],&state) {
+        let mut spot: Vec<u8> = vec_new();
+        put(&mut spot,b"windows ");
+        put(&mut spot,&name);
+        put(&mut spot,b"/");
+        put_number(&mut spot,slot as u64);
+        put(&mut spot,b"/");
+        mismatch(&spot,position as u64,b"");
+        return None;
+    }
+    Some(())
+}
+// The states after the nested statements that the last pass went through.
+fn inner(t: &mut Trace, s: &Layout, p: &Image, b: &Body, name: &[u8], slot: usize, locals: usize) -> Option<()> uses alloc,io {
+    let mut n = 0usize;
+    while n < b.rows.len() {
+        let level = b.rows[n];
+        let site = b.rows[n+1];
+        let mut m = 0usize;
+        while m < n { if b.rows[m+1] == site { failed(b"repeated site"); return None; } m += 3; }
+        if level < 1 || level > 3 { failed(b"a level that the report does not know"); return None; }
+        t.levels[(level-1) as usize] += 1;
+        let st = val_flow::load(&b.kept,b.rows[n+2] as usize,locals);
+        let own = state_text(&s,&p,&st)?;
+        let numbers = [level, site];
+        put_row(&mut t.out,&name,slot,&numbers,&own);
+        n += 3;
+    }
+    Some(())
+}
+fn body(t: &mut Trace, l: &mut Log, s: &Layout, p: &mut Image, form: usize, name: &[u8], slot: usize) -> Option<()> uses alloc,io {
+    let code = get(&p,item(&p,get(&p,p.root,PROGRAM_FNS),slot),FUNC_BODY)-1;
+    let mut parts: Vec<u64> = vec_new();
+    let n = len(&p,code);
+    for j in 0usize..n { let one = single(&mut p,code,j)?; core_types::append(&mut parts,one); }
+    let mut v = val_types::start(&p);
+    let mut b = opened(&p,&mut v,slot);
+    let mut st = first_state(&p,slot);
+    let start = state_text(&s,&p,&st)?;
+    let first = outer(&mut t,&mut l,form,&name,slot,0,&start)?;
+    t.slots += 1;
+    for j in 0usize..n {
+        if !st.live { failed(b"a statement after the end of a body"); return None; }
+        val_body::block(&p,&mut v,&mut b,parts[j],&mut st);
+        let own = state_text(&s,&p,&st)?;
+        let next = outer(&mut t,&mut l,form,&name,slot,j+1,&own)?;
+        t.exits += 1;
+    }
+    if !val_diag::clean(&v) { refused(&name,slot as u64,&p,&v); return None; }
+    if st.live || b.level != 0 { failed(b"a body without an end"); return None; }
+    if form == NESTED { let done = inner(&mut t,&s,&p,&b,&name,slot,st.whole.len())?; }
+    Some(())
+}
+// The Echo functions that use shared and task handles. The comparison leaves
+// them out and the service report has them alone.
+fn handles(name: &[u8], slot: usize) -> bool { same_text(&name,b"echo") && (slot == 7 || slot == 10 || slot == 14) }
+
+fn package(t: &mut Trace, l: &mut Log, s: &Layout, form: usize, path: &[u8], name: &[u8]) -> Option<()> uses alloc,fs,io {
+    let core = contents(&path)?;
+    let mut p = s1_rows::program(&s,&core)?;
+    let found = valid(&p);
+    if !val_diag::clean(&found) { refused(&name,0,&p,&found); return None; }
+    t.packages += 1;
+    let n = len(&p,get(&p,p.root,PROGRAM_FNS));
+    for i in 0usize..n {
+        if get(&p,item(&p,get(&p,p.root,PROGRAM_FNS),i),FUNC_BODY) == 0 { continue; }
+        if form != NESTED && handles(&name,i) != (form == SERVICE) { continue; }
+        let done = body(&mut t,&mut l,&s,&mut p,form,&name,i)?;
+    }
+    Some(())
+}
+// The packages that DIR/packages names, each once.
+fn packages(t: &mut Trace, l: &mut Log, form: usize, dir: &[u8]) -> Option<()> uses alloc,fs,io {
+    let s = image::schema()?;
+    let path = match std::path::join(&dir,b"packages") { Ok(path) => path, Err(_) => { return None; }, };
+    let names = contents(&path)?;
+    let mut from: Vec<usize> = vec_new();
+    let mut to: Vec<usize> = vec_new();
+    let mut at = 0usize;
+    while at < names.len() {
+        if names[at] <= 32 { at += 1; continue; }
+        let start = at;
+        while at < names.len() && names[at] > 32 { at += 1; }
+        for j in 0usize..from.len() { if same_text(&names[from[j]..to[j]],&names[start..at]) { failed(b"repeated package"); return None; } }
+        core_types::append_index(&mut from,start);
+        core_types::append_index(&mut to,at);
+        let file = core_path(&dir,&names[start..at]);
+        let done = package(&mut t,&mut l,&s,form,&file,&names[start..at])?;
+    }
+    Some(())
+}
+
+pub fn windows(rows: &[u8], dir: &[u8]) -> Option<()> uses alloc,fs,io {
+    let mut l = log(&rows)?;
+    let mut t = trace();
+    let done = packages(&mut t,&mut l,COMPARE,&dir)?;
+    if !ended(&l) { failed(b"unexpected rows"); return None; }
+    if t.packages != 15 || t.slots != 71 || t.exits != 764 { failed(b"other numbers of packages, slots or exits"); return None; }
+    print_bytes(b"Checked 71 Windows starts and 764 statement exits in 15 programs.\n");
+    Some(())
+}
+fn nothing() -> Log uses alloc { Log { text: vec_new(), next: 0 } }
+
+// Print the states of the three Echo functions with handles.
+pub fn service(core: &[u8]) -> Option<()> uses alloc,fs,io {
+    let s = image::schema()?;
+    let mut l = nothing();
+    let mut t = trace();
+    let done = package(&mut t,&mut l,&s,SERVICE,&core,b"echo")?;
+    // 13, 28 and 2 statements.
+    if t.slots != 3 || t.exits != 43 { failed(b"other numbers of slots or exits"); return None; }
+    print_bytes(&t.out);
+    Some(())
+}
+// Print the state after every nested statement of the packages.
+pub fn nested_exits(dir: &[u8]) -> Option<()> uses alloc,fs,io {
+    let mut l = nothing();
+    let mut t = trace();
+    let done = packages(&mut t,&mut l,NESTED,&dir)?;
+    if t.packages != 15 || t.slots != 74 || t.levels[0] != 395 || t.levels[1] != 93 || t.levels[2] != 8 {
+        failed(b"other numbers of packages, entries or nested exits");
+        return None;
+    }
+    print_bytes(&t.out);
+    Some(())
+}

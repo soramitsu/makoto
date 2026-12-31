@@ -183,9 +183,9 @@ six missing-contract diagnostics to name their expected first callers.
 The [matrix checks](render/matrix/src/main.mkt) compare binder names,
 carriers and changed digest positions in the original observer order.
 They also produce all 729 call sources and compare 1,104 drop decisions
-with the Rust validator. Run `formal/lean/audit/S1/render/matrix/test.sh`
+with the production validator. Run `formal/lean/audit/S1/render/matrix/test.sh`
 to exercise the call matrix and changed-row tests. Pass a compiled
-[drop observer](drop_matrix.rs) as its sole argument to compare the full
+[drop observer](observers/drops.mkt) as its sole argument to compare the full
 validator output and check missing, reordered and altered rows.
 
 The [decoder controls](inputs/controls/src/main.mkt) apply 50 independent
@@ -463,7 +463,7 @@ and scheduler have distinct reallocation paths.
 
 ### Checked addition and scheduled execution
 
-[production.rs](production.rs) observes the checked program, its canonical
+The [observer](observers/production.mkt) prints the checked program, its canonical
 bytes, and every raw obligation and emitted statement. Binder occurrences
 are indexed by position. [Production](Production.lean) recovers the two
 operand slots and bound and checks the whole declaration and statement
@@ -775,7 +775,7 @@ and instruction sequence and reads the literal arguments, stores and
 contract values. [ProjectionGoals](ProjectionGoals.lean) constructs the
 ordered conditions. [ProjectionTerms](ProjectionTerms.lean) interprets
 the typed expressions and [ProjectionPrint](ProjectionPrint.lean) checks
-the binder scopes and printed statements. The [observer](production.rs)
+the binder scopes and printed statements. The [observer](observers/production.mkt)
 exports the raw terms before proof search. The [comparison](render/fixtures/Projection.json)
 also checks the definitions, statement digests and changed rows.
 
@@ -895,7 +895,7 @@ contents of the three byte vectors, it also proves that the sibling
 of the released field remains readable after the tail is released.
 Dropping this last vector clears the root.
 
-The [probe](drop_matrix.rs) enumerates eight drop sets in each arm
+The [probe](observers/drops.mkt) enumerates eight drop sets in each arm
 and eight continuations in each of two modes. One mode drops the
 remaining vectors and returns. The other replaces the missing owners
 of a mutable reference before return. All 1,024 verdicts agree with

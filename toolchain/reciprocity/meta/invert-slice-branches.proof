@@ -1,0 +1,65 @@
+; The miss evaluates all three field accessors, even though PRIM
+; uses only the tag and first operand. Preserve the rule read bound
+; separately from the comparison with the rule count.
+(def FbDispatch (-> RwAddr JwIndex PdUnary PdUnary RwAddr BiI FgPost BiI BiI PnOut)
+  (fn word RwAddr idx JwIndex ptr PdUnary rp PdUnary heap RwAddr len BiI post FgPost
+      a BiI f BiI v MsWord U MsState
+    (let k (heap (ptr a)) (let x (idx (heap (ptr f)))
+      (Pi R Prop (-> (-> (McWordEq k (word Pk1)) R)
+                     (-> (McWordEq k (word Pk3)) R)
+                     (-> (McWordEq k (word (BiS Pk11))) R)
+                     (-> (Not (McWordEq k (word LuTag))) R)
+                     (Pi j BiI (let z (heap (rp j))
+                       (-> (McWordEq k (word LuTag)) (BiNe x LuZero) (LuBound x Pk11)
+                           (PdPlus j LuPrev x) (BiLt j Pk11)
+                           (FbTail ptr heap len post a (idx z) z v U) R))) R))))))
+(def FbAfter (-> RwAddr JwIndex PdUnary PdUnary RwAddr BiI FgPost MsState BiI BiI PnOut)
+  (fn word RwAddr idx JwIndex ptr PdUnary rp PdUnary heap RwAddr len BiI post FgPost
+      S MsState a BiI p BiI v MsWord U MsState
+    (Pi R Prop
+      (-> (Pi r BiI (-> (Not (McWordEq (heap (ptr p)) McZero)) (PdPlus a Pk6 r) (BiLt r len)
+            (Pi P PnOut (-> (P (heap (ptr r)) S) (P v U))) R))
+          (Pi f BiI y BiI (-> (McWordEq (heap (ptr p)) McZero) (BiLt a len)
+            (PdPlus a Pk1 f) (BiLt f len) (PdPlus a Pk2 y) (BiLt y len)
+            (FbDispatch word idx ptr rp heap len post a f v U) R))
+          R))))
+(thm FbBranches
+  (-> BiInj BiSep (Pi word RwAddr idx JwIndex ptr PdUnary rp PdUnary heap RwAddr len BiI
+      post FgPost S MsState t MsWord p BiI v MsWord U MsState
+    (-> (BiNat len) (JwRange word idx len) (FbBase ptr)
+        (FbAfter word idx ptr rp heap len post S (idx t) p v U)
+        (FzRest word idx (FbAt ptr heap) (FbAt rp heap) len post S t p v U))))
+  (fn inj BiInj sep BiSep word RwAddr idx JwIndex ptr PdUnary rp PdUnary heap RwAddr len BiI
+      post FgPost S MsState t MsWord p BiI v MsWord U MsState
+      nat (BiNat len) range (JwRange word idx len) base (FbBase ptr)
+      after (FbAfter word idx ptr rp heap len post S (idx t) p v U)
+    (let a (idx t) (let buf (FbAt ptr heap) (let rules (FbAt rp heap) (let k (buf a)
+      (fn P PnOut
+          reuse (Pi r BiI (-> (Not (McWordEq (buf p) McZero)) (PdPlus a Pk6 r) (P (buf r) S)))
+          sort (-> (McWordEq k (word Pk1)) (P v U))
+          local (-> (McWordEq k (word Pk3)) (P v U))
+          sealed (-> (McWordEq k (word (BiS Pk11))) (P v U))
+          other (-> (Not (McWordEq k (word LuTag))) (P v U))
+          write (Pi f BiI j BiI c BiI q BiI out RwAddr W MsState
+            (let x (idx (buf f)) (let z (rules j)
+              (-> (McWordEq (buf p) McZero) (PdPlus a Pk1 f) (McWordEq k (word LuTag))
+                  (BiNe x LuZero) (LuBound x Pk11) (PdPlus j LuPrev x)
+                  (Not (McWordEq z McZero)) (PdPlus (idx z) Pk3 c) (McWordEq (buf c) McZero)
+                  (PdPlus a LuCache q) (FgAssign word buf out len q z)
+                  (post out W) (P z W)))))
+        (after (P v U)
+          (fn r BiI nz (Not (McWordEq (buf p) McZero)) plus (PdPlus a Pk6 r) bound (BiLt r len)
+              leave (Pi Q PnOut (-> (Q (buf r) S) (Q v U)))
+            (leave P (reuse r nz plus)))
+          (fn f BiI y BiI empty (McWordEq (buf p) McZero) read (BiLt a len)
+              first (PdPlus a Pk1 f) one (BiLt f len) second (PdPlus a Pk2 y) two (BiLt y len)
+              cases (FbDispatch word idx ptr rp heap len post a f v U)
+            (let x (idx (buf f))
+              (cases (P v U) sort local sealed other
+                (fn j BiI tag (McWordEq k (word LuTag)) nz (BiNe x LuZero) fit (LuBound x Pk11)
+                    sub (PdPlus j LuPrev x) bound (BiLt j Pk11)
+                    tail (FbTail ptr heap len post a (idx (rules j)) (rules j) v U)
+                  (let z (rules j)
+                    (FbReturn inj sep word idx ptr heap len post a z v U nat range base tail P
+                      (fn c BiI q BiI out RwAddr
+                        (write f j c q out U empty first tag nz fit sub))))))))))))))))

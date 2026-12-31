@@ -7,11 +7,15 @@
 //   parse(text, doc, problem) -> root     the same values in any layout and
 //                                         order of keys, for records whose
 //                                         digests are computed again
+//   any(text, doc, problem) -> root       every JSON value, for files that
+//                                         other programs write
 //   utf8_problem(text)                    empty for valid UTF-8
 //   MAX_DEPTH                             nesting that is accepted
 //
-// Both refuse numbers that are no signed 64-bit integers, and repeated keys.
-// text must be valid UTF-8. Text that is not JSON at all is explained with a
+// read and parse refuse numbers that are no signed 64-bit integers, and
+// repeated keys. Their text must be valid UTF-8. any keeps such a number as
+// a FLOAT with its text, keeps repeated keys, of which the last one counts,
+// and refuses a string that is not UTF-8. Text that is not JSON at all is explained with a
 // line and a column, counted in bytes.
 
 use cert_text::byte;
@@ -27,7 +31,7 @@ pub const MAX_DEPTH: usize = 127;
 // One level for the value and one for the list or object around it.
 const DEPTH: usize = 256;
 
-const MESSAGES: [u8; 449] = b"\nEOF while parsing a list\nEOF while parsing an object\nEOF while parsing a string\nEOF while parsing a value\nexpected `:`\nexpected `,` or `]`\nexpected `,` or `}`\nexpected ident\nexpected value\ninvalid escape\ninvalid number\nnumber out of range\ncontrol character (\\u0000-\\u001F) found while parsing a string\nkey must be a string\nlone leading surrogate in hex escape\ntrailing comma\ntrailing characters\nunexpected end of hex escape\nrecursion limit exceeded";
+const MESSAGES: [u8; 476] = b"\nEOF while parsing a list\nEOF while parsing an object\nEOF while parsing a string\nEOF while parsing a value\nexpected `:`\nexpected `,` or `]`\nexpected `,` or `}`\nexpected ident\nexpected value\ninvalid escape\ninvalid number\nnumber out of range\ncontrol character (\\u0000-\\u001F) found while parsing a string\nkey must be a string\nlone leading surrogate in hex escape\ntrailing comma\ntrailing characters\nunexpected end of hex escape\nrecursion limit exceeded\ninvalid unicode code point";
 const END_LIST: usize = 1;
 const END_OBJECT: usize = 2;
 const END_STRING: usize = 3;
@@ -47,10 +51,12 @@ const COMMA: usize = 16;
 const TRAILING: usize = 17;
 const END_HEX: usize = 18;
 const LIMIT: usize = 19;
+const CODE_POINT: usize = 20;
 
 // The offset, the first problem and its offset, and the last hex escape.
-// disorder is set when a key is not above the one before it.
-struct Cursor { at: usize, problem: usize, place: usize, unit: u32, disorder: bool, floats: bool }
+// disorder is set when a key is not above the one before it. foreign asks
+// for a look at the bytes of each string.
+struct Cursor { at: usize, problem: usize, place: usize, unit: u32, disorder: bool, floats: bool, foreign: bool }
 
 fn fail(c: &mut Cursor, problem: usize) -> bool {
     c.problem = problem;
@@ -144,6 +150,7 @@ fn string(c: &mut Cursor, s: &[u8], pool: &mut Vec<u8>) -> bool uses alloc {
         if b == 34 {
             put(&mut pool,&s[start..c.at]);
             c.at += 1;
+            if c.foreign && cert_text::fault(&pool,0).size != 0 { return fail(&mut c,CODE_POINT); }
             return true;
         }
         if b == 92 {
@@ -361,7 +368,7 @@ fn document(c: &mut Cursor, s: &[u8], d: &mut Doc, problem: &mut Vec<u8>) -> usi
     }
     if c.problem == 0 { return root; }
     let words = cert_text::line(&MESSAGES,c.problem);
-    put(&mut problem,b"invalid JSON: ");
+    if !c.foreign { put(&mut problem,b"invalid JSON: "); }
     put(&mut problem,&words);
     put_place(&mut problem,&s,c.place);
     NONE
@@ -377,7 +384,7 @@ fn whole_numbers(d: &Doc, root: usize, problem: &mut Vec<u8>) -> bool uses alloc
 }
 
 pub fn read(s: &[u8], d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc {
-    let mut c = Cursor { at: 0, problem: 0, place: 0, unit: 0, disorder: false, floats: false };
+    let mut c = Cursor { at: 0, problem: 0, place: 0, unit: 0, disorder: false, floats: false, foreign: false };
     let root = document(&mut c,&s,&mut d,&mut problem);
     if root == NONE { return NONE; }
     if c.floats && !whole_numbers(&d,root,&mut problem) { return NONE; }
@@ -407,7 +414,7 @@ fn first_repeated(d: &Doc, n: usize, depth: usize) -> usize uses alloc decreases
 }
 
 pub fn parse(s: &[u8], d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc {
-    let mut c = Cursor { at: 0, problem: 0, place: 0, unit: 0, disorder: false, floats: false };
+    let mut c = Cursor { at: 0, problem: 0, place: 0, unit: 0, disorder: false, floats: false, foreign: false };
     let root = document(&mut c,&s,&mut d,&mut problem);
     if root == NONE { return NONE; }
     if c.disorder {
@@ -421,6 +428,12 @@ pub fn parse(s: &[u8], d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc {
     }
     if c.floats && !whole_numbers(&d,root,&mut problem) { return NONE; }
     root
+}
+
+/// Every value of a JSON text. The words of a problem have no prefix.
+pub fn any(s: &[u8], d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc {
+    let mut c = Cursor { at: 0, problem: 0, place: 0, unit: 0, disorder: false, floats: false, foreign: true };
+    document(&mut c,&s,&mut d,&mut problem)
 }
 
 /// Why the bytes are not UTF-8. A sequence that stops early at the end of the

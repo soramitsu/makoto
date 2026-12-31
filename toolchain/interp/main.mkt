@@ -7,7 +7,18 @@
 //   --message-format json|human    one JSON object per message
 //   --sources DIR                  the package directory, for excerpts and
 //                                  line numbers. Later ones serve libraries.
-//   --coverage-report FILE         (test) write an LCOV line report
+//   --coverage-report FILE         write an LCOV line report
+//   --coverage-prefix TEXT         the text before each path in it
+//   --coverage-file PATH           report only this file of the program. May
+//                                  be given several times. Without it the
+//                                  files of the first source directory count.
+//   --options-told                 leave out the JSON record of the options,
+//                                  which the caller has printed
+//   --reason FILE                  (test) write to this new file why the
+//                                  status is not 0. It is not made for 0.
+//   --skip-contracts               (run) do not evaluate contracts, loop
+//                                  invariants and assertions, for a program
+//                                  whose proofs the caller has checked
 //   --steps                        (run) print the number of steps
 //
 // Status: the program's own on a return, 101 to 106 for a fault, 1 when a
@@ -48,11 +59,23 @@ struct Command {
     test: bool,
     json: bool,
     steps: bool,
+    skip: bool,
     file: Vec<u8>,
     coverage: Vec<u8>,
     // Source directories, each ended by a zero byte, or the script.
     sources: Vec<u8>,
+    // The text before each path of the coverage report, and the only program
+    // files that count, each ended by a zero byte. All do if there is none.
+    prefix: Vec<u8>,
+    prefixed: bool,
+    only: Vec<u8>,
+    // The caller has printed the record of the options.
+    options_told: bool,
+    // Where the reason of a failed test run goes.
+    reason: Vec<u8>,
     options: Options,
+    // The command line was refused with a message of its own.
+    told: bool,
 }
 
 fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
@@ -64,10 +87,16 @@ fn complain(a: &[u8], b: &[u8]) uses io {
     eprint_bytes(b"\n");
 }
 
-fn complain_of(o: &Options) uses io { complain(&o.message,b""); }
+// A refused option is reported in the words of kamotsu.
+fn complain_of(o: &Options) uses io {
+    eprint_bytes(b"error[K0001]: ");
+    eprint_bytes(&o.message);
+    eprint_bytes(b"\n");
+}
 
 fn blank() -> Command uses alloc {
-    Command { test: false, json: false, steps: false, file: vec_new(), coverage: vec_new(), sources: vec_new(), options: int_options::options() }
+    Command { test: false, json: false, steps: false, skip: false, file: vec_new(), coverage: vec_new(), sources: vec_new(),
+        prefix: vec_new(), prefixed: false, only: vec_new(), options_told: false, reason: vec_new(), options: int_options::options(), told: false }
 }
 
 // Read the command line. False after a message or for a wrong form.
@@ -84,24 +113,42 @@ fn read_command(c: &mut Command) -> bool uses alloc, env, fs, io {
         let flag = match path_argument(i) { Some(s) => s, None => { return false; }, };
         i += 1;
         if is(&flag,b"--steps") && !c.test { c.steps = true; continue; }
+        if is(&flag,b"--skip-contracts") && !c.test { c.skip = true; continue; }
+        if is(&flag,b"--options-told") { c.options_told = true; continue; }
+        // Only the prefix may be empty.
+        let length = os_arg(i,&mut tail);
         let mut value: Vec<u8> = vec_new();
-        if os_arg(i,&mut tail) != -2 { let given = match path_argument(i) { Some(s) => s, None => { return false; }, }; put(&mut value,&given); }
+        if length != -2 && length != 0 { let given = match path_argument(i) { Some(s) => s, None => { return false; }, }; put(&mut value,&given); }
+        if is(&flag,b"--coverage-prefix") && !c.prefixed && length != -2 {
+            put(&mut c.prefix,&value);
+            c.prefixed = true;
+            i += 1;
+            continue;
+        }
         let how = int_options::accept(&mut c.options,&flag,&value);
-        if how == int_options::REFUSED { complain_of(&c.options); return false; }
+        if how == int_options::REFUSED { complain_of(&c.options); c.told = true; return false; }
         i += 1;
         if how == int_options::ACCEPTED { continue; }
         if value.len() == 0 { complain(b"a value is missing after ",&flag); return false; }
         if is(&flag,b"--message-format") && is(&value,b"json") { c.json = true; }
         else if is(&flag,b"--message-format") && is(&value,b"human") { c.json = false; }
         else if is(&flag,b"--sources") { put(&mut c.sources,&value); put(&mut c.sources,b"\0"); }
-        else if is(&flag,b"--coverage-report") && c.test && c.coverage.len() == 0 { put(&mut c.coverage,&value); }
+        else if is(&flag,b"--coverage-file") { put(&mut c.only,&value); put(&mut c.only,b"\0"); }
+        else if is(&flag,b"--coverage-report") && c.coverage.len() == 0 { put(&mut c.coverage,&value); }
+        else if is(&flag,b"--reason") && c.test && c.reason.len() == 0 { put(&mut c.reason,&value); }
         else { complain(b"unknown option ",&flag); return false; }
+    }
+    if (c.prefixed || c.only.len() > 0) && c.coverage.len() == 0 {
+        complain(b"--coverage-prefix and --coverage-file need --coverage-report",b"");
+        return false;
     }
     true
 }
 
 fn load(path: &[u8]) -> Option<Image> uses alloc, fs {
-    let input = match std::file_snapshot::read(&path,67108864) { Ok(data) => data, Err(_) => { return None; }, };
+    // The reference has no limit of its own. An image takes several times the
+    // size of its text, and memory that runs out refuses the program.
+    let input = match std::file_snapshot::read(&path,4294967296) { Ok(data) => data, Err(_) => { return None; }, };
     let s = image::schema()?;
     let ty = wire::named(&s,b"Program")?;
     image::decode(&s,ty,&input)
@@ -135,6 +182,30 @@ fn load_sources(p: &Image, dirs: &[u8]) -> Sources uses alloc, fs {
     s
 }
 
+// Let only the files of `only` count in the coverage report. False after a
+// message if one of them has no source text, without which no line of it has
+// a number.
+fn count_only(p: &Image, s: &mut Sources, only: &[u8]) -> bool uses alloc, io {
+    for f in 0usize..s.files.len()/int_report::FILE {
+        let mut path: Vec<u8> = vec_new();
+        int_report::put_file(&p,f,&mut path);
+        let mut wanted = false;
+        let mut at = 0usize;
+        while at < only.len() {
+            let mut end = at;
+            while only[end] != 0 { end += 1; }
+            if is(&only[at..end],&path) { wanted = true; }
+            at = end+1;
+        }
+        s.files[int_report::FILE*f+int_report::OWNED] = if wanted { 1u64 } else { 0u64 };
+        if wanted && s.files[int_report::FILE*f+int_report::KNOWN] == 0 {
+            complain(b"no source text for --coverage-file ",&path);
+            return false;
+        }
+    }
+    true
+}
+
 fn put_member(r: &mut Report, name: &[u8], n: u64) uses alloc {
     put(&mut r.out,&name);
     int_heap::put_word(&mut r.out,n);
@@ -150,19 +221,14 @@ fn put_name_member(r: &mut Report, p: &Image, name: u64) uses alloc {
 fn put_flag(r: &mut Report, yes: bool) uses alloc { if yes { put(&mut r.out,b"true"); } else { put(&mut r.out,b"false"); } }
 
 fn show_options(r: &mut Report, o: &Options) uses alloc {
-    if !r.json || int_options::is_default(&o) { return; }
-    put(&mut r.out,b"{\"alloc_fail\":");
-    if o.alloc_mode == int_state::NEVER_FAILS { put(&mut r.out,b"null"); }
-    else {
-        if o.alloc_mode == int_state::FAILS_AT { put_member(&mut r,b"{\"at\":",o.alloc_number+1); }
-        else { put_member(&mut r,b"{\"seed\":",o.alloc_number); }
-        put(&mut r.out,b"}");
-    }
-    put(&mut r.out,b",\"kind\":\"interpreter-options\"");
-    put_member(&mut r,b",\"sched_seed\":",o.sched_seed);
-    put(&mut r.out,b",\"schema\":\"makoto.kamotsu.message.v0\",\"world\":");
-    if o.world_path.len() == 0 { put(&mut r.out,b"null"); } else { int_report::put_string(&mut r.out,&o.world_path); }
-    put(&mut r.out,b"}\n");
+    if !r.json { return; }
+    let mut how = int_record::NOTHING_FAILS;
+    let mut n = o.alloc_number;
+    // The machine counts allocations from 0.
+    if o.alloc_mode == int_state::FAILS_AT { how = int_record::NUMBER_FAILS; n += 1; }
+    if o.alloc_mode == int_state::FAILS_BY_SEED { how = int_record::SEED_FAILS; }
+    let record = int_record::options_record(o.sched_seed,how,n,&o.world_path);
+    match record { Some(line) => { put(&mut r.out,&line); }, None => { assert false; }, }
 }
 
 fn error(r: &mut Report, p: &Image, s: &Sources, code: &[u8], span: u64, text: &[u8]) uses alloc {
@@ -170,7 +236,8 @@ fn error(r: &mut Report, p: &Image, s: &Sources, code: &[u8], span: u64, text: &
     int_report::diagnostic(&mut r,&p,&s,&code,span,&text,&none);
 }
 
-fn run(x: &mut Exec, p: &Image, s: &Sources, r: &mut Report, steps: bool) -> u8 uses alloc, io {
+// `reached` is set when the entry point ran to an end that has a result.
+fn run(x: &mut Exec, p: &Image, s: &Sources, r: &mut Report, steps: bool, reached: &mut bool) -> u8 uses alloc, io {
     let mut text: Vec<u8> = vec_new();
     put(&mut text,b"running ");
     put_text(&p,get(&p,p.root,PROGRAM_PACKAGE),&mut text);
@@ -190,6 +257,7 @@ fn run(x: &mut Exec, p: &Image, s: &Sources, r: &mut Report, steps: bool) -> u8 
         error(&mut r,&p,&s,&int_show::INTERPRETER,0,&line);
         return FAILURE;
     }
+    reached = true;
     int_show::violations(&mut r,&x,&p,&s);
     let mut status = INCOMPLETE;
     if x.conformance.len() > 0 {}
@@ -217,7 +285,7 @@ fn run(x: &mut Exec, p: &Image, s: &Sources, r: &mut Report, steps: bool) -> u8 
     status
 }
 
-struct Tally { failed: u64, total: u64, incomplete: bool, broken: bool }
+struct Tally { failed: u64, total: u64, incomplete: bool, broken: bool, reason: Vec<u8> }
 
 // Give up after an error of the interpreter itself: no result of the group
 // is reported.
@@ -226,6 +294,7 @@ fn broken(x: &Exec, p: &Image, s: &Sources, r: &mut Report, t: &mut Tally) uses 
     let mut line: Vec<u8> = vec_new();
     int_show::put_internal(&x,&mut line);
     error(&mut r,&p,&s,&int_show::INTERPRETER,0,&line);
+    put(&mut t.reason,&line);
     t.broken = true;
 }
 
@@ -343,16 +412,30 @@ fn examples(x: &mut Exec, p: &Image, s: &Sources, r: &mut Report, t: &mut Tally)
     }
 }
 
-fn write_coverage(x: &Exec, p: &Image, s: &Sources, r: &mut Report, path: &[u8]) -> bool uses alloc, fs {
+// Put `text` at `path`, making missing directories and replacing a report
+// that is already there.
+fn write_report(path: &[u8], text: &[u8]) -> bool uses fs {
+    let mut k = path.len();
+    while k > 0 && path[k-1] != 47 { k -= 1; }
+    if k > 1 { match std::fs::create_dir_all(&path[0..k-1]) { Ok(_) => {}, Err(_) => { return false; }, } }
+    match std::fs::write_new(&path,&text) { Ok(_) => { return true; }, Err(e) => { if e != -17 { return false; } }, }
+    if os_unlink(&path,path.len()) < 0 { return false; }
+    match std::fs::write_new(&path,&text) { Ok(_) => true, Err(_) => false, }
+}
+
+fn write_coverage(x: &Exec, p: &Image, s: &Sources, r: &mut Report, path: &[u8], prefix: &[u8], reason: &mut Vec<u8>) -> bool uses alloc, fs {
     let rows = int_cover::spans(&x,&p);
-    let lines = int_cover::lcov(&p,&s,&rows,b"");
-    let mut good = false;
-    match std::fs::write_new(&path,&lines.text) { Ok(_) => { good = true; }, Err(_) => {}, }
+    let lines = int_cover::lcov(&p,&s,&rows,&prefix);
+    let mut line = true;
+    for i in 0usize..prefix.len() { if prefix[i] == 10 || prefix[i] == 13 { line = false; } }
+    let good = line && write_report(&path,&lines.text);
     let mut text: Vec<u8> = vec_new();
     if !good {
         put(&mut text,b"cannot write coverage report ");
         put(&mut text,&path);
+        if !line { put(&mut text,b": source path cannot be represented in LCOV"); }
         error(&mut r,&p,&s,b"K0002",0,&text);
+        put(&mut reason,&text);
         return false;
     }
     int_cover::put_summary(&lines,&mut text);
@@ -370,9 +453,20 @@ fn write_coverage(x: &Exec, p: &Image, s: &Sources, r: &mut Report, path: &[u8])
     true
 }
 
-fn test(x: &mut Exec, p: &Image, s: &Sources, r: &mut Report, coverage: &[u8]) -> u8 uses alloc, fs, io {
+// Run the entry point. Its report counts what it reached, however it ended.
+fn run_covered(x: &mut Exec, p: &Image, s: &Sources, r: &mut Report, c: &Command) -> u8 uses alloc, fs, io {
+    if c.skip { x.check = false; }
+    if c.coverage.len() > 0 { int_cover::start(&mut x,&p); }
+    let mut reached = false;
+    let status = run(&mut x,&p,&s,&mut r,c.steps,&mut reached);
+    let mut reason: Vec<u8> = vec_new();
+    if reached && c.coverage.len() > 0 && !write_coverage(&x,&p,&s,&mut r,&c.coverage,&c.prefix,&mut reason) { return FAILURE; }
+    status
+}
+
+fn test(x: &mut Exec, p: &Image, s: &Sources, r: &mut Report, coverage: &[u8], prefix: &[u8], reason: &mut Vec<u8>) -> u8 uses alloc, fs, io {
     if coverage.len() > 0 { int_cover::start(&mut x,&p); }
-    let mut t = Tally { failed: 0, total: 0, incomplete: false, broken: false };
+    let mut t = Tally { failed: 0, total: 0, incomplete: false, broken: false, reason: vec_new() };
     int_state::reset(&mut x);
     let constants = int_run::check_constants(&mut x,&p);
     let mut failures = 0u64;
@@ -390,13 +484,14 @@ fn test(x: &mut Exec, p: &Image, s: &Sources, r: &mut Report, coverage: &[u8]) -
     put(&mut texts,&r.out);
     let moved = mem_replace(&mut r.out,vec_new());
     tests(&mut x,&p,&s,&mut r,&mut t);
+    put(&mut reason,&t.reason);
     if t.broken { return FAILURE; }
     put(&mut texts,&r.out);
     let last = mem_replace(&mut r.out,vec_new());
     put(&mut r.out,&texts);
     int_report::flush(&mut r);
     examples(&mut x,&p,&s,&mut r,&mut t);
-    if t.broken { return FAILURE; }
+    if t.broken { put(&mut reason,&t.reason); return FAILURE; }
     let failed = t.failed+failures;
     let mut text: Vec<u8> = vec_new();
     int_heap::put_word(&mut text,if failed < t.total { t.total-failed } else { 0 });
@@ -404,21 +499,35 @@ fn test(x: &mut Exec, p: &Image, s: &Sources, r: &mut Report, coverage: &[u8]) -
     int_heap::put_word(&mut text,t.total);
     put(&mut text,b" tests and examples passed");
     int_report::status(&mut r,b"Interpreter",&text);
-    if coverage.len() > 0 && !write_coverage(&x,&p,&s,&mut r,&coverage) { return FAILURE; }
-    if t.incomplete { return INCOMPLETE; }
-    if failed > 0 { return FAILURE; }
-    0
+    if coverage.len() > 0 && !write_coverage(&x,&p,&s,&mut r,&coverage,&prefix,&mut reason) { return FAILURE; }
+    if t.incomplete { put(&mut reason,b"incomplete interpreter run"); return INCOMPLETE; }
+    if failed == 0 { return 0; }
+    int_heap::put_word(&mut reason,failed);
+    put(&mut reason,b" of ");
+    int_heap::put_word(&mut reason,t.total);
+    put(&mut reason,b" tests and examples failed");
+    FAILURE
+}
+
+// False after a message.
+fn explained(path: &[u8], reason: &[u8]) -> bool uses fs, io {
+    if path.len() == 0 { return true; }
+    match std::fs::write_new(&path,&reason) { Ok(_) => { return true; }, Err(_) => {}, }
+    complain(b"cannot write ",&path);
+    false
 }
 
 fn work(c: &Command) -> Option<u8> uses alloc, env, fs, io {
     let p = load(&c.file)?;
-    let s = load_sources(&p,&c.sources);
+    let mut s = load_sources(&p,&c.sources);
+    if c.only.len() > 0 && !count_only(&p,&mut s,&c.only) { return Some(USAGE); }
     let mut r = int_report::report(c.json,!c.test);
-    show_options(&mut r,&c.options);
+    if !c.options_told { show_options(&mut r,&c.options); }
     let mut ill: Vec<u8> = vec_new();
     if !int_admit::admitted(&p,&mut ill) {
         error(&mut r,&p,&s,&int_show::INTERPRETER,0,&ill);
         int_report::flush(&mut r);
+        if !explained(&c.reason,&ill) { return Some(INCOMPLETE); }
         return Some(FAILURE);
     }
     let mut x = int_state::exec(&p);
@@ -426,14 +535,19 @@ fn work(c: &Command) -> Option<u8> uses alloc, env, fs, io {
     let mut tail = [0u8;1];
     x.linux = os_arg(0,&mut tail) == -105;
     int_options::apply(&c.options,&mut x);
-    let status = if c.test { test(&mut x,&p,&s,&mut r,&c.coverage) } else { run(&mut x,&p,&s,&mut r,c.steps) };
+    let mut reason: Vec<u8> = vec_new();
+    let status = if c.test { test(&mut x,&p,&s,&mut r,&c.coverage,&c.prefix,&mut reason) } else { run_covered(&mut x,&p,&s,&mut r,&c) };
     int_report::flush(&mut r);
+    if status != 0 && !explained(&c.reason,&reason) { return Some(INCOMPLETE); }
     Some(status)
 }
 
 fn main() -> u8 uses alloc, env, fs, io {
     let mut c = blank();
-    if !read_command(&mut c) { complain(b"usage: core-run run|test FILE [options]",b""); return USAGE; }
+    if !read_command(&mut c) {
+        if !c.told { complain(b"usage: core-run run|test FILE [options]",b""); }
+        return USAGE;
+    }
     let status = match work(&c) { Some(status) => status, None => { complain(b"not a Core program: ",&c.file); return USAGE; }, };
     status
 }

@@ -3,17 +3,21 @@ import argparse
 from hashlib import blake2b, sha256
 from pathlib import Path
 import struct
-import subprocess
 import tempfile
 
-from check import compile_driver
-from libraries.studies.qualification import isolated_env, require
+from check import compile_driver, run_driver
+from libraries.studies.qualification import require
 from report import inventory
 from writers.compare import crc64
 
 
 # Concatenation of the nine upstream files in the exact order below.
 FIXTURES = "296abd6f8603289616d6dd3ecfb425b30adb4dccb8f76b0c7fda545637fa2ed9"
+TRANSCRIPT = [
+    "0 tests, 4 examples", "Matched activate", "Matched cancel", "Matched retain", "Matched changed-possession",
+    "Matched 3 epoch transitions, 23 malformed or unrelated inputs, one oversized span and one altered proof payload",
+    "Checked 62 linked calls",
+]
 
 
 def fields(data, start, end, count):
@@ -215,7 +219,7 @@ def cases(source):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
-    parser.add_argument("--driver", type=Path, help="previously built epoch.rs")
+    parser.add_argument("--driver", type=Path, help="program built by driver.sh with epoch.mkt")
     args = parser.parse_args()
     source = args.export.resolve()
     name, _, tree = inventory(source)
@@ -225,8 +229,11 @@ def main():
                    for mode, label, data, current, upcoming in cases(source))
     with tempfile.TemporaryDirectory(prefix="epoch-") as tmp:
         work = Path(tmp).resolve()
-        driver = args.driver.resolve() if args.driver else compile_driver(work, "epoch")
-        subprocess.run([driver, source / name, tree], cwd=work, input=rows.encode(), env=isolated_env(work), check=True)
+        driver = args.driver.resolve() if args.driver else compile_driver(work, "epoch", source / name, tree)
+        output = run_driver(driver, "epoch", tree, rows.encode(), work)
+        # The labels name every case that reached both rosters.
+        require(output.splitlines() == TRANSCRIPT, f"Unexpected epoch comparison results\n{output}")
+        print(output, end="")
 
 
 if __name__ == "__main__":

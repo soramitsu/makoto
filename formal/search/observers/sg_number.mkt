@@ -1,0 +1,178 @@
+// Checked numbers for the evaluator of false goals. A result outside of
+// 128 bits is not known. The checker has arithmetic of its own, and none of
+// it takes part here.
+#[derive(Copy)]
+pub struct Num { pub good: bool, pub v: i128 }
+
+const LEAST: i128 = -170141183460469231731687303715884105728;
+const GREATEST: i128 = 170141183460469231731687303715884105727;
+
+pub fn known(v: i128) -> Num { Num { good: true, v: v } }
+pub fn unknown() -> Num { Num { good: false, v: 0 } }
+
+// The number with a sign and a size.
+fn sized(negative: bool, m: u128) -> Num {
+    if !negative {
+        if m > 170141183460469231731687303715884105727u128 { return unknown(); }
+        return known(m as% i128);
+    }
+    if m > 170141183460469231731687303715884105728u128 { return unknown(); }
+    known((0u128 -% m) as% i128)
+}
+fn size(a: i128) -> u128 { if a < 0 { 0u128 -% (a as% u128) } else { a as% u128 } }
+
+pub fn plus(a: i128, b: i128) -> Num {
+    if b > 0 && a > GREATEST -% b { return unknown(); }
+    if b < 0 && a < LEAST -% b { return unknown(); }
+    known(a +% b)
+}
+pub fn minus(a: i128, b: i128) -> Num {
+    if b < 0 && a > GREATEST +% b { return unknown(); }
+    if b > 0 && a < LEAST +% b { return unknown(); }
+    known(a -% b)
+}
+pub fn times(a: i128, b: i128) -> Num {
+    if a == 0 || b == 0 { return known(0); }
+    let m = size(a);
+    let n = size(b);
+    if m > 340282366920938463463374607431768211455u128/n { return unknown(); }
+    sized((a < 0) != (b < 0),m*n)
+}
+
+// The quotient toward zero and its remainder, for a divisor other than 0.
+pub fn cut(a: i128, b: i128) -> Num { sized((a < 0) != (b < 0),size(a)/size(b)) }
+pub fn cut_rest(a: i128, b: i128) -> Num {
+    if a == LEAST && b == -1 { return unknown(); }
+    sized(a < 0,size(a)%size(b))
+}
+// The remainder from 0 up to the size of the divisor, and its quotient.
+pub fn rest(a: i128, b: i128) -> Num {
+    let r = cut_rest(a,b);
+    if !r.good || r.v >= 0 { return r; }
+    if b < 0 { return minus(r.v,b); }
+    plus(r.v,b)
+}
+pub fn quotient(a: i128, b: i128) -> Num {
+    let q = cut(a,b);
+    let r = cut_rest(a,b);
+    if !q.good || !r.good || r.v >= 0 { return q; }
+    if b < 0 { return plus(q.v,1); }
+    minus(q.v,1)
+}
+
+pub fn low(a: i128) -> u64 { a as% u64 }
+pub fn high(a: i128) -> u64 { ((a as% u128) >> 64) as% u64 }
+pub fn joined(low: u64, high: u64) -> i128 { (((high as u128) << 64) | (low as u128)) as% i128 }
+
+// The number that a decimal text spells.
+pub fn parsed(s: &[u8]) -> Num {
+    let negative = s.len() > 0 && s[0] == 45;
+    let from = if negative { 1usize } else { 0usize };
+    if s.len() == from { return unknown(); }
+    let mut m = 0u128;
+    for i in from..s.len() {
+        if s[i] < 48 || s[i] > 57 { return unknown(); }
+        let digit = (s[i]-48) as u128;
+        if m > (340282366920938463463374607431768211455u128-digit)/10 { return unknown(); }
+        m = m*10+digit;
+    }
+    sized(negative,m)
+}
+pub fn spelled(out: &mut Vec<u8>, v: i128) uses alloc {
+    let mut buffer = [48u8;40];
+    let mut at = 40usize;
+    let mut m = size(v);
+    if m == 0 { at = 39; }
+    while m > 0 {
+        at -= 1;
+        buffer[at] = 48 + (m % 10) as u8;
+        m /= 10;
+    }
+    if v < 0 { at -= 1; buffer[at] = 45; }
+    ob_term::cat(&mut out,&buffer[at..40]);
+}
+
+// Numerals of a goal can be larger than 128 bits, and a change of one is
+// made on its text: twice the number plus one, or the number next to it.
+fn trimmed(negative: bool, digits: &[u8]) -> Vec<u8> uses alloc {
+    let mut from = 0usize;
+    while from+1 < digits.len() && digits[from] == 48 { from += 1; }
+    let mut out: Vec<u8> = vec_new();
+    if negative && !(digits.len() == from+1 && digits[from] == 48) { ob_term::cat(&mut out,b"-"); }
+    ob_term::cat(&mut out,&digits[from..digits.len()]);
+    out
+}
+// The size of a number times `factor`, plus `more`, less one when `less`.
+fn scaled(s: &[u8], from: usize, factor: u32, more: u32, less: bool) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    ob_term::cat(&mut out,b"0");
+    ob_term::cat(&mut out,&s[from..s.len()]);
+    let mut carry = more;
+    let mut borrow = less;
+    let mut i = out.len();
+    while i > 0 {
+        i -= 1;
+        let mut d = ((out[i]-48) as u32)*factor+carry;
+        if borrow { if d > 0 { d -= 1; borrow = false; } else { d = 9; out[i] = 57; continue; } }
+        carry = d/10;
+        out[i] = 48 + (d % 10) as u8;
+    }
+    out
+}
+pub fn next(s: &[u8], down: bool) -> Vec<u8> uses alloc {
+    let negative = s[0] == 45;
+    let from = if negative { 1usize } else { 0usize };
+    if s.len() == from+1 && s[from] == 48 && down { return trimmed(true,b"1"); }
+    // Away from zero the size grows.
+    let grows = negative == down;
+    let digits = scaled(&s,from,1,if grows { 1 } else { 0 },!grows);
+    trimmed(negative,&digits)
+}
+pub fn negated(s: &[u8]) -> Vec<u8> uses alloc {
+    if s[0] == 45 { return trimmed(false,&s[1..s.len()]); }
+    trimmed(true,&s)
+}
+pub fn doubled(s: &[u8]) -> Vec<u8> uses alloc {
+    if s[0] != 45 { let digits = scaled(&s,0,2,1,false); return trimmed(false,&digits); }
+    let digits = scaled(&s,1,2,0,true);
+    trimmed(true,&digits)
+}
+
+#[test]
+fn number_test() uses alloc {
+    assert plus(GREATEST,0).v == GREATEST && !plus(GREATEST,1).good && !plus(LEAST,-1).good && plus(LEAST,GREATEST).v == -1;
+    assert !minus(0,LEAST).good && minus(-1,LEAST).v == GREATEST && !minus(LEAST,1).good && minus(5,7).v == -2;
+    assert times(LEAST,1).v == LEAST && !times(LEAST,-1).good && times(-3,5).v == -15 && !times(GREATEST,2).good;
+    assert quotient(-7,2).v == -4 && rest(-7,2).v == 1 && quotient(-7,-2).v == 4 && rest(-7,-2).v == 1;
+    assert quotient(7,-2).v == -3 && rest(7,-2).v == 1 && cut(-7,2).v == -3 && cut_rest(-7,2).v == -1;
+    assert !quotient(LEAST,-1).good && !cut(LEAST,-1).good && quotient(-6,3).v == -2 && rest(-6,3).v == 0;
+    assert joined(low(LEAST),high(LEAST)) == LEAST && joined(low(-5),high(-5)) == -5;
+    assert parsed(b"-170141183460469231731687303715884105728").v == LEAST && !parsed(b"170141183460469231731687303715884105728").good;
+    assert !parsed(b"").good && !parsed(b"-").good && !parsed(b"1x").good && parsed(b"0").v == 0;
+    let mut text: Vec<u8> = vec_new();
+    spelled(&mut text,LEAST);
+    ob_term::cat(&mut text,b" ");
+    spelled(&mut text,0);
+    assert std::bytes::equal(&text,b"-170141183460469231731687303715884105728 0");
+}
+fn is(a: &[u8], b: &[u8]) -> bool { std::bytes::equal(&a,&b) }
+#[test]
+fn text_test() uses alloc {
+    let a = next(b"99",false);
+    let b = next(b"100",true);
+    let c = next(b"0",true);
+    let d = next(b"-1",false);
+    let e = next(b"-9",true);
+    let f = next(b"0",false);
+    assert is(&a,b"100") && is(&b,b"99") && is(&c,b"-1") && is(&d,b"0") && is(&e,b"-10") && is(&f,b"1");
+    let g = doubled(b"99");
+    let h = doubled(b"-5");
+    let i = doubled(b"0");
+    let j = doubled(b"-1");
+    let k = doubled(b"340282366920938463463374607431768211455");
+    assert is(&g,b"199") && is(&h,b"-9") && is(&i,b"1") && is(&j,b"-1") && is(&k,b"680564733841876926926749214863536422911");
+    let l = negated(b"0");
+    let m = negated(b"-12");
+    let n = negated(b"12");
+    assert is(&l,b"0") && is(&m,b"12") && is(&n,b"-12");
+}

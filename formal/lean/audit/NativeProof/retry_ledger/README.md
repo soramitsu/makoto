@@ -1,8 +1,9 @@
 # Store retries and allocation identities
 
 Use a disposable linked-store history directory containing the original
-`process.c` and the `retries.json` and `clean.json` emitted by
-[`retry_execution.rs`](../retry_execution.rs). From the audit directory, run
+`process.c` and the `retries.json` and `clean.json` that the modes `retries`
+and `retries --clean` of [`production/execution.mkt`](../production/execution.mkt)
+print. From the audit directory, run
 
 ```sh
 bash retry_ledger/check.sh --history DIR
@@ -41,10 +42,11 @@ that stage, use the disposable directory with its original `core.json`
 and `process.c`, the compiled audit dependencies and the compiled
 `GetAllocation`, `ReadReserve`, `SearchRead`, `SearchExecution` and
 `TableUpdates` modules. Keep that directory and the project's Lean library
-on `LEAN_PATH`. Supply the Rust observer compiled from the same checkout.
+on `LEAN_PATH`. Supply the [interpreter observer](../production/execution.mkt)
+compiled from the same checkout.
 
 ```sh
-bash retry_execution.sh --history DIR --observer DIR/retry/observe --sanitize
+bash retry_execution.sh --history DIR --observer FILE --sanitize
 ```
 
 The driver runs the observer twice and then checks both C traces.

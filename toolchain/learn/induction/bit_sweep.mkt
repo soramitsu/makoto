@@ -3,6 +3,10 @@
 use program::Step;
 use queries::Cache;
 use cuts::Cuts;
+use bit_spacing::flat_cut;
+use bit_spacing::part;
+use bit_spacing::changing_edge;
+use bit_spacing::interval;
 use bit_state::Search;
 
 const EDGE: u64 = 64;
@@ -11,35 +15,6 @@ const EDGE_DEPTH: usize = 5;
 const SHORT_DEPTH: usize = 9;
 const ACTIVE_DEPTH: usize = 11;
 const LAST_RETRY: usize = 12;
-
-// Positions in thirty-seconds of a cell. After all binary cuts agree,
-// shift one third toward the nearest outer edge in each block of eight.
-// The end blocks use slightly shorter reaches on their inward sides.
-fn flat_cut(cell: usize, second: bool) -> u64 {
-    let block = cell/8;
-    if second {
-        if cell%8 == 0 { return if block%4 == 3 { 29u64 } else { 30u64 }; }
-        if cell%8 == 1 { return if block%8 == 7 { 21u64 } else { 25u64 }; }
-        return 22;
-    }
-    if cell%8 == 7 { return if block%4 == 0 { 3u64 } else { 2u64 }; }
-    if cell%8 == 6 { return if block%8 == 0 { 11u64 } else { 7u64 }; }
-    10
-}
-
-// Zero skips the cell. In root cells 2 and 4 the landmarks around 3/4
-// are already within an eighth of one another, so omit that quarter
-// and its reflection.
-fn part(cell: usize, level: usize, short: bool, second: bool) -> u64 {
-    if level == LAST_RETRY { return flat_cut(cell,second); }
-    if short && level == SHORT_DEPTH {
-        let i = cell%32;
-        if i == 5 || i == 9 || i == 22 || i == 26 { return 0; }
-        if i == 2 || i == 14 || i == 18 { return 18; }
-        if i == 13 || i == 17 || i == 29 { return 14; }
-    }
-    16
-}
 
 // Collect only available bits. The distinct stop signal must propagate
 // immediately even if the corresponding label was already cached.
@@ -80,20 +55,6 @@ fn initial(s: &mut Search, c: &mut Cache, code: &[Step], d: &mut Cuts,
     true
 }
 
-// 0 and 1 select the low and high edge. A transition wholly inside an
-// edge is stronger evidence than a wide bracket touching that edge.
-fn changing_edge(d: &Cuts, max: u64, whole: bool) -> usize {
-    for i in 1usize..d.n {
-        if cuts::bit(&d,i-1) != cuts::bit(&d,i) {
-            let lo = cuts::x(&d,i-1);
-            let hi = cuts::x(&d,i);
-            if hi < EDGE || (!whole && lo < EDGE) { return 0; }
-            if lo > max-EDGE || (!whole && hi > max-EDGE) { return 1; }
-        }
-    }
-    2
-}
-
 // Dense checks omit the sparse endpoints and any active quarter cuts.
 fn edge_points(s: &mut Search, c: &mut Cache, code: &[Step], d: &mut Cuts,
                max: u64, active: usize, side: usize) -> bool uses alloc {
@@ -125,18 +86,6 @@ fn midpoints(s: &mut Search, c: &mut Cache, code: &[Step], d: &mut Cuts,
     }
     cuts::sort(&mut d);
     true
-}
-
-// A lone interior change might guard several inner points. Fill that
-// interval first and defer the rest of the outer grid if it stays lone.
-fn interval(d: &Cuts, step: u64) -> Option<u64> {
-    for i in 1usize..d.n {
-        if cuts::bit(&d,i-1) != cuts::bit(&d,i) {
-            let lo = cuts::x(&d,i-1);
-            if cuts::x(&d,i)-lo == step { return Some(lo); }
-        }
-    }
-    None
 }
 
 fn outer(s: &mut Search, c: &mut Cache, code: &[Step], d: &mut Cuts,

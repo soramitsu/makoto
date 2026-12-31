@@ -58,11 +58,22 @@ fn check(w: &mut World, o: &Obligations, t: &[u8], at: usize, end: usize, found:
         cat(&mut found,&list);
         return Some(equal(&list,&t[after_word(&t,first,end)..end]));
     }
-    if begins(&t,at,b"defs ") {
+    if begins(&t,at,b"closed") {
+        // The assertions with a goal of a closed test.
+        let rows = ob_closed::rows(&mut w,&o)?;
+        for i in 0usize..rows.len()/ob_closed::ROW {
+            if rows[ob_closed::ROW*i] == 0 { continue; }
+            if found.len() > 0 { cat(&mut found,b" "); }
+            let id = name_text(&w,o.list[OB*i+OB_ID]);
+            cat(&mut found,&id);
+        }
+        return Some(equal(&found,&t[first..end]));
+    }
+    if begins(&t,at,b"defs ") || begins(&t,at,b"defs-lack ") {
         let defs = ob_defs::defs_text(&mut w)?;
         let want = unescaped(&t[first..end]);
         cat(&mut found,&defs);
-        return Some(holds(&defs,&want));
+        return Some(holds(&defs,&want) == begins(&t,at,b"defs "));
     }
     if begins(&t,at,b"ledger") {
         let l = ob_ledger::ledger(&mut w);
@@ -126,7 +137,9 @@ fn run_case(t: &[u8], c: &Case, core: &[u8], n: &mut Tally) -> Option<()> uses a
     let mut w = ob_world::load(&core,rules)?;
     let mut good = false;
     let mut o = Obligations { list: vec_new() };
-    match ob_items::fill(&mut w,&mut o) { Some(_) => { good = true; }, None => {}, }
+    let mut checked = false;
+    match ob_contract::check(&mut w) { Some(_) => { checked = true; }, None => {}, }
+    if checked { match ob_items::fill(&mut w,&mut o) { Some(_) => { good = true; }, None => {}, } }
     let mut at = c.wants;
     while at < c.end {
         let end = line_end(&t,at);

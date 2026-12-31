@@ -116,7 +116,7 @@ refuse 2 --probes 1 --inputs "$inputs" --bounds '[[null,null]]'
 printf '%s\n' '[[4],[-9],["-77777777777777777777777"],[0],[13]]' > "$inputs"
 refuse 1 --probes 1 --inputs "$inputs" --resume "$pool" --save "$pool"
 cmp "$pool" "$tmp/uninterrupted"
-for bad in '[]' '[[1]]' '[[1,2],[0]]' '[[4],["\u0034"]]' '[[3.5],[0]]' '[[null],[0]]' \
+for bad in '[]' '[[1]]' '[[0],[]]' '[[1,2],[0]]' '[[4],["\u0034"]]' '[[3.5],[0]]' '[[null],[0]]' \
     '[[0],["-0"]]' '[[123],["+000123"]]' '[[0],[18446744073709551616]]'; do
     printf '%s\n' "$bad" > "$inputs"
     refuse 1 --probes 1 --inputs "$inputs" --save "$tmp/rejected"

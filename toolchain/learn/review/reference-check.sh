@@ -75,6 +75,7 @@ reference() {
     tree=$(digest source-tree "$tmp/files")
     : > "$tmp/records"
     case $1 in
+        learned) interface tone; interface search ;;
         photometry) interface exposure; interface contrast; interface meter; interface calibration ;;
         bigcost) interface cost ;;
         evaluate_cases) interface sample ;;
@@ -125,13 +126,22 @@ check() {
     jq -r '[.sources[7:], (.review_digest[7:] // "-")] | join(":")' "$tmp/reference" > "$tmp/compact"
     "$helper" "$dir" "$tmp/lock" --identity > "$tmp/actual"
     diff -u "$tmp/compact" "$tmp/actual"
+    # Evaluation may report an absent review. A fitting request must
+    # match the sealed subject, never just the source inventory.
+    if [ -n "$review" ]; then
+        "$helper" "$dir" "$tmp/lock" --sealed "$review" > "$tmp/actual"
+        diff -u "$tmp/compact" "$tmp/actual"
+    else
+        reject "$tmp/lock" --sealed
+    fi
+    reject "$tmp/lock" --sealed "$tree"
 }
 
 reject() {
     rc=0
-    "$helper" "$dir" "$1" > "$tmp/raw" 2> "$tmp/error" || rc=$?
+    "$helper" "$dir" "$@" > "$tmp/raw" 2> "$tmp/error" || rc=$?
     if [ "$rc" -ne 1 ] || [ -s "$tmp/raw" ] || [ ! -s "$tmp/error" ]; then
-        echo "expected clean refusal for $1 (status $rc)" >&2
+        echo "expected clean refusal for $* (status $rc)" >&2
         exit 1
     fi
 }
@@ -139,6 +149,50 @@ reject() {
 grants='[]'
 dependencies='[]'
 positive=1
+
+# Reproduce the two published bodies independently of either learner.
+# All four packages have the same sealed API and distinct inventories.
+check_pair() {
+    check "$dir" learned 0.1.0 sealed
+    [ "$tree" = "sha256:$1" ]
+    [ "$review" = sha256:592ba5619528dc72c9a71b0e7d5a95f763c5ccf37a0da9c14f7aea25076bc10b ]
+}
+base=$root/examples/learn
+dir=$tmp/learned
+mkdir "$dir"
+cp -R "$base/src" "$base/Kamotsu.toml" "$dir/"
+check_pair ddd43d4413578e629fac534d3fe98a8feb8e09fe42920cb814572e0d0cf6a203
+sed 's|exact(x)|(x / 256) as u8|' "$base/src/tone.mkt" > "$dir/src/tone.mkt"
+reject "$tmp/lock"
+check_pair 19474cfd387417f6220d6a6a1105df639632d89199dcaa6013eee6b97c2fd50d
+sed '/^pub fn lookup/,$d' "$base/src/search.mkt" > "$dir/src/search.mkt"
+cat >> "$dir/src/search.mkt" <<'MKT'
+pub fn lookup(data: &[u32], target: u32) -> Option<usize> {
+    let k = (target / 1000) as usize;
+    if k < data.len() && data[k] == target {
+        // Let the original search choose between duplicates.
+        if (k == 0 || data[k - 1] != target) && (k + 1 == data.len() || data[k + 1] != target) {
+            return Some(k);
+        }
+    }
+    binary_search(&data, target)
+}
+MKT
+reject "$tmp/lock"
+check_pair cb36198e4017c80d5b7d51119a47900963ae1db2907a88a011f395dc0dea386a
+cp "$base/src/tone.mkt" "$dir/src/tone.mkt"
+check_pair f3bdbb3fd5278bede299163fe13a41bbc294bd8ced2dd5dd36d05ac80dc90d0d
+
+# The lookup pin covers the other module's specification too.
+cp "$tmp/result" "$tmp/lookup"
+printf '\n// Revised channel specification.\n' >> "$dir/src/tone.spec.mkt"
+reject "$tmp/lock"
+check "$dir" learned 0.1.0 sealed
+jq -e --slurpfile old "$tmp/lookup" '
+    .review_digest != $old[0].review_digest and .sources != $old[0].sources and
+    .interfaces[0] == $old[0].interfaces[0] and .interfaces[1] != $old[0].interfaces[1]
+' "$tmp/result" >/dev/null
+
 check "$root/examples/learn-general" photometry 0.1.0 sealed
 default_policy=$policy
 cp -R "$root/examples/learn-general" "$tmp/sensor"

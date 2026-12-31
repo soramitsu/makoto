@@ -28,7 +28,7 @@ case $study in
     writers) entry="$here/writers/study.mkt"; standard='bytes decimal' ;;
     tree_budget) entry="$here/trees/study.mkt"; standard=binary64 ;;
     boosted) entry="$here/boosted/study.mkt"; standard=binary64 ;;
-    induction_ranking) entry="$here/induction/study.mkt" ;;
+    induction_ranking) entry="$here/induction/study.mkt"; standard='sha256 bytes decimal json' ;;
     audit_labels) entry="$here/induction/labels.mkt" ;;
     counterexamples) entry="$here/induction/multiple.mkt" ;;
     memory) entry="$here/memory/study.mkt"; standard='bytes utf8 json_string json hex little_endian byte_writer' ;;

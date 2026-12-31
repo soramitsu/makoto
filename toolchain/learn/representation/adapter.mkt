@@ -1,0 +1,46 @@
+use data::Layout;
+use model::Model;
+
+pub struct Fitted { expansion: Model }
+
+pub fn allowed(l: &Layout, samples: usize) -> bool { data::valid(&l,samples) }
+
+pub fn train(l: &Layout, rows: &[u64], labels: &[u64]) -> Option<Fitted> uses alloc, io {
+    let mut t = oracle::Teacher { calls: 0 };
+    let m = expansion::learn(&rows,&l.widths,&labels,l.output,&mut t)?;
+    if m.queries != t.calls { return None; }
+    let f = Fitted { expansion: m };
+    Some(f)
+}
+
+pub fn workspace(f: &Fitted) -> Vec<u64> uses alloc {
+    let work: Vec<u64> = vec_new();
+    work
+}
+
+pub fn predict(f: &Fitted, row: &[u64], work: &mut [u64]) -> Option<u64> {
+    model::predict(&f.expansion,&row)
+}
+
+pub fn parameters(f: &Fitted, samples: usize, l: &Layout) -> Option<Vec<u8>> uses alloc {
+    report::parameters(&f.expansion,samples,&l)
+}
+
+fn projected(m: &Model, l: &Layout) -> Option<Vec<u8>> uses alloc {
+    if l.options.len() == 0 { return render::expression(&m,&l.widths,&l.code,&l.paths); }
+    let mut active: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut active,l.widths.len()) { return None; }
+    for j in 0usize..l.widths.len() { vec_push(&mut active,0u8); }
+    for i in 0usize..m.axes.len() { active[m.axes[i].column] = 1; }
+    let mut names: Vec<u8> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
+    let mut out: Vec<u8> = vec_new();
+    paths::resolve(&l,&active,render::SOURCE,&mut names,&mut ends,&mut out)?;
+    let body = render::expression(&m,&l.widths,&names,&ends)?;
+    if body.len() > render::SOURCE-out.len() || !std::bytes::append(&mut out,&body) { return None; }
+    Some(out)
+}
+
+pub fn body(f: &Fitted, l: &Layout) -> Option<Vec<u8>> uses alloc {
+    projected(&f.expansion,&l)
+}

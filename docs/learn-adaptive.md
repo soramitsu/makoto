@@ -230,6 +230,14 @@ fit.
 
 ## Generated counterexamples on wide inputs
 
+The [external teacher interface](learn-ranking.md#checking-a-fit-with-an-external-teacher)
+also works with small, mixed-width training sets. The [grid tests](../toolchain/learn/induction/grid_tests.mkt)
+start one fit with four byte pairs, including a duplicate. The learner
+asks for 65,533 new labels, corrects two points and agrees on all 65,536
+pairs. A separate 32-bit and 64-bit pair test finds the exception at
+`(83, 169)` and misses the one at `(8123, 9654)` outside its grid.
+That fit reports partial coverage.
+
 The [wide stress test](../toolchain/learn/induction/wide.mkt)
 hides effects from 64 training rows. It holds adaptive ranking fixed
 and runs each teacher on two widths (32 and 64) and four seeds. The
@@ -294,8 +302,10 @@ the same answers as it would for ordinary XOR. Increasing the sampling
 budget by a small factor cannot reliably distinguish the two.
 
 With `--counterexamples guided`, the
-[collector](../crates/makoto-learn/src/induction/comparisons.rs) extracts
-the two comparison values from the checked function. The probe generator
+[Kamotsu collector](../crates/makoto-learn/src/induction/comparisons.rs)
+extracts the two comparison values from the checked function.
+The [Makoto collector](learn-ranking.md#reading-comparison-values-from-stored-core)
+can also read these operands from a stored Core image. The probe generator
 tries each compatible value and zero on both axes. Every label still comes
 from executing the teacher. The generator checks all eight neighbors
 around the exceptional point before allowing a full-record equality
@@ -353,6 +363,14 @@ run, all 137 original byte-pair fits and failures reproduced their
 previous outcomes, including 22/22 with adaptive ranking and auto.
 
 ## Black-box probes for opaque teachers
+
+The [exploration stream](../toolchain/learn/induction/exploration.mkt)
+proposes shifts, stratified samples and pairs of values near the word
+limits and powers of two. Each proposal consumes allowance even when
+the caller already has its label. The [neighbor checks](../toolchain/learn/induction/hints.mkt)
+cross up to 64 suggested values per axis, then check the immediate
+neighbors of each discrepancy. A disagreement at a diagonal neighbor
+also rules out a point repair.
 
 The [Makoto benchmark](../toolchain/learn/induction/multiple.mkt)
 runs ten configurations on the same 96 tasks. It retains the original 56

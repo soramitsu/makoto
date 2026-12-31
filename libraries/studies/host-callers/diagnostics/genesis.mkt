@@ -1,0 +1,114 @@
+// Modules: genesis_consensus
+// Depth: 2048
+// Signed genesis JSON against rows of a label, an operation, the text, its
+// extent, a depth and the expected field or cursor. A dash is a refusal.
+use genesis_consensus::Election;
+use genesis_consensus::Metadata;
+use genesis_consensus::TrialMove;
+use payload::Span;
+
+#[derive(Copy)]
+struct Counts {
+    calls: [usize; 3],
+    accepted: [usize; 3],
+}
+
+fn whole(m: u64) -> [u8; 64] {
+    let mut out: [u8; 64] = [0; 64];
+    let mut rest: u64 = m;
+    for i in 0usize..8 {
+        out[i] = (rest % 256) as u8;
+        rest = rest / 256;
+    }
+    return out;
+}
+
+fn handshake(m: &Metadata, cadence: u64) -> bool {
+    let print: [u8; 32] = [0x42; 32];
+    let amx: [u8; 32] = [0x13; 32];
+    let policy: [u8; 32] = [0xfd; 32];
+    let zero: [u8; 32] = [0; 32];
+    return m.npos && m.block_cadence_ms == cadence && m.wire_protocol_version == 1
+        && m.consensus_fingerprint == print
+        && m.layout.chunk_size == 16 && m.layout.data_shards == 2 && m.layout.parity_shards == 2
+        && m.layout.max_payload == 64 && m.layout.max_chunks == 8
+        && m.nexus_amx_context_hash == amx && m.execution_policy_hash == policy
+        && m.dataspace_id == 0 && m.parent_network == zero;
+}
+
+fn chosen(e: &Election, length: u64) -> bool {
+    let seed: [u8; 32] = [1; 32];
+    let asset: [u8; 16] = [227, 93, 131, 158, 254, 164, 72, 157, 165, 95, 227, 119, 72, 164, 158, 14];
+    let own: [u8; 64] = whole(12345);
+    let nominated: [u8; 64] = whole(1);
+    return e.epoch_seed == seed && e.epoch_length_blocks == length && e.xor_asset_definition_id == asset
+        && e.max_validators == 7
+        && e.min_self_bond.magnitude == own && e.min_self_bond.scale == 2
+        && e.min_nomination_bond.magnitude == nominated && e.min_nomination_bond.scale == 9
+        && e.finality_margin_blocks == 1 && e.evidence_horizon_blocks == 2
+        && e.activation_lag_blocks == 3 && e.slashing_delay_blocks == 4;
+}
+
+pub fn run() uses io, alloc {
+    let mut data: Vec<u8> = vec_new();
+    trial::read_all(&mut data);
+    let mut n: Counts = Counts { calls: [0; 3], accepted: [0; 3] };
+    let mut at: usize = 0;
+    while at < data.len()
+        decreases data.len() - at
+    {
+        let stop: usize = trial::find(&data, at, data.len(), 10);
+        let row: trial::Row = trial::row(&data, at, stop);
+        assert row.count == 7;
+        let mut wire: Vec<u8> = vec_new();
+        trial::decode(&data[row.start[2]..row.stop[2]], &mut wire);
+        let start: usize = trial::number(&data[row.start[3]..row.stop[3]]) as usize;
+        let end: usize = trial::number(&data[row.start[4]..row.stop[4]]) as usize;
+        let depth: usize = trial::number(&data[row.start[5]..row.stop[5]]) as usize;
+        let some: bool = !trial::same(&data[row.start[6]..row.stop[6]], b"-");
+        let mut answer: u64 = 0;
+        if some { answer = trial::number(&data[row.start[6]..row.stop[6]]); }
+        let mut kind: usize = 0;
+        let mut good: bool = false;
+        if trial::same(&data[row.start[1]..row.stop[1]], b"metadata") {
+            match genesis_consensus::metadata(&wire, Span { start: start, end: end }) {
+                Some(m) => { good = some && handshake(&m, answer); }
+                None => { good = !some; }
+            }
+        } else if trial::same(&data[row.start[1]..row.stop[1]], b"election_parameters") {
+            kind = 1;
+            match genesis_consensus::election_parameters(&wire, Span { start: start, end: end }) {
+                Some(e) => { good = some && chosen(&e, answer); }
+                None => { good = !some; }
+            }
+        } else {
+            assert trial::same(&data[row.start[1]..row.stop[1]], b"skip_value");
+            kind = 2;
+            // A refused value must also leave the cursor in its extent.
+            let after: TrialMove = genesis_consensus::trial_skip(&wire, start, end, depth);
+            good = after.ok == some && after.end == end && start <= after.at && after.at <= end;
+            if some { good = good && after.at as u64 == answer; }
+        }
+        trial::agree(good, &data[row.start[0]..row.stop[0]], n.calls[kind]);
+        n.calls[kind] += 1;
+        if some { n.accepted[kind] += 1; }
+        at = stop + 1;
+    }
+    let mut kind: usize = 0;
+    while kind < 3
+        decreases 3 - kind
+    {
+        if kind == 0 { print_str("metadata"); }
+        else if kind == 1 { print_str("election_parameters"); }
+        else { print_str("skip_value"); }
+        print_str(" passed ");
+        print_uint(n.calls[kind] as u64);
+        print_str(" cases (");
+        print_uint(n.accepted[kind] as u64);
+        print_str(" accepted)\n");
+        kind += 1;
+    }
+    let calls: [usize; 3] = [41, 57, 145];
+    let accepted: [usize; 3] = [10, 6, 69];
+    assert n.calls == calls && n.accepted == accepted;
+}

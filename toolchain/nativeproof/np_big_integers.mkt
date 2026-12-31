@@ -1,0 +1,855 @@
+// Integers of any size, for the evidence of makoto-linear/4-big-integers/1.
+// The cells of a matrix and the weights are bounded, so a numeral over 2^62
+// cannot be a coefficient. Each one becomes a combination of a few new
+// variables c1 < .. < cm with factors up to 2^32 and a rest under 2^62.
+//
+// Take for each new variable the numeral that it stands for. Every rewriting
+// keeps the value of each term under this assignment, and every premise about
+// the variables is computed exactly before it is added. A quotient is a new
+// variable with the inequalities that define it. So a counterexample of the
+// goal extends to one of the prepared goal.
+use np_exact::MAX_BITS;
+use np_goal::Goal;
+use np_goal::copy_goal;
+use np_goal::fail;
+use np_goal::new_goal;
+use np_goal::replace_goal;
+use np_map::Table;
+use np_map::contains;
+use np_map::get;
+use np_map::new_table;
+use np_map::pop;
+use np_map::set;
+use np_num::int_value;
+use np_num::is_int;
+use np_num::is_negative;
+use np_prep::Prep;
+use np_prep::closed;
+use np_prep::conjuncts;
+use np_prep::fact;
+use np_prep::fresh;
+use np_prep::is_integer;
+use np_term::F_BAND;
+use np_term::F_BOR;
+use np_term::F_BXOR;
+use np_term::F_POW2;
+use np_term::F_TDIV;
+use np_term::F_TMOD;
+use np_term::NO_SLOT;
+use np_term::applies;
+use np_term::choice;
+use np_term::constant;
+use np_term::is_op;
+use np_term::left;
+use np_term::operands;
+use np_term::right;
+use np_term::slot;
+use ob_big::arithmetic;
+use ob_big::bits;
+use ob_big::compare;
+use ob_big::negated;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::APP;
+use ob_term::CITE;
+use ob_term::CONST;
+use ob_term::DIV;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::ITE;
+use ob_term::LE;
+use ob_term::LT;
+use ob_term::MOD;
+use ob_term::MUL;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::OR;
+use ob_term::SUB;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::and;
+use ob_term::arg;
+use ob_term::conj;
+use ob_term::count;
+use ob_term::eq;
+use ob_term::imp;
+use ob_term::infix;
+use ob_term::int_text;
+use ob_term::kind;
+use ob_term::le;
+use ob_term::leaf;
+use ob_term::lt;
+use ob_term::mk;
+use ob_term::mk1;
+use ob_term::mk3;
+use ob_term::num;
+use ob_term::push;
+use ob_unfold::Definitions;
+
+// Bounds of the new variables that are written as numerals.
+const NUMERAL_BITS: u64 = 120;
+const QUOTIENT_BITS: u64 = 32;
+const MAX_CONSTANTS: usize = 12;
+const MAX_LITERALS: usize = 64;
+const MAX_TERMS: usize = 4;
+const MAX_SEARCH: usize = 4096;
+const MAX_PRODUCT_SEARCH: usize = 512;
+const MAX_PRODUCTS: usize = 8;
+const MAX_QUOTIENTS: usize = 8;
+// Products written out for the branches of conditional factors.
+const MAX_ALTERNATIVES: usize = 48;
+
+// Whether a numeral has more than 62 bits.
+fn is_big(a: u64, t: &Terms) -> bool {
+    let n = int_value(&t,a);
+    if !n.good { return true; }
+    n.v >= 4611686018427387904 || n.v <= -4611686018427387904
+}
+
+// Every subterm once, in the order of the first occurrence, a term before
+// its parts.
+fn subterms(g: &Goal, t: &Terms) -> Vec<u64> uses alloc {
+    let mut seen = new_table();
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..g.hyps.len()+1 {
+        let mut todo: Vec<u64> = vec_new();
+        push(&mut todo,if i < g.hyps.len() { g.hyps[i] } else { g.claim });
+        while todo.len() > 0 {
+            let a = pop(&mut todo);
+            if get(&seen,a) != 0 { continue; }
+            set(&mut seen,a,1);
+            push(&mut out,a);
+            let k = kind(&t,a);
+            let n = count(&t,a);
+            let mut j = 0usize;
+            while slot(k,n,j) != NO_SLOT { j += 1; }
+            while j > 0 { j -= 1; push(&mut todo,arg(&t,a,slot(k,n,j))); }
+        }
+    }
+    out
+}
+
+// Whether the goal has a big numeral or an operation outside of linear
+// arithmetic.
+fn applicable(g: &Goal, t: &Terms) -> bool uses alloc {
+    let all = subterms(&g,&t);
+    for i in 0usize..all.len() {
+        let a = all[i];
+        let k = kind(&t,a);
+        if k == INT { if is_big(a,&t) { return true; } }
+        if k == INFIX {
+            let op = arg(&t,a,0);
+            if op == DIV || op == MOD { return true; }
+            if op == MUL && kind(&t,left(&t,a)) != INT && kind(&t,right(&t,a)) != INT { return true; }
+        }
+        if k == CONST {
+            let f = constant(&t,a);
+            if f == F_TDIV || f == F_TMOD || f == F_POW2 || f == F_BAND || f == F_BOR || f == F_BXOR { return true; }
+        }
+    }
+    false
+}
+
+// Open the small definitions and the claim, and evaluate closed parts.
+fn evaluate(d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let mut own = copy_goal(&g);
+    if !ob_unfold::unfold(&d,&mut own,&mut t) { replace_goal(&mut own,&g); own.why = 0; }
+    if !applicable(&own,&t) { return fail(&mut g,b"no wide literal or nonlinear integer operation",&mut t); }
+    if !np_open::open(&mut own,&mut t) { g.why = own.why; return false; }
+    let mut e = np_exact::new_exact();
+    let mut next = new_goal(own.claim);
+    np_map::append(&mut next.binders,&own.binders);
+    let mut done = false;
+    for i in 0usize..own.hyps.len() {
+        let h = np_exact::fold(&mut e,&d,own.hyps[i],&mut t);
+        if h == 0 { return limit(&mut g,&mut t); }
+        if kind(&t,h) == FALSE { done = true; break; }
+        if kind(&t,h) != TRUE { push(&mut next.hyps,h); }
+    }
+    if !done {
+        let claim = np_exact::fold(&mut e,&d,own.claim,&mut t);
+        if claim == 0 { return limit(&mut g,&mut t); }
+        next.claim = claim;
+        done = kind(&t,claim) == TRUE;
+    }
+    if done { let trivial = new_goal(leaf(TRUE,&mut t)); replace_goal(&mut g,&trivial); return true; }
+    replace_goal(&mut g,&next);
+    true
+}
+fn limit(g: &mut Goal, t: &mut Terms) -> bool uses alloc { fail(&mut g,b"native proof limit: makoto-linear/4 preparation",&mut t) }
+
+// ---- Rewriting --------------------------------------------------------------------------------------
+
+const DISTRIBUTE: u64 = 0;
+const QUOTIENTS: u64 = 1;
+const LITERALS: u64 = 2;
+
+// A quotient with a name: 1 when it truncates, 1 when the divisor can have
+// any sign, the operands and the variable.
+const NAMED: usize = 5;
+
+struct Rules {
+    left: usize,
+    named: Vec<u64>,
+    // The two forms of each big numeral, by its magnitude.
+    up: Table,
+    down: Table,
+}
+
+fn replaced(p: &mut Prep, r: &mut Rules, rule: u64, a: u64, t: &mut Terms) -> u64 uses alloc {
+    if rule == DISTRIBUTE { return distributed(&mut r,a,&mut t); }
+    if rule == QUOTIENTS { return quotient(&mut p,&mut r,a,&mut t); }
+    if kind(&t,a) != INT { return a; }
+    let neg = is_negative(&t,a);
+    let m = if neg { negated(a,&mut t) } else { a };
+    let x = if neg { get(&r.down,m) } else { get(&r.up,m) };
+    if x == 0 { a } else { x }
+}
+fn walk(p: &mut Prep, r: &mut Rules, rule: u64, a: u64, t: &mut Terms) -> u64 uses alloc {
+    if p.visits == 0 { return 0; }
+    p.visits -= 1;
+    let k = kind(&t,a);
+    let mut xs = operands(&t,a);
+    let mut i = 0usize;
+    let mut at = slot(k,xs.len(),0);
+    while at != NO_SLOT {
+        let part = xs[at];
+        let x = walk(&mut p,&mut r,rule,part,&mut t);
+        if x == 0 { return 0; }
+        xs[at] = x;
+        i += 1;
+        at = slot(k,xs.len(),i);
+    }
+    let b = if i == 0 { a } else { mk(k,&xs,&mut t) };
+    let c = replaced(&mut p,&mut r,rule,b,&mut t);
+    if c != b { p.changed = true; }
+    c
+}
+fn rewrite(p: &mut Prep, r: &mut Rules, rule: u64, t: &mut Terms) -> bool uses alloc {
+    let n = p.g.hyps.len();
+    for i in 0usize..n {
+        let a = p.g.hyps[i];
+        let x = walk(&mut p,&mut r,rule,a,&mut t);
+        if x == 0 { return false; }
+        p.g.hyps[i] = x;
+    }
+    let a = p.g.claim;
+    let x = walk(&mut p,&mut r,rule,a,&mut t);
+    if x == 0 { return false; }
+    p.g.claim = x;
+    true
+}
+
+// ---- Conditional factors ------------------------------------------------------------------------------
+
+// The conditional of a factor outside of its sums and signs: the factor is
+// a when c holds and b otherwise. c is 0 without one.
+struct Split { c: u64, a: u64, b: u64 }
+
+fn split(x: u64, t: &mut Terms) -> Split uses alloc {
+    let k = kind(&t,x);
+    if k == ITE || k == CITE {
+        let at = choice(k);
+        if k == CITE { if kind(&t,arg(&t,x,0)) != INT_C { return Split { c: 0, a: 0, b: 0 }; } }
+        return Split { c: arg(&t,x,at), a: arg(&t,x,at+1), b: arg(&t,x,at+2) };
+    }
+    if k == NEG {
+        let part = arg(&t,x,0);
+        let s = split(part,&mut t);
+        if s.c == 0 { return s; }
+        let a = mk1(NEG,s.a,&mut t);
+        let b = mk1(NEG,s.b,&mut t);
+        return Split { c: s.c, a: a, b: b };
+    }
+    if !is_op(&t,x,ADD) && !is_op(&t,x,SUB) { return Split { c: 0, a: 0, b: 0 }; }
+    let op = arg(&t,x,0);
+    let l = left(&t,x);
+    let r = right(&t,x);
+    let s = split(l,&mut t);
+    if s.c != 0 {
+        let a = infix(op,s.a,r,&mut t);
+        let b = infix(op,s.b,r,&mut t);
+        return Split { c: s.c, a: a, b: b };
+    }
+    let u = split(r,&mut t);
+    if u.c == 0 { return u; }
+    let a = infix(op,l,u.a,&mut t);
+    let b = infix(op,l,u.b,&mut t);
+    Split { c: u.c, a: a, b: b }
+}
+
+// x * (if c then a else b) is if c then x * a else x * b. 0 at the limit.
+fn product(x: u64, y: u64, room: &mut usize, t: &mut Terms) -> u64 uses alloc {
+    if room == 0 { return 0; }
+    room -= 1;
+    let s = split(x,&mut t);
+    if s.c != 0 {
+        let a = product(s.a,y,&mut room,&mut t);
+        if a == 0 { return 0; }
+        let b = product(s.b,y,&mut room,&mut t);
+        if b == 0 { return 0; }
+        return mk3(ITE,s.c,a,b,&mut t);
+    }
+    let u = split(y,&mut t);
+    if u.c == 0 { return infix(MUL,x,y,&mut t); }
+    let a = product(x,u.a,&mut room,&mut t);
+    if a == 0 { return 0; }
+    let b = product(x,u.b,&mut room,&mut t);
+    if b == 0 { return 0; }
+    mk3(ITE,u.c,a,b,&mut t)
+}
+fn is_small(a: u64, t: &Terms) -> bool { if kind(&t,a) == INT { !is_big(a,&t) } else { false } }
+fn distributed(r: &mut Rules, a: u64, t: &mut Terms) -> u64 uses alloc {
+    if !is_op(&t,a,MUL) { return a; }
+    let x = left(&t,a);
+    let y = right(&t,a);
+    if is_small(x,&t) || is_small(y,&t) { return a; }
+    let s = split(x,&mut t);
+    if s.c == 0 { let u = split(y,&mut t); if u.c == 0 { return a; } }
+    let mut room = r.left;
+    let out = product(x,y,&mut room,&mut t);
+    if out == 0 { return a; }
+    r.left = room;
+    out
+}
+
+// ---- Powers and products --------------------------------------------------------------------------------
+
+// A power of two is at least 1, and at least 2 for a positive exponent.
+fn powers(p: &mut Prep, t: &mut Terms) -> bool uses alloc {
+    let all = subterms(&p.g,&t);
+    let mut found: Vec<u64> = vec_new();
+    for i in 0usize..all.len() {
+        if applies(&t,all[i],1) == F_POW2 && found.len() < MAX_QUOTIENTS { if closed(&p,all[i],&t) { push(&mut found,all[i]); } }
+    }
+    for i in 0usize..found.len() {
+        let a = found[i];
+        let k = arg(&t,a,1);
+        let one = num(1,&mut t);
+        let least = le(one,a,&mut t);
+        if !fact(&mut p,least) { return false; }
+        let zero = num(0,&mut t);
+        let two = num(2,&mut t);
+        let above = lt(zero,k,&mut t);
+        let more = le(two,a,&mut t);
+        let f = imp(above,more,&mut t);
+        if !fact(&mut p,f) { return false; }
+    }
+    true
+}
+
+// The bounds of variables that are numerals.
+fn ranges(p: &Prep, low: &mut Table, high: &mut Table, t: &mut Terms) uses alloc {
+    let facts = conjuncts(&p,&t);
+    let one = num(1,&mut t);
+    for i in 0usize..facts.len() {
+        let f = facts[i];
+        if kind(&t,f) != INFIX { continue; }
+        let op = arg(&t,f,0);
+        if op < LT || op > GE { continue; }
+        let turned = op == GE || op == GT;
+        let strict = op == LT || op == GT;
+        let below = if turned { right(&t,f) } else { left(&t,f) };
+        let above = if turned { left(&t,f) } else { right(&t,f) };
+        if kind(&t,below) == INT && is_integer(&p,above,&t) {
+            let n = if strict { arithmetic(ADD,below,one,&mut t) } else { below };
+            let known = get(&low,above);
+            if known == 0 { set(&mut low,above,n); } else if compare(n,known,&t) == 2 { set(&mut low,above,n); }
+        }
+        if is_integer(&p,below,&t) && kind(&t,above) == INT {
+            let n = if strict { arithmetic(SUB,above,one,&mut t) } else { above };
+            let known = get(&high,below);
+            if known == 0 { set(&mut high,below,n); } else if compare(n,known,&t) == 0 { set(&mut high,below,n); }
+        }
+    }
+}
+
+// A product of two variables with bounds lies between the products of the
+// ends.
+fn corners(p: &mut Prep, t: &mut Terms) -> bool uses alloc {
+    let mut low = new_table();
+    let mut high = new_table();
+    ranges(&p,&mut low,&mut high,&mut t);
+    let all = subterms(&p.g,&t);
+    let mut facts: Vec<u64> = vec_new();
+    let mut done: Vec<u64> = vec_new();
+    for i in 0usize..all.len() {
+        let a = all[i];
+        if !is_op(&t,a,MUL) { continue; }
+        let x = left(&t,a);
+        let y = right(&t,a);
+        if kind(&t,x) != VAR || kind(&t,y) != VAR { continue; }
+        let mut met = false;
+        let mut j = 0usize;
+        while j < done.len() { if (done[j] == x && done[j+1] == y) || (done[j] == y && done[j+1] == x) { met = true; } j += 2; }
+        if met { continue; }
+        push(&mut done,x);
+        push(&mut done,y);
+        if done.len() > 2*MAX_PRODUCTS { continue; }
+        let ends = [get(&low,x), get(&high,x), get(&low,y), get(&high,y)];
+        if ends[0] == 0 || ends[1] == 0 || ends[2] == 0 || ends[3] == 0 { continue; }
+        let mut least = 0u64;
+        let mut most = 0u64;
+        let mut fits = true;
+        for k in 0usize..4 {
+            let n = arithmetic(MUL,ends[k/2],ends[2+k%2],&mut t);
+            if !np_exact::fits(n,&t) { fits = false; }
+            if k == 0 { least = n; most = n; }
+            if compare(n,least,&t) == 0 { least = n; }
+            if compare(n,most,&t) == 2 { most = n; }
+        }
+        if !fits { continue; }
+        let first = le(least,a,&mut t);
+        let second = le(a,most,&mut t);
+        push(&mut facts,and(first,second,&mut t));
+    }
+    for i in 0usize..facts.len() { if !fact(&mut p,facts[i]) { return false; } }
+    true
+}
+
+// ---- Quotients --------------------------------------------------------------------------------------------
+
+// The name of the quotient of a closed division. With the variable q for the
+// quotient by a positive s,
+// - n / s and n % s (Euclid) have 0 <= n - s*q < s,
+// - a division that truncates has 0 <= n, 0 <= q and 0 <= n - s*q < s, or
+//   n <= 0, q <= 0 and -s < n - s*q <= 0.
+// A division by -s changes the sign of the quotient and keeps the remainder.
+// A remainder is n - d*q for every divisor, also for zero.
+fn quotient(p: &mut Prep, r: &mut Rules, a: u64, t: &mut Terms) -> u64 uses alloc {
+    let f = applies(&t,a,2);
+    let truncates = f == F_TDIV || f == F_TMOD;
+    let rest = f == F_TMOD || is_op(&t,a,MOD);
+    if !truncates && !rest && !is_op(&t,a,DIV) { return a; }
+    let n = arg(&t,a,1);
+    let d = arg(&t,a,2);
+    let mut any = 0u64;
+    let mut size = d;
+    let mut minus = false;
+    if kind(&t,d) == INT {
+        if is_int(&t,d,0) { return a; }
+        minus = is_negative(&t,d);
+        if minus { size = negated(d,&mut t); }
+    } else {
+        if !closed(&p,d,&t) { return a; }
+        if applies(&t,d,1) != F_POW2 { any = 1; }
+    }
+    if !closed(&p,n,&t) { return a; }
+    let kind_of = if truncates { 1u64 } else { 0u64 };
+    let mut q = 0u64;
+    let mut i = 0usize;
+    while i < r.named.len() {
+        if r.named[i] == kind_of && r.named[i+2] == n && r.named[i+3] == size && q == 0 { q = r.named[i+4]; }
+        i += NAMED;
+    }
+    if q == 0 {
+        if r.named.len() >= NAMED*MAX_QUOTIENTS { return 0; }
+        let c = leaf(INT_C,&mut t);
+        q = fresh(&mut p,b"l4_quot",c,&mut t);
+        if q == 0 { return 0; }
+        let row = [kind_of, any, n, size, q];
+        for k in 0usize..NAMED { push(&mut r.named,row[k]); }
+    }
+    if rest { let whole = infix(MUL,size,q,&mut t); return infix(SUB,n,whole,&mut t); }
+    if minus { mk1(NEG,q,&mut t) } else { q }
+}
+
+// The signs that premises without a condition give for whole terms.
+struct Signs { up: Table, nonzero: Table }
+
+fn signs_of(p: &Prep, t: &mut Terms) -> Signs uses alloc {
+    let up = new_table();
+    let nonzero = new_table();
+    let mut s = Signs { up: up, nonzero: nonzero };
+    let facts = conjuncts(&p,&t);
+    for i in 0usize..facts.len() {
+        let f = facts[i];
+        let mut e = 0u64;
+        if is_op(&t,f,NE) { e = f; }
+        if kind(&t,f) == NOT { if is_op(&t,arg(&t,f,0),EQ) { e = arg(&t,f,0); } }
+        if e != 0 { if is_int(&t,right(&t,e),0) { set(&mut s.nonzero,left(&t,e),1); } continue; }
+        if kind(&t,f) != INFIX { continue; }
+        let op = arg(&t,f,0);
+        if op < LT || op > GE { continue; }
+        let turned = op == GE || op == GT;
+        let n = if turned { right(&t,f) } else { left(&t,f) };
+        let a = if turned { left(&t,f) } else { right(&t,f) };
+        if kind(&t,n) != INT { continue; }
+        let mut least = n;
+        if op == LT || op == GT { let one = num(1,&mut t); least = arithmetic(ADD,n,one,&mut t); }
+        if is_negative(&t,least) { continue; }
+        set(&mut s.up,a,1);
+        if !ob_big::is_zero(least,&t) { set(&mut s.nonzero,a,1); }
+    }
+    s
+}
+fn is_up(s: &Signs, a: u64, t: &Terms) -> bool {
+    if kind(&t,a) == INT { if !is_negative(&t,a) { return true; } }
+    get(&s.up,a) != 0
+}
+
+// The facts about the quotient q and the remainder r of n by a positive s,
+// where `up` says that n is not negative.
+fn quotient_bounds(truncates: bool, up: bool, n: u64, s: u64, q: u64, r: u64, t: &mut Terms) -> Vec<u64> uses alloc {
+    let zero = num(0,&mut t);
+    // The quotient of an n that is not negative is between 0 and n.
+    let q_low = le(zero,q,&mut t);
+    let q_high = le(q,n,&mut t);
+    let whole = and(q_low,q_high,&mut t);
+    let r_low = le(zero,r,&mut t);
+    let r_high = lt(r,s,&mut t);
+    let rest = and(r_low,r_high,&mut t);
+    let mut out: Vec<u64> = vec_new();
+    if up { push(&mut out,whole); push(&mut out,rest); return out; }
+    let positive = le(zero,n,&mut t);
+    if !truncates { push(&mut out,imp(positive,whole,&mut t)); push(&mut out,rest); return out; }
+    let bottom = infix(SUB,zero,s,&mut t);
+    let mut parts: Vec<u64> = vec_new();
+    push(&mut parts,le(n,zero,&mut t));
+    push(&mut parts,le(q,zero,&mut t));
+    push(&mut parts,lt(bottom,r,&mut t));
+    push(&mut parts,le(r,zero,&mut t));
+    let down = conj(&parts,&mut t);
+    let above = [positive, whole, rest];
+    let first = conj(&above,&mut t);
+    push(&mut out,infix(OR,first,down,&mut t));
+    out
+}
+
+fn quotients(p: &mut Prep, r: &mut Rules, t: &mut Terms) -> bool uses alloc {
+    if !rewrite(&mut p,&mut r,QUOTIENTS,&mut t) { return false; }
+    let mut s = signs_of(&p,&mut t);
+    let zero = num(0,&mut t);
+    let mut i = 0usize;
+    while i < r.named.len() {
+        let truncates = r.named[i] == 1;
+        let any = r.named[i+1] == 1;
+        let n = r.named[i+2];
+        let d = r.named[i+3];
+        let q = r.named[i+4];
+        i += NAMED;
+        let whole = infix(MUL,d,q,&mut t);
+        let rest = infix(SUB,n,whole,&mut t);
+        let positive = !any || (is_up(&s,d,&t) && get(&s.nonzero,d) != 0);
+        let up = is_up(&s,n,&t);
+        if up && (positive || is_up(&s,d,&t)) { set(&mut s.up,q,1); }
+        let above = quotient_bounds(truncates,up,n,d,q,rest,&mut t);
+        if positive {
+            for j in 0usize..above.len() { if !fact(&mut p,above[j]) { return false; } }
+            continue;
+        }
+        // One case for each sign that the goal leaves open.
+        let sign = lt(zero,d,&mut t);
+        let all = conj(&above,&mut t);
+        let mut cases = and(sign,all,&mut t);
+        if get(&s.nonzero,d) == 0 {
+            let none = eq(d,zero,&mut t);
+            let nothing = eq(q,zero,&mut t);
+            let both = and(none,nothing,&mut t);
+            cases = infix(OR,cases,both,&mut t);
+        }
+        if !is_up(&s,d,&t) {
+            let size = infix(SUB,zero,d,&mut t);
+            let other = infix(SUB,zero,q,&mut t);
+            let below = quotient_bounds(truncates,up,n,size,other,rest,&mut t);
+            let under = lt(d,zero,&mut t);
+            let parts = conj(&below,&mut t);
+            let both = and(under,parts,&mut t);
+            cases = infix(OR,cases,both,&mut t);
+        }
+        if !fact(&mut p,cases) { return false; }
+    }
+    true
+}
+
+// ---- Combinations -----------------------------------------------------------------------------------------
+
+// Write n over the first `end` numbers of an ascending list, with quotients
+// rounded down, then up. A numeral such as 1000*a + b also needs a single b.
+// `terms` gets a position and a factor for each part. The answer is the
+// rest, or 0.
+fn reduce(base: &[u64], n: u64, end: usize, terms: &mut Vec<u64>, room: &mut usize, t: &mut Terms) -> u64 uses alloc {
+    if room == 0 { return 0; }
+    room -= 1;
+    if !is_big(n,&t) { return n; }
+    if terms.len() >= 2*MAX_TERMS { return 0; }
+    let one = num(1,&mut t);
+    let minus = negated(one,&mut t);
+    let size = bits(n,&t);
+    let mut i = end;
+    while i > 0 {
+        i -= 1;
+        let c = base[i];
+        // A number over twice the rest can only make it larger.
+        if bits(c,&t) > size+1 { continue; }
+        let down = arithmetic(DIV,n,c,&mut t);
+        let up = arithmetic(ADD,down,one,&mut t);
+        let choices = [down, up, one, minus];
+        for k in 0usize..4 {
+            let q = choices[k];
+            if ob_big::is_zero(q,&t) || bits(q,&t) > QUOTIENT_BITS { continue; }
+            push(&mut terms,i as u64);
+            push(&mut terms,q);
+            let part = arithmetic(MUL,q,c,&mut t);
+            let next = arithmetic(SUB,n,part,&mut t);
+            let rest = reduce(&base,next,i,&mut terms,&mut room,&mut t);
+            if rest != 0 { return rest; }
+            let gone = pop(&mut terms);
+            let place = pop(&mut terms);
+        }
+    }
+    0
+}
+
+// The new variables with the numerals that they stand for, in ascending
+// order.
+struct Constants { values: Vec<u64>, vars: Vec<u64> }
+
+// The sum of the parts and a rest.
+fn sum_of(c: &Constants, terms: &[u64], rest: u64, t: &mut Terms) -> u64 uses alloc {
+    let mut out = 0u64;
+    let mut i = 0usize;
+    while i < terms.len() {
+        let v = c.vars[terms[i] as usize];
+        let q = terms[i+1];
+        let part = if is_int(&t,q,1) { v } else { infix(MUL,q,v,&mut t) };
+        out = if out == 0 { part } else { infix(ADD,out,part,&mut t) };
+        i += 2;
+    }
+    if out == 0 { return rest; }
+    if ob_big::is_zero(rest,&t) { out } else { infix(ADD,out,rest,&mut t) }
+}
+
+// The value of a term over the new variables, or 0.
+fn value_of(c: &Constants, a: u64, t: &mut Terms) -> u64 uses alloc {
+    if kind(&t,a) == INT { return a; }
+    if kind(&t,a) == VAR {
+        for i in 0usize..c.vars.len() { if c.vars[i] == a { return c.values[i]; } }
+        return 0;
+    }
+    if !is_op(&t,a,ADD) && !is_op(&t,a,MUL) { return 0; }
+    let op = arg(&t,a,0);
+    let l = left(&t,a);
+    let r = right(&t,a);
+    let x = value_of(&c,l,&mut t);
+    if x == 0 { return 0; }
+    let y = value_of(&c,r,&mut t);
+    if y == 0 { return 0; }
+    arithmetic(op,x,y,&mut t)
+}
+
+// Add a <= b after the computation of both sides.
+fn assert_le(c: &Constants, p: &mut Prep, a: u64, b: u64, t: &mut Terms) -> bool uses alloc {
+    let x = value_of(&c,a,&mut t);
+    let y = value_of(&c,b,&mut t);
+    if x == 0 || y == 0 { return fail(&mut p.g,b"open premise about a constant",&mut t); }
+    if compare(x,y,&t) == 2 { return fail(&mut p.g,b"false premise about a constant",&mut t); }
+    let f = le(a,b,&mut t);
+    fact(&mut p,f)
+}
+
+// n over the first k variables and their products in pairs, or 0.
+fn polynomial(c: &Constants, n: u64, k: usize, t: &mut Terms) -> u64 uses alloc {
+    let mut values: Vec<u64> = vec_new();
+    let mut names: Vec<u64> = vec_new();
+    for i in 0usize..k { push(&mut values,c.values[i]); push(&mut names,c.vars[i]); }
+    let size = bits(n,&t);
+    for i in 0usize..k {
+        for j in i..k {
+            if bits(c.values[i],&t)+bits(c.values[j],&t) > size+2 { continue; }
+            let v = arithmetic(MUL,c.values[i],c.values[j],&mut t);
+            let name = infix(MUL,c.vars[i],c.vars[j],&mut t);
+            // Behind the values that are not larger.
+            push(&mut values,v);
+            push(&mut names,name);
+        }
+    }
+    for i in 1usize..values.len() {
+        let v = values[i];
+        let name = names[i];
+        let mut j = i;
+        while j > 0 {
+            if compare(values[j-1],v,&t) != 2 { break; }
+            let before = values[j-1];
+            let other = names[j-1];
+            values[j] = before;
+            names[j] = other;
+            j -= 1;
+        }
+        values[j] = v;
+        names[j] = name;
+    }
+    let mut terms: Vec<u64> = vec_new();
+    let mut room = MAX_PRODUCT_SEARCH;
+    let rest = reduce(&values,n,values.len(),&mut terms,&mut room,&mut t);
+    if rest == 0 { return 0; }
+    let mut sum = rest;
+    let mut i = 0usize;
+    while i < terms.len() {
+        let part = infix(MUL,terms[i+1],names[terms[i] as usize],&mut t);
+        sum = infix(ADD,part,sum,&mut t);
+        i += 2;
+    }
+    sum
+}
+
+fn power(k: u64, t: &mut Terms) -> u64 uses alloc { let digits = ob_world::power_text(k); int_text(&digits,&mut t) }
+
+// The premises about the new variables. Two inequalities stand for an
+// equation, since an equation would bring the numeral back.
+fn relate(c: &Constants, p: &mut Prep, t: &mut Terms) -> bool uses alloc {
+    let one = num(1,&mut t);
+    let mut products = 0usize;
+    for k in 0usize..c.values.len() {
+        let n = c.values[k];
+        let v = c.vars[k];
+        if !assert_le(&c,&mut p,one,v,&mut t) { return false; }
+        // The largest parts first.
+        let mut terms: Vec<u64> = vec_new();
+        let mut rest = n;
+        let mut capped = false;
+        let mut i = k;
+        while i > 0 {
+            i -= 1;
+            let mut q = arithmetic(DIV,rest,c.values[i],&mut t);
+            if bits(q,&t) > QUOTIENT_BITS { q = power(QUOTIENT_BITS,&mut t); capped = true; }
+            if ob_big::is_zero(q,&t) { continue; }
+            let part = arithmetic(MUL,q,c.values[i],&mut t);
+            rest = arithmetic(SUB,rest,part,&mut t);
+            push(&mut terms,i as u64);
+            push(&mut terms,q);
+        }
+        if bits(rest,&t) <= NUMERAL_BITS {
+            let sum = sum_of(&c,&terms,rest,&mut t);
+            if !assert_le(&c,&mut p,sum,v,&mut t) { return false; }
+            if !assert_le(&c,&mut p,v,sum,&mut t) { return false; }
+        } else {
+            let wide = power(NUMERAL_BITS,&mut t);
+            let sum = sum_of(&c,&terms,wide,&mut t);
+            if !assert_le(&c,&mut p,sum,v,&mut t) { return false; }
+            if k > 0 && !capped {
+                let minus = negated(one,&mut t);
+                let mut met = false;
+                let mut j = 0usize;
+                while j < terms.len() {
+                    if terms[j] == 0 && !met { met = true; let q = arithmetic(ADD,terms[j+1],one,&mut t); terms[j+1] = q; }
+                    j += 2;
+                }
+                if !met { push(&mut terms,0); push(&mut terms,one); }
+                let above = sum_of(&c,&terms,minus,&mut t);
+                if !assert_le(&c,&mut p,v,above,&mut t) { return false; }
+            }
+        }
+        if k > 0 {
+            // The ratio to the variable before alone.
+            let q = arithmetic(DIV,n,c.values[k-1],&mut t);
+            if bits(q,&t) <= QUOTIENT_BITS {
+                let more = arithmetic(ADD,q,one,&mut t);
+                let above = infix(MUL,more,c.vars[k-1],&mut t);
+                if !assert_le(&c,&mut p,v,above,&mut t) { return false; }
+            }
+        }
+        if products < MAX_PRODUCTS {
+            let sum = polynomial(&c,n,k,&mut t);
+            if sum != 0 {
+                if !assert_le(&c,&mut p,v,sum,&mut t) { return false; }
+                if !assert_le(&c,&mut p,sum,v,&mut t) { return false; }
+                products += 1;
+            }
+        }
+    }
+    true
+}
+
+// The magnitudes of the big numerals in ascending order.
+fn literals(p: &mut Prep, out: &mut Vec<u64>, t: &mut Terms) -> bool uses alloc {
+    let all = subterms(&p.g,&t);
+    for i in 0usize..all.len() {
+        if kind(&t,all[i]) != INT { continue; }
+        if !is_big(all[i],&t) { continue; }
+        if bits(all[i],&t) > MAX_BITS { return fail(&mut p.g,b"integer literal beyond the exact evaluation limit",&mut t); }
+        let m = if is_negative(&t,all[i]) { negated(all[i],&mut t) } else { all[i] };
+        if contains(&out,m) { continue; }
+        push(&mut out,m);
+        let mut j = out.len()-1;
+        while j > 0 {
+            if compare(out[j-1],m,&t) != 2 { break; }
+            let before = out[j-1];
+            out[j] = before;
+            j -= 1;
+        }
+        out[j] = m;
+    }
+    out.len() <= MAX_LITERALS
+}
+
+fn normalize(p: &mut Prep, t: &mut Terms) -> bool uses alloc {
+    let up = new_table();
+    let down = new_table();
+    let mut r = Rules { left: MAX_ALTERNATIVES, named: vec_new(), up: up, down: down };
+    if !rewrite(&mut p,&mut r,DISTRIBUTE,&mut t) { return false; }
+    if !powers(&mut p,&mut t) || !corners(&mut p,&mut t) || !quotients(&mut p,&mut r,&mut t) { return false; }
+    let mut all: Vec<u64> = vec_new();
+    if !literals(&mut p,&mut all,&mut t) { return false; }
+    if all.len() == 0 { return true; }
+    let mut c = Constants { values: vec_new(), vars: vec_new() };
+    let zero = num(0,&mut t);
+    // A numeral can only need smaller variables.
+    let mut combined: Vec<u64> = vec_new();
+    let mut ends: Vec<u64> = vec_new();
+    let mut rests: Vec<u64> = vec_new();
+    for i in 0usize..all.len() {
+        let mut terms: Vec<u64> = vec_new();
+        let mut room = MAX_SEARCH;
+        let mut rest = reduce(&c.values,all[i],c.values.len(),&mut terms,&mut room,&mut t);
+        if rest == 0 {
+            if c.values.len() >= MAX_CONSTANTS { return false; }
+            let ty = leaf(INT_C,&mut t);
+            let v = fresh(&mut p,b"l4_c",ty,&mut t);
+            if v == 0 { return false; }
+            push(&mut c.values,all[i]);
+            push(&mut c.vars,v);
+            push(&mut terms,(c.values.len()-1) as u64);
+            push(&mut terms,num(1,&mut t));
+            rest = zero;
+        }
+        np_map::append(&mut combined,&terms);
+        push(&mut ends,combined.len() as u64);
+        push(&mut rests,rest);
+    }
+    if !relate(&c,&mut p,&mut t) { return false; }
+    let mut from = 0usize;
+    for i in 0usize..all.len() {
+        let to = ends[i] as usize;
+        let mut terms = np_goal::duplicate(&combined[from..to]);
+        let x = sum_of(&c,&terms,rests[i],&mut t);
+        set(&mut r.up,all[i],x);
+        let mut j = 1usize;
+        while j < terms.len() { let q = negated(terms[j],&mut t); terms[j] = q; j += 2; }
+        let rest = negated(rests[i],&mut t);
+        let y = sum_of(&c,&terms,rest,&mut t);
+        set(&mut r.down,all[i],y);
+        from = to;
+    }
+    rewrite(&mut p,&mut r,LITERALS,&mut t)
+}
+
+pub fn prepare(d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if !evaluate(&d,&mut g,&mut t) { return false; }
+    let mut p = np_prep::new_prep(&g);
+    let mut ok = np_prepare::writes_and_tags(&mut p,&d,&mut t);
+    if ok { ok = normalize(&mut p,&mut t); }
+    if !ok {
+        if p.g.why != 0 { g.why = p.g.why; return false; }
+        return limit(&mut g,&mut t);
+    }
+    replace_goal(&mut g,&p.g);
+    true
+}

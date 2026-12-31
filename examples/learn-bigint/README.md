@@ -22,6 +22,7 @@ walkthrough uses a separate Kamotsu source build for exact fitting,
 proofs and the package review report.
 
 ```sh
+inspect="$PWD/examples/learn-minimize/inspect.sh"
 work="$(mktemp -d)"
 cp -R examples/learn-bigint "$work/bigcost"
 cd "$work"
@@ -150,14 +151,14 @@ from recorded data or for several searches with different thresholds. See
 ```sh
 kamotsu --package bigcost learn --item cost::calculate --minimize \
     --probes 8 --save run.json
-kamotsu learn --inspect run.json
+sh "$inspect" run.json
 kamotsu --package bigcost learn --item cost::calculate --minimize \
     --at-most 0 --probes 40 --resume run.json --save run.json
 ```
 
-`--inspect` lists every measured input, its output and the best result. The
-resumed search needs 3 more calls. One of them measures the saved best input
-again to confirm that the file belongs to this function.
+The Makoto inspector lists every measured input, its output and the best
+result. The resumed search needs 3 more calls. One of them measures the
+saved best input again to confirm that the file belongs to this function.
 
 ## Two objectives with a known minimum
 

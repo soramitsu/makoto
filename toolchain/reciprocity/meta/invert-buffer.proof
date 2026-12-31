@@ -1,0 +1,25 @@
+; An in-bounds physical read agrees with its total view. Padding
+; outside the finite buffer supplies no evidence of a runtime load.
+(thm FsRead
+  (Pi out RwAddr G RwAddr len BiI pos BiI
+    (-> (NwVView out len G) (BiLt pos len) (McWordEq (out pos) (G pos))))
+  (fn out RwAddr G RwAddr len BiI pos BiI view (NwVView out len G) hit (BiLt pos len)
+    (McBack (G pos) (out pos) (NwVRead out len G pos view hit))))
+
+; Transfer the write and the preservation of all other live cells
+; from the backing buffers to the two packed arena views.
+(thm FsStore
+  (Pi buf RwAddr out RwAddr F RwAddr G RwAddr len BiI pos BiI v MsWord
+    (-> (NwVView buf len F) (NwVView out len G) (BiLt pos len)
+        (McWordEq (out pos) v) (NwVDifferent buf len pos out)
+        (FvStore F len pos v G)))
+  (fn buf RwAddr out RwAddr F RwAddr G RwAddr len BiI pos BiI v MsWord
+      before (NwVView buf len F) after (NwVView out len G) hit (BiLt pos len)
+      wrote (McWordEq (out pos) v) keep (NwVDifferent buf len pos out)
+    (pair (McWordEq (G pos) v)
+      (Pi u BiI (-> (BiLt u len) (BiNe u pos) (McWordEq (G u) (F u))))
+      (RwTrans (G pos) (out pos) v (NwVRead out len G pos after hit) wrote)
+      (fn u BiI live (BiLt u len) other (BiNe u pos)
+        (RwTrans (G u) (out u) (F u) (NwVRead out len G u after live)
+          (RwTrans (out u) (buf u) (F u)
+            (McBack (buf u) (out u) (keep u live other)) (FsRead buf F len u before live)))))))

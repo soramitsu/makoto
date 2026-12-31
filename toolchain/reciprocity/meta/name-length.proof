@@ -1,0 +1,171 @@
+; The active count n can decrease on a pop. The witness h counts
+; all complete rows in the vector, including inactive rows.
+(def NyHolds (-> JfAddr BiI BiI Prop)
+  (fn at JfAddr len BiI n BiI (Pi p Prop
+    (-> (Pi h BiI (-> (BiLe n h) (BiEq len (at h BiZ)) p)) p))))
+(def NyReads (-> JfAddr BiI BiI BiI Prop)
+  (fn at JfAddr w BiI len BiI n BiI
+    (Pi i BiI j BiI (-> (BiLt i n) (BiLt j w) (BiLt (at i j) len)))))
+(def NySafe (-> JfAddr BiI BiI BiI Prop)
+  (fn at JfAddr w BiI len BiI n BiI
+    (And (NyHolds at len n) (NyReads at w len n))))
+(thm NyInit
+  (Pi at JfAddr w BiI (-> (JfStride at w) (NyHolds at BiZ BiZ)))
+  (fn at JfAddr w BiI stride (JfStride at w)
+      p Prop give (Pi h BiI (-> (BiLe BiZ h) (BiEq BiZ (at h BiZ)) p))
+    (stride p (fn nw (BiNat w) start (BiEq BiZ (at BiZ BiZ)) col (JfCols at) row (JfRows at w)
+      (give BiZ (BiSelf BiZ) start)))))
+(thm NyRead
+  (Pi at JfAddr w BiI len BiI n BiI
+    (-> (JfStride at w) (NyHolds at len n) (NyReads at w len n)))
+  (fn at JfAddr w BiI len BiI n BiI stride (JfStride at w) holds (NyHolds at len n)
+      i BiI j BiI lt (BiLt i n) bound (BiLt j w)
+    (holds (BiLt (at i j) len)
+      (fn h BiI le (BiLe n h) size (BiEq len (at h BiZ))
+        (BiSym len (at h BiZ) size (BiLt (at i j))
+          (JfEarlier at w i j h BiZ stride (BiTrans (BiS i) n h lt le) bound (BiSelf BiZ)))))))
+(thm NyCheck
+  (Pi at JfAddr w BiI len BiI n BiI
+    (-> (JfStride at w) (NyHolds at len n) (NySafe at w len n)))
+  (fn at JfAddr w BiI len BiI n BiI stride (JfStride at w) holds (NyHolds at len n)
+    (pair (NyHolds at len n) (NyReads at w len n) holds (NyRead at w len n stride holds))))
+(thm NyPop
+  (Pi at JfAddr len BiI n BiI m BiI
+    (-> (NyHolds at len n) (PtDrop (fn i BiI i) n m) (NyHolds at len m)))
+  (fn at JfAddr len BiI n BiI m BiI holds (NyHolds at len n) drop (PtDrop (fn i BiI i) n m)
+      p Prop give (Pi h BiI (-> (BiLe m h) (BiEq len (at h BiZ)) p))
+    (holds p (fn h BiI le (BiLe n h) size (BiEq len (at h BiZ))
+      (drop p (fn k BiI old (BiEq (BiS k) n) now (BiEq k m)
+        (let step (old (BiLe k) (BiNext k k (BiSelf k)))
+          (give h (now (fn i BiI (BiLe i h)) (BiTrans k n h step le)) size))))))))
+
+; The overwrite branch enters only when the current base is unequal
+; to the vector length. Equality n = h would contradict this guard.
+; Thus the entire row n fits even before the first assignment.
+(thm NyOverwrite
+  (Pi at JfAddr w BiI len BiI n BiI
+    (-> (JfStride at w) (NyHolds at len n) (BiNe (at n BiZ) len)
+        (NySafe at w len (BiS n))))
+  (fn at JfAddr w BiI len BiI n BiI stride (JfStride at w) holds (NyHolds at len n)
+      different (BiNe (at n BiZ) len)
+    (NyCheck at w len (BiS n) stride
+      (fn p Prop give (Pi h BiI (-> (BiLe (BiS n) h) (BiEq len (at h BiZ)) p))
+        (holds p (fn h BiI le (BiLe n h) size (BiEq len (at h BiZ))
+          (RwSplit n h le p
+            (fn eq (BiEq n h)
+              (different (BiSym n h eq (fn i BiI (BiEq (at i BiZ) len))
+                            (BiSym len (at h BiZ) size)) p))
+            (fn more (BiLt n h) (give h more size)))))))))
+
+; The reservation changes capacity only. A successful push increments
+; length once, hence PdPlus starts at the length before reserve.
+; Assignments leave the length unchanged. NyStep covers every final
+; length satisfying this operational model.
+(def NyChange (-> BiI BiI BiI BiI Prop)
+  (fn pos BiI len BiI w BiI after BiI
+    (Or (And (BiEq pos len) (PdPlus len w after))
+        (And (BiNe pos len) (BiEq after len)))))
+(thm NyAppend
+  (Pi at JfAddr w BiI len BiI n BiI after BiI
+    (-> (JfStride at w) (BiEq (at n BiZ) len) (PdPlus len w after)
+        (BiEq after (at (BiS n) BiZ))))
+  (fn at JfAddr w BiI len BiI n BiI after BiI stride (JfStride at w)
+      guard (BiEq (at n BiZ) len) pushes (PdPlus len w after)
+    (stride (BiEq after (at (BiS n) BiZ))
+      (fn nw (BiNat w) origin (BiEq BiZ (at BiZ BiZ)) col (JfCols at) row (JfRows at w)
+        (row n (BiEq after)
+          (pushes (fn j BiI size BiI (BiEq size (at n j))) (BiSym (at n BiZ) len guard)
+            (fn j BiI size BiI ih (BiEq size (at n j))
+              (NwNextCol at n j size col ih))))))))
+(thm NyStep
+  (Pi at JfAddr w BiI len BiI n BiI after BiI next BiI
+    (-> (JfStride at w) (NyHolds at len n) (BiEq next (BiS n))
+        (NyChange (at n BiZ) len w after)
+        (And (BiLe len after) (NySafe at w after next))))
+  (fn at JfAddr w BiI len BiI n BiI after BiI next BiI stride (JfStride at w)
+      holds (NyHolds at len n) inc (BiEq next (BiS n)) change (NyChange (at n BiZ) len w after)
+    (let pos (at n BiZ) (let grew (BiLe len after) (let safe (NySafe at w after (BiS n))
+      (BiSym next (BiS n) inc (fn count BiI (And grew (NySafe at w after count)))
+        (change (And grew safe)
+          (fn append (And (BiEq pos len) (PdPlus len w after))
+            (append (And grew safe)
+              (fn guard (BiEq pos len) pushes (PdPlus len w after)
+                (pair grew safe
+                  (pushes (fn j BiI size BiI (BiLe len size)) (BiSelf len)
+                    (fn j BiI size BiI ih (BiLe len size) (BiNext len size ih)))
+                  (NyCheck at w after (BiS n) stride
+                    (fn p Prop give (Pi h BiI (-> (BiLe (BiS n) h) (BiEq after (at h BiZ)) p))
+                      (give (BiS n) (BiSelf (BiS n))
+                        (NyAppend at w len n after stride guard pushes))))))))
+          (fn reuse (And (BiNe pos len) (BiEq after len))
+            (reuse (And grew safe)
+              (fn guard (BiNe pos len) same (BiEq after len)
+                (BiSym after len same
+                  (fn size BiI (And (BiLe len size) (NySafe at w size (BiS n))))
+                  (pair (BiLe len len) (NySafe at w len (BiS n)) (BiSelf len)
+                    (NyOverwrite at w len n stride holds guard)))))))))))))
+
+; The projected operations record the input vector length and both
+; active counts. Construct a compatible final length from the actual
+; branch guard. No output-length observation is present in NwChoice.
+(def NyResult (-> JfAddr BiI BiI BiI BiI Prop)
+  (fn at JfAddr w BiI len BiI n BiI next BiI
+    (Pi p Prop (-> (Pi after BiI
+      (-> (BiEq next (BiS n)) (NyReads at w len n)
+          (NyChange (at n BiZ) len w after) (BiLe len after) (NySafe at w after next)
+          (-> (BiNe (at n BiZ) len) (NySafe at w len next)) p)) p))))
+(thm NyFrom
+  (Pi at JfAddr w BiI len BiI n BiI next BiI writes (-> BiI Prop)
+    (-> (JfStride at w) (NyHolds at len n) (BiEq next (BiS n))
+        (NwChoice (at n BiZ) len writes) (NyResult at w len n next)))
+  (fn at JfAddr w BiI len BiI n BiI next BiI writes (-> BiI Prop)
+      stride (JfStride at w) holds (NyHolds at len n) inc (BiEq next (BiS n))
+      choice (NwChoice (at n BiZ) len writes) p Prop give (Pi after BiI
+        (-> (BiEq next (BiS n)) (NyReads at w len n)
+            (NyChange (at n BiZ) len w after) (BiLe len after) (NySafe at w after next)
+            (-> (BiNe (at n BiZ) len) (NySafe at w len next)) p))
+    (let pos (at n BiZ) (let end (at (BiS n) BiZ)
+    (let reuse (fn guard (BiNe pos len)
+      (BiSym next (BiS n) inc (NySafe at w len) (NyOverwrite at w len n stride holds guard)))
+    (let finish (fn after BiI change (NyChange pos len w after)
+      (NyStep at w len n after next stride holds inc change p
+        (fn le (BiLe len after) safe (NySafe at w after next)
+          (give after inc (NyRead at w len n stride holds) change le safe reuse))))
+      (choice p
+        (fn grow (And (BiEq pos len) (writes len))
+          (let eq (left (BiEq pos len) (writes len) grow)
+            (finish end
+              (inl (And (BiEq pos len) (PdPlus len w end)) (And (BiNe pos len) (BiEq end len))
+                (pair (BiEq pos len) (PdPlus len w end) eq
+                  (eq (fn i BiI (PdPlus i w end)) (JfAdvance at w n stride)))))))
+        (fn stale (And (BiNe pos len) (writes pos))
+          (finish len
+            (inr (And (BiEq pos len) (PdPlus len w len)) (And (BiNe pos len) (BiEq len len))
+              (pair (BiNe pos len) (BiEq len len)
+                (left (BiNe pos len) (writes pos) stale) (BiRefl len))))))))))))
+
+; Both source layouts use the reservation count as the number of
+; pushes. The explicit flat update traces also fix the push counts.
+(thm NySmall
+  (Pi word RwAddr at JfAddr F RwAddr len BiI n BiI a BiI b BiI x MsWord role Prop H RwAddr next BiI
+    (-> (NyHolds at len n) (NwSmall word at F len n a b x role H next)
+        (NyResult at MaFour len n next)))
+  (fn word RwAddr at JfAddr F RwAddr len BiI n BiI a BiI b BiI x MsWord role Prop H RwAddr next BiI
+      holds (NyHolds at len n) raw (NwSmall word at F len n a b x role H next)
+    (raw (NyResult at MaFour len n next)
+      (fn flag MsWord stride (JfStride at NwSmallWidth) gate (NwSmallGate n)
+          inc (BiEq next (BiS n)) bit (NrBit word role flag)
+          choice (NwChoice (at n BiZ) len (NwFlat4 F (word a) (word b) x flag H))
+        (NyFrom at NwSmallReserve len n next (NwFlat4 F (word a) (word b) x flag H)
+          stride holds inc choice)))))
+(thm NyJoint
+  (Pi word RwAddr at JfAddr F RwAddr len BiI n BiI a BiI b BiI x MsWord H RwAddr next BiI
+    (-> (NyHolds at len n) (NwJoint word at F len n a b x H next)
+        (NyResult at MaThree len n next)))
+  (fn word RwAddr at JfAddr F RwAddr len BiI n BiI a BiI b BiI x MsWord H RwAddr next BiI
+      holds (NyHolds at len n) raw (NwJoint word at F len n a b x H next)
+    (raw (NyResult at MaThree len n next)
+      (fn stride (JfStride at NwJointWidth) gate (NwJointGate n) inc (BiEq next (BiS n))
+          choice (NwChoice (at n BiZ) len (NwFlat3 F (word a) (word b) x H))
+        (NyFrom at NwJointReserve len n next (NwFlat3 F (word a) (word b) x H)
+          stride holds inc choice)))))

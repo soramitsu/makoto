@@ -4,26 +4,8 @@ use std::byte_writer::writer;
 use std::byte_writer::put;
 use std::byte_writer::number;
 use std::byte_writer::finish;
-use std::bytes::equal;
-use image::Image;
-use image::get;
-
-fn resolve(p: &Image, wanted: &[u8]) -> Option<usize> uses alloc {
-    let functions = get(&p,p.root,core_ids::PROGRAM_FNS);
-    let count = image::len(&p,functions);
-    let mut found = count;
-    for i in 0usize..count {
-        let f = image::item(&p,functions,i);
-        let mut name: Vec<u8> = vec_new();
-        core_types::put_name(&p,get(&p,f,core_ids::FUNC_NAME),&mut name);
-        if equal(&name,&wanted) {
-            if found != count { return None; }
-            found = i;
-        }
-    }
-    if found == count { return None; }
-    Some(found)
-}
+use checked_core::checked;
+use checked_core::resolve;
 
 fn identity(doc: &[u8], id: usize, table: &mut ids::Graph) -> Option<[u8;64]> uses alloc {
     let model = graph::vector_model(&doc,id,&mut table)?;
@@ -71,17 +53,20 @@ fn report(d: &finite::Domain, stats: paired::Stats, width: usize, a: &[u8], b: &
     std::json_order::sorted_utf8(&raw)
 }
 
-pub fn compare(input: &[u8], teacher: &[u8], candidate: &[u8], domain: &[u8])
+pub fn cases(input: &[u8], teacher: &[u8], domain: &[u8]) -> Option<Vec<u8>> uses alloc, io {
+    let d = finite::domain(&domain)?;
+    let canonical = std::json_text::compact(&input)?;
+    let p = checked(&canonical)?;
+    let id = resolve(&p,&teacher)?;
+    finite::cases(&p,id,&d)
+}
+
+pub fn compare(input: &[u8], teacher: &[u8], candidate: &[u8], domain: &[u8],
+               detail: &mut std::byte_writer::Writer)
     -> Option<Vec<u8>> uses alloc, io {
     let d = finite::domain(&domain)?;
-    let s = image::schema()?;
-    let ty = wire::named(&s,b"Program")?;
-    let doc = std::json_text::compact(&input)?;
-    let p = image::decode(&s,ty,&doc)?;
-    let canonical = image::encode(&s,ty,&p,p.root)?;
-    if !equal(&canonical,&doc) { return None; }
-    let mut message: Vec<u8> = vec_new();
-    if !int_admit::admitted(&p,&mut message) { return None; }
+    let canonical = std::json_text::compact(&input)?;
+    let p = checked(&canonical)?;
     let left = resolve(&p,&teacher)?;
     let right = resolve(&p,&candidate)?;
     if left == right { return None; }
@@ -90,6 +75,6 @@ pub fn compare(input: &[u8], teacher: &[u8], candidate: &[u8], domain: &[u8])
     let mut table = graph::tables(&canonical)?;
     let a = identity(&canonical,left,&mut table)?;
     let b = identity(&canonical,right,&mut table)?;
-    let stats = finite::evaluate(&p,left,right,&d)?;
+    let stats = finite::evaluate(&p,left,right,&d,&mut detail)?;
     report(&d,stats,shape.width,&a,&b)
 }

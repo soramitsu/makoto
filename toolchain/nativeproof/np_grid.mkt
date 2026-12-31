@@ -1,0 +1,50 @@
+// Rows of 128-bit integers with one width.
+use np_num::high;
+use np_num::join;
+use np_num::low;
+use np_num::magnitude;
+use ob_term::push;
+
+// Two words stand for each number.
+pub struct Grid { pub width: usize, pub cells: Vec<u64> }
+
+pub fn new_grid(width: usize) -> Grid uses alloc { let g = Grid { width: width, cells: vec_new() }; g }
+pub fn height(g: &Grid) -> usize { g.cells.len()/(2*g.width) }
+pub fn at(g: &Grid, row: usize, i: usize) -> i128 { let k = 2*(row*g.width+i); join(g.cells[k],g.cells[k+1]) }
+pub fn write(g: &mut Grid, row: usize, i: usize, v: i128) { let k = 2*(row*g.width+i); g.cells[k] = low(v); g.cells[k+1] = high(v); }
+// Append a row of zeros.
+pub fn blank_row(g: &mut Grid) uses alloc { for i in 0usize..2*g.width { push(&mut g.cells,0); } }
+pub fn drop_row(g: &mut Grid) { for i in 0usize..2*g.width { let gone = np_map::pop(&mut g.cells); } }
+
+// Whether two rows agree.
+pub fn same_row(g: &Grid, a: usize, b: usize) -> bool {
+    for i in 0usize..2*g.width { if g.cells[2*g.width*a+i] != g.cells[2*g.width*b+i] { return false; } }
+    true
+}
+
+
+pub fn gcd(a: u128, b: u128) -> u128 {
+    let mut x = a;
+    let mut y = b;
+    while y != 0 { let r = x % y; x = y; y = r; }
+    x
+}
+
+// A row [c, a1, .., an] stands for c + a1*x1 + .. + an*xn >= 0. If the
+// variable part is a multiple g * k, then this holds exactly when
+// floor(c / g) + k >= 0, since k is an integer.
+pub fn reduce_row(g: &mut Grid, row: usize) {
+    let mut divisor = 0u128;
+    for i in 1usize..g.width { divisor = gcd(divisor,magnitude(at(&g,row,i))); }
+    if divisor <= 1 { return; }
+    if divisor > 170141183460469231731687303715884105727u128 {
+        // The divisor is 2^127, so every quotient is 0 or -1.
+        for i in 0usize..g.width { let v = if at(&g,row,i) < 0 { -1i128 } else { 0i128 }; write(&mut g,row,i,v); }
+        return;
+    }
+    let d = divisor as% i128;
+    for i in 0usize..g.width {
+        let q = np_num::div(at(&g,row,i),d);
+        write(&mut g,row,i,q.v);
+    }
+}

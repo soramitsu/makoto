@@ -1,0 +1,44 @@
+// What rc_archive reads, and that it refuses every damaged archive.
+use std::byte_index::compare;
+
+fn same(a: &[u8], b: &[u8]) -> bool { compare(&a,&b) == 0 }
+
+fn reads(all: &[u8], count: usize) -> bool uses alloc {
+    let mut problem: Vec<u8> = vec_new();
+    let o = rc_archive::read(&all,&mut problem);
+    problem.len() == 0 && src_object::files(&o) == count
+}
+
+fn damaged(all: &[u8]) -> bool uses alloc {
+    let mut problem: Vec<u8> = vec_new();
+    let o = rc_archive::read(&all,&mut problem);
+    same(&problem,b"the carried files of this program are damaged") && src_object::files(&o) == 0
+}
+
+#[test]
+fn keeps_the_bytes_of_every_file() uses alloc {
+    let all = b"a 3\nempty 0\nb/c 4\n\nx\n\n\0y\n\n";
+    assert reads(&all,3);
+    let mut problem: Vec<u8> = vec_new();
+    let o = rc_archive::read(&all,&mut problem);
+    let first = rc_archive::file(&o,b"a");
+    let empty = rc_archive::file(&o,b"empty");
+    let last = rc_archive::file(&o,b"b/c");
+    let none = rc_archive::file(&o,b"b");
+    assert same(&first,b"x\n\n") && empty.len() == 0 && same(&last,b"\0y\n\n") && none.len() == 0;
+}
+
+#[test]
+fn refuses_damage() uses alloc {
+    assert reads(b"a 1\n\nx",1);
+    assert damaged(b"a 1\n\n");
+    assert damaged(b"a 1\n\nxy");
+    assert damaged(b"a 1\nx");
+    assert damaged(b"a 1");
+    assert damaged(b"a 1\nb 1\n\nx");
+    assert damaged(b"a x\n\nx");
+    assert damaged(b"a\n\nx");
+    assert damaged(b"a 18446744073709551615\n\nx");
+    assert damaged(b"a 1 1\n\n");
+    assert damaged(b"\n\n");
+}

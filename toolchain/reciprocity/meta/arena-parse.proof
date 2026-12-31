@@ -1,0 +1,133 @@
+; The graph dispatch maps source constructors to graph tags. None of
+; these branches requires typing to establish the allocation effect.
+(thm GpaDispatch
+  (Pi D MsDecode graph PaNode (-> (GaNodes D graph) (GaNodes D (PnGraphCall graph))))
+  (fn D MsDecode graph PaNode nodes (GaNodes D graph)
+      k BiI x MsWord y MsWord S MsState a MsWord W MsState
+      call (PnGraphCall graph k x y S a W)
+    (call (fn tag BiI (GaEffect D S a W))
+      (nodes MaFour x y S a W) (nodes MaFive x y S a W)
+      (nodes PnLet x y S a W) (nodes PnApp x y S a W))))
+
+; Composition uses reachability only at the input. The earlier result
+; remains live through all later writes, even if not returned.
+(thm GpaChain
+  (Pi D MsDecode S MsState x MsWord T MsState y MsWord U MsState
+    (-> (GaEffect D S x T) (GaEffect D T y U)
+        (And (GaEffect D S y U) (McLive U x))))
+  (fn D MsDecode S MsState x MsWord T MsState y MsWord U MsState
+      first (GaEffect D S x T) next (GaEffect D T y U)
+    (let goal (And (GaEffect D S y U) (McLive U x))
+      (first goal (fn start (PnReach D S) one (And (McPrefix S T) (McLive T x))
+        (next goal (fn mid (PnReach D T) two (And (McPrefix T U) (McLive U y))
+          (one goal (fn leftPrefix (McPrefix S T) old (McLive T x)
+            (two goal (fn rightPrefix (McPrefix T U) new (McLive U y)
+              (pair (GaEffect D S y U) (McLive U x)
+                (pair (PnReach D S) (And (McPrefix S U) (McLive U y)) start
+                  (pair (McPrefix S U) (McLive U y)
+                    (McPrefixes S T U leftPrefix rightPrefix) new))
+                (McKeep T U rightPrefix x old)))))))))))))
+(thm GpaThen
+  (Pi D MsDecode S MsState x MsWord T MsState y MsWord U MsState
+    (-> (GaEffect D S x T) (GaEffect D T y U) (GaEffect D S y U)))
+  (fn D MsDecode S MsState x MsWord T MsState y MsWord U MsState
+      first (GaEffect D S x T) next (GaEffect D T y U)
+    (left (GaEffect D S y U) (McLive U x) (GpaChain D S x T y U first next))))
+
+; The accumulator is already live when the loop starts. Even the empty
+; tail after the final argument must return exactly that accumulator.
+(def GpaTree (-> MsDecode PtTree)
+  (fn D MsDecode d BiI m BiI i BiI j BiI A PlTable u BiI S MsState
+      x MsWord B PlTable v BiI T MsState (GaEffect D S x T)))
+(def GpaCarry (-> MsDecode PtLoop)
+  (fn D MsDecode n BiI k BiI h MsWord A PlTable u BiI S MsState j BiI f MsWord C PlTable w BiI V MsState
+    (Pi start MsState (-> (GaEffect D start h S) (GaEffect D start f V)))))
+(thm GpaStop
+  (Pi D MsDecode s ByteStream z BiI (PtEnd s z (GpaCarry D)))
+  (fn D MsDecode s ByteStream z BiI n BiI k BiI h MsWord A PlTable u BiI S MsState j BiI
+      close (BlAccept s z k BlClose j) nonempty (BiNe n BiZ)
+      start MsState head (GaEffect D start h S) head))
+(thm GpaStep
+  (Pi D MsDecode s ByteStream z BiI node PaNode d BiI
+    (-> (GaNodes D node) (PtLoopStep s z node (GpaTree D) d (GpaCarry D))))
+  (fn D MsDecode s ByteStream z BiI node PaNode d BiI nodes (GaNodes D node)
+      n BiI k BiI h MsWord A PlTable u BiI S MsState a BiI b BiI x MsWord B PlTable v BiI
+      T MsState y MsWord U MsState j BiI f MsWord C PlTable w BiI V MsState
+      miss (BlReject s z k BlClose a) cap (BiLt n BpCap)
+      arg (GaEffect D S x T) apply (PrApplyNode node PaApp h x T y U)
+      rest (GpaCarry D (BiS n) b y B v U j f C w V)
+      start MsState head (GaEffect D start h S)
+    (rest start
+      (GpaThen D start h S y U head
+        (GpaThen D S x T y U arg (nodes PaApp h x T y U apply))))))
+(thm GpaApply
+  (Pi D MsDecode s ByteStream z BiI node PaNode
+    (-> (GaNodes D node) (PtApply s z node (GpaTree D))))
+  (fn D MsDecode s ByteStream z BiI node PaNode nodes (GaNodes D node)
+      d BiI i BiI k BiI f BiI g BiI a BiI b BiI j BiI
+      A PlTable u BiI S MsState x MsWord B PlTable v BiI T MsState y MsWord C PlTable w BiI U MsState
+      entry (PsEntry s z d i k) open (BlAccept s z k BlOpen f) space (BlSkip s z f g)
+      lt (BiLt g z) head (PsHead s z PkKey g a) term (GaEffect D S x T)
+      args (PtArgs s z node (GpaTree D) d BiZ b x B v T j y C w U)
+    (args (GpaCarry D) (GpaStop D s z) (GpaStep D s z node d nodes) S term)))
+
+; The remaining calls either return a single existing child or
+; sequence two children with one final constructor allocation.
+(thm GpaMore
+  (Pi D MsDecode s ByteStream z BiI bind PzBind node PaNode
+    (-> (GaNodes D node) (PtMore s z bind node (GpaTree D))))
+  (fn D MsDecode s ByteStream z BiI bind PzBind node PaNode nodes (GaNodes D node)
+      d BiI m BiI i BiI k BiI e BiI f BiI j BiI
+      A PlTable u BiI S MsState x MsWord B PlTable v BiI T MsState
+      y MsWord C PlTable w BiI U MsState r BiI h MsWord V MsState
+      entry (PsEntry s z d i k) domain (GaEffect D S x T)
+      skip (BlSkip s z e f) more (PsContinue s z m f) body (GaEffect D T y U)
+      pop (PtDrop PtArrowLeave w r) make (PrArrowNode node m x y U h V)
+    (GpaThen D S y U h V (GpaThen D S x T y U domain body) (nodes BpPi x y U h V make))))
+(thm GpaNamed
+  (Pi D MsDecode s ByteStream z BiI bind PzBind reserved (-> MdName Prop) node PaNode
+    (-> (GaNodes D node) (PtNamedArm s z bind reserved node (GpaTree D))))
+  (fn D MsDecode s ByteStream z BiI bind PzBind reserved (-> MdName Prop) node PaNode nodes (GaNodes D node)
+      d BiI m BiI i BiI k BiI a BiI b BiI n MdName e BiI f BiI next BiI resume BiI j BiI
+      A PlTable u BiI S MsState x MsWord B PlTable v BiI T MsState
+      y MsWord C PlTable w BiI U MsState r BiI h MsWord V MsState
+      entry (PsEntry s z d i k) kind (BpBind m) token (BlWord s z k a b) name (BnSlice s a b n)
+      free (Not (reserved n)) domain (GaEffect D S x T) skip (BlSkip s z e f) inrange (BiLt f z)
+      choice (PtPick s z m f next resume) body (GaEffect D T y U)
+      pop (PtDrop PtLeave w r) make (PrNamedNode node m x y U h V)
+    (GpaThen D S y U h V (GpaThen D S x T y U domain body) (nodes m x y U h V make))))
+(thm GpaRules
+  (Pi D MsDecode s ByteStream z BiI bind PzBind reserved (-> MdName Prop) atom PtRead node PaNode
+    (-> (GaNodes D node) (GaAtoms D atom) (PtRules s z bind reserved atom node (GpaTree D))))
+  (fn D MsDecode s ByteStream z BiI bind PzBind reserved (-> MdName Prop) atom PtRead node PaNode
+      nodes (GaNodes D node) atoms (GaAtoms D atom)
+      goal Prop give (-> (PtAtom s z atom (GpaTree D)) (PtKey s z (GpaTree D))
+        (PtApply s z node (GpaTree D)) (PtFinal s z (GpaTree D)) (PtMore s z bind node (GpaTree D))
+        (PtNamedArm s z bind reserved node (GpaTree D)) goal)
+    (give
+      (fn d BiI i BiI k BiI f BiI a BiI j BiI n MdName A PlTable u BiI S MsState x MsWord T MsState
+          entry (PsEntry s z d i k) miss (BlReject s z k BlOpen f) token (BlWord s z f a j)
+          name (BnSlice s a j n) read (atom s a j n A u S x T)
+        (atoms s a j n A u S x T read))
+      (fn d BiI i BiI k BiI f BiI g BiI a BiI b BiI n MdName tag BiI e BiI j BiI
+          A PlTable u BiI S MsState x MsWord B PlTable v BiI T MsState
+          entry (PsEntry s z d i k) open (BlAccept s z k BlOpen f) skip (BlSkip s z f g)
+          lt (BiLt g z) text (BiNe (s g) BlOpen) token (BlWord s z g a b)
+          name (BnSlice s a b n) key (PkKey n tag) body (GaEffect D S x T) close (BlAccept s z e BlClose j)
+        body)
+      (GpaApply D s z node nodes)
+      (fn d BiI i BiI k BiI e BiI j BiI A PlTable u BiI S MsState x MsWord B PlTable v BiI T MsState
+          entry (PsEntry s z d i k) term (GaEffect D S x T) skip (BlSkip s z e j) end (BpHit s z j BlClose)
+        term)
+      (GpaMore D s z bind node nodes)
+      (GpaNamed D s z bind reserved node nodes))))
+(thm GaGraphParse
+  (Pi d MsDecode atom PtRead graph PaNode
+    (-> (GaNodes d graph) (GaAtoms d atom) (GaParse d atom graph)))
+  (fn d MsDecode atom PtRead graph PaNode nodes (GaNodes d graph) atoms (GaAtoms d atom)
+      s ByteStream z BiI depth BiI mode BiI i BiI j BiI A PlTable u BiI S MsState
+      x MsWord B PlTable v BiI W MsState
+      call (AjParse s z atom graph depth mode i j A u S x B v W)
+    (call (GpaTree d)
+      (GpaRules d s z PlJointBind PkJointBuiltin atom (PnGraphCall graph)
+        (GpaDispatch d graph nodes) atoms))))

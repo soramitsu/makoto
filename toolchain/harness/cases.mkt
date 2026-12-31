@@ -1,0 +1,457 @@
+// Run harness functions in the interpreter, for harness/check.sh.
+//
+//   harness-cases run SUITE IDS [options]
+//        one line for each function that the file IDS names in the program
+//        SUITE: how it ended, the number of allocations, and what it wrote
+//        to the error stream and to the output in hexadecimal digits, or -
+//   harness-cases altered DIRECTORY
+//        examples of the stored programs whose arguments, outcome or
+//        program were changed before the harness was made, with the reason
+//        of a refusal or what the harness then prints
+//
+// The options are those of int_options. The interpreter needs no C, so this
+// checks the generated code without the back end.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::set;
+use image::tag;
+use core_types::append;
+use core_types::put;
+use core_types::put_number;
+use int_heap::V;
+use int_state::Exec;
+use std::file_args::path_argument;
+use th_build::Gen;
+use core_ids::ARG_VALUE;
+use core_ids::CALLEE_FN;
+use core_ids::EXAMPLEARG_BEFORE;
+use core_ids::EXAMPLE_ARGS;
+use core_ids::EXAMPLE_CALLEE;
+use core_ids::EXAMPLE_NAME;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::INTTY_U32;
+use core_ids::OPERAND_MOVE;
+use core_ids::PROGRAM_ENTRY;
+use core_ids::PROGRAM_EXAMPLES;
+use core_ids::PROGRAM_FNS;
+use core_ids::QNAME_MODULE;
+use core_ids::QNAME_NAME;
+use core_ids::RVALUE_COERCE;
+use core_ids::RVALUE_TAG;
+use core_ids::RVALUE_USE;
+use core_ids::SPECKIND_BOOL;
+use core_ids::SPEC_KIND;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTCALL_GHOST_ARGS;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTLET_RV;
+use core_ids::STMT_KIND;
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+
+fn stop(words: &[u8], more: &[u8]) uses io {
+    eprint_bytes(b"harness-cases: ");
+    eprint_bytes(&words);
+    eprint_bytes(&more);
+    eprint_bytes(b"\n");
+}
+
+fn load(path: &[u8]) -> Option<Image> uses alloc, fs {
+    let input = match std::file_snapshot::read(&path,4294967296) { Ok(data) => data, Err(_) => { return None; }, };
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    image::decode(&s,ty,&input)
+}
+
+fn written(p: &Image) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let s = match image::schema() { Some(s) => s, None => { return out; }, };
+    let ty = match wire::named(&s,b"Program") { Some(t) => t, None => { return out; }, };
+    let text = match image::encode(&s,ty,&p,p.root) { Some(t) => t, None => { return out; }, };
+    text
+}
+
+fn put_ending(x: &Exec, p: &Image, out: &mut Vec<u8>) uses alloc {
+    if x.conformance.len() != 0 { put(&mut out,b"nonconforming "); }
+    if x.stop == int_state::RUNNING { put(&mut out,b"return"); }
+    else if x.stop == int_state::FAULTED { put(&mut out,b"fault:"); int_run::put_fault(&x,&p,&mut out); }
+    else { put(&mut out,b"open"); }
+}
+
+fn put_digits(data: &[u8], out: &mut Vec<u8>) uses alloc {
+    put(&mut out,b" ");
+    if data.len() == 0 { put(&mut out,b"-"); } else { th_text::put_hex(&data,&mut out); }
+}
+
+fn execute(x: &mut Exec, p: &Image, f: u64) uses alloc, io {
+    int_state::reset(&mut x);
+    let frame = int_state::new_frame(&mut x,&p,f);
+    let done = int_run::call(&mut x,&p,frame,false);
+}
+
+fn numbers(text: &[u8]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut n = 0u64;
+    for i in 0usize..text.len() {
+        if text[i] == 10 { append(&mut out,n); n = 0; } else { n = n*10+(text[i]-48) as u64; }
+    }
+    out
+}
+
+fn run() -> u8 uses alloc, env, fs, io {
+    let path = match path_argument(2) { Some(s) => s, None => { return 2; }, };
+    let list = match path_argument(3) { Some(s) => s, None => { return 2; }, };
+    let mut o = int_options::options();
+    let mut i = 4usize;
+    let mut last = [0u8;1];
+    while os_arg(i,&mut last) != -2 {
+        let flag = match path_argument(i) { Some(s) => s, None => { return 2; }, };
+        let value = match path_argument(i+1) { Some(s) => s, None => { return 2; }, };
+        if int_options::accept(&mut o,&flag,&value) != int_options::ACCEPTED { stop(b"unknown option ",&flag); return 2; }
+        i += 2;
+    }
+    let p = match load(&path) { Some(p) => p, None => { stop(b"not a Core program: ",&path); return 2; }, };
+    let text = match std::file_snapshot::read(&list,67108864) { Ok(t) => t, Err(_) => { stop(b"cannot read ",&list); return 2; }, };
+    let ids = numbers(&text);
+    let mut ill: Vec<u8> = vec_new();
+    if !int_admit::admitted(&p,&mut ill) { stop(&ill,b""); return 1; }
+    let mut x = int_state::exec(&p);
+    int_options::apply(&o,&mut x);
+    for k in 0usize..ids.len() {
+        execute(&mut x,&p,ids[k]);
+        let mut out: Vec<u8> = vec_new();
+        put_ending(&x,&p,&mut out);
+        put(&mut out,b" ");
+        put_number(x.allocations,&mut out);
+        put_digits(&x.err,&mut out);
+        put_digits(&x.out,&mut out);
+        put(&mut out,b"\n");
+        print_bytes(&out);
+    }
+    0
+}
+
+// ---- Altered examples -----------------------------------------------------------------
+
+// A stored program and one of its examples, after the interpreter ran it.
+struct Trial { p: Image, x: Exec, g: Gen, ex: u64, inputs: Vec<u64>, before: Vec<u8> }
+
+fn trial(dir: &[u8], name: &[u8], index: usize) -> Option<Trial> uses alloc, fs, io {
+    let mut path: Vec<u8> = vec_new();
+    put(&mut path,&dir);
+    put(&mut path,b"/");
+    put(&mut path,&name);
+    put(&mut path,b"/core.json");
+    let mut p = load(&path)?;
+    let mut x = int_state::exec(&p);
+    let mut g = th_build::gen(&mut p,true);
+    let ex = item(&p,get(&p,p.root,PROGRAM_EXAMPLES),index);
+    int_state::reset(&mut x);
+    let e = int_run::run_example(&mut x,&p,index);
+    let good = int_run::example_passed(&x,&e);
+    if !good { stop(b"an example fails in ",&path); return None; }
+    th_build::begin(&mut g);
+    th_cases::outputs_of(&mut g,&x,&p,ex);
+    let mut inputs: Vec<u64> = vec_new();
+    th_cases::inputs_of(&mut x,&p,ex,&mut inputs);
+    let before = written(&p);
+    let made = Trial { p: p, x: x, g: g, ex: ex, inputs: inputs, before: before };
+    Some(made)
+}
+
+// Text with line ends as \n.
+fn put_line(text: &[u8], out: &mut Vec<u8>) uses alloc {
+    for i in 0usize..text.len() {
+        if text[i] == 10 { put(&mut out,b"\\n"); } else { put(&mut out,&text[i..i+1]); }
+    }
+}
+
+fn head(name: &[u8], out: &mut Vec<u8>) uses alloc { put(&mut out,&name); put(&mut out,b": "); }
+
+// The program was changed before its case is built.
+fn rebase(t: &mut Trial) uses alloc {
+    let text = written(&t.p);
+    let gone = mem_replace(&mut t.before,text);
+}
+
+// A refusal must leave the program as it was.
+fn refused(t: &mut Trial, name: &[u8]) uses alloc, io {
+    let mut out: Vec<u8> = vec_new();
+    head(&name,&mut out);
+    put(&mut out,b"refused: ");
+    put(&mut out,&t.g.problem);
+    let n = t.g.fns.len();
+    th_build::abandon(&mut t.g);
+    let after = written(&t.p);
+    let kept = len(&t.p,get(&t.p,t.p.root,PROGRAM_FNS));
+    if t.g.fns.len() != kept { put(&mut out,b" (a record remains)"); }
+    if t.before.len() == 0 || !is(&t.before,&after) { put(&mut out,b" (the program changed)"); }
+    put(&mut out,b"\n");
+    print_bytes(&out);
+}
+
+fn show(t: &mut Trial, name: &[u8], made: Option<u64>) uses alloc, io {
+    let h = match made { Some(h) => h, None => { refused(&mut t,&name); return; }, };
+    th_build::keep(&mut t.g);
+    let cases = [h];
+    let mut ids: Vec<u64> = vec_new();
+    th_suite::insert(&t.g,&mut t.p,&cases,&mut ids);
+    let mut out: Vec<u8> = vec_new();
+    head(&name,&mut out);
+    let mut ill: Vec<u8> = vec_new();
+    if !int_admit::admitted(&t.p,&mut ill) { put(&mut out,&ill); put(&mut out,b"\n"); print_bytes(&out); return; }
+    let mut x = int_state::exec(&t.p);
+    execute(&mut x,&t.p,ids[0]);
+    if x.stop == int_state::FAULTED { put(&mut out,b"fault "); int_run::put_class(x.stop_class,&mut out); put(&mut out,b" "); }
+    else { put_ending(&x,&t.p,&mut out); put(&mut out,b" "); }
+    put_line(&x.out,&mut out);
+    put(&mut out,b"\n");
+    print_bytes(&out);
+}
+
+fn build(t: &mut Trial) -> Option<u64> uses alloc { th_suite::example_case(&mut t.g,&mut t.p,&mut t.x.h,t.ex,&t.inputs) }
+
+fn attempt(t: &mut Trial, name: &[u8]) uses alloc, io {
+    let made = build(&mut t);
+    show(&mut t,&name,made);
+}
+
+// Give the first argument another value than the interpreter saw.
+fn give(t: &mut Trial, v: V) { t.inputs[0] = v.t; t.inputs[1] = v.d; }
+
+fn plain(dir: &[u8], name: &[u8], index: usize, label: &[u8]) -> Option<()> uses alloc, fs, io {
+    let mut t = trial(&dir,&name,index)?;
+    attempt(&mut t,&label);
+    Some(())
+}
+
+fn flipped(dir: &[u8], index: usize, label: &[u8]) -> Option<()> uses alloc, fs, io {
+    let mut t = trial(&dir,b"fixture",index)?;
+    give(&mut t,int_heap::boolean(true));
+    attempt(&mut t,&label);
+    Some(())
+}
+
+// The list {7,Some({3,None})} is in fact longer than the outcome says.
+fn short(dir: &[u8]) -> Option<()> uses alloc, fs, io {
+    let mut t = trial(&dir,b"history",0)?;
+    let node = int_heap::at(&t.x.h,t.g.outputs[1],0);
+    let none = int_heap::plain(int_heap::NONE);
+    int_heap::replace(&mut t.x.h,node.d,1,none);
+    attempt(&mut t,b"a longer list than the interpreter's");
+    Some(())
+}
+
+fn cut(dir: &[u8], name: &[u8], keep: usize, label: &[u8]) -> Option<()> uses alloc, fs, io {
+    let mut t = trial(&dir,&name,0)?;
+    th_text::shorten(&mut t.inputs,2*keep);
+    attempt(&mut t,&label);
+    Some(())
+}
+
+fn unfit(dir: &[u8]) -> Option<()> uses alloc, fs, io {
+    let mut t = trial(&dir,b"records",0)?;
+    give(&mut t,int_heap::boolean(false));
+    attempt(&mut t,b"an argument of another type");
+    Some(())
+}
+
+fn entry(dir: &[u8]) -> Option<()> uses alloc, fs, io {
+    let mut t = trial(&dir,b"records",0)?;
+    let start = get(&t.p,t.p.root,PROGRAM_ENTRY)-1;
+    let ex = t.ex;
+    set(&mut t.p,ex,EXAMPLE_CALLEE,start);
+    rebase(&mut t);
+    attempt(&mut t,b"an example of the entry point");
+    let mut u = trial(&dir,b"records",0)?;
+    let made = th_suite::test_case(&mut u.g,&mut u.p,&u.x.h,start);
+    show(&mut u,b"a test that is the entry point",made);
+    Some(())
+}
+
+// The example of a linear type belongs to another module.
+fn foreign(dir: &[u8]) -> Option<()> uses alloc, fs, io {
+    let mut t = trial(&dir,b"fixture",1)?;
+    let name = get(&t.p,t.ex,EXAMPLE_NAME);
+    let home = th_build::name_of(&mut t.p,b"client");
+    set(&mut t.p,name,QNAME_MODULE,home);
+    rebase(&mut t);
+    attempt(&mut t,b"a linear argument from another module");
+    Some(())
+}
+
+// The specification does not construct the linear value itself.
+fn implicit(dir: &[u8]) -> Option<()> uses alloc, fs, io {
+    let mut t = trial(&dir,b"fixture",1)?;
+    let before = get(&t.p,item(&t.p,get(&t.p,t.ex,EXAMPLE_ARGS),0),EXAMPLEARG_BEFORE);
+    let other = th_build::pair(&mut t.p,SPECKIND_BOOL,0);
+    set(&mut t.p,before,SPEC_KIND,other);
+    rebase(&mut t);
+    attempt(&mut t,b"a linear argument without a constructor");
+    Some(())
+}
+
+// The compiled program returns a value that the interpreter did not.
+fn live(dir: &[u8]) -> Option<()> uses alloc, fs, io {
+    let mut t = trial(&dir,b"fixture",8)?;
+    let f = get(&t.p,t.ex,EXAMPLE_CALLEE);
+    let mut x = int_state::exec(&t.p);
+    int_state::reset(&mut x);
+    let yes = int_heap::boolean(true);
+    let args = [yes.t,yes.d];
+    let none: Vec<u64> = vec_new();
+    let mut message: Vec<u8> = vec_new();
+    let frame = int_run::prepare(&mut x,&t.p,f,&args,&none,&mut message);
+    let done = int_run::call(&mut x,&t.p,frame,false);
+    assert done;
+    t.g.outputs[0] = x.returned.t;
+    t.g.outputs[1] = x.returned.d;
+    let made = th_suite::example_case(&mut t.g,&mut t.p,&mut x.h,t.ex,&t.inputs);
+    show(&mut t,b"a live shared value",made);
+    Some(())
+}
+
+// The compiled program reads a tag that the type does not have.
+fn wrong_tag(dir: &[u8]) -> Option<()> uses alloc, fs, io {
+    let mut t = trial(&dir,b"fixture",7)?;
+    let made = build(&mut t);
+    let h = match made { Some(h) => h, None => { refused(&mut t,b"a tag beyond the last variant"); return Some(()); }, };
+    let mut all: Vec<u64> = vec_new();
+    core_types::statements(&t.p,get(&t.p,h,FUNC_BODY)-1,&mut all);
+    let two = th_build::integer(&mut t.p,2,INTTY_U32);
+    let other = th_build::pair(&mut t.p,RVALUE_USE,two);
+    for i in 0usize..all.len() {
+        let kind = get(&t.p,all[i],STMT_KIND);
+        if tag(&t.p,kind) != STMTKIND_LET { continue; }
+        let at = payload(&t.p,kind);
+        if tag(&t.p,get(&t.p,at,STMTLET_RV)) != RVALUE_TAG { continue; }
+        set(&mut t.p,at,STMTLET_RV,other);
+        break;
+    }
+    show(&mut t,b"a tag beyond the last variant",Some(h));
+    Some(())
+}
+
+// A user function already has the name of the first harness.
+fn taken(dir: &[u8]) -> Option<()> uses alloc, fs, io {
+    let mut t = trial(&dir,b"records",0)?;
+    let made = build(&mut t);
+    let h = match made { Some(h) => h, None => { refused(&mut t,b"a taken name"); return Some(()); }, };
+    let n = t.g.fns.len() as u64;
+    let f = t.g.fns[get(&t.p,t.ex,EXAMPLE_CALLEE) as usize];
+    let home = th_build::name_of(&mut t.p,b"main");
+    let name = th_build::numbered(&mut t.p,b"harness_",n);
+    let whole = th_build::pair(&mut t.p,home,name);
+    set(&mut t.p,f,FUNC_NAME,whole);
+    let cases = [h];
+    let mut ids: Vec<u64> = vec_new();
+    th_suite::insert(&t.g,&mut t.p,&cases,&mut ids);
+    let mut out: Vec<u8> = vec_new();
+    head(b"a taken name",&mut out);
+    let fns = get(&t.p,t.p.root,PROGRAM_FNS);
+    put_number(ids[0]-n,&mut out);
+    put(&mut out,b" ");
+    put_number(len(&t.p,fns) as u64-n,&mut out);
+    let same = get(&t.p,f,FUNC_NAME) == whole;
+    if same { put(&mut out,b" kept"); }
+    let next = th_build::numbered(&mut t.p,b"harness_",n+1);
+    if get(&t.p,get(&t.p,item(&t.p,fns,ids[0] as usize),FUNC_NAME),QNAME_NAME) == next { put(&mut out,b" next"); }
+    put(&mut out,b"\n");
+    print_bytes(&out);
+    Some(())
+}
+
+// How the harness passes the arguments of `records::put`.
+fn passing(dir: &[u8]) -> Option<()> uses alloc, fs, io {
+    let mut t = trial(&dir,b"records",0)?;
+    let made = build(&mut t);
+    let h = match made { Some(h) => h, None => { refused(&mut t,b"passing"); return Some(()); }, };
+    let mut out: Vec<u8> = vec_new();
+    head(b"passing",&mut out);
+    let mut all: Vec<u64> = vec_new();
+    core_types::statements(&t.p,get(&t.p,h,FUNC_BODY)-1,&mut all);
+    let mut coerced = false;
+    for i in 0usize..all.len() {
+        let kind = get(&t.p,all[i],STMT_KIND);
+        let at = payload(&t.p,kind);
+        if tag(&t.p,kind) == STMTKIND_LET && tag(&t.p,get(&t.p,at,STMTLET_RV)) == RVALUE_COERCE { coerced = true; }
+        if tag(&t.p,kind) != STMTKIND_CALL { continue; }
+        let to = get(&t.p,at,STMTCALL_CALLEE);
+        if tag(&t.p,to) != CALLEE_FN || payload(&t.p,to) != get(&t.p,t.ex,EXAMPLE_CALLEE) { continue; }
+        let args = get(&t.p,at,STMTCALL_ARGS);
+        for k in 0usize..len(&t.p,args) {
+            let a = item(&t.p,args,k);
+            if tag(&t.p,a) != ARG_VALUE { if tag(&t.p,a) == core_ids::ARG_MUT { put(&mut out,b"mut "); } else { put(&mut out,b"shared "); } continue; }
+            if tag(&t.p,payload(&t.p,a)) == OPERAND_MOVE { put(&mut out,b"move "); } else { put(&mut out,b"copy "); }
+        }
+        let ghosts = get(&t.p,at,STMTCALL_GHOST_ARGS);
+        let stated = get(&t.p,item(&t.p,get(&t.p,t.ex,EXAMPLE_ARGS),3),EXAMPLEARG_BEFORE);
+        if len(&t.p,ghosts) == 1 && item(&t.p,ghosts,0) == stated { put(&mut out,b"ghost"); }
+    }
+    if coerced { put(&mut out,b" coerced"); }
+    put(&mut out,b"\n");
+    print_bytes(&out);
+    Some(())
+}
+
+// An array of 65535 bytes is built and printed by loops.
+fn bounded(dir: &[u8]) -> Option<()> uses alloc, fs, io {
+    let mut t = trial(&dir,b"block",0)?;
+    let made = build(&mut t);
+    let h = match made { Some(h) => h, None => { refused(&mut t,b"65535 bytes"); return Some(()); }, };
+    if len(&t.p,get(&t.p,h,FUNC_LOCALS)) < 32 { print_bytes(b"65535 bytes: fewer than 32 locals\n"); }
+    else { print_bytes(b"65535 bytes: too many locals\n"); }
+    Some(())
+}
+
+fn mutex(dir: &[u8]) -> Option<()> uses alloc, fs, io {
+    let t = trial(&dir,b"fixture",9)?;
+    let v = V { t: t.g.outputs[0], d: t.g.outputs[1] };
+    print_bytes(b"a shared mutex:");
+    if th_owner::plain(&t.p,&t.x.h,v,false) { print_bytes(b" can be printed"); }
+    if !th_owner::plain(&t.p,&t.x.h,v,true) { print_bytes(b", cannot be an argument"); }
+    print_bytes(b"\n");
+    Some(())
+}
+
+fn all(dir: &[u8]) -> Option<()> uses alloc, fs, io {
+    short(&dir)?;
+    passing(&dir)?;
+    bounded(&dir)?;
+    cut(&dir,b"records",0,b"no arguments")?;
+    unfit(&dir)?;
+    entry(&dir)?;
+    taken(&dir)?;
+    cut(&dir,b"keep",1,b"one argument of two")?;
+    foreign(&dir)?;
+    implicit(&dir)?;
+    plain(&dir,b"fixture",2,b"a possible host handle")?;
+    plain(&dir,b"fixture",4,b"an active linear result")?;
+    plain(&dir,b"fixture",6,b"a nested linear argument")?;
+    wrong_tag(&dir)?;
+    flipped(&dir,11,b"an unexpected holder")?;
+    flipped(&dir,8,b"an unexpected shared value")?;
+    live(&dir)?;
+    mutex(&dir)?;
+    flipped(&dir,3,b"an unexpected linear value")
+}
+
+fn altered() -> u8 uses alloc, env, fs, io {
+    let dir = match path_argument(2) { Some(s) => s, None => { return 2; }, };
+    match all(&dir) { Some(_) => 0, None => { stop(b"no such program or example in ",&dir); 1 }, }
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    let word = match path_argument(1) { Some(s) => s, None => { stop(b"usage: harness-cases run|altered ...",b""); return 2; }, };
+    if is(&word,b"run") { return run(); }
+    if is(&word,b"altered") { return altered(); }
+    stop(b"unknown command ",&word);
+    2
+}

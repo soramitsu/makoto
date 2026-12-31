@@ -1,5 +1,6 @@
-// Reconstruct the package identity from the locked library, before
-// evaluation adds its driver and bridges. No review is signed here.
+// Reconstruct package identity from the locked library. The evaluator
+// can report an unavailable review. For fitting, --sealed requires a
+// complete subject and checks any supplied pin before returning a result.
 mod graph;
 mod inventory;
 mod interfaces;
@@ -24,10 +25,17 @@ fn run() -> Option<Vec<u8>> uses env,fs,alloc {
     let mut path: Vec<u8> = vec_new();
     if !files::argument(1,&mut dir) || !files::argument(2,&mut path) { return None; }
     let compact = !files::argument_absent(3);
+    let mut require = false;
+    let mut expected: Vec<u8> = vec_new();
     if compact {
         let mut flag: Vec<u8> = vec_new();
-        if !files::argument(3,&mut flag) || !std::bytes::equal(&flag,b"--identity")
-            || !files::argument_absent(4) { return None; }
+        if !files::argument(3,&mut flag) { return None; }
+        require = std::bytes::equal(&flag,b"--sealed");
+        if !require && !std::bytes::equal(&flag,b"--identity") { return None; }
+        if !files::argument_absent(4) {
+            if !require || !files::argument(4,&mut expected) || !files::argument_absent(5)
+                || expected.len() == 0 { return None; }
+        }
     }
     let pin = match std::file_snapshot::read(&path,86) {
         Ok(data) => data, Err(_) => { return None; },
@@ -41,7 +49,8 @@ fn run() -> Option<Vec<u8>> uses env,fs,alloc {
     let g = graph::parse(&log)?;
     let data = inventory::collect(&dir,&g,&log)?;
     let api = interfaces::collect(&g,&log)?;
-    subject::report(&g,&log,&data,&api,compact)
+    if require && !api.available { return None; }
+    subject::report(&g,&log,&data,&api,compact,&expected)
 }
 
 fn main() -> u8 uses env,io,fs,alloc {

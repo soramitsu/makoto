@@ -37,6 +37,9 @@ fn wire(id: &[u8], decls: &[u8], exprs: &[u8], levels: &[u8], names: &[u8], root
     out
 }
 
+// The names without the end of their table.
+fn unfinished() -> Vec<u8> uses alloc { let names = copy(&NAMES); copy(&names[0..names.len()-1]) }
+
 fn golden() -> Vec<u8> uses alloc { wire(&ID,b"[]",&EXPRESSIONS,b"[]",&NAMES,0) }
 
 fn good(text: &[u8]) -> bool uses alloc { let why = decode(&text); why.len() == 0 }
@@ -47,12 +50,12 @@ fn refused(text: &[u8], code: &[u8]) -> bool uses alloc {
 }
 
 // The first object with one part of its text replaced.
-fn replaced(part: &[u8], by: &[u8]) -> Vec<u8> uses alloc {
+fn replaced(part: &[u8], other: &[u8]) -> Vec<u8> uses alloc {
     let text = golden();
     let mut at = 0usize;
     while compare(&text[at..at+part.len()],&part) != 0 { at += 1; }
     let mut out = copy(&text[0..at]);
-    put(&mut out,&by);
+    put(&mut out,&other);
     put(&mut out,&text[at+part.len()..text.len()]);
     out
 }
@@ -91,7 +94,7 @@ fn another_version_profile_or_number_is_malformed() uses alloc {
     assert refused(&a,b"W0100") && refused(&b,b"W0100") && refused(&c,b"W0100") && refused(&d,b"W0100");
 }
 
-fn malformed(part: &[u8], by: &[u8]) -> bool uses alloc { let text = replaced(&part,&by); refused(&text,b"W0100") }
+fn malformed(part: &[u8], other: &[u8]) -> bool uses alloc { let text = replaced(&part,&other); refused(&text,b"W0100") }
 
 #[test]
 fn only_canonical_bytes_are_read() uses alloc {
@@ -221,8 +224,9 @@ fn universe_parameters_are_compared_by_name() uses alloc {
     assert loose(b"[{\"k\":\"thm\",\"lp\":[1,2],\"ty\":0,\"val\":0}]",&exprs,&levels,&names,1);
     assert loose(b"[{\"k\":\"thm\",\"lp\":[],\"ty\":0,\"val\":0}]",&exprs,&levels,&names,1);
     assert loose(&one,b"[[\"u\",3],[\"x\",0,[3]]]",&levels,&names,1);
-    assert loose(b"[{\"k\":\"thm\",\"lp\":[1],\"ty\":0,\"val\":0},{\"k\":\"thm\",\"lp\":[],\"ty\":0,\"val\":1}]",
-        b"[[\"u\",3],[\"x\",0,[]],[\"x\",1,[]]]",&levels,&names,2);
+    let later = b"[[\"u\",3],[\"x\",0,[]],[\"x\",1,[]]]";
+    let second = b"[{\"k\":\"thm\",\"lp\":[1],\"ty\":0,\"val\":0},{\"k\":\"thm\",\"lp\":[],\"ty\":0,\"val\":1}]";
+    assert loose(&second,&later,&levels,&names,2);
     // Equal numbers below different names stay apart.
     let apart = b"[[\"a\"],[\"s\",0,\"u\"],[\"s\",0,\"v\"],[\"n\",1,7],[\"n\",2,7],[\"n\",1,7]]";
     let both = b"[[\"p\",5],[\"p\",4],[\"m\",0,1]]";
@@ -298,7 +302,7 @@ fn applied(count: usize) -> Vec<u8> uses alloc {
 }
 
 fn parameters(count: usize) -> Vec<u8> uses alloc {
-    let mut names = copy(&NAMES[0..NAMES.len()-1]);
+    let mut names = unfinished();
     for i in 0usize..count { put(&mut names,b",[\"n\",0,"); number(&mut names,i as u64); byte(&mut names,93); }
     byte(&mut names,93);
     let list = numbers(3,count,1);
@@ -321,7 +325,7 @@ fn at_most_32_universes() uses alloc {
 // Expressions that use `count` parameters which only a declaration of as
 // many could bind.
 fn used(count: usize) -> Vec<u8> uses alloc {
-    let mut names = copy(&NAMES[0..NAMES.len()-1]);
+    let mut names = unfinished();
     let mut levels = copy(b"[");
     let mut exprs = copy(b"[");
     for i in 0usize..count {

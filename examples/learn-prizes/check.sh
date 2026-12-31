@@ -150,7 +150,7 @@ moon_check() (
     "${CC:-cc}" "$@" "$label.c" -o "$label.study"
     "./$label.study" > "$label.txt"
     rm "$label.c" "$label.tests" "$label.study"
-    if [ "$label" = heptagon ] || [ "$label" = octagon ] || [ "$label" = separate ] || [ "$label" = fifteen ] || [ "$label" = split-a ] || [ "$label" = triangles1 ] || [ "$label" = triangles2 ] || [ "$label" = split18 ] || [ "$label" = middle18 ] || [ "$label" = core12 ] || [ "$label" = core11pair ] || [ "$label" = bipyramid ] || [ "$label" = runs19 ] || [ "$label" = nineteen-a ] || [ "$label" = rainbow19 ] || [ "$label" = unequal19 ] || [ "$label" = equal19 ] || [ "$label" = all19 ] || [ "$label" = four-k ] || [ "$label" = cycle15 ]; then
+    if [ "$label" = heptagon ] || [ "$label" = octagon ] || [ "$label" = separate ] || [ "$label" = fifteen ] || [ "$label" = split-a ] || [ "$label" = triangles1 ] || [ "$label" = triangles2 ] || [ "$label" = split18 ] || [ "$label" = middle18 ] || [ "$label" = core12 ] || [ "$label" = core11pair ] || [ "$label" = bipyramid ] || [ "$label" = runs19 ] || [ "$label" = nineteen-a ] || [ "$label" = rainbow19 ] || [ "$label" = unequal19 ] || [ "$label" = equal19 ] || [ "$label" = all19 ] || [ "$label" = four-k ] || [ "$label" = cycle15 ] || [ "$label" = deletions16 ]; then
         cmp "$src/expected.txt" "$label.txt"
     elif [ "$label" = twelve ]; then
         grep -q ' survivors=0$' "$label.txt"
@@ -678,6 +678,7 @@ study() (
                 moon_check all19
                 moon_check four-k
                 moon_check cycle15
+                moon_check deletions16
                 moon_check runs19
                 moon_check bipyramid
                 bipyramid_check

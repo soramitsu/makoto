@@ -1,0 +1,168 @@
+; Keys are lists built by appending one byte. Distinguish them by
+; length first and compare only the necessary final bytes.
+(def IkNe (-> MdName MdName Prop) (fn a MdName b MdName (Not (BiSame a b))))
+(thm IkSwap (Pi a MdName b MdName (-> (IkNe a b) (IkNe b a)))
+  (fn a MdName b MdName ne (IkNe a b) eq (BiSame b a) (ne (BiRev b a eq))))
+(thm IkPrefix
+  (-> BiKeys (Pi a MdName c BiI b MdName d BiI
+    (-> (IkNe a b) (IkNe (BnPut a c) (BnPut b d)))))
+  (fn keys BiKeys a MdName c BiI b MdName d BiI ne (IkNe a b) eq (BiSame (BnPut a c) (BnPut b d))
+    (ne (left (BiSame a b) (BiEq c d) (BnUncons keys a c b d eq)))))
+(thm IkLast
+  (-> BiKeys (Pi a MdName c BiI b MdName d BiI
+    (-> (BiNe c d) (IkNe (BnPut a c) (BnPut b d)))))
+  (fn keys BiKeys a MdName c BiI b MdName d BiI ne (BiNe c d) eq (BiSame (BnPut a c) (BnPut b d))
+    (ne (right (BiSame a b) (BiEq c d) (BnUncons keys a c b d eq)))))
+(thm IkShort
+  (-> BiKeys (Pi x BiI n MdName a BiI b BiI
+    (IkNe (BnPut BnNil x) (BnPut (BnPut n a) b))))
+  (fn keys BiKeys x BiI n MdName a BiI b BiI
+    (IkPrefix keys BnNil x (BnPut n a) b (BnNotNil keys n a))))
+(def IkThree (-> MdName BiI BiI BiI MdName)
+  (fn n MdName a BiI b BiI c BiI (BnPut (BnPut (BnPut n a) b) c)))
+(thm IkLong
+  (-> BiKeys (Pi n MdName a BiI b BiI c BiI x BiI y BiI
+    (IkNe (IkThree n a b c) (BnPut (BnPut BnNil x) y))))
+  (fn keys BiKeys n MdName a BiI b BiI c BiI x BiI y BiI
+    (IkPrefix keys (BnPut (BnPut n a) b) c (BnPut BnNil x) y
+      (IkSwap (BnPut BnNil x) (BnPut (BnPut n a) b) (IkShort keys x n a b)))))
+(thm IkOther
+  (Pi n MdName (-> (IkNe n PkPi) (IkNe n PkFn) (IkNe n PkLet) (IkNe n PkArrow) (PkOther n)))
+  (fn n MdName pi (IkNe n PkPi) lam (IkNe n PkFn) local (IkNe n PkLet) arr (IkNe n PkArrow)
+      tag BiI key (PkKey n tag)
+    ((mp (PkKey n tag) (PkExpected n tag) (PkExact n tag) key)
+      (fn word MdName k BiI (IkNe n word)) pi lam local arr (BiId n))))
+(thm IkOne (-> BiKeys (Pi c BiI (PkOther (BnPut BnNil c))))
+  (fn keys BiKeys c BiI
+    (let short (IkShort keys c)
+      (IkOther (BnPut BnNil c)
+        (short BnNil Pk80 Pk105) (short BnNil Bn102 Pk110)
+        (short (BnPut BnNil Pk108) Bn101 Bn116) (short BnNil Pk45 Pk62)))))
+(thm IkName
+  (-> BiKeys (Pi n MdName a BiI b BiI c BiI
+    (-> (IkNe (IkThree n a b c) PkLet) (PkOther (IkThree n a b c)))))
+  (fn keys BiKeys n MdName a BiI b BiI c BiI local (IkNe (IkThree n a b c) PkLet)
+    (let long (IkLong keys n a b c)
+      (IkOther (IkThree n a b c) (long Pk80 Pk105) (long Bn102 Pk110) local (long Pk45 Pk62)))))
+(thm IkFour
+  (-> BiKeys (Pi n MdName a BiI b BiI c BiI d BiI (PkOther (BnPut (IkThree n a b c) d))))
+  (fn keys BiKeys n MdName a BiI b BiI c BiI d BiI
+    (IkName keys (BnPut n a) b c d
+      (IkPrefix keys (IkThree n a b c) d (BnPut (BnPut BnNil Pk108) Bn101) Bn116
+        (IkLong keys n a b c Pk108 Bn101)))))
+(thm IkType (-> BiInj BiSep BiKeys (PkOther PkType))
+  (fn inj BiInj sep BiSep keys BiKeys (IkFour keys BnNil Pk84 Pk121 Pk112 Bn101)))
+(thm IkProp (-> BiInj BiSep BiKeys (PkOther PkProp))
+  (fn inj BiInj sep BiSep keys BiKeys (IkFour keys BnNil Pk80 Pk114 Pk111 Pk112)))
+(thm IkProd (-> BiInj BiSep BiKeys (PkOther PkProd))
+  (fn inj BiInj sep BiSep keys BiKeys (IkFour keys BnNil Pk80 Pk114 Pk111 Bn100)))
+(thm IkPack (-> BiInj BiSep BiKeys (PkOther PkPack))
+  (fn inj BiInj sep BiSep keys BiKeys (IkFour keys BnNil Pk112 Pk97 Bn99 Bn107)))
+(thm IkMake (-> BiInj BiSep BiKeys (PkOther PkMake))
+  (fn inj BiInj sep BiSep keys BiKeys
+    (IkFour keys (BnPut (BnPut BnNil Bn109) Bn107) Pk80 Pk97 Pk105 Pk114)))
+
+; Final bytes. Establish 62 < 105 < 110 and 98,108 < 116 by
+; extending intervals, without deciding equality by normalization.
+(thm IkTwo (Pi a BiI b BiI (-> (BiLe a b) (BiLe a (BiS (BiS b)))))
+  (fn a BiI b BiI h (BiLe a b) (BiNext a (BiS b) (BiNext a b h))))
+(thm IkPlus4 (Pi a BiI b BiI (-> (BiLe a b) (BiLe a (BiS (BiS (BiS (BiS b)))))))
+  (fn a BiI b BiI h (BiLe a b) (IkTwo a (BiS (BiS b)) (IkTwo a b h))))
+(thm IkPlus8 (Pi a BiI b BiI (-> (BiLe a b) (BiLe a (BlP8 b))))
+  (fn a BiI b BiI h (BiLe a b) (BiTrans a b (BlP8 b) h (PdLeEight b))))
+(thm IkPlus16 (Pi a BiI b BiI (-> (BiLe a b) (BiLe a (BlP8 (BlP8 b)))))
+  (fn a BiI b BiI h (BiLe a b) (IkPlus8 a (BlP8 b) (IkPlus8 a b h))))
+(thm IkNat100 (BiNat Bn100)
+  (let step PdTenNat
+  (let a (BnTen BiZ)
+  (let b (BnTen a)
+  (let c (BnTen b)
+  (let d (BnTen c)
+  (let e (BnTen d)
+  (let f (BnTen e)
+  (let g (BnTen f)
+  (let h (BnTen g)
+    (step Bn90 (step h (step g (step f (step e (step d (step c (step b (step a
+      (step BiZ (BiSelf BiZ)))))))))))))))))))))
+(thm IkNat105 (BiNat Pk105) (BiNext BiZ Bn104 (IkPlus4 BiZ Bn100 IkNat100)))
+(thm IkNat110 (BiNat Pk110) (PdTenNat Bn100 IkNat100))
+(thm IkNat116 (BiNat Bn116) (IkTwo BiZ Pk114 (IkPlus4 BiZ Pk110 IkNat110)))
+(thm Ik62to105 (BiLt Pk62 Pk105)
+  (let base (BiS Pk62)
+    (IkPlus16 base (BlP8 (BlP8 Pk73))
+      (IkPlus16 base Pk73 (IkPlus8 base (BiS Pk64) (IkTwo base base (BiSelf base)))))))
+(thm Ik105to110 (BiLt Pk105 Pk110)
+  (let base (BiS Pk105) (IkPlus4 base base (BiSelf base))))
+(thm Ik62to110 (BiLt Pk62 Pk110)
+  (BiTrans (BiS Pk62) Pk105 Pk110 Ik62to105 (BlBefore Pk105 Pk110 Ik105to110)))
+(thm Ik98to116 (BiLt Pk98 Bn116)
+  (IkPlus16 Bn99 Bn100 (BiNext Bn99 Bn99 (BiSelf Bn99))))
+(thm Ik108to116 (BiLt Pk108 Bn116)
+  (IkTwo Bn109 Pk114 (IkPlus4 Bn109 Pk110 (BiNext Bn109 Bn109 (BiSelf Bn109)))))
+(thm IkNoLet
+  (-> BiKeys (Pi a BiI b BiI c BiI (-> (BiNe c Bn116) (PkOther (IkThree BnNil a b c)))))
+  (fn keys BiKeys a BiI b BiI c BiI ne (BiNe c Bn116)
+    (IkName keys BnNil a b c
+      (IkLast keys (BnPut (BnPut BnNil a) b) c (BnPut (BnPut BnNil Pk108) Bn101) Bn116 ne))))
+(thm IkSub (-> BiInj BiSep BiKeys (PkOther PkSub))
+  (fn inj BiInj sep BiSep keys BiKeys
+    (IkNoLet keys Pk83 Pk117 Pk98 (BiDifferent inj sep Pk98 Bn116 IkNat116 Ik98to116))))
+(thm IkVal (-> BiInj BiSep BiKeys (PkOther PkVal))
+  (fn inj BiInj sep BiSep keys BiKeys
+    (IkNoLet keys Pk118 Pk97 Pk108 (BiDifferent inj sep Pk108 Bn116 IkNat116 Ik108to116))))
+
+; A selected row determines its tag. Every competing row must
+; either agree on that tag or have a different spelling.
+(def IkCase (-> MdName BiI MdName BiI Prop)
+  (fn n MdName k BiI m MdName j BiI (-> (BiSame n m) (BiEq k j))))
+(thm IkSelf (Pi n MdName k BiI (IkCase n k n k))
+  (fn n MdName k BiI eq (BiSame n n) (BiRefl k)))
+(thm IkOff (Pi n MdName k BiI m MdName j BiI (-> (IkNe n m) (IkCase n k m j)))
+  (fn n MdName k BiI m MdName j BiI ne (IkNe n m) eq (BiSame n m) (ne eq (BiEq k j))))
+(thm IkOnly
+  (Pi n MdName k BiI
+    (-> (PkExpected n k)
+        (IkCase n k PkPi BpPi) (IkCase n k PkFn BpLam)
+        (IkCase n k PkLet BpLet) (IkCase n k PkArrow BpArrow)
+        (Pi tag BiI (Iff (PkKey n tag) (BiEq k tag)))))
+  (fn n MdName k BiI selected (PkExpected n k)
+      pi (IkCase n k PkPi BpPi) lam (IkCase n k PkFn BpLam)
+      local (IkCase n k PkLet BpLet) arr (IkCase n k PkArrow BpArrow) tag BiI
+    (pair (-> (PkKey n tag) (BiEq k tag)) (-> (BiEq k tag) (PkKey n tag))
+      (fn key (PkKey n tag)
+        ((mp (PkKey n tag) (PkExpected n tag) (PkExact n tag) key)
+          (IkCase n k) pi lam local arr (BiId n)))
+      (fn eq (BiEq k tag)
+        (eq (PkKey n) (mpr (PkKey n k) (PkExpected n k) (PkExact n k) selected))))))
+(thm IkPiRow (PkExpected PkPi BpPi)
+  (fn P (-> MdName BiI Prop) pi (P PkPi BpPi) lam (P PkFn BpLam)
+      local (P PkLet BpLet) arr (P PkArrow BpArrow) pi))
+(thm IkArrowRow (PkExpected PkArrow BpArrow)
+  (fn P (-> MdName BiI Prop) pi (P PkPi BpPi) lam (P PkFn BpLam)
+      local (P PkLet BpLet) arr (P PkArrow BpArrow) arr))
+(thm IkArrowPi (-> BiInj BiSep BiKeys (IkNe PkArrow PkPi))
+  (fn inj BiInj sep BiSep keys BiKeys
+    (IkLast keys (BnPut BnNil Pk45) Pk62 (BnPut BnNil Pk80) Pk105
+      (BiDifferent inj sep Pk62 Pk105 IkNat105 Ik62to105))))
+(thm IkPi
+  (-> BiInj BiSep BiKeys (Pi tag BiI (Iff (PkKey PkPi tag) (BiEq BpPi tag))))
+  (fn inj BiInj sep BiSep keys BiKeys
+    (let off (IkOff PkPi BpPi)
+      (IkOnly PkPi BpPi IkPiRow
+        (IkSelf PkPi BpPi)
+        (off PkFn BpLam
+          (IkLast keys (BnPut BnNil Pk80) Pk105 (BnPut BnNil Bn102) Pk110
+            (BiDifferent inj sep Pk105 Pk110 IkNat110 Ik105to110)))
+        (off PkLet BpLet (IkSwap PkLet PkPi (IkLong keys BnNil Pk108 Bn101 Bn116 Pk80 Pk105)))
+        (off PkArrow BpArrow (IkSwap PkArrow PkPi (IkArrowPi inj sep keys)))))))
+(thm IkArrow
+  (-> BiInj BiSep BiKeys (Pi tag BiI (Iff (PkKey PkArrow tag) (BiEq BpArrow tag))))
+  (fn inj BiInj sep BiSep keys BiKeys
+    (let off (IkOff PkArrow BpArrow)
+      (IkOnly PkArrow BpArrow IkArrowRow
+        (off PkPi BpPi (IkArrowPi inj sep keys))
+        (off PkFn BpLam
+          (IkLast keys (BnPut BnNil Pk45) Pk62 (BnPut BnNil Bn102) Pk110
+            (BiDifferent inj sep Pk62 Pk110 IkNat110 Ik62to110)))
+        (off PkLet BpLet (IkSwap PkLet PkArrow (IkLong keys BnNil Pk108 Bn101 Bn116 Pk45 Pk62)))
+        (IkSelf PkArrow BpArrow)))))

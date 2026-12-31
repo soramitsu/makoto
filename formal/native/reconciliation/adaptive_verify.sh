@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run the native adaptive and valid-first study. Saved executables are
-# always data. Only --tools opts in to local compiler and linker replay.
+# always data. Only --tools opts in to the local source and C object replay.
+# The archived Rust callers are never linked again.
 set -euo pipefail
 # shellcheck source=release_host.sh
 source "$(dirname "$0")/release_host.sh"
@@ -84,14 +85,15 @@ for build in adaptive valid-first; do
         "$TIMED_CLOSURE" caller-file "$dir/measure" >"$stage/$kind.measure"
         "$MACHO_IMAGE" code "$stage/$kind.measure" "$work/key" >"$stage/$kind.code"
         if [[ $tools ]]; then
-            # Recheck the complete private inputs before compiling.
+            # Recheck the complete private inputs before using them.
             input=$stage/$kind.inputs
             mkdir "$input"
             cp "$dir/"{main.rs,selfcheck.rs,oracles.rs,timing.rs,kernel.c,kernel.o} "$input/"
             cp "$stage/$kind.measure" "$input/measure"
             run "$kind" "$build" "$input" >"$stage/recheck"
             cmp "$stage/$kind" "$stage/recheck" >&2
-            bash "$here/adaptive_replay.sh" relink "$input" >"$stage/$kind.relink"
+            caller_record "$input" >"$stage/$kind.record"
+            bash "$here/adaptive_replay.sh" image "$input" "$stage/$kind.record" >"$stage/$kind.image"
         fi
     done
     if [[ $tools ]]; then

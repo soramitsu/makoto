@@ -1,0 +1,55 @@
+; A view constrains every index, including indices outside the
+; natural prefix, so the equality split ranges over the entire carrier.
+(def DzSplit Prop (Pi i BiI j BiI (Or (BiEq i j) (BiNe i j))))
+(thm DzMaskStep
+  (-> BiInj (Pi pick CxMux buf RwAddr n BiI F RwAddr
+    (-> (CxPick pick) DzSplit (NwVView buf n F)
+        (NwVView buf (BiS n) (CxPut pick F n (buf n))))))
+  (fn inj BiInj pick CxMux buf RwAddr n BiI F RwAddr
+      choose (CxPick pick) split DzSplit view (NwVView buf n F) i BiI
+    (let G (CxPut pick F n (buf n))
+    (let hit (fn j BiI (BiLt j (BiS n)))
+    (let read (fn j BiI (-> (hit j) (McWordEq (G j) (buf j))))
+    (let mask (fn j BiI (Or (hit j) (McWordEq (G j) McZero)))
+    (let cell (fn j BiI (And (read j) (mask j)))
+      (split i n (cell i)
+        (fn eq (BiEq i n)
+          (BiSym i n eq cell
+            (pair (read n) (mask n)
+              (fn inside (hit n) (CxReadNow pick F n (buf n) choose))
+              (inl (hit n) (McWordEq (G n) McZero) (BiSelf (BiS n))))))
+        (fn other (BiNe i n)
+          (let keep (CxReadOther pick F n (buf n) i choose other)
+            (pair (read i) (mask i)
+              (fn inside (hit i)
+                (let prev (RwSplit i n (BiDown inj i n inside) (BiLt i n)
+                      (fn eq (BiEq i n) (other eq (BiLt i n)))
+                      (fn lt (BiLt i n) lt))
+                  (RwTrans (G i) (F i) (buf i) keep (NwVRead buf n F i view prev))))
+              (NwVMask buf n F i view (mask i)
+                (fn lt (BiLt i n)
+                  (inl (hit i) (McWordEq (G i) McZero) (BiNext (BiS i) n lt)))
+                (fn zero (McWordEq (F i) McZero)
+                  (inr (hit i) (McWordEq (G i) McZero)
+                    (RwTrans (G i) (F i) McZero keep zero)))))))))))))))
+; Start with zero everywhere. Each step copies exactly the next cell.
+(thm DzMask
+  (-> BiInj BiSep (Pi pick CxMux buf RwAddr len BiI
+    (-> (CxPick pick) DzSplit (BiNat len)
+        (Pi R Prop (-> (Pi F RwAddr (-> (NwVView buf len F) R)) R)))))
+  (fn inj BiInj sep BiSep pick CxMux buf RwAddr len BiI
+      choose (CxPick pick) split DzSplit nat (BiNat len)
+    (let P (fn n BiI (Pi R Prop (-> (Pi F RwAddr (-> (NwVView buf n F) R)) R)))
+      (nat P
+        (fn R Prop use (Pi F RwAddr (-> (NwVView buf BiZ F) R))
+          (use (fn j BiI McZero)
+            (fn i BiI
+              (pair (-> (BiLt i BiZ) (McWordEq McZero (buf i)))
+                    (Or (BiLt i BiZ) (McWordEq McZero McZero))
+                (fn lt (BiLt i BiZ)
+                  (sep i (BiZeroOnly sep (BiS i) lt) (McWordEq McZero (buf i))))
+                (inr (BiLt i BiZ) (McWordEq McZero McZero) (MwSame McZero))))))
+        (fn n BiI prev (P n) R Prop use (Pi G RwAddr (-> (NwVView buf (BiS n) G) R))
+          (prev R (fn F RwAddr view (NwVView buf n F)
+            (use (CxPut pick F n (buf n))
+              (DzMaskStep inj pick buf n F choose split view)))))))))

@@ -1,0 +1,93 @@
+; Observe every continuation. A trap selects the trap proposition,
+; whereas None calls the failure continuation on the incoming state.
+(def CxEndsAs (-> CxCmd CxCmd Prop)
+  (fn code CxCmd stop CxCmd
+    (Pi h RwAddr b BiI ok CxEnd no CxFail trap Prop
+      (Iff (code h b ok no trap) (stop h b ok no trap)))))
+(def CxRefuses (-> CxCmd Prop)
+  (fn code CxCmd (Pi h RwAddr b BiI ok CxEnd (Not (CxOk code h b ok)))))
+(def CxStopped (-> CxCmd CxCmd Prop)
+  (fn code CxCmd stop CxCmd (And (CxEndsAs code stop) (CxRefuses code))))
+(thm CxStop
+  (Pi code CxCmd stop CxCmd
+    (-> (CxEndsAs code stop) (CxRefuses stop) (CxStopped code stop)))
+  (fn code CxCmd stop CxCmd same (CxEndsAs code stop) reject (CxRefuses stop)
+    (pair (CxEndsAs code stop) (CxRefuses code) same
+      (fn h RwAddr b BiI ok CxEnd run (CxOk code h b ok)
+        (reject h b ok
+          (mp (CxOk code h b ok) (CxOk stop h b ok)
+            (same h b ok (fn mem RwAddr fuel BiI False) False) run))))))
+(thm CxFailedTest
+  (Pi test Prop body CxCmd (-> (Not test) (CxEndsAs (CxCheck test body) CxTrap)))
+  (fn test Prop body CxCmd bad (Not test) h RwAddr b BiI ok CxEnd no CxFail trap Prop
+    (let yes (And test (body h b ok no trap))
+    (let alt (And (Not test) trap)
+    (let run (Or yes alt)
+      (pair (-> run trap) (-> trap run)
+        (fn e run (e trap
+          (fn hit yes (bad (left test (body h b ok no trap) hit) trap))
+          (right (Not test) trap)))
+        (fn abort trap (inr yes alt (pair (Not test) trap bad abort)))))))))
+(thm CxTaken
+  (Pi test Prop body CxCmd alt CxCmd stop CxCmd
+    (-> test (CxEndsAs body stop) (CxEndsAs (CxIf test body alt) stop)))
+  (fn test Prop body CxCmd alt CxCmd stop CxCmd yes test same (CxEndsAs body stop)
+      h RwAddr b BiI ok CxEnd no CxFail trap Prop
+    (let hit (body h b ok no trap)
+    (let miss (alt h b ok no trap)
+    (let end (stop h b ok no trap)
+    (let l (And test hit)
+    (let r (And (Not test) miss)
+    (let run (Or l r)
+    (let eq (same h b ok no trap)
+      (pair (-> run end) (-> end run)
+        (fn e run (e end
+          (fn a l (mp hit end eq (right test hit a)))
+          (fn c r (left (Not test) miss c yes end))))
+        (fn v end (inl l r (pair test hit yes (mpr hit end eq v))))))))))))))
+(thm CxAborted
+  (Pi code CxCmd (-> (CxEndsAs code CxTrap) (CxStopped code CxTrap)))
+  (fn code CxCmd same (CxEndsAs code CxTrap)
+    (CxStop code CxTrap same (fn h RwAddr b BiI ok CxEnd dead False dead))))
+(thm CxSubMax
+  (Pi max BiI x BiI y BiI k (-> BiI CxCmd)
+    (-> (Not (BiLe x max)) (CxStopped (CxSub max x y k) CxTrap)))
+  (fn max BiI x BiI y BiI k (-> BiI CxCmd) bad (Not (BiLe x max))
+    (CxAborted (CxSub max x y k)
+      (CxFailedTest (BiLe x max) (CxCheck (BiLe y x) (CxCalc CxDiff x y k)) bad))))
+; A successful first comparison reaches the second check.
+(thm CxSubUnderflow
+  (Pi max BiI x BiI y BiI k (-> BiI CxCmd)
+    (-> (BiLe x max) (Not (BiLe y x)) (CxStopped (CxSub max x y k) CxTrap)))
+  (fn max BiI x BiI y BiI k (-> BiI CxCmd) fits (BiLe x max) short (Not (BiLe y x))
+    (let calc (CxCalc CxDiff x y k)
+      (CxAborted (CxSub max x y k)
+        (CxTaken (BiLe x max) (CxCheck (BiLe y x) calc) CxTrap CxTrap fits
+          (CxFailedTest (BiLe y x) calc short))))))
+; Without deciding the first comparison, underflow still excludes Some.
+(thm CxSubReject
+  (Pi max BiI x BiI y BiI k (-> BiI CxCmd)
+    (-> (Not (BiLe y x)) (CxRefuses (CxSub max x y k))))
+  (fn max BiI x BiI y BiI k (-> BiI CxCmd) short (Not (BiLe y x))
+      h RwAddr b BiI ok CxEnd run (CxOk (CxSub max x y k) h b ok)
+    (let tail (CxCheck (BiLe y x) (CxCalc CxDiff x y k))
+    (let fits (left (BiLe x max) (CxOk tail h b ok)
+          (CxChecked (BiLe x max) tail h b ok run))
+      (right (CxEndsAs (CxSub max x y k) CxTrap) (CxRefuses (CxSub max x y k))
+        (CxSubUnderflow max x y k fits short) h b ok run)))))
+(thm CxGetPast
+  (Pi ptr PdUnary len BiI i BiI use (-> MsWord CxCmd)
+    (-> (Not (BiLt i len)) (CxStopped (CxGet ptr len i use) CxTrap)))
+  (fn ptr PdUnary len BiI i BiI use (-> MsWord CxCmd) bad (Not (BiLt i len))
+    (CxAborted (CxGet ptr len i use)
+      (CxFailedTest (BiLt i len) (fn h RwAddr (use (h (ptr i)) h)) bad))))
+(thm CxGuardNone
+  (Pi test Prop alt CxCmd
+    (-> test (CxStopped (CxIf test CxNone alt) CxNone)))
+  (fn test Prop alt CxCmd yes test
+    (CxStop (CxIf test CxNone alt) CxNone
+      (CxTaken test CxNone alt CxNone yes
+        (fn h RwAddr b BiI ok CxEnd no CxFail trap Prop
+          (let id (fn v (no h b) v)
+            (pair (-> (no h b) (no h b)) (-> (no h b) (no h b)) id id))))
+      (fn h RwAddr b BiI ok CxEnd dead False dead))))

@@ -81,6 +81,57 @@ pub fn get(table: &[usize], op: usize, from: usize, to: usize) -> usize {
     table[at]
 }
 
+// Widths have at most two digits. The caller reserves a whole line
+// including both widths, the operator, a single-digit cost and newline.
+fn put_width(out: &mut Vec<u8>, width: usize) uses alloc {
+    if width >= 10 { vec_push(&mut out,48+(width/10) as u8); }
+    vec_push(&mut out,48+(width%10) as u8);
+    vec_push(&mut out,32);
+}
+
+// Canonical induction-costs/1 bytes for a frozen table. Even a corpus
+// covering every well-typed operator leaves impossible width pairs unseen,
+// so the largest cost is always the smoothed default.
+pub fn canonical(table: &[usize], out: &mut Vec<u8>) -> bool uses alloc {
+    if table.len() != WORDS || !valid(&table) || out.len() != 0 { return false; }
+    let mut unseen = 0usize;
+    for i in 0usize..WORDS {
+        if table[i] > unseen { unseen = table[i]; }
+    }
+    let header = b"induction-costs/1 smoothing=1 seed=1 unseen=";
+    if !vec_try_reserve(&mut out,header.len()+2+12*WORDS) { return false; }
+    for i in 0usize..header.len() { vec_push(&mut out,header[i]); }
+    vec_push(&mut out,48+unseen as u8);
+    vec_push(&mut out,10);
+    // Numeric source and result widths, then bytewise operator spelling.
+    let widths = [1usize,8,16,32,64];
+    let ops = [program::NOT,program::NE,program::REM,program::AND,program::MUL,
+        program::MUL_WRAP,program::ADD,program::ADD_WRAP,program::SUB,program::SUB_WRAP,
+        program::DIV,program::LT,program::SHL,program::SHL_WRAP,program::LE,program::EQ,
+        program::GT,program::GE,program::SHR,program::XOR,program::CAST,program::WRAP,
+        program::IF,program::OR];
+    let names = b"! != % & * *% + +% - -% / < << <<% <= == > >= >> ^ as as% if | ";
+    for a in 0usize..widths.len() {
+        for b in 0usize..widths.len() {
+            let mut start = 0usize;
+            for k in 0usize..ops.len() {
+                let mut end = start;
+                while names[end] != 32 { end += 1; }
+                let cost = get(&table,ops[k],widths[a],widths[b]);
+                if cost != unseen {
+                    put_width(&mut out,widths[a]);
+                    put_width(&mut out,widths[b]);
+                    for i in start..end+1 { vec_push(&mut out,names[i]); }
+                    vec_push(&mut out,48+cost as u8);
+                    vec_push(&mut out,10);
+                }
+                start = end+1;
+            }
+        }
+    }
+    true
+}
+
 #[test]
 fn smoothed_frequencies_and_unit_order() {
     let first = Step { op: program::FIELD, width: 8, a: 0, b: 0, c: 0 };

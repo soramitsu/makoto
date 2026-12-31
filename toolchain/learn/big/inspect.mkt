@@ -88,37 +88,56 @@ fn inspect(path: &[u8], json: bool) -> u8 uses alloc, fs, io {
     0
 }
 
-fn flag(i: usize, wanted: &[u8]) -> bool uses env {
-    let mut buf = [0u8;32];
-    let n = os_arg(i,&mut buf);
-    n > 0 && equal(&buf[0..n as usize],&wanted)
-}
-
+// Kamotsu removes globals before matching the three words of the command.
+// A package argument is consumed even when it looks like a flag. Inspection
+// always resolves the saved file in the caller's working directory.
 fn command() -> Option<u8> uses env, alloc, fs, io {
     let mut i = 1usize;
     let mut learn = false;
+    let mut inspecting = false;
     let mut file = 0usize;
-    let mut format = false;
+    let mut classroom = false;
+    let mut message_format = false;
+    let mut short_json = false;
     let mut json = false;
-    let mut extra = [0u8;1];
-    while i <= 6 {
-        if os_arg(i,&mut extra) == -2 { break; }
-        if !learn && flag(i,b"learn") { learn = true; }
-        else if learn && file == 0 && flag(i,b"--inspect") { i += 1; file = i; }
-        else if !format && flag(i,b"--json") { format = true; json = true; }
-        else if !format && flag(i,b"--message-format") {
+    let mut arg = [0u8;4096];
+    while true {
+        let size = os_arg(i,&mut arg);
+        if size == -2 { break; }
+        if size <= 0 { return None; }
+        let n = size as usize;
+        if equal(&arg[0..n],b"--package") {
             i += 1;
-            format = true;
-            json = flag(i,b"json");
-            if !json && !flag(i,b"human") { return None; }
+            if os_arg(i,&mut arg) == -2 { return None; }
+        } else if equal(&arg[0..n],b"--classroom") {
+            if classroom { return None; }
+            classroom = true;
+        } else if equal(&arg[0..n],b"--message-format") {
+            if short_json { return None; }
+            message_format = true;
+            i += 1;
+            let length = os_arg(i,&mut arg);
+            if length <= 0 { return None; }
+            json = equal(&arg[0..length as usize],b"json");
+            if !json && !equal(&arg[0..length as usize],b"human") { return None; }
+        } else if equal(&arg[0..n],b"--json") {
+            if short_json || message_format { return None; }
+            short_json = true;
+        } else if !learn {
+            if !equal(&arg[0..n],b"learn") { return None; }
+            learn = true;
+        } else if !inspecting {
+            if !equal(&arg[0..n],b"--inspect") { return None; }
+            inspecting = true;
+        } else if file == 0 {
+            file = i;
         } else { return None; }
         i += 1;
     }
-    if file == 0 || os_arg(i,&mut extra) != -2 { return None; }
-    let mut path = [0u8;4096];
-    let n = os_arg(file,&mut path);
+    if file == 0 { return None; }
+    let n = os_arg(file,&mut arg);
     if n <= 0 { return None; }
-    Some(inspect(&path[0..n as usize],json))
+    Some(inspect(&arg[0..n as usize],short_json || json))
 }
 
 fn main() -> u8 uses env, alloc, fs, io {

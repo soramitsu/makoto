@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build one part of the learners for functions of a few small inputs.
-# build.sh SEED NEW_FILE link|exam-input|FAMILY-rows|FAMILY-learn-input|general-digests
+# build.sh SEED NEW_FILE link|exam-input|FAMILY-rows|FAMILY-learn-input|general-digests|general-lookup|general-messages
+# build.sh SEED NEW_FILE general-measure|general-fit|general-identity|learn-publish [NEW_TESTS]
 # FAMILY is general, conic, radial or geometry. The input parts are framed source
 # that `link` joins to a package.
 set -eu
@@ -18,6 +19,25 @@ standard=''
 extra=''
 cousins=''
 case $part in
+    general-identity)
+        exec sh "$here/../identity/build.sh" "$seed" "$output" ${4:+"$4"} ;;
+    learn-publish)
+        if [ "$#" -eq 4 ]; then set -- --tests "$4"; else set --; fi
+        exec sh "$root/toolchain/build-tool.sh" "$seed" "$here/publish.mkt" "$output" "$@" \
+            --std "bytes little_endian path fs directory file_args decimal byte_index" --host ;;
+    general-measure|general-fit)
+        exec sh "$here/../dynamic/build.sh" "--${part#general-}" "$seed" "$output" ${4:+"$4"} ;;
+    general-messages)
+        if [ "$#" -eq 4 ]; then set -- --tests "$4"; else set --; fi
+        exec sh "$root/toolchain/build-tool.sh" "$seed" "$here/../general/messages.mkt" "$output" "$@" \
+            --std "bytes decimal json sha256 byte_writer little_endian hex json_value json_string utf8 json_text file_args file_buffer file_snapshot path fs" ;;
+    general-lookup)
+        if [ "$#" -eq 4 ]; then set -- --tests "$4"; else set --; fi
+        lookup=$here/../lookup
+        exec sh "$root/toolchain/build-tool.sh" "$seed" "$lookup/learn.mkt" "$output" "$@" \
+            --std "bytes decimal json sha256 byte_writer little_endian hex json_value json_string utf8 json_text file_args file_buffer file_snapshot path fs binary64 statistics" \
+            -- "$root/toolchain/src/lex" "$root/toolchain/src/tokens" \
+            "$lookup/bind" "$lookup/guard" "$lookup/stride" "$lookup/panel" ;;
     link) entry=$here/link.mkt; standard='bytes little_endian byte_writer fs decimal json hex' ;;
     exam-input) entry=$here/exam.mkt ;;
     conic-rows) entry=$here/rows.mkt; standard='decimal integer bytes'; extra=curve ;;

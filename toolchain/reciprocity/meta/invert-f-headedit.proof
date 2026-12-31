@@ -1,0 +1,116 @@
+; Each live row keeps its type. A changed head can only be the
+; requested row's own handle, and the flag may depend on that head.
+(def FxHeadRows (-> RwMemory MsState MsState MsWord Prop)
+  (fn m RwMemory S MsState U MsState t MsWord
+    (Pi x MsWord (-> (McLive S x)
+      (And (McWordEq (m S x Rw6) (m U x Rw6))
+        (Or (And (McWordEq x t) (McWordEq (m U x Rw5) t))
+            (McWordEq (m S x Rw5) (m U x Rw5))))))))
+(thm FxHeadCell
+  (Pi m RwMemory flag RwFlag S MsState U MsState t MsWord x MsWord
+    (-> (McLive S x) (EzKept (m S x) (m U x))
+        (RwMemo Rw5 Rw6 flag S x (m S x)) (RwMemo Rw5 Rw6 flag U x (m U x))
+        (FxHeadRows m S U t) (McNonproof (McStateOf U t))
+        (Pi P Prop
+          (-> (-> (McWordEq (McTypeAt U x) (McTypeAt S x)) (IcHead S U x) (IcFlag S U x) P)
+              (-> (McWordEq (McTypeAt U x) (McTypeAt S x))
+                  (McOne McW t t McW x (McHeadAt U x)) (McNonproof (McStateOf U x)) P) P))))
+  (fn m RwMemory flag RwFlag S MsState U MsState t MsWord x MsWord
+      live (McLive S x) kept (EzKept (m S x) (m U x))
+      before (RwMemo Rw5 Rw6 flag S x (m S x)) after (RwMemo Rw5 Rw6 flag U x (m U x))
+      rows (FxHeadRows m S U t) clean (McNonproof (McStateOf U t))
+      P Prop
+      old (-> (McWordEq (McTypeAt U x) (McTypeAt S x)) (IcHead S U x) (IcFlag S U x) P)
+      new (-> (McWordEq (McTypeAt U x) (McTypeAt S x))
+              (McOne McW t t McW x (McHeadAt U x)) (McNonproof (McStateOf U x)) P)
+    (let a (m S x) (let b (m U x)
+    (let fa (flag (a Rw0) (a Rw5)) (let fb (flag (b Rw0) (b Rw5))
+    (let put (And (McWordEq x t) (McWordEq (b Rw5) t))
+    (let same (McWordEq (a Rw5) (b Rw5))
+      (before P
+        (fn st (McWordEq (McTypeAt S x) (a Rw6)) sh (McWordEq (McHeadAt S x) (a Rw5))
+            sf (McFlagEq (McStateOf S x) fa)
+          (after P
+            (fn ut (McWordEq (McTypeAt U x) (b Rw6)) uh (McWordEq (McHeadAt U x) (b Rw5))
+                uf (McFlagEq (McStateOf U x) fb)
+              (rows x live P
+                (fn types (McWordEq (a Rw6) (b Rw6)) head (Or put same)
+                  (let unchanged (McBack (McTypeAt S x) (b Rw6) (types (McWordEq (McTypeAt S x)) st)
+                          (McWordEq (McTypeAt U x)) ut)
+                    (head P
+                      (fn change put
+                        (change P (fn here (McWordEq x t) value (McWordEq (b Rw5) t)
+                          (let back (McBack x t here)
+                          (let stored (RwTrans (McHeadAt U x) (b Rw5) t uh value)
+                            (new unchanged
+                              (fn Q McRel ok (Q McW t t)
+                                (McBack (McHeadAt U x) t stored (Q McW x)
+                                  (back (fn y MsWord (Q McW y t)) ok)))
+                              (back (fn y MsWord (McNonproof (McStateOf U y))) clean)))))))
+                      (fn eq same
+                        (kept P
+                          (fn tag (McWordEq (a Rw0) (b Rw0)) fst (McWordEq (a Rw1) (b Rw1))
+                              snd (McWordEq (a Rw2) (b Rw2)) link (McWordEq (a Rw7) (b Rw7))
+                            (let aligned (eq (fn z MsWord (McFlagEq (McStateOf S x) (flag (b Rw0) z)))
+                                  (tag (fn z MsWord (McFlagEq (McStateOf S x) (flag z (a Rw5)))) sf))
+                              (old unchanged
+                                (McBack (McHeadAt S x) (b Rw5) (eq (McWordEq (McHeadAt S x)) sh)
+                                  (McWordEq (McHeadAt U x)) uh)
+                                (RwFlagBack (McStateOf S x) fb aligned (McFlagEq (McStateOf U x)) uf))))))))))))))))))))))
+
+; The physical edit fixes the live domain and compact keys. Project
+; the same per-row alternatives into all three abstract edit clauses.
+(thm FxHeadEdit
+  (Pi m RwMemory key RwKey flag RwFlag S MsState U MsState t MsWord
+    (-> (EzEdit m key S U) (RwLinks m Rw7 S) (RwMemos m Rw5 Rw6 flag S)
+        (RwMemos m Rw5 Rw6 flag U) (FxHeadRows m S U t)
+        (McNonproof (McStateOf U t)) (McEdit S U (McOne McW t t))))
+  (fn m RwMemory key RwKey flag RwFlag S MsState U MsState t MsWord
+      edit (EzEdit m key S U) links (RwLinks m Rw7 S)
+      before (RwMemos m Rw5 Rw6 flag S) after (RwMemos m Rw5 Rw6 flag U)
+      rows (FxHeadRows m S U t) clean (McNonproof (McStateOf U t))
+    (let put (McOne McW t t)
+    (let prior (Pi x MsWord (-> (McLive U x) (McLive S x)))
+    (let same (fn x MsWord (McWordEq (McTypeAt U x) (McTypeAt S x)))
+    (let none (fn x MsWord (McNonproof (McStateOf U x)))
+      (fn P Prop done (-> (McExtend S U) (McSet S U McTypeAt (put McI))
+                          (McSet S U McHeadAt (put McW)) (McMark S U (put McC)) P)
+        (EzEdited m key S U edit links P
+          (fn prefix (McPrefix S U) rest (And prior (RwLinks m Rw7 U))
+            (let back (left prior (RwLinks m Rw7 U) rest)
+              (edit P
+                (fn domain (IcDomain S U) src (RwView m (RwCompact key) S)
+                    dst (RwView m (RwCompact key) U)
+                    keep (Pi x MsWord (-> (McLive S x) (EzKept (m S x) (m U x))))
+                  (let cell (fn x MsWord live (McLive U x)
+                        (let old (back x live)
+                          (FxHeadCell m flag S U t x old (keep x old)
+                            (before x old) (after x live) rows clean)))
+                  (done (McInPlace S U prefix back)
+                    (fn x MsWord live (McLive U x)
+                      (let eq (same x)
+                      (let L (And (McLive S x) eq)
+                      (let R (Or (McWordEq (McTypeAt U x) McZero) (put McI x (McTypeAt U x)))
+                      (let save (fn kept eq (inl L R (pair (McLive S x) eq (back x live) kept)))
+                        (cell x live (Or L R)
+                          (fn kept eq h (IcHead S U x) f (IcFlag S U x) (save kept))
+                          (fn kept eq h (put McW x (McHeadAt U x)) f (none x) (save kept))))))))
+                    (fn x MsWord live (McLive U x)
+                      (let L (And (McLive S x) (IcHead S U x))
+                      (let empty (McWordEq (McHeadAt U x) McZero)
+                      (let set (put McW x (McHeadAt U x))
+                      (let R (Or empty set)
+                        (cell x live (Or L R)
+                          (fn kept (same x) h (IcHead S U x) f (IcFlag S U x)
+                            (inl L R (pair (McLive S x) (IcHead S U x) (back x live) h)))
+                          (fn kept (same x) h set f (none x)
+                            (inr L R (inr empty set h)))))))))
+                    (fn x MsWord live (McLive U x)
+                      (let L (And (McLive S x) (IcFlag S U x))
+                      (let set (put McC (McFirst (McRow U x)) (McSecond (McRow U x)))
+                      (let R (Or (none x) set)
+                        (cell x live (Or L R)
+                          (fn kept (same x) h (IcHead S U x) f (IcFlag S U x)
+                            (inl L R (pair (McLive S x) (IcFlag S U x) (back x live) f)))
+                          (fn kept (same x) h (put McW x (McHeadAt U x)) f (none x)
+                            (inr L R (inl (none x) set f))))))))))))))))))))))

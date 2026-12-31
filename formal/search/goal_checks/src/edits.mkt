@@ -1,5 +1,4 @@
 use std::bytes::copy;
-use std::bytes::starts_with;
 use std::byte_writer::writer;
 use std::byte_writer::number;
 use std::byte_writer::put;
@@ -7,7 +6,7 @@ use std::byte_writer::finish;
 use std::source_text::replace_unique;
 use std::source_text::replace_all;
 
-// Only a private Cargo workspace receives these substitutions. A defect
+// Only a private copy of the sources receives these substitutions. A defect
 // is active there only when its own number is selected.
 struct Edit { key: Vec<u8>, file: Vec<u8>, before: Vec<u8>, after: Vec<u8> }
 
@@ -21,159 +20,159 @@ fn edit(key: &[u8], file: &[u8], before: &[u8], after: &[u8]) -> Option<Edit> us
 
 fn selected(id: usize) -> Option<Edit> uses alloc {
     if id == 1 {
-        return edit(b"equality",b"crates/kamotsu/src/native_proof/lower.rs",
-                    b"let le = self.nonnegative(neg);",
-                    b"let le = if PLANTED { ge } else { self.nonnegative(neg) };");
+        return edit(b"equality",b"toolchain/nativeproof/np_lower.mkt",
+                    b"let le = nonnegative(&mut s,n);",
+                    b"let le = if PLANTED { ge } else { nonnegative(&mut s,n) };");
     }
     if id == 2 {
-        return edit(b"strict-quotient",b"crates/kamotsu/src/native_proof/division.rs",
-                    b"            le(product.clone(), n.clone()),",
-                    b"            if PLANTED { lt(product.clone(), n.clone()) } else { le(product.clone(), n.clone()) },");
+        return edit(b"strict-quotient",b"toolchain/nativeproof/np_division.mkt",
+                    b"let low = ob_term::le(product,n,&mut t);",
+                    b"let low = if PLANTED { ob_term::lt(product,n,&mut t) } else { ob_term::le(product,n,&mut t) };");
     }
     if id == 3 {
-        return edit(b"remainder-sign",b"crates/kamotsu/src/native_proof/truncation.rs",
-                    b"add(imp(le(int(0), x.clone()), le(int(0), r.clone())));",
-                    b"add(if PLANTED { le(int(0), r.clone()) } else { imp(le(int(0), x.clone()), le(int(0), r.clone())) });");
+        return edit(b"remainder-sign",b"toolchain/nativeproof/np_truncation.mkt",
+                    b"let third = imp(u,v,&mut t);",
+                    b"let third = if PLANTED { v } else { imp(u,v,&mut t) };");
     }
     if id == 4 {
-        return edit(b"signed-full-mask",b"crates/kamotsu/src/native_proof/masks.rs",
-                    b"&& (!sign || m < modulus / 2) =>",
-                    b"&& (PLANTED || !sign || m < modulus / 2) =>");
+        return edit(b"signed-full-mask",b"toolchain/nativeproof/np_masks.mkt",
+                    b"if !is_low_mask(n) || (sign == BTRUE && n >= modulus/2) { return 0; }",
+                    b"if !is_low_mask(n) || (!PLANTED && sign == BTRUE && n >= modulus/2) { return 0; }");
     }
     if id == 5 {
-        return edit(b"or-of-bounds",b"crates/kamotsu/src/native_proof/ranges.rs",
-                    b"a.hi.zip(b.hi).map(|(x, y)| x.max(y))",
-                    b"a.hi.zip(b.hi).map(|(x, y)| if PLANTED { x.min(y) } else { x.max(y) })");
+        return edit(b"or-of-bounds",b"toolchain/nativeproof/np_ranges.mkt",
+                    b"let hi = most(x.hi,y.hi);",
+                    b"let hi = if PLANTED { least(x.hi,y.hi) } else { most(x.hi,y.hi) };");
     }
     if id == 6 {
-        return edit(b"read-after-update",b"crates/kamotsu/src/native_proof/ranges.rs",
-                    b"old.hull(self.bounds(v, d + 1))",
-                    b"{ let new = self.bounds(v, d + 1); if PLANTED { new } else { old.hull(new) } }");
+        return edit(b"read-after-update",b"toolchain/nativeproof/np_ranges.mkt",
+                    b"return hull(before,v);",
+                    b"if PLANTED { return v; }\n        return hull(before,v);");
     }
     if id == 7 {
-        return edit(b"spread-write",b"crates/kamotsu/src/native_proof/reads.rs",
-                    b"self.relation(Op::Eq, at.clone(), i.clone()),\n                self.in_bounds(base, at),",
-                    b"self.relation(if PLANTED { Op::Le } else { Op::Eq }, at.clone(), i.clone()),\n                self.in_bounds(base, at),");
+        return edit(b"spread-write",b"toolchain/nativeproof/np_reads.mkt",
+                    b"let same = relation(&p,EQ,at,i,&mut t);",
+                    b"let op = if PLANTED { LE } else { EQ };\n    let same = relation(&p,op,at,i,&mut t);");
     }
     if id == 8 {
-        return edit(b"dropped-offset",b"crates/kamotsu/src/native_proof/reads.rs",
-                    b"let at = infix(Op::Add, start, i.clone());",
-                    b"let at = if PLANTED { i.clone() } else { infix(Op::Add, start, i.clone()) };");
+        return edit(b"dropped-offset",b"toolchain/nativeproof/np_reads.mkt",
+                    b"let at = infix(ADD,start,i,&mut t);\n    let zero",
+                    b"let at = if PLANTED { i } else { infix(ADD,start,i,&mut t) };\n    let zero");
     }
     if id == 9 {
-        return edit(b"strict-order",b"crates/kamotsu/src/native_proof/congruence/order.rs",
-                    b"Op::Lt | Op::Gt => (at_most(b, a, -1), at_most(a, b, 0)),",
-                    b"Op::Lt | Op::Gt => (at_most(b, a, if PLANTED { 0 } else { -1 }), at_most(a, b, 0)),");
+        return edit(b"strict-order",b"toolchain/nativeproof/np_order.mkt",
+                    b"{ holds = at_most(&m,y,x,-1); fails = at_most(&m,x,y,0); }",
+                    b"{ let gap = if PLANTED { 0i128 } else { -1i128 }; holds = at_most(&m,y,x,gap); fails = at_most(&m,x,y,0); }");
     }
     if id == 10 {
-        return edit(b"lost-payload",b"crates/kamotsu/src/native_proof/options.rs",
-                    b"imp(tag_is_true(&a.tag), eq(a.value, b.value)),",
-                    b"if PLANTED { Term::True } else { imp(tag_is_true(&a.tag), eq(a.value, b.value)) },");
+        return edit(b"lost-payload",b"toolchain/nativeproof/np_options.mkt",
+                    b"let then = imp(present,same,&mut t);",
+                    b"let then = if PLANTED { ob_term::leaf(ob_term::TRUE,&mut t) } else { imp(present,same,&mut t) };");
     }
     if id == 11 {
-        return edit(b"wrapped-word",b"crates/kamotsu/src/native_proof/words.rs",
-                    b"self.fact(imp(within(&x, lo, hi), eq(result.clone(), x)));",
-                    b"self.fact(if PLANTED { eq(result.clone(), x) } else { imp(within(&x, lo, hi), eq(result.clone(), x)) });");
+        return edit(b"wrapped-word",b"toolchain/nativeproof/np_words.mkt",
+                    b"let fact = ob_term::imp(inside,same,&mut t);",
+                    b"let fact = if PLANTED { same } else { ob_term::imp(inside,same,&mut t) };");
     }
     if id == 12 {
-        return edit(b"wide-remainder",b"crates/kamotsu/src/native_proof/discrete.rs",
-                    b"le(int(lo), (**n).clone()),",
-                    b"le(int(if PLANTED { lo - 1 } else { lo }), (**n).clone()),");
+        return edit(b"wide-remainder",b"toolchain/nativeproof/np_discrete.mkt",
+                    b"let above = le(lo,n,&mut t);",
+                    b"let least = if PLANTED { from-1 } else { from };\n        let first = lit(least,&mut t);\n        let above = le(first,n,&mut t);");
     }
     if id == 13 {
-        return edit(b"zero-divisor",b"crates/kamotsu/src/native_proof/integers.rs",
-                    b"let pos = lt(int(0), d.as_ref().clone());",
-                    b"let pos = if PLANTED { le(int(0), d.as_ref().clone()) } else { lt(int(0), d.as_ref().clone()) };");
+        return edit(b"zero-divisor",b"toolchain/nativeproof/np_integers.mkt",
+                    b"{ let zero = lit(0,&mut t); lt(zero,d,&mut t) }",
+                    b"{ let zero = lit(0,&mut t); if PLANTED { return ob_term::le(zero,d,&mut t); } lt(zero,d,&mut t) }");
     }
     if id == 14 {
-        return edit(b"merged-cells",b"crates/kamotsu/src/native_proof/frames/cells.rs",
-                    b"if let Some(first) = groups.iter().find(|o| o.list == s && o.sum == key) {",
-                    b"if let Some(first) = groups.iter().find(|o| PLANTED && o.list == s && o.index != i) {\n            graph.add(first.read.clone(), read.clone(), vec![])?;\n        }\n        if let Some(first) = groups.iter().find(|o| o.list == s && o.sum == key) {");
+        return edit(b"merged-cells",b"toolchain/nativeproof/np_observations.mkt",
+                    b"if first == 0 { push(&mut firsts,read); continue; }",
+                    b"if firsts.len() > 0 && PLANTED {\n            let mut other = 0u64;\n            for j in 0usize..firsts.len() {\n                if other == 0 && arg(&t,firsts[j],1) == arg(&t,read,1) && arg(&t,firsts[j],2) != arg(&t,read,2) { other = firsts[j]; }\n            }\n            let none: Vec<u64> = vec_new();\n            if other != 0 { if !add(&mut g,other,read,&none,&mut t) { return false; } }\n        }\n        if first == 0 { push(&mut firsts,read); continue; }");
     }
     if id == 15 {
-        return edit(b"unbounded-write",b"crates/kamotsu/src/native_proof/frames/observations.rs",
-                    b"bounds.claim = and(le(int(0), k.clone()), lt(k.clone(), seq_len(s.clone())));",
-                    b"let end = seq_len(s.clone());\n            bounds.claim = and(le(int(0), k.clone()), if PLANTED { le(k.clone(), end) } else { lt(k.clone(), end) });");
+        return edit(b"unbounded-write",b"toolchain/nativeproof/np_observations.mkt",
+                    b"let high = lt(k,size,&mut t);\n        bounds.claim",
+                    b"let high = if PLANTED { le(k,size,&mut t) } else { lt(k,size,&mut t) };\n        bounds.claim");
     }
     if id == 16 {
-        return edit(b"write-in-slice",b"crates/kamotsu/src/native_proof/frames.rs",
-                    b"ukehi::term::le(b.clone(), i.clone()),",
-                    b"ukehi::term::le(if PLANTED { a.clone() } else { b.clone() }, i.clone()),");
+        return edit(b"write-in-slice",b"toolchain/nativeproof/np_frame_parts.mkt",
+                    b"let above = le(hi,at,&mut t);",
+                    b"let end = if PLANTED { lo } else { hi };\n            let above = le(end,at,&mut t);");
     }
     if id == 17 {
-        return edit(b"unequal-lengths",b"crates/kamotsu/src/native_proof/frames.rs",
-                    b"pending.push((eq(n, seq_len(*b)), false, false));",
-                    b"if !PLANTED { pending.push((eq(n, seq_len(*b)), false, false)); }");
+        return edit(b"unequal-lengths",b"toolchain/nativeproof/np_frames.mkt",
+                    b"later(&mut todo,size,false,false);",
+                    b"if !PLANTED { later(&mut todo,size,false,false); }");
     }
     if id == 18 {
-        return edit(b"long-slice",b"crates/kamotsu/src/native_proof/frames/accepted.rs",
-                    b"ukehi::term::le(b.clone(), ukehi::term::seq_len(base)),",
-                    b"if PLANTED { Term::True } else { ukehi::term::le(b.clone(), ukehi::term::seq_len(base)) },");
+        return edit(b"long-slice",b"toolchain/nativeproof/np_returns.mkt",
+                    b"push(&mut pre,le(hi,n,&mut t));\n        return infix(SUB,hi,lo,&mut t);",
+                    b"if !PLANTED { push(&mut pre,le(hi,n,&mut t)); }\n        return infix(SUB,hi,lo,&mut t);");
     }
     if id == 19 {
-        return edit(b"empty-interval",b"crates/kamotsu/src/native_proof/instantiate.rs",
-                    b"imp(ukehi::term::le(*end.clone(), *start.clone()), term.clone())",
-                    b"if PLANTED { term.clone() } else { imp(ukehi::term::le(*end.clone(), *start.clone()), term.clone()) }");
+        return edit(b"empty-interval",b"toolchain/nativeproof/np_instantiate.mkt",
+                    b"let q = imp(empty,a,&mut t);",
+                    b"let q = if PLANTED { a } else { imp(empty,a,&mut t) };");
     }
     if id == 20 {
-        return edit(b"sum-after-write",b"crates/kamotsu/src/native_proof/sums.rs",
-                    b"let value = infix(Op::Add, infix(Op::Sub, old, cell), v.clone());",
-                    b"let value = infix(Op::Add, if PLANTED { old } else { infix(Op::Sub, old, cell) }, v.clone());");
+        return edit(b"sum-after-write",b"toolchain/nativeproof/np_sums.mkt",
+                    b"let value = infix(ADD,without,v,&mut t);",
+                    b"let rest = if PLANTED { before } else { without };\n    let value = infix(ADD,rest,v,&mut t);");
     }
     if id == 21 {
-        return edit(b"missing-none",b"crates/kamotsu/src/native_proof/cases.rs",
-                    b"let none = eq(b.bv.var(), Term::NoneLit((**c).clone()));",
-                    b"let none = if PLANTED { Term::False } else { eq(b.bv.var(), Term::NoneLit((**c).clone())) };");
+        return edit(b"missing-none",b"toolchain/nativeproof/np_split.mkt",
+                    b"let no = eq(x,absent,&mut t);",
+                    b"let no = if PLANTED { ob_term::leaf(ob_term::FALSE,&mut t) } else { eq(x,absent,&mut t) };");
     }
     if id == 22 {
-        return edit(b"missing-case",b"crates/kamotsu/src/native_proof/finite.rs",
-                    b"(infix(Op::Ge, Term::Var(x), int(end)), None),",
-                    b"(infix(if PLANTED { Op::Gt } else { Op::Ge }, Term::Var(x), int(end)), None),");
+        return edit(b"missing-case",b"toolchain/nativeproof/np_finite.mkt",
+                    b"let part6 = infix(GE,x,end,&mut t);",
+                    b"let over = if PLANTED { GT } else { GE };\n    let part6 = infix(over,x,end,&mut t);");
     }
     if id == 23 {
-        return edit(b"missing-else",b"crates/kamotsu/src/native_proof/conditionals.rs",
-                    b"and(not(condition), eq(value.var(), no)),",
-                    b"if PLANTED { Term::False } else { and(not(condition), eq(value.var(), no)) },");
+        return edit(b"missing-else",b"toolchain/nativeproof/np_conditionals.mkt",
+                    b"let second = and(negated,y,&mut t);",
+                    b"let second = if PLANTED { ob_term::leaf(ob_term::FALSE,&mut t) } else { and(negated,y,&mut t) };");
     }
     if id == 24 {
-        return edit(b"packed-range",b"crates/kamotsu/src/native_proof/packed.rs",
-                    b"le(word.clone(), int(modulus - 1))),",
-                    b"le(word.clone(), int(if PLANTED { modulus - 2 } else { modulus - 1 }))),");
+        return edit(b"packed-range",b"toolchain/nativeproof/np_packed.mkt",
+                    b"let top = lit(modulus-1,&mut t);\n    let high = le(word,top,&mut t);",
+                    b"let most = if PLANTED { modulus-2 } else { modulus-1 };\n    let top = lit(most,&mut t);\n    let high = le(word,top,&mut t);");
     }
     if id == 25 {
-        return edit(b"prefix-length",b"crates/kamotsu/src/native_proof/prefix_fold.rs",
-                    b"imp(in_range, eq(seq_len(now.clone()), end.clone())),",
-                    b"if PLANTED { eq(seq_len(now.clone()), end.clone()) } else { imp(in_range, eq(seq_len(now.clone()), end.clone())) },");
+        return edit(b"prefix-length",b"toolchain/nativeproof/np_prefix_fold.mkt",
+                    b"push(&mut g.hyps,imp(inside,size,&mut t));",
+                    b"let law = if PLANTED { size } else { imp(inside,size,&mut t) };\n    push(&mut g.hyps,law);");
     }
     if id == 26 {
-        return edit(b"function-maximum",b"crates/kamotsu/src/native_proof/function_bounds.rs",
-                    b"and(le(int(l), call.clone()), le(call.clone(), int(h)))",
-                    b"and(le(int(l), call.clone()), le(call.clone(), int(if PLANTED { h - 1 } else { h })))");
+        return edit(b"function-maximum",b"toolchain/nativeproof/np_function_bounds.mkt",
+                    b"law = between(s.lo,a,s.hi,&mut t);",
+                    b"let most = if PLANTED { s.hi-1 } else { s.hi };\n        law = between(s.lo,a,most,&mut t);");
     }
     if id == 27 {
-        return edit(b"interval-order",b"crates/ukehi/src/ground/interval.rs",
-                    b"Op::Lt => (h < u, l >= v),",
-                    b"Op::Lt => (if PLANTED { h <= u } else { h < u }, l >= v),");
+        return edit(b"interval-order",b"toolchain/obligations/ob_interval.mkt",
+                    b"else if op == LT { yes = x.hi < y.lo;",
+                    b"else if op == LT { yes = if PLANTED { x.hi <= y.lo } else { x.hi < y.lo };");
     }
     if id == 28 {
-        return edit(b"context-order",b"crates/ukehi/src/ground/context.rs",
-                    b"Op::Lt => (lt(h, u), le(v, l)),",
-                    b"Op::Lt => (if PLANTED { le(h, u) } else { lt(h, u) }, le(v, l)),");
+        return edit(b"context-order",b"toolchain/obligations/ob_context.mkt",
+                    b"if op == LT { yes = below(p.b,q.a,true,&t);",
+                    b"if op == LT { let strict = !PLANTED; yes = below(p.b,q.a,strict,&t);");
     }
     if id == 29 {
-        return edit(b"repeated-identity",b"crates/kamotsu/src/native_proof/mod.rs",
-                    b"if goal.repeats_identity() {",
-                    b"if !PLANTED && goal.repeats_identity() {");
+        return edit(b"repeated-identity",b"toolchain/nativeproof/np_goal.mkt",
+                    b"if !repeats_identity(&g,&t) { return true; }",
+                    b"if PLANTED || !repeats_identity(&g,&t) { return true; }");
     }
     if id == 30 {
-        return edit(b"short-slice",b"crates/ukehi/src/ground.rs",
-                    b"V::List(c.clone(), Arc::from(&xs[lo..hi]))",
-                    b"V::List(c.clone(), Arc::from(&xs[lo..if PLANTED && hi > lo { hi - 1 } else { hi }]))");
+        return edit(b"short-slice",b"toolchain/obligations/ob_ground.mkt",
+                    b"let hi = clamp(b,lo,n);\n    let mut xs: Vec<u64> = vec_new();\n    push(&mut xs,arg(&t,v,0));",
+                    b"let cut = clamp(b,lo,n);\n    let hi = if PLANTED && cut > lo { cut-1 } else { cut };\n    let mut xs: Vec<u64> = vec_new();\n    push(&mut xs,arg(&t,v,0));");
     }
     if id == 31 {
-        return edit(b"induction-domain",b"crates/ukehi/src/equations/induction.rs",
-                    b"if guard.is_true() { p } else { imp(guard, p) },",
-                    b"if PLANTED || guard.is_true() { p } else { imp(guard, p) },");
+        return edit(b"induction-domain",b"toolchain/obligations/ob_induction.mkt",
+                    b"{ let h = if is_true(&t,guard) { claim } else",
+                    b"{ let h = if PLANTED || is_true(&t,guard) { claim } else");
     }
     None
 }
@@ -202,18 +201,10 @@ pub fn plan(count: usize) -> Option<Vec<u8>> {
 }
 
 pub fn patch(id: usize, text: &[u8]) -> Option<Vec<u8>> {
-    if id > 31 { return None; }
-    let raw = std::byte_fields::normalize_newlines(&text)?;
-    if id == 0 {
-        let first = replace_unique(&raw,b"\nfn normalize(mut g: Goal)",b"\npub(super) fn normalize(mut g: Goal)")?;
-        return replace_unique(&first,b"\nfn expand(step: Step, g: &Goal, defs: &DefinitionBodies)",
-                                     b"\npub(super) fn expand(step: Step, g: &Goal, defs: &DefinitionBodies)");
-    }
     let site = selected(id)?;
+    let raw = std::byte_fields::normalize_newlines(&text)?;
     let mut out = writer();
-    if starts_with(&site.file,b"crates/ukehi/src/") { put(&mut out,b"crate"); }
-    else { put(&mut out,b"ukehi"); }
-    put(&mut out,b"::planted(");
+    put(&mut out,b"goal_places::planted(");
     number(&mut out,id as u64);
     put(&mut out,b")");
     let call = finish(out)?;

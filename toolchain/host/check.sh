@@ -143,14 +143,36 @@ contents() {
     { cat "$tmp/data"; echo 0; } | cmp - "$tmp/copy"
     [ "$("$tmp/checked" "$tmp" embedded)" = -2 ]
 }
+# A program knows its own path through a link, and refuses a buffer that is
+# too small for it.
+itself() {
+    real=$(CDPATH='' cd "$tmp" && pwd -P)
+    ln -s "$tmp/$1" "$tmp/$1.link"
+    for name in "$tmp/$1" "$tmp/$1.link"; do
+        "$name" "$tmp" program > "$tmp/$1.path"
+        case "$(cat "$tmp/$1.path")" in "$real/$1
+-55"|"$real/$1
+-105") ;; *) echo "check.sh: program path" >&2; exit 1 ;; esac
+    done
+}
+# The output of a program can go to the standard error.
+moved() {
+    "$tmp/$1" "$tmp" errors > "$tmp/$1.out" 2> "$tmp/$1.err"
+    printf '3\nout3\n' | cmp - "$tmp/$1.out"
+    printf 'outerrerr' | cmp - "$tmp/$1.err"
+}
 run test & plain=$!
 run checked
 wait "$plain"
 contents
+itself test
+itself checked
+moved test
+moved checked
 
 # A program without exactly one of each call is refused.
 printf 'int main(void) { return 0; }\n' > "$tmp/none.c"
 if sh toolchain/host/bind.sh "$tmp/none.c" "$tmp/bound.c" 2> "$tmp/err"; then
     echo "check.sh: bound a program without host calls" >&2; exit 1; fi
 grep -q 'expected one host call named sys_spawn, found 0' "$tmp/err"
-echo "Host calls: 12 programs, 25 file operations, 20 within an open directory, 14 between two, exclusive and shared locks, an exit status, the environment, an embedded file and an unbound program refused"
+echo "Host calls: 14 programs, 25 file operations, 20 within an open directory, 14 between two, exclusive and shared locks, an exit status, the environment, its own path, an embedded file and an unbound program refused"

@@ -12,7 +12,9 @@ const ABS: usize = 8;
 const CALL: usize = 9;
 const ALL: usize = 10;
 const IMP: usize = 11;
-const SIZE: usize = 65537;
+// Every bucket probe spends fuel. Keep chains short on a book with
+// several million interned terms. Equality still compares all fields.
+const SIZE: usize = 524287;
 const PROP: usize = 0;
 #[derive(Copy)]
 struct Item { role: usize, val: usize, ty: usize }
@@ -467,4 +469,23 @@ fn proof_and_object_are_distinct() uses alloc {
     assert statement(&s,&mut b,false) == None;
     b.fuel = 0;
     assert put(&mut b,ATOM,0,0) == None;
+}
+
+#[test]
+fn collisions_preserve_identity_and_charge_each_probe() uses alloc {
+    let mut b = Book { pos: 0, start: 0, end: 0, height: 0, count: 0,
+        names: vec_new(), terms: vec_new(), slots: vec_new(), fuel: 1000 };
+    assert vec_try_reserve(&mut b.slots,SIZE);
+    for i in 0usize..SIZE { vec_push(&mut b.slots,0); }
+    assert put(&mut b,ATOM,0,0) == Some(PROP);
+    // The two symbols have identical residues and different identities.
+    assert put(&mut b,SYMBOL,1,0) == Some(6);
+    assert put(&mut b,SYMBOL,1+SIZE,0) == Some(12);
+    assert put(&mut b,SYMBOL,1+SIZE,0) == Some(12);
+    b.fuel = 2;
+    assert put(&mut b,SYMBOL,1,0) == None;
+    assert b.fuel == 0;
+    b.fuel = 3;
+    assert put(&mut b,SYMBOL,1,0) == Some(6);
+    assert b.fuel == 0 && b.terms.len() == 18;
 }

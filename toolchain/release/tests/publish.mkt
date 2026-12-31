@@ -390,6 +390,83 @@ fn a_link_in_the_place_of_an_entry_never_carries_a_mode_out_of_the_stage() uses 
     }
 }
 
+// A stage whose modes all have to change.
+fn private_stage(t: &[u8], n: u8) -> Vec<u8> uses alloc, fs {
+    let s = staged(&t,n);
+    let a = at(&s,b"p"); mode(&a,0o600);
+    let b = at(&s,b"p.ofuda"); mode(&b,0o600);
+    let c = at(&s,b"p.evidence/witness"); mode(&c,0o600);
+    let d = at(&s,b"p.evidence"); mode(&d,0o700);
+    mode(&s,0o700);
+    s
+}
+
+// The link comes between the inventory and the change of the modes.
+#[test]
+fn a_link_that_comes_after_the_inventory_never_carries_a_mode_out_of_the_stage() uses alloc, env, fs, io {
+    for i in 0usize..2 {
+        let t = scratch(b"late-link");
+        let path = private_stage(&t,1);
+        let outside = at(&t,b"outside");
+        directory(&outside);
+        let private = at(&outside,b"witness");
+        write(&private,b"\x09");
+        mode(&private,0o600);
+        mode(&outside,0o700);
+        let mut problem: Vec<u8> = vec_new();
+        let from = rel_publish::stage(&path,&mut problem);
+        let mut s = rel_publish::session(&t,&from);
+        that(rel_publish::survey(&mut s,&mut problem));
+        let place = either(&path,i);
+        remove(&place);
+        if i == 0 { that(host_calls::sys_symlink(&private,&place) == 0); } else { that(host_calls::sys_symlink(&outside,&place) == 0); }
+        that(!rel_publish::settle(&s,&mut problem));
+        contains(&problem,&place);
+        that(mode_of(&outside) == 0o700 && mode_of(&private) == 0o600);
+        // A directory gets its mode after its entries.
+        that(mode_of(&path) == 0o700);
+        rel_publish::finish(&mut s);
+    }
+}
+
+// Another tree with the same names stands at the path of the stage. The
+// original changes the tree of its descriptor. This one refuses, and changes
+// neither of them.
+#[test]
+fn a_tree_that_comes_after_the_inventory_keeps_its_modes() uses alloc, env, fs, io, time {
+    let t = scratch(b"late-tree");
+    let path = private_stage(&t,1);
+    let other = private_stage(&t,2);
+    let mut problem: Vec<u8> = vec_new();
+    let from = rel_publish::stage(&path,&mut problem);
+    let mut s = rel_publish::session(&t,&from);
+    that(rel_publish::survey(&mut s,&mut problem));
+    let moved = at(&t,b"moved");
+    that(host_calls::sys_rename(&path,&moved,true) == 0);
+    that(host_calls::sys_rename(&other,&path,true) == 0);
+    let first = snapshot(&path);
+    let second = snapshot(&moved);
+    that(!rel_publish::settle(&s,&mut problem));
+    contains(&problem,b"cannot set the modes of staged ");
+    let first_after = snapshot(&path);
+    let second_after = snapshot(&moved);
+    text(&first_after,&first);
+    text(&second_after,&second);
+    rel_publish::finish(&mut s);
+    // Without another tree the same two calls set every mode.
+    let plain = private_stage(&t,3);
+    let mut none: Vec<u8> = vec_new();
+    let own = rel_publish::stage(&plain,&mut none);
+    let mut p = rel_publish::session(&t,&own);
+    that(rel_publish::survey(&mut p,&mut none));
+    that(rel_publish::settle(&p,&mut none));
+    let e = at(&plain,b"p.evidence");
+    let o = at(&plain,b"p.ofuda");
+    let w = at(&e,b"witness");
+    that(mode_of(&plain) == 0o755 && mode_of(&e) == 0o755 && mode_of(&o) == 0o644 && mode_of(&w) == 0o644);
+    rel_publish::finish(&mut p);
+}
+
 #[test]
 fn a_stage_that_was_replaced_stops_before_any_mode_changes() uses alloc, env, fs, io {
     let t = scratch(b"redirected-stage");

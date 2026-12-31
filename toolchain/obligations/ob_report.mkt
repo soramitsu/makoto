@@ -85,6 +85,26 @@ pub struct Sources { pub known: bool, text: Vec<u8>, starts: Vec<usize> }
 
 pub fn no_sources() -> Sources uses alloc { Sources { known: false, text: vec_new(), starts: vec_new() } }
 
+// Known sources from the joined text of all program files and the start of
+// each file, with the end of the text as the last start. Starts that do not
+// divide the text give unknown sources. The number of files is compared with
+// the program where a source is read.
+pub fn sources_from(text: &[u8], starts: &[usize]) -> Sources uses alloc {
+    let n = starts.len();
+    if n == 0 { return no_sources(); }
+    if starts[0] != 0 || starts[n-1] != text.len() { return no_sources(); }
+    for i in 1usize..n { if starts[i] < starts[i-1] { return no_sources(); } }
+    let own = copy(&text);
+    let mut places: Vec<usize> = vec_new();
+    let ok = vec_try_reserve(&mut places,n);
+    assert ok;
+    for i in 0usize..n { vec_push(&mut places,starts[i]); }
+    let s = Sources { known: true, text: own, starts: places };
+    s
+}
+// Whether there is a text for every file of the program.
+fn covers(w: &World, s: &Sources) -> bool { s.known && s.starts.len() == len(&w.p,get(&w.p,w.p.root,PROGRAM_FILES))+1 }
+
 fn read_file(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
     let data = match std::file_snapshot::read(&path,268435456) {
         Ok(found) => found,
@@ -126,7 +146,7 @@ pub fn location(w: &World, s: &Sources, span: u64, out: &mut Vec<u8>) uses alloc
     let lo = get(&w.p,span,SPAN_LO);
     let label = program_text(&w,item(&w.p,get(&w.p,w.p.root,PROGRAM_FILES),file));
     cat(&mut out,&label);
-    if !s.known { cat(&mut out,b"@"); cat_number(&mut out,lo); return; }
+    if !covers(&w,&s) { cat(&mut out,b"@"); cat_number(&mut out,lo); return; }
     let mut line = 1u64;
     let mut col = 1u64;
     let end = s.starts[file+1];
@@ -159,6 +179,25 @@ pub fn seal(defs: &[u8]) -> Option<Seal> uses alloc {
     cat(&mut out.definitions,&d);
     ob_goals::prelude_digest(&mut out.prelude);
     Some(out)
+}
+
+// The reports take the closed tests of makoto-linear/5 as two last arguments:
+// the digest of the program with its `sha256:` prefix, empty when the root
+// manifest does not ask for them, and the rows of ob_closed. These are the
+// arguments of np_base::closed_bindings.
+fn is_closed(core: &[u8], closed: &[u64], k: usize) -> bool { core.len() > 0 && ob_closed::ROW*k < closed.len() && closed[ob_closed::ROW*k] != 0 }
+
+// The statement of a closed test over the ordinary statement `text`.
+fn closed_statement(core: &[u8], id: &[u8], text: &[u8]) -> Vec<u8> uses alloc {
+    let mut both: Vec<u8> = vec_new();
+    ob_closed::statement(&mut both,&core,&id,&text);
+    both
+}
+fn put_closed_digest(c: &Seal, both: &[u8], out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let digest = ob_closed::statement_digest(&c.prelude,&c.definitions,&both)?;
+    cat(&mut out,b"sha256:");
+    cat(&mut out,&digest);
+    Some(())
 }
 
 fn put_goal_digest(w: &World, c: &Seal, text: &[u8], out: &mut Vec<u8>) -> Option<()> uses alloc {
@@ -249,7 +288,7 @@ fn scope(w: &mut World, o: &Obligations, k: usize) -> Scope uses alloc {
     out
 }
 
-pub fn explain(w: &mut World, o: &Obligations, l: &Ledger, c: &Seal, s: &Sources, k: usize) -> Option<Vec<u8>> uses alloc {
+pub fn explain(w: &mut World, o: &Obligations, l: &Ledger, c: &Seal, s: &Sources, k: usize, core: &[u8], closed: &[u64]) -> Option<Vec<u8>> uses alloc {
     let at = OB*k;
     let text = ob_goals::goal_statement(&mut w,&o,k)?;
     let v = scope(&mut w,&o,k);
@@ -299,11 +338,22 @@ pub fn explain(w: &mut World, o: &Obligations, l: &Ledger, c: &Seal, s: &Sources
         cat(&mut out,&origin);
         cat(&mut out,b"\n");
     }
-    cat(&mut out,b"  generated goal MakotoPkg.Goals.G");
+    let plain = !is_closed(&core,&closed,k);
+    if !plain {
+        cat(&mut out,b"  closed-test goal under Ukehi rules ");
+        cat_number(&mut out,ob_closed::RULES);
+        cat(&mut out,b" (digest ");
+        let both = closed_statement(&core,&id,&text);
+        put_closed_digest(&c,&both,&mut out)?;
+        cat(&mut out,b")\n    Prove the modular statement below or reduce the complete test to a normal return\n");
+        cat(&mut out,b"    with this assertion true at every visit, including any repeated loop visits.\n");
+    }
+    if plain { cat(&mut out,b"  generated goal MakotoPkg.Goals.G"); } else { cat(&mut out,b"  modular goal MakotoPkg.Goals.G"); }
     cat_number(&mut out,(k+1) as u64);
     cat(&mut out,b" (digest ");
     put_goal_digest(&w,&c,&text,&mut out)?;
-    cat(&mut out,b"):\n    def G");
+    if plain { cat(&mut out,b"):\n"); } else { cat(&mut out,b")\n"); }
+    cat(&mut out,b"    def G");
     cat_number(&mut out,(k+1) as u64);
     cat(&mut out,b" : Prop :=\n      ");
     let mut from = 0usize;
@@ -433,7 +483,7 @@ fn boundary(text: &[u8], at: usize) -> bool { at >= text.len() || text[at] < 128
 
 // The source of an item with the span of the claim between marks.
 fn marked(w: &World, s: &Sources, whole: u64, mark: u64, out: &mut Vec<u8>) uses alloc {
-    if !s.known || !placed(&w,whole) { cat(&mut out,b"null"); return; }
+    if !covers(&w,&s) || !placed(&w,whole) { cat(&mut out,b"null"); return; }
     let file = get(&w.p,whole,SPAN_FILE) as usize;
     let lo = get(&w.p,whole,SPAN_LO) as usize;
     let hi = get(&w.p,whole,SPAN_HI) as usize;
@@ -459,7 +509,7 @@ fn marked(w: &World, s: &Sources, whole: u64, mark: u64, out: &mut Vec<u8>) uses
 
 // The request for a proof of one obligation. `residue` and `history` are
 // JSON values of the caller, `null` and `[]` when there are none.
-pub fn request(w: &mut World, o: &Obligations, l: &Ledger, c: &Seal, s: &Sources, defs: &[u8], k: usize, residue: &[u8], history: &[u8]) -> Option<Vec<u8>> uses alloc {
+pub fn request(w: &mut World, o: &Obligations, l: &Ledger, c: &Seal, s: &Sources, defs: &[u8], k: usize, residue: &[u8], history: &[u8], core: &[u8], closed: &[u64]) -> Option<Vec<u8>> uses alloc {
     let at = OB*k;
     let text = ob_goals::goal_statement(&mut w,&o,k)?;
     let v = scope(&mut w,&o,k);
@@ -473,10 +523,26 @@ pub fn request(w: &mut World, o: &Obligations, l: &Ledger, c: &Seal, s: &Sources
     let mut out: Vec<u8> = vec_new();
     cat(&mut out,b"{\"goal\":{\"hypotheses\":[");
     put_facts(&w,&v,&mut out);
-    cat(&mut out,b"],\"lean_name\":\"MakotoPkg.Goals.G");
-    cat_number(&mut out,(k+1) as u64);
-    cat(&mut out,b"\",\"statement\":");
-    quoted(&mut out,&text);
+    let plain = !is_closed(&core,&closed,k);
+    let mut both: Vec<u8> = vec_new();
+    if plain {
+        cat(&mut out,b"],\"lean_name\":\"MakotoPkg.Goals.G");
+        cat_number(&mut out,(k+1) as u64);
+        cat(&mut out,b"\",\"statement\":");
+        quoted(&mut out,&text);
+    } else {
+        ob_closed::statement(&mut both,&core,&id,&text);
+        cat(&mut out,b"],\"lean_name\":null,\"modular\":{\"goal_digest\":\"");
+        put_goal_digest(&w,&c,&text,&mut out)?;
+        cat(&mut out,b"\",\"lean_name\":\"MakotoPkg.Goals.G");
+        cat_number(&mut out,(k+1) as u64);
+        cat(&mut out,b"\",\"statement\":");
+        quoted(&mut out,&text);
+        cat(&mut out,b",\"ukehi_rules\":");
+        cat_number(&mut out,w.rules);
+        cat(&mut out,b"},\"statement\":");
+        quoted(&mut out,&both);
+    }
     cat(&mut out,b",\"variables\":[");
     put_variables(&w,&v,&mut out)?;
     cat(&mut out,b"]},\"history\":");
@@ -490,7 +556,7 @@ pub fn request(w: &mut World, o: &Obligations, l: &Ledger, c: &Seal, s: &Sources
     cat(&mut out,b",\"family\":\"");
     family(class,&mut out);
     cat(&mut out,b"\",\"goal_digest\":\"");
-    put_goal_digest(&w,&c,&text,&mut out)?;
+    if plain { put_goal_digest(&w,&c,&text,&mut out)?; } else { put_closed_digest(&c,&both,&mut out)?; }
     cat(&mut out,b"\",\"id\":");
     quoted(&mut out,&id);
     cat(&mut out,b",\"item\":");
@@ -502,7 +568,7 @@ pub fn request(w: &mut World, o: &Obligations, l: &Ledger, c: &Seal, s: &Sources
     cat(&mut out,b"},\"protocol\":\"makoto.ai_request.v0\",\"residue\":");
     cat(&mut out,&residue);
     cat(&mut out,b",\"rules\":{\"assume_or_axiom_allowed\":false,\"ukehi_rules\":");
-    cat_number(&mut out,w.rules);
+    cat_number(&mut out,if plain { w.rules } else { ob_closed::RULES });
     cat(&mut out,b"},\"source\":{\"item\":");
     quoted(&mut out,&own);
     cat(&mut out,b",\"location\":");
@@ -708,7 +774,7 @@ fn put_words(text: &[u8], out: &mut Vec<u8>) uses alloc {
     cat(&mut out,b"]");
 }
 
-pub fn proof_report(w: &mut World, o: &Obligations, l: &Ledger, c: &Seal, s: &Sources, verdicts: &[u8]) -> Option<Vec<u8>> uses alloc {
+pub fn proof_report(w: &mut World, o: &Obligations, l: &Ledger, c: &Seal, s: &Sources, verdicts: &[u8], core: &[u8], closed: &[u64]) -> Option<Vec<u8>> uses alloc {
     let mut rows: Vec<u8> = vec_new();
     let mut units: Vec<u8> = vec_new();
     let mut totals = [0u64;4];
@@ -749,13 +815,16 @@ pub fn proof_report(w: &mut World, o: &Obligations, l: &Ledger, c: &Seal, s: &So
         cat(&mut rows,b",\"family\":\"");
         family(o.list[at+OB_CLASS],&mut rows);
         cat(&mut rows,b"\",\"goal\":\"");
-        put_goal_digest(&w,&c,&text,&mut rows)?;
+        let plain = !is_closed(&core,&closed,k);
+        if plain { put_goal_digest(&w,&c,&text,&mut rows)?; }
+        else { let both = closed_statement(&core,&id,&text); put_closed_digest(&c,&both,&mut rows)?; }
         cat(&mut rows,b"\",\"id\":");
         quoted(&mut rows,&id);
         cat(&mut rows,b",\"kind\":\"");
         class_name(o.list[at+OB_CLASS],&mut rows);
         cat(&mut rows,b"\",\"location\":");
         location_json(&w,&s,o.list[at+OB_SPAN],&mut rows);
+        if !plain { cat(&mut rows,b",\"modular_goal_digest\":\""); put_goal_digest(&w,&c,&text,&mut rows)?; cat(&mut rows,b"\""); }
         cat(&mut rows,b",\"reason\":");
         if status != OPENED { cat(&mut rows,b"null"); }
         else if r.end == 0 { cat(&mut rows,b"\"no_evidence\""); }
@@ -771,6 +840,7 @@ pub fn proof_report(w: &mut World, o: &Obligations, l: &Ledger, c: &Seal, s: &So
         else { cat(&mut rows,b"refuted"); }
         cat(&mut rows,b"\",\"title\":");
         quoted(&mut rows,&what);
+        if core.len() > 0 { cat(&mut rows,b",\"ukehi_rules\":"); cat_number(&mut rows,if plain { w.rules } else { ob_closed::RULES }); }
         cat(&mut rows,b"}");
     }
     if count > 0 {
@@ -800,7 +870,7 @@ pub fn proof_report(w: &mut World, o: &Obligations, l: &Ledger, c: &Seal, s: &So
     cat(&mut out,b"\",\"name\":\"ukehi\",\"prelude\":\"sha256:");
     cat(&mut out,&c.prelude);
     cat(&mut out,b"\",\"role\":\"generated goals\",\"rules\":");
-    cat_number(&mut out,w.rules);
+    cat_number(&mut out,if core.len() > 0 { ob_closed::RULES } else { w.rules });
     cat(&mut out,b"}],\"obligations\":[");
     cat(&mut out,&rows);
     cat(&mut out,b"],\"provisional\":true,\"schema\":\"makoto.proof_report.v0\",\"subject\":{\"kind\":\"makoto_package\",\"name\":");
@@ -812,4 +882,21 @@ pub fn proof_report(w: &mut World, o: &Obligations, l: &Ledger, c: &Seal, s: &So
     cat(&mut out,&units);
     cat(&mut out,b"]}");
     Some(out)
+}
+
+#[test]
+fn sources_test() uses alloc {
+    let good = [0usize, 2, 2, 5];
+    let s = sources_from(b"ab\ncd",&good);
+    assert s.known && s.text.len() == 5 && s.starts.len() == 4 && s.starts[3] == 5;
+    let none: Vec<usize> = vec_new();
+    let empty = sources_from(b"ab",&none);
+    assert !empty.known;
+    let short = [0usize, 2];
+    let a = sources_from(b"abc",&short);
+    let late = [1usize, 3];
+    let b = sources_from(b"abc",&late);
+    let back = [0usize, 2, 1, 3];
+    let c = sources_from(b"abc",&back);
+    assert !a.known && !b.known && !c.known;
 }

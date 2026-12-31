@@ -1,0 +1,89 @@
+// Compute each Gray code bit from adjacent binary digits independently
+// of the fixture teacher's shift and xor expression.
+use program::Step;
+
+fn gray(x: u64) -> u64 {
+    let mut value = 0u64;
+    let mut digits = x;
+    let mut weight = 1u64;
+    for i in 0usize..8 {
+        if digits%2 != (digits/2)%2 { value += weight; }
+        digits /= 2;
+        weight *= 2;
+    }
+    value
+}
+
+fn target(a: u64, b: u64) -> u64 { (gray(a)+gray(b))%256 }
+
+// A second fit sees only the labels offered through the public interface.
+// Boundary mode must not silently escalate to the full Cartesian product.
+fn external(widths: &[usize], rows: &[u64], labels: &[u64], table: &[usize],
+            code: &mut Vec<Step>) uses alloc {
+    let mut s = checked::start(&widths,&rows,&labels,8,2,65536,&table,
+                               checked::BOUNDARY,&widths[0..0]);
+    let mut row = [0u64;2];
+    let mut calls = 0usize;
+    while true {
+        let status = checked::next(&mut s,&mut row);
+        if labels.len() > 256 {
+            assert status == bank::INVALID && calls == 0 && !checked::publish(&s,&mut code);
+            return;
+        }
+        if status == bank::FOUND { break; }
+        assert status == bank::OPEN && calls < 4096+1037;
+        calls += 1;
+        assert checked::answer(&mut s,target(row[0],row[1]));
+    }
+    assert s.stats.queries == calls && s.coverage.queries > 0 && s.coverage.queries <= 4096;
+    assert !s.coverage.exhaustive && s.coverage.grid_side == 0 && s.coverage.found == 0;
+    assert s.stats.size_work > 0 && s.stats.size_work < s.stats.work && s.stats.work <= 65536;
+    assert checked::publish(&s,&mut code);
+}
+
+#[test]
+fn adaptive_joins_two_composite_operands_under_one_budget() uses alloc {
+    let initial = [21u64,34, 231,89, 0,255, 255,0, 255,255, 89,89, 157,0, 0,0];
+    let widths = [8usize,8];
+    let mut rows = [0u64;514];
+    let mut labels = [0u64;257];
+    for i in 0usize..initial.len() { rows[i] = initial[i]; }
+    // The first 64 generated rows complete the original 72 examples.
+    // Continue the same byte sequence to test both sides of the limit.
+    for i in 0usize..249 {
+        rows[16+2*i] = ((i*3)%256) as u64;
+        rows[17+2*i] = ((i*101+11)%256) as u64;
+    }
+    for i in 0usize..257 { labels[i] = target(rows[2*i],rows[2*i+1]); }
+
+    let mut table = [0usize;600];
+    corpus::train(&mut table);
+    let counts = [72usize,256,257];
+    for k in 0usize..counts.len() {
+        let n = counts[k];
+        let mut stats = search::zero();
+        let mut trace: Vec<u64> = vec_new();
+        let mut code: Vec<Step> = vec_new();
+        let mut answer: Vec<Step> = vec_new();
+        external(&widths,&rows[0..2*n],&labels[0..n],&table,&mut answer);
+        let status = interventions::learn(20,&rows[0..2*n],&labels[0..n],&widths,8,2,65536,
+                                           &table,&mut stats,&mut trace,&mut code);
+        if n == 257 {
+            assert status == bank::INVALID && stats.queries == 0 && trace.len() == 0;
+            assert stats.work == 0 && stats.size_work == 0 && code.len() == 0;
+        } else {
+            assert status == bank::FOUND && stats.queries > 0 && trace.len() == 2*stats.queries;
+            assert stats.size_work > 0 && stats.size_work < stats.work && stats.work <= 65536;
+            let mut row = [0u64;2];
+            for a in 0usize..256 {
+                row[0] = a as u64;
+                for b in 0usize..256 {
+                    row[1] = b as u64;
+                    let expected = target(row[0],row[1]) as u128;
+                    assert program::predict(&code,&row) == expected;
+                    assert program::predict(&answer,&row) == expected;
+                }
+            }
+        }
+    }
+}

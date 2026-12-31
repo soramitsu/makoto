@@ -1,0 +1,84 @@
+; Reserve a count of machine words from the empty vector. max denotes
+; SIZE_MAX / sizeof(m_usize), in words. The old length and capacity are
+; zero. A successful allocation supplies arbitrary uninitialized cells.
+; ByteStream here is simply the type of functions from BiI to BiI.
+(def IaReserve (-> BiI BiI BiI Prop)
+  (fn n BiI max BiI cap BiI
+    (And (BiLe n max)
+      (Or (And (BiLe n BiZ) (BiEq BiZ cap))
+          (And (BiLt BiZ n) (HvPick n BiZ max (fn size BiI (BiEq size cap))))))))
+(thm IaReady
+  (Pi n BiI max BiI cap BiI (-> (BiNat n) (IaReserve n max cap) (HvValid n cap max)))
+  (fn n BiI max BiI cap BiI nat (BiNat n) call (IaReserve n max cap)
+    (let reuse (And (BiLe n BiZ) (BiEq BiZ cap))
+    (let grow (And (BiLt BiZ n) (HvPick n BiZ max (fn size BiI (BiEq size cap))))
+    (let goal (HvValid n cap max)
+      (call goal (fn fits (BiLe n max) cases (Or reuse grow)
+        (cases goal
+          (fn old reuse (old goal (fn le (BiLe n BiZ) eq (BiEq BiZ cap)
+            (eq (fn c BiI (HvValid n c max))
+              (pair (BiLe n BiZ) (BiLe BiZ max) le
+                (BiTrans BiZ n max nat fits))))))
+          (fn new grow (new goal (fn positive (BiLt BiZ n) pick (HvPick n BiZ max (fn size BiI (BiEq size cap)))
+            (HvChoice n BiZ max (fn size BiI (BiEq size cap)) fits pick goal
+              (fn a BiI valid (HvValid n a max) eq (BiEq a cap)
+                (eq (fn c BiI (HvValid n c max)) valid))))))))))))))
+; Under the emitted strict guard the post-increment uses a live index
+; and the length after the write still fits in the allocation.
+(thm IaSafe
+  (Pi n BiI cap BiI (-> (IaRoom n cap) (And (BiLt (IaAt n) cap) (BiLe (BiS n) cap))))
+  (fn n BiI cap BiI room (IaRoom n cap)
+    (pair (BiLt (IaAt n) cap) (BiLe (BiS n) cap) room room)))
+(def IaZeros (-> ByteStream BiI Prop)
+  (fn B ByteStream n BiI (Pi i BiI (-> (BiLt i n) (BiEq BiZ (B i))))))
+(thm IaWrite
+  (-> BiInj (Pi B ByteStream n BiI C ByteStream
+    (-> (IaZeros B n) (EcStore B (IaAt n) BiZ C) (IaZeros C (BiS n)))))
+  (fn inj BiInj B ByteStream n BiI C ByteStream pre (IaZeros B n)
+      put (EcStore B (IaAt n) BiZ C) i BiI lt (BiLt i (BiS n))
+    (put (BiEq BiZ (C i)) (fn cell (BiEq BiZ (C n))
+        keep (Pi j BiI (-> (BiLt j n) (BiEq (B j) (C j))))
+      (RwSplit i n (BiDown inj i n lt) (BiEq BiZ (C i))
+        (fn eq (BiEq i n) (BiSym i n eq (fn j BiI (BiEq BiZ (C j))) cell))
+        (fn old (BiLt i n) (keep i old (BiEq BiZ) (pre i old))))))))
+(type IaState (-> BiI BiI ByteStream Prop))
+(def IaFill (-> BiI BiI BiI BiI BiI ByteStream Prop)
+  (fn start BiI value BiI limit BiI cap BiI n BiI B ByteStream
+    (Pi g Prop P IaState
+      (-> (Pi A ByteStream (P start BiZ A))
+          (Pi i BiI k BiI A ByteStream C ByteStream
+            (-> (P i k A) (BiLt i limit) (IaRoom k cap) (EcStore A (IaAt k) value C)
+                (P (BiS i) (BiS k) C)))
+          (Pi i BiI (-> (P i n B) (Not (BiLt i limit)) g)) g))))
+(def IaDone (-> BiI BiI BiI BiI ByteStream Prop)
+  (fn limit BiI max BiI cap BiI n BiI B ByteStream
+    (And (BiEq n limit) (And (HvValid n cap max) (IaZeros B n)))))
+(thm IaFilled
+  (-> BiInj BiSep (Pi limit BiI max BiI cap BiI n BiI B ByteStream
+    (-> (BiNat limit) (IaReserve limit max cap) (IaFill BiZ BiZ limit cap n B)
+        (IaDone limit max cap n B))))
+  (fn inj BiInj sep BiSep limit BiI max BiI cap BiI n BiI B ByteStream
+      nat (BiNat limit) reserve (IaReserve limit max cap) fill (IaFill BiZ BiZ limit cap n B)
+    (let P (fn i BiI k BiI A ByteStream (And (BiEq k i) (And (BiLe i limit) (IaZeros A k))))
+    (let goal (IaDone limit max cap n B)
+      (fill goal P
+        (fn A ByteStream
+          (pair (BiEq BiZ BiZ) (And (BiLe BiZ limit) (IaZeros A BiZ)) (BiRefl BiZ)
+            (pair (BiLe BiZ limit) (IaZeros A BiZ) nat
+              (fn j BiI bad (BiLt j BiZ) (sep j (BiZeroOnly sep (BiS j) bad) (BiEq BiZ (A j)))))))
+        (fn i BiI k BiI A ByteStream C ByteStream pre (P i k A) more (BiLt i limit)
+            room (IaRoom k cap) store (EcStore A (IaAt k) BiZ C)
+          (pre (P (BiS i) (BiS k) C)
+            (fn same (BiEq k i) data (And (BiLe i limit) (IaZeros A k))
+              (pair (BiEq (BiS k) (BiS i)) (And (BiLe (BiS i) limit) (IaZeros C (BiS k)))
+                (BiSuccEq k i same)
+                (pair (BiLe (BiS i) limit) (IaZeros C (BiS k)) more
+                  (IaWrite inj A k C (right (BiLe i limit) (IaZeros A k) data) store))))))
+        (fn i BiI pre (P i n B) out (Not (BiLt i limit))
+          (pre goal (fn same (BiEq n i) rest (And (BiLe i limit) (IaZeros B n))
+            (rest goal (fn le (BiLe i limit) clear (IaZeros B n)
+              (let eq (DgBound i limit le out (BiEq n) same)
+                (pair (BiEq n limit) (And (HvValid n cap max) (IaZeros B n)) eq
+                  (pair (HvValid n cap max) (IaZeros B n)
+                    (BiSym n limit eq (fn j BiI (HvValid j cap max)) (IaReady limit max cap nat reserve))
+                    clear)))))))))))))

@@ -1,0 +1,297 @@
+// The Lean script for each obligation: the one that is committed under
+// proofs/, or the script of the hint that the obligation has.
+//
+// The list of the scripts is a file with a line for each, `own PATH` or
+// `linked PATH`, in the order of the paths. A linked script belongs to a
+// library, and a package never writes to it.
+//
+// Interface
+//   plans(w, o, digests, list, roots, orphans, out)
+//                          every obligation in order. Mistakes in a script
+//                          go to `out`. With `orphans` an entry without an
+//                          obligation is passed over, as in a build, where a
+//                          script of an earlier revision is only a hint
+//   committed(p)           how many obligations have a script of their own
+//   origin(p, i)           where the script of an obligation comes from
+//   recorded(p, i)         the goal that a stale script was written for
+//   fallback(w, o, i, p)   replace a stale script by that of the hint.
+//                          Whether there was another one
+//   refresh(r, p, o, w, kinds, digests, root)
+//                          write the current goal into the header of every
+//                          stale script that was accepted again
+use cert_text::List;
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use cmd_report::Reporter;
+use diag::Diagnostics;
+use image::get;
+use image::item;
+use image::len;
+use ob_items::OB;
+use ob_items::OB_HINT;
+use ob_items::OB_ID;
+use ob_items::Obligations;
+use ob_scripts::Store;
+use ob_world::World;
+use ob_world::name_text;
+use std::byte_index::compare;
+
+// A digest with its prefix `sha256:`.
+const DIGEST: usize = 71;
+const LIMIT: usize = 268435456;
+// How an obligation without a script of its own is searched.
+pub const SEARCH: [u8; 22] = b"portfolio/ukehi_auto/1";
+
+pub struct Plans {
+    pub store: Store,
+    // For each file of the store 1 if the package owns it.
+    own: Vec<usize>,
+    // For each obligation its entry in the store plus 1, or 0.
+    entries: Vec<usize>,
+    // 1 where the script was written for another goal.
+    pub stale: Vec<usize>,
+    pub scripts: List,
+    // What the lock records for each obligation.
+    pub methods: List,
+}
+
+fn is(a: &[u8], b: &[u8]) -> bool { compare(&a,&b) == 0 }
+
+pub fn none() -> Plans uses alloc {
+    let store = ob_scripts::new_store();
+    Plans { store: store, own: vec_new(), entries: vec_new(), stale: vec_new(), scripts: cert_text::list(), methods: cert_text::list() }
+}
+
+// The specification functions of a hint, as Lean names. One that has no
+// Lean name is left out.
+fn unfolded(w: &World, list: u64) -> Vec<u8> uses alloc {
+    let mut out = copy(b"ukehi_unfold [");
+    let fns = get(&w.p,w.p.root,core_ids::PROGRAM_SPEC_FNS);
+    let mut any = false;
+    for k in 0usize..len(&w.p,list) {
+        let at = item(&w.p,list,k) as usize;
+        if at >= len(&w.p,fns) { continue; }
+        let q = get(&w.p,item(&w.p,fns,at),core_ids::SPECFN_NAME);
+        let module = ob_world::program_text(&w,get(&w.p,q,core_ids::QNAME_MODULE));
+        let own = ob_world::program_text(&w,get(&w.p,q,core_ids::QNAME_NAME));
+        if !ob_names::is_ident(&module) || !ob_names::is_spec_name(&own) { continue; }
+        let spelled = ob_term::spec_spelling(&own);
+        let name = fill(b"MakotoPkg.m_{}.sf_{}",&module,&spelled,b"");
+        if any { put(&mut out,b", "); }
+        put(&mut out,&name);
+        any = true;
+    }
+    put(&mut out,b"]");
+    out
+}
+
+pub fn of_hint(w: &World, o: &Obligations, i: usize) -> Vec<u8> uses alloc {
+    let hint = o.list[OB*i+OB_HINT];
+    if hint == 0 { return copy(b"ukehi_auto"); }
+    let k = image::tag(&w.p,hint-1);
+    if k == core_ids::HINT_ARITH { return copy(b"ukehi_arith"); }
+    if k == core_ids::HINT_BITS { return copy(b"ukehi_bits"); }
+    if k == core_ids::HINT_COMPUTE { return copy(b"ukehi_compute"); }
+    if k == core_ids::HINT_UNFOLD { return unfolded(&w,image::payload(&w.p,hint-1)); }
+    copy(b"ukehi_auto")
+}
+
+// The mistakes of the store, which are `CODE PATH:LINE: MESSAGE` lines.
+fn mistakes(s: &Store, orphans: bool, out: &mut Diagnostics) uses alloc {
+    let mut from = 0usize;
+    for i in 0usize..s.errors.len() {
+        if s.errors[i] != 10 { continue; }
+        let orphan = is(&s.errors[from..from+5],b"U0104");
+        if !orphan || !orphans { diag::error(&mut out,&s.errors[from..from+5],diag::generated(),&s.errors[from+6..i]); }
+        from = i+1;
+    }
+}
+
+fn read(roots: &List, path: &[u8], text: &mut Vec<u8>) -> bool uses alloc,fs {
+    for k in 0usize..cert_text::entries(&roots) {
+        let root = cert_text::entry(&roots,k);
+        let place = src_object::below(&root,&path);
+        if contents(&place,&mut text) { return true; }
+    }
+    false
+}
+
+fn contents(path: &[u8], text: &mut Vec<u8>) -> bool uses alloc,fs {
+    let data = match std::file_snapshot::read(&path,LIMIT) { Ok(all) => all, Err(_) => { return false; }, };
+    put(&mut text,&data);
+    true
+}
+
+// Read the scripts that the list names. False when one is not there.
+fn collected(p: &mut Plans, list: &[u8], roots: &List, out: &mut Diagnostics) -> bool uses alloc,fs {
+    let mut from = 0usize;
+    for i in 0usize..list.len() {
+        if list[i] != 10 { continue; }
+        let start = from;
+        from = i+1;
+        let mine = i > start+4 && is(&list[start..start+4],b"own ");
+        let linked = i > start+7 && is(&list[start..start+7],b"linked ");
+        if !mine && !linked { return false; }
+        let mut cut = start+4;
+        if linked { cut = start+7; }
+        let path = copy(&list[cut..i]);
+        let mut text: Vec<u8> = vec_new();
+        if !read(&roots,&path,&mut text) {
+            let words = fill(b"the script {} is not among the checked sources",&path,b"",b"");
+            diag::error(&mut out,b"K0104",diag::generated(),&words);
+            return false;
+        }
+        let before = p.store.files.len();
+        let _good = ob_scripts::parse_file(&mut p.store,&path,&text);
+        // A file with a wrong name has no row.
+        if p.store.files.len() > before { cert_text::cell(&mut p.own,if mine { 1usize } else { 0usize }); }
+    }
+    from == list.len()
+}
+
+// The lines `ID DIGITS` that ob_scripts reads.
+fn goal_lines(w: &World, o: &Obligations, digests: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..o.list.len()/OB {
+        let id = name_text(&w,o.list[OB*i+OB_ID]);
+        put(&mut out,&id);
+        cert_text::byte(&mut out,32);
+        put(&mut out,&digests[DIGEST*i+7..DIGEST*(i+1)]);
+        cert_text::byte(&mut out,10);
+    }
+    out
+}
+
+fn script_of(p: &Plans, e: usize) -> Vec<u8> uses alloc {
+    let at = ob_scripts::ENTRY*e+ob_scripts::E_SCRIPT;
+    copy(&p.store.text[p.store.entries[at]..p.store.entries[at+1]])
+}
+
+fn planned(p: &mut Plans, w: &World, o: &Obligations, g: &ob_scripts::Goals) uses alloc {
+    let all = p.store.entries.len()/ob_scripts::ENTRY;
+    for i in 0usize..o.list.len()/OB {
+        let id = name_text(&w,o.list[OB*i+OB_ID]);
+        let e = ob_scripts::lookup(&p.store,&id);
+        if e >= all {
+            let script = of_hint(&w,&o,i);
+            cert_text::push(&mut p.scripts,&script);
+            cert_text::push(&mut p.methods,&SEARCH);
+            cert_text::cell(&mut p.entries,0);
+            cert_text::cell(&mut p.stale,0);
+            continue;
+        }
+        let script = script_of(&p,e);
+        let method = cert_digest::of(b"script",&script);
+        let stale = ob_scripts::state(&p.store,&g,e) == ob_scripts::STALE;
+        cert_text::push(&mut p.scripts,&script);
+        cert_text::push(&mut p.methods,&method);
+        cert_text::cell(&mut p.entries,e+1);
+        cert_text::cell(&mut p.stale,if stale { 1usize } else { 0usize });
+    }
+}
+
+// Whether there is a mistake that counts.
+fn wrong(s: &Store, orphans: bool) -> bool uses alloc {
+    let mut out = diag::diagnostics();
+    mistakes(&s,orphans,&mut out);
+    diag::count(&out) > 0
+}
+
+pub fn plans(w: &World, o: &Obligations, digests: &[u8], list: &[u8], roots: &List, orphans: bool, out: &mut Diagnostics) -> Option<Plans> uses alloc,fs {
+    let mut p = none();
+    if !collected(&mut p,&list,&roots,&mut out) {
+        if diag::count(&out) == 0 { diag::error(&mut out,b"K0104",diag::generated(),b"the list of the scripts cannot be read"); }
+        return None;
+    }
+    if wrong(&p.store,false) { mistakes(&p.store,false,&mut out); return None; }
+    let lines = goal_lines(&w,&o,&digests);
+    let g = match ob_scripts::goals(&lines) { Some(made) => made, None => { diag::error(&mut out,b"K0104",diag::generated(),b"the goals of the scripts cannot be read"); return None; }, };
+    let _good = ob_scripts::check(&mut p.store,&g);
+    if wrong(&p.store,orphans) { mistakes(&p.store,orphans,&mut out); return None; }
+    planned(&mut p,&w,&o,&g);
+    Some(p)
+}
+
+pub fn committed(p: &Plans) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..p.entries.len() { if p.entries[i] > 0 { n += 1; } }
+    n
+}
+pub fn is_committed(p: &Plans, i: usize) -> bool { p.entries[i] > 0 }
+
+fn path_of(p: &Plans, f: usize) -> Vec<u8> uses alloc {
+    let at = ob_scripts::FILE*f;
+    copy(&p.store.text[p.store.files[at]..p.store.files[at+1]])
+}
+
+// Where the script of an obligation comes from, for `kamotsu explain`.
+pub fn origin(p: &Plans, i: usize) -> Vec<u8> uses alloc {
+    if p.entries[i] > 0 {
+        let path = path_of(&p,p.store.entries[ob_scripts::ENTRY*(p.entries[i]-1)]);
+        if p.stale[i] > 0 { return fill(b"script in {} (stale)",&path,b"",b""); }
+        return fill(b"script in {}",&path,b"",b"");
+    }
+    let script = cert_text::entry(&p.scripts,i);
+    fill(b"no committed script; attempted with `{}` (portfolio ukehi_auto/1)",&script,b"",b"")
+}
+
+pub fn recorded(p: &Plans, i: usize) -> Vec<u8> uses alloc {
+    if p.entries[i] == 0 { return vec_new(); }
+    let at = p.store.entries[ob_scripts::ENTRY*(p.entries[i]-1)+ob_scripts::E_DIGEST];
+    fill(b"sha256:{}",&p.store.text[at..at+64],b"",b"")
+}
+
+pub fn fallback(w: &World, o: &Obligations, i: usize, p: &Plans, out: &mut Vec<u8>) -> bool uses alloc {
+    if p.stale[i] == 0 { return false; }
+    let other = of_hint(&w,&o,i);
+    if cert_text::compare_entry(&p.scripts,i,&other) == 0 { return false; }
+    put(&mut out,&other);
+    true
+}
+
+// The text of a file with the current goals of these obligations.
+fn renewed(p: &Plans, w: &World, o: &Obligations, picked: &[usize], digests: &[u8], text: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = copy(&text);
+    for k in 0usize..picked.len() {
+        let i = picked[k];
+        let id = name_text(&w,o.list[OB*i+OB_ID]);
+        let next = rewritten(&out,&id,&digests[DIGEST*i+7..DIGEST*(i+1)]);
+        cert_text::reset(&mut out,&next);
+    }
+    out
+}
+
+fn rewritten(text: &[u8], id: &[u8], digest: &[u8]) -> Vec<u8> uses alloc {
+    let made = match ob_scripts::rewrite_digest(&text,&id,&digest) { Some(all) => all, None => { return copy(&text); }, };
+    made
+}
+
+pub fn refresh(r: &mut Reporter, p: &Plans, o: &Obligations, w: &World, kinds: &[usize], digests: &[u8], roots: &List, root: &[u8]) uses alloc,env,fs,io {
+    for f in 0usize..p.store.files.len()/ob_scripts::FILE {
+        let mut picked: Vec<usize> = vec_new();
+        for i in 0usize..p.entries.len() {
+            if p.stale[i] == 0 || kinds[i] != pv_lean::ACCEPTED { continue; }
+            if p.store.entries[ob_scripts::ENTRY*(p.entries[i]-1)] == f { cert_text::cell(&mut picked,i); }
+        }
+        if picked.len() == 0 { continue; }
+        let path = path_of(&p,f);
+        if p.own[f] == 0 {
+            let words = fill(b"accepted stale script {}; run prove in its owning library to refresh the header",&path,b"",b"");
+            cmd_report::status(&r,b"Kamotsu",&words);
+            continue;
+        }
+        let mut text: Vec<u8> = vec_new();
+        if !read(&roots,&path,&mut text) { continue; }
+        let whole = renewed(&p,&w,&o,&picked,&digests,&text);
+        let rc = host::publish_below(&root,&path,&whole);
+        if rc < 0 {
+            let why = host::message(rc);
+            let words = fill(b"cannot rewrite {}: {}",&path,&why,b"");
+            cmd_report::refuse(&mut r,b"K0002",&words);
+            continue;
+        }
+        let words = fill(b"updated the recorded goal digests in {}",&path,b"",b"");
+        cmd_report::status(&r,b"Kamotsu",&words);
+    }
+}

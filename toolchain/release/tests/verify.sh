@@ -7,7 +7,8 @@
 # --message-format json for the same cases, after the name of the case.
 # goals.json, outcomes.json and toolchain.json hold what its front end, its
 # goal generator and its proof checker had determined, and native.json the
-# record of its backend.
+# record of its backend. For a directory in place of a file the answers are
+# those of the current crates/kamotsu/src/verify.rs, "expected a regular file".
 set -eu
 program=$(CDPATH='' cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
@@ -19,7 +20,7 @@ b=1398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca
 printf "[specification]\nreview_attestations = 2\nreviewers = ['ed25519:%s','ed25519:%s']\n" $a $b > two.toml
 printf '[policy]\nallow_partial = true\n[specification]\nreview_attestations = 0\n' > partial.toml
 printf '[specification]\nreview_attestations = 0\nnegative_examples = 2\n' > examples.toml
-printf '[policy]\nminimum_stage = "S1"\nverified_codegen = true\n' > stage.toml
+{ printf '[policy]\nminimum_stage = "S1"\n'; cat two.toml; } > stage.toml
 printf '# note\n[policy]\nminimum_stage = "invalid"\nunknown = 1\n' > bad.toml
 printf '[policy]\nkernels = []\n' > latin.toml
 printf '# \351\n' >> latin.toml
@@ -33,7 +34,7 @@ run() {
     # Two words or none.
     # shellcheck disable=SC2086
     "$program" --json verify "$name.ofuda" "$name" "$here/$name/package.json" "$here/$name/core.json" "$here/$name/goals.json" \
-        "$here/$name/toolchain.json" "$here/$name/outcomes.json" $built "$@"
+        "$here/$name/toolchain.json" --outcomes "$here/$name/outcomes.json" $built "$@"
 }
 
 # A case is a directory with a copy of the release.
@@ -103,3 +104,8 @@ label=examples; fresh; ask --policy "$work/examples.toml" --unreviewed
 edit recipe "s/\(\"recipe\":{\"digest\":\"sha256:\)[0-9a-f]*/\1$z/" --policy "$work/partial.toml" --unreviewed
 edit generated "s/\(\"generated_c\":\"sha256:\)[0-9a-f]*/\1$z/" --policy "$work/partial.toml" --unreviewed
 edit partial 's/"partial":\["main::main"\]/"partial":[]/' --policy "$work/partial.toml" --unreviewed
+# The certificate names the closed tests, which only the root can select.
+edit closed 's/"saniwa_profile":"makoto-linear\/4"/"saniwa_profile":"makoto-linear\/5"/' --policy "$work/partial.toml" --unreviewed
+
+diff "$here/verify.expected" answers >&2 || exit 1
+echo "verified: $(grep -c ' exit ' answers) cases"

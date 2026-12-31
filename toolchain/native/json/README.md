@@ -56,6 +56,11 @@ input should be a program that the production compiler accepts.
   packages behind the golden files have them, so none is accepted.
 * Tests, quantifiers, `old`, and division in clauses, which the builder
   refuses.
+  Seven golden packages stop at their first `#[test]`. Without the tests,
+  `codec` stops at an array as a result, `divrem` and `transfer` at the
+  companion file, `fill` at `forall`, `ledger` at `ghost let`, `mask` at a
+  `proof` block and `search` at a spec function. The eighth, `norito`, cannot
+  be framed, because its `src` has no `payload.mkt`.
 * Clauses that compare different integer types with `==` or `!=`.
 * Everything of language 0.2.
 
@@ -72,7 +77,8 @@ production compiler as soon as it is accepted.
 `tests/errors.mkt` puts one error at a time into the Core that the writer
 receives, at every place of `tests/proved` where it can be: operators,
 constants, operands, branches, spans, names, types, callees, clauses, arms,
-fields, variants and lost assignments. An error is noticed if the digest
+fields, variants and lost assignments, once without their value and once with
+it. An error is noticed if the digest
 differs, if the writer refuses or stops, or if the checker of Core, which runs
 before the writer, rejects it. The last case is counted apart: the JSON does
 not have the type of a temporary that canonical Core does not keep, so only the

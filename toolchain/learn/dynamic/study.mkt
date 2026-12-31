@@ -1,0 +1,60 @@
+// --source SHAPE TYPE              emit both functions for the frontend
+// --examples SHAPE TYPE            original generated arguments as JSON
+// --rows SHAPE TYPE [INPUTS]       typed reductions and input identity
+// --check SHAPE TYPE CORE [INPUTS] replay every row with contract checks
+use std::file_args::path_argument;
+use std::bytes::equal;
+
+fn read(index: usize) -> Option<Vec<u8>> uses alloc, env, fs {
+    let path = path_argument(index)?;
+    match std::file_snapshot::read(&path,16777216) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn study() -> Option<()> uses alloc, env, fs, io {
+    let mode = path_argument(1)?;
+    let shape = path_argument(2)?;
+    let name = path_argument(3)?;
+    let graph = equal(&shape,b"graph");
+    let vector = equal(&shape,b"vector");
+    if !graph && !vector && !equal(&shape,b"slice") { return None; }
+    let k = element::kind(&name)?;
+    let count = if graph { 32usize } else { 24usize };
+    let mut tail = [0u8;1];
+    let checking = equal(&mode,b"--check");
+    let index = if checking { 5usize } else { 4usize };
+    if os_arg(index+1,&mut tail) != -2 { return None; }
+    let given = os_arg(index,&mut tail) != -2;
+    if equal(&mode,b"--source") && !given {
+        let code = source::emit(k,&name,graph,vector)?;
+        print_bytes(&code);
+        return Some(());
+    }
+    if equal(&mode,b"--examples") && !given {
+        let data = inputs::examples(k,graph,count)?;
+        print_bytes(&data);
+        println();
+        return Some(());
+    }
+    if !checking && !equal(&mode,b"--rows") { return None; }
+    let data = if given { read(index)? } else { inputs::examples(k,graph,count)? };
+    let table = inputs::load(k,graph,&data,!graph)?;
+    if checking {
+        let raw = read(4)?;
+        run_columns::verify(&raw,&table,k,graph,vector)?;
+    } else {
+        let json = matrix::describe(k,graph,!graph,&table)?;
+        print_bytes(&json);
+        println();
+    }
+    Some(())
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    match study() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"learn-features: invalid request or feature check failed\n"); 1 },
+    }
+}

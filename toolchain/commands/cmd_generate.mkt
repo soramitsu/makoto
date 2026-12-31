@@ -127,8 +127,8 @@ fn done(r: &Reporter, own: &Recipe, updated: i64) -> i32 uses alloc,io {
     0
 }
 
-fn publish(r: &mut Reporter, root: &[u8], own: &Recipe, made: &Files) -> i32 uses alloc,env,fs,io {
-    let outcome = wasm_files::publish(&root,&made);
+fn publish(r: &mut Reporter, dir: i64, own: &Recipe, made: &Files) -> i32 uses alloc,env,fs,io {
+    let outcome = wasm_files::publish_in(dir,&made);
     if outcome.problem.len() > 0 { return refuse_with(&mut r,b"cannot publish generated sources: {}{}",b"",&outcome.problem); }
     done(&r,&own,outcome.changed as i64)
 }
@@ -139,8 +139,8 @@ fn rendered(list: &diag::Diagnostics, files: &diag::Sources) -> Vec<u8> uses all
     out
 }
 
-// A root with a source lock.
-fn in_graph(r: &mut Reporter, root: &[u8], mode: usize, d: &Doc, lock: usize) -> i32 uses alloc,env,fs,io,time {
+// A root with a source lock. `dir` is the open package directory.
+fn in_graph(r: &mut Reporter, dir: i64, root: &[u8], mode: usize, d: &Doc, lock: usize) -> i32 uses alloc,env,fs,io,time {
     let editable = src_lock::is_editable(&d,lock);
     if mode == WRITE && !editable { return refuse(&mut r,b"this root uses immutable pinned sources; run generate --check here or generate in an editable checkout"); }
     let mut t = cmd_graph::loaded();
@@ -177,11 +177,12 @@ fn in_graph(r: &mut Reporter, root: &[u8], mode: usize, d: &Doc, lock: usize) ->
     let mut made = wasm_exec::no_files();
     let problem = wasm_generator::execute(&own,&tool,&read,&mut made);
     if problem.len() > 0 { return refuse(&mut r,&problem); }
-    publish(&mut r,&root,&own,&made)
+    publish(&mut r,dir,&own,&made)
 }
 
-fn alone(r: &mut Reporter, root: &[u8], mode: usize) -> i32 uses alloc,env,fs,io {
-    let source = wasm_files::read_at(&root,b"Kamotsu.toml");
+// A root without one. Every file is read from the open directory.
+fn alone(r: &mut Reporter, dir: i64, mode: usize) -> i32 uses alloc,env,fs,io {
+    let source = wasm_files::read_in(dir,b"Kamotsu.toml");
     if source.problem.len() > 0 { return refuse_with(&mut r,b"cannot read {}: {}",b"Kamotsu.toml",&source.problem); }
     let wrong = cert_json::utf8_problem(&source.data);
     if wrong.len() > 0 { return refuse_with(&mut r,b"{}: {}",b"Kamotsu.toml",&wrong); }
@@ -198,21 +199,22 @@ fn alone(r: &mut Reporter, root: &[u8], mode: usize) -> i32 uses alloc,env,fs,io
     let own = recipe(&d,table);
     if mode == DIGEST {
         let mut read = wasm_exec::no_files();
-        let missing = wasm_files::collect_inputs(&root,&own,&mut read);
+        let missing = wasm_files::collect_inputs_in(dir,&own,&mut read);
         if missing.len() > 0 { return refuse(&mut r,&missing); }
         return show_digest(&r,&read);
     }
     let mut made = wasm_exec::no_files();
-    let problem = wasm_files::generate(&root,&own,&mut made);
+    let problem = wasm_files::generate_in(dir,&own,&mut made);
     if problem.len() > 0 { return refuse(&mut r,&problem); }
-    if mode == WRITE { return publish(&mut r,&root,&own,&made); }
-    let differs = wasm_files::check(&root,&made);
+    if mode == WRITE { return publish(&mut r,dir,&own,&made); }
+    let differs = wasm_files::check_in(dir,&made);
     if differs.len() > 0 { return refuse(&mut r,&differs); }
     done(&r,&own,-1)
 }
 
 pub fn run(r: &mut Reporter, root: &[u8], mode: usize) -> i32 uses alloc,env,fs,io,time {
-    // The lock on the directory lasts until this returns.
+    // The directory stays open and locked until this returns. Outputs are
+    // written into the open directory, whatever its path names by then.
     let held = wasm_files::lock(&root,mode == WRITE);
     if held < 0 {
         let why = host::message(held);
@@ -224,8 +226,8 @@ pub fn run(r: &mut Reporter, root: &[u8], mode: usize) -> i32 uses alloc,env,fs,
     let lock = src_control::read(&root,&mut d,&mut problem);
     let mut status = 0i32;
     if problem.len() > 0 { status = refuse(&mut r,&problem); }
-    else if lock != NONE { status = in_graph(&mut r,&root,mode,&d,lock); }
-    else { status = alone(&mut r,&root,mode); }
+    else if lock != NONE { status = in_graph(&mut r,held,&root,mode,&d,lock); }
+    else { status = alone(&mut r,held,mode); }
     let _closed = os_close(held);
     status
 }

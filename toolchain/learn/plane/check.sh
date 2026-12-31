@@ -13,7 +13,7 @@ trap 'exit 1' HUP INT TERM
 finish() { for job in $jobs; do wait "$job"; done; jobs=''; }
 jobs=''
 mkdir "$tmp/parts" "$tmp/out"
-for part in link exam-input conic-rows conic-learn-input radial-rows radial-learn-input \
+for part in learn-publish link exam-input conic-rows conic-learn-input radial-rows radial-learn-input \
     geometry-rows geometry-learn-input; do
     sh "$here/build.sh" "$MAKOTO_TOOLS/makoto-seed" "$tmp/parts/$part" "$part" & jobs="$jobs $!"
 done

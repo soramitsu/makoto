@@ -20,6 +20,7 @@ use core_ids::FUNC_PARAMS;
 use core_ids::FUNC_REQUIRES;
 use core_ids::FUNC_RET;
 use core_ids::FUNC_SPAN;
+use core_ids::FUNC_TEST;
 use core_ids::FUNC_TRAIT_CONTRACT;
 use core_ids::HOSTOP_WIPE;
 use core_ids::INTRINSIC_HOST;
@@ -441,6 +442,8 @@ fn function_item(w: &mut World, id: u64, f: u64) -> Option<()> uses alloc {
     let body = get(&w.p,f,FUNC_BODY);
     if body == 0 { shape(&mut w,span,b"a function without a body"); return None; }
     let mut x = new_exec(&mut w,locals,THIS_FN,id);
+    // A test has the states of its run on the contracts instead.
+    if w.contracts && get(&w.p,f,FUNC_TEST) == 0 { ob_exec::enable_models(&mut x); }
     let mut st = entry_state(&mut w,&mut x,&params,span)?;
     assume_requires(&mut w,&x,&mut st,needs,false)?;
     let live = ob_exec::block(&mut w,&mut x,&mut st,body-1,FUEL)?;
@@ -598,7 +601,7 @@ fn close_item(w: &mut World, o: &mut Obligations, marks: &mut Vec<u64>, named: u
 }
 
 // Refuse what the rule set does not cover.
-fn admit(w: &mut World) -> Option<()> uses alloc {
+pub fn admit(w: &mut World) -> Option<()> uses alloc {
     if w.rules == 2 {
         w.wide = true;
         let used = ob_profile::first_02(&w.p);
@@ -673,13 +676,13 @@ pub fn fill(w: &mut World, o: &mut Obligations) -> Option<()> uses alloc {
     let nf = len(&w.p,fns);
     for i in 0usize..nf {
         let f = item(&w.p,fns,i);
-        if len(&w.p,get(&w.p,f,FUNC_CONTRACT_CASES)) == 0 { continue; }
+        if w.contracts || len(&w.p,get(&w.p,f,FUNC_CONTRACT_CASES)) == 0 { continue; }
         let func_name = get(&w.p,f,FUNC_NAME);
         let shown = spelled(&mut w,func_name);
         w.item = shown;
         let span = get(&w.p,f,FUNC_SPAN);
         if w.rules != 2 { fail(&mut w,b"U0009",span,b"contract cases and models require rules 2"); }
-        else { fail(&mut w,b"U0009",span,b"contract cases and models are not supported by this generator"); }
+        else { fail(&mut w,b"U0009",span,b"the contract cases and models have not been checked"); }
         return None;
     }
     let mut marks: Vec<u64> = vec_new();

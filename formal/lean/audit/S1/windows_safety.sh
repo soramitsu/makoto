@@ -26,7 +26,7 @@ case "$jobs" in ''|*[!0-9]*) fail '--jobs must be positive';; esac
 [ "$jobs" -gt 0 ] || fail '--jobs must be positive'
 [ -n "$work" ] && [ -x "$compiler" ] && [ -f "$compiler" ] &&
     [ -d "$reviewed" ] && [ -d "$provider" ] || { usage >&2; exit 2; }
-for tool in lean leanchecker cargo; do
+for tool in lean leanchecker; do
     command -v "$tool" >/dev/null || fail "missing from PATH: $tool"
 done
 version=$(sed 's/^leanprover\/lean4:v//' "$here/../../lean-toolchain")

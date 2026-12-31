@@ -19,11 +19,12 @@ pub struct Plan {
 }
 
 fn payload(p: &Image, t: Tree, values: &[i64]) -> Option<usize> {
-    if t.fields == 0 || t.fields > 16 || t.links == 0 || t.links > 2
-        || image::len(&p,t.members) != t.fields+t.links { return None; }
+    let stride = tree_input::checked_stride(&p,t)?;
+    // A rank expands to at most 16 complete records in one vector.
+    if stride > usize::MAX/16 { return None; }
     let mut count = 1usize;
     let mut fields = 0usize;
-    for i in 0usize..t.fields+t.links {
+    for i in 0usize..stride {
         let ty = field(&p,t.members,i);
         let kind = image::tag(&p,ty);
         if kind == core_ids::TY_OPTION { continue; }
@@ -146,11 +147,21 @@ fn fixture() -> Option<Image> uses alloc {
     put(&mut src,b"(struct model::Chain (tail (Option (Box model::Chain))) (value u8))");
     put(&mut src,b"(struct model::Fork (left (Option (Box model::Fork))) (flag bool) (right (Option (Box model::Fork))) (x i8))");
     put(&mut src,b"(struct model::Bits (bit bool) (next (Option (Box model::Bits))))");
+    put(&mut src,b"(struct model::Link (next (Option (Box model::Link))))");
+    put(&mut src,b"(struct model::Branch (left (Option (Box model::Branch))) (right (Option (Box model::Branch))))");
+    put(&mut src,b"(struct model::Wide (left (Option (Box model::Wide))) (a u8) (b u8) (c u8) (d u8) (e u8) (f u8) (g u8) (h u8)");
+    put(&mut src,b" (i u8) (j u8) (k u8) (l u8) (m u8) (n u8) (o u8) (p u8) (right (Option (Box model::Wide))) (q u8))");
     put(&mut src,b"(fn model::chain ((a & model::Chain) (steps usize)) (Vec u8)");
     put(&mut src,b" (var v (Vec u8)) (do (call v @builtin::vec_new<u8> ()) (return (move v))))");
     put(&mut src,b"(fn model::fork ((a & model::Fork)) (Vec u8)");
     put(&mut src,b" (var v (Vec u8)) (do (call v @builtin::vec_new<u8> ()) (return (move v))))");
     put(&mut src,b"(fn model::bits ((a & model::Bits)) (Vec u8)");
+    put(&mut src,b" (var v (Vec u8)) (do (call v @builtin::vec_new<u8> ()) (return (move v))))");
+    put(&mut src,b"(fn model::link ((a & model::Link)) (Vec u8)");
+    put(&mut src,b" (var v (Vec u8)) (do (call v @builtin::vec_new<u8> ()) (return (move v))))");
+    put(&mut src,b"(fn model::branch ((a & model::Branch)) (Vec u8)");
+    put(&mut src,b" (var v (Vec u8)) (do (call v @builtin::vec_new<u8> ()) (return (move v))))");
+    put(&mut src,b"(fn model::wide ((a & model::Wide)) (Vec u8)");
     put(&mut src,b" (var v (Vec u8)) (do (call v @builtin::vec_new<u8> ()) (return (move v))))");
     put(&mut src,b"(fn @builtin::vec_new<u8> () (Vec u8) pub (op Heap VecNew))");
     let mut a = val_asm::parse(&src)?;
@@ -243,6 +254,55 @@ fn every_binary_shape_and_interleaved_payload() uses alloc {
 fn count(p: &Image, t: Tree, n: usize, values: &[i64], steps: &[u64]) -> Option<usize> uses alloc {
     let d = plan(&p,t,n,&values,&steps)?;
     Some(d.total)
+}
+
+fn finite_widths() -> Option<()> uses alloc {
+    let p = fixture()?;
+    for i in 3usize..6 {
+        match tree_input::read(&p,i) { Some(_) => { return None; }, None => {}, }
+    }
+    let link = tree_input::finite(&p,3)?;
+    let branch = tree_input::finite(&p,4)?;
+    let wide = tree_input::finite(&p,5)?;
+    let values = [42i64,255,256];
+    let steps = [0u64;1];
+    // A nonempty palette is still required, but contributes no digits
+    // when all fields are links.
+    assert count(&p,link,3,&values[0..0],&steps[0..0]) == None;
+    assert count(&p,link,3,&values,&steps[0..0]) == Some(3usize);
+    assert count(&p,branch,3,&values,&steps[0..0]) == Some(8usize);
+    match tree_input::decode(&p,link,b"[{\"next\":null},{\"next\":null}]") {
+        Some(_) => { return None; }, None => {},
+    }
+    // Seventeen binary digits exhaust the case budget at the first
+    // node, but a singleton palette leaves only the shape to enumerate.
+    assert count(&p,wide,1,&values[0..2],&steps[0..0]) == None;
+    assert count(&p,wide,1,&values[2..3],&steps[0..0]) == None;
+    let d = plan(&p,wide,3,&values[0..1],&steps[0..0])?;
+    assert d.total == 8 && d.sizes[3] == 5;
+    let mut h = int_heap::heap();
+    for i in 3usize..6 {
+        let t = tree_input::finite(&p,i)?;
+        let cases = plan(&p,t,3,&values[0..1],&steps[0..0])?;
+        for rank in 0usize..cases.sizes[3] {
+            let v = tree(&p,t,&cases,3,&values[0..1],rank)?;
+            let args = tree_input::arguments(&mut h,&p,t,&v,None)?;
+            if i == 5 {
+                assert v.len() == 57 && int_heap::at(&h,args[1],18).d == 42;
+            }
+            tree_input::release(&mut h,&args);
+            assert h.live == 0;
+        }
+    }
+    let mut invalid = wide;
+    invalid.fields = usize::MAX;
+    assert count(&p,invalid,1,&values[0..1],&steps[0..0]) == None;
+    Some(())
+}
+
+#[test]
+fn finite_records_are_independent_of_sample_width() uses alloc {
+    assert finite_widths() == Some(());
 }
 
 fn length(p: &Image, t: Tree, d: &Plan, n: usize, values: &[i64], rank: usize) -> Option<usize> uses alloc {

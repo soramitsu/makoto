@@ -1,0 +1,333 @@
+// Exercise the external one-bit protocol. The independent teachers see
+// the proposed row and a request flag, never the learner's cut lists.
+use program::Step;
+use checked::Session;
+
+const WORK: usize = 16777216;
+const LIMIT: usize = 65536;
+
+fn start(width: usize, rows: &[u64], output: usize) -> Session uses alloc {
+    let widths = [width,width];
+    let labels = [0u64;64];
+    checked::bit(&widths,&rows,&labels[0..rows.len()/2],output,0,WORK,
+                 &widths[0..0],&widths[0..0],LIMIT)
+}
+
+fn respond(s: &mut Session, label: u64, parity: bool) uses alloc {
+    if checked::requested(&s) { assert checked::answer_bit(&mut s,label,Some(parity)); }
+    else { assert checked::answer_bit(&mut s,label,None); }
+}
+
+fn predict(code: &[Step], x: u64, y: u64) -> u128 uses alloc {
+    let row = [x,y];
+    program::predict(&code,&row)
+}
+
+// In both orientations the x comparison has the constant on the left.
+// Only evaluate the inner comparison when the outer equality holds.
+fn guarded(points: &[u64], row: &[u64], outer_x: bool, parity: &mut bool) -> u64 {
+    for i in 0usize..points.len()/2 {
+        let x = points[2*i];
+        let y = points[2*i+1];
+        if outer_x {
+            parity = parity != (x < row[0]);
+            if row[0] != x { continue; }
+            parity = parity != (row[1] < y);
+        } else {
+            parity = parity != (row[1] < y);
+            if row[1] != y { continue; }
+            parity = parity != (x < row[0]);
+        }
+        if row[0] == x && row[1] == y { return (i+1) as u64; }
+    }
+    0
+}
+
+fn run_guards(width: usize, rows: &[u64], points: &[u64], outer_x: bool,
+              bit_limit: usize, feedback_hits: usize) uses alloc {
+    let mut s = start(width,&rows,8);
+    let mut seen = opaque_tests::observations(&rows);
+    let mut bits = 0usize;
+    let mut row = [0u64;2];
+    while true {
+        let status = checked::next(&mut s,&mut row);
+        if status == bank::FOUND { break; }
+        assert status == bank::OPEN;
+        opaque_tests::record(&mut seen,row[0],row[1]);
+        let mut parity = false;
+        let label = guarded(&points,&row,outer_x,&mut parity);
+        if checked::requested(&s) { bits += 1; }
+        respond(&mut s,label,parity);
+    }
+    let mut code: Vec<Step> = vec_new();
+    assert checked::publish(&s,&mut code);
+    let count = points.len()/2;
+    assert s.coverage.found == count && s.coverage.corrections == count;
+    assert s.coverage.feedback_found == feedback_hits;
+    assert s.coverage.feedback_bits == bits && s.coverage.feedback_queries == bits;
+    assert bits <= bit_limit && s.stats.queries <= LIMIT;
+    assert s.coverage.probe_values == 0 && s.coverage.guidance_values == 0;
+    assert s.coverage.checked == seen.records.len()/3 && seen.records.len()/3 == rows.len()/2+s.stats.queries;
+    if outer_x { assert bits < s.stats.queries; }
+    else { assert s.coverage.refits == 0; }
+    for i in 0usize..count {
+        let x = points[2*i];
+        let y = points[2*i+1];
+        assert predict(&code,x,y) == (i+1) as u128;
+        if outer_x {
+            assert opaque_tests::contains(&seen,x+1,y-1);
+            assert predict(&code,x+1,y-1) == 0;
+        } else {
+            for j in 0usize..3 {
+                for k in 0usize..3 {
+                    let a = x-1+(j as u64);
+                    let b = y-1+(k as u64);
+                    assert opaque_tests::contains(&seen,a,b);
+                    if a != x || b != y { assert predict(&code,a,b) == 0; }
+                }
+            }
+        }
+    }
+}
+
+fn check_boundary_pair(points: &[u64], bit_limit: usize, feedback_hits: usize) uses alloc {
+    assert points.len() == 6;
+    let rows = [33u64,43, 72,88, 230,91];
+    run_guards(64,&rows,&points,true,bit_limit,feedback_hits);
+}
+
+pub fn check_four_one_bit_guards(width: usize, points: &[u64], bit_limit: usize) uses alloc {
+    assert points.len() == 8;
+    let rows = [31u64,48, 77,98, 233,91];
+    run_guards(width,&rows,&points,false,bit_limit,4);
+}
+
+pub fn check_inner_budget(width: usize, ys: &[u64], bit_limit: usize) uses alloc {
+    assert ys.len() == 3;
+    let x = 0x64198221u64 << ((width-32) as u32);
+    let rows = [31u64,48, 77,98, 233,91];
+    let mut seen = opaque_tests::observations(&rows);
+    let mut s = start(width,&rows,8);
+    let mut row = [0u64;2];
+    while true {
+        let status = checked::next(&mut s,&mut row);
+        if status == bank::FOUND { break; }
+        assert status == bank::OPEN;
+        opaque_tests::record(&mut seen,row[0],row[1]);
+        let mut parity = row[0] < x;
+        let mut label = 0u64;
+        if row[0] == x {
+            for i in 0usize..ys.len() {
+                parity = parity != (row[1] < ys[i]);
+                if row[1] == ys[i] { label = (i+1) as u64; break; }
+            }
+        }
+        respond(&mut s,label,parity);
+    }
+    let mut code: Vec<Step> = vec_new();
+    assert checked::publish(&s,&mut code);
+    assert s.coverage.feedback_found == 3 && s.coverage.corrections == 3;
+    assert s.coverage.feedback_bits == s.coverage.feedback_queries && s.coverage.feedback_bits <= bit_limit;
+    assert seen.records.len()/3 == rows.len()/2+s.stats.queries;
+    assert s.coverage.probe_values == 0 && s.coverage.guidance_values == 0;
+    for i in 0usize..ys.len() {
+        assert predict(&code,x,ys[i]) == (i+1) as u128;
+        assert predict(&code,x,ys[i]-1) == 0;
+        assert predict(&code,x+1,ys[i]) == 0;
+    }
+}
+
+#[test]
+fn one_bit_recovers_close_guards_after_a_boundary_hit() uses alloc {
+    let points = [1u64,u64::MAX-1, 0x123456789abcdef0,0xe123456789abcdef,
+                  0x1248123456789abc,0x3456789abcdef012];
+    check_boundary_pair(&points,4096,2);
+}
+
+#[test]
+fn one_bit_revisits_a_lone_change_after_a_deferred_relationship_hit() uses alloc {
+    // The bit sweep can reach the equality on the second training row
+    // before the deferred ordinary checks revisit it.
+    let points = [72u64,72, 0x123456789abcdef0,0xe123456789abcdef,
+                  0x1248123456789abc,0x3456789abcdef012];
+    check_boundary_pair(&points,4096,3);
+}
+
+#[test]
+fn one_bit_retries_a_lone_boundary_change_after_eleven_levels() uses alloc {
+    let points = [1u64,u64::MAX-1, 0xbde4123456789abc,0x720123456789abcd,
+                  0xbdf6abcd12345678,0x2718281828459045];
+    check_boundary_pair(&points,4608,2);
+}
+
+#[test]
+fn one_bit_follows_nested_guards_near_either_word_edge() uses alloc {
+    let original = [6u64,11, 10,22, 14,62];
+    for flip in 0usize..4 {
+        let mut points = [0u64;6];
+        for i in 0usize..6 {
+            let invert = if i%2 == 0 { flip >= 2 } else { flip%2 == 1 };
+            points[i] = if invert { u64::MAX-original[i] } else { original[i] };
+        }
+        check_boundary_pair(&points,200,3);
+    }
+}
+
+#[test]
+fn one_bit_flat_sweep_hands_a_new_disagreement_to_interval_search() uses alloc {
+    let lo = 0x4d321421u64;
+    let hi = 0x4d721420u64;
+    let rows = [31u64,48, 77,98, 233,91];
+    let mut s = start(32,&rows,8);
+    let mut row = [0u64;2];
+    while true {
+        let status = checked::next(&mut s,&mut row);
+        if status == bank::FOUND { break; }
+        assert status == bank::OPEN;
+        let label = if lo <= row[0] && row[0] <= hi { 1u64 } else { 0u64 };
+        respond(&mut s,label,false);
+    }
+    assert s.coverage.feedback_found == 1 && s.coverage.range_guards == 1 && s.coverage.corrections == 0;
+    assert s.coverage.feedback_bits <= 2*(128+1023);
+    let mut code: Vec<Step> = vec_new();
+    assert checked::publish(&s,&mut code);
+    let tests = [lo-1,lo,hi,hi+1];
+    for i in 0usize..4 {
+        let expected = if i == 1 || i == 2 { 1u128 } else { 0u128 };
+        assert predict(&code,tests[i],1234) == expected;
+    }
+}
+
+fn training(rows: &mut [u64]) {
+    for i in 0usize..rows.len()/2 {
+        rows[2*i] = 0x14320000u64+4097*(i as u64);
+        rows[2*i+1] = 0xb1ab0000u64+17*(i as u64);
+    }
+}
+
+#[test]
+fn one_bit_confirms_an_early_shift_before_requesting_bits() uses alloc {
+    let mut rows = [0u64;16];
+    training(&mut rows);
+    let mut s = start(32,&rows,32);
+    let mut row = [0u64;2];
+    while true {
+        let status = checked::next(&mut s,&mut row);
+        if status == bank::FOUND { break; }
+        assert status == bank::OPEN && !checked::requested(&s);
+        let shifted = row[0] >> 2;
+        let label = if row[1] == shifted { row[1] } else { 0u64 };
+        respond(&mut s,label,row[1] < shifted);
+    }
+    assert s.coverage.feedback_bits == 0 && s.coverage.shift_guards == 1;
+    let mut code: Vec<Step> = vec_new();
+    assert checked::publish(&s,&mut code);
+    assert predict(&code,72,18) == 18 && predict(&code,72,19) == 0;
+}
+
+// Each visible point affects parity. The late exception supplies only
+// a label, even if it is reached during a request for a bit.
+fn training_neighbors(rows: &[u64], points: &[u64], visible: usize) uses alloc {
+    let count = points.len()/2;
+    let mut s = start(32,&rows,8);
+    let mut seen = opaque_tests::observations(&rows);
+    let mut row = [0u64;2];
+    while true {
+        let status = checked::next(&mut s,&mut row);
+        if status == bank::FOUND { break; }
+        assert status == bank::OPEN;
+        opaque_tests::record(&mut seen,row[0],row[1]);
+        let mut parity = false;
+        let mut label = 0u64;
+        for i in 0usize..count {
+            let x = points[2*i];
+            let y = points[2*i+1];
+            if i < visible {
+                parity = parity != (row[0] < x);
+                parity = parity != (row[0] == x && row[1] < y);
+            }
+            if row[0] == x && row[1] == y { label = 1; }
+        }
+        respond(&mut s,label,parity);
+    }
+    assert s.coverage.found == count && s.coverage.corrections == count;
+    assert s.coverage.feedback_found == visible;
+    assert seen.records.len()/3 == s.stats.queries+rows.len()/2;
+    assert s.coverage.feedback_bits == s.coverage.feedback_queries;
+    assert s.coverage.probe_values == 0 && s.coverage.guidance_values == 0;
+    if visible == count { assert s.stats.queries-s.coverage.feedback_bits < 200; }
+    let mut code: Vec<Step> = vec_new();
+    assert checked::publish(&s,&mut code);
+    for i in 0usize..count {
+        assert predict(&code,points[2*i],points[2*i+1]) == 1;
+        assert predict(&code,points[2*i]-1,points[2*i+1]) == 0;
+    }
+}
+
+#[test]
+fn one_bit_finishes_training_neighbors_while_point_slots_remain() uses alloc {
+    let mut rows = [0u64;128];
+    training(&mut rows);
+    let late = [rows[126]+1,rows[127], rows[14],rows[14] >> 4, 1u64 << 25,0];
+    let points = [0x28123456u64,0x53abcdef, 0x97864321,0xc8643210,
+                  0x5a654123,0x94123456, 0xce435712,0x12645432];
+    for n in 1usize..5 {
+        for k in 0usize..3 {
+            let mut active = [0u64;8];
+            for i in 0usize..2*n { active[i] = points[i]; }
+            let mut count = n;
+            if n < 4 {
+                active[2*n] = late[2*k];
+                active[2*n+1] = late[2*k+1];
+                count += 1;
+            }
+            training_neighbors(&rows,&active[0..2*count],n);
+        }
+    }
+}
+
+#[test]
+fn one_bit_requires_the_requested_signal_and_no_others() uses alloc {
+    let rows = [23u64,47, 69,34, 512,401];
+    let widths = [64usize;2];
+    let labels = [0u64;3];
+    let mut row = [0u64;2];
+    let mut missing = checked::start(&widths,&rows,&labels,8,0,WORK,&widths[0..0],
+                                     checked::BIT,&widths[0..0]);
+    assert checked::next(&mut missing,&mut row) == bank::INVALID && missing.stats.queries == 0;
+    assert std::bytes::equal(&missing.error,b"bit counterexamples require a comparison teacher");
+    for i in 0usize..2 {
+        let mut s = start(64,&rows,8);
+        while true {
+            assert checked::next(&mut s,&mut row) == bank::OPEN;
+            let requested = checked::requested(&s);
+            let accepted = if i == 0 { checked::answer_bit(&mut s,0,None) }
+                           else { checked::answer_bit(&mut s,0,Some(false)) };
+            if accepted { assert requested == (i == 1); continue; }
+            assert requested == (i == 0);
+            break;
+        }
+        assert checked::next(&mut s,&mut row) == bank::INVALID;
+        assert std::bytes::find(&s.error,b"exactly one feedback bit",0) < s.error.len();
+        let mut code: Vec<Step> = vec_new();
+        assert !checked::publish(&s,&mut code);
+    }
+}
+
+#[test]
+fn changing_bits_cannot_override_labels_or_exhaust_the_query_budget() uses alloc {
+    let rows = [5u64,13, 72,54];
+    let mut s = start(32,&rows,8);
+    let mut row = [0u64;2];
+    while true {
+        let status = checked::next(&mut s,&mut row);
+        if status == bank::FOUND { break; }
+        assert status == bank::OPEN;
+        respond(&mut s,0,((row[0] ^ row[1]) & 1) == 0);
+    }
+    assert s.coverage.found == 0 && s.coverage.corrections == 0 && s.coverage.refits == 0;
+    assert s.coverage.feedback_bits >= 1 && s.coverage.feedback_bits <= 4096 && s.stats.queries <= LIMIT;
+    let mut code: Vec<Step> = vec_new();
+    assert checked::publish(&s,&mut code);
+    assert predict(&code,4294967295,42) == 0;
+}

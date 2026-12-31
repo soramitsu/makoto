@@ -22,9 +22,24 @@ library_tools() {
 }
 
 library_observer() {
-    (cd "$root" && cargo build --locked --offline --message-format=json \
-        -p makoto-front -p ukehi "$@") > "$work/text.artifacts"
-    sh "$here/interpreter_driver.sh" --text "$work/text.artifacts" "$here/text_contracts.rs" "$work/text-observer"
+    . "$here/production/tools.sh"
+    production_makotoc
+    production_observer linked_store LINKED_STORE
+    production_library "$work/library-std"
+}
+
+# library_statements DIR PACKAGE: the declarations, the inventory and the
+# statements of a library or of the store that uses both libraries.
+library_statements() {
+    local dir=$1 source
+    case $2 in
+        makoto_text) source=$root/std/text ;;
+        makoto_collections) source=$root/std/collections ;;
+        kvstore) source=$root/examples/0.2/kvstore ;;
+        *) return 2 ;;
+    esac
+    "$MAKOTOC" emit-core --std "$work/library-std" "$source" > "$dir/core" || return
+    "$LINKED_STORE" package "$dir/core" "$dir"
 }
 
 library_selection() {

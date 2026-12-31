@@ -1,0 +1,571 @@
+// The four reachable functions of the arithmetic checker, read from the
+// program that np_audited holds for the interpreter, as Lean definitions of
+// CoreMemory.TypedFn. ../core_memory.sh compares them with the decoded Core.
+//   core_memory original CORE
+//   core_memory opcode|operands|arguments|branch|callee CORE
+// The second form edits one place of that program in memory, has the
+// production validator accept the result and prints it. A construct without
+// a counterpart in the Lean model is refused.
+use core_ids::ARG_MUT;
+use core_ids::ARG_SHARED;
+use core_ids::ARG_VALUE;
+use core_ids::ARRAYTY_0;
+use core_ids::ARRAYTY_1;
+use core_ids::BINOP_ADD;
+use core_ids::BINOP_BITAND;
+use core_ids::BINOP_DIV;
+use core_ids::BINOP_EQ;
+use core_ids::BINOP_GT;
+use core_ids::BINOP_LE;
+use core_ids::BINOP_LT;
+use core_ids::BINOP_MUL;
+use core_ids::BINOP_NE;
+use core_ids::BINOP_SHR;
+use core_ids::BINOP_SUB;
+use core_ids::CALLEE_FN;
+use core_ids::CONSTINT_TY;
+use core_ids::CONSTINT_VALUE;
+use core_ids::CONSTVAL_BOOL;
+use core_ids::CONSTVAL_INT;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_EFFECTS;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_RET;
+use core_ids::FUNC_SIZE;
+use core_ids::INTTY_U32;
+use core_ids::INTTY_U64;
+use core_ids::INTTY_USIZE;
+use core_ids::LOCALDECL_GHOST;
+use core_ids::LOCALDECL_TY;
+use core_ids::OPERAND_CONST;
+use core_ids::OPERAND_COPY;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PLACE_LOCAL;
+use core_ids::PLACE_PROJ;
+use core_ids::PROGRAM_FNS;
+use core_ids::PROJ_INDEX;
+use core_ids::QNAME_MODULE;
+use core_ids::QNAME_NAME;
+use core_ids::RVALUE_ARRAY;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_LEN;
+use core_ids::RVALUE_LOAD;
+use core_ids::RVALUE_REPEAT;
+use core_ids::RVALUE_UNARY;
+use core_ids::RVALUE_USE;
+use core_ids::RVBINARY_LHS;
+use core_ids::RVBINARY_OP;
+use core_ids::RVBINARY_RHS;
+use core_ids::RVREPEAT_ELEM;
+use core_ids::RVREPEAT_LEN;
+use core_ids::RVUNARY_ARG;
+use core_ids::RVUNARY_OP;
+use core_ids::STMTASSIGN_PLACE;
+use core_ids::STMTASSIGN_SRC;
+use core_ids::STMTBOUNDSCHECK_DST;
+use core_ids::STMTBOUNDSCHECK_INDEX;
+use core_ids::STMTBOUNDSCHECK_PLACE;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTCALL_DST;
+use core_ids::STMTCALL_GHOST_ARGS;
+use core_ids::STMTIF_COND;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTLET_DST;
+use core_ids::STMTLET_RV;
+use core_ids::STMTRETURN_VALUE;
+use core_ids::STMTWHILE_BODY;
+use core_ids::STMTWHILE_COND;
+use core_ids::STMTWHILE_HEAD;
+use core_ids::STMT_KIND;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BOOL;
+use core_ids::TY_INT;
+use core_ids::TY_SLICE;
+use core_ids::UNOP_NOT;
+use image::Image;
+use image::get;
+use image::is_text;
+use image::item;
+use image::len;
+use image::payload;
+use image::set;
+use image::tag;
+use std::bytes::equal;
+use std::file_args::path_argument;
+
+struct Out { text: Vec<u8>, why: Vec<u8>, waiting: Vec<u8> }
+
+fn say(o: &mut Out, s: &[u8]) uses alloc {
+    let n = s.len();
+    if vec_try_reserve(&mut o.text,n) { vec_extend_from_slice(&mut o.text,&s); }
+    else { assert false; }
+}
+fn fail(o: &mut Out, s: &[u8]) uses alloc {
+    if o.why.len() == 0 {
+        assert vec_try_reserve(&mut o.why,s.len());
+        vec_extend_from_slice(&mut o.why,&s);
+    }
+}
+fn count(o: &mut Out, n: u64) uses alloc {
+    let mut digits = [0u8;20];
+    let mut left = n;
+    let mut i = 20usize;
+    while i == 20 || left > 0 { i -= 1; digits[i] = 48+((left%10) as u8); left = left/10; }
+    say(&mut o,&digits[i..20]);
+}
+fn name_of(p: &Image, id: u64) -> Vec<u8> uses alloc {
+    let i = id as usize;
+    let from = p.starts[i];
+    let to = p.starts[i+1];
+    let mut v: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut v,to-from);
+    vec_extend_from_slice(&mut v,&p.bytes[from..to]);
+    v
+}
+
+fn int_type(o: &mut Out, t: u64) uses alloc {
+    if t == INTTY_U64 { say(&mut o,b".word"); }
+    else if t == INTTY_USIZE { say(&mut o,b".size"); }
+    else if t == INTTY_U32 { say(&mut o,b".shift"); }
+    else { fail(&mut o,b"unsupported executable type"); }
+}
+fn is_word(p: &Image, t: u64) -> bool { tag(&p,t) == TY_INT && payload(&p,t) == INTTY_U64 }
+fn ty(p: &Image, o: &mut Out, t: u64) uses alloc {
+    let k = tag(&p,t);
+    if k == TY_BOOL { say(&mut o,b".flag"); }
+    else if k == TY_INT { int_type(&mut o,payload(&p,t)); }
+    else if k == TY_ARRAY && is_word(&p,get(&p,payload(&p,t),ARRAYTY_0)) {
+        say(&mut o,b"(.array ");
+        count(&mut o,get(&p,payload(&p,t),ARRAYTY_1));
+        say(&mut o,b")");
+    }
+    else if k == TY_SLICE && is_word(&p,payload(&p,t)) { say(&mut o,b".slice"); }
+    else { fail(&mut o,b"unsupported executable type"); }
+}
+
+// A canonical decimal in the range of its type.
+fn machine(p: &Image, t: u64, id: u64) -> bool uses alloc {
+    let s = name_of(&p,id);
+    if s.len() == 0 || s.len() > 20 || (s.len() > 1 && s[0] == 48) { return false; }
+    let mut n = 0i128;
+    for i in 0usize..s.len() {
+        if s[i] < 48 || s[i] > 57 { return false; }
+        n = n*10+((s[i]-48) as i128);
+    }
+    if t == INTTY_U32 { return n <= 4294967295; }
+    (t == INTTY_U64 || t == INTTY_USIZE) && n <= 18446744073709551615
+}
+fn operand(p: &Image, o: &mut Out, a: u64) uses alloc {
+    let k = tag(&p,a);
+    let d = payload(&p,a);
+    if k == OPERAND_COPY { say(&mut o,b"(.copy "); count(&mut o,d); say(&mut o,b")"); return; }
+    if k == OPERAND_CONST && tag(&p,d) == CONSTVAL_BOOL {
+        if payload(&p,d) == 1 { say(&mut o,b"(.bool true)"); } else { say(&mut o,b"(.bool false)"); }
+        return;
+    }
+    if k == OPERAND_CONST && tag(&p,d) == CONSTVAL_INT {
+        let c = payload(&p,d);
+        let t = get(&p,c,CONSTINT_TY);
+        let digits = get(&p,c,CONSTINT_VALUE);
+        if !machine(&p,t,digits) { fail(&mut o,b"noncanonical or out-of-range machine literal"); return; }
+        say(&mut o,b"(.number ");
+        int_type(&mut o,t);
+        say(&mut o,b" ");
+        let s = name_of(&p,digits);
+        say(&mut o,&s);
+        say(&mut o,b")");
+        return;
+    }
+    fail(&mut o,b"unsupported operand");
+}
+fn operands(p: &Image, o: &mut Out, xs: u64) uses alloc {
+    say(&mut o,b"[");
+    for i in 0usize..len(&p,xs) { if i > 0 { say(&mut o,b","); } operand(&p,&mut o,item(&p,xs,i)); }
+    say(&mut o,b"]");
+}
+fn place(p: &Image, o: &mut Out, a: u64) uses alloc {
+    let path = get(&p,a,PLACE_PROJ);
+    let n = len(&p,path);
+    if n > 1 || (n == 1 && tag(&p,item(&p,path,0)) != PROJ_INDEX) { fail(&mut o,b"unsupported place projection"); return; }
+    say(&mut o,b"\xe2\x9f\xa8");
+    count(&mut o,get(&p,a,PLACE_LOCAL));
+    if n == 0 { say(&mut o,b",none"); }
+    else { say(&mut o,b",(some "); count(&mut o,payload(&p,item(&p,path,0))); say(&mut o,b")"); }
+    say(&mut o,b"\xe2\x9f\xa9");
+}
+fn binary(o: &mut Out, op: u64) uses alloc {
+    if op == BINOP_ADD { say(&mut o,b"add"); }
+    else if op == BINOP_SUB { say(&mut o,b"sub"); }
+    else if op == BINOP_MUL { say(&mut o,b"mul"); }
+    else if op == BINOP_DIV { say(&mut o,b"div"); }
+    else if op == BINOP_SHR { say(&mut o,b"shr"); }
+    else if op == BINOP_BITAND { say(&mut o,b"mask"); }
+    else if op == BINOP_EQ { say(&mut o,b"eq"); }
+    else if op == BINOP_NE { say(&mut o,b"ne"); }
+    else if op == BINOP_LT { say(&mut o,b"lt"); }
+    else if op == BINOP_LE { say(&mut o,b"le"); }
+    else if op == BINOP_GT { say(&mut o,b"gt"); }
+    else { fail(&mut o,b"unsupported binary operation"); }
+}
+fn value(p: &Image, o: &mut Out, a: u64) uses alloc {
+    let k = tag(&p,a);
+    let d = payload(&p,a);
+    if k == RVALUE_USE { say(&mut o,b"(.use "); operand(&p,&mut o,d); }
+    else if k == RVALUE_BINARY {
+        say(&mut o,b"(.binary .");
+        binary(&mut o,get(&p,d,RVBINARY_OP));
+        say(&mut o,b" ");
+        operand(&p,&mut o,get(&p,d,RVBINARY_LHS));
+        say(&mut o,b" ");
+        operand(&p,&mut o,get(&p,d,RVBINARY_RHS));
+    }
+    else if k == RVALUE_UNARY && get(&p,d,RVUNARY_OP) == UNOP_NOT { say(&mut o,b"(.neg "); operand(&p,&mut o,get(&p,d,RVUNARY_ARG)); }
+    else if k == RVALUE_LOAD { say(&mut o,b"(.load "); place(&p,&mut o,d); }
+    else if k == RVALUE_LEN { say(&mut o,b"(.len "); place(&p,&mut o,d); }
+    else if k == RVALUE_ARRAY { say(&mut o,b"(.array "); operands(&p,&mut o,d); }
+    else if k == RVALUE_REPEAT {
+        say(&mut o,b"(.repeat ");
+        operand(&p,&mut o,get(&p,d,RVREPEAT_ELEM));
+        say(&mut o,b" ");
+        count(&mut o,get(&p,d,RVREPEAT_LEN));
+    }
+    else { fail(&mut o,b"unsupported rvalue"); }
+    say(&mut o,b")");
+}
+fn argument(p: &Image, o: &mut Out, a: u64) uses alloc {
+    let k = tag(&p,a);
+    let d = payload(&p,a);
+    if k == ARG_VALUE { say(&mut o,b"(.value "); operand(&p,&mut o,d); }
+    else if (k == ARG_SHARED || k == ARG_MUT) && len(&p,get(&p,d,PLACE_PROJ)) == 0 {
+        if k == ARG_SHARED { say(&mut o,b"(.shared "); } else { say(&mut o,b"(.mutable "); }
+        count(&mut o,get(&p,d,PLACE_LOCAL));
+    }
+    else { fail(&mut o,b"unsupported call argument"); }
+    say(&mut o,b")");
+}
+fn block(p: &Image, o: &mut Out, xs: u64, fuel: usize) uses alloc decreases fuel {
+    if fuel == 0 { fail(&mut o,b"block nested too deeply"); return; }
+    say(&mut o,b"[");
+    for i in 0usize..len(&p,xs) {
+        if i > 0 { say(&mut o,b","); }
+        let s = get(&p,item(&p,xs,i),STMT_KIND);
+        let k = tag(&p,s);
+        let d = payload(&p,s);
+        if k == STMTKIND_LET {
+            say(&mut o,b"(.letv ");
+            count(&mut o,get(&p,d,STMTLET_DST));
+            say(&mut o,b" ");
+            value(&p,&mut o,get(&p,d,STMTLET_RV));
+        } else if k == STMTKIND_ASSIGN {
+            say(&mut o,b"(.assign ");
+            place(&p,&mut o,get(&p,d,STMTASSIGN_PLACE));
+            say(&mut o,b" ");
+            operand(&p,&mut o,get(&p,d,STMTASSIGN_SRC));
+        } else if k == STMTKIND_BOUNDSCHECK {
+            say(&mut o,b"(.bounds ");
+            count(&mut o,get(&p,d,STMTBOUNDSCHECK_DST));
+            say(&mut o,b" ");
+            operand(&p,&mut o,get(&p,d,STMTBOUNDSCHECK_INDEX));
+            say(&mut o,b" ");
+            place(&p,&mut o,get(&p,d,STMTBOUNDSCHECK_PLACE));
+        } else if k == STMTKIND_IF {
+            say(&mut o,b"(.branch ");
+            operand(&p,&mut o,get(&p,d,STMTIF_COND));
+            say(&mut o,b" ");
+            block(&p,&mut o,get(&p,d,STMTIF_THEN_BLOCK),fuel-1);
+            say(&mut o,b" ");
+            block(&p,&mut o,get(&p,d,STMTIF_ELSE_BLOCK),fuel-1);
+        } else if k == STMTKIND_WHILE {
+            say(&mut o,b"(.loop ");
+            block(&p,&mut o,get(&p,d,STMTWHILE_HEAD),fuel-1);
+            say(&mut o,b" ");
+            operand(&p,&mut o,get(&p,d,STMTWHILE_COND));
+            say(&mut o,b" ");
+            block(&p,&mut o,get(&p,d,STMTWHILE_BODY),fuel-1);
+        } else if k == STMTKIND_CALL && get(&p,d,STMTCALL_DST) != 0 && len(&p,get(&p,d,STMTCALL_GHOST_ARGS)) == 0
+            && tag(&p,get(&p,d,STMTCALL_CALLEE)) == CALLEE_FN {
+            let f = payload(&p,get(&p,d,STMTCALL_CALLEE));
+            if (f as usize) >= o.waiting.len() { fail(&mut o,b"unknown function ID"); return; }
+            if o.waiting[f as usize] == 0 { o.waiting[f as usize] = 1; }
+            say(&mut o,b"(.call ");
+            count(&mut o,get(&p,d,STMTCALL_DST)-1);
+            say(&mut o,b" ");
+            count(&mut o,f);
+            say(&mut o,b" [");
+            let args = get(&p,d,STMTCALL_ARGS);
+            for j in 0usize..len(&p,args) { if j > 0 { say(&mut o,b","); } argument(&p,&mut o,item(&p,args,j)); }
+            say(&mut o,b"]");
+        } else if k == STMTKIND_RETURN && get(&p,d,STMTRETURN_VALUE) != 0 {
+            say(&mut o,b"(.ret ");
+            operand(&p,&mut o,get(&p,d,STMTRETURN_VALUE)-1);
+        } else { fail(&mut o,b"unsupported executable statement"); }
+        say(&mut o,b")");
+    }
+    say(&mut o,b"]");
+}
+fn function(p: &Image, o: &mut Out, f: u64) uses alloc {
+    let locals = get(&p,f,FUNC_LOCALS);
+    if get(&p,f,FUNC_INTRINSIC) != 0 || len(&p,get(&p,f,FUNC_EFFECTS)) != 0 { fail(&mut o,b"unexpected effects or intrinsic"); return; }
+    if get(&p,f,FUNC_BODY) == 0 { fail(&mut o,b"missing body"); return; }
+    say(&mut o,b"\xe2\x9f\xa8[");
+    for i in 0usize..len(&p,locals) {
+        if get(&p,item(&p,locals,i),LOCALDECL_GHOST) != 0 { fail(&mut o,b"unexpected ghost local"); }
+        if i > 0 { say(&mut o,b","); }
+        ty(&p,&mut o,get(&p,item(&p,locals,i),LOCALDECL_TY));
+    }
+    say(&mut o,b"],\xe2\x9f\xa8[");
+    let params = get(&p,f,FUNC_PARAMS);
+    for i in 0usize..len(&p,params) {
+        let q = item(&p,params,i);
+        if get(&p,q,PARAM_LOCAL) != i as u64 { fail(&mut o,b"parameter outside its positional frame slot"); return; }
+        if i >= len(&p,locals) { fail(&mut o,b"undeclared parameter slot"); return; }
+        if i > 0 { say(&mut o,b","); }
+        let mode = get(&p,q,PARAM_MODE);
+        if mode == PARAMMODE_VALUE { say(&mut o,b"(.value,"); }
+        else if mode == PARAMMODE_REF { say(&mut o,b"(.shared,"); }
+        else if mode == PARAMMODE_REFMUT { say(&mut o,b"(.mutable,"); }
+        else { fail(&mut o,b"ghost parameter"); }
+        ty(&p,&mut o,get(&p,item(&p,locals,i),LOCALDECL_TY));
+        say(&mut o,b")");
+    }
+    say(&mut o,b"],");
+    ty(&p,&mut o,get(&p,f,FUNC_RET));
+    say(&mut o,b"\xe2\x9f\xa9,");
+    block(&p,&mut o,get(&p,f,FUNC_BODY)-1,64);
+    say(&mut o,b"\xe2\x9f\xa9");
+}
+
+fn name_is(p: &Image, f: u64, name: &[u8]) -> bool {
+    let q = get(&p,f,FUNC_NAME);
+    is_text(&p,get(&p,q,QNAME_MODULE),b"main") && is_text(&p,get(&p,q,QNAME_NAME),&name)
+}
+// The position of a function's name among the four, 0 for another one.
+fn role(p: &Image, f: u64) -> usize {
+    if name_is(&p,f,b"contradiction") { return 1; }
+    if name_is(&p,f,b"add_product") { return 2; }
+    if name_is(&p,f,b"add_at") { return 3; }
+    if name_is(&p,f,b"greater") { return 4; }
+    0
+}
+fn emit(p: &Image, entry: u64) -> Out uses alloc {
+    let fns = get(&p,p.root,PROGRAM_FNS);
+    let n = len(&p,fns);
+    let mut o = Out { text: vec_new(), why: vec_new(), waiting: vec_new() };
+    assert vec_try_reserve(&mut o.waiting,n);
+    for i in 0usize..n { vec_push(&mut o.waiting,0u8); }
+    let mut used = [false;5];
+    let mut scratch = Out { text: vec_new(), why: vec_new(), waiting: vec_new() };
+    assert vec_try_reserve(&mut scratch.waiting,n);
+    for i in 0usize..n { vec_push(&mut scratch.waiting,0u8); }
+    assert (entry as usize) < n;
+    scratch.waiting[entry as usize] = 1;
+    // The smallest waiting function first. The body adds its callees.
+    let mut found = 0usize;
+    for round in 0usize..n+1 {
+        let mut next = n;
+        for i in 0usize..n { if next == n && scratch.waiting[i] == 1 { next = i; } }
+        if next == n || scratch.why.len() > 0 { break; }
+        let f = item(&p,fns,next);
+        let r = role(&p,f);
+        if r == 0 || used[r] {
+            let q = get(&p,f,FUNC_NAME);
+            let m = name_of(&p,get(&p,q,QNAME_MODULE));
+            let s = name_of(&p,get(&p,q,QNAME_NAME));
+            fail(&mut scratch,b"unexpected reachable function ");
+            vec_extend_from_slice(&mut scratch.why,&m);
+            vec_extend_from_slice(&mut scratch.why,b"::");
+            vec_extend_from_slice(&mut scratch.why,&s);
+            break;
+        }
+        if next as u64 == entry && r != 1 { fail(&mut scratch,b"unexpected actual entry"); break; }
+        used[r] = true;
+        found += 1;
+        scratch.waiting[next] = 2;
+        function(&p,&mut scratch,f);
+    }
+    if scratch.why.len() == 0 && found != 4 { fail(&mut scratch,b"incomplete reachable program"); }
+    if scratch.why.len() > 0 { return scratch; }
+    say(&mut o,b"def observedEntry : Nat := ");
+    count(&mut o,entry);
+    say(&mut o,b"\n");
+    for i in 0usize..n {
+        if scratch.waiting[i] != 2 { continue; }
+        say(&mut o,b"def observedFn");
+        count(&mut o,i as u64);
+        say(&mut o,b" : TypedFn := ");
+        function(&p,&mut o,item(&p,fns,i));
+        say(&mut o,b"\n");
+    }
+    say(&mut o,b"def observedProgram : RuntimeTrace.Program\n");
+    for i in 0usize..n {
+        if scratch.waiting[i] != 2 { continue; }
+        say(&mut o,b"  | ");
+        count(&mut o,i as u64);
+        say(&mut o,b" => some observedFn");
+        count(&mut o,i as u64);
+        say(&mut o,b"\n");
+    }
+    say(&mut o,b"  | _ => none\n");
+    o
+}
+
+// ---- Changed programs --------------------------------------------------------
+
+const OPCODE: usize = 1;
+const OPERANDS: usize = 2;
+const ARGUMENTS: usize = 3;
+const BRANCH: usize = 4;
+const CALLEE: usize = 5;
+
+fn same_operand(p: &Image, a: u64, b: u64) -> bool {
+    a == b || (tag(&p,a) == OPERAND_COPY && tag(&p,b) == OPERAND_COPY && payload(&p,a) == payload(&p,b))
+}
+// Two whole variables or two copies. Anything else counts as different.
+fn same_argument(p: &Image, a: u64, b: u64) -> bool {
+    if a == b { return true; }
+    if tag(&p,a) != tag(&p,b) { return false; }
+    let x = payload(&p,a);
+    let y = payload(&p,b);
+    if tag(&p,a) == ARG_VALUE { return same_operand(&p,x,y); }
+    get(&p,x,PLACE_LOCAL) == get(&p,y,PLACE_LOCAL) && len(&p,get(&p,x,PLACE_PROJ)) == 0 && len(&p,get(&p,y,PLACE_PROJ)) == 0
+}
+// Edit the first site in the order of the text.
+fn change(p: &mut Image, xs: u64, what: usize, other: u64, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    for i in 0usize..len(&p,xs) {
+        let s = get(&p,item(&p,xs,i),STMT_KIND);
+        let k = tag(&p,s);
+        let d = payload(&p,s);
+        if k == STMTKIND_LET && tag(&p,get(&p,d,STMTLET_RV)) == RVALUE_BINARY {
+            let b = payload(&p,get(&p,d,STMTLET_RV));
+            let op = get(&p,b,RVBINARY_OP);
+            let l = get(&p,b,RVBINARY_LHS);
+            let r = get(&p,b,RVBINARY_RHS);
+            if what == OPCODE && op == BINOP_ADD { set(&mut p,b,RVBINARY_OP,BINOP_SUB); return true; }
+            if what == OPERANDS && op == BINOP_GT && tag(&p,l) == OPERAND_COPY && tag(&p,r) == OPERAND_COPY && !same_operand(&p,l,r) {
+                set(&mut p,b,RVBINARY_LHS,r);
+                set(&mut p,b,RVBINARY_RHS,l);
+                return true;
+            }
+        } else if k == STMTKIND_CALL {
+            let args = get(&p,d,STMTCALL_ARGS);
+            if what == ARGUMENTS && len(&p,args) == 4 {
+                let a = item(&p,args,1);
+                let b = item(&p,args,2);
+                if !same_argument(&p,a,b) {
+                    set(&mut p,args,2,b);
+                    set(&mut p,args,3,a);
+                    return true;
+                }
+            }
+            if what == CALLEE && len(&p,args) == 2 {
+                let callee = get(&p,d,STMTCALL_CALLEE);
+                set(&mut p,callee,1,other);
+                return true;
+            }
+        } else if k == STMTKIND_IF {
+            if what == BRANCH && tag(&p,get(&p,d,STMTIF_COND)) == OPERAND_COPY {
+                let no = [CONSTVAL_BOOL, 0];
+                let c = made(image::node(&mut p,&no));
+                let cond = [OPERAND_CONST, c];
+                let at = made(image::node(&mut p,&cond));
+                set(&mut p,d,STMTIF_COND,at);
+                return true;
+            }
+            let yes = get(&p,d,STMTIF_THEN_BLOCK);
+            let no = get(&p,d,STMTIF_ELSE_BLOCK);
+            if change(&mut p,yes,what,other,fuel-1) { return true; }
+            if change(&mut p,no,what,other,fuel-1) { return true; }
+        } else if k == STMTKIND_WHILE {
+            let head = get(&p,d,STMTWHILE_HEAD);
+            let body = get(&p,d,STMTWHILE_BODY);
+            if change(&mut p,head,what,other,fuel-1) { return true; }
+            if change(&mut p,body,what,other,fuel-1) { return true; }
+        }
+    }
+    false
+}
+fn made(x: Option<u64>) -> u64 { match x { Some(v) => v, None => { assert false; 0 }, } }
+fn find(p: &Image, name: &[u8]) -> u64 {
+    let fns = get(&p,p.root,PROGRAM_FNS);
+    for i in 0usize..len(&p,fns) { if name_is(&p,item(&p,fns,i),&name) { return item(&p,fns,i); } }
+    assert false;
+    0
+}
+// Append a copy of `greater` under another name.
+fn add_other(p: &mut Image) uses alloc {
+    let f = find(&p,b"greater");
+    let mut fields: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut fields,FUNC_SIZE);
+    for i in 0usize..FUNC_SIZE { vec_push(&mut fields,get(&p,f,i)); }
+    let q = get(&p,f,FUNC_NAME);
+    let text = made(image::intern(&mut p,b"different_greater"));
+    let module = get(&p,q,QNAME_MODULE);
+    let own = [module, text];
+    fields[FUNC_NAME] = made(image::node(&mut p,&own));
+    let g = made(image::node(&mut p,&fields));
+    let fns = get(&p,p.root,PROGRAM_FNS);
+    let mut all: Vec<u64> = vec_new();
+    let n = len(&p,fns);
+    assert vec_try_reserve(&mut all,n+1);
+    for i in 0usize..n { vec_push(&mut all,item(&p,fns,i)); }
+    vec_push(&mut all,g);
+    let list = made(image::list(&mut p,&all));
+    let root = p.root;
+    set(&mut p,root,PROGRAM_FNS,list);
+}
+
+fn run() -> Option<bool> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    let path = path_argument(2)?;
+    let core = match std::fs::read(&path,16777216) { Ok(b) => b, Err(_) => { return None; }, };
+    let mut k = np_audited::kernel(&core)?;
+    let entry = np_audited::entry(&k);
+    let mut what = 0usize;
+    if equal(&mode,b"opcode") { what = OPCODE; }
+    else if equal(&mode,b"operands") { what = OPERANDS; }
+    else if equal(&mode,b"arguments") { what = ARGUMENTS; }
+    else if equal(&mode,b"branch") { what = BRANCH; }
+    else if equal(&mode,b"callee") { what = CALLEE; }
+    else if !equal(&mode,b"original") { return None; }
+    if what != 0 {
+        let other = len(&k.p,get(&k.p,k.p.root,PROGRAM_FNS)) as u64;
+        if what == CALLEE { add_other(&mut k.p); }
+        let mut f = find(&k.p,b"contradiction");
+        if what == OPCODE { f = find(&k.p,b"add_at"); }
+        if what == OPERANDS || what == BRANCH { f = find(&k.p,b"greater"); }
+        let body = get(&k.p,f,FUNC_BODY)-1;
+        if !change(&mut k.p,body,what,other,64) { eprint_bytes(b"missing mutation site\n"); return Some(false); }
+        let mut v = val_types::start(&k.p);
+        val_items::validate(&k.p,&mut v,val_items::PLAIN);
+        if !val_diag::clean(&v) { eprint_bytes(b"mutation failed Core validation\n"); return Some(false); }
+        eprint_bytes(b"Core validator accepted ");
+        eprint_bytes(&mode);
+        eprint_bytes(b"\n");
+    }
+    let o = emit(&k.p,entry);
+    if o.why.len() > 0 { eprint_bytes(&o.why); eprint_bytes(b"\n"); return Some(false); }
+    print_bytes(&o.text);
+    Some(true)
+}
+fn main() -> u8 uses alloc,env,fs,io {
+    let done = run();
+    let ok = match done { Some(b) => b, None => false, };
+    if ok { 0 } else { 1 }
+}

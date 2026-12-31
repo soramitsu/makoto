@@ -1,0 +1,134 @@
+// Equalities of integer classes that follow from pairs of opposite
+// inequalities. Exact elimination compares the affine values of the classes,
+// so equal values stay equal under every assignment of the path.
+use np_classes::Classes;
+use np_classes::merge;
+use np_grid::Grid;
+use np_grid::at;
+use np_grid::blank_row;
+use np_grid::drop_row;
+use np_grid::height;
+use np_grid::new_grid;
+use np_grid::same_row;
+use np_grid::write;
+use ob_term::push;
+
+// Whether row b is row a with every sign changed, and whether row a is the
+// smaller one of the two.
+fn opposite(g: &Grid, a: usize, b: usize) -> bool {
+    for i in 0usize..g.width { if at(&g,b,i) != 0-at(&g,a,i) { return false; } }
+    true
+}
+fn first(g: &Grid, a: usize) -> bool {
+    for i in 0usize..g.width { let v = at(&g,a,i); if v != 0 { return v < 0; } }
+    false
+}
+
+// Subtract a multiple of an equation to clear a column.
+fn clear(g: &mut Grid, row: usize, column: usize, laws: &Grid, law: usize) -> bool {
+    let k = at(&g,row,column);
+    if k == 0 { return true; }
+    for i in 0usize..g.width {
+        let y = at(&laws,law,i);
+        if y == 0 { continue; }
+        let p = np_num::mul(k,y);
+        if !p.good { return false; }
+        let v = np_num::sub(at(&g,row,i),p.v);
+        if !v.good { return false; }
+        write(&mut g,row,i,v.v);
+    }
+    true
+}
+
+// Merge the classes with the same value. Column i > 0 stands for the class
+// columns[i-1], and the literal classes have the constants `values`. Answer
+// false if the classes stay as they are.
+pub fn propagate(rows: &Grid, columns: &[u64], literals: &[u64], values: &Grid, c: &mut Classes) -> bool uses alloc {
+    let width = rows.width;
+    // The equation that solves a column is laws[solved[column]-1].
+    let mut laws = new_grid(width);
+    let mut solved: Vec<u64> = vec_new();
+    for i in 0usize..width { push(&mut solved,0); }
+    for r in 0usize..height(&rows) {
+        let mut plain = true;
+        for i in 1usize..width { if at(&rows,r,i) != 0 { plain = false; } }
+        if plain { continue; }
+        for i in 0usize..width { if at(&rows,r,i) == np_num::MIN { return false; } }
+        if !first(&rows,r) { continue; }
+        let mut paired = false;
+        for q in 0usize..height(&rows) { if !paired { paired = opposite(&rows,r,q); } }
+        if !paired { continue; }
+        let mut row = new_grid(width);
+        blank_row(&mut row);
+        for i in 0usize..width { write(&mut row,0,i,at(&rows,r,i)); }
+        for j in 1usize..width {
+            if solved[j] != 0 { if !clear(&mut row,0,j,&laws,(solved[j]-1) as usize) { return false; } }
+        }
+        let mut pivot = 0usize;
+        for j in 1usize..width { let v = at(&row,0,j); if v == 1 || v == -1 { pivot = j; } }
+        if pivot == 0 { continue; }
+        if at(&row,0,pivot) == -1 {
+            for i in 0usize..width {
+                let v = np_num::neg(at(&row,0,i));
+                if !v.good { return false; }
+                write(&mut row,0,i,v.v);
+            }
+        }
+        for j in 0usize..height(&laws) { if !clear(&mut laws,j,pivot,&row,0) { return false; } }
+        np_map::append(&mut laws.cells,&row.cells);
+        solved[pivot] = height(&laws) as u64;
+    }
+    if height(&laws) == 0 { return false; }
+    // The value of each class. Two classes with one value are equal.
+    let mut known = new_grid(width);
+    let mut owners: Vec<u64> = vec_new();
+    for i in 0usize..literals.len() {
+        blank_row(&mut known);
+        write(&mut known,i,0,at(&values,i,0));
+        push(&mut owners,literals[i]);
+    }
+    let mut pairs: Vec<u64> = vec_new();
+    for i in 0usize..columns.len() {
+        let row = height(&known);
+        blank_row(&mut known);
+        write(&mut known,row,i+1,1);
+        if solved[i+1] != 0 { if !clear(&mut known,row,i+1,&laws,(solved[i+1]-1) as usize) { return false; } }
+        let mut other = row;
+        for j in 0usize..row { if other == row && same_row(&known,row,j) { other = j; } }
+        if other == row { push(&mut owners,columns[i]); continue; }
+        push(&mut pairs,columns[i]);
+        push(&mut pairs,owners[other]);
+        // The latest class answers for the value.
+        owners[other] = columns[i];
+        drop_row(&mut known);
+    }
+    for i in 0usize..pairs.len()/2 { merge(&mut c,pairs[2*i] as usize,pairs[2*i+1] as usize); }
+    c.changed
+}
+
+fn add(g: &mut Grid, cells: &[u64], sign: i128) uses alloc {
+    let row = height(&g);
+    blank_row(&mut g);
+    for i in 0usize..cells.len() { write(&mut g,row,i,sign*((cells[i] as i128)-1)); }
+}
+#[test]
+fn only_paired_rows_give_an_equality() uses alloc {
+    // a = b + c and d = a - c give b = d. Each cell stands for its value
+    // plus one.
+    let sum = [1u64,2,0,0,1];
+    let difference = [1u64,2,1,0,0];
+    let columns = [1u64,2,3,4];
+    let none: Vec<u64> = vec_new();
+    let values = new_grid(1);
+    let mut rows = new_grid(5);
+    add(&mut rows,&sum,1);
+    add(&mut rows,&sum,-1);
+    add(&mut rows,&difference,1);
+    let mut open = np_classes::new_classes(6);
+    assert !propagate(&rows,&columns,&none,&values,&mut open);
+    add(&mut rows,&difference,-1);
+    let mut c = np_classes::new_classes(6);
+    assert propagate(&rows,&columns,&none,&values,&mut c);
+    assert np_classes::root(&mut c,4) == 2;
+    assert np_classes::root(&mut c,1) == 1 && np_classes::root(&mut c,3) == 3;
+}

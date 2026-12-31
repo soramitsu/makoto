@@ -1,0 +1,172 @@
+// Objectives used only by the wide box tests. No objective consults a
+// fitted model, its estimates, or the solver's index of measured points.
+use domain::Axis;
+
+pub const FLAT: usize = 0;
+pub const CURSOR: usize = 1;
+pub const JOINT: usize = 2;
+pub const GRID: usize = 3;
+pub const DISTANCE: usize = 4;
+pub const PINNED: usize = 5;
+pub const SLOPE: usize = 6;
+pub const CUBIC: usize = 7;
+pub const LINEAR: usize = 8;
+pub const FAILURE: usize = 9;
+pub const CROSS: usize = 10;
+pub const SHARP: usize = 11;
+pub const RIDGE: usize = 12;
+pub const KINK: usize = 13;
+pub const ROUNDED: usize = 14;
+pub const TEXTURE: usize = 15;
+
+#[derive(Copy)]
+pub struct Source {
+    pub prefix: usize,
+    pub calls: usize,
+    pub kind: usize,
+    pub a: BigInt,
+    pub b: BigInt,
+    pub c: BigInt,
+    pub power: usize,
+    pub seed: u64,
+    pub error: [u8;6],
+}
+
+pub fn new(kind: usize) -> Source {
+    Source { prefix: 0, calls: 0, kind: kind, a: 0, b: 0, c: 0, power: 1,
+             seed: 0, error: [0u8;6] }
+}
+
+pub fn guided(s: &Source) -> bool { s.kind == RIDGE || s.kind == KINK }
+pub fn done(s: &Source) -> bool { false }
+
+// Independent objectives for simultaneous moves. Only the guide sees the
+// offsets in the ridge and kink cases. A proposal still needs a measurement.
+fn absolute(x: BigInt) -> BigInt { if x < 0 { -x } else { x } }
+
+fn cross(x: &[BigInt]) -> BigInt {
+    assert x.len() == 4;
+    let mut sum = 1BigInt << 900;
+    for j in 0usize..4 {
+        let v = x[j] - ((1BigInt << ((300+9*j) as u32))-11);
+        sum += v*v*10;
+        for k in j+1..4usize {
+            let w = x[k] - ((1BigInt << ((300+9*k) as u32))-11);
+            let coefficient = (j as BigInt)-(k as BigInt)*2+1;
+            sum += v*w*coefficient;
+        }
+    }
+    sum
+}
+
+// Each coordinate alternates sign at the minimum. The square of the sum
+// couples the coordinates even where rounding masks individual steps.
+fn tilted(x: &[BigInt], bits: usize) -> BigInt {
+    let center = (1BigInt << (bits as u32))+17;
+    let mut squares = 0BigInt;
+    let mut sum = 0BigInt;
+    for j in 0usize..x.len() {
+        let v = if j%2 == 0 { x[j]-center } else { x[j]+center };
+        squares += v*v;
+        sum += v;
+    }
+    squares+sum*sum
+}
+
+fn interaction(s: &Source, x: &[BigInt], guide: bool) -> BigInt {
+    assert !guide || s.kind == RIDGE || s.kind == KINK;
+    if s.kind == CROSS { return cross(&x); }
+    if s.kind == ROUNDED {
+        assert s.a > 0;
+        return tilted(&x,s.power)/s.a;
+    }
+    assert x.len() == 2;
+    if s.kind == SHARP {
+        let a = (1BigInt << 200)+1;
+        let b = -(1BigInt << 150);
+        return absolute(x[0]+x[1]-a)*9+absolute(x[0]-x[1]-b+1);
+    }
+    if s.kind == RIDGE {
+        let along = x[0]+x[1]-(1BigInt << 200);
+        let across = x[0]-x[1]*3+40;
+        if guide { return absolute(along-s.a)+absolute(across-s.b)*5; }
+        return absolute(along)+absolute(across)*5;
+    }
+    if s.kind == KINK {
+        let delta = x[0]-((1BigInt << 200)+12345);
+        let sum = x[0]+x[1];
+        if guide { return absolute(delta-s.a)+absolute(sum); }
+        return absolute(delta)+absolute(sum*3);
+    }
+    assert s.kind == TEXTURE;
+    let odd = x[0]*1000003+x[1]*7919;
+    tilted(&x,220)+(odd*odd)%((1BigInt << 40)-87)
+}
+
+pub fn predict(s: &mut Source, data: &[BigInt], x: &[BigInt]) -> Option<BigInt> uses alloc {
+    assert guided(&s);
+    Some(interaction(&s,&x,true))
+}
+
+fn grid(seed: u64, x: &[BigInt]) -> BigInt {
+    let mut row = seed;
+    for j in 0usize..x.len() {
+        let value = x[j] as i64;
+        row = row ^ (value as% u64);
+        row = (row ^ (row >> 30)) *% 0xbf58476d1ce4e5b9;
+        row = (row ^ (row >> 27)) *% 0x94d049bb133111eb;
+        row = row ^ (row >> 31);
+    }
+    ((row%97) as BigInt)-40
+}
+
+fn cost(s: &Source, x: &[BigInt]) -> BigInt {
+    if s.kind == FLAT { return 0; }
+    if s.kind == GRID { return grid(s.seed,&x); }
+    if s.kind == CURSOR {
+        assert x.len() == 48;
+        for j in 0usize..48 {
+            if (x[j] != 0) != (j < 2) { return 0; }
+        }
+        return -1;
+    }
+    if s.kind == JOINT { return if x[0] > 0 && x[1] > 0 { 0BigInt } else { 1BigInt }; }
+    if s.kind == DISTANCE {
+        let v = domain::abs(x[0]-s.a);
+        let mut y = v;
+        if s.power == 2 || s.power == 4 { y = v*v; }
+        if s.power == 4 { y = y*y; }
+        return s.b+s.c*y;
+    }
+    if s.kind == PINNED {
+        assert x[0] >= 0 && x[1] == -(1BigInt << 704);
+        return domain::abs(x[0]-s.a)+domain::abs(x[2]+13);
+    }
+    if s.kind == SLOPE { return x[0]*3-x[1]; }
+    if s.kind == CUBIC { return x[0]*x[0]*x[0]; }
+    if s.kind == LINEAR { return -x[0]-s.a; }
+    interaction(&s,&x,false)
+}
+
+pub fn observe(s: &mut Source, bounds: &[Axis], data: &[BigInt],
+               x: &[BigInt], start: usize) -> Option<BigInt> uses time, io, alloc {
+    assert x.len() == bounds.len() && data.len() == s.prefix+s.calls*(x.len()+1);
+    for j in 0usize..x.len() {
+        assert !bounds[j].lower || x[j] >= bounds[j].lo;
+        assert !bounds[j].upper || x[j] <= bounds[j].hi;
+    }
+    for i in 0usize..s.calls {
+        let mut same = true;
+        for j in 0usize..x.len() {
+            if data[s.prefix+i*(x.len()+1)+j] != x[j] { same = false; break; }
+        }
+        assert !same;
+    }
+    s.calls += 1;
+    if s.kind == FAILURE {
+        let message = b"failed";
+        for i in 0usize..6 { s.error[i] = message[i]; }
+        return None;
+    }
+    Some(cost(&s,&x))
+}

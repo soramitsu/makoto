@@ -1,0 +1,67 @@
+// Observe the production validator.
+//   validator bridge ROWS CORE...
+//     Compare the types, call graphs and dependency graphs of the programs
+//     with the rows of the Lean probes. A row that differs ends the run with
+//     status 2 and one line on standard error.
+//   validator join JOINS BRANCHES NESTED WINDOWS DIR
+//     Compare initialization states and verdicts with four tables. DIR has
+//     the list `packages` and the Core of each package as NAME.json.
+//   validator service CORE
+//     Print the states of the three Echo functions that use handles.
+//   validator nested DIR
+//     Print the state after every nested statement of the packages.
+use std::file_args::path_argument;
+
+fn join() -> Option<()> uses alloc,env,fs,io {
+    let joins = path_argument(2)?;
+    let branches = path_argument(3)?;
+    let nested = path_argument(4)?;
+    let windows = path_argument(5)?;
+    let dir = path_argument(6)?;
+    let one = s1_flow::joins(&joins)?;
+    let two = s1_flow::branches(&branches)?;
+    let three = s1_flow::nested(&nested)?;
+    s1_flow::windows(&windows,&dir)
+}
+// Every argument from number `first` on.
+fn paths(first: usize, count: usize) -> Option<Vec<Vec<u8>>> uses alloc,env {
+    let mut files: Vec<Vec<u8>> = vec_new();
+    let ok = vec_try_reserve(&mut files,count);
+    if !ok { return None; }
+    for i in first..count { let path = path_argument(i)?; vec_push(&mut files,path); }
+    Some(files)
+}
+fn bridge(count: usize) -> Option<u64> uses alloc,env,fs,io {
+    let rows = path_argument(2)?;
+    let files = paths(3,count)?;
+    Some(s1_graphs::bridge(&rows,&files))
+}
+fn one(mode: &[u8]) -> Option<()> uses alloc,env,fs,io {
+    let path = path_argument(2)?;
+    if std::bytes::equal(&mode,b"service") { return s1_flow::service(&path); }
+    s1_flow::nested_exits(&path)
+}
+fn arguments() -> usize uses env {
+    let mut one = [0u8;1];
+    let mut n = 1usize;
+    while n < 1000 && os_arg(n,&mut one) != -2 { n += 1; }
+    n
+}
+fn run() -> u64 uses alloc,env,fs,io {
+    let count = arguments();
+    let mode = match path_argument(1) { Some(mode) => mode, None => { return 3; }, };
+    if std::bytes::equal(&mode,b"bridge") && count > 3 {
+        match bridge(count) { Some(status) => { return status; }, None => { return 1; }, }
+    }
+    let mut done: Option<()> = None;
+    if std::bytes::equal(&mode,b"join") && count == 7 { done = join(); }
+    else if (std::bytes::equal(&mode,b"service") || std::bytes::equal(&mode,b"nested")) && count == 3 { done = one(&mode); }
+    else { return 3; }
+    match done { Some(_) => 0, None => 1, }
+}
+fn main() -> u8 uses alloc,env,fs,io {
+    let status = run();
+    if status == 3 { eprint_bytes(b"usage: validator bridge ROWS CORE... | join JOINS BRANCHES NESTED WINDOWS DIR | service CORE | nested DIR\n"); return 3; }
+    if status == 1 { eprint_bytes(b"validator: the observation failed\n"); }
+    status as u8
+}

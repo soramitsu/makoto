@@ -84,6 +84,7 @@ for kind in seed checked; do
     grep -Fxq 'sha256:93c6c8fc34b62baa39d7354d73043154a93a806e75bdfcbe4934483ba9ad9313 2' "$tmp/exact.count"
     grep -Fxq 'sha256:224a92ac83509d7cdbce568d076ba5c430048fc2179d5f105af10188bc90072a 4' "$tmp/preview.count"
     "$tool" digest "$tmp/exact" 0 > "$tmp/pin"
+    sh "$here/pair-check.sh" "$tool" "$tmp/preview"
 
     # Two call sites share one function ID, and each incurs its full
     # cost. Repeated doubling crosses the per-row limit after 20 levels.
@@ -151,12 +152,14 @@ for kind in seed checked; do
     reject account "$tmp/exact" "$tmp/preview" "$tmp/bad"
 done
 
-# Check both command adapters against the locked Reading library, including
+# Check all four command adapters against the locked Reading library, including
 # the actual emitted functions. Do not charge the original forwarding body.
 export MAKOTO_TOOLS="$tools"
 export MAKOTO_BIT_TREE_CHECKED="$MEMORY_ARRAY_TOOLS/checked"
 export MAKOTO_MEMORY_CHECKED="$MEMORY_ARRAY_TOOLS/checked"
-for mode in bit_tree memory; do
+export MAKOTO_DISCOVER_CHECKED="$MEMORY_ARRAY_TOOLS/checked"
+export MAKOTO_REPRESENTATION_CHECKED="$MEMORY_ARRAY_TOOLS/checked"
+for mode in bit_tree memory discover representation; do
     sh "$here/../$mode/learn.sh" "$fixture" --item tone::exact --as tone::preview \
         --samples 512 --max-error 0 --measure-core --out "$tmp/$mode"
     jq -e '.teacher_model == "sha256:93c6c8fc34b62baa39d7354d73043154a93a806e75bdfcbe4934483ba9ad9313"
@@ -165,6 +168,8 @@ for mode in bit_tree memory; do
     cmp "$fixture/src/tone.spec.mkt" "$tmp/$mode/src/tone.spec.mkt"
 done
 cmp "$tmp/bit_tree/src/tone.mkt" "$tmp/memory/src/tone.mkt"
+cmp "$tmp/bit_tree/src/tone.mkt" "$tmp/discover/src/tone.mkt"
+cmp "$tmp/bit_tree/src/tone.mkt" "$tmp/representation/src/tone.mkt"
 jq '.validation | del(.teacher_steps,.candidate_steps)' "$tmp/bit_tree/learn.json" > "$tmp/panels"
 "$tool" account "$tmp/exact" "$tmp/preview" "$tmp/panels" > "$tmp/forwarding"
 grep -Fq '"teacher_steps":10240,"candidate_steps":20480' "$tmp/forwarding"
@@ -186,4 +191,4 @@ then exit 1; fi
 test ! -e "$tmp/rejected"
 test ! -s "$tmp/out"
 grep -Fq 'unsupported or ambiguous record reader' "$tmp/err"
-echo 'Both compilers matched all 11 reviewed Norito graphs. Both fitted libraries matched the Reading identity and step totals.'
+echo 'Both compilers matched all 11 reviewed Norito graphs. All four fitted libraries matched the Reading identity and step totals.'

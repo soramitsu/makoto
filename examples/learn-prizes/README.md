@@ -10,9 +10,9 @@ the separate status of the Millennium Prize Problems.
 
 | Goal | Evidence so far | Next experiment or dependency |
 | --- | --- | --- |
-| [Elf Calculator](../learn-elf-calculator/README.md#choosing-a-graph-before-generating-programs) • minimize valid program length | On 56 new private puzzles Scout used 16,758 instructions against 16,772 for Orbit. It matched the shorter of two full searches on every puzzle. One win and 55 ties. Earlier, Learn and chain frequency picked the same 16 of 64 for a second search. Both lost to a seeded shuffle. | Test graph choice on more puzzles with conflicting ratios and offsets. Use independent batches, multiple random seeds and recorded compute limits. Eligibility and access to all 1,000 scored IDs remain unconfirmed. |
-| [Rational septuple](../learn-diophantine/README.md#exchanging-members-of-19-pair-sets) • satisfy all 21 pairs | From 32 of the 2,805 additions to the catalog of 5,662, bounded single exchanges on 544 proposals stopped at 19 pairs. The separate signed pool of 35,712 values had no 20 or 21. The earlier 20-pair example remains closest. | Sample beyond low parameter heights, add proposals from other sextuple families, and compare common neighbors of five-cliques. Send any complete result through the [integer checker](../learn-diophantine/README.md#replaying-integer-witnesses). |
-| [Earth–Moon](../learn-earth-moon/README.md) • certify at least ten colors | For the seven connected cut patterns with A of order 19, [four independent triples](../learn-earth-moon/FOUR-A.md) are necessary. If all triples pairwise intersect, proposed minima rise to [six](../learn-earth-moon/WINGS.md) without an independent four and [fifteen](../learn-earth-moon/FOUR-K.md) with one. The order bound stays at 38. | Use the [five-cycle restriction at equality](../learn-earth-moon/FIFTEEN-A.md) and test disjoint triangles with one repeated edge. Review the deductions and prior work before any claim. Best graph still needs nine colors. |
+| [Elf Calculator](../learn-elf-calculator/README.md#testing-one-channel-change-before-generation) • minimize valid program length | Pivot improved earlier totals by 77 and 45 instructions. On 80 withheld and 48 stress puzzles it tied Scout byte for byte at 23,938 and 12,497 instructions respectively. All 19 second-search policies tied on the withheld batch. | Test the cost of extra channels on new families. Preserve [puzzle 3](../learn-elf-calculator/FRESH.md) as a loss against Orbit. Eligibility and access to all 1,000 scored IDs remain unconfirmed. |
+| [Rational septuple](../learn-diophantine/CATALOG.md) • satisfy all 21 pairs | Among 67,902 signed values from 5,662 local sextuples there were three known 20-pair sets and no 21. Adding controls recovered all 27 references. The only unextended five in the enlarged pool had no sixth through reduced height 10¹². | Use other parametric families for new values. Search the joint neighborhoods of the 44 additional sextuples and replay any complete seven through the [integer checker](../learn-diophantine/README.md#replaying-integer-witnesses). |
+| [Earth–Moon](../learn-earth-moon/README.md) • certify at least ten colors | For the seven connected cuts with A of order 19, [four independent triples](../learn-earth-moon/FOUR-A.md) are necessary. If every two meet, the proposed minimum is [six](../learn-earth-moon/WINGS.md) without an independent four and [sixteen](../learn-earth-moon/MATCH-FIFTEEN.md) with one. A [separate computation](../learn-earth-moon/CYCLE15.md) checks exclusion of fifteen. | Review the [next case](../learn-earth-moon/SIXTEEN-NOTES.md) and test disjoint triples. The proposed order bound stays at 38. The best graph still needs nine colors. |
 
 ## Other active studies
 
@@ -68,7 +68,10 @@ It replays the synthetic sets and the Elf example.
 It exports and scores rectangular and tilted packings and runs the
 angle, wide-patch and boundary searches. It tests rejection of a partial Elf input in
 scored mode and of a truncated packing. It never fetches or submits data.
-The [signed exchange pool](../learn-diophantine/README.md#joining-all-signs-across-starting-sets),
+The extended run now also checks the signed catalog, its integer
+witnesses, the equality enumeration at fifteen and the two new Elf
+batches. The [height extension to 10¹²](../learn-diophantine/CATALOG.md),
+[signed exchange pool](../learn-diophantine/README.md#joining-all-signs-across-starting-sets),
 [independent pair checker](../learn-diophantine/README.md#replaying-integer-witnesses),
 [filter comparison](../learn-diophantine/ablation/README.md),
 [catalog audit](../learn-ramsey/catalog/README.md),
@@ -137,6 +140,15 @@ exchange graphs and the pairwise-intersection arguments. The contact
 enumeration checks the bipartite cases of the four-clique argument.
 Claude Desktop controls timed out again. These additions came from
 local agents and the coordinating session.
+Edition 24 adds the signed catalog, deeper height test, Pivot and
+two further synthetic batches. It includes the hand proof at fifteen,
+a separate Makoto enumeration and a draft for sixteen. A [partial
+check](../learn-earth-moon/deletions16/README.md) covers its two
+largest edge-deletion cases. Local agents
+and the coordinating session produced these changes. Claude Desktop
+Opus 5.6 at extra-high effort reviewed the proof at fifteen and
+suggested clarifications. It treated the cut hypotheses, edge count
+and prescribed set as assumptions. It did not audit the enumerations.
 The individual notes identify public constructions and controls.
 
 The search procedures draw candidates from bounded families. An exhausted

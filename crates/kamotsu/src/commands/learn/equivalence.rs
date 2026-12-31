@@ -5,8 +5,6 @@
 //! every reachable allocation failure prefix, including failure retries.
 mod domain;
 mod failures;
-#[cfg(test)]
-mod tests;
 
 use super::{fit, rows::Rows, shape::Shape};
 use domain::Domain;

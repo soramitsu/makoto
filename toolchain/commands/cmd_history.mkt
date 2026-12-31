@@ -163,12 +163,20 @@ pub fn read_from(dir: i64, d: &mut Doc, problem: &mut Vec<u8>, state: &mut [i64]
         Ok(data) => data,
         Err(code) => {
             state[1] = code;
-            if code != -2 { let words = host::message(code); put(&mut problem,&words); }
+            // The host call refuses anything else with EINVAL.
+            if code == -22 { put(&mut problem,b"expected a regular file"); }
+            else if code != -2 { let words = host::message(code); put(&mut problem,&words); }
             return NONE;
         },
     };
-    let made = cert_json::parse(&bytes,&mut d,&mut problem);
-    if made == NONE || problem.len() > 0 { state[0] = 1; return NONE; }
+    let mut wrong: Vec<u8> = vec_new();
+    let made = cert_json::parse(&bytes,&mut d,&mut wrong);
+    if made == NONE || wrong.len() > 0 {
+        state[0] = 1;
+        let skip = if std::bytes::starts_with(&wrong,b"invalid JSON: ") { 14usize } else { 0usize };
+        put(&mut problem,&wrong[skip..wrong.len()]);
+        return NONE;
+    }
     if !valid(&d,made) { state[0] = 1; put(&mut problem,b"the file does not have the fields of a build history"); return NONE; }
     made
 }

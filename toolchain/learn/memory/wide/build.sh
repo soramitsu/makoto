@@ -7,6 +7,8 @@ architecture=${3:-memory}
 case $architecture in
     memory) modules='model cache dictionary regions memory pack projections' ;;
     bit-tree) modules='forest' ;;
+    discover) modules='forest support factor graph' ;;
+    representation) modules='model probes places expansion' ;;
     *) exit 2 ;;
 esac
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
@@ -41,7 +43,9 @@ names=$(sed -n 's/^mod \([a-z_]*\);$/\1/p' "$tmp/src/driver.mkt")
     for name in $names; do
         case "$architecture/$name" in
             */oracle|*/data|*/paths|memory/adapter|memory/projections) src=$here ;;
-            bit-tree/forest|bit-tree/adapter|bit-tree/render|bit-tree/report) src=$here/../../bit_tree ;;
+            */forest|bit-tree/adapter|bit-tree/render|bit-tree/report) src=$here/../../bit_tree ;;
+            discover/support|discover/factor|discover/graph|discover/adapter|discover/render|discover/report) src=$here/../../discover ;;
+            representation/model|representation/probes|representation/places|representation/expansion|representation/adapter|representation/render|representation/report) src=$here/../../representation ;;
             *) src=$here/.. ;;
         esac
         cp "$src/$name.mkt" "$tmp/src/"

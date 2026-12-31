@@ -1,0 +1,197 @@
+// The rows that the validator observers read and print. A row is one line of
+// compact JSON. An initialization state is null where control does not arrive,
+// and otherwise
+//   [[whole],[maybe],[[place,definite]],[[place,variant]],[[place,local]]]
+// with the facts in the order in which the validator holds them.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use core_ids::PLACE_LOCAL;
+use core_ids::PLACE_PROJ;
+use core_ids::PROJRANGE_0;
+use core_ids::PROJRANGE_1;
+use core_ids::PROJ_RANGE;
+use val_flow::Facts;
+use val_flow::Path;
+use val_flow::State;
+use val_flow::fact_path;
+use val_flow::fact_value;
+use wire::Layout;
+
+pub fn put(out: &mut Vec<u8>, text: &[u8]) uses alloc { core_types::put(&mut out,&text); }
+pub fn put_number(out: &mut Vec<u8>, n: u64) uses alloc {
+    let mut digits = [0u8;20];
+    let mut at = 20usize;
+    let mut left = n;
+    while at == 20 || left > 0 {
+        at -= 1;
+        digits[at] = 48+((left%10) as u8);
+        left = left/10;
+    }
+    put(&mut out,&digits[at..20]);
+}
+pub fn put_text(out: &mut Vec<u8>, p: &Image, id: u64) uses alloc {
+    let i = id as usize;
+    put(&mut out,&p.bytes[p.starts[i]..p.starts[i+1]]);
+}
+pub fn same_text(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && std::byte_index::compare(&a,&b) == 0 }
+
+// Print why the comparison failed. The caller then ends with an error.
+pub fn failed(message: &[u8]) uses io { eprint_bytes(&message); eprint_bytes(b"\n"); }
+
+// The end of the line that starts at `from`.
+pub fn line_end(text: &[u8], from: usize) -> usize {
+    let mut at = from;
+    while at < text.len() && text[at] != 10 { at += 1; }
+    at
+}
+// Where each line starts, and the end of the text.
+pub fn lines(text: &[u8]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut at = 0usize;
+    while at < text.len() { core_types::append_index(&mut out,at); at = line_end(&text,at)+1; }
+    core_types::append_index(&mut out,text.len());
+    out
+}
+
+// ---- Printing a state --------------------------------------------------------
+
+fn put_flags(out: &mut Vec<u8>, flags: &[u8]) uses alloc {
+    put(&mut out,b"[");
+    for i in 0usize..flags.len() {
+        if i > 0 { put(&mut out,b","); }
+        if flags[i] == 1 { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+    }
+    put(&mut out,b"]");
+}
+fn put_place(out: &mut Vec<u8>, s: &Layout, p: &Image, q: Path) -> Option<()> uses alloc {
+    let step = wire::named(&s,b"Proj")?;
+    put(&mut out,b"{\"local\":");
+    put_number(&mut out,q.local);
+    put(&mut out,b",\"proj\":[");
+    for i in 0usize..q.n as usize {
+        if i > 0 { put(&mut out,b","); }
+        let text = image::encode(&s,step,&p,item(&p,q.proj,i))?;
+        put(&mut out,&text);
+    }
+    put(&mut out,b"]}");
+    Some(())
+}
+fn put_facts(out: &mut Vec<u8>, s: &Layout, p: &Image, f: &Facts, flags: bool) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    for i in 0usize..val_flow::count(&f) {
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        let done = put_place(&mut out,&s,&p,fact_path(&f,i))?;
+        put(&mut out,b",");
+        let v = fact_value(&f,i);
+        if !flags { put_number(&mut out,v); } else if v == 1 { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+pub fn put_state(out: &mut Vec<u8>, s: &Layout, p: &Image, st: &State) -> Option<()> uses alloc {
+    if !st.live { put(&mut out,b"null"); return Some(()); }
+    put(&mut out,b"[");
+    put_flags(&mut out,&st.whole);
+    put(&mut out,b",");
+    put_flags(&mut out,&st.maybe);
+    put(&mut out,b",");
+    let holes = put_facts(&mut out,&s,&p,&st.holes,true)?;
+    put(&mut out,b",");
+    let variants = put_facts(&mut out,&s,&p,&st.variants,false)?;
+    put(&mut out,b",");
+    let lens = put_facts(&mut out,&s,&p,&st.lens,false)?;
+    put(&mut out,b"]");
+    Some(())
+}
+pub fn state_text(s: &Layout, p: &Image, st: &State) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let done = put_state(&mut out,&s,&p,&st)?;
+    Some(out)
+}
+
+// ---- Reading a state ---------------------------------------------------------
+
+fn read_flags(out: &mut Vec<u8>, doc: &[u8], at: usize) -> Option<()> uses alloc {
+    let list = std::json_value::array_offsets(&doc,at)?;
+    for i in 0usize..list.len() {
+        let yes = std::json_value::boolean(&doc,list[i])?;
+        core_types::append_byte(&mut out,if yes { 1 } else { 0 });
+    }
+    Some(())
+}
+// The place in the text as a path whose steps are in `p`.
+fn read_place(s: &Layout, p: &mut Image, doc: &[u8], at: usize) -> Option<Path> uses alloc {
+    let ty = wire::named(&s,b"Place")?;
+    let q = image::decode(&s,ty,&doc[at..std::json::end(&doc,at)])?;
+    let from = get(&q,q.root,PLACE_PROJ);
+    let mut steps: Vec<u64> = vec_new();
+    for i in 0usize..len(&q,from) {
+        let a = item(&q,from,i);
+        let mut b = payload(&q,a);
+        if tag(&q,a) == PROJ_RANGE {
+            let pair = [get(&q,b,PROJRANGE_0), get(&q,b,PROJRANGE_1)];
+            b = image::node(&mut p,&pair)?;
+        }
+        let two = [tag(&q,a), b];
+        let step = image::node(&mut p,&two)?;
+        core_types::append(&mut steps,step);
+    }
+    let proj = image::list(&mut p,&steps)?;
+    Some(Path { local: get(&q,q.root,PLACE_LOCAL), proj: proj, n: steps.len() as u64 })
+}
+fn read_facts(f: &mut Facts, s: &Layout, p: &mut Image, doc: &[u8], at: usize, flags: bool) -> Option<()> uses alloc {
+    let list = std::json_value::array_offsets(&doc,at)?;
+    for i in 0usize..list.len() {
+        let two = std::json_value::array_offsets(&doc,list[i])?;
+        if two.len() != 2 { return None; }
+        let q = read_place(&s,&mut p,&doc,two[0])?;
+        let mut v = 0u64;
+        if flags {
+            let yes = std::json_value::boolean(&doc,two[1])?;
+            if yes { v = 1; }
+        } else { v = std::json_value::unsigned(&doc,two[1])?; }
+        val_flow::learn(&mut f,q,v);
+    }
+    Some(())
+}
+// The state that a row has.
+pub fn read_state(s: &Layout, p: &mut Image, doc: &[u8]) -> Option<State> uses alloc {
+    let mut st = val_flow::new_state(0,0);
+    if same_text(&doc,b"null") { st.live = false; return Some(st); }
+    let list = std::json_value::array_offsets(&doc,0)?;
+    if list.len() != 5 { return None; }
+    let whole = read_flags(&mut st.whole,&doc,list[0])?;
+    let maybe = read_flags(&mut st.maybe,&doc,list[1])?;
+    let holes = read_facts(&mut st.holes,&s,&mut p,&doc,list[2],true)?;
+    let variants = read_facts(&mut st.variants,&s,&mut p,&doc,list[3],false)?;
+    let lens = read_facts(&mut st.lens,&s,&mut p,&doc,list[4],false)?;
+    Some(st)
+}
+
+// ---- Programs ----------------------------------------------------------------
+
+pub fn program(s: &Layout, text: &[u8]) -> Option<Image> uses alloc {
+    let ty = wire::named(&s,b"Program")?;
+    let mut end = text.len();
+    if end > 0 { if text[end-1] == 10 { end -= 1; } }
+    image::decode(&s,ty,&text[0..end])
+}
+pub fn contents(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = match std::fs::read(&path,268435456) { Ok(data) => data, Err(_) => { return None; }, };
+    Some(data)
+}
+// DIR/NAME.json
+pub fn core_path(dir: &[u8], name: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,&dir);
+    put(&mut out,b"/");
+    put(&mut out,&name);
+    put(&mut out,b".json");
+    out
+}

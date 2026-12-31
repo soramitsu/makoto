@@ -1,0 +1,73 @@
+
+// check.sh appends this to std/file_snapshot.mkt, whose private functions do
+// the work. A file that changes its length while it is read cannot be had on
+// demand, but the reader compares two lengths, and the test sets the first.
+
+fn put(path: &[u8], bytes: &[u8]) uses fs { let rc = host::write_new(&path,&bytes,0o666); assert rc == 0; }
+
+// Read `size` bytes of a file that was measured to have that many.
+fn measured_as(path: &[u8], size: usize) -> i64 uses alloc,fs {
+    let h = os_open(&path,path.len(),0);
+    assert h >= 0;
+    let mut data = match read_buffer(size) { Some(bytes) => bytes, None => { return -12; }, };
+    let rc = fill(h,&mut data,true);
+    let closed = os_close(h);
+    assert closed == 0;
+    if rc == 0 { assert equal(&data,b"abc"); }
+    rc
+}
+
+fn length(size: u64, limit: usize) -> i64 { let n = match read_length(size,limit,true) { Ok(n) => n, Err(e) => { return e; }, }; n as i64 }
+
+fn whole_of(path: &[u8], limit: usize) -> i64 uses alloc,fs {
+    let data = match read(&path,limit) { Ok(bytes) => bytes, Err(e) => { return e; }, };
+    assert equal(&data,b"abc");
+    0
+}
+
+#[test]
+fn source_reads_detect_shorter_and_longer_files() uses alloc,fs {
+    put(b"file",b"abc");
+    for size in 0usize..9 {
+        let rc = measured_as(b"file",size);
+        if size == 3 { assert rc == 0; } else { assert rc == -5; }
+    }
+    // The limit of cert_sources, and the largest length there is.
+    let most = length(0xffffffffffffffff,9223372036854775807);
+    assert most == -27;
+    let whole = whole_of(b"file",3);
+    assert whole == 0;
+    let short = whole_of(b"file",2);
+    assert short == -27;
+}
+
+// What differs after the last byte was read: a longer file, or another one
+// of the same bytes under the name.
+#[test]
+fn a_file_that_changed_until_the_end_is_refused() uses alloc,fs {
+    for way in 0usize..3 {
+        let path: &[u8] = b"changing";
+        if host::present(&path) { let gone = os_unlink(&path,path.len()); assert gone == 0; }
+        put(&path,b"abc");
+        let h = os_open(&path,path.len(),0);
+        assert h >= 0;
+        let mut before = [0u8;64];
+        let start = os_file_snapshot(h,&mut before);
+        assert start >= 0;
+        assert load64(&before,24) == 3;
+        if way == 1 {
+            put(b"longer",b"abcd");
+            let moved = host_calls::sys_rename(b"longer",&path,false);
+            assert moved == 0;
+        }
+        if way == 2 {
+            put(b"same",b"abc");
+            let moved = host_calls::sys_rename(b"same",&path,false);
+            assert moved == 0;
+        }
+        let rc = unchanged(&path,h,&before);
+        if way == 0 { assert rc == 0; } else { assert rc == -5; }
+        let closed = os_close(h);
+        assert closed == 0;
+    }
+}

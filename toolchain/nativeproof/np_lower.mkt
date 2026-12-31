@@ -21,7 +21,6 @@ use np_num::high;
 use np_num::int_value;
 use np_num::join;
 use np_num::low;
-use np_num::magnitude;
 use np_rows::BRANCH;
 use np_rows::Branches;
 use np_rows::add_cell;
@@ -220,32 +219,9 @@ fn scale(s: &mut Lower, a: u64, n: i128) -> u64 uses alloc {
     row
 }
 
-// If the variable part is a multiple g * k, then c + g * k >= 0 exactly when
-// floor(c / g) + k >= 0, since k is an integer.
 fn reduce_row(s: &mut Lower, row: u64) {
-    let mut divisor = 0u128;
-    for i in 1usize..s.f.width {
-        let mut next = magnitude(at(&s,row,i));
-        while next != 0 {
-            let r = divisor % next;
-            divisor = next;
-            next = r;
-        }
-        if divisor == 1 { return; }
-    }
-    if divisor == 0 { return; }
-    if divisor > 170141183460469231731687303715884105727u128 {
-        // The divisor is 2^127. Every coefficient, including the constant,
-        // has the quotient 0 or -1 under floor division by it.
-        for i in 0usize..s.f.width { let v = if at(&s,row,i) < 0 { -1i128 } else { 0i128 }; put(&mut s,row,i,v); }
-        return;
-    }
-    let d = divisor as% i128;
-    for i in 0usize..s.f.width {
-        // The variable coefficients are exact multiples.
-        let q = np_num::div(at(&s,row,i),d);
-        put(&mut s,row,i,q.v);
-    }
+    let width = s.f.width;
+    np_rows::reduce(&mut s.f.cells,2*(row as usize)*width,width);
 }
 
 // Formulas.
@@ -625,6 +601,14 @@ fn translate(g: &Goal, cuts: &mut Cuts, out: &mut Branches, t: &mut Terms) -> bo
     // binders, which does not depend on the choice of identities.
     let mut wide = no_branches();
     if !expand(&s.f,&pending,&mut cuts,&mut wide,&mut t) { return np_rows::refuse_with(&mut out,wide.why); }
+    if cuts.found > 0 {
+        // The rows of the case at a probed split, with every column.
+        let last = np_rows::branch_count(&wide)-1;
+        let rows = wide.list[BRANCH*last+1] as usize;
+        open_branch(&mut out,rows,width);
+        for r in 0usize..rows { for c in 0usize..width { let v = np_rows::cell(&wide,last,r,c); add_cell(&mut out,v); } }
+        return true;
+    }
     let mut order: Vec<u64> = vec_new();
     push(&mut order,0);
     for j in 0usize..binders { if s.columns[j] != 0 { push(&mut order,s.columns[j]); } }
@@ -650,7 +634,7 @@ fn translate(g: &Goal, cuts: &mut Cuts, out: &mut Branches, t: &mut Terms) -> bo
 // are exactly the goal variables that a lowered term mentions, in the order
 // of the binders. A rule on products relies on this.
 pub fn lower(g: &Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
-    let mut cuts = Cuts { at: vec_new(), used: 0 };
+    let mut cuts = Cuts { at: vec_new(), used: 0, from: 0, found: 0 };
     translate(&g,&mut cuts,&mut out,&mut t)
 }
 
@@ -661,8 +645,27 @@ pub fn lower_cuts(g: &Goal, selected: &[u64], out: &mut Branches, t: &mut Terms)
     for i in 1usize..selected.len() { if selected[i-1] >= selected[i] { bad = true; } }
     if bad { return refuse(&mut out,b"invalid native prefix selections",&mut t); }
     let at = np_goal::duplicate(&selected);
-    let mut cuts = Cuts { at: at, used: 0 };
+    let mut cuts = Cuts { at: at, used: 0, from: 0, found: 0 };
     if !translate(&g,&mut cuts,&mut out,&mut t) { return false; }
     if cuts.used < cuts.at.len() { return refuse(&mut out,b"native prefix selection was not reached",&mut t); }
     true
+}
+
+// For a search that chooses the selections. Replay the ones made so far and
+// stop at the first other split from `from` on whose case has at least three
+// rows. The answer is its position, and `out`, which is empty before, has
+// the rows of that case with every column. The answer is 0 when no such
+// split is left, and also when the goal is refused, which gives a reason in
+// `out`. A selection made this way still has to pass `lower_cuts`.
+pub fn probe(g: &Goal, selected: &[u64], from: u64, out: &mut Branches, t: &mut Terms) -> u64 uses alloc {
+    let at = np_goal::duplicate(&selected);
+    let mut cuts = Cuts { at: at, used: 0, from: if from == 0 { 1u64 } else { from }, found: 0 };
+    let mut rest = no_branches();
+    if !translate(&g,&mut cuts,&mut rest,&mut t) { let gone = np_rows::refuse_with(&mut out,rest.why); return 0; }
+    if cuts.found == 0 { return 0; }
+    let rows = rest.list[1] as usize;
+    let columns = rest.list[2] as usize;
+    open_branch(&mut out,rows,columns);
+    for r in 0usize..rows { for c in 0usize..columns { let v = np_rows::cell(&rest,0,r,c); add_cell(&mut out,v); } }
+    cuts.found
 }

@@ -1,0 +1,419 @@
+; The vector length and active count pass from one command to the
+; next. Keep both counters, the signature and the arena saved at
+; this segment's entry. Names, tables and request logs are outputs
+; of the simulation and do not occur in these execution rules.
+(type NcHere (-> BiI RwAddr BiI BiI MsState KsTable BiI BiI MsState Prop))
+(type NcState (-> BiI NcHere))
+(type NcReader (-> MsState NeRead))
+(def NcDef (-> RwAddr JwIndex JfAddr ByteStream BiI MsDecode NcReader PaNode MjSlot NcHere Prop)
+  (fn word RwAddr idx JwIndex at JfAddr s ByteStream z BiI d MsDecode raw NcReader node PaNode k MjSlot P NcHere
+    (Pi u BiI F RwAddr len BiI size BiI S MsState T KsTable p BiI i BiI base MsState
+        v BiI G RwAddr after BiI next BiI used BiI w MsState n MdName b BiI c BiI
+        a MsWord x MsWord U MsState V MsState t MsState
+      (-> (P u F len size S T p i base) (PyRoute MdTrue k (BiLt i i))
+          (NeSmallRaw word idx at s z raw (PnArenaCall node) PyDef u v F len size S used w n b c a x U V
+            x False G after next)
+          (PyType (KsLookup T) d a U V)
+          (MdCall (KsLookup T) d x a w t)
+          (P v G after next t (KsInsert T (d w x) (d w a)) p i base)))))
+(def NcThm (-> RwAddr JwIndex JfAddr ByteStream BiI MsDecode NcReader PaNode MjSlot NcHere Prop)
+  (fn word RwAddr idx JwIndex at JfAddr s ByteStream z BiI d MsDecode raw NcReader node PaNode k MjSlot P NcHere
+    (Pi u BiI F RwAddr len BiI size BiI S MsState T KsTable p BiI i BiI base MsState
+        v BiI G RwAddr after BiI next BiI used BiI w MsState n MdName b BiI c BiI
+        a MsWord x MsWord U MsState V MsState t MsState ty KT id MsWord opaque MsWord out MsState
+      (-> (P u F len size S T p i base) (PyRoute MdTrue k (BiLt i i))
+          (NeSmallRaw word idx at s z raw (PnArenaCall node) PySeal u v F len size S used w n b c a x U V
+            (PyValue x opaque) MdTrue G after next)
+          (PyProbe (KsLookup T) d a U V (PyZero ty))
+          (MdCall (KsLookup T) d x a w t)
+          (node (BiS Pk11) id a t opaque out)
+          (McFresh t out opaque)
+          (P v G after next out (KsInsert T (KsLiteral VEmpty) (d w a)) (BiS p) i base)))))
+(def NcAsk (-> RwAddr JwIndex JfAddr ByteStream BiI MsDecode NcReader PaNode MjSlot NcHere Prop)
+  (fn word RwAddr idx JwIndex at JfAddr s ByteStream z BiI d MsDecode raw NcReader node PaNode k MjSlot P NcHere
+    (Pi u BiI F RwAddr len BiI size BiI S MsState T KsTable p BiI i BiI base MsState
+        v BiI G RwAddr after BiI used BiI t MsState n MdName x MsWord a MsWord w MsState
+      (-> (P u F len size S T p i base) (PyRoute MdTrue k (BiLt i (BiS i)))
+          (NoQuery word idx at s z d (raw base) (PnArenaCall node) T u F len size S v G after used t n x a w)
+          (P v G after used t T p (BiS i) base)))))
+(def NcContinue (-> MjSlot ByteStream BiI BiI NcHere NcHere Prop)
+  (fn count MjSlot s ByteStream seg BiI z BiI P NcHere R NcHere
+    (Pi u BiI F RwAddr len BiI size BiI S MsState T KsTable p BiI i BiI base MsState j BiI
+      (-> (P u F len size S T p i base) (BlSkip s z u j) (PyBreak j z)
+          (Not (OuLast seg count))
+          (R (PyAdvanceCursor j) F len size S T p i S)))))
+(def NcBody (-> RwAddr JwIndex JfAddr MjSlot ByteStream MsDecode NcReader PaNode NcState CeLine)
+  (fn word RwAddr idx JwIndex at JfAddr count MjSlot s ByteStream d MsDecode raw NcReader node PaNode
+      P NcState seg BiI z BiI k MjSlot
+    (let cur (P seg)
+      (And (NcDef word idx at s z d raw node k cur)
+        (And (NcThm word idx at s z d raw node k cur)
+          (And (NcAsk word idx at s z d raw node k cur)
+               (NcContinue count s seg z cur (P (PyAdvanceSegment seg)))))))))
+(def NcDone (-> MjSlot ByteStream NcState MsState KsTable BiI Prop CeLine)
+  (fn count MjSlot s ByteStream P NcState base MsState T KsTable i BiI g Prop
+      seg BiI z BiI k MjSlot
+    (Pi u BiI F RwAddr len BiI size BiI S MsState p BiI j BiI
+      (-> (P seg u F len size S T p i base) (BlSkip s z u j) (PyBreak j z)
+          (OuLast seg count) (PyExit MdTrue (BiNe p BiZ) (BiNe i BiZ)) g))))
+(def NcCycle (-> MsDecode RwMemory RwKey RwFlag RwAddr JwIndex JfAddr ByteStream BiI BiI BiI
+                  MsState MsState KsTable KsTable BiI MjSlot Prop)
+  (fn d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr
+      s ByteStream len BiI l BiI r BiI init MsState base MsState first KsTable T KsTable i BiI count MjSlot
+    (let raw (NeCompact idx at d m key flag word) (let node (PnArena d m key flag word)
+    (Pi g Prop P NcState
+      (-> (Pi F RwAddr (P PySegment PyCursor F BiZ PyUsed init first BiZ BiZ init))
+          (Pi seg BiI z BiI k MjSlot (-> (CeIndex l r len seg z k)
+            (NcBody word idx at count s d raw node P seg z k)))
+          (Pi seg BiI z BiI k MjSlot (-> (CeIndex l r len seg z k)
+            (NcDone count s P base T i g seg z k)))
+          g))))))
+(def NcRun (-> MsDecode RwMemory RwKey RwFlag RwAddr JwIndex JfAddr ByteStream BiI BiI BiI
+                MsState MsState KsTable KsTable BiI Prop)
+  (fn d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr
+      s ByteStream len BiI l BiI r BiI init MsState base MsState first KsTable T KsTable i BiI
+    (Pi g Prop (-> (Pi count MjSlot (-> (PyDispatch MdTrue s len count l r)
+      (NcCycle d m key flag word idx at s len l r init base first T i count) g)) g))))
+
+; Relate the physical state to a logical one. The table, stack, names
+; and log are chosen here, before any predicate on the logical run.
+(def NcTrack (-> RwAddr JwIndex JfAddr ByteStream CeHere NcHere)
+  (fn word RwAddr idx JwIndex at JfAddr s ByteStream R CeHere
+      u BiI F RwAddr len BiI size BiI S MsState T KsTable p BiI i BiI base MsState
+    (Pi g Prop (-> (Pi A PlTable L PlStack N MdNames Q MtLog
+      (-> (NeAt (NvSmall word idx at) (NpSmall word idx at) PlSmallTest s F len size A L N)
+          (R u A size S T N p i Q base) g)) g))))
+(def NcReady (-> RwAddr JwIndex JfAddr ByteStream BiI NcReader PyCodec PaNode Prop)
+  (fn word RwAddr idx JwIndex at JfAddr s ByteStream z BiI raw NcReader atom PyCodec node PaNode
+    (Pi base MsState (NeTurn (NvSmall word idx at) (NpSmall word idx at) PlSmallTest
+      at MaFour s z PkSmallBuiltin (raw base) (atom base) (PnArenaCall node)))))
+(thm NcHold
+  (Pi word RwAddr idx JwIndex at JfAddr s ByteStream R CeHere
+      u BiI F RwAddr len BiI size BiI S MsState T KsTable p BiI i BiI base MsState
+      A PlTable L PlStack N MdNames Q MtLog
+    (-> (NeAt (NvSmall word idx at) (NpSmall word idx at) PlSmallTest s F len size A L N)
+        (R u A size S T N p i Q base)
+        (NcTrack word idx at s R u F len size S T p i base)))
+  (fn word RwAddr idx JwIndex at JfAddr s ByteStream R CeHere
+      u BiI F RwAddr len BiI size BiI S MsState T KsTable p BiI i BiI base MsState
+      A PlTable L PlStack N MdNames Q MtLog
+      here (NeAt (NvSmall word idx at) (NpSmall word idx at) PlSmallTest s F len size A L N)
+      prev (R u A size S T N p i Q base)
+      g Prop give (Pi B PlTable V PlStack M MdNames K MtLog
+        (-> (NeAt (NvSmall word idx at) (NpSmall word idx at) PlSmallTest s F len size B V M)
+            (R u B size S T M p i K base) g))
+    (give A L N Q here prev)))
+
+; Each command rebuilds its logical premise on the tracked table. The
+; vector carries the physical count, equal to the projected successor.
+(thm NcDefStep
+  (-> BiInj BiSep (Pi word RwAddr idx JwIndex at JfAddr s ByteStream z BiI d MsDecode
+      raw NcReader atom PyCodec node PaNode k MjSlot R CeHere
+    (-> (BiNat z) (JwFits word idx BiZ) (JwFits word idx MaOne)
+        (NcReady word idx at s z raw atom node) (CeDef s z d atom node k R)
+        (NcDef word idx at s z d raw node k (NcTrack word idx at s R)))))
+  (fn inj BiInj sep BiSep word RwAddr idx JwIndex at JfAddr s ByteStream z BiI d MsDecode
+      raw NcReader atom PyCodec node PaNode k MjSlot R CeHere
+      nat (BiNat z) f0 (JwFits word idx BiZ) f1 (JwFits word idx MaOne)
+      turns (NcReady word idx at s z raw atom node) step (CeDef s z d atom node k R)
+      u BiI F RwAddr len BiI size BiI S MsState T KsTable p BiI i BiI base MsState
+      v BiI G RwAddr after BiI next BiI used BiI w MsState n MdName b BiI c BiI
+      a MsWord x MsWord U MsState V MsState t MsState
+      prev (NcTrack word idx at s R u F len size S T p i base) route (PyRoute MdTrue k (BiLt i i))
+      run (NeSmallRaw word idx at s z raw (PnArenaCall node) PyDef u v F len size S used w n b c a x U V
+        x False G after next)
+      level (PyType (KsLookup T) d a U V) body (MdCall (KsLookup T) d x a w t)
+    (let sync (NeAt (NvSmall word idx at) (NpSmall word idx at) PlSmallTest s)
+    (let decls (KsInsert T (d w x) (d w a))
+    (let out (fn m BiI (NcTrack word idx at s R v G after m t decls p i base))
+      (prev (out next) (fn A PlTable L PlStack N MdNames Q MtLog
+          here (sync F len size A L N) old (R u A size S T N p i Q base)
+        (NeSmallCommand inj sep word idx at s z raw atom (PnArenaCall node) PyDef u v F len size S
+            used w n b c a x U V x False G after next A L N nat f0 f1 here turns run (out next)
+          (fn C PlTable
+              parsed (PyRaw s z atom (PnArenaCall node) PyDef u v A size S C used w n b c a x U V)
+              eq (BiEq next (PyNext used))
+              end (sync G after (PyNext used) (PyInstall C used s b c x False)
+                (PlSmallGlobal s b c x False L) (MdNew N n x False))
+            (BiSym next (PyNext used) eq out
+              (NcHold word idx at s R v G after (PyNext used) t decls p i base
+                (PyInstall C used s b c x False) (PlSmallGlobal s b c x False L) (MdNew N n x False) Q end
+                (step u A size S T N p i Q base v C used w n b c a x U V t
+                  old route parsed level body))))))))))))
+
+; The stored value is the sealed constant. It becomes the name's word
+; in the vector, the logical table and the name list alike.
+(thm NcThmStep
+  (-> BiInj BiSep (Pi word RwAddr idx JwIndex at JfAddr s ByteStream z BiI d MsDecode
+      raw NcReader atom PyCodec node PaNode k MjSlot R CeHere
+    (-> (BiNat z) (JwFits word idx BiZ) (JwFits word idx MaOne)
+        (NcReady word idx at s z raw atom node) (CeThm s z d atom node k R)
+        (NcThm word idx at s z d raw node k (NcTrack word idx at s R)))))
+  (fn inj BiInj sep BiSep word RwAddr idx JwIndex at JfAddr s ByteStream z BiI d MsDecode
+      raw NcReader atom PyCodec node PaNode k MjSlot R CeHere
+      nat (BiNat z) f0 (JwFits word idx BiZ) f1 (JwFits word idx MaOne)
+      turns (NcReady word idx at s z raw atom node) step (CeThm s z d atom node k R)
+      u BiI F RwAddr len BiI size BiI S MsState T KsTable p BiI i BiI base MsState
+      v BiI G RwAddr after BiI next BiI used BiI w MsState n MdName b BiI c BiI
+      a MsWord x MsWord U MsState V MsState t MsState ty KT id MsWord opaque MsWord out MsState
+      prev (NcTrack word idx at s R u F len size S T p i base) route (PyRoute MdTrue k (BiLt i i))
+      run (NeSmallRaw word idx at s z raw (PnArenaCall node) PySeal u v F len size S used w n b c a x U V
+        (PyValue x opaque) MdTrue G after next)
+      sort (PyProbe (KsLookup T) d a U V (PyZero ty)) body (MdCall (KsLookup T) d x a w t)
+      seal (node (BiS Pk11) id a t opaque out) fresh (McFresh t out opaque)
+    (let sync (NeAt (NvSmall word idx at) (NpSmall word idx at) PlSmallTest s)
+    (let decls (KsInsert T (KsLiteral VEmpty) (d w a))
+    (let value (PyValue x opaque)
+    (let goal (fn m BiI (NcTrack word idx at s R v G after m out decls (BiS p) i base))
+      (prev (goal next) (fn A PlTable L PlStack N MdNames Q MtLog
+          here (sync F len size A L N) old (R u A size S T N p i Q base)
+        (NeSmallCommand inj sep word idx at s z raw atom (PnArenaCall node) PySeal u v F len size S
+            used w n b c a x U V value MdTrue G after next A L N nat f0 f1 here turns run (goal next)
+          (fn C PlTable
+              parsed (PyRaw s z atom (PnArenaCall node) PySeal u v A size S C used w n b c a x U V)
+              eq (BiEq next (PyNext used))
+              end (sync G after (PyNext used) (PyInstall C used s b c value MdTrue)
+                (PlSmallGlobal s b c value MdTrue L) (MdNew N n value MdTrue))
+            (BiSym next (PyNext used) eq goal
+              (NcHold word idx at s R v G after (PyNext used) out decls (BiS p) i base
+                (PyInstall C used s b c value MdTrue) (PlSmallGlobal s b c value MdTrue L)
+                (MdNew N n opaque MdTrue) Q end
+                (step u A size S T N p i Q base v C used w n b c a x U V t ty id opaque out
+                  old route parsed sort body seal fresh)))))))))))))
+
+; The probe witnesses its header, row and type parse. Open that record
+; for the logical request, which appends the check to the same log.
+(thm NcAskStep
+  (-> BiInj BiSep (Pi word RwAddr idx JwIndex at JfAddr s ByteStream z BiI d MsDecode
+      raw NcReader atom PyCodec node PaNode k MjSlot R CeHere
+    (-> (JwFits word idx BiZ) (JwFits word idx MaOne)
+        (NcReady word idx at s z raw atom node) (CeAsk s z d atom node k R)
+        (NcAsk word idx at s z d raw node k (NcTrack word idx at s R)))))
+  (fn inj BiInj sep BiSep word RwAddr idx JwIndex at JfAddr s ByteStream z BiI d MsDecode
+      raw NcReader atom PyCodec node PaNode k MjSlot R CeHere
+      f0 (JwFits word idx BiZ) f1 (JwFits word idx MaOne)
+      turns (NcReady word idx at s z raw atom node) step (CeAsk s z d atom node k R)
+      u BiI F RwAddr len BiI size BiI S MsState T KsTable p BiI i BiI base MsState
+      v BiI G RwAddr after BiI used BiI t MsState n MdName x MsWord a MsWord w MsState
+      prev (NcTrack word idx at s R u F len size S T p i base) route (PyRoute MdTrue k (BiLt i (BiS i)))
+      query (NoQuery word idx at s z d (raw base) (PnArenaCall node) T u F len size S
+        v G after used t n x a w)
+    (let sync (NeAt (NvSmall word idx at) (NpSmall word idx at) PlSmallTest s)
+    (let call (PnArenaCall node)
+    (let goal (NcTrack word idx at s R v G after used t T p (BiS i) base)
+      (prev goal (fn A PlTable L PlStack N MdNames Q MtLog
+          here (sync F len size A L N) old (R u A size S T N p i Q base)
+        (NoCheck inj sep word idx at s z d (raw base) (atom base) call T u F len size S
+            v G after used t n x a w A L N f0 f1 here (turns base) query goal
+          (fn B PlTable role Prop
+              read (PoRaw s z d (atom base) call T u A size S v B used t n role x a w)
+              end (sync G after used B L N)
+            (read goal (fn h BiI b BiI c BiI e BiI U MsState bit Prop ty KT V PlStack
+                header (PqReadHeader s z u h b c n) free (Not (PkSmallBuiltin n))
+                rows (PlRows A size V) hit (PlGlobal V s (PfStart h b) (PfEnd b c) x role bit MdTrue)
+                parse (PtCall s z PlSmallBind PkSmallBuiltin (atom base) call
+                  PfDepth PfMode c e A size S a B used U)
+                probe (PyProbe (KsLookup T) d a U w (PyZero ty)) flag (MdSelect bit)
+                close (BlAccept s z e PfClose v) check (MdCall (KsLookup T) d x a w t)
+              (NcHold word idx at s R v G after used t T p (BiS i) base B L N
+                (MtAdd Q i n role d x a w t) end
+                (step u A size S T N p i Q base h b c e v B used U n role x a w t bit ty V
+                  old route header free rows hit parse probe flag close check)))))))))))))
+(thm NcNextStep
+  (Pi word RwAddr idx JwIndex at JfAddr s ByteStream count MjSlot seg BiI z BiI R CeHere X CeHere
+    (-> (CeContinue count s seg z R X)
+        (NcContinue count s seg z (NcTrack word idx at s R) (NcTrack word idx at s X))))
+  (fn word RwAddr idx JwIndex at JfAddr s ByteStream count MjSlot seg BiI z BiI R CeHere X CeHere
+      step (CeContinue count s seg z R X)
+      u BiI F RwAddr len BiI size BiI S MsState T KsTable p BiI i BiI base MsState j BiI
+      prev (NcTrack word idx at s R u F len size S T p i base) skip (BlSkip s z u j)
+      stop (PyBreak j z) more (Not (OuLast seg count))
+    (prev (NcTrack word idx at s X (PyAdvanceCursor j) F len size S T p i S)
+      (fn A PlTable L PlStack N MdNames Q MtLog
+          here (NeAt (NvSmall word idx at) (NpSmall word idx at) PlSmallTest s F len size A L N)
+          old (R u A size S T N p i Q base)
+        (NcHold word idx at s X (PyAdvanceCursor j) F len size S T p i S A L N Q here
+          (step u A size S T N p i Q base j old skip stop more))))))
+
+; The command premise of CeCycle, for any predicate on its states.
+(def NcRules (-> MjSlot ByteStream BiI BiI BiI MsDecode PyCodec PaNode CeState Prop)
+  (fn count MjSlot s ByteStream len BiI l BiI r BiI d MsDecode atom PyCodec node PaNode P CeState
+    (Pi m BiI z BiI k MjSlot (-> (CeIndex l r len m z k) (CeBody count s d atom node P m z k)))))
+
+; The least state closed under the logical command rules. Its indices
+; do not depend on the predicate, so one table, name list and log serve
+; every predicate that CeCycle may later supply.
+(def NcReach (-> MjSlot ByteStream BiI BiI BiI MsDecode PyCodec PaNode MsState KsTable CeState)
+  (fn count MjSlot s ByteStream len BiI l BiI r BiI d MsDecode atom PyCodec node PaNode
+      init MsState first KsTable
+      seg BiI u BiI A PlTable size BiI S MsState T KsTable N MdNames p BiI i BiI Q MtLog base MsState
+    (Pi P CeState
+      (-> (Pi B PlTable (P PySegment PyCursor B PyUsed init first MdEmpty BiZ BiZ MtNil init))
+          (NcRules count s len l r d atom node P)
+          (P seg u A size S T N p i Q base)))))
+
+(thm NcArms
+  (Pi count MjSlot s ByteStream d MsDecode atom PyCodec node PaNode P CeState seg BiI z BiI k MjSlot
+    (-> (CeBody count s d atom node P seg z k)
+        (Pi g Prop (-> (-> (CeDef s z d atom node k (P seg)) (CeThm s z d atom node k (P seg))
+          (CeAsk s z d atom node k (P seg))
+          (CeContinue count s seg z (P seg) (P (PyAdvanceSegment seg))) g) g))))
+  (fn count MjSlot s ByteStream d MsDecode atom PyCodec node PaNode P CeState seg BiI z BiI k MjSlot
+      body (CeBody count s d atom node P seg z k) g Prop
+      give (-> (CeDef s z d atom node k (P seg)) (CeThm s z d atom node k (P seg))
+        (CeAsk s z d atom node k (P seg))
+        (CeContinue count s seg z (P seg) (P (PyAdvanceSegment seg))) g)
+    (let B (CeThm s z d atom node k (P seg))
+    (let C (CeAsk s z d atom node k (P seg))
+    (let D (CeContinue count s seg z (P seg) (P (PyAdvanceSegment seg)))
+      (body g (fn def (CeDef s z d atom node k (P seg)) rest (And B (And C D))
+        (rest g (fn thm B more (And C D)
+          (more g (fn ask C next D (give def thm ask next))))))))))))
+
+; Closure under one command applies the matching rule of the predicate
+; to the prefix reached so far.
+(thm NcReachStep
+  (Pi count MjSlot s ByteStream len BiI l BiI r BiI d MsDecode atom PyCodec node PaNode
+      init MsState first KsTable seg BiI z BiI k MjSlot
+    (-> (CeIndex l r len seg z k)
+        (CeBody count s d atom node (NcReach count s len l r d atom node init first) seg z k)))
+  (fn count MjSlot s ByteStream len BiI l BiI r BiI d MsDecode atom PyCodec node PaNode
+      init MsState first KsTable seg BiI z BiI k MjSlot index (CeIndex l r len seg z k)
+    (let X (NcReach count s len l r d atom node init first)
+    (let begin (fn P CeState
+      (Pi B PlTable (P PySegment PyCursor B PyUsed init first MdEmpty BiZ BiZ MtNil init)))
+    (let rules (NcRules count s len l r d atom node)
+    (let arms (fn P CeState step (rules P)
+      (NcArms count s d atom node P seg z k (step seg z k index)))
+    (let up (PyAdvanceSegment seg)
+    (let A (CeDef s z d atom node k (X seg)) (let B (CeThm s z d atom node k (X seg))
+    (let C (CeAsk s z d atom node k (X seg)) (let D (CeContinue count s seg z (X seg) (X up))
+      (pair A (And B (And C D))
+        (fn u BiI J PlTable size BiI S MsState T KsTable N MdNames p BiI i BiI Q MtLog base MsState
+            v BiI K PlTable used BiI w MsState n MdName b BiI c BiI
+            a MsWord x MsWord U MsState V MsState t MsState
+            prev (X seg u J size S T N p i Q base) route (PyRoute MdTrue k (BiLt i i))
+            read (PyRaw s z atom (PnArenaCall node) PyDef u v J size S K used w n b c a x U V)
+            level (PyType (KsLookup T) d a U V) body (MdCall (KsLookup T) d x a w t)
+            P CeState start (begin P) step (rules P)
+          (arms P step (P seg v (PyInstall K used s b c x False) (PyNext used) t
+              (KsInsert T (d w x) (d w a)) (MdNew N n x False) p i Q base)
+            (fn def (CeDef s z d atom node k (P seg)) thm (CeThm s z d atom node k (P seg))
+                ask (CeAsk s z d atom node k (P seg)) next (CeContinue count s seg z (P seg) (P up))
+              (def u J size S T N p i Q base v K used w n b c a x U V t
+                (prev P start step) route read level body))))
+        (pair B (And C D)
+          (fn u BiI J PlTable size BiI S MsState T KsTable N MdNames p BiI i BiI Q MtLog base MsState
+              v BiI K PlTable used BiI w MsState n MdName b BiI c BiI
+              a MsWord x MsWord U MsState V MsState t MsState ty KT id MsWord opaque MsWord out MsState
+              prev (X seg u J size S T N p i Q base) route (PyRoute MdTrue k (BiLt i i))
+              read (PyRaw s z atom (PnArenaCall node) PySeal u v J size S K used w n b c a x U V)
+              sort (PyProbe (KsLookup T) d a U V (PyZero ty)) body (MdCall (KsLookup T) d x a w t)
+              seal (node (BiS Pk11) id a t opaque out) fresh (McFresh t out opaque)
+              P CeState start (begin P) step (rules P)
+            (arms P step (P seg v (PyInstall K used s b c (PyValue x opaque) MdTrue) (PyNext used) out
+                (KsInsert T (KsLiteral VEmpty) (d w a)) (MdNew N n opaque MdTrue) (BiS p) i Q base)
+              (fn def (CeDef s z d atom node k (P seg)) thm (CeThm s z d atom node k (P seg))
+                  ask (CeAsk s z d atom node k (P seg)) next (CeContinue count s seg z (P seg) (P up))
+                (thm u J size S T N p i Q base v K used w n b c a x U V t ty id opaque out
+                  (prev P start step) route read sort body seal fresh))))
+          (pair C D
+            (fn u BiI J PlTable size BiI S MsState T KsTable N MdNames p BiI i BiI Q MtLog base MsState
+                h BiI b BiI c BiI e BiI v BiI K PlTable used BiI U MsState
+                n MdName role Prop x MsWord a MsWord w MsState t MsState bit Prop ty KT V PlStack
+                prev (X seg u J size S T N p i Q base) route (PyRoute MdTrue k (BiLt i (BiS i)))
+                header (PqReadHeader s z u h b c n) free (Not (PkSmallBuiltin n))
+                rows (PlRows J size V) hit (PlGlobal V s (PfStart h b) (PfEnd b c) x role bit MdTrue)
+                call (PtCall s z PlSmallBind PkSmallBuiltin (atom base) (PnArenaCall node)
+                  PfDepth PfMode c e J size S a K used U)
+                probe (PyProbe (KsLookup T) d a U w (PyZero ty)) flag (MdSelect bit)
+                close (BlAccept s z e PfClose v) check (MdCall (KsLookup T) d x a w t)
+                P CeState start (begin P) step (rules P)
+              (arms P step (P seg v K used t T N p (BiS i) (MtAdd Q i n role d x a w t) base)
+                (fn def (CeDef s z d atom node k (P seg)) thm (CeThm s z d atom node k (P seg))
+                    ask (CeAsk s z d atom node k (P seg)) next (CeContinue count s seg z (P seg) (P up))
+                  (ask u J size S T N p i Q base h b c e v K used U n role x a w t bit ty V
+                    (prev P start step) route header free rows hit call probe flag close check))))
+            (fn u BiI J PlTable size BiI S MsState T KsTable N MdNames p BiI i BiI Q MtLog base MsState j BiI
+                prev (X seg u J size S T N p i Q base) skip (BlSkip s z u j) stop (PyBreak j z)
+                more (Not (OuLast seg count)) P CeState start (begin P) step (rules P)
+              (arms P step (P up (PyAdvanceCursor j) J size S T N p i Q S)
+                (fn def (CeDef s z d atom node k (P seg)) thm (CeThm s z d atom node k (P seg))
+                    ask (CeAsk s z d atom node k (P seg)) next (CeContinue count s seg z (P seg) (P up))
+                  (next u J size S T N p i Q base j (prev P start step) skip stop more))))))))))))))))))
+
+; Every selected stop is one of the scanner's own numerals.
+(thm NcStopNat
+  (Pi s ByteStream len BiI count MjSlot l BiI r BiI seg BiI z BiI k MjSlot
+    (-> (PyDispatch MdTrue s len count l r) (CeIndex l r len seg z k) (BiNat z)))
+  (fn s ByteStream len BiI count MjSlot l BiI r BiI seg BiI z BiI k MjSlot
+      scan (PyDispatch MdTrue s len count l r) index (CeIndex l r len seg z k)
+    (BfSmallNat s len l r (PyFrameCert s len count l r scan) (BiNat z)
+      (fn nz (BiNat len) both (And (BiNat l) (BiNat r))
+        (index (fn m BiI y BiI slot MjSlot (BiNat y))
+          (left (BiNat l) (BiNat r) both) (right (BiNat l) (BiNat r) both) nz)))))
+
+; A successful physical run supplies its own logical outputs. The exit
+; opens the tracked state once, then answers every logical goal and
+; predicate with that same name list and request log.
+(thm NcReplay
+  (-> BiInj BiSep (Pi d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr
+      s ByteStream len BiI l BiI r BiI init MsState base MsState first KsTable T KsTable count BiI
+    (-> (JfStride at MaFour) (JwFits word idx BiZ) (JwFits word idx MaOne)
+        (NcRun d m key flag word idx at s len l r init base first T count)
+        (Pi p Prop (-> (Pi N MdNames Q MtLog
+          (-> (CeRun d m key flag word s len l r init base first T N count Q) p)) p)))))
+  (fn inj BiInj sep BiSep d MsDecode m RwMemory key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr
+      s ByteStream len BiI l BiI r BiI init MsState base MsState first KsTable T KsTable count BiI
+      stride (JfStride at MaFour) f0 (JwFits word idx BiZ) f1 (JwFits word idx MaOne)
+      run (NcRun d m key flag word idx at s len l r init base first T count)
+      p Prop give (Pi N MdNames Q MtLog
+        (-> (CeRun d m key flag word s len l r init base first T N count Q) p))
+    (run p (fn marks MjSlot scan (PyDispatch MdTrue s len marks l r)
+        cycle (NcCycle d m key flag word idx at s len l r init base first T count marks)
+      (let raw (NeCompact idx at d m key flag word)
+      (let atom (PtCompact d m key flag word) (let node (PnArena d m key flag word)
+      (let R (NcReach marks s len l r d atom node init first)
+      (let P (fn seg BiI (NcTrack word idx at s (R seg)))
+      (let empty (fn index BiI cell PlCell False)
+        (cycle p P
+          (fn F RwAddr
+            (NcHold word idx at s (R PySegment) PyCursor F BiZ PyUsed init first BiZ BiZ init
+              empty PlEmpty MdEmpty MtNil
+              (NeStart (NvSmall word idx at) (NpSmall word idx at) PlSmallTest s F empty)
+              (fn X CeState start (Pi B PlTable
+                    (X PySegment PyCursor B PyUsed init first MdEmpty BiZ BiZ MtNil init))
+                  step (NcRules marks s len l r d atom node X) (start empty))))
+          (fn seg BiI z BiI k MjSlot index (CeIndex l r len seg z k)
+            (let nat (NcStopNat s len marks l r seg z k scan index)
+            (let turns (NoTurns inj sep d m key flag word idx at s z nat stride f0 f1)
+            (let cur (P seg) (let up (PyAdvanceSegment seg)
+            (let A (NcDef word idx at s z d raw node k cur) (let B (NcThm word idx at s z d raw node k cur)
+            (let C (NcAsk word idx at s z d raw node k cur) (let D (NcContinue marks s seg z cur (P up))
+              (NcArms marks s d atom node R seg z k
+                (NcReachStep marks s len l r d atom node init first seg z k index)
+                (And A (And B (And C D)))
+                (fn def (CeDef s z d atom node k (R seg)) thm (CeThm s z d atom node k (R seg))
+                    ask (CeAsk s z d atom node k (R seg)) next (CeContinue marks s seg z (R seg) (R up))
+                  (pair A (And B (And C D))
+                    (NcDefStep inj sep word idx at s z d raw atom node k (R seg) nat f0 f1 turns def)
+                    (pair B (And C D)
+                      (NcThmStep inj sep word idx at s z d raw atom node k (R seg) nat f0 f1 turns thm)
+                      (pair C D
+                        (NcAskStep inj sep word idx at s z d raw atom node k (R seg) f0 f1 turns ask)
+                        (NcNextStep word idx at s marks seg z (R seg) (R up) next)))))))))))))))
+          (fn seg BiI z BiI k MjSlot index (CeIndex l r len seg z k)
+              u BiI F RwAddr n BiI size BiI S MsState q BiI j BiI
+              prev (P seg u F n size S T q count base) skip (BlSkip s z u j) stop (PyBreak j z)
+              last (OuLast seg marks) exit (PyExit MdTrue (BiNe q BiZ) (BiNe count BiZ))
+            (prev p (fn A PlTable L PlStack N MdNames Q MtLog
+                here (NeAt (NvSmall word idx at) (NpSmall word idx at) PlSmallTest s F n size A L N)
+                reach (R seg u A size S T N q count Q base)
+              (give N Q (fn g Prop use (Pi c MjSlot (-> (PyDispatch MdTrue s len c l r)
+                    (CeCycle d m key flag word s len l r init base first T N count Q c) g))
+                (use marks scan (fn h Prop X CeState start (Pi B PlTable
+                      (X PySegment PyCursor B PyUsed init first MdEmpty BiZ BiZ MtNil init))
+                    step (NcRules marks s len l r d atom node X)
+                    done (Pi m1 BiI y BiI slot MjSlot (-> (CeIndex l r len m1 y slot)
+                      (CeDone marks s X base T N count Q h m1 y slot)))
+                  (done seg z k index u A size S q j (reach X start step) skip stop last exit)))))))))))))))))))

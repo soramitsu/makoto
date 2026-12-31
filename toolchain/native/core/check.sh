@@ -25,7 +25,7 @@ cases=$out/cases
 
 # The compiler goes first because it makes the shared runtime module.
 nice -n 10 sh "$here/build.sh" "$seed" "$out" main
-printf '%s\n' mutant fuzz generate | nice -n 10 xargs -P "$jobs" -n 1 sh "$here/build.sh" "$seed" "$out"
+printf '%s\n' mutant fuzz generate owners | nice -n 10 xargs -P "$jobs" -n 1 sh "$here/build.sh" "$seed" "$out"
 
 # Every construct at every type.
 while read -r type most least width kinds; do
@@ -80,6 +80,7 @@ done
 i=$first
 while [ "$i" -lt $((first + generated)) ]; do
     echo "$i" | "$out/fuzz" > "$cases/agree/generated.$i.mkt"
+    echo "$i" | "$out/owners" > "$cases/agree/owners.$i.mkt"
     for level in 1 2; do
         echo "$i $level" | "$out/generate" > "$cases/agree/level$level.$i.mkt"
         { echo "$i"; cat "$cases/agree/level$level.$i.mkt"; } | "$out/fuzz" > "$cases/agree/changed$level.$i.mkt"

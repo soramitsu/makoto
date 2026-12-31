@@ -1,0 +1,55 @@
+// The definitions of a program and what the radix rules read from them.
+//   radix payload RULES CORE NEW_DEFINITIONS
+//   radix publish RULES CORE NEW_DEFINITIONS NEW_OBSERVED
+// RULES is the language version of the package, 1 or 2. The first form
+// requires the reviewed forms of Norito's payload module. The second writes
+// the inventory of every recognized function for ../radix_publication. The
+// module np_radix has radix_forms.mkt.in appended.
+use std::file_args::path_argument;
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+fn complain(what: &[u8]) uses io {
+    eprint_bytes(b"radix: ");
+    eprint_bytes(&what);
+    eprint_bytes(b"\n");
+}
+fn save(path: &[u8], data: &[u8]) -> Option<()> uses alloc, fs {
+    match std::fs::write_new(&path,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+fn functions(w: &mut ob_world::World) -> Option<Vec<u64>> uses alloc {
+    let mut heads: Vec<u64> = vec_new();
+    let fns = image::get(&w.p,w.p.root,core_ids::PROGRAM_SPEC_FNS);
+    for i in 0usize..image::len(&w.p,fns) {
+        let span = image::get(&w.p,image::item(&w.p,fns,i),core_ids::SPECFN_SPAN);
+        let f = ob_render::spec_fn_term(&mut w,i as u64,span)?;
+        ob_term::push(&mut heads,f);
+    }
+    Some(heads)
+}
+fn run() -> Option<()> uses alloc, env, fs, io {
+    let mode = path_argument(1)?;
+    let version = path_argument(2)?;
+    let path = path_argument(3)?;
+    let definitions = path_argument(4)?;
+    let publish = is(&mode,b"publish");
+    if (!publish && !is(&mode,b"payload")) || (!is(&version,b"1") && !is(&version,b"2")) { complain(b"another command"); return None; }
+    let input = match std::file_snapshot::read(&path,268435456) { Ok(data) => data, Err(_) => { return None; }, };
+    let mut w = ob_world::load(&input,(version[0]-48) as u64)?;
+    ob_contract::check(&mut w)?;
+    let d = ob_unfold::definitions(&mut w)?;
+    if publish {
+        let observed = path_argument(5)?;
+        let heads = functions(&mut w)?;
+        let rows = np_radix::publications(&d,&heads,&mut w.t);
+        let text = match rows { Some(x) => x, None => { complain(b"an expression outside the audited schema"); return None; }, };
+        save(&observed,&text)?;
+    } else if !np_radix::payload_forms(&d,&mut w.t) { complain(b"another form in the payload module"); return None; }
+    let defs = ob_defs::defs_text(&mut w)?;
+    save(&definitions,&defs)
+}
+fn main() -> u8 uses alloc, env, fs, io {
+    match run() {
+        Some(_) => 0,
+        None => { complain(b"no observation of the program"); 1 },
+    }
+}

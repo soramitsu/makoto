@@ -1,6 +1,7 @@
 # Prize and eligibility checklist
 
-Checked 30 December 2026 UTC. These are private research notes. No account
+Checked 30 December 2026 UTC. The Clay status page, December update and
+rules were rechecked on 31 December 2026 UTC. These are private notes. No account
 eligibility has been established. No entry, terms acceptance, public post,
 email or claim was made. Recheck the linked official rules, current priority
 and deadlines immediately before any action.

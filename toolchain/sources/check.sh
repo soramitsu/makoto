@@ -10,10 +10,16 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/source-check.XXXXXXXX")
 tmp=$(CDPATH='' cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
+modules=toolchain/base/diag
+for name in text names value toml digest semver codes schema report manifest files sources policy lock; do
+    modules="$modules toolchain/certify/cert_$name"
+done
+for name in toml object git strict lock index catalog graph solve fetch control; do modules="$modules toolchain/sources/src_$name"; done
+# The module paths have no blanks.
+# shellcheck disable=SC2086
 OPTIMIZE=-O1 sh toolchain/build-tool.sh "$compiler" toolchain/sources/main.mkt "$tmp/sources" \
     --std "bytes little_endian path fs directory file_args decimal sha256 byte_index hex utf8 unicode git_tree file_snapshot file_buffer" \
-    --host -- toolchain/base/diag $(printf 'toolchain/certify/cert_%s ' text names value toml digest semver) \
-    $(printf 'toolchain/sources/src_%s ' object git toml strict lock index)
+    --host -- $modules
 sources=$tmp/sources
 
 fail() { echo "check.sh: $*" >&2; exit 1; }
@@ -62,6 +68,40 @@ sed '/^#/d' toolchain/sources/tests/differences.txt | cmp - "$tmp/differences"
 for name in $(env | sed -n 's/^\(GIT_[A-Z_]*\)=.*/\1/p'); do unset "$name"; done
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 umask 022
+
+# Every question about every world, from repositories that git makes here.
+sha256() { if command -v sha256sum > /dev/null; then sha256sum; else shasum -a 256; fi | cut -c1-64; }
+mkdir "$tmp/worlds"
+awk -v dir="$tmp/worlds" -f toolchain/sources/tests/worlds.awk toolchain/sources/tests/worlds.txt
+sed -n 's/^=== //p' toolchain/sources/tests/worlds.txt > "$tmp/names"
+questions=0
+while read -r world; do
+    here=$tmp/worlds/$world
+    for stream in "$here"/*.stream; do
+        repo=${stream%.stream}
+        git init -q --object-format=sha1 --template= "$repo"
+        git -C "$repo" remote add origin "https://github.com/example/${repo##*/}"
+        git -C "$repo" fast-import --quiet < "$stream"
+    done
+    echo "=== $world"
+    while read -r question; do
+        questions=$((questions+1))
+        echo "? $question"
+        # The words of a question have no blanks, and `*` is a range.
+        set -f
+        # shellcheck disable=SC2086
+        if "$sources" solve "$here/store" "$here/index.toml" $question > "$tmp/out" 2> "$tmp/err"; then
+            awk '/^format = / { lock = 1 } !lock { print "> " $0 }
+                versions && NF { gsub(/ = "|"$/, " "); sub(/ $/, ""); print "> " $0 }
+                $0 == "[registry.versions]" { versions = 1 }' "$tmp/out"
+            echo "> lock $(sed -n '/^format = /,$p' "$tmp/out" | sha256)"
+        else sed '$d; /^$/d; s/^/< /' "$tmp/err"; fi
+        set +f
+    done < "$here/questions"
+done < "$tmp/names" > "$tmp/answers"
+sed -n '/^=== /p; /^[?<>] /p' toolchain/sources/tests/worlds.txt > "$tmp/want"
+diff "$tmp/want" "$tmp/answers" >&2 || fail "a world has another answer"
+
 url=https://github.com/example/sample.git
 sha=28b83cafaebf164ed7be81d72f269af91bb250ef4fc6809402590826b52e969f
 repo=$tmp/sample
@@ -184,4 +224,4 @@ settle
 printf 'different\n' > "$tmp/store/$sha/tools.txt"
 refuse "cannot load pinned sample ($sha): tracked-file SHA-256 mismatch" fetch "$tmp/store" sample "$url" "$rev" "$sha"
 settle
-echo "Source store: 1 commit fetched twice at once, 2 exports read back, $count refusals, $locks locks, $indexes indexes, $(wc -l < "$tmp/pairs" | tr -d " ") differences"
+echo "Source store: 1 commit fetched twice at once, 2 exports read back, $count refusals, $locks locks, $indexes indexes, $questions questions, $(wc -l < "$tmp/pairs" | tr -d " ") differences"

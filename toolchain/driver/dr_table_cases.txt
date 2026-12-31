@@ -1,0 +1,654 @@
+# Packages, and what kamotsu of revision 48cecfbf answered on them. `=== NAME`
+# starts a group of packages and `--- file PATH` one of its files. After
+# `--- ask PACKAGE` follow the digest that `kamotsu review` gave, or its reason
+# for a refusal, and parts of the certificate and the lock of a release: the
+# effects, the runtime, the source lock and the source trees of the package and
+# of what it links. `open` lists what the release refused as undeclared, in the
+# order of its messages: by name. The program has them in another order.
+# The packages in language 0.1 leave their proof profile open. The carried
+# module cmp is the one of that revision.
+=== std
+--- file cmp.mkt
+impl Eq for u64 {}
+impl Clone for u64 {}
+impl Ord for u64 {
+    spec fn le(a: u64, b: u64) -> bool { a <= b }
+
+    fn cmp(&self, other: &u64) -> Ordering {
+        if self < other {
+            Ordering::Less
+        } else if self > other {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }
+
+    lemma le_refl(a: u64) {}
+    lemma le_antisym(a: u64, b: u64) {}
+    lemma le_trans(a: u64, b: u64, c: u64) {}
+    lemma le_total(a: u64, b: u64) {}
+}
+--- file cmp.spec.mkt
+/// The three possible outcomes of a total comparison.
+pub enum Ordering { Less, Equal, Greater }
+
+/// Equality in contracts and in the order laws is structural.
+pub trait Eq {}
+
+/// A clone preserves the value. Copy types can return the borrowed value directly.
+pub trait Clone {
+    fn clone(&self) -> Self
+        ensures result == self
+    { self }
+}
+
+/// A total order. Every implementation proves its four laws separately.
+pub trait Ord: Eq {
+    spec fn le(a: Self, b: Self) -> bool;
+    fn cmp(&self, other: &Self) -> Ordering
+        ensures (result == Ordering::Less) == (Self::le(self, other) && self != other)
+        ensures (result == Ordering::Equal) == (self == other);
+    lemma le_refl(a: Self)
+        ensures Self::le(a, a);
+    lemma le_antisym(a: Self, b: Self)
+        requires Self::le(a, b) && Self::le(b, a)
+        ensures a == b;
+    lemma le_trans(a: Self, b: Self, c: Self)
+        requires Self::le(a, b) && Self::le(b, c)
+        ensures Self::le(a, c);
+    lemma le_total(a: Self, b: Self)
+        ensures Self::le(a, b) || Self::le(b, a);
+}
+
+example u64::cmp(7, 9) == Ordering::Less;
+example u64::cmp(7, 7) != Ordering::Greater;
+example u64::clone(7) == 7;
+example u64::clone(7) != 9;
+=== linked
+--- file app/Kamotsu.toml
+[package]
+name = "app"
+version = "2.0.1"
+edition = "2027"
+
+[toolchain]
+makoto = "0.2.0"
+proof_profile = "makoto-linear/4"
+
+[dependencies]
+shapes = { path = "../shapes" }
+
+[capabilities]
+io = true
+alloc = true
+
+[verification]
+memory_safety = "required"
+--- file app/Kotowari.toml
+[specification]
+review_attestations = 0
+
+[capabilities]
+allow = ["alloc", "io"]
+--- file app/src/job.mkt
+use shape::Dot;
+use shape::Shape;
+use shape::pick;
+
+pub fn shown(n: u8) -> u8 {
+    let d = Dot { x: 1, y: true };
+    pick(d.touch(n), 0, true)
+}
+--- file app/src/job.spec.mkt
+pub fn shown(n: u8) -> u8
+    requires n < 9
+    ensures result == n + 1;
+example shown(3) == 4;
+example shown(3) != 3;
+--- file app/src/main.mkt
+mod job;
+use job::shown;
+
+fn main() uses io { print_uint(shown(3) as u64); println(); }
+--- file shapes/Kamotsu.toml
+[package]
+name = "shapes"
+version = "0.3.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.2.0"
+proof_profile = "makoto-linear/4"
+
+[dependencies]
+units = { path = "../units" }
+
+[library]
+modules = ["shape"]
+--- file shapes/src/shape.mkt
+use std::cmp;
+use units::double;
+
+impl Shape for Dot { fn touch(&self, n: u8) -> u8 { n + 1 } }
+pub fn pick<T: Copy>(a: T, b: T, first: bool) -> T { if first { a } else { b } }
+pub fn grown(d: Dot, n: u32) -> u32 { double(n) }
+--- file shapes/src/shape.spec.mkt
+use units::twice;
+
+pub trait Shape {
+    fn touch(&self, n: u8) -> u8
+        requires n < 9
+        ensures result as int == n as int + 1;
+}
+
+#[derive(Copy)]
+pub struct Dot { pub x: u8, pub y: bool }
+
+pub fn pick<T: Copy>(a: T, b: T, first: bool) -> T
+    ensures result == if first { a } else { b };
+example pick(1u8, 2u8, true) == 1;
+example pick(1u8, 2u8, true) != 2;
+
+pub fn grown(d: Dot, n: u32) -> u32
+    requires n <= 9
+    ensures result == twice(n as int);
+example grown(Dot { x: 1, y: true }, 3) == 6;
+example grown(Dot { x: 1, y: true }, 3) != 7;
+example Dot::touch(Dot { x: 1, y: true }, 3) == 4;
+example Dot::touch(Dot { x: 1, y: true }, 3) != 3;
+--- file units/Kamotsu.toml
+[package]
+name = "units"
+version = "1.2.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.2.0"
+proof_profile = "makoto-linear/4"
+
+[library]
+modules = ["area", "units"]
+
+[capabilities]
+alloc = true
+--- file units/Kotowari.toml
+[specification]
+positive_examples = 1
+negative_examples = 1
+
+[capabilities]
+allow = ["alloc"]
+--- file units/src/area.mkt
+use units::double;
+pub fn border(x: u32) -> u32 { double(double(x)) }
+--- file units/src/area.spec.mkt
+use units::twice;
+pub fn border(x: u32) -> u32
+    requires x <= 100
+    ensures result == twice(twice(x as int));
+example border(1) == 4;
+example border(2) == 8;
+example border(1) != 1;
+--- file units/src/units.mkt
+pub fn double(x: u32) -> u32 { x + x }
+--- file units/src/units.spec.mkt
+pub const MOST: u32 = 1000;
+pub spec fn twice(x: int) -> int { x + x }
+pub fn double(x: u32) -> u32
+    requires x <= MOST
+    ensures result == twice(x as int);
+example double(4) == 8;
+example double(0) == 0;
+example double(1) != 1;
+--- ask units
+review sha256:8ca45b80328c50e5c254effecc503ede6f3bd3d643382f360b848deb63714435
+has "capabilities":{"granted":["alloc"],"reachable":[],"used":[]}
+has "language":"0.2.0"
+has "proof_profile":"makoto-linear/4"
+has "runtime":null
+has "source_lock":null
+has "tree":"sha256:c3605892aa00b4d7c2ee082179ac4d8dae2d563d318c5291d520ac6e93b80adc","unsealed":[],"version":"1.2.0"}
+--- ask shapes
+review sha256:b7d4f7d1d0e825fbc25f6d43274eddd0be34221d2c8446e28044238c519129c8
+has "capabilities":{"granted":[],"reachable":[],"used":[]}
+has "language":"0.2.0"
+has "proof_profile":"makoto-linear/4"
+has "runtime":null
+has "source_lock":null
+has "tree":"sha256:cc558f989c2bf8dc063dcab52f220792cbeabfbe01f53ad361a3acf84b3e8f73","unsealed":[],"version":"0.3.0"}
+has "tree":"sha256:2062da2cd0f2e9cb00ad665cf297541e31e0944ca74583842a00d414f966e6df"}
+has "tree":"sha256:da752375484f66bbd672a0e9c1cd2b6d14e24f4326d5dc59e9f0c5302bd13b67"}
+--- ask app
+review sha256:625c16b0b3158c9bd4d9d9f3c6d05b217468132ff765e258554e448158980b05
+has "capabilities":{"granted":["alloc","io"],"reachable":["io"],"used":["io"]}
+has "language":"0.2.0"
+has "proof_profile":"makoto-linear/4"
+has "runtime":null
+has "source_lock":null
+has "tree":"sha256:d2cba7c0e138c1b1a2e6a2aef358d05679d76c00312eb3ebe40268d175da7e37","unsealed":[],"version":"2.0.1"}
+has "tree":"sha256:cc558f989c2bf8dc063dcab52f220792cbeabfbe01f53ad361a3acf84b3e8f73"}
+has "tree":"sha256:2062da2cd0f2e9cb00ad665cf297541e31e0944ca74583842a00d414f966e6df"}
+has "tree":"sha256:da752375484f66bbd672a0e9c1cd2b6d14e24f4326d5dc59e9f0c5302bd13b67"}
+=== old
+--- file old/Kamotsu.toml
+[package]
+name = "old"
+version = "0.1.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.1.0"
+
+[library]
+modules = ["base"]
+--- file old/src/base.mkt
+pub fn value() -> u8 { 7 }
+--- file old/src/base.spec.mkt
+pub fn value() -> u8 ensures result == 7;
+example value() == 7;
+example value() != 8;
+--- file older/Kamotsu.toml
+[package]
+name = "older"
+version = "0.1.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.1.0"
+
+[dependencies]
+old = { path = "../old" }
+
+[capabilities]
+io = true
+--- file older/src/main.mkt
+mod own;
+use own::next;
+fn main() uses io { print_uint(next() as u64); println(); }
+--- file older/src/own.mkt
+use base::value;
+pub fn next() -> u8 { value() + 1 }
+--- file older/src/own.spec.mkt
+pub fn next() -> u8 ensures result == 8;
+example next() == 8;
+example next() != 7;
+--- ask older
+review sha256:2f05f9a63859f87a44a9e9a850a14a0b350ddd7a21565b8556d022e7d73570bc
+has "capabilities":{"granted":["io"],"reachable":["io"],"used":["io"]}
+has "language":"0.1.0"
+has "runtime":null
+has "source_lock":null
+has "tree":"sha256:ceaf8a19b8ea71890b39f0ca7e9dfdf66be6a41da3c0dfa6369731517cb4016e","unsealed":[],"version":"0.1.0"}
+has "tree":"sha256:c96f17ad509f9eb8f5aa825076d44dd295ad5e8819c4c60af5cd1b0467761ede"}
+=== runtime
+--- file timed/Kamotsu.toml
+[package]
+name = "timed"
+version = "0.1.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.2.0"
+proof_profile = "makoto-linear/4"
+
+[capabilities]
+io = true
+time = true
+thread = true
+
+[runtime]
+workers = 3
+max_handles = 4096
+--- file timed/src/main.mkt
+mod own;
+use own::next;
+fn main() uses io { print_uint(next(7) as u64); println(); }
+--- file timed/src/own.mkt
+pub fn next(n: u8) -> u8 { n + 1 }
+--- file timed/src/own.spec.mkt
+pub fn next(n: u8) -> u8 requires n < 9 ensures result == n + 1;
+example next(7) == 8;
+example next(7) != 7;
+--- ask timed
+review sha256:99d3ac26e88117871a3975dd526d51e76d1955d1cb72435e88ec6893ddb1ce78
+has "capabilities":{"granted":["io","thread","time"],"reachable":["io"],"used":["io"]}
+has "language":"0.2.0"
+has "proof_profile":"makoto-linear/4"
+has "runtime":{"max_handles":4096,"task_stack_kib":256,"workers":3}
+has "source_lock":null
+has "tree":"sha256:5c5d513e2bff789116c24db67bdac65f67b3039dfb929e72bd14a5764a0fdbee","unsealed":[],"version":"0.1.0"}
+=== stricter
+--- file base/Kamotsu.toml
+[package]
+name = "base"
+version = "0.1.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.1.0"
+
+[library]
+modules = ["base"]
+
+[capabilities]
+io = true
+--- file base/Kotowari.toml
+[specification]
+positive_examples = 2
+
+[capabilities]
+allow = ["io"]
+--- file base/src/base.mkt
+pub fn value() -> u8 { 7 }
+--- file base/src/base.spec.mkt
+pub fn value() -> u8 ensures result == 7;
+example value() == 7;
+example value() != 8;
+--- file top/Kamotsu.toml
+[package]
+name = "top"
+version = "0.1.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.1.0"
+
+[dependencies]
+base = { path = "../base" }
+
+[library]
+modules = ["top"]
+--- file top/src/top.mkt
+use base::value;
+pub fn next() -> u8 { value() + 1 }
+--- file top/src/top.spec.mkt
+pub fn next() -> u8 ensures result == 8;
+example next() == 8;
+example next() != 7;
+--- ask top
+review sha256:d56b326c6cd35102434c24239fc5e742376bc9972c35e4b9d15d518011721768
+=== traits
+--- file api/Kamotsu.toml
+[package]
+name = "api"
+version = "0.1.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.2.0"
+proof_profile = "makoto-linear/4"
+
+[library]
+modules = ["api"]
+--- file api/src/api.mkt
+pub fn value() -> u8 { 7 }
+enum Own { A(u8), B }
+spec fn seven() -> u8 { 7 }
+impl Amount for One { spec fn good(x: u8) -> bool { match Own::A(x) { Own::A(y) => y == seven(), Own::B => false } } lemma law(x: u8) ensures x == x {} fn read(&self) -> u8 { 7 } }
+impl Amount for u64 { spec fn good(x: u8) -> bool { exists |y: u8| y == x && x == 7 } lemma law(x: u8) ensures x == x {} fn read(&self) -> u8 { 7 } }
+impl Sort for One { fn kind(&self) -> Kind { Kind::B(7) } }
+--- file api/src/api.spec.mkt
+pub fn value() -> u8 ensures result == 7;
+example value() == 7;
+example value() != 8;
+spec fn hidden(x: u8) -> bool { x == 7 }
+pub enum Kind { A, B(u8) }
+pub trait Amount { spec fn good(x: u8) -> bool; lemma law(x: u8) ensures x == x; fn read(&self) -> u8 ensures Self::good(result) && hidden(result); }
+pub trait Sort { fn kind(&self) -> Kind ensures match result { Kind::A => false, Kind::B(n) => n == 7 }; }
+#[derive(Copy)]
+pub struct One { pub a: u8 }
+--- ask api
+review sha256:1f97cb81b09d6590ecafc147c9953b9c93054d6b25424ec65146f4f345fbb8cc
+=== unused-grant
+--- file api/Kamotsu.toml
+[package]
+name = "api"
+version = "0.1.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.2.0"
+proof_profile = "makoto-linear/4"
+
+[library]
+modules = ["api"]
+
+[capabilities]
+io = true
+net = true
+--- file api/src/api.mkt
+pub fn value() -> u8 { 7 }
+--- file api/src/api.spec.mkt
+pub fn value() -> u8 ensures result == 7;
+example value() == 7;
+example value() != 8;
+--- ask api
+review sha256:eb035a5aa8af2e9eaecada15c054a0766a33e98ef2eeb9494a4949012a0f4bba
+has "capabilities":{"granted":["io","net"],"reachable":[],"used":[]}
+has "language":"0.2.0"
+has "proof_profile":"makoto-linear/4"
+has "runtime":null
+has "source_lock":null
+has "tree":"sha256:0fc7a54cbb3e684b5b1d81ba5b549269787406462c7dd849e673209072f7a79d","unsealed":[],"version":"0.1.0"}
+=== open
+--- file api/Kamotsu.toml
+[package]
+name = "api"
+version = "0.1.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.2.0"
+proof_profile = "makoto-linear/4"
+
+[library]
+modules = ["api"]
+--- file api/src/api.mkt
+pub fn value() -> u8 { 7 }
+pub fn free(x: u8) -> u8 { x }
+pub fn spare<T: Copy>(x: T) -> T { x }
+fn used() -> u8 { spare(3u8) }
+pub struct Pair { pub a: u8 }
+impl Pair { pub fn first(&self) -> u8 { self.a } }
+--- file api/src/api.spec.mkt
+pub fn value() -> u8 ensures result == 7;
+example value() == 7;
+example value() != 8;
+--- ask api
+review refused O0915 review requires a spec file declaration for public function `api::api::Pair::first`
+has "unsealed":["api::api::Pair::first","api::free","api::spare<u8>"]
+=== inner-trait
+--- file api/Kamotsu.toml
+[package]
+name = "api"
+version = "0.1.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.2.0"
+proof_profile = "makoto-linear/4"
+
+[library]
+modules = ["api"]
+--- file api/src/api.mkt
+pub fn value() -> u8 { 7 }
+pub trait Amount { fn read(&self) -> u8 ensures result == 7; }
+impl Amount for u8 { fn read(&self) -> u8 { 7 } }
+--- file api/src/api.spec.mkt
+pub fn value() -> u8 ensures result == 7;
+example value() == 7;
+example value() != 8;
+--- ask api
+review refused O0915 review requires a spec file declaration for public function `api::<u8 as api::Amount>::read`
+=== ungranted
+--- file api/Kamotsu.toml
+[package]
+name = "api"
+version = "0.1.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.2.0"
+proof_profile = "makoto-linear/4"
+
+[library]
+modules = ["api"]
+--- file api/src/api.mkt
+pub fn value() -> u8 { 7 }
+pub fn shown() uses io { println(); }
+--- file api/src/api.spec.mkt
+pub fn value() -> u8 ensures result == 7;
+example value() == 7;
+example value() != 8;
+--- ask api
+table refused E0701 `api::shown` uses `io`, which the package's `[capabilities]` do not grant
+=== edited
+--- file Kamotsu.sources.lock
+format = 3
+root = "app"
+editable = ["app"]
+
+[packages.leaf]
+url = "https://github.com/example/leaf.git"
+revision = "d2d6c09d3e3fc1095210b9eca9bdb6e85989d835"
+sha256 = "94badf558e174accf5134934d427e8f27d6c4580982055367f9ee75e079d34b8"
+
+[edges.app]
+leaf = { registry = "example", version = "^1" }
+
+[edges.leaf]
+
+[registry]
+name = "example"
+index_digest = "sha256:d63659c702c550974e319e8cd1cfbe32beb85411f6dffe059304f0cb03648d51"
+
+[registry.versions]
+leaf = "1.0.0"
+--- file Kamotsu.toml
+[package]
+name = "app"
+version = "2.0.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.1.0"
+
+[library]
+modules = ["app"]
+
+[dependencies]
+leaf = { registry = "example", version = "^1" }
+--- file objects/94badf558e174accf5134934d427e8f27d6c4580982055367f9ee75e079d34b8/Kamotsu.toml
+[package]
+name = "leaf"
+version = "1.0.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.1.0"
+
+[library]
+modules = ["leaf"]
+--- file objects/94badf558e174accf5134934d427e8f27d6c4580982055367f9ee75e079d34b8/README
+tracked documentation
+--- file objects/94badf558e174accf5134934d427e8f27d6c4580982055367f9ee75e079d34b8/src/leaf.mkt
+pub fn seven() -> u8 { 7 }
+--- file objects/94badf558e174accf5134934d427e8f27d6c4580982055367f9ee75e079d34b8/src/leaf.spec.mkt
+pub fn seven() -> u8 ensures result == 7;
+example seven() == 7;
+example seven() != 8;
+--- file src/app.mkt
+use leaf::seven;
+pub fn eight() -> u8 { seven() + 1 }
+--- file src/app.spec.mkt
+pub fn eight() -> u8 ensures result == 8;
+example eight() == 8;
+example eight() != 7;
+--- ask .
+review sha256:127f33d789b567ac94c6cdc12801c4f0468a77bea363d92bfd612fe5c6af816f
+has "capabilities":{"granted":[],"reachable":[],"used":[]}
+has "language":"0.1.0"
+has "runtime":null
+has "source_lock":{"digest":"sha256:4084b0a5716e02de2549e95425e0d9ca24679c86490e975eac7a57ec384f97a6","editable":true}
+has "tree":"sha256:d8f16a0e6648232e6aee6a0c79193081ae97af5973d063ab06b36c9ba667f36b","unsealed":[],"version":"2.0.0"}
+has "tree":"sha256:03eaad678bd1f94303f6a28e6407d4281474d18dc4360960236f2c796f7100fb"}
+=== pinned
+--- file Kamotsu.sources.lock
+format = 2
+root = "app"
+
+[packages.app]
+url = "https://github.com/example/app.git"
+revision = "a95870c97baf2ac2423b39db53a693a80bf4ff26"
+sha256 = "fb9d4478f06b52f581b4082778b808c988328d313effd668bc2431e8df3b250e"
+
+[packages.leaf]
+url = "https://github.com/example/leaf.git"
+revision = "d2d6c09d3e3fc1095210b9eca9bdb6e85989d835"
+sha256 = "94badf558e174accf5134934d427e8f27d6c4580982055367f9ee75e079d34b8"
+
+[edges.app.leaf]
+registry = "example"
+version = "^1"
+
+[edges.leaf]
+
+[registry]
+name = "example"
+index_digest = "sha256:d63659c702c550974e319e8cd1cfbe32beb85411f6dffe059304f0cb03648d51"
+root_requirement = "^1"
+
+[registry.versions]
+app = "1.0.0"
+leaf = "1.0.0"
+--- file objects/94badf558e174accf5134934d427e8f27d6c4580982055367f9ee75e079d34b8/Kamotsu.toml
+[package]
+name = "leaf"
+version = "1.0.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.1.0"
+
+[library]
+modules = ["leaf"]
+--- file objects/94badf558e174accf5134934d427e8f27d6c4580982055367f9ee75e079d34b8/README
+tracked documentation
+--- file objects/94badf558e174accf5134934d427e8f27d6c4580982055367f9ee75e079d34b8/src/leaf.mkt
+pub fn seven() -> u8 { 7 }
+--- file objects/94badf558e174accf5134934d427e8f27d6c4580982055367f9ee75e079d34b8/src/leaf.spec.mkt
+pub fn seven() -> u8 ensures result == 7;
+example seven() == 7;
+example seven() != 8;
+--- file objects/fb9d4478f06b52f581b4082778b808c988328d313effd668bc2431e8df3b250e/Kamotsu.toml
+[package]
+name = "app"
+version = "1.0.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.1.0"
+
+[library]
+modules = ["app"]
+
+[dependencies]
+leaf = { registry = "example", version = "^1" }
+--- file objects/fb9d4478f06b52f581b4082778b808c988328d313effd668bc2431e8df3b250e/README
+tracked documentation
+--- file objects/fb9d4478f06b52f581b4082778b808c988328d313effd668bc2431e8df3b250e/src/app.mkt
+use leaf::seven;
+pub fn eight() -> u8 { seven() + 1 }
+--- file objects/fb9d4478f06b52f581b4082778b808c988328d313effd668bc2431e8df3b250e/src/app.spec.mkt
+pub fn eight() -> u8 ensures result == 8;
+example eight() == 8;
+example eight() != 7;
+--- ask .
+review sha256:127f33d789b567ac94c6cdc12801c4f0468a77bea363d92bfd612fe5c6af816f
+has "capabilities":{"granted":[],"reachable":[],"used":[]}
+has "language":"0.1.0"
+has "runtime":null
+has "source_lock":{"digest":"sha256:070d35a788909af65ec8e59826538aaee47d5db24e96c2f8f34d564ad0d35d25","editable":false}
+has "tree":"sha256:3eee36917749209ebf2acf06f16d332175a79a393b7a49353bd706c1070558e1","unsealed":[],"version":"1.0.0"}
+has "tree":"sha256:03eaad678bd1f94303f6a28e6407d4281474d18dc4360960236f2c796f7100fb"}

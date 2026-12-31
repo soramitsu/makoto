@@ -1,0 +1,398 @@
+// C text for values: the names of their types, initializers, and functions
+// that print a value or free what it owns. A value is written in the same
+// form by `show` and by the generated C, so the two can be compared.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use core_ids::FIELDDEF_TY;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BOOL;
+use core_ids::TY_BOX;
+use core_ids::TY_ENUM;
+use core_ids::TY_INT;
+use core_ids::TY_OPTION;
+use core_ids::TY_SLICE;
+use core_ids::TY_STRUCT;
+use core_ids::TY_UNIT;
+use core_ids::TY_VEC;
+use core_types::base;
+use core_types::int_bits;
+use core_types::int_wide;
+use core_types::put;
+use core_types::ty_child;
+use core_types::ty_ordinal;
+use int_heap::Heap;
+use int_heap::V;
+use so_input::FUEL;
+use so_input::is_pointer;
+use so_input::owns;
+
+pub fn num(out: &mut Vec<u8>, n: u64) uses alloc { cg_text::put_num(&mut out,n); }
+
+// Append `form` with each `%` replaced: %0 to %3 are numbers and %t is `name`.
+pub fn fill(out: &mut Vec<u8>, form: &[u8], name: &[u8], n: &[u64]) uses alloc {
+    let mut from = 0usize;
+    let mut i = 0usize;
+    while i+1 < form.len() {
+        if form[i] == 37 && (form[i+1] == 116 || (form[i+1] >= 48 && form[i+1] <= 51)) {
+            put(&mut out,&form[from..i]);
+            if form[i+1] == 116 { put(&mut out,&name); } else { num(&mut out,n[(form[i+1]-48) as usize]); }
+            from = i+2;
+            i += 1;
+        }
+        i += 1;
+    }
+    put(&mut out,&form[from..form.len()]);
+}
+
+fn part(p: &Image, list: u64, i: usize, record: bool) -> u64 {
+    if record { return get(&p,item(&p,list,i),FIELDDEF_TY); }
+    item(&p,list,i)
+}
+
+// ---- Types -------------------------------------------------------------------
+
+// The name that the C back end gives a type.
+pub fn cname(p: &Image, ty: u64, out: &mut Vec<u8>, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let t = base(&p,ty);
+    let k = tag(&p,t);
+    if k == TY_UNIT { put(&mut out,b"mk_unit"); return; }
+    if k == TY_BOOL { put(&mut out,b"uint8_t"); return; }
+    if k == TY_INT {
+        if int_wide(payload(&p,t)) { put(&mut out,b"mk_u128"); return; }
+        put(&mut out,b"uint");
+        num(&mut out,int_bits(payload(&p,t)) as u64);
+        put(&mut out,b"_t");
+        return;
+    }
+    if k == TY_STRUCT { put(&mut out,b"mk_s"); num(&mut out,payload(&p,t)); return; }
+    if k == TY_ENUM { put(&mut out,b"mk_e"); num(&mut out,payload(&p,t)); return; }
+    if k == TY_ARRAY { put(&mut out,b"mk_a"); num(&mut out,ty_ordinal(&p,t)); put(&mut out,b"_"); }
+    else if k == TY_SLICE { put(&mut out,b"mk_slice_"); }
+    else if k == TY_BOX { put(&mut out,b"mk_box_"); }
+    else if k == TY_VEC { put(&mut out,b"mk_vec_"); }
+    else {
+        assert k == TY_OPTION;
+        if !is_pointer(&p,ty_child(&p,t)) { put(&mut out,b"mk_opt_"); }
+    }
+    cname(&p,ty_child(&p,t),&mut out,fuel-1);
+}
+
+pub fn name_of(p: &Image, ty: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    cname(&p,ty,&mut out,FUEL);
+    out
+}
+
+// The number of a type in a list, by its canonical text, or the length of
+// the list. A named refinement and its base are different types with the same
+// functions.
+struct Names { text: Vec<u8>, ends: Vec<usize> }
+
+fn number_of(l: &Names, name: &[u8]) -> usize {
+    let mut from = 0usize;
+    for i in 0usize..l.ends.len() {
+        if std::byte_index::compare(&l.text[from..l.ends[i]],&name) == 0 { return i; }
+        from = l.ends[i];
+    }
+    l.ends.len()
+}
+
+// ---- Values ------------------------------------------------------------------
+
+// The value modulo 2^128, cut to the width of its type.
+pub fn bits(h: &Heap, v: V) -> u128 {
+    let mut m = 0u128;
+    if v.t & 31 == int_heap::INT {
+        m = v.d as u128;
+        if int_heap::is_negative(v) { m = m | (18446744073709551615u128 << 64); }
+    } else {
+        assert v.t & 31 == int_heap::BIG;
+        let k = (v.d as usize)+int_heap::HEAD;
+        for i in 0usize..int_heap::len(&h,v.d) {
+            assert i < 2;
+            m = m | ((h.cells[k+i] as u128) << (64*i) as u32);
+        }
+        if int_heap::is_negative(v) { m = 0u128 -% m; }
+    }
+    let width = int_bits(int_heap::int_type(v));
+    if width == 128 { return m; }
+    m & ((1u128 << width)-1)
+}
+
+pub fn put_hex(out: &mut Vec<u8>, n: u128) uses alloc {
+    let digits = b"0123456789abcdef";
+    let mut buf = [0u8;32];
+    let mut at = 32usize;
+    let mut left = n;
+    while at == 32 || left > 0 {
+        at -= 1;
+        buf[at] = digits[(left & 15) as usize];
+        left = left >> 4;
+    }
+    put(&mut out,&buf[at..32]);
+}
+
+// The text that both sides print for a value.
+pub fn show(h: &Heap, value: V, out: &mut Vec<u8>, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let v = V { t: value.t, d: value.d };
+    let k = v.t & 31;
+    if k == int_heap::UNIT { put(&mut out,b"u"); return; }
+    if k == int_heap::BOOL { put_hex(&mut out,v.d as u128); put(&mut out,b","); return; }
+    if k == int_heap::INT || k == int_heap::BIG { let m = bits(&h,v); put_hex(&mut out,m); put(&mut out,b","); return; }
+    if k == int_heap::NONE { put(&mut out,b"N"); return; }
+    if k == int_heap::ENUM { put(&mut out,b"#"); num(&mut out,v.d); return; }
+    if k == int_heap::ARRAY || k == int_heap::STRUCT { put(&mut out,b"("); }
+    else if k == int_heap::VECTOR { put(&mut out,b"["); }
+    else if k == int_heap::BOXED { put(&mut out,b"*"); }
+    else if k == int_heap::SOME { put(&mut out,b"S"); }
+    else {
+        // The caller lets no value of another kind through.
+        assert k == int_heap::VARIANT;
+        put(&mut out,b"#");
+        num(&mut out,h.cells[(v.d as usize)+int_heap::EXTRA]);
+    }
+    for i in 0usize..int_heap::len(&h,v.d) { show(&h,int_heap::at(&h,v.d,i),&mut out,fuel-1); }
+    if k == int_heap::ARRAY || k == int_heap::STRUCT { put(&mut out,b")"); }
+    if k == int_heap::VECTOR {
+        put(&mut out,b"]");
+        num(&mut out,h.cells[(v.d as usize)+int_heap::EXTRA]);
+        put(&mut out,b",");
+    }
+}
+
+fn integer(h: &Heap, v: V, wide: bool, out: &mut Vec<u8>) uses alloc {
+    let m = bits(&h,v);
+    let high = (m >> 64) as u64;
+    let low = m as% u64;
+    let both = [high, low];
+    if wide { fill(&mut out,b"((mk_u128)UINT64_C(%0) << 64 | UINT64_C(%1))",b"",&both); return; }
+    num(&mut out,low);
+    put(&mut out,b"U");
+    if m >> 32 != 0 { put(&mut out,b"LL"); }
+}
+
+// The initializers of the parts of a value, a comma after each. `list` has
+// their types, or 0 when all of them have the type `one`.
+pub fn inits(p: &Image, h: &Heap, d: u64, one: u64, list: u64, record: bool, out: &mut Vec<u8>, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    for i in 0usize..int_heap::len(&h,d) {
+        let mut ty = one;
+        if list != 0 { ty = part(&p,list,i,record); }
+        init(&p,&h,ty,int_heap::at(&h,d,i),&mut out,fuel-1);
+        put(&mut out,b",");
+    }
+}
+
+// A C initializer of a value. One that owns storage allocates it, so it
+// belongs in a function.
+pub fn init(p: &Image, h: &Heap, ty: u64, v: V, out: &mut Vec<u8>, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let t = base(&p,ty);
+    let k = tag(&p,t);
+    if k == TY_UNIT { put(&mut out,b"{0}"); return; }
+    if k == TY_BOOL { num(&mut out,v.d); return; }
+    if k == TY_INT { integer(&h,v,int_wide(payload(&p,t)),&mut out); return; }
+    let one = ty_child(&p,t);
+    if k == TY_ARRAY {
+        if ty_ordinal(&p,t) == 0 { put(&mut out,b"{0}"); return; }
+        put(&mut out,b"{ .data = {");
+        inits(&p,&h,v.d,one,0,false,&mut out,fuel-1);
+        put(&mut out,b"} }");
+        return;
+    }
+    if k == TY_BOX {
+        let name = name_of(&p,one);
+        let none = [0u64;1];
+        fill(&mut out,b"({ %t *q = malloc(sizeof(%t)); *q = (%t)",&name,&none);
+        init(&p,&h,one,int_heap::at(&h,v.d,0),&mut out,fuel-1);
+        put(&mut out,b"; q; })");
+        return;
+    }
+    if k == TY_VEC {
+        let room = if v.d == 0 { 0u64 } else { h.cells[(v.d as usize)+int_heap::EXTRA] };
+        if room == 0 { put(&mut out,b"{0}"); return; }
+        let name = name_of(&p,one);
+        let sizes = [int_heap::len(&h,v.d) as u64, room];
+        fill(&mut out,b"{ .ptr = ({ %t *q = malloc(%1 * sizeof(%t));",&name,&sizes);
+        stores(&p,&h,one,v.d,b"q",&mut out,fuel-1);
+        fill(&mut out,b" q; }), .len = %0, .cap = %1 }",&name,&sizes);
+        return;
+    }
+    if k == TY_OPTION {
+        let pointer = is_pointer(&p,one);
+        if v.t & 31 == int_heap::NONE { if pointer { put(&mut out,b"0"); } else { put(&mut out,b"{0}"); } return; }
+        if !pointer { put(&mut out,b"{ .tag = 1, .value = "); }
+        init(&p,&h,one,int_heap::at(&h,v.d,0),&mut out,fuel-1);
+        if !pointer { put(&mut out,b" }"); }
+        return;
+    }
+    if k == TY_STRUCT {
+        let list = int_types::struct_fields(&p,payload(&p,t));
+        if len(&p,list) == 0 { put(&mut out,b"{0}"); return; }
+        put(&mut out,b"{");
+        inits(&p,&h,v.d,0,list,true,&mut out,fuel-1);
+        put(&mut out,b"}");
+        return;
+    }
+    assert k == TY_ENUM;
+    let which = [int_eval::tag_of(&h,v)];
+    fill(&mut out,b"{ .tag = %0",b"",&which);
+    if v.t & 31 == int_heap::VARIANT {
+        fill(&mut out,b", .u = { .v%0 = {",b"",&which);
+        inits(&p,&h,v.d,0,int_types::variant_types(&p,payload(&p,t),which[0]),false,&mut out,fuel-1);
+        put(&mut out,b"} }");
+    }
+    put(&mut out,b" }");
+}
+
+// Statements that store the elements of a block at `to`.
+pub fn stores(p: &Image, h: &Heap, one: u64, d: u64, to: &[u8], out: &mut Vec<u8>, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let name = name_of(&p,one);
+    let n = int_heap::len(&h,d);
+    let none = [0u64;1];
+    if owns(&p,one,FUEL) {
+        for i in 0usize..n {
+            put(&mut out,b" ");
+            put(&mut out,&to);
+            let at = [i as u64];
+            fill(&mut out,b"[%0] = (%t)",&name,&at);
+            init(&p,&h,one,int_heap::at(&h,d,i),&mut out,fuel-1);
+            put(&mut out,b";");
+        }
+    } else if n > 0 {
+        fill(&mut out,b" static const %t d[] = {",&name,&none);
+        inits(&p,&h,d,one,0,false,&mut out,fuel-1);
+        put(&mut out,b"}; memcpy(");
+        put(&mut out,&to);
+        put(&mut out,b", d, sizeof d);");
+    }
+}
+
+// ---- Functions of the driver -------------------------------------------------
+
+// C functions which print each type in the form of `show`, and others which
+// free what a value owns: cd_p and cd_d with the number of the type.
+pub struct Helpers { names: Names, pub declared: Vec<u8>, pub text: Vec<u8> }
+
+pub fn helpers() -> Helpers uses alloc {
+    Helpers { names: Names { text: vec_new(), ends: vec_new() }, declared: vec_new(), text: vec_new() }
+}
+
+// One call for each part of a record or a variant: `head` K(&v-> `path` I);
+fn calls(s: &mut Helpers, p: &Image, list: u64, record: bool, path: &[u8], body: &mut Vec<u8>, free: &mut Vec<u8>, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    for i in 0usize..len(&p,list) {
+        let k = helper(&mut s,&p,part(&p,list,i,record),fuel-1);
+        let at = [k, i as u64];
+        fill(&mut body,b" cd_p%0(&v->%t%1);",&path,&at);
+        fill(&mut free,b" cd_d%0(&v->%t%1);",&path,&at);
+    }
+}
+
+// The number of the functions of a type, which are written when it is new.
+pub fn helper(s: &mut Helpers, p: &Image, ty: u64, fuel: usize) -> u64 uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let mut key: Vec<u8> = vec_new();
+    core_types::canonical_type(&p,ty,&mut key);
+    let id = number_of(&s.names,&key);
+    if id < s.names.ends.len() { return id as u64; }
+    // A recursive type finds its own number.
+    put(&mut s.names.text,&key);
+    let end = s.names.text.len();
+    core_types::append_index(&mut s.names.ends,end);
+    let t = base(&p,ty);
+    let g = tag(&p,t);
+    let mut body: Vec<u8> = vec_new();
+    let mut free: Vec<u8> = vec_new();
+    let one = ty_child(&p,t);
+    let mut k = [0u64, ty_ordinal(&p,t)];
+    let inner = g == TY_ARRAY && k[1] > 0 || g == TY_SLICE || g == TY_VEC || g == TY_BOX || g == TY_OPTION;
+    if inner { let made = helper(&mut s,&p,one,fuel-1); k[0] = made; }
+    if g == TY_UNIT { put(&mut body,b"putchar('u');"); }
+    else if g == TY_BOOL { put(&mut body,b"printf(\"%x,\", (unsigned)*v);"); }
+    else if g == TY_INT {
+        if int_wide(payload(&p,t)) {
+            put(&mut body,b"if (*v >> 64) printf(\"%\" PRIx64 \"%016\" PRIx64 \",\", (uint64_t)(*v >> 64), (uint64_t)*v); else ");
+        }
+        put(&mut body,b"printf(\"%\" PRIx64 \",\", (uint64_t)*v);");
+    }
+    else if g == TY_ARRAY {
+        if k[1] == 0 { put(&mut body,b"printf(\"()\");"); }
+        else {
+            fill(&mut free,b"for (int i = 0; i < %1; ++i) cd_d%0(&v->data[i]);",b"",&k);
+            fill(&mut body,b"putchar('('); for (int i = 0; i < %1; ++i) cd_p%0(&v->data[i]); putchar(')');",b"",&k);
+        }
+    }
+    else if g == TY_SLICE {
+        fill(&mut free,b"for (uint64_t i = 0; i < v->len; ++i) cd_d%0(&v->data[i]); free(v->data);",b"",&k);
+        fill(&mut body,b"putchar('('); for (uint64_t i = 0; i < v->len; ++i) cd_p%0(&v->data[i]); putchar(')');",b"",&k);
+    }
+    else if g == TY_VEC {
+        fill(&mut free,b"for (uint64_t i = 0; i < v->len; ++i) cd_d%0(&v->ptr[i]); if (v->cap) free(v->ptr);",b"",&k);
+        fill(&mut body,b"putchar('['); for (uint64_t i = 0; i < v->len; ++i) cd_p%0(&v->ptr[i]); printf(\"]%\" PRIu64 \",\", v->cap);",b"",&k);
+    }
+    else if g == TY_BOX {
+        fill(&mut free,b"cd_d%0(*v); free(*v);",b"",&k);
+        fill(&mut body,b"putchar('*'); cd_p%0(*v);",b"",&k);
+    }
+    else if g == TY_OPTION && is_pointer(&p,one) {
+        fill(&mut free,b"if (*v) cd_d%0(v);",b"",&k);
+        fill(&mut body,b"if (*v) { putchar('S'); cd_p%0(v); } else putchar('N');",b"",&k);
+    }
+    else if g == TY_OPTION {
+        fill(&mut free,b"if (v->tag) cd_d%0(&v->value);",b"",&k);
+        put(&mut body,b"if (v->tag) { if (v->tag != 1) printf(\"tag%d\", v->tag); ");
+        fill(&mut body,b"putchar('S'); cd_p%0(&v->value); } else putchar('N');",b"",&k);
+    }
+    else if g == TY_STRUCT {
+        put(&mut body,b"putchar('(');");
+        calls(&mut s,&p,int_types::struct_fields(&p,payload(&p,t)),true,b"f",&mut body,&mut free,fuel-1);
+        put(&mut body,b" putchar(')');");
+    }
+    else {
+        assert g == TY_ENUM;
+        put(&mut body,b"printf(\"#%u\", v->tag);");
+        for a in 0usize..int_types::variant_count(&p,payload(&p,t)) {
+            let types = int_types::variant_types(&p,payload(&p,t),a as u64);
+            if len(&p,types) == 0 { continue; }
+            let which = [a as u64];
+            let mut path: Vec<u8> = vec_new();
+            fill(&mut path,b"u.v%0.f",b"",&which);
+            fill(&mut body,b" if (v->tag == %0) {",b"",&which);
+            fill(&mut free,b" if (v->tag == %0) {",b"",&which);
+            calls(&mut s,&p,types,false,&path,&mut body,&mut free,fuel-1);
+            put(&mut body,b"}");
+            put(&mut free,b"}");
+        }
+    }
+    let name = name_of(&p,ty);
+    let own = [id as u64];
+    fill(&mut s.declared,b"static void cd_p%0(const %t *v); static void cd_d%0(%t *v);\n",&name,&own);
+    fill(&mut s.text,b"CD_CALLER void cd_p%0(const %t *v) { (void)v; ",&name,&own);
+    put(&mut s.text,&body);
+    fill(&mut s.text,b" }\nCD_CALLER void cd_d%0(%t *v) { (void)v; ",&name,&own);
+    if owns(&p,t,FUEL) { put(&mut s.text,&free); }
+    put(&mut s.text,b" }\n");
+    id as u64
+}
