@@ -82,16 +82,17 @@ observer() {
 # Run the unmodified program, then the same link with the RAM observer.
 compiled() {
     joint_verify policy "$opt_build" "$stage"
-    program=$(concrete_link "$opt_gmp" "$work/driver.c" native) || exit 1
+    # A plain assignment keeps the status of a refusal.
+    program=$(concrete_link "$opt_gmp" "$work/driver.c" native)
     folder=${program%/*}
     concrete_run "$folder" ./trial "$work/tmp/stdout" "$work/inputs" plain
-    if [ -s "$work/tmp/stdout" ] || [ -s "$work/tmp/stderr" ]; then proof_die 'C diagnostics'; fi
+    if [ -s "$work/tmp/stdout" ] || [ -s "$work/tmp/stderr" ]; then noticed 'C diagnostics'; fi
     take "$folder/plain" "$work/plain" 536870912
     observer "$folder/rts.c"
-    observed=$(joint_link_trial "$folder" "$opt_gmp" observed) || exit 1
+    observed=$(joint_link_trial "$folder" "$opt_gmp" observed)
     concrete_run "$folder" "$observed" "$data/native.txt" "$work/inputs" observed.txt
-    [ ! -s "$work/tmp/stderr" ] && cmp -s "$folder/observed.txt" "$work/plain" ||
-        proof_die 'observer changed bank'
+    [ ! -s "$work/tmp/stderr" ] || noticed 'observer changed bank'
+    unchanged "$folder/observed.txt" "$work/plain" 'observer changed bank'
     rm -rf "$folder"
     sha "$work/plain" >"$work/native"
 }

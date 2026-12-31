@@ -21,6 +21,11 @@ candidate, a copy that counts calls of `update_fbits`, and a wrong body that
 returns its operand. If the output accepts that one, a second wrong body
 inverts the bit.
 
+A wrong body counts as detected only if a result shows it: a difference from
+the record, an error status of the program or a refused link. A signal, the
+time limit, a failed copy and a missing tool stop the driver.
+[The test](runtime_controls_test.sh) covers these cases.
+
 Every comparison covers the complete raw output. `memory`, `storage`,
 `replay`, `supplement` and `scalar` are compared with recorded files. `trials`
 and `policy-trials` are compared with the stream that their own driver

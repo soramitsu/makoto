@@ -9,6 +9,8 @@
 #   concrete_replayed PACKET ARM EFFECTS
 #   concrete_supplemented PACKET ARM    generate the programs of a replay
 #   concrete_plugin OUT                 the Sail target
+#   concrete_launch FOLDER PROGRAM INPUT OUT [ARGUMENT]
+#                                       run a program, its status in `code`
 #   concrete_link GMP DRIVER NAME       link a driver, print its path
 #   concrete_ram GMP DRIVER INPUTS PLAIN TARGETS OUT
 #                                       record the memory of rts.c
@@ -107,21 +109,67 @@ concrete_plugin() {
 # concrete_run FOLDER PROGRAM OUT INPUT [ARGUMENT]
 # Diagnostics are in $work/tmp/stderr. A signal has a negative status.
 concrete_run() {
-    place=$1
-    program=$2
-    code=0
-    input=$4
-    output=$3
+    launch_place=$1
+    launch_program=$2
+    launch_output=$3
+    launch_input=$4
     shift 4
+    concrete_launch "$launch_place" "$launch_program" "$launch_input" "$launch_output" "$@"
+    [ "$code" = 0 ] || ended "exit status $code"
+}
+
+# An observed result that is wrong. A driver stops here. runtime_replay.sh
+# also runs wrong bodies and gives these refusals a status of their own. Use
+# them only for the result itself, never for a step that did not take place.
+#   noticed REASON          the result differs from the expected one
+#   ended REASON            the program ended with the status in `code`
+#   unchanged A B REASON    the two files have to be equal
+noticed() { proof_die "$1"; }
+ended() { proof_die "$1"; }
+unchanged() {
+    answer=0
+    cmp -s "$1" "$2" || answer=$?
+    case $answer in
+        0) ;;
+        1) noticed "$3" ;;
+        *) proof_die "cannot compare ${1##*/}" ;;
+    esac
+}
+
+# Run a program with its input on a pipe. A signal is a negative status. A
+# program that did not start and an output that was not stored stop the
+# driver, because they say nothing about the program.
+concrete_seconds=900
+concrete_launch() {
+    launch_place=$1
+    launch_program=$2
+    launch_input=$3
+    launch_output=$4
+    shift 4
+    [ -r "$launch_input" ] || proof_die "bad input ${launch_input##*/}"
+    rm -f "$work/tmp/ended"
     # The shell reports a signal with a process number. That is no output of
-    # the program.
+    # the program. A second process stores the output, so a full disk cannot
+    # look like a short answer.
     {
-        # shellcheck disable=SC2002
-        cat "$input" | (cd "$place" && ulimit -t 900 && exec "$program" "$@") >"$output" 2>"$work/tmp/stderr" ||
-            code=$?
-    } 2>/dev/null
+        {
+            code=0
+            # shellcheck disable=SC2002
+            cat "$launch_input" | (
+                # With errexit, macOS sh gives a missing program status 1.
+                set +e
+                cd "$launch_place" && ulimit -t "$concrete_seconds" || exit 126
+                exec "$launch_program" "$@"
+            ) 2>"$work/tmp/stderr" || code=$?
+            echo "$code" >"$work/tmp/ended"
+        } | cat >"$launch_output"
+    } 2>/dev/null || proof_die "the output of ${launch_program##*/} was not stored"
+    [ -s "$work/tmp/ended" ] || proof_die "the status of ${launch_program##*/} was not stored"
+    code=$(cat "$work/tmp/ended")
+    case $code in
+        126|127) proof_die "${launch_program##*/} did not start $(head -c 300 "$work/tmp/stderr")" ;;
+    esac
     [ "$code" -le 128 ] || code=$((128-code))
-    [ "$code" = 0 ] || proof_die "exit status $code"
 }
 
 concrete_link() {
@@ -242,11 +290,12 @@ concrete_variants() {
     done
 }
 
-# concrete_check NAME: the message without colours is in $work/tmp/message.
+# concrete_check NAME: the status of Sail is in `code` and its message
+# without colours in $work/tmp/message.
 concrete_check() {
     code=0
     concrete_sail "$work/types" "$switch" sail --just-check --no-warn src/prelude.sail "$1" \
-        >"$work/tmp/check" 2>&1 || code=1
+        >"$work/tmp/check" 2>&1 || code=$?
     escape=$(printf '\033')
     LC_ALL=C sed "s/$escape\\[[0-9;][0-9;]*m//g" "$work/tmp/check" >"$work/tmp/message"
     return "$code"
@@ -263,6 +312,8 @@ concrete_types() {
         name=${variant##*/}
         [ "$name" != calls.sail ] || continue
         ! concrete_check "$name" || proof_die "accepted $name"
+        # A missing tool or a signal is no refusal of the declaration.
+        [ "$code" -lt 126 ] || proof_die "Sail stopped with status $code on $name $(tail -c 700 "$work/tmp/message")"
         printf %s "$name" >"$work/tmp/name"
         proof_call "$work/tmp/line" typed_calls diagnostic "$work/tmp/name" "$4/calls.sail" "$variant" \
             "$work/tmp/message"

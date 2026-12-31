@@ -17,6 +17,8 @@
 #   runtime_unpack FILE LIMIT OUT       the one member of a gzip file
 #   runtime_pack FILE OUT               a gzip file as in the reports
 #   runtime_lean FOLDER PATH NAME       compile FOLDER/NAME.lean
+#   runtime_rejected PLAN NUMBER FOLDER NAME
+#                                       the edit has to fail in its theorem
 
 # shellcheck source=integrated_host.sh
 . "$here/integrated_host.sh"
@@ -110,8 +112,18 @@ runtime_pack() {
 runtime_lean() {
     code=0
     (
-        cd "$1" || exit 1
+        # With errexit, macOS sh gives a missing program status 1.
+        set +e
+        cd "$1" || exit 126
         LEAN_PATH="$1${2:+:$2}" LEAN_NUM_THREADS=1 "$lean/lean" -j1 -DwarningAsError=true \
             -o "$3.olean" "$3.lean"
     ) >"$1/$3.log" 2>&1 || code=$?
+}
+
+# After runtime_lean. Lean refuses a module with status 1. A signal or a
+# missing compiler says nothing about the edited theorem.
+runtime_rejected() {
+    [ "$code" -le 1 ] || proof_die "Lean stopped with status $code on control $2 $(head -c 300 "$3/$4.log")"
+    proof_reader runtime_sources
+    "$reader" rejected "$1" "$2" "$3/$4.lean" "$4" "$3/$4.log" "$code" || exit 1
 }

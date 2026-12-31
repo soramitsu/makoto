@@ -365,9 +365,7 @@ if [ -n "$opt_out" ]; then
         mkdir "$folder"
         runtime_text "$folder/Mutant.lean" edited "$plan" "$number" "$data/RuntimeRepairFixed.lean"
         runtime_lean "$folder" '' Mutant
-        proof_reader runtime_sources
-        "$reader" rejected "$plan" "$number" "$folder/Mutant.lean" Mutant "$folder/Mutant.log" "$code" \
-            >/dev/null || exit 1
+        runtime_rejected "$plan" "$number" "$folder" Mutant >/dev/null
         number=$((number+1))
     done
 fi

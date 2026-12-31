@@ -61,8 +61,31 @@ scalar=$(proof_value "$here/scalar_selection/profile.json" /report)
 
 runs() { proof_reader runtime_runs; "$reader" "$@"; }
 
-# same LABEL RECORDED OBSERVED
-same() { runs same "$1" "$2" "$3" >/dev/null || exit 1; }
+# A wrong body is detected only if the check itself saw a wrong result: a
+# difference from the record, a program that ends with an error status or a
+# refused link. These have status 99, which no tool here uses. Every other
+# failure stops the driver, also in the run of a wrong body.
+noticed() {
+    printf '%s\n' "$1" >&2
+    exit 99
+}
+
+# A signal is no answer about the runtime. The time limit ends with one.
+ended() {
+    [ "$code" -ge 0 ] || proof_die "$1"
+    noticed "$1"
+}
+
+# same LABEL RECORDED OBSERVED: the reader names the first different byte.
+same() {
+    proof_reader runtime_runs
+    answer=0
+    "$reader" same "$1" "$2" "$3" >/dev/null 2>"$work/tmp/note" || answer=$?
+    [ "$answer" != 0 ] || return 0
+    note=$(cat "$work/tmp/note")
+    case $answer$note in "1$1 differs from the record at byte "*) noticed "$note" ;; esac
+    proof_die "$1 was not compared, status $answer $note"
+}
 
 library() { for file in "$1"/lib/*; do pin=$(sha "$file"); echo "$pin ${file##*/}"; done; }
 
@@ -96,12 +119,26 @@ joint_link_trial() {
     shift 3
     cp "$runtimes/$variant.c" "$folder/sail.c" || return 1
     sources=$(jq -r '.sources|join(" ")' "$here/joint_build/profile.json") || return 1
+    code=0
     # The source names contain no spaces.
     # shellcheck disable=SC2086
     (cd "$folder" && /usr/bin/clang -Wl,-reproducible -O0 -DHAVE_SETCONFIG -I "$gmp/include" "$@" \
-        trial.c $sources armv9.o -L "$gmp/lib" -lgmp -lz -o "$output") >"$work/tmp/link" 2>&1 ||
-        proof_die "trial link failed $(tail -c 500 "$work/tmp/link")"
+        trial.c $sources armv9.o -L "$gmp/lib" -lgmp -lz -o "$output") >"$work/tmp/link" 2>&1 || code=$?
+    [ "$code" = 0 ] || refused_link 'trial link failed'
     echo "$folder/$output"
+}
+
+# Clang refuses a wrong body with a place in a source or the name of a symbol.
+# A missing compiler, file or disk space is an error of the run.
+refused_link() {
+    case $variant in broken|inverted)
+        if [ "$code" = 1 ] && ! grep -Eq 'fatal error|No space left' "$work/tmp/link" &&
+            grep -Eq '^[^ :]+\.[ch]:[0-9]+:[0-9]+: error: |^Undefined symbols for |^duplicate symbol ' "$work/tmp/link"
+        then
+            noticed "exit status $code"
+        fi ;;
+    esac
+    proof_die "$1 $(tail -c 500 "$work/tmp/link")"
 }
 
 # recorded FOLDER PIN NAME...: files of a pinned report, in $kept.
@@ -122,21 +159,13 @@ launch() {
     program=$2
     input=$3
     shift 3
-    code=0
-    # The shell reports a signal with a process number. Only the program's
-    # own diagnostics count.
-    {
-        # shellcheck disable=SC2002
-        cat "$input" | (cd "$place" && ulimit -t 900 && exec "$program" "$@") >"$work/tmp/stdout" \
-            2>"$work/tmp/stderr" || code=$?
-    } 2>/dev/null
-    [ "$code" -le 128 ] || code=$((128-code))
+    concrete_launch "$place" "$program" "$input" "$work/tmp/stdout" "$@"
 }
 
 quiet() { [ "$code" = 0 ] && [ ! -s "$work/tmp/stderr" ] && [ ! -s "$work/tmp/stdout" ]; }
 
 # attempt VARIANT RUN: the status is in `status`, the reason of a failure in
-# $work/reason and the counters in $work/counts.
+# $work/failure and the counters in $work/counts.
 attempt() {
     variant=$1
     head -c 4096 /dev/zero >"$work/page"
@@ -147,7 +176,7 @@ attempt() {
         set -e
         export RUNTIME_REPLAY_COUNTS="$work/page"
         "$2"
-    ) 2>"$work/reason"
+    ) 2>"$work/failure"
     status=$?
     set -e
     runs counts "$work/page" >"$work/counts" || exit 1
@@ -155,18 +184,26 @@ attempt() {
 
 wrong() {
     attempt "$1" "$2"
-    if [ "$status" = 0 ]; then echo '{"detected":false,"reason":""}'
-    else jq -nc --rawfile reason "$work/reason" '{detected:true,reason:($reason|sub("\n$";"")|.[:240])}'; fi
+    case $status in
+        0) echo '{"detected":false,"reason":""}' ;;
+        99)
+            # The programs write files of their own. On a full disk these
+            # would differ as well.
+            head -c 1048576 /dev/zero >"$work/tmp/room" || proof_die "no space to test the $1 body"
+            rm "$work/tmp/room"
+            jq -nc --rawfile reason "$work/failure" '{detected:true,reason:($reason|sub("\n$";"")|.[:240])}' ;;
+        *) proof_die "the $1 body was not tested, status $status $(cat "$work/failure")" ;;
+    esac
 }
 
 # variants LABEL RUN: the row of one set with the facts in $work/facts.
 variants() {
     attempt candidate "$2"
-    [ "$status" = 0 ] || proof_die "$(cat "$work/reason")"
+    [ "$status" = 0 ] || proof_die "$(cat "$work/failure")"
     [ "$(jq add "$work/counts")" = 0 ] || proof_die 'uncounted build wrote counts'
     mv "$work/result" "$work/first.json"
     attempt counted "$2"
-    [ "$status" = 0 ] || proof_die "$(cat "$work/reason")"
+    [ "$status" = 0 ] || proof_die "$(cat "$work/failure")"
     cmp -s "$work/result" "$work/first.json" || proof_die 'counting changed the result'
     mv "$work/counts" "$work/counted.json"
     [ "$(jq .processes "$work/counted.json")" -gt 0 ] || proof_die 'counting build did not start'
@@ -188,13 +225,15 @@ variants() {
 # facts JQ [ARGUMENT]...
 facts() { filter=$1; shift; jq -nc "$@" "$filter" >"$work/facts"; }
 
-# One process, one input stream and one complete output stream.
+# One process, one input stream and one complete output stream. In this and
+# the following runs a plain assignment keeps the status of a refusal.
 whole() {
-    program=$(concrete_link "$opt_gmp" "$whole_driver" "$whole_name") || exit 1
+    program=$(concrete_link "$opt_gmp" "$whole_driver" "$whole_name")
     launch "${program%/*}" "$program" "$whole_input"
     if [ "$code" != 0 ] || [ -s "$work/tmp/stderr" ]; then
-        proof_die "$whole_name exit status $code after $(($(wc -c <"$work/tmp/stdout"))) bytes $(
-            runs bytes "$work/tmp/stderr" 120)"
+        size=$(($(wc -c <"$work/tmp/stdout")))
+        start=$(runs bytes "$work/tmp/stderr" 120)
+        ended "$whole_name exit status $code after $size bytes $start"
     fi
     same "$whole_name" "$whole_output" "$work/tmp/stdout"
     jq -nc --arg output "$(sha "$work/tmp/stdout")" --argjson bytes "$(($(wc -c <"$work/tmp/stdout")))" \
@@ -204,8 +243,9 @@ whole() {
 # Direct calls with the complete register bank and byte traffic.
 sequence() {
     compiled
-    [ "$(cat "$work/native")" = "$(proof_value "$work/report" /native)" ] ||
-        proof_die 'register bank differs from the pinned digest'
+    native=$(cat "$work/native")
+    pin=$(proof_value "$work/report" /native)
+    [ "$native" = "$pin" ] || noticed 'register bank differs from the pinned digest'
     same 'byte traffic' "$kept/native.txt" "$data/native.txt"
     size=$(($(wc -c <"$work/plain")))
     reduced
@@ -226,9 +266,9 @@ sequences() {
 }
 
 direct() {
-    program=$(concrete_link "$opt_gmp" "$1" direct) || exit 1
+    program=$(concrete_link "$opt_gmp" "$1" direct)
     launch "${program%/*}" "$program" "$2" plain
-    quiet || proof_die "direct exit status $code"
+    quiet || ended "direct exit status $code"
     take "${program%/*}/plain" "$work/tmp/bank" 67108864
     same 'direct bank' "$3" "$work/tmp/bank"
 }
@@ -240,14 +280,22 @@ traffic() {
     cp "$stage"/lib/* "$stage/armv9.o" "$folder/"
     concrete_observer "$folder/rts.c"
     cp "$1" "$folder/trial.c"
-    program=$(joint_link_trial "$folder" "$opt_gmp" trial) || exit 1
+    program=$(joint_link_trial "$folder" "$opt_gmp" trial)
     launch "$folder" "$program" "$2" memory.log
-    [ "$code" = 0 ] || proof_die "exit status $code"
-    [ ! -s "$work/tmp/stderr" ] || proof_die 'traffic diagnostics'
+    [ "$code" = 0 ] || ended "exit status $code"
+    [ ! -s "$work/tmp/stderr" ] || noticed 'traffic diagnostics'
     take "$folder/memory.log" "$work/tmp/bank" 67108864
     same 'observed bank' "$3" "$work/tmp/bank"
     printf %s "$4" >"$work/tmp/targets"
-    proof_call "$5" ram_trials gather "$2" "$3" "$work/tmp/stdout" "$work/tmp/targets"
+    # The reader has one text for every refusal. The files are in place, so
+    # it refuses the observed traffic.
+    for name in "$2" "$3" "$work/tmp/stdout"; do [ -r "$name" ] || proof_die "bad input ${name##*/}"; done
+    proof_reader ram_trials
+    answer=0
+    "$reader" gather "$2" "$3" "$work/tmp/stdout" "$work/tmp/targets" >"$5" 2>"$work/tmp/note" || answer=$?
+    note=$(cat "$work/tmp/note")
+    [ "$answer$note" != '1invalid memory trace or control' ] || noticed "$note"
+    [ "$answer" = 0 ] && [ -s "$5" ] || proof_die "byte traffic was not read, status $answer $note"
 }
 
 # The recorder includes the complete model. Its object does not depend on
@@ -266,18 +314,20 @@ replayed_run() {
     folder=$work/links/direct
     cp "$work/recorder/merged.o" "$folder/"
     sources=$(jq -r '.sources|join(" ")' "$here/joint_build/profile.json")
+    code=0
     # The source names contain no spaces.
     # shellcheck disable=SC2086
     (cd "$folder" && /usr/bin/clang -I "$opt_gmp/include" -DHAVE_SETCONFIG -O0 -Wl,-reproducible $sources merged.o \
-        -L "$opt_gmp/lib" -lgmp -lz -o recorder) >"$work/tmp/link" 2>&1 || proof_die 'recorder link failed'
+        -L "$opt_gmp/lib" -lgmp -lz -o recorder) >"$work/tmp/link" 2>&1 || code=$?
+    [ "$code" = 0 ] || refused_link 'recorder link failed'
     launch "$folder" ./recorder "$data/cases.bin" pairs
-    quiet || proof_die 'recorder diagnostics'
+    quiet || ended 'recorder diagnostics'
     take "$folder/pairs" "$work/tmp/pairs" 67108864
     same 'helper observations' "$kept/paired.log" "$work/tmp/pairs"
-    program=$(concrete_link "$opt_gmp" "$work/seed.c" seeds) || exit 1
+    program=$(concrete_link "$opt_gmp" "$work/seed.c" seeds)
     launch "${program%/*}" "$program" /dev/null
-    [ "$code" = 0 ] || proof_die "exit status $code"
-    [ ! -s "$work/tmp/stderr" ] || proof_die "unexpected diagnostic $(head -c 300 "$work/tmp/stderr")"
+    [ "$code" = 0 ] || ended "exit status $code"
+    [ ! -s "$work/tmp/stderr" ] || noticed "unexpected diagnostic $(head -c 300 "$work/tmp/stderr")"
     same 'initial banks' "$kept/seeds.txt" "$work/tmp/stdout"
     traffic "$work/direct.c" "$data/cases.bin" "$kept/direct.log" 2090 "$work/tmp/traffic"
     same 'byte traffic' "$kept/c-memory.txt" "$work/tmp/traffic"

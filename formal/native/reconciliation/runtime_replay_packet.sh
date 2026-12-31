@@ -31,7 +31,7 @@ replay=$here/runtime_runs/replay.json
 evidence=$opt_evidence
 
 # The issued report predates the migration. Check present sources separately.
-readers=7471b41eee6e5429d0dab4dd2c9ff11870f5c3f16e67e045fa95b47f1d426d30
+readers=2ef6190f58e1078d389edd5b2c3658427a5a0d52d0dee257a869b23ac381bf3c
 take "$here/runtime_evidence/readers.json" "$work/readers.json" 1048576 "$readers"
 proof_call "$work/sources" runtime_evidence readers "$work/readers.json" "$here"
 
@@ -161,8 +161,7 @@ controls() {
             cp "$data/$target.lean" "$folder/"
         fi
         runtime_lean "$folder" "$base" "$target"
-        proof_reader runtime_sources
-        "$reader" rejected "$plan" "$number" "$folder/$target.lean" "$target" "$folder/$target.log" "$code" || exit 1
+        runtime_rejected "$plan" "$number" "$folder" "$target"
         rm -r "$folder"
         number=$((number+1))
     done
