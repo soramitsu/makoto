@@ -22,11 +22,20 @@ build() {
     echo "$work/$1/target/debug/$1"
 }
 reader=${MEMORY_CHALLENGES:-$(build memory_challenges)}
-if ! "$reader" options "$@" >"$work/options"; then usage >&2; exit 2; fi
+# Run a reader. An answer without a byte is a failure as well.
+ask() {
+    "$@" >"$work/reply" || return $?
+    if [ ! -s "$work/reply" ]; then
+        echo "invalid input of $(basename "$1") $2" >&2
+        return 1
+    fi
+    cat "$work/reply"
+}
+if ! "$reader" options "$@" >"$work/options" || [ ! -s "$work/options" ]; then usage >&2; exit 2; fi
 sh "$here/memory_sources.sh" --guard-inputs "$work"
 guard=${MEMORY_GUARDS:-$(build memory_guards)}
-"$guard" edits "$work/requests" "$work/sources" >"$work/plan"
-"$guard" alignment >"$work/cases"
+ask "$guard" edits "$work/requests" "$work/sources" >"$work/plan"
+ask "$guard" alignment >"$work/cases"
 sh "$here/memory_sources.sh" --guard-observations "$work"
-"$guard" check "$work/diagnostics" "$work/partitions"
+ask "$guard" check "$work/diagnostics" "$work/partitions"
 finished=yes

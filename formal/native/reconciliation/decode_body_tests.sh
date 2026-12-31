@@ -3,6 +3,7 @@
 # reader fail during a changed input in ways that are no refusal. A missing
 # program, a signal, a loop that reaches a limit, a silent failure, a text
 # that is cut short and a file that cannot be written have to stop the driver.
+# So does every program that ends with status 0 and prints nothing.
 # Needs jq.
 set -eu
 # bash clears set -e in command substitutions unless it runs in POSIX mode.
@@ -41,6 +42,7 @@ cat >"$tmp/bin/reader" <<'STUB'
 #!/bin/sh
 name=$(basename "$0")
 echo "$name $1" >>"$DATA/calls"
+if [ "$name" = "$(cat "$DATA/mute")" ]; then exit 0; fi
 if [ "$(grep -c '' "$DATA/calls")" != "$(cat "$DATA/at")" ]; then exec "$REAL/$name" "$@"; fi
 echo "$name $1" >"$DATA/failed"
 case $(cat "$DATA/kind") in
@@ -96,6 +98,7 @@ stops() {
     done
 }
 echo 0 >"$DATA/at"
+echo none >"$DATA/mute"
 for mode in reader primitive; do
     for shell in sh bash; do
         run "$shell" "$mode"
@@ -125,5 +128,22 @@ stops primitive short 'body_observations probe' 3 'status 3'
 stops primitive killed 'reader_checks nofold' 1 'status 137'
 stops primitive missing 'compiler_views mapping' 5 'status 127'
 stops primitive looping 'reader_checks runtime' 3 'failed run of helpers'
-echo "Ran the controls of the body driver $runs times, with 14 failures of a reader."
+echo 0 >"$DATA/at"
+mute=0
+for name in $readers; do
+    echo "$name" >"$DATA/mute"
+    for mode in reader primitive; do
+        grep -q "^$name " "$DATA/$mode" || continue
+        for shell in sh bash; do
+            run "$shell" "$mode"
+            if [ "$status" != 1 ] || [ -s "$tmp/out" ] || [ ! -s "$tmp/err" ]; then
+                echo "$shell passed the $mode controls with a silent $name" >&2
+                exit 1
+            fi
+        done
+        mute=$((mute+1))
+    done
+done
+test "$mute" = 8
+echo "Ran the controls of the body driver $runs times, with 14 failures of a reader and $mute silent programs."
 finished=yes

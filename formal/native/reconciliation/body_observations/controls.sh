@@ -72,7 +72,7 @@ archived() {
     folder=$MAKOTO_TEST_CORRESPONDENCE
     direct_sources "$folder/trajectory.json" "$work/base"
     assemble "$work/base" "$folder/bodies.json" "$folder/effects.json" "$work/files"
-    count=$("$carry" count "$work/files")
+    count=$(ask "$carry" count "$work/files")
     printf '[%s,[' "$count"
     n=$(jq '.[8]|length' "$work/plan")
     i=0
@@ -173,9 +173,9 @@ admitted() {
     if refuses probe "$1" 0; then printf false; else printf true; fi
 }
 helpers() {
-    "$views" mapping "$work/reference0" "$1" || return $?
-    "$views" mapping "$work/reference1" "$2" || return $?
-    "$reader" runtime "$3" "$4" || return $?
+    keep mapped "$views" mapping "$work/reference0" "$1" || return $?
+    keep mapped "$views" mapping "$work/reference1" "$2" || return $?
+    keep runtime "$reader" runtime "$3" "$4" || return $?
 }
 helped() {
     if refuses helpers "$@"; then printf '[false]'; else printf '[true,null]'; fi

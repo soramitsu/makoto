@@ -27,5 +27,9 @@ stdbuf -o0 "$1" "$2" "$work/result" "$names/enums.json" "${4:-$names/targets.jso
 wait "$solver" || :
 solver=
 if [ "$status" != 0 ]; then exit "$status"; fi
+if [ ! -s "$work/result" ]; then
+    echo "invalid input of $(basename "$1") $2" >&2
+    exit 1
+fi
 cat "$work/result"
 finished=yes

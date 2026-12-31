@@ -80,7 +80,8 @@ case $1 in
             rm "$(dirname "$5")/trees"
             mkdir "$(dirname "$5")/trees"
         fi ;;
-    *) jq -c --arg mode "$1" -f "$RULE" "$5" >"$2" ;;
+    # run.sh turns off the buffers of its children. A pipe takes small writes faster.
+    *) text=$(jq -c --arg mode "$1" -f "$RULE" "$5") && printf '%s\n' "$text" >"$2" ;;
 esac
 STUB
 cat >"$tmp/bin/helpers" <<'STUB'
@@ -88,7 +89,8 @@ cat >"$tmp/bin/helpers" <<'STUB'
 echo "$1" >>"$DATA/steps"
 case $1 in
     sources)
-        [ "$(cat "$2" "$3" "$4" | tr '\n' ' ')" = 'v8_base builtins prelude ' ] || { echo 'changed prelude' >&2; exit 1; } ;;
+        [ "$(cat "$2" "$3" "$4" | tr '\n' ' ')" = 'v8_base builtins prelude ' ] || { echo 'changed prelude' >&2; exit 1; }
+        echo helpers ;;
     offsets)
         if grep -q bad "$2"; then
             case $(cat "$DATA/fault") in
@@ -212,5 +214,25 @@ broken killed 'failed run of the offsets reader (status 137)'
 broken silent 'failed run of the offsets reader (status 1)'
 broken blocked trees
 passes
-echo "Ran the memory driver $runs times on one accepted input, five changed inputs and four failures of a reader."
+
+# A program that ends with status 0 and prints nothing has failed.
+printf '#!/bin/sh\nexit 0\n' >"$tmp/bin/mute"
+chmod +x "$tmp/bin/mute"
+for name in SAIL_SNAPSHOT HIDDEN_SOURCES BODY_OBSERVATIONS BODY_EXECUTION MEMORY_HELPERS MEMORY_CHALLENGES SAIL_PACKETS; do
+    eval "program=\$$name"
+    eval "$name=\$tmp/bin/mute"
+    for mode in $modes; do
+        [ "$name $mode" != 'MEMORY_CHALLENGES --guard-inputs' ] || continue
+        for shell in sh bash; do
+            run "$shell" "$mode"
+            if [ "$status" != 1 ] || [ ! -s "$tmp/err" ] || [ "$(ls "$tmp/out")" != options ]; then
+                echo "$shell passed $mode with a silent $name" >&2
+                exit 1
+            fi
+        done
+    done
+    eval "$name=\$program"
+done
+passes
+echo "Ran the memory driver $runs times on one accepted input, five changed inputs, four failures of a reader and seven silent programs."
 finished=yes

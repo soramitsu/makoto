@@ -45,8 +45,9 @@ programs that they use.
 A changed input counts as refused only if its reader ends with status 1 and
 names a reason. A missing program, a signal, a silent failure, a text that
 is cut short and a file that cannot be written are errors of the run and
-stop the driver. Both driver tests cause these failures during a changed
-input, with `sh` and with `bash`.
+stop the driver. So does a program that ends with status 0 and prints
+nothing. Both driver tests cause these failures with `sh` and with `bash`
+and silence each program in turn.
 
 The test takes an optional executable path. The fixtures contain one
 synthetic decoder, one synthetic routine and five words. The former Python

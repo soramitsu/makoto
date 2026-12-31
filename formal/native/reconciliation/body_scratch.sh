@@ -54,14 +54,16 @@ tool() {
     "${KAMOTSU:-kamotsu}" --package "$dest" build >&2
     echo "$dest/target/debug/$1"
 }
-# Run a reader whose refusal can be silent.
+# Run a reader. Its refusal can be silent, and an answer without a byte is a
+# failure as well.
 ask() {
-    if ! "$@" 2>"$work/error"; then
+    if ! "$@" >"$work/reply" 2>"$work/error" || ! test -s "$work/reply"; then
         if test -s "$work/error"; then cat "$work/error" >&2
         else echo "invalid input of $(basename "$1") $2" >&2
         fi
         exit 1
     fi
+    cat "$work/reply"
 }
 execution() {
     sh "$here/body_execution/run.sh" "$execute" "$1" "$2"

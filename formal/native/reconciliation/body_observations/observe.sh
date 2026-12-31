@@ -4,20 +4,20 @@
 
 # Only the authenticated trajectory text and local handlers enter the replay.
 direct_sources() {
-    "$check" bundle "$1" >"$work/trajectory"
-    "$carry" handlers "$here" >"$work/handlers"
-    "$check" extend "$work/trajectory" "$work/handlers" >"$work/all"
-    "$dispatch" closure SailDirect "$work/all" >"$work/reachable"
-    "$carry" closure "$work/all" "$work/reachable" "$work/reachable" >"$2"
+    ask "$check" bundle "$1" >"$work/trajectory"
+    ask "$carry" handlers "$here" >"$work/handlers"
+    ask "$check" extend "$work/trajectory" "$work/handlers" >"$work/all"
+    ask "$dispatch" closure SailDirect "$work/all" >"$work/reachable"
+    ask "$carry" closure "$work/all" "$work/reachable" "$work/reachable" >"$2"
 }
 
 # Authenticate both extensions. Every module must be reached.
 assemble() {
     ask "$join" with-bodies "$here" "$1" "$2" >"$work/joined"
-    "$dispatch" closure BodyTrajectory "$work/joined" >"$work/names"
+    ask "$dispatch" closure BodyTrajectory "$work/joined" >"$work/names"
     ask "$join" complete "$work/joined" "$work/names" 'unused source module' >/dev/null
     ask "$join" with-effects "$here" "$work/joined" "$3" >"$4"
-    "$dispatch" closure ConditionCoverage "$4" >"$work/names"
+    ask "$dispatch" closure ConditionCoverage "$4" >"$work/names"
     ask "$join" complete "$4" "$work/names" 'unused effect proof' >/dev/null
 }
 
@@ -49,7 +49,7 @@ reached_effects() {
 condition_observed() {
     condition=${CONDITION_PROGRAMS:-$(tool condition_programs)}
     base=$(dirname "$sail")/v8_base.sail
-    "$SAIL_ARGUMENTS" base "$base" >"$work/v8_base.sail" || fail 'changed Sail base'
+    "$SAIL_ARGUMENTS" base "$base" >"$work/v8_base.sail" && test -s "$work/v8_base.sail" || fail 'changed Sail base'
     ask "$condition" inputs "$work/v8_base.sail" "$work/armv9.c" >"$work/condition"
     ask "$condition" syntax "$work/condition" "$here/condition_programs/edits.json" >"$work/request"
     ask "$join" forest "$work/request" >"$work/trees"
@@ -57,15 +57,15 @@ condition_observed() {
         "$here/condition_programs/edits.json" >"$work/observed"
     if test "$controls" = yes; then
         jq -j '.[1]' "$work/condition" >"$work/generated"
-        ask condition_declarations "$work/generated"
+        ask condition_declarations "$work/generated" >/dev/null
         n=$(jq length "$here/condition_programs/locals.json")
         echo "Rejected $n changed ConditionHolds local types."
     fi
 }
 condition_declarations() {
-    "$condition" c-source "$1" >"$work/normalized" || return $?
-    "$join" statements "$work/normalized" >"$work/steps" || return $?
-    "$condition" declarations "$work/steps" "$here/condition_programs/locals.json" >/dev/null || return $?
+    keep normalized "$condition" c-source "$1" || return $?
+    step steps "$join" statements "$work/normalized" || return $?
+    "$condition" declarations "$work/steps" "$here/condition_programs/locals.json" || return $?
 }
 
 # Regenerate the body and effect modules and the report.
@@ -83,7 +83,7 @@ observe() {
     gzip -dc "$work/armv9.c.gz" >"$work/model"
     "$SAIL_SNAPSHOT" model "$work/model" "$work" >/dev/null
     rm "$work/model" "$work/armv9.c.gz"
-    "$hidden" index "$work/armv9.c" >"$work/spans"
+    ask "$hidden" index "$work/armv9.c" >"$work/spans"
     read_programs
     ask "$programs" render "$work/forms" >"$work/rendered"
     sh "$here/carry_body.sh" --modules --sail "$sail" --snapshot "$snapshot" >"$work/adder"

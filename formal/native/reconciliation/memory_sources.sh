@@ -30,14 +30,16 @@ tool() {
 join=${BODY_OBSERVATIONS:-$(tool body_observations)}
 execute=${BODY_EXECUTION:-$(tool body_execution)}
 
-# Run a reader whose refusal can be silent.
+# Run a reader. Its refusal can be silent, and an answer without a byte is a
+# failure as well.
 ask() {
-    if ! "$@" 2>"$work/error"; then
-        if [ -s "$work/error" ]; then cat "$work/error" >&2
+    if ! "$@" >"$work/reply" 2>"$work/error" || ! test -s "$work/reply"; then
+        if test -s "$work/error"; then cat "$work/error" >&2
         else echo "invalid input of $(basename "$1") $2" >&2
         fi
         exit 1
     fi
+    cat "$work/reply"
 }
 names=$here/decode_programs
 # The tags are places in these two lists.
@@ -64,7 +66,7 @@ inputs() {
     gzip -dc "$work/armv9.c.gz" >"$work/model"
     "$SAIL_SNAPSHOT" model "$work/model" "$work" >/dev/null
     rm "$work/model" "$work/armv9.c.gz"
-    "$hidden" index "$work/armv9.c" >"$work/spans"
+    ask "$hidden" index "$work/armv9.c" >"$work/spans"
     ask "$join" memory-inputs "$archive" "$here/decode_programs/targets.json" "$sail" \
         "$work/armv9.c" "$work/spans" >"$work/inputs"
     ask "$join" memory-base "$base" "$work/armv9.c" "$work/spans" >"$work/base"
@@ -81,8 +83,8 @@ inputs() {
 # The controls that the packet program writes for the whole retail run.
 retail() {
     packets=${SAIL_PACKETS:-$(tool sail_packets)}
-    "$packets" profile 20069980 >"$work/packet"
-    "$packets" controls "$work/packet" >"$work/retail"
+    ask "$packets" profile 20069980 >"$work/packet"
+    ask "$packets" controls "$work/packet" >"$work/retail"
 }
 # Compare every request on both sides.
 bodies() {
@@ -107,7 +109,7 @@ reason() {
     if [ "$status" = 0 ]; then
         printf '""'
     elif [ "$status" = 1 ] && [ -s "$work/refusal" ]; then
-        "$join" explained "$work/refusal"
+        ask "$join" explained "$work/refusal"
     else
         cat "$work/refusal" >&2
         echo "failed run of the $2 reader (status $status)" >&2
@@ -150,8 +152,11 @@ case $mode in
         helpers=${MEMORY_HELPERS:-$(tool memory_helpers)}
         inputs "$archive" "$sail" "$snapshot"
         for i in 0 1; do ask "$join" memory-trees "$work/groups" "$i" >"$work/group$i"; done
-        group "$work/group0" offsets >"$work/offsets"
-        group "$work/group1" alignment >"$work/aligned"
+        ask group "$work/group0" offsets >"$work/offsets"
+        ask group "$work/group1" alignment >"$work/aligned"
+        case $(cat "$work/aligned") in
+            *[!0-9]*) echo 'invalid alignment cases' >&2; exit 1 ;;
+        esac
         echo "Projected 128 UXTX cases and $(cat "$work/aligned") alignment cases."
         bodies
         echo "Projected $(jq -r '.[3]' "$work/bodies") memory requests and $(jq -r '.[4]' "$work/bodies") paths on each side."
@@ -168,6 +173,10 @@ case $mode in
         echo "Rejected $(jq '.[2] | length' "$work/controls") one-sided edits. Generated $(
             jq '.[1] | length' "$work/controls") coordinated changed-input challenges for Lean."
         version=$("${Z3:-z3}" --version | awk '{print $3}')
+        case $version in
+            [0-9]*.[0-9]*) ;;
+            *) echo 'invalid Z3 version' >&2; exit 1 ;;
+        esac
         ask "$join" memory-modules "$work/bodies" "$work/parts" "$work/offsets" "$work/controls" >"$work/modules"
         ask "$join" memory-report "$work/inputs" "$work/groups" "$work/bodies" "$work/parts" \
             "$work/aligned" "$work/controls" "$version" >"$work/report"
