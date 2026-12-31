@@ -1,0 +1,202 @@
+// Exponentials, logarithms and cosines of binary64 bits. Everything runs in
+// 126-bit fixed point and rounds once at the end, so results do not depend
+// on a math library.
+const UNIT: u128 = 0x40000000000000000000000000000000;
+const LN2: u128 = 0x2c5c85fdf473de6af278ece600fcbdac;
+const ROOT2: u128 = 0x5a827999fcef32422cbec4d9baa55f4f;
+const QUARTER_TURN: u128 = 0x1921fb54442d18469898cc51701b839a;
+const HIDDEN: u64 = 0x10000000000000;
+
+// Both factors are below two.
+fn times(a: u128, b: u128) -> u128 {
+    let low = 0x7fffffffffffffffu128;
+    let x = a >> 63;
+    let y = b >> 63;
+    x * y + ((x * (b & low) + (a & low) * y) >> 63)
+}
+
+// The fraction a / b of two values with a < b < 4.
+fn ratio(a: u128, b: u128) -> u128 {
+    let mut rest = a >> 1;
+    let by_two = b >> 1;
+    let mut out = 0u128;
+    for i in 0usize..126 {
+        rest = rest << 1;
+        out = out << 1;
+        if rest >= by_two {
+            rest = rest - by_two;
+            out += 1;
+        }
+    }
+    out
+}
+
+fn top_bit(n: u128) -> usize {
+    let mut at = 0usize;
+    let mut rest = n;
+    for i in 0usize..7 {
+        let step = 64usize >> (i as u32);
+        if rest >> (step as u32) != 0 {
+            rest = rest >> (step as u32);
+            at += step;
+        }
+    }
+    at
+}
+
+// Round n / 2^places to binary64. The result must be a normal number.
+fn scaled(n: u128, places: usize) -> u64 {
+    if n == 0 { return 0; }
+    real::mag(n) - ((places as u64) << 52)
+}
+
+// The logarithm of n / 2^places.
+fn logarithm(n: u128, places: usize) -> u64 {
+    assert n > 0 && n < 2 * UNIT;
+    let top = top_bit(n);
+    let mut m = n << ((126 - top) as u32);
+    // Center the significand on one to keep the series short.
+    let mut up = top;
+    if m > ROOT2 {
+        m = m >> 1;
+        up += 1;
+    }
+    let below = m < UNIT;
+    let s = ratio(if below { UNIT - m } else { m - UNIT }, m + UNIT);
+    let square = times(s, s);
+    let mut term = s;
+    let mut sum = s;
+    let mut odd = 1u128;
+    while term > 0 {
+        term = times(term, square);
+        odd += 2;
+        sum += term / odd;
+    }
+    if sum == 0 && up == places { return 0; }
+    // Every step rounds down. Beside one the exact result lies just above a
+    // tie, so lean the other way by less than the working precision.
+    let part = 2 * sum + 16;
+    if up == places {
+        let size = scaled(part, 126);
+        return if below { real::neg(size) } else { size };
+    }
+    // At least 0.34 away from zero, so 112 places are plenty.
+    let small = part >> 14;
+    if up > places {
+        let whole = (up - places) as u128 * (LN2 >> 14);
+        return scaled(if below { whole - small } else { whole + small }, 112);
+    }
+    let whole = (places - up) as u128 * (LN2 >> 14);
+    real::neg(scaled(if below { whole + small } else { whole - small }, 112))
+}
+
+fn significand(x: u64) -> u128 { ((x & (HIDDEN - 1)) | HIDDEN) as u128 }
+
+// The natural logarithm of a positive normal number below 2^53.
+pub fn ln(x: u64) -> u64 {
+    let e = (x >> 52) as usize;
+    assert e > 0 && e < 1076;
+    logarithm(significand(x), 1075 - e)
+}
+
+// ln(1 + x) for x from 2^-60 to 2^40, without rounding the sum.
+pub fn ln_1p(x: u64) -> u64 {
+    let e = (x >> 52) as usize;
+    assert e > 963 && e < 1063;
+    let places = 1075 - e;
+    logarithm((1u128 << (places as u32)) + significand(x), places)
+}
+
+// e^-x for x >= 0. Results below the normal range become zero.
+pub fn exp_neg(x: u64) -> u64 {
+    let e = (x >> 52) as usize;
+    if e < 959 { return 0x3ff0000000000000; }
+    if e >= 1033 { return 0; }
+    // Up to 1,024 with 116 places.
+    let fixed = significand(x) << ((e - 959) as u32);
+    let unit = LN2 >> 10;
+    let halvings = (fixed / unit) as usize;
+    if halvings > 1021 { return 0; }
+    // Sixteen equal steps leave a remainder below 0.044.
+    let r = (fixed - halvings as u128 * unit) << 6;
+    let mut even = UNIT;
+    let mut odd = 0u128;
+    let mut term = UNIT;
+    let mut n = 0u128;
+    while term > 0 {
+        n += 1;
+        term = times(term, r) / n;
+        if n % 2 == 1 { odd += term; } else { even += term; }
+    }
+    let mut out = even - odd;
+    for i in 0usize..4 { out = times(out, out); }
+    scaled(out, 126 + halvings)
+}
+
+// The cosine of an angle from 0 to 2 pi.
+pub fn cos(x: u64) -> u64 {
+    let e = (x >> 52) as usize;
+    assert e < 1026;
+    if e < 960 { return 0x3ff0000000000000; }
+    // 124 places hold the exact angle.
+    let fixed = significand(x) << ((e - 951) as u32);
+    let quarter = (fixed / QUARTER_TURN) as usize;
+    let mut r = fixed - quarter as u128 * QUARTER_TURN;
+    // Even quarters need a cosine. Fold into an eighth of a turn.
+    let mut cosine = quarter % 2 == 0;
+    if r > QUARTER_TURN >> 1 {
+        r = QUARTER_TURN - r;
+        cosine = !cosine;
+    }
+    let y = r << 2;
+    let square = times(y, y);
+    let mut term = if cosine { UNIT } else { y };
+    let mut plus = term;
+    let mut minus = 0u128;
+    let mut n = if cosine { 0u128 } else { 1u128 };
+    let mut add = false;
+    while term > 0 {
+        term = times(term, square) / ((n + 1) * (n + 2));
+        n += 2;
+        if add { plus += term; } else { minus += term; }
+        add = !add;
+    }
+    let size = scaled(plus - minus, 126);
+    if quarter == 1 || quarter == 2 { real::neg(size) } else { size }
+}
+
+#[test]
+fn known_values_round_correctly() {
+    let two = real::f(2);
+    assert ln(real::f(1)) == 0 && exp_neg(0) == real::f(1) && cos(0) == real::f(1);
+    assert ln(two) == 0x3fe62e42fefa39ef && ln(real::frac(1, 2)) == 0xbfe62e42fefa39ef;
+    // One unit below one, the second term of the series is half a unit.
+    assert ln(0x3fefffffffffffff) == 0xbca0000000000000 && ln(0x3feffffffffffffe) == 0xbcb0000000000001;
+    assert ln_1p(real::f(1)) == ln(two) && ln_1p(real::f(2047)) == ln(real::f(2048));
+    assert exp_neg(real::f(1)) == 0x3fd78b56362cef38;
+    // The rounded pi lies just short of the true angle.
+    assert cos(0x400921fb54442d18) == 0xbff0000000000000;
+    assert cos(0x3ff921fb54442d18) == 0x3c91a62633145c07;
+    assert exp_neg(real::f(745)) == 0 && exp_neg(real::f(80000)) == 0;
+}
+
+// Rounded from sixty-digit decimal results.
+#[test]
+fn sampled_values_round_correctly() {
+    assert exp_neg(0x3fa551993c91bc48) == 0x3feeb1e76813154a;
+    assert exp_neg(0x3fc9ce9179c8e3d2) == 0x3fea28359b423cc1;
+    assert exp_neg(0x3f8a928008babbcb) == 0x3fef9665c28433bd;
+    assert exp_neg(0x3f9a80967ac6f616) == 0x3fef2eb3a6192ba4;
+    assert ln(0x3fefffffffffc1eb) == 0xbd7f0a8000001e1c;
+    assert ln(0x3fa71ec5aa3f8c33) == 0xc008c7ebd3cf7e77;
+    assert ln(0x3feffffffffffffe) == 0xbcb0000000000001;
+    assert ln(0x3feffff684e32bb4) == 0xbed2f63c77b26b2e;
+    assert ln_1p(0x3f9e4490e2a62d80) == 0x3f9dd44188ce4df8;
+    assert ln_1p(0x407f977c06b9f41e) == 0x4018e8eb75bdd57a;
+    assert ln_1p(0x402ad7cf03675bae) == 0x40055989fec1411b;
+    assert ln_1p(0x4074bf70a0f35156) == 0x40173b6e260adb0a;
+    assert cos(0x4009c1ffb969a226) == 0xbfefe701e1e4f3bd;
+    assert cos(0x401714b552b653ce) == 0x3febe1a50c53b706;
+    assert cos(0x3ffa9512395a0be1) == 0xbfb7294fd5e669d8;
+    assert cos(0x3fb3f678c76d5086) == 0x3fefe71b075ba7c6;
+}

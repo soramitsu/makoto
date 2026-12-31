@@ -1,0 +1,487 @@
+// Translate the check functions and selected branches of synth and
+// infer to HOL. The accepted subset consists of fallible calls, field
+// reads, pattern guards and returns. Only definitions are emitted.
+// See meta/flow.proof and meta/paths.proof for their semantics.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::space;
+use prooflex::token;
+
+// Only unambiguous top-level functions in a lexically complete file.
+fn locate(s: &[u8], header: &[u8]) -> Option<usize> {
+    let mut p = Scan { at: 0 };
+    let mut found = 0usize;
+    let mut depth = 0usize;
+    while p.at < s.len() {
+        if depth == 0 && matches(&s,&mut p,&header) {
+            if found != 0 { return None; }
+            found = p.at;
+        }
+        let begin = p.at;
+        match token(&s,&mut p) {
+            Some(i) => {
+                if s[i] == 123 { depth += 1; }
+                if s[i] == 125 {
+                    if depth == 0 { return None; }
+                    depth -= 1;
+                }
+            },
+            None => {
+                for j in begin..s.len() { if !space(s[j]) { return None; } }
+            },
+        }
+    }
+    if depth != 0 || found == 0 { return None; }
+    Some(found)
+}
+fn operand(s: &[u8], p: &mut Scan, small: bool, actual: bool) -> Option<usize> {
+    if small && matches(&s,&mut p,b"value") { return Some(1usize); }
+    if !small && matches(&s,&mut p,b"t") { return Some(1usize); }
+    if matches(&s,&mut p,b"ty") { return Some(2usize); }
+    if actual && matches(&s,&mut p,b"actual") { return Some(3usize); }
+    None
+}
+fn label(k: usize) uses io {
+    if k == 1 { print_str("term"); }
+    else if k == 2 { print_str("expected"); }
+    else { print_str("actual"); }
+}
+fn finish(s: &[u8], p: &mut Scan, small: bool) -> bool {
+    if small { return matches(&s,&mut p,b",0)?;"); }
+    matches(&s,&mut p,b",depth+1)?;")
+}
+fn branch(s: &[u8], p: &mut Scan) -> Option<bool> {
+    if matches(&s,&mut p,b"Some(())") { return Some(true); }
+    if matches(&s,&mut p,b"None") { return Some(false); }
+    None
+}
+fn result_name(ok: bool) uses io {
+    if ok { print_str("MsReturn"); } else { print_str("MsFail"); }
+}
+fn translate(s: &[u8]) -> Option<()> uses io {
+    let start = locate(&s,b"fn check")?;
+    let mut p = Scan { at: start };
+    let small = matches(&s,&mut p,b"(a:&mut Arena,value:usize,ty:usize)");
+    if !small && !matches(&s,&mut p,b"(g:&Graph,l:&mut Levels,w:&mut Work,t:usize,ty:usize,depth:usize)") { return None; }
+    if !matches(&s,&mut p,b"-> Option<()> uses alloc { let actual =") { return None; }
+    if small {
+        if !matches(&s,&mut p,b"synth(&mut a,") { return None; }
+    } else if !matches(&s,&mut p,b"infer(&g,&mut l,&mut w,") { return None; }
+    let target = operand(&s,&mut p,small,false)?;
+    if !finish(&s,&mut p,small) || !matches(&s,&mut p,b"let ok = equal(") { return None; }
+    if small {
+        if !matches(&s,&mut p,b"&mut a,") { return None; }
+    } else if !matches(&s,&mut p,b"&g,&mut l,&mut w,") { return None; }
+    let one = operand(&s,&mut p,small,true)?;
+    if !matches(&s,&mut p,b",") { return None; }
+    let two = operand(&s,&mut p,small,true)?;
+    if !finish(&s,&mut p,small) { return None; }
+    let guard = matches(&s,&mut p,b"if");
+    let mut neg = false;
+    let mut early = false;
+    if guard {
+        neg = matches(&s,&mut p,b"!");
+        if !matches(&s,&mut p,b"ok {") { return None; }
+        // The diagnostic writes are executed only in the failing branch.
+        let writes = if small { matches(&s,&mut p,b"a.want=ty; a.got=actual;") }
+            else { matches(&s,&mut p,b"w.site=t; w.want=ty; w.got=actual;") };
+        if !matches(&s,&mut p,b"return") { return None; }
+        let r = branch(&s,&mut p)?;
+        if writes && r { return None; }
+        early = r;
+        if !matches(&s,&mut p,b"; }") { return None; }
+    }
+    let last = branch(&s,&mut p)?;
+    if !matches(&s,&mut p,b"}") { return None; }
+    if small { print_str("(def MsSmall "); }
+    else { print_str("(def MsArchive "); }
+    print_str("MsProgram (fn synth MsInfer equal MsEqual term MsWord expected MsWord\n  (MsBind (synth ");
+    label(target);
+    print_str(") (fn actual MsWord\n    (MsTest (equal ");
+    label(one);
+    print_str(" ");
+    label(two);
+    print_str(") (fn ok Prop ");
+    if guard {
+        print_str("(MsIf ok ");
+        if neg { result_name(last); } else { result_name(early); }
+        print_str(" ");
+        if neg { result_name(early); } else { result_name(last); }
+        print_str(")");
+    } else { result_name(last); }
+    print_str("))))))\n");
+    paths(&s,small)
+}
+
+// Find the selected top-level arms. No inference about the other arms is
+// made here. Local names below are fixed so that a use of a new name
+// cannot be mistaken for an operand with a different scope.
+fn paths(s: &[u8], small: bool) -> Option<()> uses io {
+    let begin = if small { locate(&s,b"fn synth")? } else { locate(&s,b"fn infer")? };
+    let mut p = Scan { at: begin };
+    let mut depth = 0usize;
+    let mut app = 0usize;
+    let mut local = 0usize;
+    let mut binder = 0usize;
+    while true {
+        if depth == 1 {
+            let at = p.at;
+            let arm = if small { matches(&s,&mut p,b"else if k ==") }
+                else { matches(&s,&mut p,b"else if u.tag ==") };
+            if arm && matches(&s,&mut p,b"APP {") {
+                if app != 0 { return None; }
+                app = p.at;
+            } else if arm && matches(&s,&mut p,b"LET {") {
+                if local != 0 { return None; }
+                local = p.at;
+            } else if arm && matches(&s,&mut p,b"PI ||") {
+                if binder != 0 { return None; }
+                if small {
+                    if !matches(&s,&mut p,b"k == LAM {") { return None; }
+                } else if !matches(&s,&mut p,b"u.tag == LAM {") { return None; }
+                binder = p.at;
+            }
+            p.at = at;
+        }
+        let i = token(&s,&mut p)?;
+        if s[i] == 123 { depth += 1; }
+        if s[i] == 125 {
+            if depth == 0 { return None; }
+            depth -= 1;
+            if depth == 0 { break; }
+        }
+    }
+    if app == 0 || local == 0 || binder == 0 { return None; }
+    p.at = app;
+    application(&s,&mut p,small)?;
+    p.at = local;
+    local_body(&s,&mut p,small)?;
+    p.at = binder;
+    binders(&s,&mut p,small)
+}
+fn field(s: &[u8], p: &mut Scan, small: bool) -> Option<usize> {
+    if !small && !matches(&s,&mut p,b"u.") { return None; }
+    if matches(&s,&mut p,b"x") { return Some(1usize); }
+    if matches(&s,&mut p,b"y") { return Some(2usize); }
+    if !small && matches(&s,&mut p,b"z") { return Some(3usize); }
+    None
+}
+fn emit_field(n: usize) uses io {
+    if n == 1 { print_str("x"); }
+    else if n == 2 { print_str("y"); }
+    else { print_str("z"); }
+}
+fn infer_field(s: &[u8], p: &mut Scan, small: bool) -> Option<usize> {
+    if small {
+        if !matches(&s,&mut p,b"synth(&mut a,") { return None; }
+    } else if !matches(&s,&mut p,b"infer(&g,&mut l,&mut w,") { return None; }
+    let f = field(&s,&mut p,small)?;
+    if !matches(&s,&mut p,b",depth+1)?;") { return None; }
+    Some(f)
+}
+fn pi_field(s: &[u8], p: &mut Scan, small: bool) -> Option<usize> {
+    if small {
+        if matches(&s,&mut p,b"domain") { return Some(1usize); }
+        if matches(&s,&mut p,b"body") { return Some(2usize); }
+        if matches(&s,&mut p,b"arg") { return Some(3usize); }
+    } else {
+        if matches(&s,&mut p,b"p.x") { return Some(1usize); }
+        if matches(&s,&mut p,b"p.y") { return Some(2usize); }
+    }
+    None
+}
+fn emit_pi(n: usize) uses io {
+    if n == 1 { print_str("domain"); }
+    else if n == 2 { print_str("body"); }
+    else { print_str("arg"); }
+}
+fn application(s: &[u8], p: &mut Scan, small: bool) -> Option<()> uses io {
+    if !matches(&s,&mut p,b"let ft=") { return None; }
+    let fun = infer_field(&s,&mut p,small)?;
+    if small {
+        if !matches(&s,&mut p,b"let f=head(&mut a,ft,0)?; if tag(&a,f)!=PI { a.site=t; a.got=f; return None; }") { return None; }
+        if !matches(&s,&mut p,b"let domain=first(&a,f);let body=second(&a,f);let arg=") { return None; }
+        print_str("(def MfSmallApp MfAppCode (fn i KSig w KSig e KSig o MfOpen x KT y KT\n");
+    } else {
+        if !matches(&s,&mut p,b"let h=head(&g,&mut l,&mut w,ft,depth+1)?;let p=node(&w,h);") { return None; }
+        if !matches(&s,&mut p,b"if p.tag!=PI { w.site=t;w.got=h;return None; } check(&g,&mut l,&mut w,") { return None; }
+        print_str("(def MfArchiveApp MfAppCode (fn i KSig w KSig check KSig o MfOpen x KT y KT\n");
+    }
+    print_str("  (MfSeq (i "); emit_field(fun);
+    print_str(") (fn ft KT (MfProduct (w ft) (fn domain KT body KT\n    ");
+    if small {
+        let f = infer_field(&s,&mut p,small)?;
+        if !matches(&s,&mut p,b"let ok=equal(&mut a,") { return None; }
+        let l = pi_field(&s,&mut p,true)?;
+        if !matches(&s,&mut p,b",") { return None; }
+        let r = pi_field(&s,&mut p,true)?;
+        if !matches(&s,&mut p,b",0)?; if !ok { a.site=t; a.want=domain; a.got=arg; return None; }") { return None; }
+        if !matches(&s,&mut p,b"let inferred=open_body(&mut a,") { return None; }
+        print_str("(MfSeq (i "); emit_field(f); print_str(") (fn arg KT (MfNeed (e ");
+        emit_pi(l); print_str(" "); emit_pi(r);
+    } else {
+        let f = field(&s,&mut p,false)?;
+        if !matches(&s,&mut p,b",") { return None; }
+        let ty = pi_field(&s,&mut p,false)?;
+        if !matches(&s,&mut p,b",depth+1)?;let v=open_term(&mut w,") { return None; }
+        print_str("(MfNeed (check "); emit_field(f); print_str(" "); emit_pi(ty);
+    }
+    let b = pi_field(&s,&mut p,small)?;
+    if b > 2 || !matches(&s,&mut p,b",") { return None; }
+    let a = field(&s,&mut p,small)?;
+    if small {
+        if !matches(&s,&mut p,b")?; out=inferred; }") { return None; }
+    } else if !matches(&s,&mut p,b")?; ty=v; }") { return None; }
+    print_str(") (o "); emit_pi(b); print_str(" "); emit_field(a);
+    if small { print_str("))"); }
+    print_str("))))))))\n");
+    Some(())
+}
+fn local_body(s: &[u8], p: &mut Scan, small: bool) -> Option<()> uses io {
+    if small {
+        if !matches(&s,&mut p,b"let value_ty=") { return None; }
+        let f = infer_field(&s,&mut p,true)?;
+        if !matches(&s,&mut p,b"let body=open_body(&mut a,") { return None; }
+        print_str("(def MfSmallLet (-> KSig MfOpen KT KT MfResult) (fn i KSig o MfOpen x KT y KT\n  (MfSeq (i ");
+        emit_field(f); print_str(") (fn ty KT ");
+    } else {
+        if !matches(&s,&mut p,b"if u.x==0 { let inferred=") { return None; }
+        let f = infer_field(&s,&mut p,false)?;
+        if !matches(&s,&mut p,b"} else { let s=sort_level(&g,&mut l,&mut w,") { return None; }
+        let sort = field(&s,&mut p,false)?;
+        if !matches(&s,&mut p,b",depth+1)?; check(&g,&mut l,&mut w,") { return None; }
+        let v = field(&s,&mut p,false)?;
+        if !matches(&s,&mut p,b",") { return None; }
+        let ty = field(&s,&mut p,false)?;
+        if !matches(&s,&mut p,b",depth+1)?; } let body=open_term(&mut w,") { return None; }
+        print_str("(def MfArchiveLet MfLetCode (fn i KSig check KSig sort MfResult o MfOpen none Prop x KT y KT z KT\n  (MfNeed (MfAnnotation none (i ");
+        emit_field(f); print_str(") (sort "); emit_field(sort);
+        print_str(") (check "); emit_field(v); print_str(" "); emit_field(ty);
+        print_str("))\n    ");
+    }
+    let b = field(&s,&mut p,small)?;
+    if !matches(&s,&mut p,b",") { return None; }
+    let a = field(&s,&mut p,small)?;
+    if small {
+        if !matches(&s,&mut p,b")?; let s=synth(&mut a,body,depth+1)?;out=s; }") { return None; }
+    } else if !matches(&s,&mut p,b")?;let v=infer(&g,&mut l,&mut w,body,depth+1)?;ty=v; }") { return None; }
+    print_str("(MfSeq (o "); emit_field(b); print_str(" "); emit_field(a);
+    if small { print_str(") i)))))\n"); } else { print_str(") i))))\n"); }
+    Some(())
+}
+fn level(s: &[u8], p: &mut Scan, small: bool) -> Option<usize> {
+    if small && matches(&s,&mut p,b"u") { return Some(1usize); }
+    if small && matches(&s,&mut p,b"v") { return Some(2usize); }
+    if !small && matches(&s,&mut p,b"dom") { return Some(1usize); }
+    if !small && matches(&s,&mut p,b"cod") { return Some(2usize); }
+    None
+}
+fn emit_level(i: usize) uses io {
+    if i == 1 { print_str("i"); } else { print_str("j"); }
+}
+// Fuse inference followed by sort_of into a sort-level query. Body
+// queries operate in the extension by the same fresh local.
+fn binders(s: &[u8], p: &mut Scan, small: bool) -> Option<()> uses io {
+    if small {
+        if !matches(&s,&mut p,b"let atype=synth(&mut a,x,depth+1)?; let u=sort_of(&mut a,atype)?;") { return None; }
+        if !matches(&s,&mut p,b"let local=fresh(&mut a,LOCAL,x)?; let body=open_body(&mut a,") { return None; }
+    } else {
+        if !matches(&s,&mut p,b"let dom=sort_level(&g,&mut l,&mut w,u.x,depth+1)?;") { return None; }
+        if !matches(&s,&mut p,b"let local=fresh(&mut w,u.x)?; let body=open_term(&mut w,") { return None; }
+    }
+    let body = field(&s,&mut p,small)?;
+    if !matches(&s,&mut p,b",local)?;") { return None; }
+    let mut left = 0usize;
+    let mut right = 0usize;
+    if small {
+        if !matches(&s,&mut p,b"let btype=synth(&mut a,body,depth+1)?; if k==PI { let v=sort_of(&mut a,btype)?;") { return None; }
+        if !matches(&s,&mut p,b"let w=if v!=0 && u>v {") { return None; }
+        left = level(&s,&mut p,true)?;
+        if !matches(&s,&mut p,b"} else {") { return None; }
+        right = level(&s,&mut p,true)?;
+        if !matches(&s,&mut p,b"}; let s=node(&mut a,SORT,w,0)?;out=s; } else {") { return None; }
+        if !matches(&s,&mut p,b"let abstraction=replace(&mut a,btype,local,0,true,4096)?;let s=node(&mut a,PI,") { return None; }
+    } else {
+        if !matches(&s,&mut p,b"if u.tag==PI { let cod=sort_level(&g,&mut l,&mut w,body,depth+1)?;") { return None; }
+        if !matches(&s,&mut p,b"let s=universe::imax(&mut l,") { return None; }
+        left = level(&s,&mut p,false)?;
+        if !matches(&s,&mut p,b",") { return None; }
+        right = level(&s,&mut p,false)?;
+        if !matches(&s,&mut p,b")?; let v=intern(&mut w,SORT,s,0,0)?;ty=v; } else {") { return None; }
+        if !matches(&s,&mut p,b"let res=infer(&g,&mut l,&mut w,body,depth+1)?;") { return None; }
+        if !matches(&s,&mut p,b"let closed=subst(&mut w,res,local,true,0,0)?; let v=intern(&mut w,PI,") { return None; }
+    }
+    let dom = field(&s,&mut p,small)?;
+    if small {
+        if !matches(&s,&mut p,b",abstraction)?;out=s;} }") { return None; }
+        print_str("(def MlSmallPi ");
+    } else {
+        if !matches(&s,&mut p,b",closed,0)?;ty=v;} }") { return None; }
+        print_str("(def MlArchivePi ");
+    }
+    print_str("MlPiCode (fn s MlSort t MlCod o MfOpen x KT y KT i UvCut j UvCut k UvCut\n  (And (s x i) (And (MlEach o ");
+    emit_field(body); print_str(" (fn v V b KT (t v b j))) ");
+    if small { print_str("(MlSelect i j "); } else { print_str("(UvSame k (UvIMax "); }
+    emit_level(left); print_str(" "); emit_level(right);
+    if small { print_str(" k)))))\n(def MlSmallLam "); }
+    else { print_str("))))))\n(def MlArchiveLam "); }
+    print_str("MlLamCode (fn s MlSort t MlUnder o MfOpen c MlClose x KT y KT i UvCut b KT z KT\n  (And (s x i) (And (MlEach o ");
+    emit_field(body); print_str(" (MlAbstract t c b)) (BsEq (KPi ");
+    emit_field(dom); print_str(" b) z)))))\n");
+    Some(())
+}
+fn flag(s: &[u8], p: &mut Scan) -> Option<usize> {
+    if matches(&s,&mut p,b"0") || matches(&s,&mut p,b"0usize") { return Some(0usize); }
+    if matches(&s,&mut p,b"1") || matches(&s,&mut p,b"1usize") { return Some(1usize); }
+    if matches(&s,&mut p,b"2") || matches(&s,&mut p,b"2usize") { return Some(2usize); }
+    if matches(&s,&mut p,b"3") || matches(&s,&mut p,b"3usize") { return Some(3usize); }
+    None
+}
+fn emit_flag(f: usize) uses io {
+    if f == 0 { print_str("McEmpty"); }
+    else if f == 1 { print_str("McYes"); }
+    else if f == 2 { print_str("McNo"); }
+    else { print_str("McPending"); }
+}
+fn side(s: &[u8], p: &mut Scan) -> Option<usize> {
+    if matches(&s,&mut p,b"x") { return Some(1usize); }
+    if matches(&s,&mut p,b"y") { return Some(2usize); }
+    None
+}
+// Project positive returns of terms.mkt::equal. The state here is just
+// after interning the key, or the input state for address equality. The
+// store arguments also constrain the two completion writes and the
+// intermediate state seen by recursive calls.
+fn comparison(s: &[u8]) -> Option<()> uses io {
+    let at = locate(&s,b"fn equal")?;
+    let mut p = Scan { at: at };
+    if !matches(&s,&mut p,b"(g:&Graph,l:&mut Levels,w:&mut Work,x:usize,y:usize,depth:usize)->Option<bool> uses alloc {") { return None; }
+    if !matches(&s,&mut p,b"tick(&mut w,depth)?;if x==y {return Some(true);}let key=intern(&mut w,EQUIV,") { return None; }
+    let a = side(&s,&mut p)?;
+    if !matches(&s,&mut p,b",") { return None; }
+    let b = side(&s,&mut p)?;
+    if !matches(&s,&mut p,b",0)?;let state=w.data[key+6];if state==") { return None; }
+    let blocked = flag(&s,&mut p)?;
+    if !matches(&s,&mut p,b"{return Some(false);}if state!=") { return None; }
+    let empty = flag(&s,&mut p)?;
+    if !matches(&s,&mut p,b"{return Some(state==") { return None; }
+    let hit = flag(&s,&mut p)?;
+    if !matches(&s,&mut p,b");} w.data[key+6]=") { return None; }
+    let pending = flag(&s,&mut p)?;
+    if !matches(&s,&mut p,b";let outcome=compare(&g,&mut l,&mut w,") { return None; }
+    let x = side(&s,&mut p)?;
+    if !matches(&s,&mut p,b",") { return None; }
+    let y = side(&s,&mut p)?;
+    if !matches(&s,&mut p,b",depth);if outcome==None && w.got==0 { w.got=x;w.want=y; }") { return None; }
+    if !matches(&s,&mut p,b"let ok=outcome?; w.data[key+6]=if ok {") { return None; }
+    let yes = flag(&s,&mut p)?;
+    if !matches(&s,&mut p,b"} else {") { return None; }
+    let no = flag(&s,&mut p)?;
+    if !matches(&s,&mut p,b"};Some(ok)}") { return None; }
+    print_str("(def MgBusy McFlag "); emit_flag(pending);
+    print_str(")\n(def MgSuccess McFlag "); emit_flag(yes);
+    print_str(")\n(def MgFailure McFlag "); emit_flag(no);
+    print_str(")\n(def MgPositive MgCode (fn fresh MgCall s MsState j MsWord x MsWord y MsWord\n");
+    print_str("  (Or (McWordEq x y) (And (McMatch s j ");
+    emit_field(a); print_str(" "); emit_field(b);
+    print_str(")\n    (MgTest (McStateOf s j) ");
+    emit_flag(blocked); print_str(" "); emit_flag(empty); print_str(" "); emit_flag(hit);
+    print_str(" (fresh MgBusy "); emit_field(x); print_str(" "); emit_field(y);
+    print_str("))))))\n");
+    Some(())
+}
+fn truth(v: usize) uses io {
+    if v == 1 { print_str("(-> False False)"); } else { print_str("False"); }
+}
+fn decl_arg(s: &[u8], p: &mut Scan) -> Option<usize> uses io {
+    let arg = operand(&s,&mut p,true,false)?;
+    if arg == 1 { print_str("x"); } else { print_str("a"); }
+    Some(arg)
+}
+// Reader names use packed four-word entries. The two paths below are
+// append and re-use at the stack top. Keep the stored role distinct
+// from the term tag (a def can name a sealed term).
+fn names(s: &[u8]) -> Option<()> uses io {
+    let start = locate(&s,b"fn add_name")?;
+    let mut p = Scan { at: start };
+    if !matches(&s,&mut p,b"(p:&mut Reader,start:usize,end:usize,t:usize,theorem:bool)->Option<()> uses alloc {") { return None; }
+    if !matches(&s,&mut p,b"if p.used>=200000 {return None;}let i=4*p.used;let flag=if theorem {") { return None; }
+    let sealed = flag(&s,&mut p)?;
+    if !matches(&s,&mut p,b"} else {") { return None; }
+    let plain = flag(&s,&mut p)?;
+    if sealed > 1 || plain > 1 || !matches(&s,&mut p,b"};if i==p.names.len() {if !vec_try_reserve(&mut p.names,4){return None;}") { return None; }
+    if !matches(&s,&mut p,b"vec_push(&mut p.names,start);vec_push(&mut p.names,end);vec_push(&mut p.names,t);vec_push(&mut p.names,flag);") { return None; }
+    if !matches(&s,&mut p,b"}else{p.names[i]=start;p.names[i+1]=end;p.names[i+2]=t;p.names[i+3]=flag;}p.used+=1;Some(())}") { return None; }
+    p.at = locate(&s,b"fn lookup")?;
+    if !matches(&s,&mut p,b"(s:&[u8],p:&Reader,name:&[u8])->usize{let mut i=p.used;while i>0{i-=1;let start=p.names[4*i];") { return None; }
+    if !matches(&s,&mut p,b"let end=p.names[4*i+1];if same(&s[start..end],&name){return i;}}p.used}") { return None; }
+    p.at = locate(&s,b"fn declaration")?;
+    if !matches(&s,&mut p,b"(s:&[u8],p:&mut Reader,a:&mut Arena)->Option<()> uses alloc {if !accept(&s,&mut p,40){return None;}let pos=word(&s,&mut p)?;") { return None; }
+    if !matches(&s,&mut p,b"let sealed=same(&s[pos..p.cursor],b\"thm\");let check=same(&s[pos..p.cursor],b\"check\");") { return None; }
+    if !matches(&s,&mut p,b"if !check && !sealed && !same(&s[pos..p.cursor],b\"def\"){return None;}let start=word(&s,&mut p)?;let end=p.cursor;") { return None; }
+    if !matches(&s,&mut p,b"p.offset=start;p.limit=end;if builtin(&s[start..end]){return None;}let id=lookup(&s,&p,&s[start..end]);") { return None; }
+    if !matches(&s,&mut p,b"if (id!=p.used)!=check{return None;}let ty=parse(&s,&mut p,&mut a,0,0)?;let tyty=synth(&mut a,ty,0)?;") { return None; }
+    if !matches(&s,&mut p,b"let level=sort_of(&mut a,tyty)?;if (sealed||check)&&level!=0{return None;}let mut value=0usize;if check{") { return None; }
+    let guard = matches(&s,&mut p,b"if p.names[4*id+3]!=");
+    let mut role = 0usize;
+    if guard {
+        let r = flag(&s,&mut p)?;
+        if r > 1 || !matches(&s,&mut p,b"{return None;}") { return None; }
+        role = r;
+    }
+    if !matches(&s,&mut p,b"value=p.names[4*id+2];if tag(&a,value)!=SEALED{return None;}}else{let body=parse(&s,&mut p,&mut a,0,0)?;value=body;}") { return None; }
+    if !matches(&s,&mut p,b"if !accept(&s,&mut p,41)||p.used!=p.globals{return None;}if a.data[ty+4]!=0||a.data[value+4]!=0{return None;}check(&mut a,") { return None; }
+    print_str("(def MdWrite (-> Prop Prop) (fn thm Prop (Or (And thm ");
+    truth(sealed); print_str(") (And (Not thm) "); truth(plain); print_str("))))\n");
+    print_str("(def MdSelect (-> Prop Prop) (fn bit Prop ");
+    if !guard { truth(1); } else if role == 1 { print_str("bit"); } else { print_str("(Not bit)"); }
+    print_str("))\n(def MdCall (-> KSig MsDecode MsWord MsWord MsAct) (fn D KSig read MsDecode x MsWord a MsWord\n  (MmCheck MsSmall D KNil read ");
+    let x = decl_arg(&s,&mut p)?;
+    if !matches(&s,&mut p,b",") { return None; }
+    print_str(" ");
+    let a = decl_arg(&s,&mut p)?;
+    if !matches(&s,&mut p,b")?;if check{p.checks+=1;return Some(());}if sealed{let opaque=fresh(&mut a,SEALED,ty)?;value=opaque;p.proofs+=1;}") { return None; }
+    if !matches(&s,&mut p,b"add_name(&mut p,start,end,value,sealed)?;p.globals+=1;p.declarations+=1;Some(())}") { return None; }
+    print_str(")))\n");
+    Some(())
+}
+fn command(a: &[u8], n: i64, b: &[u8]) -> bool {
+    if n != (b.len() as i64) { return false; }
+    for i in 0usize..b.len() { if a[i] != b[i] { return false; } }
+    true
+}
+fn main() -> u8 uses alloc, io, env {
+    let mut arg = [0u8;8];
+    let n = os_arg(1,&mut arg);
+    let cache = command(&arg,n,b"cache");
+    let decl = command(&arg,n,b"names");
+    if (!cache && !decl && n != -2) || os_arg(2,&mut arg) != -2 { return 2; }
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    if cache {
+        if comparison(&s) == None { return 1; }
+    } else if decl {
+        if names(&s) == None { return 1; }
+    } else if translate(&s) == None { return 1; }
+    0
+}
+
+#[test]
+fn distinct_sources() {
+    assert locate(b"fn check() {}",b"fn check") == Some(8usize);
+    assert locate(b"fn check() {} fn check() {}",b"fn check") == None;
+    assert locate(b"fn x() { fn check() {} }",b"fn check") == None;
+    let mut p = Scan { at: 0 };
+    assert field(b"u.y",&mut p,true) == None;
+    assert p.at == 0;
+    assert field(b"u.y",&mut p,false) == Some(2usize);
+}

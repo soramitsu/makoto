@@ -1,0 +1,94 @@
+// Keep every state in two separate arrays. The reference uses scalar
+// equations and never reads the model, a packed link or a circular slot.
+fn byte(value: i64) -> i64 {
+    if value < 0 { return 0; }
+    if value > 255 { return 255; }
+    value
+}
+
+fn prefixes(distance: usize, mixed: bool) -> Option<()> uses alloc {
+    let mut m = [255u64;144];
+    m[140] = 2; m[141] = 2; m[142] = 2; m[143] = 3;
+    m[0] = 256; m[17] = 256;
+    if mixed {
+        m[1] = 254; m[96] = 268; m[97] = 248;
+        m[65] = 256; m[68] = 256;
+        m[80] = 254; m[84] = 254; m[85] = 256;
+    } else {
+        m[64] = 256; m[69] = 256;
+        m[80] = 256; m[85] = 256;
+    }
+    m[100] = 256; m[106] = 256;
+    m[110] = 257; m[111] = 254; m[114] = 266;
+
+    let mut nodes = [u64::MAX;516];
+    let mut x = [0i64;129];
+    let mut y = [0i64;129];
+    let mut expected = [0u8;387];
+    for i in 0usize..129 {
+        let a = ((127*i+17)%647) as i64 - 320;
+        let b = ((79*i+91)%521) as i64 - 255;
+        nodes[4*i] = a as% u64;
+        nodes[4*i+1] = b as% u64;
+        let mut lx = 0i64;
+        let mut ly = 0i64;
+        let mut rx = 0i64;
+        let mut ry = 0i64;
+        if distance > 0 && i > 0 {
+            nodes[4*i+2] = (i-1) as u64;
+            lx = x[i-1]; ly = y[i-1];
+        }
+        if distance > 0 && i >= distance {
+            nodes[4*i+3] = (i-distance) as u64;
+            rx = x[i-distance]; ry = y[i-distance];
+        }
+        if mixed {
+            x[i] = byte(13+a-b+ly-rx);
+            y[i] = byte(b-7+lx-rx+ry);
+        } else {
+            x[i] = byte(a+lx+rx);
+            y[i] = byte(b+ly+ry);
+        }
+        expected[3*i] = x[i] as u8;
+        expected[3*i+1] = y[i] as u8;
+        expected[3*i+2] = byte(2*x[i]-y[i]+11) as u8;
+        let root = forest::predict_root(&nodes[0..4*i+4],&m)?;
+        assert root.len() == 3;
+        assert root[0] == x[i] as u8 && root[1] == y[i] as u8;
+        assert root[2] == byte(2*x[i]-y[i]+11) as u8;
+    }
+    assert forest::grouped(&nodes,&m,&expected,3) == Some(true);
+    Some(())
+}
+
+// Identical predictions must still be independently owned.
+fn detach() -> Option<()> uses alloc {
+    let mut m = [255u64;144];
+    m[140] = 1; m[141] = 1; m[142] = 1; m[143] = 1;
+    m[0] = 256; m[100] = 256;
+    let nodes = [31u64,u64::MAX,31,0];
+    let mut table = forest::predict(&nodes,&m)?;
+    assert table.len() == 2;
+    let mut first = vec_remove(&mut table,0);
+    let second = vec_remove(&mut table,0);
+    assert first.len() == 1 && second.len() == 1;
+    assert first[0] == 31;
+    first[0] = 8;
+    assert first[0] == 8 && second[0] == 31;
+    Some(())
+}
+
+#[test]
+fn predictions_own_their_bytes() uses alloc {
+    assert detach() == Some(());
+}
+
+#[test]
+fn roots_match_full_history_across_wraps() uses alloc {
+    // Zero gives disconnected leaves. At distance one both links read
+    // the same child. Longer links exercise both sides of each doubling.
+    for distance in 0usize..66 {
+        assert prefixes(distance,false) == Some(());
+        assert prefixes(distance,true) == Some(());
+    }
+}

@@ -1,0 +1,223 @@
+// The seed layout table. It records what the seed's C text depends on and
+// Core does not hold. The builder writes it beside Core and the C emitter
+// is its only reader. A row of names belongs to the local or to the
+// specification expression with the same index, and a row of forms to the
+// statement with the same index.
+use core::NONE;
+use core::push;
+
+// The C type of a literal that is written before its type is known. NONE
+// stands for the type that Core gives, here and in most rows.
+pub const RAW: usize = 13;
+
+// How the seed writes a statement.
+pub const PLAIN: usize = 0;
+// Let: stores into the result of an enclosing conditional.
+pub const JOIN: usize = 1;
+// Let: C joins the operation with the Assign that follows it.
+pub const FUSED: usize = 2;
+// If: a conditional expression, evaluated into its own result.
+pub const VALUE: usize = 3;
+// If: a conditional initializer whose arms hold statements.
+pub const SLOT: usize = 4;
+// If: a conditional in an arm of a SLOT, storing into the same result.
+pub const ARM: usize = 5;
+// If: a short-circuit operator.
+pub const AND: usize = 6;
+pub const OR: usize = 7;
+// Return: of the unit value of a call.
+pub const AFTER_CALL: usize = 8;
+// Return: at the closing brace, where the source has none.
+pub const IMPLICIT: usize = 9;
+// Let: a negative constant, written as the negation of its digits.
+pub const NEGATED: usize = 10;
+// Let: a signed constant of the source, written as one number.
+pub const CONSTANT: usize = 11;
+// Let: the least or greatest value of a type, written by its name in C.
+pub const LIMIT: usize = 12;
+// Let: a constant that only the array after it needs. C writes nothing.
+pub const SILENT: usize = 13;
+// Bounds: C checks the index inside the read that follows.
+pub const INSIDE: usize = 14;
+// Let: an array that C fills in a temporary and copies.
+pub const LISTED: usize = 15;
+// Let: of an element whose index C has already checked.
+pub const DIRECT: usize = 18;
+// While: a loop over a range. The fields are in its row of ranges.
+pub const COUNTS: usize = 16;
+// Any statement: a part of such a loop that C writes in its head.
+pub const HIDDEN: usize = 17;
+
+pub struct Layout {
+    pub names: Vec<u64>,
+    pub terms: Vec<u64>,
+    pub groups: Vec<u64>,
+    pub forms: Vec<u64>,
+    pub marks: Vec<u64>,
+    pub loans: Vec<u64>,
+    pub passes: Vec<u64>,
+    pub frames: Vec<u64>,
+    // The runtime includes the mathematical integers.
+    pub math: bool,
+}
+
+pub fn blank() -> Layout uses alloc {
+    Layout {
+        names: vec_new(), terms: vec_new(), groups: vec_new(),
+        forms: vec_new(), marks: vec_new(), loans: vec_new(), passes: vec_new(),
+        frames: vec_new(), math: false,
+    }
+}
+
+// Names. A temporary is called t<first>_<limit>, where limit is the
+// offset of the next token after the expression. Each pair of
+// parentheses around the expression copies it to another temporary. The
+// copies form a list, and later uses read the last one.
+const NAME: usize = 5;
+
+pub fn name_first(rows: &Vec<u64>, r: usize) -> usize { rows[r * NAME] as usize }
+pub fn name_limit(rows: &Vec<u64>, r: usize) -> usize { rows[r * NAME + 1] as usize }
+pub fn carrier(rows: &Vec<u64>, r: usize) -> usize { rows[r * NAME + 2] as usize }
+pub fn group_first(rows: &Vec<u64>, r: usize) -> usize { rows[r * NAME + 3] as usize }
+pub fn group_last(rows: &Vec<u64>, r: usize) -> usize { rows[r * NAME + 4] as usize }
+
+pub fn add_name(rows: &mut Vec<u64>, first: usize, limit: usize, held: usize) uses alloc {
+    push(&mut rows, first);
+    push(&mut rows, limit);
+    push(&mut rows, held);
+    push(&mut rows, NONE);
+    push(&mut rows, NONE);
+}
+
+pub fn set_name(rows: &mut Vec<u64>, r: usize, first: usize, limit: usize) {
+    rows[r * NAME] = first as u64;
+    rows[r * NAME + 1] = limit as u64;
+}
+
+pub fn set_carrier(rows: &mut Vec<u64>, r: usize, ty: usize) { rows[r * NAME + 2] = ty as u64; }
+
+const GROUP: usize = 3;
+
+pub fn copy_first(groups: &Vec<u64>, g: usize) -> usize { groups[g * GROUP] as usize }
+pub fn copy_limit(groups: &Vec<u64>, g: usize) -> usize { groups[g * GROUP + 1] as usize }
+pub fn copy_next(groups: &Vec<u64>, g: usize) -> usize { groups[g * GROUP + 2] as usize }
+
+pub fn add_group(y: &mut Layout, r: usize, first: usize, limit: usize) uses alloc {
+    let last = group_last(&y.names, r);
+    let g = add_copy(&mut y.groups, last, first, limit);
+    link(&mut y.names, r, g);
+}
+
+pub fn add_term_group(y: &mut Layout, r: usize, first: usize, limit: usize) uses alloc {
+    let last = group_last(&y.terms, r);
+    let g = add_copy(&mut y.groups, last, first, limit);
+    link(&mut y.terms, r, g);
+}
+
+fn add_copy(groups: &mut Vec<u64>, last: usize, first: usize, limit: usize) -> usize uses alloc {
+    let g = groups.len() / GROUP;
+    push(&mut groups, first);
+    push(&mut groups, limit);
+    push(&mut groups, NONE);
+    if last != NONE { groups[last * GROUP + 2] = g as u64; }
+    return g;
+}
+
+fn link(rows: &mut Vec<u64>, r: usize, g: usize) {
+    if group_last(&rows, r) == NONE { rows[r * NAME + 3] = g as u64; }
+    rows[r * NAME + 4] = g as u64;
+}
+
+// Forms. The second word depends on the statement. If: the local that both
+// arms bind. Let of a NEGATED constant: the offset of its digits. Let of a
+// repeated element that is SILENT: the statement that binds it.
+const FORM: usize = 2;
+
+pub fn form_count(y: &Layout) -> usize { y.forms.len() / FORM }
+pub fn form(y: &Layout, x: usize) -> usize { y.forms[x * FORM] as usize }
+pub fn result_of(y: &Layout, x: usize) -> usize { y.forms[x * FORM + 1] as usize }
+
+pub fn add_form(y: &mut Layout, tag: usize, target: usize) uses alloc {
+    push(&mut y.forms, tag);
+    push(&mut y.forms, target);
+}
+
+pub fn set_form(y: &mut Layout, x: usize, tag: usize) { y.forms[x * FORM] = tag as u64; }
+
+pub fn set_result(y: &mut Layout, x: usize, target: usize) { y.forms[x * FORM + 1] = target as u64; }
+
+// Marks. Text that no statement of Core stands for. Each mark precedes the
+// statement at the given place of its block, or ends the block. Marks are
+// stored in writing order.
+const MARK: usize = 4;
+
+// The braces of source blocks and of the scope of a shadowing local.
+pub const CLOSES: usize = 0;
+pub const OPENS: usize = 1;
+// The declaration of a local before the conditional that stores into it.
+pub const DECLARES: usize = 2;
+// The temporary for a reference that a later call takes.
+pub const LENDS: usize = 3;
+// The release of a local whose value has moved away. C still writes it.
+pub const FREES: usize = 4;
+// The temporary in which C builds the array or struct of a local, and the
+// store of one element or field into it.
+pub const BEGINS: usize = 5;
+pub const FILLS: usize = 6;
+
+pub fn mark_count(y: &Layout) -> usize { y.marks.len() / MARK }
+pub fn mark_block(y: &Layout, i: usize) -> usize { y.marks[i * MARK] as usize }
+pub fn mark_place(y: &Layout, i: usize) -> usize { y.marks[i * MARK + 1] as usize }
+pub fn mark_kind(y: &Layout, i: usize) -> usize { y.marks[i * MARK + 2] as usize }
+// DECLARES, FREES and BEGINS: the local. LENDS and FILLS: the row of the
+// loan or part.
+pub fn mark_subject(y: &Layout, i: usize) -> usize { y.marks[i * MARK + 3] as usize }
+
+pub fn add_mark(y: &mut Layout, block: usize, place: usize, what: usize, subject: usize) uses alloc {
+    push(&mut y.marks, block);
+    push(&mut y.marks, place);
+    push(&mut y.marks, what);
+    push(&mut y.marks, subject);
+}
+
+// Loans. The name of the temporary for a reference, then the call and the
+// number of the argument that it is. A part of an array or struct has a row
+// without a name. The table of passes has a word for each row of arguments
+// in Core: its loan or part, or NONE.
+const LOAN: usize = 4;
+
+pub fn loan_count(y: &Layout) -> usize { y.loans.len() / LOAN }
+pub fn loan_first(y: &Layout, k: usize) -> usize { y.loans[k * LOAN] as usize }
+pub fn loan_limit(y: &Layout, k: usize) -> usize { y.loans[k * LOAN + 1] as usize }
+pub fn loan_call(y: &Layout, k: usize) -> usize { y.loans[k * LOAN + 2] as usize }
+pub fn loan_index(y: &Layout, k: usize) -> usize { y.loans[k * LOAN + 3] as usize }
+
+pub fn add_loan(y: &mut Layout, first: usize, limit: usize) -> usize uses alloc {
+    let k = loan_count(&y);
+    push(&mut y.loans, first);
+    push(&mut y.loans, limit);
+    push(&mut y.loans, NONE);
+    push(&mut y.loans, NONE);
+    return k;
+}
+
+pub fn pass(y: &Layout, row: usize) -> usize { y.passes[row] as usize }
+
+// Add the row of argument i of the call x.
+pub fn add_pass(y: &mut Layout, k: usize, x: usize, i: usize) uses alloc {
+    push(&mut y.passes, k);
+    if k != NONE {
+        y.loans[k * LOAN + 2] = x as u64;
+        y.loans[k * LOAN + 3] = i as u64;
+    }
+}
+
+// Frames. A function with clauses is a wrapper that checks them and calls
+// the body. CHECKED: the wrapper also saves the lengths of its arguments.
+pub const BARE: usize = 0;
+pub const WRAPPED: usize = 1;
+pub const CHECKED: usize = 2;
+
+pub fn frame(y: &Layout, f: usize) -> usize { y.frames[f] as usize }
+pub fn add_frame(y: &mut Layout, what: usize) uses alloc { push(&mut y.frames, what); }
+pub fn set_frame(y: &mut Layout, f: usize, what: usize) { y.frames[f] = what as u64; }

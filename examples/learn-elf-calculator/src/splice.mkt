@@ -1,0 +1,153 @@
+// Frozen before solver development. Rows contain only public parameters.
+const MAX: u64 = 1000000000000000000;
+
+pub fn fresh(k: usize, start: &mut [u64], goals: &mut [u64]) -> [usize;2] {
+    let seeds = [301240347u64,302040437,303003703,304199423,305300021,306011919,
+                 307015511,308426427,309771149,310115973,311062309,312361271];
+    let size = [1usize,5,11,48,4,24,3,15,6,1,18,7];
+    let count = [28usize,46,57,74,85,96,113,128,80,89,120,95];
+    let widths = [51u64,8192,171,150000000,60,1350,11,768,31,3,2007,128];
+    let mut state = [seeds[k]];
+    for i in 0usize..size[k] { start[i] = 1+history::word(&mut state)%widths[k]; }
+    let mut f = [0u64;24];
+    for i in 0usize..24 { f[i] = 100000000+history::word(&mut state)%800000000; }
+    let mut n = 0usize;
+    while n < count[k] {
+        let w = history::word(&mut state);
+        let mut x = 5001+w%(MAX-5001);
+        if k == 1 { x = 5001+w%10000000000000; }
+        if k == 4 { x = MAX/2+w%(MAX/2); }
+        if k == 5 { x = 5001+w%1000000000000000; }
+        if k == 7 { x = 5001+(w%(MAX-5001) >> ((n%23) as u32)); }
+        if k == 8 && n%2 == 0 { x = (1000+w%900000000)*f[n%5]+(w >> 32)%11; }
+        if k == 9 && n%4 != 0 { x = (1000+w%900000000)*f[n%7]+f[7+n%7]; }
+        if k == 10 { x = f[n%24]*f[((w >> 28)%24) as usize]; }
+        if k == 11 { x = f[n%9]*990000000+w%5000000; }
+        let mut j = n;
+        while j > 0 && goals[j-1] > x { j -= 1; }
+        if j > 0 && goals[j-1] == x { continue; }
+        let mut l = n;
+        while l > j { goals[l] = goals[l-1]; l -= 1; }
+        goals[j] = x;
+        n += 1;
+    }
+    [size[k],n]
+}
+
+pub fn bound(k: usize, largest: u64) -> u64 {
+    if k%2 == 0 { largest } else { MAX }
+}
+
+pub fn inputs() uses io {
+    let mut start = [0u64;48];
+    let mut goals = [0u64;128];
+    print_str("id,starting_values,targets,value_limit,registers\n");
+    for k in 0usize..12 {
+        let n = fresh(k,&mut start,&mut goals);
+        print_str("example_00");
+        if k < 9 { print_str("0"); }
+        print_uint((k+1) as u64); print_str(",");
+        portfolio::numbers(&start[0..n[0]]); print_str(",");
+        portfolio::numbers(&goals[0..n[1]]); print_str(",");
+        let limit = bound(k,goals[n[1]-1]);
+        assert replay::valid(&start[0..n[0]],&goals[0..n[1]],limit);
+        print_uint(limit); print_str(",48\n");
+    }
+}
+
+// Compare the published fast controls, then isolate widening the
+// borrowing beam from selecting alternate lenders at equal beam width.
+fn show(row: &[usize]) uses io {
+    for i in 0usize..row.len() { print_str(","); print_uint(row[i] as u64); }
+    println();
+}
+
+fn report() -> Option<()> uses alloc, io, time {
+    let mut starts = [0u64;48];
+    let mut goals = [0u64;128];
+    print_str("case,eight,sprint,wide,splice,active,eight_ms,sprint_ms,wide_ms,splice_ms\n");
+    for group in 0usize..2 {
+        let mut totals = [0usize;9];
+        let mut timing = [0usize;60];
+        let repeats = if group == 0 { 1usize } else { 3usize };
+        for k in 0usize..12 {
+            let n = if group == 0 { sprint::fresh(k,&mut starts,&mut goals) }
+                    else { fresh(k,&mut starts,&mut goals) };
+            let largest = goals[n[1]-1];
+            let limit = if group == 0 { sprint::bound(k,largest) } else { bound(k,largest) };
+            let g = weave::detect(&starts[0..n[0]],&goals[0..n[1]]);
+            let active = !sprint::fallback(&starts[0..n[0]],&goals[0..n[1]],limit,&g);
+            let mut row = [0usize;9];
+            if active { row[4] = 1; }
+            for r in 0usize..repeats {
+                for j in 0usize..4 {
+                    let side = (k+j+r)%4;
+                    let a = sprint::trial(&starts[0..n[0]],&goals[0..n[1]],limit,side+1,active)?;
+                    if r == 0 { row[side] = a[5]; row[5+side] = a[4]; }
+                    else if row[side] != a[5] { return None; }
+                    for h in 0usize..5 { timing[20*r+4*h+side] += a[h]; }
+                }
+            }
+            if group == 0 { print_str("dev_"); } else { print_str("held_"); }
+            print_uint(k as u64); show(&row);
+            for j in 0usize..9 { totals[j] += row[j]; }
+        }
+        print_str("total_"); print_uint(group as u64); show(&totals);
+        if group == 1 {
+            print_str("trial,eight_80ms,sprint_80ms,wide_80ms,splice_80ms,eight_n80,sprint_n80,wide_n80,splice_n80,eight_160ms,sprint_160ms,wide_160ms,splice_160ms,eight_n160,sprint_n160,wide_n160,splice_n160,eight_ms,sprint_ms,wide_ms,splice_ms\n");
+            for r in 0usize..repeats { print_uint(r as u64); show(&timing[20*r..20*r+20]); }
+        }
+    }
+    Some(())
+}
+
+pub fn run() -> bool uses io, alloc, time {
+    match report() { Some(_) => true, None => false }
+}
+
+#[test]
+fn accept_and_refuse_spliced_routes() uses alloc {
+    let mut starts = [0u64;48];
+    let mut goals = [0u64;128];
+    let mut code = [0u8;16384];
+    let n = fresh(0,&mut starts,&mut goals);
+    let limit = bound(0,goals[n[1]-1]);
+    let hits = coverage::factors(&goals[0..n[1]]);
+    for p in 0usize..8 {
+        match chain::spliced(&starts[0..n[0]],&goals[0..n[1]],limit,p,4096,&hits,p%2 == 1,true,2,&mut code) {
+            None => { assert false; },
+            Some(bytes) => {
+                assert combinations::round_trip(&starts[0..n[0]],&goals[0..n[1]],limit,&code[0..bytes]) == Some(bytes/4);
+                assert replay::score(&starts[0..n[0]],&goals[0..n[1]],limit,&code[0..bytes-4]) == None;
+                code[bytes-3] = 48;
+                assert replay::score(&starts[0..n[0]],&goals[0..n[1]],limit,&code[0..bytes]) == None;
+            }
+        }
+    }
+    assert chain::spliced(&starts[0..n[0]],&goals[0..n[1]],limit,0,4096,&hits,false,true,3,&mut code) == None;
+    assert sprint::run_sweep(&starts[0..n[0]],&goals[0..n[1]],limit-1,true,2,&mut code) == None;
+    assert sprint::run_sweep(&starts[0..n[0]],&goals[0..n[1]],limit,true,2,&mut code[0..4]) == None;
+}
+
+#[test]
+fn alternative_prefixes_are_real_programs() {
+    let mut bank = [0u64;48];
+    for i in 0usize..8 { bank[i] = (i+1) as u64; }
+    let mut t = residue::index(&bank,255);
+    residue::extend(&mut t,120,false);
+    residue::accelerate(&mut t);
+    let mut menu = [0u8;372];
+    let n = residue::variants(&t,120,2,&mut menu);
+    assert n >= 3 && n <= 12;
+    let target = [120u64];
+    for v in 0usize..n {
+        let k = 31*v;
+        let program = [menu[k+1],menu[k],menu[k+2],8u8,menu[k+3],8,menu[k+4],8];
+        assert replay::score(&bank[0..8],&target,120,&program) == Some(2usize);
+    }
+    assert residue::variants(&t,120,16,&mut menu) == 0;
+    assert residue::variants(&t,121,2,&mut menu) == 0;
+    assert residue::variants(&t,120,2,&mut menu[0..371]) == 0;
+    residue::reset(&mut t);
+    assert residue::variants(&t,120,2,&mut menu) == 0;
+}

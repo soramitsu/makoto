@@ -1,0 +1,178 @@
+// Two square patches at opposite corners. A padded grid occupies the
+// other two rectangles. Check the narrow overlap after each reflection.
+// Coordinates are in millionths. This module does not score its output.
+use geometry::W;
+use geometry::D;
+use geometry::H;
+use geometry::Strip;
+
+#[derive(Copy)]
+pub struct Tile { pub p: Strip, pub origin: usize, pub band: usize, pub n: usize }
+
+fn width(a: Tile) -> u64 {
+    a.p.side + ((a.band-a.origin) as u64)*W
+}
+
+fn turn(src: &[u64], dst: &mut [u64], side: u64, offset: u64, code: usize) {
+    for i in 0usize..src.len()/3 {
+        let x = src[3*i+code%2];
+        let y = src[3*i+1-code%2];
+        dst[3*i] = offset + (if code/2%2 == 0 { x } else { side-x });
+        dst[3*i+1] = offset + (if code/4 == 0 { y } else { side-y });
+        dst[3*i+2] = src[3*i+2];
+    }
+}
+
+struct Repair { shift: u64, cut: i64 }
+
+// Shifting the upper patch by (z,z) increases both coordinate gaps
+// by z. Its centers already dominate those of the lower patch since
+// the shared interval is narrower than the sum of padded radii.
+fn repair(a: &[u64], b: &[u64], high: u64, low: u64) -> Repair {
+    let mut left = -1i64;
+    let mut right = -1i64;
+    assert high >= low && high-low < W;
+    let mut needed = 0u64;
+    for i in 0usize..a.len()/3 {
+        let r = a[3*i+2];
+        if a[3*i]+r <= low || a[3*i+1]+r <= low { continue; }
+        for j in 0usize..b.len()/3 {
+            let s = b[3*j+2];
+            if b[3*j] >= high+s || b[3*j+1] >= high+s { continue; }
+            let x = b[3*j]-a[3*i];
+            let y = b[3*j+1]-a[3*i+1];
+            if x >= r+s || y >= r+s { continue; }
+            let mut z = r+s-(if x > y { x } else { y });
+            if r == D || s == D {
+                let limit = if r == D && s == D { 2*D } else { W+D };
+                if x+y >= limit { continue; }
+                let d = (limit-x-y+1)/2;
+                if d < z { z = d; }
+            }
+            if z > needed { needed = z; }
+            if left == -1 { left = i as i64; right = j as i64; }
+            if left != i as i64 { left = -2; }
+            if right != j as i64 { right = -2; }
+        }
+    }
+    // A single deletion works if all collisions share a cell. When
+    // there is no collision, any cell can be the surplus one.
+    let mut cut = -1i64;
+    if needed == 0 { cut = 0; }
+    else if left >= 0 { cut = left; }
+    else if right >= 0 { cut = (a.len()/3) as i64+right; }
+    Repair { shift: needed, cut: cut }
+}
+
+fn copy_except(src: &[u64], dst: &mut [u64], skip: usize, start: usize) -> usize {
+    let mut next = start;
+    for i in 0usize..src.len()/3 {
+        if i != skip {
+            for j in 0usize..3 { dst[3*next+j] = src[3*i+j]; }
+            next += 1;
+        }
+    }
+    next
+}
+
+fn stitch(a: Tile, b: Tile, base: u64, drop: bool, out: &mut [u64], incumbent: u64) -> u64 {
+    let mut u = [0u64;3000];
+    let mut v = [0u64;3000];
+    let mut left = [0u64;3000];
+    let mut right = [0u64;3000];
+    let aw = geometry::grow(a.p,a.origin,a.band,&mut u[0..3*a.n]);
+    let bw = geometry::grow(b.p,b.origin,b.band,&mut v[0..3*b.n]);
+    let low = base-bw;
+    let mut skip = -1i64;
+    let mut side = incumbent;
+    let mut ca = 0usize;
+    let mut cb = 0usize;
+    // Simultaneously transposing both patches preserves the test.
+    for i in 0usize..4 {
+        turn(&u[0..3*a.n],&mut left,aw,0,2*i);
+        for j in 0usize..8 {
+            turn(&v[0..3*b.n],&mut right,bw,low,j);
+            let fix = repair(&left[0..3*a.n],&right[0..3*b.n],aw,low);
+            if drop {
+                let cut = fix.cut;
+                if cut >= 0 { side = base; skip = cut; ca = 2*i; cb = j; }
+            } else {
+                let shift = fix.shift;
+                if base+shift+8 < side {
+                    side = base+shift; skip = (a.n+b.n) as i64; ca = 2*i; cb = j;
+                }
+            }
+            if side == base { break; }
+        }
+        if side == base { break; }
+    }
+    if skip < 0 { return incumbent; }
+    turn(&u[0..3*a.n],&mut left,aw,0,ca);
+    turn(&v[0..3*b.n],&mut right,bw,side-bw,cb);
+    let mut at = copy_except(&left[0..3*a.n],&mut out,skip as usize,0);
+    let r = if (skip as usize) < a.n { b.n } else { skip as usize-a.n };
+    at = copy_except(&right[0..3*b.n],&mut out,r,at);
+    for i in 0usize..a.band {
+        for j in 0usize..b.band {
+            let x = (i as u64)*W+H;
+            let y = side-(j as u64)*W-H;
+            out[3*at] = x; out[3*at+1] = y; out[3*at+2] = H;
+            out[3*at+3] = y; out[3*at+4] = x; out[3*at+5] = H;
+            at += 2;
+        }
+    }
+    assert 3*at == out.len();
+    assert geometry::valid(&out,at,side);
+    side
+}
+
+pub fn improve(k: usize, r: usize, tiles: &[Tile], out: &mut [u64], initial: u64, counts: &mut [usize]) -> u64 {
+    let mut best = initial;
+    let mut found = 2usize;
+    for loss in 0usize..2 {
+        for i in 2usize..k/2+1 {
+            let j = k-i;
+            for x in 1usize..r+loss {
+                let y = r+loss-x;
+                if x > 2*i || y > 2*j { continue; }
+                let a = tiles[i*i+x];
+                let b = tiles[j*j+y];
+                if a.origin == 0 || b.origin == 0 { continue; }
+                let p = width(a)+(j as u64)*W;
+                let q = width(b)+(i as u64)*W;
+                let side = if p >= q { p } else { q };
+                if side+8 >= best { continue; }
+                counts[loss] += 1;
+                let next = stitch(a,b,side,loss == 1,&mut out,best);
+                if next < best { best = next; found = if next > side { 2 } else { loss }; }
+            }
+        }
+    }
+    if best < initial { counts[found+2] += 1; }
+    best
+}
+
+#[test]
+fn seams() {
+    let a = [H,H,H,H+W,H,H];
+    let c0 = [H+W,H+W,H];
+    let b0 = [H+2*W-1,H+2*W-1,H];
+    let hit = repair(&c0,&b0,2*W,2*W-1);
+    assert hit.cut == 0 && hit.shift == 1;
+    // Duplicate the conflicting projections to exercise the case
+    // where neither a single left nor a single right removal works.
+    let aa = [H,H,H,H,H,H];
+    let bb = [H+1,H+1,H,H+1,H+1,H];
+    let blocked = repair(&aa,&bb,W,1);
+    assert blocked.cut == -1 && blocked.shift == W-1;
+    let mut c = [0u64;6];
+    turn(&a,&mut c,2*W,0,7);
+    assert c[0] == H+W && c[1] == H+W && c[4] == H;
+    let d = [D,D,D];
+    let f = [2*D-3,2*D-2,D];
+    let mixed = repair(&d,&f,2*D,D-3);
+    assert mixed.shift == 3;
+    let g = [2*D,2*D+1,D];
+    let clear = repair(&d,&g,2*D,D);
+    assert clear.shift == 0;
+}

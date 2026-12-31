@@ -1,0 +1,174 @@
+// Learn from three recordings of 256 binary sensors, then search a fourth
+// that shares their time origin. A reading is one 256-bit number, or the
+// count of its active sensors. sensors [max|min] [CALLS]
+mod real;
+mod elementary;
+mod draws;
+mod heap;
+mod chance;
+mod region;
+mod lag;
+mod ledger;
+mod budgeted;
+mod packed;
+mod phases;
+mod tuned;
+use packed::Model;
+use tuned::Plan;
+
+const LEN: usize = 8192;
+const ROWS: usize = 4;
+const SEEDS: usize = 101;
+const PEAKS: [usize; 5] = [33, 190, 467, 620, 881];
+
+fn word(row: usize, time: usize, part: usize) -> u64 {
+    let step = 0x9e3779b97f4a7c15u64;
+    draws::mix(draws::mix((row * LEN + time) as u64 *% step +% step) +% part as u64 *% step)
+}
+
+// A low reading in the first quarter that comes eight steps before a high one.
+fn marker(row: usize, time: usize) -> bool { time < LEN / 4 && word(row, time, 4) % 61 == 0 }
+
+fn record(minimum: bool) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut out, ROWS * LEN * packed::WIDTH);
+    for row in 0usize..ROWS { for time in 0usize..LEN {
+        let mut peak = false;
+        for i in 0usize..5 { if PEAKS[i] == time % 1024 && word(row, time, 4) % 4 != 0 { peak = true; } }
+        for i in 0usize..packed::WIDTH {
+            let mut byte = ((word(row, time, i / 8) >> ((56 - 8 * (i % 8)) as u32)) & 255) as u8;
+            if i == 0 && marker(row, time) { byte = 16; }
+            if i == 0 && time >= 8 && marker(row, time - 8) { byte = 255; }
+            if peak && i == 0 { byte = 255; }
+            if peak && i == 1 { byte = byte | 224; }
+            vec_push(&mut out, if minimum { 255 - byte } else { byte });
+        }
+    } }
+    out
+}
+
+fn active(data: &[u8], at: usize) -> u64 {
+    let mut total = 0u64;
+    for i in 0usize..packed::WIDTH {
+        let mut rest = data[at * packed::WIDTH + i];
+        while rest > 0 {
+            total += (rest & 1) as u64;
+            rest = rest >> 1;
+        }
+    }
+    total
+}
+
+fn text(label: &[u8]) uses io { print_bytes(&label); }
+
+fn real_line(label: &[u8], value: u64) uses alloc, io {
+    let mut log = ledger::memory();
+    ledger::put(&mut log, &label);
+    ledger::real(&mut log, value);
+    ledger::put(&mut log, b"\n");
+    ledger::show(&log);
+}
+
+fn parse(word: &[u8]) -> usize {
+    let mut value = 0usize;
+    for i in 0usize..word.len() {
+        if word[i] < 48 || word[i] > 57 { return 0; }
+        value = value * 10 + (word[i] - 48) as usize;
+    }
+    if value > LEN { 0 } else { value }
+}
+
+// Count searches that find the best reading, and one of the best 82.
+fn compare(m: &Model, p: &Plan, data: &[u8], calls: usize) uses alloc, io {
+    let base = (ROWS - 1) * LEN;
+    let mut trace: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut trace, calls);
+    for i in 0usize..calls { vec_push(&mut trace, 0usize); }
+    print_str("policy,uniform_calls,searches,exact,top_1pct\n");
+    for k in 0usize..1 + packed::STRATEGIES + tuned::PILOTS {
+        let mut exact = 0u64;
+        let mut close = 0u64;
+        let mut plain = calls;
+        for seed in 0usize..SEEDS {
+            let mut best = 0usize;
+            if k == 0 {
+                let mut order = draws::new(LEN, calls, seed as u64);
+                for i in 0usize..calls { trace[i] = draws::next(&mut order); }
+                best = packed::winner(m.minimum, &data, base, &trace);
+            } else if k <= packed::STRATEGIES {
+                let s = k - 1;
+                best = packed::probe(&m, s, &data, base, LEN, seed as u64, &mut trace);
+                plain = if s == packed::REGION || s == packed::COMBINED { 0 } else { packed::pilot(s, calls) };
+            } else {
+                let kind = k - 1 - packed::STRATEGIES;
+                best = tuned::probe(&p, kind, &data, base, LEN, seed as u64, &mut trace);
+                plain = tuned::uniform(&p, kind, LEN);
+            }
+            let mut better = 0usize;
+            for t in 0usize..LEN { if packed::beats(m.minimum, &data, base + t, base + best) { better += 1; } }
+            if better == 0 { exact += 1; }
+            if better < (LEN + 99) / 100 { close += 1; }
+        }
+        if k == 0 { print_str("uniform"); }
+        else if k <= packed::STRATEGIES { packed::show(k - 1); }
+        else { tuned::show(k - 1 - packed::STRATEGIES); }
+        text(b",");
+        print_uint(plain as u64);
+        text(b",");
+        print_uint(SEEDS as u64);
+        text(b",");
+        print_uint(exact);
+        text(b",");
+        print_uint(close);
+        text(b"\n");
+    }
+}
+
+fn describe(p: &Plan) uses alloc, io {
+    text(b"pilot ");
+    print_uint(p.share as u64);
+    text(b"/16, bonus ");
+    print_uint(p.bonus);
+    real_line(b"/8, score ", p.score);
+    text(b"phase period ");
+    print_uint(p.learned.period as u64);
+    text(b", share ");
+    print_uint(p.learned.share as u64);
+    real_line(b"/16, score ", p.learned.score);
+    for i in 0usize..p.learned.preferred.len() {
+        text(b"phase ");
+        print_uint(p.learned.preferred[i] as u64);
+        real_line(b" weight ", p.learned.weights[i]);
+    }
+}
+
+fn main() -> u8 uses alloc, env, io {
+    let mut first = [0u8; 8];
+    let mut second = [0u8; 8];
+    let mut extra = [0u8; 1];
+    let n = os_arg(1, &mut first);
+    let k = os_arg(2, &mut second);
+    let minimum = n == 3 && first[0] == 109 && first[1] == 105 && first[2] == 110;
+    let maximum = n == 3 && first[0] == 109 && first[1] == 97 && first[2] == 120;
+    let mut calls = 256usize;
+    if k > 0 && k <= 4 { calls = parse(&second[0usize..k as usize]); }
+    if (n != -2 && !minimum && !maximum) || (k != -2 && (k <= 0 || k > 4)) || calls == 0 || os_arg(3, &mut extra) != -2 {
+        eprint_bytes(b"usage: sensors [max|min] [CALLS]\n");
+        return 2;
+    }
+    let data = record(minimum);
+    let codes = packed::codes(minimum, &data);
+    let starts = [0usize, LEN, 2 * LEN, 3 * LEN, 4 * LEN];
+    let rows = [0usize, 1, 2];
+    let m = packed::fit(minimum, &codes, &starts, &rows);
+    let p = tuned::fit(minimum, &data, &codes, &starts, &rows, calls);
+    describe(&p);
+    let mut counts: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut counts, ROWS * LEN);
+    for i in 0usize..ROWS * LEN { vec_push(&mut counts, active(&data, i)); }
+    let b = budgeted::fit(minimum, &counts, &starts, &rows, calls);
+    budgeted::show(&b);
+    real_line(b", gain ", b.gain);
+    compare(&m, &p, &data, calls);
+    0
+}

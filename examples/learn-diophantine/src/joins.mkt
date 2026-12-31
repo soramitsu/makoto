@@ -1,0 +1,486 @@
+// For two anchors a,b write A/B = a/b with a=A/h,b=B/h.
+// Signed square roots U,V at x give R=(V-U)/(B-A), S=U-A*R,
+// S²-AB R²=1. Closed under (S,R)*(T,W)=(ST+AB RW,SW+RT).
+// A product gives x=h*((A+B)*R²+2SR), compatible with both.
+const COUNT: usize = 16;
+const WIDTH: usize = 2560;
+const SIDE: usize = 729;
+
+fn parameter(rows: &[BigInt], i: usize) -> parabola::Point {
+    parabola::Point { x: rows[3*i], y: rows[3*i+1], w: rows[3*i+2] }
+}
+
+fn scaled(x: interpolate::Ratio, a: interpolate::Ratio) -> BigInt {
+    let d = x.d*a.d;
+    let r = interpolate::root((d+x.n*a.n)*d);
+    assert r >= 0;
+    r
+}
+
+// Store S=s/d, R=r/d as triples s,r,d. The first generator uses
+// U=1,V=-1 at zero. The others use nonnegative square roots.
+fn basis(seed: &[BigInt], i: usize, j: usize, generators: &mut Vec<BigInt>) uses alloc {
+    let a = sixths::get(&seed,i);
+    let b = sixths::get(&seed,j);
+    let m = a.n*b.d;
+    let n = b.n*a.d;
+    let h = a.d*b.d;
+    assert i < j && j < 5 && m != n && h > 0;
+    assert vec_try_reserve(&mut generators,24);
+    vec_push(&mut generators,m*n); vec_push(&mut generators,m+n); vec_push(&mut generators,h);
+    for k in 0usize..seed.len()/2+1 {
+        if k == i+1 || k == j+1 { continue; }
+        let mut u = 1BigInt;
+        let mut v = -1BigInt;
+        let mut w = 1BigInt;
+        if k > 0 {
+            let x = sixths::get(&seed,k-1);
+            u = scaled(x,a)*b.d;
+            v = scaled(x,b)*a.d;
+            w = x.d*h;
+        }
+        let s = n*u-m*v;
+        let r = v-u;
+        let d = (n-m)*w;
+        assert s*s-(m*n)*r*r == d*d;
+        vec_push(&mut generators,s); vec_push(&mut generators,r); vec_push(&mut generators,d);
+    }
+    // Blind search holds the two endpoint exponents at zero.
+    while generators.len() < 21 {
+        vec_push(&mut generators,1); vec_push(&mut generators,0); vec_push(&mut generators,1);
+    }
+    // Multiplying a point by either sign of this last generator
+    // gives the two classical regular fourths of a,b,x.
+    let t = interpolate::root(h*h+m*n);
+    assert t >= 0;
+    vec_push(&mut generators,t); vec_push(&mut generators,1); vec_push(&mut generators,h);
+}
+
+// Base-nine digit order 0,+1,-1,+2,-2,+3,-3,+4,-4.
+fn exact(g: &[BigInt], word: usize) -> interpolate::Ratio {
+    let mut t = word;
+    let mut s = 1BigInt;
+    let mut r = 0BigInt;
+    let mut d = 1BigInt;
+    for i in 0usize..(g.len()/3-1) {
+        let digit = t%9;
+        t /= 9;
+        if digit == 0 { continue; }
+        let x = g[3*i+3];
+        let y = if digit%2 == 1 { g[3*i+4] } else { -g[3*i+4] };
+        for k in 0usize..((digit+1)/2) {
+            let z = s*x+g[0]*r*y;
+            r = s*y+r*x;
+            s = z;
+            d *= g[3*i+5];
+        }
+    }
+    assert t == 0 && d != 0 && s*s-g[0]*r*r == d*d;
+    interpolate::Ratio { n: g[2]*r*(g[1]*r+2*s), d: d*d }
+}
+
+fn small(x: BigInt, p: usize) -> usize {
+    ((x%(p as BigInt)+(p as BigInt))%(p as BigInt)) as usize
+}
+
+fn unit(x: usize, p: usize) -> usize {
+    for j in 1usize..p { if x*j%p == 1 { return j; } }
+    0
+}
+
+fn odd_prime(p: usize) -> bool {
+    let mut j = 3usize;
+    while j*j <= p {
+        if p%j == 0 { return false; }
+        j += 2;
+    }
+    true
+}
+
+fn product(x: usize, y: usize, q: usize, p: usize) -> usize {
+    let s = x/1024;
+    let r = x%1024;
+    let a = y/1024;
+    let b = y%1024;
+    ((s*a+q*r*b)%p)*1024+(s*b+r*a)%p
+}
+
+// Each row of the table contains two lists of products of three
+// generators. An absent generator simply occupies the identity slot.
+fn table(five: &[BigInt], g: &[BigInt], p: usize, row: &mut [usize]) -> bool {
+    let q = small(g[0],p);
+    row[0] = p; row[1] = q;
+    row[2] = small(g[1],p); row[3] = small(g[2],p);
+    if q == 0 { return false; }
+    let mut coeff = [0usize;5];
+    for i in 0usize..5 {
+        let z = unit(small(five[2*i+1],p),p);
+        if z == 0 { return false; }
+        coeff[i] = small(five[2*i],p)*z%p;
+    }
+    let mut square = [false;1024];
+    for i in 0usize..p { square[i*i%p] = true; }
+    for i in 0usize..p {
+        row[4+2*SIDE+i] = 1;
+        for j in 0usize..5 {
+            if !square[(1+coeff[j]*i)%p] {
+                row[4+2*SIDE+i] = 0;
+                break;
+            }
+        }
+    }
+    for side in 0usize..2 {
+        let base = 4+side*SIDE;
+        row[base] = 1024;
+        let mut length = 1usize;
+        for part in 0usize..3 {
+            let k = 3+9*side+3*part;
+            if k >= g.len() { break; }
+            let inv = unit(small(g[k+2],p),p);
+            if inv == 0 { return false; }
+            let a = small(g[k],p)*inv%p;
+            let b = small(g[k+1],p)*inv%p;
+            let plus = a*1024+b;
+            let minus = a*1024+(p-b)%p;
+            assert product(plus,minus,q,p) == 1024;
+            for d in 1usize..9 {
+                let previous = if d < 3 { 0usize } else { d-2 };
+                let factor = if d%2 == 1 { plus } else { minus };
+                for j in 0usize..length {
+                    row[base+d*length+j] = product(row[base+previous*length+j],factor,q,p);
+                }
+            }
+            length *= 9;
+        }
+    }
+    true
+}
+
+fn build(five: &[BigInt], g: &[BigInt], data: &mut [usize]) {
+    let mut at = 0usize;
+    for i in 0usize..371 {
+        let p = 257+2*i;
+        if !odd_prime(p) { continue; }
+        if table(&five,&g,p,&mut data[at*WIDTH..at*WIDTH+WIDTH]) { at += 1; }
+        if at == COUNT { break; }
+    }
+    assert at == COUNT;
+}
+
+fn residue(i: usize, j: usize, data: &[usize], k: usize) -> usize {
+    let p = data[k];
+    let w = product(data[k+4+i],data[k+4+SIDE+j],data[k+1],p);
+    let s = w/1024;
+    let r = w%1024;
+    data[k+3]*r*(data[k+2]*r+2*s)%p
+}
+
+fn passes(i: usize, j: usize, data: &[usize]) -> bool {
+    for l in 0usize..COUNT {
+        let k = l*WIDTH;
+        if data[k+4+2*SIDE+residue(i,j,&data,k)] == 0 { return false; }
+    }
+    true
+}
+
+// The last exponent runs through 0,+1,-1,+2,-2,... . Changes
+// between consecutive values are +1,-2,+3,-4,... .
+fn shift(data: &mut [usize], g: &[BigInt], step: usize) {
+    for l in 0usize..COUNT {
+        let k = l*WIDTH;
+        let p = data[k];
+        let inv = unit(small(g[23],p),p);
+        assert inv > 0;
+        let gamma = (small(g[21],p)*inv%p)*1024+if step%2 == 1 { inv } else { p-inv };
+        let mut power = 1024usize;
+        for i in 0usize..step { power = product(power,gamma,data[k+1],p); }
+        for j in 0usize..SIDE {
+            data[k+4+j] = product(data[k+4+j],power,data[k+1],p);
+        }
+    }
+}
+
+// Enumerate digits bounded by b-1, still encoding each in base nine.
+fn index(i: usize, b: usize) -> usize { i%b+9*(i/b%b)+81*(i/b/b) }
+
+fn add(hits: &mut Vec<BigInt>, x: interpolate::Ratio) uses alloc {
+    if !sixths::member(&hits,x) { parabola::put(&mut hits,x.n,x.d); }
+}
+
+fn passes_all(five: &[BigInt], x: interpolate::Ratio) -> bool {
+    if x.n == 0 || x.d <= 0 || sixths::member(&five,x) { return false; }
+    for i in 0usize..5 {
+        if !sixths::edge(sixths::get(&five,i),x) { return false; }
+    }
+    true
+}
+
+fn scan(seed: &[BigInt], data: &mut [usize], hits: &mut Vec<BigInt>, stats: &mut [usize]) uses alloc {
+    let blind = seed.len() == 10;
+    for a in 0usize..5 {
+        for b in (a+1)..5 {
+            let mut gen: Vec<BigInt> = vec_new();
+            basis(&seed,a,b,&mut gen);
+            build(&seed[0..10],&gen,&mut data);
+            for turn in 0usize..9 {
+                if turn > 0 { shift(&mut data,&gen,turn); }
+                let radix = if turn == 0 { 9usize } else { 5usize };
+                let length = radix*radix*radix;
+                let start = if blind { 0usize } else { radix };
+                let end = if blind { radix } else { length };
+                stats[0] += length*(end-start);
+                for jj in start..end {
+                    let j = index(jj,radix);
+                    for ii in 0usize..length {
+                        let i = index(ii,radix);
+                        if !passes(i,j,&data) { continue; }
+                        stats[1] += 1;
+                        let x = exact(&gen,i+SIDE*(j+turn*SIDE));
+                        if x.n == 0 { stats[2] += 1; continue; }
+                        if sixths::member(&seed[0..10],x) { stats[3] += 1; continue; }
+                        if sixths::member(&hits,x) { stats[4] += 1; continue; }
+                        if !passes_all(&seed[0..10],x) { stats[5] += 1; continue; }
+                        stats[6] += 1;
+                        add(&mut hits,x);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn output(title: &[u8], stats: &[usize]) uses io {
+    print_bytes(&title);
+    for i in 0usize..stats.len() { print_str(","); print_uint(stats[i] as u64); }
+    println();
+}
+
+fn regular(five: &[BigInt], targets: &mut Vec<BigInt>) -> usize uses alloc {
+    let mut vals: Vec<BigInt> = vec_new();
+    sixths::propose(&five,4,&mut vals);
+    sixths::propose(&five,3,&mut vals);
+    sixths::propose(&five,5,&mut vals);
+    for j in 0usize..vals.len()/2 {
+        let x = sixths::get(&vals,j);
+        if passes_all(&five,x) { add(&mut targets,x); }
+    }
+    vals.len()/2
+}
+
+// An equal-size pool for retrospective scoring. Iterate Γ powers
+// +1,-1,+2,-2 and sorted triples, skipping repeated and invalid values.
+// No known extensions enter selection. Every proposal belongs to the
+// blind scan, so its outcome can be looked up after the pool is fixed.
+fn limited(five: &[BigInt], vals: &mut Vec<BigInt>, limit: usize) uses alloc {
+    assert vec_try_reserve(&mut vals,2*limit);
+    for digit in 1usize..5 {
+        for a in 0usize..3 {
+            for b in (a+1)..4 {
+                let mut gen: Vec<BigInt> = vec_new();
+                basis(&five,a,b,&mut gen);
+                for c in (b+1)..5 {
+                    let slot = if c == 2 { 9usize } else if c == 3 { 81usize } else { 729usize };
+                    let x = exact(&gen,slot+digit*SIDE*SIDE);
+                    if x.n == 0 || sixths::member(&five,x) || sixths::member(&vals,x) { continue; }
+                    vec_push(&mut vals,x.n); vec_push(&mut vals,x.d);
+                    if vals.len() == 2*limit { return; }
+                }
+            }
+        }
+    }
+    assert vals.len() == 2*limit;
+}
+
+fn height(i: usize) -> usize {
+    let bill = [3usize,30,10,100,30,1000,300,300];
+    if i < 8 { return 1000000000*bill[i]; }
+    1000000000000
+}
+
+fn copy(source: &[BigInt], target: &mut Vec<BigInt>) uses alloc {
+    assert vec_try_reserve(&mut target,source.len());
+    for i in 0usize..source.len() { vec_push(&mut target,source[i]); }
+}
+
+fn explore(five: &[BigInt], cap: usize, data: &mut [usize], stats: &mut [usize]) uses alloc, io {
+    let mut blind: Vec<BigInt> = vec_new();
+    scan(&five,&mut data,&mut blind,&mut stats[0..7]);
+    let mut found: Vec<BigInt> = vec_new();
+    stats[7] = regular(&five,&mut found);
+    stats[8] = found.len()/2;
+    assert found.len() == 4;
+    let mut matched: Vec<BigInt> = vec_new();
+    limited(&five,&mut matched,stats[7]);
+    for i in 0usize..matched.len()/2 {
+        if sixths::member(&blind,sixths::get(&matched,i)) { stats[24] += 1; }
+    }
+    let mut seed: Vec<BigInt> = vec_new();
+    copy(&five,&mut seed);
+    copy(&found,&mut seed);
+    for i in 0usize..blind.len()/2 { add(&mut found,sixths::get(&blind,i)); }
+    stats[9] = found.len()/2-stats[8];
+    scan(&seed,&mut data,&mut found,&mut stats[10..17]);
+    let mut direct: Vec<BigInt> = vec_new();
+    powers::bounded(&five,cap,&mut data,&mut direct,&mut stats[17..21]);
+    let limit = cap as BigInt;
+    for j in 0usize..found.len()/2 {
+        let x = sixths::get(&found,j);
+        if x.n >= -limit && x.n <= limit && x.d <= limit { assert sixths::member(&direct,x); }
+    }
+    for i in 0usize..direct.len()/2 { add(&mut found,sixths::get(&direct,i)); }
+    stats[21] = found.len()/2;
+    for j in 0usize..found.len()/2 {
+        let x = sixths::get(&found,j);
+        let mut six: Vec<BigInt> = vec_new();
+        copy(&five,&mut six);
+        parabola::put(&mut six,x.n,x.d);
+        for i in 0usize..j {
+            let y = sixths::get(&found,i);
+            let score = if sixths::edge(x,y) { 21usize } else { 20usize };
+            stats[22+score-20] += 1;
+            assert sixths::audit(&six,y) == score;
+            if score == 21 || j > 1 { print_str("pair,"); sixths::witness(&six,y,score); }
+        }
+    }
+}
+
+pub fn run() uses alloc, io {
+    let mut rows: Vec<BigInt> = vec_new();
+    secants::parameters(&mut rows);
+    let mut data = [0usize;40960];
+    let mut totals = [0usize;25];
+    print_str("# row,k,cap,blind,passes,zero,member,repeat,miss,hits,regular,regular_hits,blind_only,joined,passes,zero,member,repeat,miss,extra,classes,probes,primitive,direct,distinct,twenty,solutions,matched_hits"); println();
+    for i in 0usize..22 {
+        let p = parameter(&rows,i);
+        let mut five: Vec<BigInt> = vec_new();
+        parabola::core(p,&mut five);
+        let mut stats = [0usize;25];
+        explore(&five,height(i),&mut data,&mut stats);
+        print_str("row,"); sixths::show(interpolate::Ratio { n: p.x, d: p.y });
+        print_str(","); print_uint(height(i) as u64);
+        output(b"",&stats);
+        for j in 0usize..25 { totals[j] += stats[j]; }
+    }
+    output(b"totals,,",&totals);
+}
+
+#[test]
+fn fourth_and_inverse() uses alloc {
+    let mut three: Vec<BigInt> = vec_new();
+    parabola::put(&mut three,1,1);
+    parabola::put(&mut three,3,1);
+    parabola::put(&mut three,8,1);
+    let mut g: Vec<BigInt> = vec_new();
+    basis(&three,0,1,&mut g);
+    // 1,3,8 have U=3,V=5. Multiplying by Γ gives U=11,V=19.
+    let x = exact(&g,9+SIDE*SIDE);
+    let y = exact(&g,9+2*SIDE*SIDE);
+    assert x.n == 120*x.d && y.n == 0;
+    assert 121*x.d == x.d+x.n && 361*x.d == x.d+3*x.n;
+    let direct = exact(&g,9);
+    assert direct.n == 8*direct.d;
+}
+
+#[test]
+fn masked_against_integer_products() uses alloc {
+    let mut five: Vec<BigInt> = vec_new();
+    parabola::core(parabola::start(false),&mut five);
+    let mut row: Vec<BigInt> = vec_new();
+    copy(&five,&mut row);
+    parabola::put(&mut row,100,333);
+    parabola::put(&mut row,166600,37);
+    let mut g: Vec<BigInt> = vec_new();
+    basis(&row,0,1,&mut g);
+    let mut data = [0usize;40960];
+    assert !table(&five,&g,5,&mut data[0..WIDTH]);
+    build(&five,&g,&mut data);
+    let mut count = 0usize;
+    for turn in 0usize..9 {
+        if turn > 0 { shift(&mut data,&g,turn); }
+        for t in 0usize..20 {
+            let i = (t*173+9)%SIDE;
+            let j = t*89%SIDE;
+            let x = exact(&g,i+SIDE*(j+turn*SIDE));
+            for k in 0usize..COUNT {
+                let p = data[k*WIDTH];
+                let u = residue(i,j,&data,k*WIDTH);
+                assert small(x.d,p) > 0 && small(x.d,p)*u%p == small(x.n,p);
+                let mut valid = true;
+                for a in 0usize..5 {
+                    let d = x.d*five[2*a+1];
+                    let n = d+x.n*five[2*a];
+                    let v = small(n*d,p);
+                    let mut square = false;
+                    for w in 0usize..p { if w*w%p == v { square = true; break; } }
+                    if !square { valid = false; break; }
+                }
+                assert valid == (data[k*WIDTH+4+2*SIDE+u] == 1);
+            }
+            if passes(i,j,&data) { count += 1; }
+        }
+    }
+    assert count > 0 && count < 180;
+}
+
+#[test]
+fn blind_and_limited() uses alloc {
+    let mut five: Vec<BigInt> = vec_new();
+    parabola::core(parabola::start(false),&mut five);
+    let mut hits: Vec<BigInt> = vec_new();
+    let mut data = [0usize;40960];
+    let mut stats = [0usize;7];
+    scan(&five,&mut data,&mut hits,&mut stats);
+    assert stats[0] == 115610 && hits.len() == 4;
+    assert sixths::member(&hits,interpolate::Ratio { n: 100, d: 333 });
+    assert sixths::member(&hits,interpolate::Ratio { n: 166600, d: 37 });
+    assert !passes_all(&five,interpolate::Ratio { n: 166601, d: 37 });
+    assert !passes_all(&five,interpolate::Ratio { n: 0, d: 1 });
+    assert !passes_all(&five,sixths::get(&five,0));
+    let mut choices: Vec<BigInt> = vec_new();
+    limited(&five,&mut choices,29);
+    assert choices.len() == 58;
+    for j in 0usize..29 {
+        let x = sixths::get(&choices,j);
+        assert !sixths::member(&choices[0..2*j],x);
+        assert sixths::member(&hits,x) == passes_all(&five,x);
+    }
+}
+
+// For --triangles, x must meet four anchors. The fifth test is
+// 1+0*x = 1. Extra basis values need only meet the four anchors.
+pub fn on_four(seed: &[BigInt], data: &mut [usize], hits: &mut Vec<BigInt>, stats: &mut [usize]) uses alloc {
+    assert seed.len()%2 == 0 && seed.len() >= 8 && seed.len() <= 14;
+    let mut padded: Vec<BigInt> = vec_new();
+    copy(&seed[0..8],&mut padded);
+    parabola::put(&mut padded,0,1);
+    let blind = seed.len() == 8;
+    let radix = if blind { 9usize } else { 5usize };
+    let mut right = 1usize;
+    for j in 4usize..seed.len()/2 { right *= radix; }
+    let first = if blind { 0usize } else { 1usize };
+    let left = radix*radix*radix;
+    for a in 0usize..4 {
+        for b in (a+1)..4 {
+            let mut gen: Vec<BigInt> = vec_new();
+            basis(&seed,a,b,&mut gen);
+            build(&padded,&gen,&mut data);
+            for turn in 0usize..radix {
+                if turn > 0 { shift(&mut data,&gen,turn); }
+                stats[0] += left*(right-first);
+                for jj in first..right {
+                    let j = index(jj,radix);
+                    for ii in 0usize..left {
+                        let i = index(ii,radix);
+                        if !passes(i,j,&data) { continue; }
+                        stats[1] += 1;
+                        let x = exact(&gen,i+SIDE*(j+turn*SIDE));
+                        if x.n == 0 || sixths::member(&hits,x) { continue; }
+                        if !passes_all(&padded,x) { continue; }
+                        add(&mut hits,x);
+                        stats[2] += 1;
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,97 @@
+// The Niue bookkeeping rules restated over whole receipts, and the three
+// time rules in two independent forms. No column code enters this module.
+use corpus::Receipt;
+use corpus::Sums;
+
+const MAX64: u64 = 0xffffffffffffffff;
+const MAX128: u128 = 0xffffffffffffffffffffffffffffffff;
+
+fn room(total: u128, x: u64) -> bool { total <= MAX128 - (x as u128) }
+
+// Add one receipt. The production bookkeeping stores each sum as soon as
+// it fits, so an overflow can leave earlier fields already updated.
+// Codes: 1 conservation, 2 maintenance, 3 payment, 4 counter, 5 amount.
+fn add(t: &mut Sums, r: &Receipt) -> u8 {
+    if r.collected > MAX64 - r.waived || r.collected + r.waived != r.scheduled { return 1; }
+    if !r.payment {
+        if r.hash || r.assessed || r.count != 0 || !r.effective { return 2; }
+        if t.maintenance == MAX64 { return 4; }
+        t.maintenance += 1;
+        if !room(t.scheduled, r.scheduled) { return 5; }
+        t.scheduled += r.scheduled as u128;
+        if !room(t.collected, r.collected) { return 5; }
+        t.collected += r.collected as u128;
+        if !room(t.waived, r.waived) { return 5; }
+        t.waived += r.waived as u128;
+        return 0;
+    }
+    if !r.assessed { return 3; }
+    if !r.hash || r.effective || r.waived != 0 || r.count == 0 { return 3; }
+    if r.signed_account != r.account || r.signed_month != r.month || r.signed_revision != r.revision {
+        return 3;
+    }
+    if r.signed_count != r.count || r.signed_fee != r.collected { return 3; }
+    if t.payments == MAX64 { return 4; }
+    t.payments += 1;
+    if !room(t.qualifying, r.count) { return 5; }
+    t.qualifying += r.count as u128;
+    if !room(t.fees, r.collected) { return 5; }
+    t.fees += r.collected as u128;
+    0
+}
+
+#[derive(Copy)]
+pub struct Stop { pub accepted: usize, pub code: u8 }
+
+// The receipts of rows in order: the first refused index or the length.
+pub fn record(t: &mut Sums, rows: &[Receipt]) -> Stop {
+    for i in 0usize..rows.len() {
+        let r = rows[i];
+        let code = add(&mut t, &r);
+        if code != 0 && !(oracle::BROKEN && code == 2) { return Stop { accepted: i, code: code }; }
+    }
+    Stop { accepted: rows.len(), code: 0 }
+}
+
+pub struct Window { pub collected: u128, pub waived: u128 }
+
+// The two-counter window of the production report. False means overflow.
+pub fn close(p: &Sums, window: &mut Window) -> bool {
+    if p.collected > MAX128 - p.fees { return false; }
+    let total = p.collected + p.fees;
+    if window.collected > MAX128 - total { return false; }
+    window.collected += total;
+    if window.waived > MAX128 - p.waived { return false; }
+    window.waived += p.waived;
+    true
+}
+
+// Native admission: expiry is exclusive and the remaining life is bounded.
+pub fn lifetime(expires: u64, block: u64, ttl: u64) -> bool {
+    let mut last = MAX64;
+    if block <= MAX64 - ttl { last = block + ttl; }
+    block < expires && expires <= last
+}
+
+pub fn payment_window(start: u64, end: u64, block: u64, expires: u64, ttl: u64) -> bool {
+    if block < start || block >= end || expires > end || !lifetime(expires, block, ttl) { return false; }
+    true
+}
+
+pub fn maintenance_window(start: u64, end: u64, block: u64, effective: u64) -> bool {
+    if effective < start || effective > end || effective > block { return false; }
+    true
+}
+
+// The same rules stated with exact sums.
+pub fn exact_lifetime(expires: u64, block: u64, ttl: u64) -> bool {
+    block < expires && (expires as u128) <= (block as u128) + (ttl as u128)
+}
+
+pub fn exact_payment_window(start: u64, end: u64, block: u64, expires: u64, ttl: u64) -> bool {
+    start <= block && block < end && expires <= end && exact_lifetime(expires, block, ttl)
+}
+
+pub fn exact_maintenance_window(start: u64, end: u64, block: u64, effective: u64) -> bool {
+    start <= effective && effective <= end && effective <= block
+}

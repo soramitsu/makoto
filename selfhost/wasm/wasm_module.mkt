@@ -1,0 +1,602 @@
+// Read a module and check every section. Code bodies are only delimited
+// here, wasm_body checks and translates them.
+//
+// The accepted modules are those wasmi 0.40.0 accepts with the generator
+// host's settings: integers and references only, one memory, no proposal
+// beyond its defaults and its strict enforced limits. An import other than
+// the two host functions never links, so it is refused at once.
+//
+// Records are rows of a flat vector. ROW_X is the width, X_Y a column.
+use wasm_fault::Fault;
+use wasm_vec::put;
+use wasm_vec::put8;
+use wasm_vec::put64;
+use std::byte_index::compare;
+
+pub const I32: u8 = 0x7f;
+pub const I64: u8 = 0x7e;
+pub const FUNCREF: u8 = 0x70;
+pub const EXTERNREF: u8 = 0x6f;
+
+pub const ROW_TYPE: usize = 4;
+pub const TYPE_PARAMS: usize = 0;
+pub const TYPE_PARAM_COUNT: usize = 1;
+pub const TYPE_RESULTS: usize = 2;
+pub const TYPE_RESULT_COUNT: usize = 3;
+
+pub const ROW_TABLE: usize = 4;
+pub const TABLE_KIND: usize = 0;
+pub const LIMIT_MIN: usize = 1;
+pub const LIMIT_BOUNDED: usize = 2;
+pub const LIMIT_MAX: usize = 3;
+
+pub const ROW_GLOBAL: usize = 3;
+pub const GLOBAL_KIND: usize = 0;
+pub const GLOBAL_MUTABLE: usize = 1;
+// The initial value came from a plain ref.func.
+pub const GLOBAL_FUNCTION: usize = 2;
+
+pub const ROW_EXPORT: usize = 4;
+pub const EXPORT_NAME: usize = 0;
+pub const EXPORT_NAME_END: usize = 1;
+pub const EXPORT_KIND: usize = 2;
+pub const EXPORT_INDEX: usize = 3;
+
+pub const ACTIVE: usize = 0;
+pub const PASSIVE: usize = 1;
+pub const DECLARED: usize = 2;
+pub const ROW_SEGMENT: usize = 6;
+pub const SEGMENT_MODE: usize = 0;
+pub const SEGMENT_INDEX: usize = 1;
+pub const SEGMENT_OFFSET: usize = 2;
+pub const SEGMENT_START: usize = 3;
+pub const SEGMENT_END: usize = 4;
+pub const SEGMENT_KIND: usize = 5;
+
+pub const NONE: usize = 0xffffffffffffffff;
+
+pub struct Module {
+    // Signatures point here. The first four entries are the single types.
+    pub kinds: Vec<u8>,
+    pub types: Vec<usize>,
+    // Type index of every function. The first `imported` ones are the
+    // host's, and `hosts` says which: 0 for read, 1 for write.
+    pub funcs: Vec<usize>,
+    pub hosts: Vec<usize>,
+    pub imported: usize,
+    pub tables: Vec<usize>,
+    pub memories: Vec<usize>,
+    pub globals: Vec<usize>,
+    pub global_values: Vec<u64>,
+    pub exports: Vec<usize>,
+    // Function references are an index plus one, zero is null.
+    pub elements: Vec<usize>,
+    pub items: Vec<u64>,
+    pub data: Vec<usize>,
+    pub data_count: usize,
+    pub bodies: Vec<usize>,
+    // Functions that ref.func may name.
+    pub declared: Vec<u8>,
+    pub start: usize,
+    type_size: usize,
+}
+
+pub struct Cursor { pub at: usize, pub end: usize }
+
+
+pub fn byte(d: &[u8], c: &mut Cursor) -> Result<u8,Fault> {
+    if c.at >= c.end { return Err(Fault { code: wasm_fault::EOF, at: c.at }); }
+    let b = d[c.at];
+    c.at += 1;
+    Ok(b)
+}
+
+pub fn unsigned(d: &[u8], c: &mut Cursor) -> Result<usize,Fault> {
+    let start = c.at;
+    let mut value = 0u64;
+    for group in 0u32..5 {
+        let b = byte(&d,&mut c)?;
+        if group == 4 && b > 15 { return Err(Fault { code: wasm_fault::INTEGER, at: start }); }
+        value = value | (((b & 127) as u64) << (7*group));
+        if b < 128 { return Ok(value as usize); }
+    }
+    Err(Fault { code: wasm_fault::INTEGER, at: start })
+}
+
+// A signed integer of 32, 33 or 64 bits, extended to the full word. The
+// unused bits of the last possible byte must repeat the sign.
+pub fn signed(d: &[u8], c: &mut Cursor, bits: u32) -> Result<u64,Fault> {
+    let start = c.at;
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    for group in 0u32..10 {
+        let b = byte(&d,&mut c)?;
+        value = value | (((b & 127) as u64) <<% shift);
+        shift += 7;
+        if shift >= bits {
+            // Bits from the sign up must agree.
+            let top = (b & 127) >> (bits+6-shift);
+            let all = 127u8 >> (bits+6-shift);
+            if b > 127 || (top != 0 && top != all) { return Err(Fault { code: wasm_fault::INTEGER, at: start }); }
+        }
+        if b < 128 {
+            if shift < 64 && (b & 64) != 0 { value = value | (0xffffffffffffffff <<% shift); }
+            return Ok(value);
+        }
+    }
+    Err(Fault { code: wasm_fault::INTEGER, at: start })
+}
+
+fn heap_type(d: &[u8], c: &mut Cursor) -> Result<u8,Fault> {
+    let start = c.at;
+    let b = byte(&d,&mut c)?;
+    if b == FUNCREF || b == EXTERNREF { return Ok(b); }
+    if b < 128 && b > 0x67 && b < 0x76 { return Err(Fault { code: wasm_fault::FEATURE, at: start }); }
+    Err(Fault { code: wasm_fault::TYPE, at: start })
+}
+
+// The heap type after ref.null.
+pub fn null_type(d: &[u8], c: &mut Cursor) -> Result<u8,Fault> { heap_type(&d,&mut c) }
+
+// funcref and externref have a second, longer spelling as (ref null ht).
+pub fn reference_type(d: &[u8], c: &mut Cursor) -> Result<u8,Fault> {
+    if c.at < c.end && d[c.at] == 0x63 { c.at += 1; }
+    heap_type(&d,&mut c)
+}
+
+pub fn value_type(d: &[u8], c: &mut Cursor) -> Result<u8,Fault> {
+    let start = c.at;
+    if start >= c.end { return Err(Fault { code: wasm_fault::EOF, at: start }); }
+    let b = d[start];
+    if b == I32 || b == I64 { c.at += 1; return Ok(b); }
+    if b == 0x7d || b == 0x7c { return Err(Fault { code: wasm_fault::FLOAT, at: start }); }
+    if b == 0x7b { return Err(Fault { code: wasm_fault::FEATURE, at: start }); }
+    reference_type(&d,&mut c)
+}
+
+pub fn is_reference(kind: u8) -> bool { kind == FUNCREF || kind == EXTERNREF }
+
+pub fn single(kind: u8) -> usize {
+    if kind == I32 { return 0; }
+    if kind == I64 { return 1; }
+    if kind == FUNCREF { return 2; }
+    3
+}
+
+pub fn type_count(m: &Module) -> usize { m.types.len()/ROW_TYPE }
+pub fn signature(m: &Module, t: usize, column: usize) -> usize { m.types[t*ROW_TYPE+column] }
+
+pub fn same_signature(m: &Module, a: usize, b: usize) -> bool {
+    if a == b { return true; }
+    let n = signature(&m,a,TYPE_PARAM_COUNT);
+    let r = signature(&m,a,TYPE_RESULT_COUNT);
+    if n != signature(&m,b,TYPE_PARAM_COUNT) || r != signature(&m,b,TYPE_RESULT_COUNT) { return false; }
+    let x = signature(&m,a,TYPE_PARAMS);
+    let y = signature(&m,b,TYPE_PARAMS);
+    // Results follow the parameters.
+    for i in 0usize..n+r {
+        if m.kinds[x+i] != m.kinds[y+i] { return false; }
+    }
+    true
+}
+
+fn type_section(d: &[u8], c: &mut Cursor, m: &mut Module) -> Result<(),Fault> uses alloc {
+    let count = unsigned(&d,&mut c)?;
+    if count > 1000000 { return Err(Fault { code: wasm_fault::LIMIT, at: c.at }); }
+    for i in 0usize..count {
+        let start = c.at;
+        let mut form = byte(&d,&mut c)?;
+        if form == 0x4f || form == 0x50 {
+            // A final type without a supertype means the same as no prefix.
+            let parents = unsigned(&d,&mut c)?;
+            if form == 0x50 || parents != 0 { return Err(Fault { code: wasm_fault::FEATURE, at: start }); }
+            form = byte(&d,&mut c)?;
+        }
+        if form != 0x60 { return Err(Fault { code: wasm_fault::FEATURE, at: start }); }
+        for side in 0usize..2 {
+            let n = unsigned(&d,&mut c)?;
+            if n > 32 { return Err(Fault { code: wasm_fault::LIMIT, at: start }); }
+            put(&mut m.types,m.kinds.len());
+            put(&mut m.types,n);
+            for k in 0usize..n {
+                let kind = value_type(&d,&mut c)?;
+                put8(&mut m.kinds,kind);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn name(d: &[u8], c: &mut Cursor) -> Result<usize,Fault> {
+    let start = c.at;
+    let n = unsigned(&d,&mut c)?;
+    if n > 100000 { return Err(Fault { code: wasm_fault::LIMIT, at: start }); }
+    if n > c.end-c.at { return Err(Fault { code: wasm_fault::EOF, at: start }); }
+    if !std::utf8::valid(&d[c.at..c.at+n]) { return Err(Fault { code: wasm_fault::NAME, at: start }); }
+    c.at += n;
+    Ok(n)
+}
+
+// Every imported or exported function counts towards one total.
+fn grow_types(m: &mut Module, at: usize, t: usize) -> Result<(),Fault> {
+    let mut size = 1usize;
+    if t != NONE { size = 2+signature(&m,t,TYPE_PARAM_COUNT)+signature(&m,t,TYPE_RESULT_COUNT); }
+    m.type_size += size;
+    if m.type_size >= 1000000 { return Err(Fault { code: wasm_fault::LIMIT, at: at }); }
+    Ok(())
+}
+
+fn host_signature(m: &Module, t: usize) -> bool {
+    if signature(&m,t,TYPE_PARAM_COUNT) != 4 || signature(&m,t,TYPE_RESULT_COUNT) != 1 { return false; }
+    let a = signature(&m,t,TYPE_PARAMS);
+    for i in 0usize..5 { if m.kinds[a+i] != I32 { return false; } }
+    true
+}
+
+fn import_section(d: &[u8], c: &mut Cursor, m: &mut Module) -> Result<(),Fault> uses alloc {
+    let count = unsigned(&d,&mut c)?;
+    if count > 1000000 { return Err(Fault { code: wasm_fault::LIMIT, at: c.at }); }
+    for i in 0usize..count {
+        let start = c.at;
+        let n = name(&d,&mut c)?;
+        let host = compare(&d[c.at-n..c.at],b"kamotsu") == 0;
+        let k = name(&d,&mut c)?;
+        let read = compare(&d[c.at-k..c.at],b"read") == 0;
+        let write = compare(&d[c.at-k..c.at],b"write") == 0;
+        let kind = byte(&d,&mut c)?;
+        if !host || !(read || write) || kind != 0 { return Err(Fault { code: wasm_fault::IMPORT, at: start }); }
+        let t = unsigned(&d,&mut c)?;
+        if t >= type_count(&m) { return Err(Fault { code: wasm_fault::INDEX, at: start }); }
+        if !host_signature(&m,t) { return Err(Fault { code: wasm_fault::IMPORT, at: start }); }
+        grow_types(&mut m,start,t)?;
+        put(&mut m.funcs,t);
+        put(&mut m.hosts,if read { 0usize } else { 1usize });
+        put8(&mut m.declared,0u8);
+        m.imported += 1;
+    }
+    Ok(())
+}
+
+fn function_section(d: &[u8], c: &mut Cursor, m: &mut Module) -> Result<(),Fault> uses alloc {
+    let count = unsigned(&d,&mut c)?;
+    if count > 10000 { return Err(Fault { code: wasm_fault::LIMIT, at: c.at }); }
+    for i in 0usize..count {
+        let start = c.at;
+        let t = unsigned(&d,&mut c)?;
+        if t >= type_count(&m) { return Err(Fault { code: wasm_fault::INDEX, at: start }); }
+        put(&mut m.funcs,t);
+        put8(&mut m.declared,0u8);
+    }
+    Ok(())
+}
+
+// Shared, 64-bit and custom page size limits belong to other proposals.
+fn limits(d: &[u8], c: &mut Cursor, out: &mut Vec<usize>, most: usize) -> Result<(),Fault> uses alloc {
+    let start = c.at;
+    let flags = byte(&d,&mut c)?;
+    if flags > 15 { return Err(Fault { code: wasm_fault::FLAGS, at: start }); }
+    if flags > 1 { return Err(Fault { code: wasm_fault::FEATURE, at: start }); }
+    let low = unsigned(&d,&mut c)?;
+    let mut high = most;
+    if flags == 1 { high = unsigned(&d,&mut c)?; }
+    if low > high || high > most { return Err(Fault { code: wasm_fault::LIMIT, at: start }); }
+    put(&mut out,low);
+    put(&mut out,flags as usize);
+    put(&mut out,high);
+    Ok(())
+}
+
+fn table_section(d: &[u8], c: &mut Cursor, m: &mut Module) -> Result<(),Fault> uses alloc {
+    let count = unsigned(&d,&mut c)?;
+    if count > 100 { return Err(Fault { code: wasm_fault::LIMIT, at: c.at }); }
+    for i in 0usize..count {
+        // An initializer expression starts with 0x40 and needs typed
+        // function references.
+        if c.at < c.end && d[c.at] == 0x40 { return Err(Fault { code: wasm_fault::FEATURE, at: c.at }); }
+        let kind = reference_type(&d,&mut c)?;
+        put(&mut m.tables,kind as usize);
+        limits(&d,&mut c,&mut m.tables,0xffffffff)?;
+    }
+    Ok(())
+}
+
+fn memory_section(d: &[u8], c: &mut Cursor, m: &mut Module) -> Result<(),Fault> uses alloc {
+    let count = unsigned(&d,&mut c)?;
+    if count > 1 { return Err(Fault { code: wasm_fault::LIMIT, at: c.at }); }
+    for i in 0usize..count {
+        put(&mut m.memories,0usize);
+        limits(&d,&mut c,&mut m.memories,65536)?;
+    }
+    Ok(())
+}
+
+pub struct Constant { pub value: u64, pub function: bool }
+
+// No accepted module imports a global, and an expression may only read an
+// imported one, so global.get never applies.
+fn constant(d: &[u8], c: &mut Cursor, m: &mut Module, expected: u8) -> Result<Constant,Fault> uses alloc {
+    let start = c.at;
+    let mut stack: Vec<u64> = vec_new();
+    let mut kinds: Vec<u8> = vec_new();
+    let mut plain = true;
+    let mut function = false;
+    let limit = c.end-c.at;
+    for step in 0usize..limit {
+        let at = c.at;
+        let op = byte(&d,&mut c)?;
+        if op == 0x0b {
+            if stack.len() != 1 { return Err(Fault { code: wasm_fault::STACK, at: at }); }
+            if kinds[0] != expected { return Err(Fault { code: wasm_fault::MISMATCH, at: at }); }
+            return Ok(Constant { value: stack[0], function: function && plain });
+        }
+        if op == 0x41 {
+            let v = signed(&d,&mut c,32)?;
+            put64(&mut stack,v & 0xffffffff);
+            put8(&mut kinds,I32);
+        } else if op == 0x42 {
+            let v = signed(&d,&mut c,64)?;
+            put64(&mut stack,v);
+            put8(&mut kinds,I64);
+        } else if op == 0xd0 {
+            let kind = null_type(&d,&mut c)?;
+            put64(&mut stack,0u64);
+            put8(&mut kinds,kind);
+        } else if op == 0xd2 {
+            let f = unsigned(&d,&mut c)?;
+            if f >= m.funcs.len() { return Err(Fault { code: wasm_fault::INDEX, at: at }); }
+            m.declared[f] = 1;
+            put64(&mut stack,(f+1) as u64);
+            put8(&mut kinds,FUNCREF);
+            function = true;
+        } else if (op >= 0x6a && op <= 0x6c) || (op >= 0x7c && op <= 0x7e) {
+            let kind = if op < 0x70 { I32 } else { I64 };
+            let n = stack.len();
+            if n < 2 { return Err(Fault { code: wasm_fault::STACK, at: at }); }
+            if kinds[n-1] != kind || kinds[n-2] != kind { return Err(Fault { code: wasm_fault::MISMATCH, at: at }); }
+            stack[n-2] = wasm_num::binary(op as u64,stack[n-2],stack[n-1]);
+            let _a = vec_remove(&mut stack,n-1);
+            let _b = vec_remove(&mut kinds,n-1);
+            plain = false;
+        } else { return Err(Fault { code: wasm_fault::CONSTANT, at: at }); }
+    }
+    Err(Fault { code: wasm_fault::EOF, at: start })
+}
+
+fn global_section(d: &[u8], c: &mut Cursor, m: &mut Module) -> Result<(),Fault> uses alloc {
+    let count = unsigned(&d,&mut c)?;
+    if count > 1000 { return Err(Fault { code: wasm_fault::LIMIT, at: c.at }); }
+    for i in 0usize..count {
+        let kind = value_type(&d,&mut c)?;
+        let mutable = byte(&d,&mut c)?;
+        if mutable > 1 { return Err(Fault { code: wasm_fault::FLAGS, at: c.at-1 }); }
+        let init = constant(&d,&mut c,&mut m,kind)?;
+        put(&mut m.globals,kind as usize);
+        put(&mut m.globals,mutable as usize);
+        put(&mut m.globals,if init.function { 1usize } else { 0usize });
+        put64(&mut m.global_values,init.value);
+    }
+    Ok(())
+}
+
+pub fn global_count(m: &Module) -> usize { m.global_values.len() }
+pub fn table_count(m: &Module) -> usize { m.tables.len()/ROW_TABLE }
+
+fn export_section(d: &[u8], c: &mut Cursor, m: &mut Module) -> Result<(),Fault> uses alloc {
+    let section = c.at;
+    let count = unsigned(&d,&mut c)?;
+    if count > 1000000 { return Err(Fault { code: wasm_fault::LIMIT, at: c.at }); }
+    let mut keys: Vec<std::byte_index::Key> = vec_new();
+    let room = vec_try_reserve(&mut keys,count);
+    assert room;
+    for i in 0usize..count {
+        let start = c.at;
+        let n = name(&d,&mut c)?;
+        let end = c.at;
+        let kind = byte(&d,&mut c)?;
+        let index = unsigned(&d,&mut c)?;
+        let mut size = 0usize;
+        let mut t = NONE;
+        if kind == 0 {
+            size = m.funcs.len();
+            if index < size { m.declared[index] = 1; t = m.funcs[index]; }
+        } else if kind == 1 { size = table_count(&m); }
+        else if kind == 2 { size = m.memories.len()/ROW_TABLE; }
+        else if kind == 3 { size = global_count(&m); }
+        if index >= size { return Err(Fault { code: wasm_fault::INDEX, at: start }); }
+        grow_types(&mut m,start,t)?;
+        put(&mut m.exports,end-n);
+        put(&mut m.exports,end);
+        put(&mut m.exports,kind as usize);
+        put(&mut m.exports,index);
+        vec_push(&mut keys,std::byte_index::Key { start: end-n, end: end, value: i });
+    }
+    if !std::byte_index::sort_unique(&d,&mut keys) { return Err(Fault { code: wasm_fault::DUPLICATE, at: section }); }
+    Ok(())
+}
+
+fn start_section(d: &[u8], c: &mut Cursor, m: &mut Module) -> Result<(),Fault> {
+    let start = c.at;
+    let f = unsigned(&d,&mut c)?;
+    if f >= m.funcs.len() { return Err(Fault { code: wasm_fault::INDEX, at: start }); }
+    let t = m.funcs[f];
+    if signature(&m,t,TYPE_PARAM_COUNT) != 0 || signature(&m,t,TYPE_RESULT_COUNT) != 0 {
+        return Err(Fault { code: wasm_fault::MISMATCH, at: start });
+    }
+    m.start = f;
+    Ok(())
+}
+
+fn element_section(d: &[u8], c: &mut Cursor, m: &mut Module) -> Result<(),Fault> uses alloc {
+    let count = unsigned(&d,&mut c)?;
+    if count > 1000 { return Err(Fault { code: wasm_fault::LIMIT, at: c.at }); }
+    for i in 0usize..count {
+        let start = c.at;
+        let flags = unsigned(&d,&mut c)?;
+        if flags > 7 { return Err(Fault { code: wasm_fault::FLAGS, at: start }); }
+        let mut mode = ACTIVE;
+        let mut table = 0usize;
+        let mut offset = 0u64;
+        if flags & 1 != 0 {
+            mode = if flags & 2 != 0 { DECLARED } else { PASSIVE };
+        } else {
+            if flags & 2 != 0 { table = unsigned(&d,&mut c)?; }
+            let place = constant(&d,&mut c,&mut m,I32)?;
+            offset = place.value;
+        }
+        let expressions = flags & 4 != 0;
+        let mut kind = FUNCREF;
+        if flags & 3 != 0 {
+            if expressions { kind = reference_type(&d,&mut c)?; }
+            else {
+                let form = byte(&d,&mut c)?;
+                if form != 0 { return Err(Fault { code: wasm_fault::TYPE, at: c.at-1 }); }
+            }
+        }
+        if mode == ACTIVE {
+            if table >= table_count(&m) { return Err(Fault { code: wasm_fault::INDEX, at: start }); }
+            if m.tables[table*ROW_TABLE+TABLE_KIND] != kind as usize { return Err(Fault { code: wasm_fault::MISMATCH, at: start }); }
+        }
+        let n = unsigned(&d,&mut c)?;
+        if n > 10000000 { return Err(Fault { code: wasm_fault::LIMIT, at: start }); }
+        let first = m.items.len();
+        for k in 0usize..n {
+            if expressions {
+                let item = constant(&d,&mut c,&mut m,kind)?;
+                put64(&mut m.items,item.value);
+            } else {
+                let at = c.at;
+                let f = unsigned(&d,&mut c)?;
+                if f >= m.funcs.len() { return Err(Fault { code: wasm_fault::INDEX, at: at }); }
+                m.declared[f] = 1;
+                put64(&mut m.items,(f+1) as u64);
+            }
+        }
+        put(&mut m.elements,mode);
+        put(&mut m.elements,table);
+        put(&mut m.elements,offset as usize);
+        put(&mut m.elements,first);
+        put(&mut m.elements,first+n);
+        put(&mut m.elements,kind as usize);
+    }
+    Ok(())
+}
+
+fn code_section(d: &[u8], c: &mut Cursor, m: &mut Module) -> Result<(),Fault> uses alloc {
+    let count = unsigned(&d,&mut c)?;
+    if count != m.funcs.len()-m.imported { return Err(Fault { code: wasm_fault::COUNTS, at: c.at }); }
+    let size = c.end-c.at;
+    if count > 0 && size >= 1000 && size/count < 40 { return Err(Fault { code: wasm_fault::DENSITY, at: c.at }); }
+    for i in 0usize..count {
+        let start = c.at;
+        let n = unsigned(&d,&mut c)?;
+        if n > c.end-c.at { return Err(Fault { code: wasm_fault::EOF, at: start }); }
+        put(&mut m.bodies,c.at);
+        c.at += n;
+        put(&mut m.bodies,c.at);
+    }
+    Ok(())
+}
+
+fn data_section(d: &[u8], c: &mut Cursor, m: &mut Module) -> Result<(),Fault> uses alloc {
+    let count = unsigned(&d,&mut c)?;
+    if count > 1000 { return Err(Fault { code: wasm_fault::LIMIT, at: c.at }); }
+    if m.data_count != NONE && count != m.data_count { return Err(Fault { code: wasm_fault::COUNTS, at: c.at }); }
+    for i in 0usize..count {
+        let start = c.at;
+        let flags = unsigned(&d,&mut c)?;
+        if flags > 2 { return Err(Fault { code: wasm_fault::FLAGS, at: start }); }
+        let mut mode = PASSIVE;
+        let mut offset = 0u64;
+        if flags != 1 {
+            mode = ACTIVE;
+            let mut memory = 0usize;
+            if flags == 2 { memory = unsigned(&d,&mut c)?; }
+            if memory >= m.memories.len()/ROW_TABLE { return Err(Fault { code: wasm_fault::INDEX, at: start }); }
+            let place = constant(&d,&mut c,&mut m,I32)?;
+            offset = place.value;
+        }
+        let n = unsigned(&d,&mut c)?;
+        if n > c.end-c.at { return Err(Fault { code: wasm_fault::EOF, at: start }); }
+        put(&mut m.data,mode);
+        put(&mut m.data,0usize);
+        put(&mut m.data,offset as usize);
+        put(&mut m.data,c.at);
+        c.at += n;
+        put(&mut m.data,c.at);
+        put(&mut m.data,0usize);
+    }
+    Ok(())
+}
+
+// Sections must appear in this order, each at most once.
+fn rank(id: u8) -> usize {
+    match id {
+        1 => 1, 2 => 2, 3 => 3, 4 => 4, 5 => 5, 6 => 7, 7 => 8, 8 => 9,
+        9 => 10, 12 => 11, 10 => 12, 11 => 13,
+        _ => 0,
+    }
+}
+
+fn section(d: &[u8], c: &mut Cursor, m: &mut Module, id: u8) -> Result<(),Fault> uses alloc {
+    match id {
+        1 => type_section(&d,&mut c,&mut m),
+        2 => import_section(&d,&mut c,&mut m),
+        3 => function_section(&d,&mut c,&mut m),
+        4 => table_section(&d,&mut c,&mut m),
+        5 => memory_section(&d,&mut c,&mut m),
+        6 => global_section(&d,&mut c,&mut m),
+        7 => export_section(&d,&mut c,&mut m),
+        8 => start_section(&d,&mut c,&mut m),
+        9 => element_section(&d,&mut c,&mut m),
+        10 => code_section(&d,&mut c,&mut m),
+        11 => data_section(&d,&mut c,&mut m),
+        _ => {
+            let n = unsigned(&d,&mut c)?;
+            if n > 1000 { return Err(Fault { code: wasm_fault::LIMIT, at: c.at }); }
+            m.data_count = n;
+            Ok(())
+        }
+    }
+}
+
+pub fn empty() -> Module uses alloc {
+    let mut kinds: Vec<u8> = vec_new();
+    put8(&mut kinds,I32);
+    put8(&mut kinds,I64);
+    put8(&mut kinds,FUNCREF);
+    put8(&mut kinds,EXTERNREF);
+    Module { kinds: kinds, types: vec_new(), funcs: vec_new(), hosts: vec_new(), imported: 0,
+        tables: vec_new(), memories: vec_new(), globals: vec_new(), global_values: vec_new(),
+        exports: vec_new(), elements: vec_new(), items: vec_new(), data: vec_new(), data_count: NONE,
+        bodies: vec_new(), declared: vec_new(), start: NONE, type_size: 1 }
+}
+
+pub fn read(d: &[u8], m: &mut Module) -> Result<(),Fault> uses alloc {
+    if d.len() < 8 { return Err(Fault { code: wasm_fault::EOF, at: 0 }); }
+    if compare(&d[0..8],b"\0asm\x01\0\0\0") != 0 { return Err(Fault { code: wasm_fault::HEADER, at: 0 }); }
+    let mut at = 8usize;
+    let mut last = 0usize;
+    for step in 0usize..d.len() {
+        if at == d.len() { break; }
+        let mut head = Cursor { at: at, end: d.len() };
+        let id = byte(&d,&mut head)?;
+        let size = unsigned(&d,&mut head)?;
+        if size > d.len()-head.at { return Err(Fault { code: wasm_fault::SECTION, at: at }); }
+        let mut c = Cursor { at: head.at, end: head.at+size };
+        at = c.end;
+        if id == 0 {
+            // Custom sections carry nothing that affects execution.
+            name(&d,&mut c)?;
+            continue;
+        }
+        let place = rank(id);
+        if place == 0 { return Err(Fault { code: wasm_fault::SECTION, at: head.at }); }
+        if place <= last { return Err(Fault { code: wasm_fault::ORDER, at: head.at }); }
+        last = place;
+        section(&d,&mut c,&mut m,id)?;
+        if c.at != c.end { return Err(Fault { code: wasm_fault::TRAILING, at: c.at }); }
+    }
+    if m.bodies.len()/2 != m.funcs.len()-m.imported { return Err(Fault { code: wasm_fault::COUNTS, at: at }); }
+    if m.data_count != NONE && m.data.len()/ROW_SEGMENT != m.data_count { return Err(Fault { code: wasm_fault::COUNTS, at: at }); }
+    Ok(())
+}

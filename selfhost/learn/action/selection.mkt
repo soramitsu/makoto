@@ -1,0 +1,96 @@
+// Choose the smallest exact action tree. Inputs are distinct projected
+// rows in the same shuffled order for training and the greedy refit.
+fn error(tree: &[u64], x: &[u8], y: &[u8], width: usize) -> usize {
+    let mut sum = 0usize;
+    for i in 0usize..y.len() {
+        let a = nodes::predict(&tree,&x[i*width..(i+1)*width]) as usize;
+        let b = y[i] as usize;
+        sum += if a > b { a-b } else { b-a };
+    }
+    sum
+}
+
+// Compare the standardized i64 expressions with variable names x0..x15.
+// A branch contributes "if xN <= 0i64 { " plus " } else { " and " }".
+fn bytes(tree: &[u64]) -> usize {
+    let mut size = 0usize;
+    for i in 0usize..(tree[0] as usize) {
+        let j = 1+4*i;
+        if tree[j] == 255 {
+            let value = tree[j+1];
+            size += if value < 10 { 4usize } else if value < 100 { 5 } else { 6 };
+        } else {
+            size += if tree[j] < 10 { 28usize } else { 29 };
+        }
+    }
+    size
+}
+
+// Depth zero requests the bounded fit. Validation measures the proposal
+// trained without the final fifth, before its independent refit.
+fn validation(x: &[u8], y: &[u8], width: usize, depth: usize) -> usize {
+    let n = y.len();
+    if n == 1 { return usize::MAX; }
+    let split = n-(n+4)/5;
+    let k = split*width;
+    let mut train = [0u64;2045];
+    if depth == 0 {
+        if !bounded::fit(&x[0..k],&y[0..split],width,0,&mut train) { return usize::MAX; }
+    } else {
+        if !greedy::fit(&x[0..k],&y[0..split],width,depth,&mut train) { return usize::MAX; }
+    }
+    error(&train,&x[k..x.len()],&y[split..n],width)
+}
+
+fn prefer(candidate: &[u64], incumbent: &[u64], depth: usize,
+          x: &[u8], y: &[u8], width: usize) -> bool {
+    if depth == 0 { return true; }
+    let size = bytes(&candidate);
+    let best = bytes(&incumbent);
+    if size != best { return size < best; }
+    let a = validation(&x,&y,width,0);
+    let b = validation(&x,&y,width,depth);
+    if a != b { return a < b; }
+    nodes::depth(&candidate) < nodes::depth(&incumbent)
+}
+
+pub fn exact(x: &[u8], y: &[u8], width: usize, out: &mut [u64]) -> bool {
+    if width == 0 || width > 16 || y.len() == 0 || y.len() > 65536
+        || x.len() != width*y.len() || out.len() < nodes::WORDS { return false; }
+    let n = if y.len() < 4096 { y.len() } else { 4096usize };
+    let k = width*n;
+    let depths = [1usize,2,3,4,6,8];
+    let mut depth = 0usize;
+    for i in 0usize..depths.len() {
+        if !greedy::fit(&x[0..k],&y[0..n],width,depths[i],&mut out) { return false; }
+        // Once exact, all leaves are pure. Deeper greedy fits duplicate
+        // this proposal and retain its original validation result.
+        if error(&out,&x,&y,width) == 0 { depth = depths[i]; break; }
+    }
+    let mut bounded_tree = [0u64;2045];
+    if bounded::refit(&x,&y,width,0,&mut bounded_tree)
+        && error(&bounded_tree,&x,&y,width) == 0
+        && prefer(&bounded_tree,&out,depth,&x[0..k],&y[0..n],width) {
+        for j in 0usize..(1+4*(bounded_tree[0] as usize)) { out[j] = bounded_tree[j]; }
+        return true;
+    }
+    depth != 0
+}
+
+#[test]
+fn bounded_refit_sees_rows_after_the_greedy_limit() uses alloc {
+    let mut x: Vec<u8> = vec_new();
+    let mut y: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut x,65536) && vec_try_reserve(&mut y,65536);
+    for i in 0usize..65536 {
+        let value = if i < 4096 { 0u8 } else { 1u8 };
+        vec_push(&mut x,value);
+        vec_push(&mut y,value);
+    }
+    let mut tree = [0u64;2045];
+    assert exact(&x,&y,1,&mut tree) && tree[0] == 3;
+    assert nodes::predict(&tree,&x[0..1]) == 0;
+    assert nodes::predict(&tree,&x[65535..65536]) == 1;
+    y[65535] = 0;
+    assert !exact(&x,&y,1,&mut tree);
+}

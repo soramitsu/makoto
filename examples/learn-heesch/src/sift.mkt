@@ -1,0 +1,133 @@
+// Every way to put bumps and dents on the outer edges of one shape, sorted
+// by relations instead of marks. Two edges can meet exactly when their marks
+// differ, so a set of markings is a set of relations "same" and "different".
+//
+// At each step the search looks for a tiling, or else for a patch with the
+// wanted coronas, that breaks none of the relations known so far. All
+// markings under which every contact of that tiling works are tilers, and go
+// together. The others make some contact fail. They are split by the first
+// contact that does. When not even one patch is left, the set is empty.
+// A step limit never removes a marking.
+pub struct Sift {
+    pub key: u128,
+    pub n: usize,
+    // Wanted coronas, steps per corona search, copies and steps per lattice.
+    pub depth: usize,
+    pub steps: usize,
+    pub copies: usize,
+    pub lattice: usize,
+    pub budget: usize,
+    // Sets looked at, sets of tilers, sets without a patch, and sets split
+    // blindly because a search stopped at its limit.
+    pub nodes: usize,
+    pub tilers: usize,
+    pub empty: usize,
+    pub blind: usize,
+    // Markings that no decision covers, because the budget ran out or every
+    // relation was known and the search still hit its limit.
+    pub missed: usize,
+    // Marking sets with a patch and no tiling found: 6n numbers each, equal
+    // for edges that must be equal and paired as 2x and 2x+1 for opposites.
+    pub out: Vec<usize>,
+}
+
+pub fn new(key: u128, n: usize, depth: usize, steps: usize, copies: usize, lattice: usize,
+           budget: usize) -> Sift {
+    Sift { key: key, n: n, depth: depth, steps: steps, copies: copies, lattice: lattice,
+           budget: budget, nodes: 0, tilers: 0, empty: 0, blind: 0, missed: 0, out: vec_new() }
+}
+
+// No relation known: every outer edge has a pair of numbers of its own.
+pub fn start(key: u128, n: usize, marks: &mut [usize]) {
+    let mut outer = [0usize; 60];
+    let m = edges::outer(key, n, &mut outer);
+    for i in 0usize..6*n { marks[i] = marked::INNER; }
+    for i in 0usize..m { marks[outer[i]] = marked::OWN + 2*outer[i]; }
+}
+
+fn flip(m: usize) -> usize { if m % 2 == 0 { m+1 } else { m-1 } }
+
+fn known(a: usize, b: usize) -> bool { a/2 == b/2 }
+
+// Record that edges a and b are equal, or different. The caller has checked
+// that their relation is open.
+fn join(marks: &mut [usize], n: usize, a: usize, b: usize, equal: bool) {
+    let from = marks[b];
+    let to = if equal { marks[a] } else { flip(marks[a]) };
+    for i in 0usize..6*n {
+        if marks[i] == from { marks[i] = to; }
+        else if marks[i] == flip(from) { marks[i] = flip(to); }
+    }
+}
+
+pub fn explore(t: &mut Sift, f: &mut marked::Field, given: &[usize]) uses alloc {
+    if t.nodes >= t.budget { t.missed += 1; return; }
+    t.nodes += 1;
+    let n = t.n;
+    let wide = 6*n;
+    let mut marks = [0usize; 60];
+    for i in 0usize..wide { marks[i] = given[i]; }
+    marked::load(&mut f, t.key, n, &marks, 12);
+    let none = [0usize; 0];
+    let mut outcome = corona::REACHED;
+    for target in 1usize..t.depth+1 {
+        outcome = marked::run(&mut f, &none, true, target, t.steps);
+        if outcome == corona::EXHAUSTED { t.empty += 1; return; }
+        if outcome == corona::LIMIT { break; }
+    }
+    let mut pairs: Vec<usize> = vec_new();
+    let mut tiles = false;
+    let mut c = marked::cycles(&f, t.lattice);
+    for copies in 1usize..t.copies+1 {
+        if cycle::find(&mut c, copies) { tiles = true; break; }
+    }
+    if tiles { marked::repeated_contacts(&f, &c, &mut pairs); }
+    else if outcome == corona::REACHED { marked::contacts(&mut f, &mut pairs); }
+    else {
+        // Nothing to learn from, so decide any open relation.
+        t.blind += 1;
+        let mut first = wide;
+        for i in 0usize..wide {
+            if marks[i] == marked::INNER { continue; }
+            if first == wide { first = i; }
+            if !known(marks[first], marks[i]) && pairs.len() == 0 {
+                assert vec_try_reserve(&mut pairs, 1);
+                vec_push(&mut pairs, first*wide+i);
+            }
+        }
+        if pairs.len() == 0 { t.missed += 1; return; }
+    }
+    for i in 0usize..pairs.len() {
+        let a = pairs[i]/wide;
+        let b = pairs[i]%wide;
+        // Earlier contacts can force this one to fail. Then all that is
+        // left makes it fail.
+        if marks[a] == marks[b] { explore(&mut t, &mut f, &marks); return; }
+        if known(marks[a], marks[b]) { continue; }
+        let mut next = [0usize; 60];
+        for j in 0usize..wide { next[j] = marks[j]; }
+        join(&mut next, n, a, b, true);
+        explore(&mut t, &mut f, &next);
+        join(&mut marks, n, a, b, false);
+    }
+    if tiles { t.tilers += 1; return; }
+    if outcome != corona::REACHED { explore(&mut t, &mut f, &marks); return; }
+    assert vec_try_reserve(&mut t.out, edges::ROW);
+    for i in 0usize..edges::ROW { vec_push(&mut t.out, if i < wide { marks[i] } else { 0usize }); }
+}
+
+// One marking from a set. Bit i of choice picks the side of the i-th group.
+pub fn choose(given: &[usize], n: usize, choice: usize, marks: &mut [usize]) -> usize {
+    let mut groups = 0usize;
+    for i in 0usize..6*n { marks[i] = marked::INNER; }
+    for i in 0usize..6*n {
+        if given[i] == marked::INNER || marks[i] != marked::INNER { continue; }
+        for j in i..6*n {
+            if given[j] == marked::INNER || !known(given[i], given[j]) { continue; }
+            let side = if given[j] == given[i] { 0usize } else { 1usize };
+            marks[j] = (side + (choice >> (groups as u32))) & 1;
+        }
+        groups += 1;
+    }
+    groups
+}

@@ -6,8 +6,6 @@ use std::byte_writer::take;
 use std::byte_writer::writer;
 use std::bytes::concat;
 use std::bytes::copy;
-use std::bytes::equal;
-use std::bytes::repeat;
 use std::decimal::digits;
 use std::json_order::sorted_ascii;
 use std::json_text::indented;
@@ -25,6 +23,16 @@ fn start(mode: u8) -> Wire uses alloc {
     Wire { mode:mode, pos:0, output:writer() }
 }
 
+// Compare a whole live column once. The seed executes the standard
+// equality helper's prefix invariant at every byte.
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for j in 0usize..a.len() {
+        if a[j] != b[j] { return false; }
+    }
+    true
+}
+
 fn consume(w: &mut Wire, observed: &[u8], data: &[u8], label: &[u8]) -> Option<()> uses alloc,io {
     if w.mode == 0 || w.mode == 4 { return Some(()); }
     if w.mode == 2 {
@@ -33,7 +41,7 @@ fn consume(w: &mut Wire, observed: &[u8], data: &[u8], label: &[u8]) -> Option<(
     }
     let i = w.pos;
     if i > observed.len() || data.len() > observed.len()-i ||
-       !equal(&observed[i..i+data.len()],&data) {
+       !same_bytes(&observed[i..i+data.len()],&data) {
         eprint_bytes(b"capture probe ");
         eprint_bytes(&label);
         eprint_bytes(b"\n");
@@ -102,7 +110,9 @@ fn growth_case(w: &mut Wire, data: &[u8], out: &mut Writer, n: u64) -> Option<()
     let line = finish(row)?;
     consume(&mut w,&data,&line,&label)?;
     if n > 0 { put(&mut out,b","); }
-    let values = [n,capacity_for(n,8)?,capacity_for(n,4)?];
+    let byte = capacity_for(n,8)?;
+    let word = capacity_for(n,4)?;
+    let values = [n,byte,word];
     let summary = list(&values)?;
     put(&mut out,&summary);
     Some(())
@@ -186,7 +196,10 @@ fn place(columns: &mut [u8], n: usize, i: usize, row: &[u64;8]) -> Option<()> {
     for j in 0usize..6usize {
         let base = (1+8*j)*n;
         if base > 50000000 || i > 1000000 { return None; }
-        let stored = store64(&mut columns,base+8*i,row[1+j]);
+        let at = base+8*i;
+        if at > columns.len() || columns.len()-at < 8 { return None; }
+        // Limit the checked store's old-value snapshot to this one word.
+        let stored = store64(&mut columns[at..at+8],0,row[1+j]);
         if !stored { return None; }
     }
     Some(())
@@ -360,7 +373,11 @@ fn retail(w: &mut Wire, data: &[u8], out: &mut Writer) -> Option<()> uses alloc,
     let mut state = [SEED];
     let mut totals = [0u64;7];
     let mut prefixes = [0u64;28];
-    let mut columns = repeat(0,50000000)?;
+    // Each slot is overwritten below. Initialize once without rescanning prior slots.
+    let mut columns: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut columns,50000000);
+    if !room { return None; }
+    for slot in 0usize..50000000usize { vec_push(&mut columns,0u8); }
     for i in 0usize..1000000usize {
         if i == 65534 || i == 65535 || i == 65536 || i == 999999 {
             let k = if i == 999999 { 3usize } else { i-65534 };
@@ -552,7 +569,7 @@ pub fn replay(mode: u8, data: &[u8]) -> Option<Vec<u8>> {
     header(&mut w,&data,&mut out)?;
     if mode == 3 {
         put(&mut out,b"}");
-        let pins = finish(out)?;
+        let pins = take(&mut out)?;
         if pins.len() == 0 { return None; }
         return Some(pins);
     }

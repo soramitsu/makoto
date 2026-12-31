@@ -1,0 +1,284 @@
+// Source roles use the Ofuda paths. Linked module names share one
+// namespace. Only the linked manifest and policy get a package prefix.
+use graph::Graph;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::ascii_lowercase;
+use std::byte_pool::pool;
+use std::byte_pool::Pool;
+use std::byte_pool::size;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::ordered;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::makoto_digest::v1;
+
+pub struct Inventory {
+    pub files: Vec<u8>,
+    pub policies: Vec<u8>,
+}
+
+struct Records {
+    paths: Pool,
+    values: Pool,
+}
+
+fn path(root: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&file) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn load(file: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    match std::file_snapshot::read(&file,16777216) { Ok(bytes) => Some(bytes), Err(_) => None, }
+}
+
+fn names(directory: &[u8]) -> Option<Vec<Vec<u8>>> uses fs,alloc {
+    let mut info = [0u8;64];
+    if os_path_stat(&directory,directory.len(),&mut info) != 64 || (info[1]&240) != 64 { return None; }
+    let files = match std::directory::names(&directory,65536) { Ok(list) => list, Err(_) => { return None; }, };
+    Some(files)
+}
+
+fn add(all: &mut Records, file: &[u8], role: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    if intern(&mut all.paths,&file)? != size(&all.values) { return None; }
+    let hash = v1(b"source",&data)?;
+    let mut out = writer();
+    put(&mut out,b"{\"digest\":\"");
+    put(&mut out,&hash);
+    put(&mut out,b"\",\"path\":\"");
+    put(&mut out,&file);
+    put(&mut out,b"\",\"role\":\"");
+    put(&mut out,&role);
+    put(&mut out,b"\"}");
+    let row = finish(out)?;
+    let index = intern(&mut all.values,&row)?;
+    if index+1 != size(&all.paths) { return None; }
+    Some(())
+}
+
+// Compare each regular file with the corresponding entry in the
+// resolver log. Count the candidates independently to reject orphans.
+fn source(dir: &[u8], file: &[u8], role: &[u8], data: &[u8], all: &mut Records) -> Option<()> uses fs,alloc {
+    let actual = path(&dir,&file)?;
+    let bytes = load(&actual)?;
+    if !equal(&data,&bytes) || !std::utf8::valid(&bytes) { return None; }
+    let name = concat(b"src/",&file)?;
+    add(&mut all,&name,&role,&data)
+}
+
+fn sources(dir: &[u8], g: &Graph, log: &[u8], index: usize, all: &mut Records) -> Option<()> uses fs,alloc {
+    let pkg = g.packages[index];
+    let src = path(&dir,b"src")?;
+    let files = names(&src)?;
+    let mut candidates = pool();
+    for i in 0usize..files.len() {
+        if !std::utf8::valid(&files[i]) { return None; }
+        let lower = ascii_lowercase(&files[i])?;
+        if std::bytes::ends_with(&lower,b".mkt") {
+            let before = size(&candidates);
+            if intern(&mut candidates,&files[i])? != before { return None; }
+        }
+    }
+    let first = size(&all.values);
+    for i in pkg.units..pkg.units_end {
+        let name = entry(&g.modules,i)?;
+        let unit = g.units[i];
+        let implementation = concat(&name,b".mkt")?;
+        let present = std::byte_pool::locate(&candidates,&implementation)?;
+        source(&src,&implementation,b"module",&log[unit.body..unit.body_end],&mut all)?;
+        if unit.api_end > unit.api {
+            let contract = concat(&name,b".spec.mkt")?;
+            let found = std::byte_pool::locate(&candidates,&contract)?;
+            source(&src,&contract,b"spec",&log[unit.api..unit.api_end],&mut all)?;
+        }
+        if unit.lemmas_end > unit.lemmas {
+            let lemmas = concat(&name,b".proof.mkt")?;
+            let found = std::byte_pool::locate(&candidates,&lemmas)?;
+            source(&src,&lemmas,b"proof",&log[unit.lemmas..unit.lemmas_end],&mut all)?;
+        }
+    }
+    if size(&all.values)-first != size(&candidates) { return None; }
+    Some(())
+}
+
+// Proof scripts are independent source records. They use the same
+// unprefixed module namespace as the linked sources. Validate ownership
+// against each supplier's own declarations before merging its scripts.
+fn script_target(items: &Pool, name: &[u8]) -> Option<usize> {
+    if name.len() <= 6 { return None; }
+    std::byte_pool::locate(&items,&name[0..name.len()-6])
+}
+
+fn scripts_in(dir: &[u8], module: &[u8], g: &Graph, log: &[u8], index: usize, all: &mut Records) -> Option<()> uses fs,alloc {
+    let files = names(&dir)?;
+    let mut candidates = pool();
+    for i in 0usize..files.len() {
+        if !std::utf8::valid(&files[i]) { return None; }
+        let lower = ascii_lowercase(&files[i])?;
+        if std::bytes::ends_with(&lower,b".proof") {
+            if !std::bytes::ends_with(&files[i],b".proof") { return None; }
+            let before = size(&candidates);
+            if intern(&mut candidates,&lower)? != before { return None; }
+        }
+    }
+    if size(&candidates) == 0 { return Some(()); }
+    let pkg = g.packages[index];
+    let id = std::byte_pool::locate(&g.modules,&module)?;
+    if id < pkg.units || id >= pkg.units_end { return None; }
+    let u = g.units[id];
+    let items = scripts::targets(&log[u.body..u.body_end],&log[u.api..u.api_end],&log[u.lemmas..u.lemmas_end])?;
+    let prefix = concat(b"proofs/",&module)?;
+    for i in 0usize..files.len() {
+        if !std::bytes::ends_with(&files[i],b".proof") { continue; }
+        let found = script_target(&items,&files[i])?;
+        let location = path(&dir,&files[i])?;
+        let bytes = load(&location)?;
+        if !std::utf8::valid(&bytes) { return None; }
+        let name = path(&prefix,&files[i])?;
+        add(&mut all,&name,b"script",&bytes)?;
+    }
+    Some(())
+}
+
+fn proofs(dir: &[u8], g: &Graph, log: &[u8], index: usize, all: &mut Records) -> Option<()> uses fs,alloc {
+    let base = path(&dir,b"proofs")?;
+    let entries = names(&base)?;
+    for i in 0usize..entries.len() {
+        if !std::utf8::valid(&entries[i]) { return None; }
+        let sub = path(&base,&entries[i])?;
+        let mut info = [0u8;64];
+        if os_path_stat(&sub,sub.len(),&mut info) != 64 { return None; }
+        if (info[1]&240) == 64 {
+            scripts_in(&sub,&entries[i],&g,&log,index,&mut all)?;
+        } else {
+            let lower = ascii_lowercase(&entries[i])?;
+            if std::bytes::ends_with(&lower,b".proof") { return None; }
+        }
+    }
+    Some(())
+}
+
+// A seed lock does not include Kotowari.toml. Read that file only
+// once and use those same bytes for the source and policy identities.
+fn metadata(dir: &[u8], prefix: &[u8], g: &Graph, log: &[u8], index: usize, all: &mut Records) -> Option<Vec<u8>> uses fs,alloc {
+    let top = names(&dir)?;
+    let mut policy_file = false;
+    let mut manifest_file = false;
+    let mut source_dir = false;
+    for i in 0usize..top.len() {
+        let lower = ascii_lowercase(&top[i])?;
+        if equal(&lower,b"kamotsu.toml") {
+            if !equal(&top[i],b"Kamotsu.toml") { return None; }
+            manifest_file = true;
+        } else if equal(&lower,b"src") {
+            if !equal(&top[i],b"src") { return None; }
+            source_dir = true;
+        } else if equal(&lower,b"kotowari.toml") {
+            if !equal(&top[i],b"Kotowari.toml") { return None; }
+            policy_file = true;
+        } else if equal(&lower,b"kamotsu.lock") {
+            if !equal(&top[i],b"Kamotsu.lock") { return None; }
+            let lock = path(&dir,b"Kamotsu.lock")?;
+            let ignored = load(&lock)?;
+        } else if equal(&lower,b"proofs") {
+            if !equal(&top[i],b"proofs") { return None; }
+            proofs(&dir,&g,&log,index,&mut all)?;
+        } else if prefix.len() == 0 && equal(&lower,b"kamotsu.sources.lock") { return None; }
+    }
+    if !manifest_file || !source_dir { return None; }
+    let manifest_path = path(&dir,b"Kamotsu.toml")?;
+    let actual = load(&manifest_path)?;
+    let pkg = g.packages[index];
+    if !equal(&actual,&log[pkg.start..pkg.stop]) || !std::utf8::valid(&actual) { return None; }
+    let file = concat(&prefix,b"Kamotsu.toml")?;
+    add(&mut all,&file,b"manifest",&actual)?;
+    if policy_file {
+        let location = path(&dir,b"Kotowari.toml")?;
+        let body = load(&location)?;
+        let name = concat(&prefix,b"Kotowari.toml")?;
+        add(&mut all,&name,b"policy",&body)?;
+        let encoded = policy::canonical(&actual,&body,true)?;
+        return v1(b"policy",&encoded);
+    }
+    let default_policy = policy::canonical(&actual,b"",false)?;
+    v1(b"policy",&default_policy)
+}
+
+// The resolver permits leading parent components. Remove them before
+// the no-follow walk, without treating a filesystem alias as a parent.
+fn child_path(dir: &[u8], route: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut stop = dir.len();
+    let mut pos = 0usize;
+    while pos+2 <= route.len() && equal(&route[pos..pos+2],b"..") {
+        if stop <= 1 { return None; }
+        while stop > 1 && dir[stop-1] != 47 { stop -= 1; }
+        if stop > 1 { stop -= 1; }
+        if pos+2 == route.len() { return std::bytes::copy(&dir[0..stop]); }
+        if route[pos+2] != 47 { return None; }
+        pos += 3;
+    }
+    path(&dir[0..stop],&route[pos..route.len()])
+}
+
+fn directories(dir: &[u8], g: &Graph, log: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut paths = pool();
+    let mut ids: Vec<usize> = vec_new();
+    let mut ordered_paths: Vec<Vec<u8>> = vec_new();
+    if !vec_try_reserve(&mut ids,g.packages.len()) ||
+        !vec_try_reserve(&mut ordered_paths,g.packages.len()) { return None; }
+    let root = intern(&mut paths,&dir)?;
+    vec_push(&mut ids,root+1);
+    for i in 1usize..g.packages.len() { vec_push(&mut ids,0); }
+    for i in 0usize..g.packages.len() {
+        let pkg = g.packages[i];
+        if ids[i] == 0 { return None; }
+        let current = entry(&paths,ids[i]-1)?;
+        for j in pkg.imports..pkg.imports_end {
+            let edge = g.edges[j];
+            let child = child_path(&current,&log[edge.path..edge.path_end])?;
+            let id = intern(&mut paths,&child)?;
+            if ids[edge.index] != 0 && ids[edge.index] != id+1 { return None; }
+            ids[edge.index] = id + 1;
+        }
+        vec_push(&mut ordered_paths,current);
+    }
+    Some(ordered_paths)
+}
+
+pub fn collect(dir: &[u8], g: &Graph, log: &[u8]) -> Option<Inventory> uses fs,alloc {
+    let mut all = Records { paths: pool(), values: pool() };
+    let paths = directories(&dir,&g,&log)?;
+    let mut policies: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut policies,g.packages.len()*71) { return None; }
+    for i in 0usize..g.packages.len() {
+        let name = entry(&g.names,i)?;
+        let mut prefix = writer();
+        if i > 0 {
+            put(&mut prefix,b"dependencies/");
+            put(&mut prefix,&name);
+            put(&mut prefix,b"/");
+        }
+        let base = finish(prefix)?;
+        let pin = metadata(&paths[i],&base,&g,&log,i,&mut all)?;
+        if pin.len() != 71 { return None; }
+        vec_extend_from_slice(&mut policies,&pin);
+        sources(&paths[i],&g,&log,i,&mut all)?;
+    }
+    let files = records(&all.paths,&all.values)?;
+    let collected = Inventory { files: files, policies: policies };
+    Some(collected)
+}
+
+fn records(paths: &Pool, values: &Pool) -> Option<Vec<u8>> uses alloc {
+    let order = ordered(&paths)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..order.len() {
+        if i > 0 { put(&mut out,b","); }
+        let row = entry(&values,order[i])?;
+        put(&mut out,&row);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}

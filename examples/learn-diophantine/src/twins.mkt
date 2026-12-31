@@ -1,0 +1,689 @@
+// Paper 38 v2, sections 2 and 6. The four source entries admit *both*
+// regular fifths together. Search all regular fourths, fifths and sixths
+// on the resulting sextuple. 36 bits cover regular fourths, 38 cover
+// regular fifths and 6 cover the Gibbs polynomial on each five-subset.
+fn all_bits() -> u128 { (1u128 << 80)-1 }
+const PRIMES: usize = 48;
+
+fn prime(i: usize) -> usize {
+    let p = [379usize,373,367,359,353,349,347,337,331,317,313,311,
+        307,293,283,281,277,271,269,263,257,251,241,239,
+        233,229,227,223,211,199,197,193,191,181,179,173,
+        167,163,157,151,149,139,137,131,127,113,109,107];
+    p[i]
+}
+
+fn extra(i: usize) -> usize {
+    let p = [383usize,389,397,401,409,419,421,431,433,439,443,449,457,461,463,467,
+        479,487,491,499,503,509,521,523,541,547,557,563,569,571,577,587,
+        593,599,601,607,613,617,619,631];
+    p[i]
+}
+
+fn residue(x: fraction::Q, p: usize, inv: &[usize]) -> usize {
+    let d = (x.d%(p as i128)) as usize;
+    if d == 0 { return p; }
+    let a = ((x.n%(p as i128)+(p as i128))%(p as i128)) as usize;
+    a*inv[d]%p
+}
+
+fn setup(p: usize, inv: &mut [usize], roots: &mut [usize]) {
+    for i in 0usize..p { roots[i] = p; inv[i] = 0; }
+    for i in 0usize..p {
+        roots[i*i%p] = i;
+        if i == 0 { continue; }
+        for j in 1usize..p {
+            if i*j%p == 1 { inv[i] = j; break; }
+        }
+        assert inv[i] != 0;
+    }
+}
+
+// Compute (a,b,c,d,e,f) modulo p, with e and f in a consistent order
+// across primes. A denominator divisible by p gives no information.
+fn source(m: usize, n: usize, p: usize, inv: &[usize], row: &mut [usize], pairs: &mut [usize]) -> bool {
+    if m == p || n == p { return false; }
+    let l = (m*m+p-2)%p;
+    let k = (m*m+2*p-2*m+2)*inv[l]%p;
+    let t = (p*p+4*m-m*m-2)*inv[l]%p;
+    let j = (n*n+p*p-k*k+1)%p;
+    let z = (2*p-2*n)*inv[j]%p;
+    let u = (1+n*z)%p;
+    if l == 0 || j == 0 || t == 0 || u == 0 { return false; }
+    let a = (k*k+p-1)*(z*z+p-2)*inv[2*t%p]%p;
+    if a == 0 { return false; }
+    let b = a*inv[u*u%p]%p;
+    let c = (k*k*z*z+p-1)*inv[a]%p;
+    let d = (z*z+p-1)*inv[a]%p;
+    let h = ((k*k+p-1)*z*z+2*k*k)*inv[2*t*u%p]%p;
+    let r = (1+c*inv[t])%p;
+    let product = a*b*c*d%p;
+    if r == 0 || product == 1 { return false; }
+    let center = ((a+b+c+d)*(product+1)+2*(a*b*(c+d)+c*d*(a+b)))%p;
+    let radical = (h*k*k*t*z*z%p)*(z*z*r*inv[u*u%p]%p)%p;
+    let w = inv[(product+p-1)*(product+p-1)%p];
+    row[0] = a; row[1] = b; row[2] = c; row[3] = d;
+    row[4] = (center+2*radical)*w%p;
+    row[5] = (center+2*p-2*radical)*w%p;
+    row[6] = 0;
+    // Keep consistent signed roots across primes for each of the
+    // five remaining four-subsets with two novel regular fifths.
+    pairs[1] = h; pairs[2] = k*z%p; pairs[3] = z;
+    pairs[8] = t*z*inv[u]%p; pairs[9] = k*z*inv[u]%p;
+    pairs[15] = r;
+    for i in 0usize..4 {
+        let mut x = 1usize;
+        let mut y = 1usize;
+        for o in 0usize..4 {
+            for v in o+1..4 {
+                if o == i || v == i { x *= pairs[6*o+v]; }
+                else { y *= pairs[6*o+v]; }
+            }
+        }
+        let scale = inv[(product+p-1)%p];
+        pairs[6*i+4] = (x+row[i]*y)*scale%p;
+        pairs[6*i+5] = (x+p-row[i]*y%p)*scale%p;
+    }
+    pairs[29] = (row[4]+row[5]+2*p-c-d)*inv[2*r%p]%p;
+    for i in 0usize..6 {
+        for o in i+1..6 {
+            let val = pairs[i*6+o];
+            assert val*val%p == (1+row[i]*row[o])%p;
+        }
+    }
+    true
+}
+
+// Each group lists four anchors, padding a triple by zero (index 6),
+// three outside vertices, likewise padded, and a known root index.
+// 7 denotes no known root. The quartet abcd has only e and f as roots.
+fn subsets(out: &mut [usize]) {
+    let mut at = 0usize;
+    for mask in 1u64..64 {
+        let mut part = [6usize;8];
+        let mut n = 0usize;
+        let mut left = 0usize;
+        for i in 0usize..6 {
+            if mask & (1u64 << (i as u32)) != 0 { n += 1; } else { left += 1; }
+        }
+        if n < 3 || n > 4 || mask == 15 { continue; }
+        let mut a = 0usize;
+        let mut b = 4usize;
+        for i in 0usize..6 {
+            if mask & (1u64 << (i as u32)) != 0 { part[a] = i; a += 1; }
+            else { part[b] = i; b += 1; }
+        }
+        assert a == n && b == 4+left;
+        part[7] = 7;
+        // cdef is a regular quadruple. A triple from it recovers the
+        // omitted member. A fifth of the whole quartet is zero.
+        if n == 3 && part[0] >= 2 { part[7] = part[6]; }
+        if n == 4 && part[0] >= 2 { part[7] = 6; }
+        // For a quartet with e or f and three original members, the
+        // omitted original member gives back a regular quintuple.
+        if n == 4 && part[2] < 4 { part[7] = part[4]; }
+        for i in 0usize..8 { out[8*at+i] = part[i]; }
+        at += 1;
+    }
+    assert at == 34;
+}
+
+fn fits(x: usize, y: usize, z: usize, g: usize, p: usize, roots: &[usize]) -> bool {
+    let a = roots[(1+x*g)%p] < p;
+    let b = roots[(1+y*g)%p] < p;
+    (a && b) || ((a || b) && roots[(1+z*g)%p] < p)
+}
+
+fn width(parts: &[usize], j: usize) -> u32 {
+    let w = if parts[j+3] == 6 { 1u32 } else { 2u32 };
+    if parts[j+7] == 7 { 2*w } else { w }
+}
+
+fn two(x: usize, y: usize, g: usize, p: usize, roots: &[usize]) -> u128 {
+    let mut mask = 0u128;
+    if roots[(1+x*g)%p] < p { mask = mask | 1; }
+    if roots[(1+y*g)%p] < p { mask = mask | 2; }
+    mask
+}
+
+fn five_edges(row: &[usize], g: usize, p: usize, roots: &[usize]) -> bool {
+    let mut failed = false;
+    for i in 0usize..6 {
+        if roots[(1+row[i]*g)%p] == p {
+            if failed { return false; }
+            failed = true;
+        }
+    }
+    true
+}
+
+// P6(z)=A*z²+2*B*z+C. If A reduces to zero, this prime is
+// inconclusive. Otherwise rational roots reduce to one of the
+// two field roots, even if the discriminant vanishes modulo p.
+fn gibbs(row: &[usize], omit: usize, p: usize, inv: &[usize], roots: &[usize]) -> bool {
+    let mut e = [1usize,0,0,0,0,0];
+    for i in 0usize..6 {
+        if i == omit { continue; }
+        for j in 0usize..5 {
+            e[5-j] = (e[5-j]+row[i]*e[4-j])%p;
+        }
+    }
+    let u = (e[1]+p-e[5])%p;
+    let v = (1+p-e[4])%p;
+    let w = (1+e[2]+e[4])%p;
+    let y = (e[1]+e[3]+e[5])%p;
+    let a = (v*v+4*p*p-4*e[5]*y)%p;
+    if a == 0 { return true; }
+    let b = (u*v+4*p*p-2*(e[5]*w+y))%p;
+    let c = (u*u+4*p-4*w)%p;
+    if omit >= 4 {
+        // The remaining five already satisfy P5, hence P6(0)=0.
+        // Zero is excluded, so only Vieta's other root is relevant.
+        assert c == 0;
+        return five_edges(&row,(2*p-2*b)*inv[a]%p,p,&roots);
+    }
+    let r = roots[(b*b+p*p-a*c)%p];
+    if r == p { return false; }
+    five_edges(&row,(p-b+r)*inv[a]%p,p,&roots) || five_edges(&row,(2*p-b-r)*inv[a]%p,p,&roots)
+}
+
+fn allowed(row: &[usize], pairs: &[usize], p: usize, inv: &[usize], roots: &[usize], parts: &[usize]) -> u128 {
+    let mut mask = 0u128;
+    let mut pos = 0u32;
+    for i in 0usize..34 {
+        let j = 8*i;
+        let a = row[parts[j]];
+        let b = row[parts[j+1]];
+        let c = row[parts[j+2]];
+        let d = row[parts[j+3]];
+        let offset = pos;
+        let size = width(&parts,j);
+        pos += size;
+        let bit = ((1u128 << size)-1) << offset;
+        let product = a*b*c*d%p;
+        if product == 1 { mask = mask | bit; continue; }
+        let w = inv[(product+p-1)*(product+p-1)%p];
+        let center = ((a+b+c+d)*(product+1)+2*(a*b*(c+d)+c*d*(a+b)))*w%p;
+        let x = row[parts[j+4]];
+        let y = row[parts[j+5]];
+        let z = row[parts[j+6]];
+        let known = parts[j+7];
+        if known < 7 {
+            let g = (2*center+p-row[known])%p;
+            if size == 1 {
+                if fits(x,y,z,g,p,&roots) { mask = mask | bit; }
+            } else { mask = mask | (two(x,y,g,p,&roots) << offset); }
+            continue;
+        }
+        if size == 4 {
+            let mut radical = 1usize;
+            for v in 0usize..4 {
+                for o in v+1..4 {
+                    radical *= pairs[6*parts[j+v]+parts[j+o]];
+                }
+            }
+            let shift = 2*(radical%p)*w%p;
+            mask = mask | (two(x,y,(center+shift)%p,p,&roots) << offset);
+            mask = mask | (two(x,y,(center+p-shift)%p,p,&roots) << (offset+2));
+            continue;
+        }
+        let r = pairs[6*parts[j]+parts[j+1]]*pairs[6*parts[j]+parts[j+2]]*pairs[6*parts[j+1]+parts[j+2]]%p;
+        let delta = 2*r*w%p;
+        if fits(x,y,z,(center+delta)%p,p,&roots) { mask = mask | (1u128 << offset); }
+        if fits(x,y,z,(center+p-delta)%p,p,&roots) { mask = mask | (2u128 << offset); }
+    }
+    assert pos == 74;
+    for i in 0usize..6 {
+        if gibbs(&row,i,p,&inv,&roots) { mask = mask | (1u128 << (pos+(i as u32))); }
+    }
+    mask
+}
+
+// One representative per absolute k. Equal k² gives equal t², z, U.
+// Negating t negates the whole set, interchanging e and f.
+pub fn parameters(limit: usize, outer: bool) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut seen: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out,4*limit*limit);
+    if outer { assert vec_try_reserve(&mut seen,2*limit*limit); }
+    let top = if outer { 2*limit } else { limit };
+    for j in 1usize..limit+1 {
+        for i in 1usize..top+1 {
+            let y = j as i128;
+            let mut x = i as i128;
+            if i > limit { x = (limit as i128)-x; }
+            if fraction::gcd(x,y) != 1 { continue; }
+            if outer {
+                let k = fraction::reduced(x*x-2*x*y+2*y*y,x*x-2*y*y);
+                let a = fraction::abs(k.n);
+                if a == k.d || a == 0 { continue; }
+                assert a < (1i128 << 32) && k.d < (1i128 << 32);
+                let key = ((a as u64) << 32) | (k.d as u64);
+                let mut seen_before = false;
+                for s in 0usize..seen.len() {
+                    if seen[s] == key { seen_before = true; break; }
+                }
+                if seen_before { continue; }
+                vec_push(&mut seen,key);
+            }
+            vec_push(&mut out,(x as i64) as% u64);
+            vec_push(&mut out,y as u64);
+        }
+    }
+    out
+}
+
+// Rebuild without the signed root expressions. The polynomial solver
+// handles abcd's two regular fifths, up to their order.
+pub fn seed(m: fraction::Q, n: fraction::Q, row: &mut Vec<BigInt>) -> bool uses alloc {
+    if m.d <= 0 || n.d <= 0 || n.n == 0 || fraction::gcd(m.n,m.d) != 1 || fraction::gcd(n.n,n.d) != 1 { return false; }
+    let x = m.n as BigInt;
+    let y = m.d as BigInt;
+    let v = n.n as BigInt;
+    let w = n.d as BigInt;
+    let k = x*x-2*x*y+2*y*y;
+    let l = x*x-2*y*y;
+    let t = -x*x+4*x*y-2*y*y;
+    let j = (v*v+w*w)*l*l-k*k*w*w;
+    let z = -2*v*w*l*l;
+    let u = j-2*v*v*l*l;
+    let h = (k*k-l*l)*(z*z-2*j*j);
+    if l == 0 || t == 0 || j == 0 || u == 0 || h == 0 || k*k*z*z == l*l*j*j || z*z == j*j { return false; }
+    if (k*k*z*z-l*l*j*j)*(z*z-j*j) == l*l*j*j*u*u { return false; }
+    parabola::put(&mut row,h,2*l*t*j*j);
+    parabola::put(&mut row,h,2*l*t*u*u);
+    parabola::put(&mut row,2*t*(k*k*z*z-l*l*j*j),l*h);
+    parabola::put(&mut row,2*l*t*(z*z-j*j),h);
+    if row[4]*l == -t*row[5] { return false; }
+    for i in 0usize..4 {
+        let a = sixths::get(&row,i);
+        if sixths::member(&row[0..2*i],a) { return false; }
+        for s in 0usize..i { assert sixths::edge(a,sixths::get(&row,s)); }
+    }
+    let mut pair: Vec<BigInt> = vec_new();
+    sixths::propose(&row,4,&mut pair);
+    if pair.len() != 4 { return false; }
+    assert vec_try_reserve(&mut row,4);
+    for i in 0usize..4 { vec_push(&mut row,pair[i]); }
+    for i in 4usize..6 {
+        let a = sixths::get(&row,i);
+        for s in 0usize..i { assert sixths::edge(a,sixths::get(&row,s)); }
+    }
+    true
+}
+
+fn count(row: &[BigInt], z: interpolate::Ratio) -> usize {
+    let mut score = 0usize;
+    for i in 0usize..row.len()/2 {
+        if sixths::edge(sixths::get(&row,i),z) { score += 1; }
+    }
+    score
+}
+
+// The integer solver may order e and f differently. Rebuild both
+// markings for surviving subsets, and both roots in each marking.
+fn candidates(row: &[BigInt], mask: u128, parts: &[usize], pool: &mut Vec<BigInt>) uses alloc {
+    let mut pos = 0u32;
+    for i in 0usize..34 {
+        let j = i*8;
+        let size = width(&parts,j);
+        let flags = ((1u128 << size)-1) << pos;
+        pos += size;
+        if mask & flags == 0 { continue; }
+        let len = if parts[j+3] == 6 { 3usize } else { 4usize };
+        for turn in 0usize..2 {
+            if turn == 1 && (parts[j+len-1] < 4 || parts[j+len-2] == 4) { continue; }
+            let mut sub: Vec<BigInt> = vec_new();
+            assert vec_try_reserve(&mut sub,8);
+            for h in 0usize..len {
+                let s = parts[j+h];
+                let t = if turn == 1 && s >= 4 { 9-s } else { s };
+                vec_push(&mut sub,row[2*t]); vec_push(&mut sub,row[2*t+1]);
+            }
+            sixths::propose(&sub,len,&mut pool);
+        }
+    }
+    if (mask >> pos) != 0 { sixths::propose(&row,5,&mut pool); }
+}
+
+fn exact(row: &[BigInt], m: fraction::Q, n: fraction::Q, stats: &mut [usize], mask: u128, parts: &[usize]) -> bool uses alloc, io {
+    let mut pool: Vec<BigInt> = vec_new();
+    if parts.len() == 0 {
+        sixths::propose(&row,4,&mut pool);
+        sixths::propose(&row,3,&mut pool);
+        sixths::propose(&row,5,&mut pool);
+    } else { candidates(&row,mask,&parts,&mut pool); }
+    for i in 0usize..pool.len()/2 {
+        let z = sixths::get(&pool,i);
+        if sixths::member(&row,z) { continue; }
+        let matches = count(&row,z);
+        stats[matches] += 1;
+        if matches < 5 { continue; }
+        print_str("source,"); fraction::show(m); print_str(","); fraction::show(n); println();
+        print_str("seventh,"); sixths::witness(&row,z,15+matches);
+        if matches == 6 { return true; }
+    }
+    false
+}
+
+fn report(title: &[u8], values: &[usize]) uses io {
+    print_bytes(&title);
+    for i in 0usize..values.len() { print_str(","); print_uint(values[i] as u64); }
+    println();
+}
+
+// Withhold each of e and f. Only the other member is visible to the
+// ranker, and known targets are consulted after proposal generation.
+fn benchmark(limit: usize) -> bool uses alloc, io {
+    let ms = parameters(limit,true);
+    let ns = parameters(limit,false);
+    let mut hits = [0usize;9];
+    let mut rng = [42u64];
+    let mut stats = [0usize;7];
+    let mut counts = [0usize;5];
+    for i in 0usize..ms.len()/2 {
+        let m = fraction::read(&ms,i);
+        for j in 0usize..ns.len()/2 {
+            let n = fraction::read(&ns,j);
+            let mut row: Vec<BigInt> = vec_new();
+            counts[0] += 1;
+            if !seed(m,n,&mut row) { continue; }
+            assert sixths::audit(&row[0..10],sixths::get(&row,5)) == 15;
+            counts[1] += 1;
+            if exact(&row,m,n,&mut stats,all_bits(),&hits[0..0]) { return true; }
+            for side in 0usize..2 {
+                let ids = [0usize,4+side,1,2,3];
+                let mut five: Vec<BigInt> = vec_new();
+                for l in 0usize..5 {
+                    let x = sixths::get(&row,ids[l]);
+                    parabola::put(&mut five,x.n,x.d);
+                }
+                let mut pool: Vec<BigInt> = vec_new();
+                let mut classes = [0usize;32];
+                let mut scores = [0usize;32];
+                quartic::proposed(&five,&mut pool,&mut classes);
+                assert sixths::member(&pool,sixths::get(&row,5-side));
+                counts[2] += pool.len()/2;
+                for k in 0usize..pool.len()/2 {
+                    let x = sixths::get(&pool,k);
+                    scores[k] = count(&five,x);
+                    if scores[k] != 5 { continue; }
+                    counts[3] += 1;
+                    for s in 0usize..k {
+                        if scores[s] != 5 { continue; }
+                        counts[4] += 1;
+                        let y = sixths::get(&pool,s);
+                        let mut six: Vec<BigInt> = vec_new();
+                        for h in 0usize..5 {
+                            let a = sixths::get(&five,h);
+                            parabola::put(&mut six,a.n,a.d);
+                        }
+                        parabola::put(&mut six,x.n,x.d);
+                        let ok = sixths::edge(x,y);
+                        print_str("cross,"); sixths::witness(&six,y,if ok { 21usize } else { 20usize });
+                        if ok { return true; }
+                    }
+                }
+                quartic::rank(&pool,&scores[0..pool.len()/2],&classes,&mut rng,&mut hits);
+            }
+        }
+    }
+    print_str("# sample,slots,sextuples,sixth_proposals,successful_sixths,cross_pairs"); println();
+    report(b"sample",&counts);
+    print_str("# rank,pools,learn,shuffled,height,formula,learn_two,shuffled_two,height_two,formula_two"); println();
+    report(b"rank",&hits);
+    print_str("# sample7,15,16,17,18,19,20,21"); println();
+    report(b"sample7",&stats);
+    false
+}
+
+fn blank(len: usize) -> Vec<usize> uses alloc {
+    let mut data: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut data,len);
+    for i in 0usize..len { vec_push(&mut data,0usize); }
+    data
+}
+
+// A pole modulo p is always allowed. For triples and four-subsets
+// keep fixed signs. For P6 allow the sign to change between primes.
+fn scan(m_cap: usize, n_cap: usize) uses alloc, io {
+    let ms = parameters(m_cap,true);
+    let ns = parameters(n_cap,false);
+    let nm = ms.len()/2;
+    let nn = ns.len()/2;
+    let mut parts = [0usize;272];
+    subsets(&mut parts);
+    let mut pos = blank(nm*PRIMES);
+    let mut col = blank(nn*PRIMES);
+    let mut masks: Vec<u128> = vec_new();
+    let mut words = 0usize;
+    for i in 0usize..PRIMES { let n = prime(i)+1; words += n*n; }
+    assert vec_try_reserve(&mut masks,words);
+    let mut inv = [0usize;384];
+    let mut roots = [0usize;384];
+    let mut row = [0usize;7];
+    let mut pairs = [0usize;36];
+    for i in 0usize..PRIMES {
+        let p = prime(i);
+        setup(p,&mut inv,&mut roots);
+        for j in 0usize..nm {
+            pos[j*PRIMES+i] = masks.len()+(p+1)*residue(fraction::read(&ms,j),p,&inv);
+        }
+        for j in 0usize..nn {
+            col[j*PRIMES+i] = residue(fraction::read(&ns,j),p,&inv);
+        }
+        for m in 0usize..p+1 {
+            for n in 0usize..p+1 {
+                let ok = source(m,n,p,&inv,&mut row,&mut pairs);
+                let mask = if ok { allowed(&row,&pairs,p,&inv,&roots,&parts) } else { all_bits() };
+                vec_push(&mut masks,mask);
+            }
+        }
+    }
+    assert masks.len() == words;
+    let mut stats = [0usize;7];
+    let mut stage = [0usize;10];
+    let mut extra_inv = blank(40*640);
+    let mut extra_roots = blank(40*640);
+    for i in 0usize..40 {
+        setup(extra(i),&mut extra_inv[640*i..640*i+640],&mut extra_roots[640*i..640*i+640]);
+    }
+    stage[0] = nm; stage[1] = nn; stage[2] = nm*nn;
+    for j in 0usize..nm {
+        for k in 0usize..nn {
+            let mut mask = all_bits();
+            for i in 0usize..PRIMES {
+                mask = mask & masks[pos[j*PRIMES+i]+col[k*PRIMES+i]];
+                if mask == 0 { break; }
+                if i == 3 { stage[3] += 1; }
+                if i == 7 { stage[4] += 1; }
+                if i == 15 { stage[5] += 1; }
+                if i == 31 { stage[6] += 1; }
+            }
+            if mask == 0 { continue; }
+            stage[7] += 1;
+            let m = fraction::read(&ms,j);
+            let n = fraction::read(&ns,k);
+            for i in 0usize..40 {
+                let p = extra(i);
+                let start = i*640;
+                let a = residue(m,p,&extra_inv[start..start+p]);
+                let b = residue(n,p,&extra_inv[start..start+p]);
+                if !source(a,b,p,&extra_inv[start..start+p],&mut row,&mut pairs) { continue; }
+                mask = mask & allowed(&row,&pairs,p,&extra_inv[start..start+p],&extra_roots[start..start+p],&parts);
+                if mask == 0 { break; }
+            }
+            if mask == 0 { continue; }
+            stage[8] += 1;
+            let mut six: Vec<BigInt> = vec_new();
+            if !seed(m,n,&mut six) { continue; }
+            stage[9] += 1;
+            if exact(&six,m,n,&mut stats,mask,&parts) { return; }
+        }
+    }
+    print_str("# sieve,m,n,pairs,after4,after8,after16,after32,after48,after88,valid_survivors"); println();
+    report(b"sieve",&stage);
+    print_str("# survivors7,15,16,17,18,19,20,21"); println();
+    report(b"survivors7",&stats);
+}
+
+pub fn run() uses alloc, io {
+    if benchmark(3) { return; }
+    scan(160,320);
+}
+
+#[test]
+fn twin_control_and_refusals() uses alloc {
+    // Paper 38 §3.4, in the printed order. The polynomial solver can
+    // return the last two in either order.
+    let m = fraction::reduced(3,1);
+    let n = fraction::reduced(1,1);
+    let mut row: Vec<BigInt> = vec_new();
+    assert seed(m,n,&mut row);
+    let nums = [12648i64,12648,-1001,9975,1979381337,-8965814];
+    let dens = [37303i64,4375,4216,4216,709025800,26653025];
+    let mut inv = [0usize;384];
+    let mut roots = [0usize;384];
+    let mut values = [0usize;7];
+    let mut pairs = [0usize;36];
+    let mut good = 0usize;
+    for h in 0usize..PRIMES {
+        let p = prime(h);
+        setup(p,&mut inv,&mut roots);
+        assert !source(p,1,p,&inv,&mut values,&mut pairs);
+        assert !source(3,p,p,&inv,&mut values,&mut pairs);
+        if !source(3,1,p,&inv,&mut values,&mut pairs) { continue; }
+        good += 1;
+        for i in 0usize..6 {
+            let q = fraction::reduced(nums[i] as i128,dens[i] as i128);
+            assert sixths::member(&row,interpolate::Ratio { n: q.n as BigInt, d: q.d as BigInt });
+            assert values[i] == residue(q,p,&inv);
+        }
+    }
+    assert good > 40 && sixths::audit(&row[0..10],sixths::get(&row,5)) == 15;
+    let mut other: Vec<BigInt> = vec_new();
+    assert seed(fraction::reduced(5,3),fraction::reduced(8,7),&mut other);
+    assert sixths::audit(&other[0..10],sixths::get(&other,5)) == 15;
+    let mut bad: Vec<BigInt> = vec_new();
+    assert !seed(fraction::reduced(1,1),n,&mut bad);
+    assert !seed(fraction::reduced(2,1),n,&mut bad);
+    assert !seed(m,fraction::zero(),&mut bad);
+    assert !seed(m,fraction::Q { n: 2, d: 2 },&mut bad);
+    assert !seed(m,fraction::Q { n: 1, d: 0 },&mut bad);
+    // z²=1 produces a zero member d at n=k+1.
+    assert !seed(m,fraction::reduced(12,7),&mut bad);
+}
+
+#[test]
+fn both_orders_and_known_hit() uses alloc {
+    let mut parts = [0usize;272];
+    subsets(&mut parts);
+    let mut row: Vec<BigInt> = vec_new();
+    assert seed(fraction::reduced(3,1),fraction::reduced(1,1),&mut row);
+    let mut direct: Vec<BigInt> = vec_new();
+    for k in 3usize..6 { sixths::propose(&row,k,&mut direct); }
+    let mut rebuilt: Vec<BigInt> = vec_new();
+    candidates(&row,all_bits(),&parts,&mut rebuilt);
+    assert direct.len() > 100;
+    for i in 0usize..direct.len()/2 { assert sixths::member(&rebuilt,sixths::get(&direct,i)); }
+    for i in 0usize..rebuilt.len()/2 {
+        let x = sixths::get(&rebuilt,i);
+        assert sixths::member(&row,x) || sixths::member(&direct,x);
+    }
+    let s = [216u64,185,7344,185,518,45,25900,690561,4004,1665,166600,37];
+    let mut gibbs_row: Vec<BigInt> = vec_new();
+    sixths::convert(&s,&mut gibbs_row);
+    let mut values: Vec<BigInt> = vec_new();
+    candidates(&gibbs_row,1u128 << 74,&parts,&mut values);
+    let positive = interpolate::Ratio { n: 100, d: 333 };
+    assert sixths::member(&values,positive) && sixths::audit(&gibbs_row,positive) == 20;
+    assert count(&gibbs_row,positive) == 5;
+    let changed = interpolate::Ratio { n: 101, d: 333 };
+    assert count(&gibbs_row,changed) < 5 && sixths::audit(&gibbs_row,changed) < 20;
+}
+
+// Independent test path. Expand P4/P5/P6 at each possible seventh
+// residue, summing all subset products instead of solving a quadratic.
+fn polynomial(values: &[usize], p: usize) -> usize {
+    let mut e = [0usize;7];
+    let end = 1u64 << (values.len() as u32);
+    for s in 0u64..end {
+        let mut n = 0usize;
+        let mut v = 1usize;
+        for i in 0usize..values.len() {
+            if (s >> (i as u32)) & 1 == 1 { n += 1; v = v*values[i]%p; }
+        }
+        e[n] = (e[n]+v)%p;
+    }
+    let v = e[1]+p-e[5];
+    (v*v+12*p*p-4*(1+e[6])*(1+e[2]+e[4]+e[6]))%p
+}
+
+fn direct_mask(row: &[usize], which: &[usize], known: usize, p: usize, roots: &[usize]) -> bool {
+    let mut a = [0usize;6];
+    let n = which.len();
+    for i in 0usize..n { a[i] = row[which[i]]; }
+    let mut count_roots = 0usize;
+    let mut hit = false;
+    let mut duplicate = false;
+    let mut lead = 0usize;
+    for x in 0usize..p {
+        a[n] = x;
+        let value = polynomial(&a[0..n+1],p);
+        if x == 0 { lead = 2*p-2*value; }
+        if x == 1 || x == p-1 { lead += value; }
+        if value != 0 { continue; }
+        count_roots += 1;
+        let mut good = 0usize;
+        for i in 0usize..6 { if roots[(row[i]*x+1)%p] < p { good += 1; } }
+        if good < 5 { continue; }
+        if known < 7 && x == row[known] { duplicate = true; }
+        else { hit = true; }
+    }
+    if lead%p == 0 { return true; }
+    hit || (count_roots == 1 && duplicate)
+}
+
+#[test]
+fn compare_masks_to_all_field_roots() {
+    let mut inv = [0usize;384];
+    let mut roots = [0usize;384];
+    let mut row = [0usize;7];
+    let mut pairs = [0usize;36];
+    let mut parts = [0usize;272];
+    subsets(&mut parts);
+    let primes = [17usize,29,43,61];
+    let mut positives = 0usize;
+    let mut negatives = 0usize;
+    for k in 0usize..4 {
+        let p = primes[k];
+        setup(p,&mut inv,&mut roots);
+        let mut trials = 0usize;
+        for i in 0usize..p*p {
+            if !source((i%p+3)%p,(i/p+1)%p,p,&inv,&mut row,&mut pairs) { continue; }
+            let mask = allowed(&row,&pairs,p,&inv,&roots,&parts);
+            let mut offset = 0u32;
+            for s in 0usize..34 {
+                let j = 8*s;
+                let len = if parts[j+3] == 6 { 3usize } else { 4usize };
+                let ok = direct_mask(&row,&parts[j..j+len],parts[j+7],p,&roots);
+                let bits = width(&parts,j);
+                assert ok == (((mask >> offset) & ((1u128 << bits)-1)) != 0);
+                offset += bits;
+                if ok { positives += 1; } else { negatives += 1; }
+            }
+            for omit in 0usize..6 {
+                let mut subset = [0usize;5];
+                for j in 0usize..5 { subset[j] = if j < omit { j } else { j+1 }; }
+                let known = if omit >= 4 { 6usize } else { 7usize };
+                let ok = direct_mask(&row,&subset,known,p,&roots);
+                assert ok == (((mask >> (offset+(omit as u32))) & 1) != 0);
+                if ok { positives += 1; } else { negatives += 1; }
+            }
+            trials += 1;
+            if trials == 5 { break; }
+        }
+        assert trials == 5;
+    }
+    assert positives+negatives == 800 && positives > 0 && negatives > 0;
+}

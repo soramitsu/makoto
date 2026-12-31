@@ -1,0 +1,127 @@
+// Emit executable checks alongside the specialized functions. Compute the
+// expected count by stepping the byte recurrence and testing before emit.
+fn call(prefix: &[u8], label: &[u8], a: u8, b: u8, k: usize) uses io {
+    print_str("    assert ");
+    print_bytes(&prefix);
+    print_bytes(&label);
+    print_str("(");
+    print_uint(a as u64);
+    print_str(",");
+    print_uint(b as u64);
+    print_str(",");
+    print_uint(k as u64);
+    print_str(") == ");
+}
+
+fn compare(label: &[u8], tree: &[u64], full: bool, bias: u64,
+           a: u8, b: u8, k: usize) -> Option<()> uses io {
+    let mut row = [a];
+    let ctx = [b];
+    let mut first = k;
+    for i in 0usize..(k+1) {
+        let mut hit = false;
+        if full { hit = program::evaluate(&tree,&row,&ctx,i)?; }
+        else { hit = decision::evaluate(&tree,&row,&ctx,i)?; }
+        if hit && i < first { first = i; }
+        if i == k {
+            call(b"stop_",&label,row[0],b,i);
+            if hit { print_str("true;\n"); } else { print_str("false;\n"); }
+        }
+        if bias == 254 && row[0] > 0 { row[0] -= 1; }
+        if bias == 256 && row[0] < 255 { row[0] += 1; }
+    }
+    call(b"count_",&label,a,b,k);
+    print_uint(first as u64);
+    print_str(";\n");
+    Some(())
+}
+
+pub fn fields(extra: bool) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut names: Vec<Vec<u8>> = vec_new();
+    if !vec_try_reserve(&mut names,3) { return None; }
+    let a = std::bytes::copy(b"a")?;
+    let b = std::bytes::copy(b"b")?;
+    let seed = std::bytes::copy(b"seed")?;
+    vec_push(&mut names,a);
+    vec_push(&mut names,b);
+    if extra { vec_push(&mut names,seed); }
+    Some(names)
+}
+
+fn emit(label: &[u8], tree: &[u64], full: bool, bias: u64, records: bool)
+        -> Option<()> uses alloc, io {
+    if records {
+        let json = record::rule(&tree,1,1,full,true,full && tree[0] != 10)?;
+        print_bytes(&json);
+        println();
+        return Some(());
+    }
+    let mut model = [255u64;240];
+    model[0] = 1;
+    model[1] = 1;
+    model[129] = 256;
+    model[141] = bias;
+    let names = fields(false)?;
+    let expr = source::expression(&tree,1,1,full,&names,b"k")?;
+    let body = source::count(&tree,&model,full,&names,b"limit")?;
+    print_str("fn stop_");
+    print_bytes(&label);
+    print_str("(a:u8,b:u8,k:usize) -> bool { let stop = ");
+    print_bytes(&expr);
+    print_str("; stop }\nfn count_");
+    print_bytes(&label);
+    print_str("(a:u8,b:u8,limit:usize) -> usize {\n");
+    print_bytes(&body);
+    print_str("\n}\n#[test]\nfn compare_");
+    print_bytes(&label);
+    print_str("() {\n");
+    let a = [3u8,3,4,4,4,4,4,5,4,4,0,255,2,252,8,10];
+    let b = [9u8,8,1,1,7,7,7,7,2,1,255,0,1,254,2,1];
+    let k = [0usize,0,300,257,256,255,300,509,3,1,512,1024,128,1023,291,259];
+    for i in 0usize..k.len() { compare(&label,&tree,full,bias,a[i],b[i],k[i])?; }
+    print_str("}\n");
+    Some(())
+}
+
+pub fn run(records: bool) -> Option<()> uses alloc, io {
+    let mut bytes = [0u8;1024];
+    let mut data = [0u64;4096];
+    for i in 0usize..256 {
+        bytes[4*i] = i as u8;
+        if i == 3 { bytes[4*i+3] = 1; }
+    }
+    for i in 0usize..1024 {
+        data[4*i] = i as u64;
+        if (i & 256) != 0 { data[4*i+3] = 1; }
+    }
+    let mut eq: Vec<u64> = vec_new();
+    let mut high: Vec<u64> = vec_new();
+    if split::fit(&bytes,1,1,&mut eq) != Some(true)
+        || rules::fit(&data,1,1,true,&mut high) != Some(true) { return None; }
+    emit(b"down",&eq,false,254,records)?;
+    emit(b"high",&high,true,255,records)?;
+    let table = [10u64,1,1, 0,3u64 << 56,9u64 << 56, 2,4u64 << 56,1u64 << 56,
+                 256,4u64 << 56,7u64 << 56, 300,4u64 << 56,1u64 << 56];
+    emit(b"table",&table,true,255,records)?;
+    let up = [3u64,19,0,2, 1,0,0,0, 2,23,0,4, 1,0,0,0, 0,0,0,0];
+    emit(b"up",&up,false,256,records)?;
+    let events = [5u64,0,7,2,3, 1,0,0,0,0, 6,263,3u64 << 56,4,2u64 << 56,
+                  1,0,0,0,0, 8,701,0,6,0, 1,0,0,0,0, 0,0,0,0,0];
+    emit(b"events",&events,true,255,records)?;
+    let threshold = [7u64,8,257,2,0, 1,0,0,0,0, 0,0,0,0,0];
+    emit(b"threshold",&threshold,true,255,records)?;
+    let polarity = [4u64,12,7,4, 3,8,1,3, 0,0,0,0, 1,0,0,0, 0,0,0,0];
+    if records {
+        let json = record::rule(&polarity,1,2,false,false,false)?;
+        print_bytes(&json);
+        println();
+    } else {
+        let names = fields(true)?;
+        let guard = source::expression(&polarity,1,2,false,&names,b"k")?;
+        assert std::bytes::equal(&guard,b"if ((k as% u8) & 128u8) != 0 { !(seed == b) } else { false }");
+        print_str("fn polarity(a:u8,b:u8,seed:u8,k:usize) -> bool { let stop = ");
+        print_bytes(&guard);
+        print_str("; stop }\nfn main() {}\n");
+    }
+    Some(())
+}

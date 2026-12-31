@@ -1,0 +1,156 @@
+; Finite successful call trees for the shared lambda calculus fragment.
+; I records inference, W weak-head evaluation, C positive comparison.
+; In particular no induction hypothesis is available for a pending call.
+; Variables and binder subcalls are represented in their lexical context.
+; Substitution is still explicit. These are abstract call trees, so a
+; cache hit must supply a tree and a beta step needs an argument type.
+(def MePi (-> KRel KRel Prop)
+  (fn I KRel W KRel (Pi g KG a KT b KT u KT v KT i UvCut j UvCut
+    (-> (I g a u) (W g u (KSort i)) (I (KBind g a) b v) (W (KBind g a) v (KSort j))
+      (UvFinite i) (UvFinite j) (I g (KPi a b) (KSort (UvIMax i j)))))))
+(def MeLam (-> KRel KRel Prop)
+  (fn I KRel W KRel (Pi g KG a KT u KT t KT b KT i UvCut
+    (-> (I g a u) (W g u (KSort i)) (I (KBind g a) t b) (I g (KLam a t) (KPi a b))))))
+(def MeApp (-> KRel KRel KRel Prop)
+  (fn I KRel W KRel C KRel (Pi g KG f KT x KT ft KT a KT b KT arg KT
+    (-> (I g f ft) (W g ft (KPi a b)) (I g x arg) (C g arg a) (I g (KApp f x) (KSub b x))))))
+(def MeBeta (-> KRel KRel Prop)
+  (fn I KRel W KRel (Pi g KG f KT a KT t KT x KT v KT
+    (-> (W g f (KLam a t)) (I g x a) (W g (KSub t x) v) (W g (KApp f x) v)))))
+(def MeLet (-> KRel Prop)
+  (fn W KRel (Pi g KG x KT t KT u KT (-> (W g (KSub t x) u) (W g (KLet x t) u)))))
+(def MeNeutral (-> KRel Prop)
+  (fn W KRel (Pi g KG f KT h KT x KT (-> (W g f h) (W g (KApp f x) (KApp h x))))))
+(def MeThroughHead (-> KRel KRel Prop)
+  (fn W KRel C KRel (Pi g KG x KT y KT u KT v KT
+    (-> (W g x u) (W g y v) (C g u v) (C g x y)))))
+(def MeProofs (-> KRel KRel KRel Prop)
+  (fn I KRel W KRel C KRel (Pi g KG x KT y KT p KT q KT s KT
+    (-> (I g x p) (I g p s) (W g s (KSort UvZero)) (I g y q) (C g p q) (C g x y)))))
+(def MeEta (-> KRel KRel KRel Prop)
+  (fn I KRel W KRel C KRel (Pi g KG f KT u KT a KT b KT t KT
+    (-> (I g f u) (W g u (KPi a b))
+      (C (KBind g a) t (KApp (KUp f) KTop))
+      (C g (KLam a t) f)))))
+(def MeRules (-> KSig KRel KRel KRel Prop)
+  (fn D KSig I KRel W KRel C KRel (Pi z Prop (-> (-> (KUse D I) (KLookup I)
+      (KShift I) (KAscend I) (MePi I W) (MeLam I W) (MeApp I W C) (KLocal I)
+      (KRefl W) (MeBeta I W) (MeLet W) (MeNeutral W)
+      (KRefl C) (KSym C) (KLevelEq C) (KCong KPi C) (KCong KLam C) (KApplyCong C)
+      (MeThroughHead W C) (MeProofs I W C) (MeEta I W C) z) z))))
+(def MeInfer (-> KSig KRel) (fn D KSig g KG x KT a KT
+  (Pi I KRel W KRel C KRel (-> (MeRules D I W C) (I g x a)))))
+(def MeHead (-> KSig KRel) (fn D KSig g KG x KT y KT
+  (Pi I KRel W KRel C KRel (-> (MeRules D I W C) (W g x y)))))
+(def MeEqual (-> KSig KRel) (fn D KSig g KG x KT y KT
+  (Pi I KRel W KRel C KRel (-> (MeRules D I W C) (C g x y)))))
+
+; A simulation, independent of any interpretation of universes or sets.
+; Inference produces a typing derivation. A head step and a successful
+; comparison each produce a conversion derivation.
+(thm MeRefinement
+  (Pi D KSig R KRel E KRel (-> (KRules D R E) (MeRules D R E E)))
+  (fn D KSig R KRel E KRel rules (KRules D R E)
+    (rules (MeRules D R E E)
+      (fn use (KUse D R) var (KLookup R) up (KShift R) s (KAscend R) p (KForm R) l (KIntro R)
+          ap (KElim R) z (KLocal R) conv (KConv R E) refl (KRefl E) sym (KSym E) trans (KTrans E)
+          level (KLevelEq E) pc (KCong KPi E) lc (KCong KLam E) ac (KApplyCong E) beta (KBeta R E)
+          zeta (KZeta E) eta (KEta R E) irr (KIrrel R E)
+          goal Prop done (-> (KUse D R) (KLookup R)
+            (KShift R) (KAscend R) (MePi R E) (MeLam R E) (MeApp R E E) (KLocal R)
+            (KRefl E) (MeBeta R E) (MeLet E) (MeNeutral E)
+            (KRefl E) (KSym E) (KLevelEq E) (KCong KPi E) (KCong KLam E) (KApplyCong E)
+            (MeThroughHead E E) (MeProofs R E E) (MeEta R E E) goal)
+        (done use var up s
+          (fn g KG a KT b KT u KT v KT i UvCut j UvCut
+              au (R g a u) ui (E g u (KSort i)) bv (R (KBind g a) b v)
+              vj (E (KBind g a) v (KSort j)) fi (UvFinite i) fj (UvFinite j)
+            (p g a b i j fi fj (conv g a u (KSort i) au ui)
+              (conv (KBind g a) b v (KSort j) bv vj)))
+          (fn g KG a KT u KT t KT b KT i UvCut au (R g a u) ui (E g u (KSort i))
+              tb (R (KBind g a) t b)
+            (l g a t b i (conv g a u (KSort i) au ui) tb))
+          (fn g KG f KT x KT ft KT a KT b KT arg KT
+              hf (R g f ft) hpi (E g ft (KPi a b)) hx (R g x arg) ha (E g arg a)
+            (ap g a b f x (conv g f ft (KPi a b) hf hpi) (conv g x arg a hx ha)))
+          z refl
+          (fn g KG f KT a KT t KT x KT v KT
+              fe (E g f (KLam a t)) xa (R g x a) hv (E g (KSub t x) v)
+            (trans g (KApp f x) (KApp (KLam a t) x) v
+              (ac g f (KLam a t) x x fe (refl g x))
+              (trans g (KApp (KLam a t) x) (KSub t x) v (beta g a t x xa) hv)))
+          (fn g KG x KT t KT u KT hv (E g (KSub t x) u)
+            (trans g (KLet x t) (KSub t x) u (zeta g x t) hv))
+          (fn g KG f KT h KT x KT hf (E g f h) (ac g f h x x hf (refl g x)))
+          refl sym level pc lc ac
+          (fn g KG x KT y KT u KT v KT a (E g x u) b (E g y v) c (E g u v)
+            (trans g x u y a (trans g u v y c (sym g y v b))))
+          (fn g KG x KT y KT a KT b KT u KT
+              hx (R g x a) ha (R g a u) su (E g u (KSort UvZero)) hy (R g y b) eq (E g a b)
+            (irr g a x y (conv g a u (KSort UvZero) ha su) hx (conv g y b a hy (sym g a b eq))))
+          (fn g KG f KT u KT a KT b KT t KT
+              hf (R g f u) hpi (E g u (KPi a b)) body (E (KBind g a) t (KApp (KUp f) KTop))
+            (trans g (KLam a t) (KLam a (KApp (KUp f) KTop)) f
+              (lc g a a t (KApp (KUp f) KTop) (refl g a) body)
+              (eta g f a b (conv g f u (KPi a b) hf hpi)))))))))
+(thm MeInference (Pi D KSig g KG x KT a KT (-> (MeInfer D g x a) (KHas D g x a)))
+  (fn D KSig g KG x KT a KT d (MeInfer D g x a) R KRel E KRel r (KRules D R E)
+    (d R E E (MeRefinement D R E r))))
+(thm MeReduction (Pi D KSig g KG x KT y KT (-> (MeHead D g x y) (KEqual D g x y)))
+  (fn D KSig g KG x KT y KT d (MeHead D g x y) R KRel E KRel r (KRules D R E)
+    (d R E E (MeRefinement D R E r))))
+(thm MeComparison (Pi D KSig g KG x KT y KT (-> (MeEqual D g x y) (KEqual D g x y)))
+  (fn D KSig g KG x KT y KT d (MeEqual D g x y) R KRel E KRel r (KRules D R E)
+    (d R E E (MeRefinement D R E r))))
+
+; Combine the trace induction with reflected code, discharging the
+; typing and conversion premises of MsRefines by the call trees.
+(def MeCalls (-> KSig KG MsDecode MsInfer MsEqual MsWord MsWord MsState Prop)
+  (fn D KSig g KG read MsDecode infer MsInfer equal MsEqual x MsWord a MsWord s MsState
+    (And
+      (Pi v MsWord u MsState (-> (infer x s v u)
+        (And (MeInfer D g (read s x) (read u v)) (MsUnchanged read a s u))))
+      (Pi y MsWord z MsWord u MsState b Prop t MsState
+        (-> (equal y z u b t) b (MeEqual D g (read u y) (read u z)))))))
+(def MeAccept (-> MsProgram KSig KG KT KT Prop)
+  (fn program MsProgram D KSig g KG x KT a KT
+    (Pi goal Prop (-> (Pi read MsDecode infer MsInfer equal MsEqual
+          y MsWord z MsWord s MsState t MsState
+        (-> (MeCalls D g read infer equal y z s) (program infer equal y z s t)
+            (Pi p (-> KT KT Prop) (-> (p (read s y) (read s z)) (p x a))) goal)) goal))))
+(thm MeAccepted
+  (Pi program MsProgram (-> (MsRefines program)
+    (Pi D KSig g KG x KT a KT (-> (MeAccept program D g x a) (KHas D g x a)))))
+  (fn program MsProgram refines (MsRefines program) D KSig g KG x KT a KT run (MeAccept program D g x a)
+    (run (KHas D g x a) (fn read MsDecode infer MsInfer equal MsEqual
+        y MsWord z MsWord s MsState t MsState steps (MeCalls D g read infer equal y z s)
+        result (program infer equal y z s t)
+        link (Pi p (-> KT KT Prop) (-> (p (read s y) (read s z)) (p x a)))
+      (steps (KHas D g x a)
+        (fn first (Pi v MsWord u MsState (-> (infer y s v u)
+                (And (MeInfer D g (read s y) (read u v)) (MsUnchanged read z s u))))
+            second (Pi left MsWord right MsWord u MsState b Prop w MsState
+                (-> (equal left right u b w) b (MeEqual D g (read u left) (read u right))))
+          (link (KHas D g)
+            (refines D g read infer equal y z s t
+              (fn v MsWord u MsState seq (infer y s v u)
+                (let P (KHas D g (read s y) (read u v)) (let Q (MsUnchanged read z s u)
+                  (first v u seq (And P Q)
+                    (fn d (MeInfer D g (read s y) (read u v)) h Q
+                      (pair P Q (MeInference D g (read s y) (read u v) d) h))))))
+              (fn m MsWord n MsWord u MsState b Prop w MsState seq (equal m n u b w) valid b
+                (MeComparison D g (read u m) (read u n) (second m n u b w seq valid)))
+              result))))))))
+(thm MeSmall (Pi D KSig g KG x KT a KT (-> (MeAccept MsSmall D g x a) (KHas D g x a)))
+  (MeAccepted MsSmall MsSmallRefines))
+(thm MeArchive (Pi D KSig g KG x KT a KT (-> (MeAccept MsArchive D g x a) (KHas D g x a)))
+  (MeAccepted MsArchive MsArchiveRefines))
+(thm MeNoFalse
+  (-> VTheory (Pi h KH (-> (KHierarchy h) (Pi x KT
+    (And (Not (MeAccept MsSmall KVoid KNil x KAbsurd))
+         (Not (MeAccept MsArchive KVoid KNil x KAbsurd)))))))
+  (fn t VTheory h KH rank (KHierarchy h) x KT
+    (let never (KCoreConsistent t h rank x)
+      (pair (Not (MeAccept MsSmall KVoid KNil x KAbsurd)) (Not (MeAccept MsArchive KVoid KNil x KAbsurd))
+        (fn run (MeAccept MsSmall KVoid KNil x KAbsurd) (never (MeSmall KVoid KNil x KAbsurd run)))
+        (fn run (MeAccept MsArchive KVoid KNil x KAbsurd) (never (MeArchive KVoid KNil x KAbsurd run)))))))

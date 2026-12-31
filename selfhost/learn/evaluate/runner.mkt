@@ -1,0 +1,129 @@
+// The linker supplies saved_width, saved_outputs and saved_call. Read
+// only validated rows. Each full group fits in a u64.
+fn coordinate(first: u8, last: bool) -> Option<BigInt> uses io,alloc {
+    let negative = first == 45;
+    let mut c = first;
+    if negative { c = read_byte()?; }
+    let mut groups: Vec<BigInt> = vec_new();
+    let mut block = 0u64;
+    let mut scale = 1u64;
+    let mut count = 0usize;
+    while c >= 48 && c <= 57 {
+        if count == 65536 { return None; }
+        block = block*10 + ((c-48) as u64);
+        scale *= 10;
+        if scale == 1000000000000000000u64 {
+            if !vec_try_reserve(&mut groups,1) { return None; }
+            vec_push(&mut groups,block as BigInt);
+            scale = 1;
+            block = 0;
+        }
+        count += 1;
+        c = read_byte()?;
+    }
+    if count == 0 || (last && c != 10) || (!last && c != 32) { return None; }
+    // Pair adjacent groups from the right, keeping an unmatched leading
+    // group for the next round. This avoids retaining a fresh copy of
+    // every growing prefix in the runtime's integer arena.
+    let mut width = groups.len();
+    let mut radix = 1000000000000000000BigInt;
+    while width > 1 {
+        let odd = width % 2;
+        for i in 0usize..(width/2) {
+            let left = odd + 2*i;
+            let pair = groups[left]*radix + groups[left+1];
+            groups[odd+i] = pair;
+        }
+        width = odd + width/2;
+        if width > 1 { radix = radix*radix; }
+    }
+    let mut value = block as BigInt;
+    if width != 0 { value = groups[0] * (scale as BigInt) + value; }
+    if negative { return Some(-value); }
+    Some(value)
+}
+
+// Convert the high half first. Splitting the magnitude in half at
+// each level avoids repeated full-width BigInt division and shifting
+// the entire original for each word. Zero words still advance the radix.
+fn append_words(value: BigInt, width: u32, groups: &mut Vec<u64>) -> Option<()> uses alloc
+    decreases width
+{
+    if width > 32 {
+        let half = width / 2;
+        let high = value >> half;
+        append_words(high,half,&mut groups)?;
+        append_words(value - (high << half),half,&mut groups)?;
+        return Some(());
+    }
+    // A group is below 10^9 and the incoming carry is below 2^32.
+    // Multiplication by 2^32 and addition therefore fit in u64.
+    let mut carry = value as u64;
+    for i in 0usize..groups.len() {
+        let part = (groups[i] << 32) + carry;
+        groups[i] = part % 1000000000;
+        carry = part / 1000000000;
+    }
+    while carry != 0 {
+        if !vec_try_reserve(&mut groups,1) { return None; }
+        vec_push(&mut groups,carry % 1000000000);
+        carry /= 1000000000;
+    }
+    Some(())
+}
+
+fn decimal(value: BigInt) -> Option<()> uses alloc,io {
+    let mut n = value;
+    if n < 0 { print_bytes(b"-"); n = -n; }
+    if n <= (u64::MAX as BigInt) { print_uint(n as u64); return Some(()); }
+    let mut width = 128u32;
+    while (n >> width) != 0 {
+        if width > u32::MAX / 2 { return None; }
+        width *= 2;
+    }
+    let mut groups: Vec<u64> = vec_new();
+    append_words(n,width,&mut groups)?;
+    let top = groups.len()-1;
+    print_uint(groups[top]);
+    let mut block = [0u8;9];
+    for i in 0usize..top {
+        let mut digits = groups[top-1-i];
+        for j in 0usize..9 {
+            block[8-j] = 48 + ((digits%10) as u8);
+            digits /= 10;
+        }
+        print_bytes(&block);
+    }
+    Some(())
+}
+
+fn run_saved() -> Option<()> uses io,alloc {
+    let mut x: Vec<BigInt> = vec_new();
+    let mut y: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut x,saved_width) || !vec_try_reserve(&mut y,saved_outputs) { return None; }
+    for i in 0usize..saved_width { vec_push(&mut x,0BigInt); }
+    for i in 0usize..saved_outputs { vec_push(&mut y,0BigInt); }
+    let mut rows = 0usize;
+    while true {
+        let mut byte = match read_byte() { Some(c) => c, None => { break; }, };
+        if rows == 65536 { return None; }
+        for i in 0usize..saved_width {
+            if i > 0 { byte = read_byte()?; }
+            let axis = coordinate(byte,i+1 == saved_width)?;
+            x[i] = axis;
+        }
+        saved_call(&x,&mut y);
+        for i in 0usize..y.len() {
+            if i > 0 { print_bytes(b" "); }
+            decimal(y[i])?;
+        }
+        println();
+        rows += 1;
+    }
+    if rows == 0 { return None; }
+    Some(())
+}
+
+fn main() -> u8 uses io,alloc {
+    match run_saved() { Some(_) => 0, None => 1, }
+}

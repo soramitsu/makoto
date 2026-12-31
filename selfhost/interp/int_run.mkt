@@ -1,0 +1,520 @@
+// Runs of whole functions: argument binding, #[test] functions, examples
+// (kotowari/02-specification.md section 10.2, 05-toolchain.md section 8),
+// constants and the limits of a run. A caller resets the state, prepares a
+// frame, runs it and reads the outcome from int_state::Exec.
+use image::Image;
+use image::list;
+use image::get;
+use image::len;
+use image::item;
+use image::tag;
+use image::payload;
+use core_ids::PROGRAM_CONSTS;
+use core_ids::PROGRAM_EXAMPLES;
+use core_ids::PROGRAM_FNS;
+use core_ids::CONSTDEF_NAME;
+use core_ids::CONSTDEF_SPAN;
+use core_ids::CONSTDEF_TY;
+use core_ids::CONSTDEF_VALUE;
+use core_ids::INTTY_U8;
+use core_ids::TY_UNIT;
+use core_ids::TY_BOOL;
+use core_ids::TY_INT;
+use core_ids::TY_ARRAY;
+use core_ids::TY_SLICE;
+use core_ids::TY_OPTION;
+use core_ids::TY_STRUCT;
+use core_ids::TY_ENUM;
+use core_ids::TY_BOX;
+use core_ids::TY_VEC;
+use core_ids::TY_SHARED;
+use core_ids::TY_MUTEX;
+use core_ids::TY_ATOMIC;
+use core_ids::TY_TASK;
+use core_ids::TY_BIGINT;
+use core_ids::TY_BIGUINT;
+use core_ids::LOCALDECL_TY;
+use core_ids::EXAMPLE_ARGS;
+use core_ids::EXAMPLE_CALLEE;
+use core_ids::EXAMPLE_OUTCOME;
+use core_ids::EXAMPLE_POSITIVE;
+use core_ids::EXAMPLE_SPAN;
+use core_ids::EXAMPLEARG_AFTER;
+use core_ids::EXAMPLEARG_BEFORE;
+use core_ids::CLAUSE_PROP;
+use core_ids::CLAUSE_SPAN;
+use core_ids::FUNC_ENSURES;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_REQUIRES;
+use core_ids::FUNC_RET;
+use core_ids::PARAM_MODE;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_GHOST;
+use core_ids::STMT_SITE;
+use core_types::put;
+use core_types::put_name;
+use core_types::put_word;
+use core_types::ty_child;
+use core_types::ty_ordinal;
+use core_types::display;
+use int_heap::V;
+use int_heap::Heap;
+use int_state::Exec;
+use int_state::NOTHING;
+use int_state::RUNNING;
+
+// ---- Arguments ------------------------------------------------------------------------
+
+fn push(todo: &mut Vec<u64>, n: &mut usize, v: V, ty: u64) uses alloc {
+    int_heap::grow(&mut todo,n+3);
+    todo[n] = v.t;
+    todo[n+1] = v.d;
+    todo[n+2] = ty;
+    n = n+3;
+}
+
+// Whether a value has the shape of a type. Refinements are not decided.
+pub fn fits(h: &Heap, p: &Image, value: V, ty: u64) -> bool uses alloc {
+    let mut todo: Vec<u64> = vec_new();
+    let mut n = 0usize;
+    push(&mut todo,&mut n,value,ty);
+    while n > 0 {
+        n -= 3;
+        let v = V { t: todo[n], d: todo[n+1] };
+        let t = int_types::strip(&p,todo[n+2]);
+        let g = tag(&p,t);
+        let a = payload(&p,t);
+        let k = v.t & 31;
+        let size = if int_heap::is_block(v) && !int_heap::is_int(v) { int_heap::len(&h,v.d) } else { 0usize };
+        if g == TY_UNIT { if k != int_heap::UNIT { return false; } }
+        else if g == TY_BOOL { if k != int_heap::BOOL { return false; } }
+        else if g == TY_BIGINT || g == TY_BIGUINT || g == TY_INT {
+            if !int_heap::is_int(v) { return false; }
+            let have = int_heap::int_type(v);
+            if g == TY_BIGINT && have != int_heap::BIGINT { return false; }
+            if g == TY_BIGUINT && (have != int_heap::BIGUINT || int_heap::is_negative(v)) { return false; }
+            if g == TY_INT && (have != a || !int_heap::contains(&h,a,v)) { return false; }
+        }
+        else if g == TY_ENUM {
+            if k != int_heap::ENUM && k != int_heap::VARIANT || v.t >> 32 != a { return false; }
+            let variant = int_eval::tag_of(&h,v);
+            if variant >= int_types::variant_count(&p,a) as u64 { return false; }
+            let types = int_types::variant_types(&p,a,variant);
+            if len(&p,types) != size || k == int_heap::VARIANT && size == 0 { return false; }
+            for i in 0usize..size { push(&mut todo,&mut n,int_heap::at(&h,v.d,i),item(&p,types,i)); }
+        }
+        else if g == TY_STRUCT {
+            let fields = int_types::struct_fields(&p,a);
+            if k != int_heap::STRUCT || v.t >> 32 != a || len(&p,fields) != size { return false; }
+            for i in 0usize..size { push(&mut todo,&mut n,int_heap::at(&h,v.d,i),int_types::field_type(&p,fields,i)); }
+        }
+        else if g == TY_ARRAY || g == TY_SLICE || g == TY_VEC {
+            if k != (if g == TY_VEC { int_heap::VECTOR } else { int_heap::ARRAY }) { return false; }
+            if g == TY_ARRAY && size as u64 != ty_ordinal(&p,t) { return false; }
+            if g == TY_VEC && size as u64 > h.cells[(v.d as usize)+int_heap::EXTRA] { return false; }
+            let one = ty_child(&p,t);
+            for i in 0usize..size { push(&mut todo,&mut n,int_heap::at(&h,v.d,i),one); }
+        }
+        else if g == TY_OPTION {
+            if k == int_heap::SOME { push(&mut todo,&mut n,int_heap::at(&h,v.d,0),a); }
+            else if k != int_heap::NONE { return false; }
+        }
+        else if g == TY_BOX || g == TY_SHARED {
+            if k != (if g == TY_BOX { int_heap::BOXED } else { int_heap::SHARED }) { return false; }
+            push(&mut todo,&mut n,int_heap::at(&h,v.d,0),a);
+        }
+        else if g == TY_MUTEX { if k != int_heap::MUTEX { return false; } }
+        else if g == TY_ATOMIC { if k != int_heap::ATOMIC { return false; } }
+        else if g == TY_TASK { if k != int_heap::TASK { return false; } }
+        else { return false; }
+    }
+    true
+}
+
+fn complain(message: &mut Vec<u8>, before: &[u8], p: &Image, func: u64, after: &[u8]) uses alloc {
+    put(&mut message,b"bad arguments: ");
+    put(&mut message,&before);
+    int_state::item_name(&p,func,&mut message);
+    put(&mut message,&after);
+}
+
+// A frame for a direct call of a function, or 0 with a message. `args` has
+// two cells per executable parameter and `ghosts` two per ghost parameter.
+// The caller keeps its references.
+pub fn prepare(x: &mut Exec, p: &Image, fid: u64, args: &[u64], ghosts: &[u64], message: &mut Vec<u8>) -> u64 uses alloc {
+    let fns = get(&p,p.root,PROGRAM_FNS);
+    if fid >= len(&p,fns) as u64 {
+        put(&mut message,b"no function #");
+        int_heap::put_word(&mut message,fid);
+        return 0;
+    }
+    let func = item(&p,fns,fid as usize);
+    if get(&p,func,FUNC_INTRINSIC) != 0 { complain(&mut message,b"",&p,func,b" is an intrinsic"); return 0; }
+    let params = get(&p,func,FUNC_PARAMS);
+    let n = len(&p,params);
+    let mut ghost = 0usize;
+    for k in 0usize..n { if get(&p,item(&p,params,k),PARAM_MODE) == PARAMMODE_GHOST { ghost += 1; } }
+    if args.len() != 2*(n-ghost) || ghosts.len() != 2*ghost {
+        complain(&mut message,b"",&p,func,b" takes ");
+        int_heap::put_word(&mut message,(n-ghost) as u64);
+        put(&mut message,b" executable and ");
+        int_heap::put_word(&mut message,ghost as u64);
+        put(&mut message,b" ghost arguments, given ");
+        int_heap::put_word(&mut message,(args.len()/2) as u64);
+        put(&mut message,b" and ");
+        int_heap::put_word(&mut message,(ghosts.len()/2) as u64);
+        return 0;
+    }
+    let frame = int_state::new_frame(&mut x,&p,fid);
+    let locals = get(&p,func,FUNC_LOCALS);
+    let mut a = 0usize;
+    let mut g = 0usize;
+    for k in 0usize..n {
+        let mode = get(&p,item(&p,params,k),PARAM_MODE);
+        let mut v = NOTHING;
+        if mode == PARAMMODE_GHOST {
+            v = V { t: ghosts[g] | int_heap::GHOST, d: ghosts[g+1] };
+            g += 2;
+        } else {
+            v = V { t: args[a], d: args[a+1] };
+            a += 2;
+            if !fits(&x.h,&p,v,get(&p,item(&p,locals,k),LOCALDECL_TY)) {
+                put(&mut message,b"bad arguments: argument ");
+                int_heap::put_word(&mut message,k as u64);
+                put(&mut message,b" of ");
+                int_state::item_name(&p,func,&mut message);
+                put(&mut message,b" does not fit its type");
+                int_heap::release(&mut x.h,V { t: int_heap::ARRAY, d: frame });
+                return 0;
+            }
+            if mode == PARAMMODE_REF && v.t & 31 == int_heap::STRUCT { v = V { t: v.t | int_state::LENT, d: v.d }; }
+        }
+        int_heap::retain(&mut x.h,v);
+        int_state::put_slot(&mut x,frame,k,v);
+    }
+    frame
+}
+
+// Run a prepared frame. Returns whether the function returned. Its result is
+// `returned` and the frame keeps the final values of &mut parameters.
+pub fn call(x: &mut Exec, p: &Image, frame: u64, check_requires: bool) -> bool uses alloc, io {
+    if x.check && check_requires { int_exec::check_entry(&mut x,&p,frame); }
+    int_exec::run(&mut x,&p,frame)
+}
+
+// The final value of a &mut parameter after a return, still owned by the
+// frame.
+pub fn referent(x: &Exec, p: &Image, k: usize) -> V {
+    let params = get(&p,x.func,FUNC_PARAMS);
+    if get(&p,item(&p,params,k),PARAM_MODE) != PARAMMODE_REFMUT { return NOTHING; }
+    int_state::slot_value(&x,k as u64)
+}
+
+// Whether every contract check of the run held or could not be decided.
+pub fn contracts_ok(x: &Exec) -> bool { x.failed == 0 && x.ill_defined == 0 }
+
+// Whether a run of a test passed.
+pub fn passed(x: &Exec) -> bool { x.stop == RUNNING && contracts_ok(&x) && x.conformance.len() == 0 }
+
+// ---- Constants ------------------------------------------------------------------------------
+
+// What the check of the constants found. Three words for each inconsistent
+// constant: its name, a span and the end of its message in `text`, where the
+// messages follow one another. The same for each undecided one.
+pub struct Constants {
+    pub bad: Vec<u64>,
+    pub undecided: Vec<u64>,
+    pub text: Vec<u8>,
+    pub predicates: u64,
+}
+
+fn note(list: &mut Vec<u64>, a: u64, b: u64, c: u64) uses alloc {
+    let ok = vec_try_reserve(&mut list,3);
+    assert ok;
+    vec_push(&mut list,a);
+    vec_push(&mut list,b);
+    vec_push(&mut list,c);
+}
+
+// Evaluate every constant and check it against its type. The front end has
+// rejected every violation, so a failure is an inconsistency of the
+// toolchain and not an obligation of the program.
+pub fn check_constants(x: &mut Exec, p: &Image) -> Constants uses alloc {
+    let mut r = Constants { bad: vec_new(), undecided: vec_new(), text: vec_new(), predicates: 0 };
+    let list = get(&p,p.root,PROGRAM_CONSTS);
+    for i in 0usize..len(&p,list) {
+        let c = item(&p,list,i);
+        let name = get(&p,c,CONSTDEF_NAME);
+        int_eval::fresh(&mut x.e,false);
+        x.e.coercions = 0;
+        int_eval::state(&mut x.e,0,0,int_eval::NO_STATE,0);
+        let v = int_eval::evaluate(&mut x.e,&mut x.h,&p,get(&p,c,CONSTDEF_VALUE));
+        let mut good = v;
+        if !int_eval::is_failure(v) {
+            good = int_eval::well_formed(&mut x.e,&mut x.h,&p,v,get(&p,c,CONSTDEF_TY));
+            int_heap::release(&mut x.h,v);
+        }
+        r.predicates += x.e.coercions;
+        if int_eval::is_unknown(good) {
+            int_heap::put_text(&x.h,good.d,&mut r.text);
+            let end = r.text.len() as u64;
+            note(&mut r.undecided,name,0,end);
+        }
+        else if int_eval::is_failure(good) {
+            put(&mut r.text,b"front end admitted a constant that violates its type: ");
+            int_heap::put_text(&x.h,good.d,&mut r.text);
+            let end = r.text.len() as u64;
+            note(&mut r.bad,name,x.h.cells[(good.d as usize)+int_heap::EXTRA],end);
+        }
+        else if good.d == 0 {
+            put(&mut r.text,b"front end admitted a constant that violates its type: the value is not well-formed at its declared type `");
+            display(&p,get(&p,c,CONSTDEF_TY),&mut r.text);
+            put(&mut r.text,b"`");
+            let end = r.text.len() as u64;
+            note(&mut r.bad,name,get(&p,c,CONSTDEF_SPAN),end);
+        }
+        int_heap::release(&mut x.h,good);
+    }
+    r
+}
+
+// ---- Examples ---------------------------------------------------------------------------------
+
+pub struct Example {
+    // For each obligation its span, verdict and the end of its reason in
+    // `text`, where the reasons follow one another.
+    pub checks: Vec<u64>,
+    pub text: Vec<u8>,
+    // Whether the arguments are executable, so that the function ran.
+    pub ran: bool,
+    // Whether the run gave the stated outcome. Asked of positive examples.
+    pub compared: bool,
+    pub matches: bool,
+    // The first difference: 1 for the result, k+2 for parameter k, 0 for
+    // none. `observed` is NOTHING when the run left no referent.
+    pub differs: u64,
+    pub stated: V,
+    pub observed: V,
+    values: u64,
+}
+
+fn verdict(x: &mut Exec, r: &mut Example, span: u64, v: V, expect: bool) uses alloc {
+    let mut kind = int_state::HOLDS;
+    if int_eval::is_failure(v) {
+        kind = if int_eval::is_unknown(v) { int_state::UNDECIDED } else { int_state::ILL_DEFINED };
+        int_heap::put_text(&x.h,v.d,&mut r.text);
+        int_heap::release(&mut x.h,v);
+    }
+    else if (v.d == 1) != expect { kind = int_state::FAILS; }
+    let end = r.text.len() as u64;
+    note(&mut r.checks,span,kind,end);
+}
+
+// Combine two results: false wins, then a domain violation, then the first
+// unknown. Takes both.
+fn both(x: &mut Exec, a: V, b: V) -> V uses alloc {
+    let no = int_heap::boolean(false);
+    if a.t == no.t && a.d == 0 { int_heap::release(&mut x.h,b); return a; }
+    if b.t == no.t && b.d == 0 { int_heap::release(&mut x.h,a); return b; }
+    if int_eval::is_failure(a) && !int_eval::is_unknown(a) { int_heap::release(&mut x.h,b); return a; }
+    if int_eval::is_failure(b) && !int_eval::is_unknown(b) { int_heap::release(&mut x.h,a); return b; }
+    if int_eval::is_failure(a) { int_heap::release(&mut x.h,b); return a; }
+    b
+}
+
+fn shaped(x: &mut Exec, p: &Image, all: V, v: V, ty: u64) -> V uses alloc {
+    let r = int_eval::well_formed(&mut x.e,&mut x.h,&p,v,ty);
+    both(&mut x,all,r)
+}
+
+fn is_sequence(v: V) -> bool { v.t & 31 == int_heap::ARRAY || v.t & 31 == int_heap::VECTOR }
+
+// Check the obligations of an example, then run it. The state must have been
+// reset. `x` holds the outcome of the run.
+pub fn run_example(x: &mut Exec, p: &Image, index: usize) -> Example uses alloc, io {
+    let mut r = Example { checks: vec_new(), text: vec_new(), ran: false, compared: false, matches: false, differs: 0,
+        stated: NOTHING, observed: NOTHING, values: 0 };
+    let ex = item(&p,get(&p,p.root,PROGRAM_EXAMPLES),index);
+    let span = get(&p,ex,EXAMPLE_SPAN);
+    let func = item(&p,get(&p,p.root,PROGRAM_FNS),get(&p,ex,EXAMPLE_CALLEE) as usize);
+    let positive = get(&p,ex,EXAMPLE_POSITIVE) == 1;
+    let args = get(&p,ex,EXAMPLE_ARGS);
+    let n = len(&p,args);
+    let locals = get(&p,func,FUNC_LOCALS);
+    let needed = get(&p,func,FUNC_REQUIRES);
+    // The stated values: entry values, final values and the outcome.
+    let store = int_heap::block(&mut x.h,2*(3*n+1),(3*n+1) as u64);
+    for i in 0usize..3*n+1 { int_heap::set(&mut x.h,store,i,NOTHING); }
+    r.values = store;
+    int_eval::state(&mut x.e,0,0,int_eval::NO_STATE,0);
+    let mut bad = NOTHING;
+    for i in 0usize..n {
+        let a = item(&p,args,i);
+        int_eval::fresh(&mut x.e,false);
+        let before = int_eval::evaluate(&mut x.e,&mut x.h,&p,get(&p,a,EXAMPLEARG_BEFORE));
+        int_heap::set(&mut x.h,store,i,before);
+        if bad.t == 0 && int_eval::is_failure(before) { bad = before; }
+        let mut after = NOTHING;
+        if get(&p,a,EXAMPLEARG_AFTER) != 0 {
+            after = int_eval::evaluate(&mut x.e,&mut x.h,&p,get(&p,a,EXAMPLEARG_AFTER)-1);
+            if bad.t == 0 && int_eval::is_failure(after) { bad = after; }
+            int_heap::set(&mut x.h,store,2*n+i,after);
+        } else { after = before; }
+        int_heap::retain(&mut x.h,after);
+        int_heap::set(&mut x.h,store,n+i,after);
+    }
+    let mut outcome = NOTHING;
+    if get(&p,ex,EXAMPLE_OUTCOME) != 0 {
+        int_eval::fresh(&mut x.e,false);
+        outcome = int_eval::evaluate(&mut x.e,&mut x.h,&p,get(&p,ex,EXAMPLE_OUTCOME)-1);
+        int_heap::set(&mut x.h,store,3*n,outcome);
+        if bad.t == 0 && int_eval::is_failure(outcome) { bad = outcome; }
+    }
+    if bad.t != 0 {
+        // Without the stated values no obligation can be decided.
+        for i in 0usize..2+len(&p,needed) { int_heap::retain(&mut x.h,bad); verdict(&mut x,&mut r,span,bad,true); }
+        return r;
+    }
+    // The entry tuple and the outcome are well formed, and a slice keeps its
+    // length.
+    int_eval::fresh(&mut x.e,false);
+    let mut all = int_heap::boolean(true);
+    for i in 0usize..n {
+        let ty = get(&p,item(&p,locals,i),LOCALDECL_TY);
+        let before = int_heap::at(&x.h,store,i);
+        all = shaped(&mut x,&p,all,before,ty);
+        if get(&p,item(&p,args,i),EXAMPLEARG_AFTER) == 0 { continue; }
+        let after = int_heap::at(&x.h,store,n+i);
+        all = shaped(&mut x,&p,all,after,ty);
+        if is_sequence(before) && is_sequence(after) && tag(&p,int_types::strip(&p,ty)) != TY_VEC {
+            let same = int_heap::len(&x.h,before.d) == int_heap::len(&x.h,after.d);
+            all = both(&mut x,all,int_heap::boolean(same));
+        }
+    }
+    if outcome.t != 0 { all = shaped(&mut x,&p,all,outcome,get(&p,func,FUNC_RET)); }
+    verdict(&mut x,&mut r,span,all,true);
+    // The requires clauses at the entry tuple.
+    let at = (store as usize)+int_heap::HEAD;
+    int_eval::state(&mut x.e,at,n,at as u64,n);
+    for i in 0usize..len(&p,needed) {
+        let c = item(&p,needed,i);
+        int_eval::fresh(&mut x.e,false);
+        let v = int_eval::truth(&mut x.e,&mut x.h,&p,get(&p,c,CLAUSE_PROP));
+        verdict(&mut x,&mut r,get(&p,c,CLAUSE_SPAN),v,true);
+    }
+    // The conjunction of the ensures clauses at the stated outcome.
+    int_eval::state(&mut x.e,at+2*n,n,at as u64,n);
+    x.e.answer = if outcome.t != 0 { outcome } else { int_heap::plain(int_heap::UNIT) };
+    int_eval::fresh(&mut x.e,false);
+    let v = int_eval::conjunction(&mut x.e,&mut x.h,&p,get(&p,func,FUNC_ENSURES));
+    x.e.answer = NOTHING;
+    verdict(&mut x,&mut r,span,v,positive);
+    // The run, on executable copies.
+    let frame = int_state::new_frame(&mut x,&p,get(&p,ex,EXAMPLE_CALLEE));
+    let params = get(&p,func,FUNC_PARAMS);
+    r.ran = true;
+    for i in 0usize..n {
+        let before = int_heap::at(&x.h,store,i);
+        let mut e = V { t: before.t | int_heap::GHOST, d: before.d };
+        if get(&p,item(&p,params,i),PARAM_MODE) == PARAMMODE_GHOST { int_heap::retain(&mut x.h,e); }
+        else {
+            e = int_state::to_exec(&mut x.h,&p,before,get(&p,item(&p,locals,i),LOCALDECL_TY),4096);
+            if e.t == 0 { r.ran = false; }
+        }
+        int_state::put_slot(&mut x,frame,i,e);
+    }
+    if !r.ran { int_heap::release(&mut x.h,V { t: int_heap::ARRAY, d: frame }); return r; }
+    let returned = call(&mut x,&p,frame,false);
+    if !positive { return r; }
+    r.compared = true;
+    if !returned { return r; }
+    // An admitted outcome is a witness for the contract and not a claim
+    // about this run. The first difference is reported.
+    let mut at_param = 0usize;
+    let mut stated = outcome;
+    let mut observed = x.returned;
+    while at_param <= n && r.differs == 0 {
+        if stated.t != 0 {
+            if observed.t == 0 || !int_heap::same(&mut x.h,stated,observed) {
+                r.differs = (at_param+1) as u64;
+                r.stated = stated;
+                r.observed = observed;
+            }
+        }
+        if at_param < n {
+            stated = int_heap::at(&x.h,store,2*n+at_param);
+            observed = NOTHING;
+            if stated.t != 0 { observed = referent(&x,&p,at_param); }
+        }
+        at_param += 1;
+    }
+    r.matches = r.differs == 0;
+    r
+}
+
+// Whether an example passed. `x` still holds the outcome of its run.
+pub fn example_passed(x: &Exec, r: &Example) -> bool {
+    let mut k = 1usize;
+    while k < r.checks.len() { if r.checks[k] != int_state::HOLDS { return false; } k += 3; }
+    r.ran && passed(&x)
+}
+
+pub fn release_example(x: &mut Exec, r: &Example) uses alloc {
+    int_heap::release(&mut x.h,V { t: int_heap::ARRAY, d: r.values });
+}
+
+// ---- Outcomes -------------------------------------------------------------------------------------
+
+pub fn put_class(class: u64, out: &mut Vec<u8>) uses alloc {
+    put_word(b"bounds overflow div_zero shift unreachable variant",class-int_heap::BOUNDS,&mut out);
+}
+
+// The identity of the fault that stopped the run.
+pub fn put_fault(x: &Exec, p: &Image, out: &mut Vec<u8>) uses alloc {
+    int_state::item_name(&p,x.stop_function,&mut out);
+    put(&mut out,b"#s");
+    int_heap::put_word(&mut out,get(&p,x.stop_statement,STMT_SITE));
+    put(&mut out,b".");
+    put_class(x.stop_class,&mut out);
+    put(&mut out,b".1");
+}
+
+fn more_than(out: &mut Vec<u8>, n: u64, what: &[u8]) uses alloc {
+    put(&mut out,b"more than ");
+    int_heap::put_word(&mut out,n);
+    put(&mut out,&what);
+}
+
+pub fn put_limit(x: &Exec, out: &mut Vec<u8>) uses alloc {
+    put(&mut out,b"resource limit: ");
+    if x.stop == int_state::STEPS { more_than(&mut out,x.max_steps,b" execution steps"); }
+    if x.stop == int_state::CALL_DEPTH { put(&mut out,b"call depth above "); int_heap::put_word(&mut out,x.max_call_depth); }
+    if x.stop == int_state::OUTPUT { more_than(&mut out,x.max_output,b" bytes of output"); }
+    if x.stop == int_state::WORKSPACE { more_than(&mut out,x.max_workspace,b" live scratch bytes"); }
+}
+
+pub fn put_check_class(class: u64, out: &mut Vec<u8>) uses alloc {
+    put_word(b"precondition postcondition invariant_entry invariant_preserved refinement assert lemma termination example",class,&mut out);
+}
+
+// The identity of the check in a record.
+pub fn put_check(p: &Image, row: &[u64], out: &mut Vec<u8>) uses alloc {
+    put_name(&p,row[int_state::R_ITEM],&mut out);
+    if row[int_state::R_PLACE] == int_state::AT_SITE { put(&mut out,b"#s"); int_heap::put_word(&mut out,row[int_state::R_SITE]); }
+    if row[int_state::R_PLACE] == int_state::AT_DECL { put(&mut out,b"#d"); }
+    if row[int_state::R_PLACE] == int_state::AT_ENTRY { put(&mut out,b"#entry"); }
+    put(&mut out,b".");
+    put_check_class(row[int_state::R_CLASS],&mut out);
+    put(&mut out,b".");
+    int_heap::put_word(&mut out,row[int_state::R_ORDINAL]);
+}
+
+// The exit status of a process whose entry returned: 0 for unit, the value
+// of a u8.
+pub fn exit_status(x: &Exec) -> u64 {
+    let v = x.returned;
+    if v.t == int_heap::number(INTTY_U8,0).t { v.d } else { 0 }
+}

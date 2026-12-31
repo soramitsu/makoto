@@ -1,0 +1,115 @@
+// Keep the input order even for inactive fields. Display names are for
+// the report, code paths are checked projections supplied by the linker.
+use std::bytes::append;
+
+pub fn diagnostic(n: u64) uses alloc, io {
+    let digits = std::decimal::digits(n);
+    match digits {
+        Some(text) => { eprint_bytes(&text); },
+        None => { eprint_bytes(b"?"); },
+    }
+}
+
+pub struct Layout {
+    pub output: usize,
+    pub widths: Vec<usize>,
+    pub options: Vec<usize>,
+    pub display: Vec<u8>,
+    pub names: Vec<usize>,
+    pub code: Vec<u8>,
+    pub paths: Vec<usize>,
+}
+
+pub fn layout(output: usize) -> Layout uses alloc {
+    let l = Layout { output: output, widths: vec_new(), options: vec_new(),
+        display: vec_new(), names: vec_new(), code: vec_new(), paths: vec_new() };
+    l
+}
+
+fn word(width: usize) -> bool {
+    width == 8 || width == 16 || width == 32 || width == 64
+}
+
+pub fn field(l: &mut Layout, width: usize, display: &[u8], code: &[u8]) -> bool uses alloc {
+    if l.widths.len() >= 131072 || (width != 1 && !word(width))
+        || display.len() == 0 || code.len() == 0
+        || !std::utf8::valid(&display) || !std::utf8::valid(&code) { return false; }
+    for i in 0usize..code.len() {
+        if code[i] == 0 || code[i] == 10 || code[i] == 13 { return false; }
+    }
+    let slots = if l.widths.len() == 0 { 2usize } else { 1usize };
+    if !vec_try_reserve(&mut l.widths, 1) || !vec_try_reserve(&mut l.names, slots)
+        || !vec_try_reserve(&mut l.paths, slots) || !vec_try_reserve(&mut l.display, display.len())
+        || !vec_try_reserve(&mut l.code, code.len()) { return false; }
+    if !append(&mut l.display, &display) || !append(&mut l.code, &code) { return false; }
+    if l.widths.len() == 0 {
+        vec_push(&mut l.names, 0usize);
+        vec_push(&mut l.paths, 0usize);
+    }
+    let name = l.display.len();
+    let path = l.code.len();
+    vec_push(&mut l.widths, width);
+    vec_push(&mut l.names, name);
+    vec_push(&mut l.paths, path);
+    true
+}
+
+// Optional payloads follow their Boolean tag. End is exclusive and a
+// containing option is registered only after its inner ones.
+pub fn optional(l: &mut Layout, tag: usize, end: usize) -> bool uses alloc {
+    if tag >= l.widths.len() || l.widths[tag] != 1 || end <= tag+1 || end > l.widths.len()
+        || l.options.len()/2 >= l.widths.len() || !vec_try_reserve(&mut l.options, 2) { return false; }
+    vec_push(&mut l.options, tag);
+    vec_push(&mut l.options, end);
+    true
+}
+
+// This learner stores the unpacked training matrix. Test the bound
+// before multiplying, allocating any rows or running the teacher.
+pub fn valid(l: &Layout, samples: usize) -> bool {
+    let n = l.widths.len();
+    if samples < 2 || samples > 65536 || n == 0 || n > 131072 || n > 33554432/samples
+        || !word(l.output) || l.names.len() != n+1 || l.paths.len() != n+1
+        || l.options.len()%2 != 0 { return false; }
+    // Reverse postorder visits an enclosing option before its children,
+    // from right to left. Reject partial overlaps and repeated tags.
+    let mut tags = [0usize; 32];
+    let mut ends = [0usize; 32];
+    let mut depth = 0usize;
+    for i in 0usize..(l.options.len()/2) {
+        let at = l.options.len()-2*(i+1);
+        let tag = l.options[at];
+        let end = l.options[at+1];
+        while depth > 0 && end <= tags[depth-1] { depth -= 1; }
+        if depth >= 32 || (depth > 0 && (tag <= tags[depth-1] || end > ends[depth-1])) { return false; }
+        tags[depth] = tag;
+        ends[depth] = end;
+        depth += 1;
+    }
+    true
+}
+
+#[test]
+fn validate_before_sampling() uses alloc {
+    let mut l = layout(8);
+    assert !valid(&l, 2);
+    assert !field(&mut l, 7, b"x", b"x");
+    assert !field(&mut l, 8, b"x", b"x\n");
+    assert field(&mut l, 1, b"x.present", b"flag");
+    assert field(&mut l, 1, b"x.value.present", b"inner");
+    assert field(&mut l, 64, b"x.value.value", b"value");
+    assert field(&mut l, 8, b"y", b"y");
+    assert !optional(&mut l, 2, 4) && !optional(&mut l, 0, 5);
+    assert optional(&mut l, 1, 3) && optional(&mut l, 0, 3);
+    assert !valid(&l, 1) && valid(&l, 2) && valid(&l, 65536) && !valid(&l, 65537);
+    assert optional(&mut l, 1, 4) && !valid(&l, 2);
+}
+
+#[test]
+fn raw_matrix_limit_is_inclusive() uses alloc {
+    let mut l = layout(64);
+    for i in 0usize..512 { assert field(&mut l, 64, b"x", b"x"); }
+    assert valid(&l, 65536);
+    assert field(&mut l, 1, b"y", b"y");
+    assert !valid(&l, 65536);
+}

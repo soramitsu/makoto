@@ -1,0 +1,1381 @@
+// Dependent term pass over the external declaration DAG. This pass checks
+// terms against the listed signatures. It cannot by itself authorize the
+// primitive declarations, inductive families, or reduction equations.
+mod universe;
+mod levelread;
+mod graph;
+mod indcheck;
+mod boundary;
+mod joint;
+use graph::Graph;
+use graph::Term;
+use graph::Decl;
+use universe::Levels;
+
+const SORT: usize = 1;
+const VAR: usize = 2;
+const CST: usize = 3;
+const PI: usize = 4;
+const LAM: usize = 5;
+const APP: usize = 6;
+const LET: usize = 7;
+const PROJ: usize = 8;
+const NUM: usize = 9;
+const STR: usize = 10;
+const LOCAL: usize = 11;
+const LEVELS: usize = 12;
+// Cache records, inaccessible from syntax.
+const IMPORT: usize = 13;
+const OPEN: usize = 14;
+const CLOSE: usize = 15;
+const EQUIV: usize = 16;
+const STRIDE: usize = 11;
+const SIZE: usize = 1048583;
+
+struct Work {
+    data: Vec<usize>,
+    slots: Vec<usize>,
+    next: usize,
+    serial: usize,
+    current: usize,
+    fresh: usize,
+    budget: usize,
+    site: usize,
+    want: usize,
+    got: usize,
+    naturals: usize,
+    zero: usize,
+    succ: usize,
+    strings: usize,
+    ops: [usize;8],
+    fast: [bool;6],
+    error: usize,
+}
+fn node(w: &Work, i: usize) -> Term {
+    Term { tag: w.data[i], x: w.data[i+1], y: w.data[i+2], z: w.data[i+3] }
+}
+fn kind(w: &Work, i: usize) -> usize { w.data[i] }
+fn first(w: &Work, i: usize) -> usize { w.data[i+1] }
+fn second(w: &Work, i: usize) -> usize { w.data[i+2] }
+fn tick(w: &mut Work, depth: usize) -> Option<()> {
+    if depth > 4096 || w.budget == 0 { w.error = 1; return None; }
+    w.budget -= 1;
+    Some(())
+}
+// Reuse storage between declarations. A generation number invalidates all
+// buckets at once. Interning compares full keys even for memoized queries.
+fn intern(w: &mut Work, k: usize, x: usize, y: usize, z: usize) -> Option<usize> uses alloc {
+    tick(&mut w,0)?;
+    let slot = 2*((k*7919+(x%SIZE)*577+(y%SIZE)*997+(z%SIZE)*1223)%SIZE);
+    let mut chain = 0usize;
+    if w.slots[slot] == w.serial {
+        chain = w.slots[slot+1];
+        let mut j = chain;
+        while j != 0 {
+            let t = node(&w,j);
+            if t.tag == k && t.x == x && t.y == y && t.z == z { return Some(j); }
+            j = w.data[j+8];
+        }
+    }
+    let i = w.next;
+    if i >= 60000000 { return None; }
+    if i == w.data.len() {
+        if !vec_try_reserve(&mut w.data,STRIDE) { return None; }
+        for a in 0usize..STRIDE { vec_push(&mut w.data,0); }
+    }
+    let mut loose = 0usize;
+    let mut free = 0usize;
+    if k == VAR {
+        if x > 1000000 { return None; }
+        loose = x+1;
+    } else if k == LOCAL { free = x; }
+    else if k == PI || k == LAM || k == APP || k == LET || k == PROJ {
+        loose = w.data[x+4];
+        free = w.data[x+5];
+        if k != PROJ {
+            let mut m = w.data[y+4];
+            if (k == PI || k == LAM) && m > 0 { m -= 1; }
+            if m > loose { loose = m; }
+            if w.data[y+5] > free { free = w.data[y+5]; }
+        }
+        if k == LET {
+            let m = w.data[z+4];
+            if m > 0 && m-1 > loose { loose = m-1; }
+            if w.data[z+5] > free { free = w.data[z+5]; }
+        }
+    }
+    w.data[i] = k;
+    w.data[i+1] = x;
+    w.data[i+2] = y;
+    w.data[i+3] = z;
+    w.data[i+4] = loose;
+    w.data[i+5] = free;
+    w.data[i+6] = 0;
+    w.data[i+7] = 0;
+    w.data[i+8] = chain;
+    w.data[i+9] = 0;
+    w.data[i+10] = 0;
+    w.slots[slot] = w.serial;
+    w.slots[slot+1] = i;
+    w.next = i+STRIDE;
+    Some(i)
+}
+fn fresh(w: &mut Work, ty: usize) -> Option<usize> uses alloc {
+    w.fresh += 1;
+    let id = w.fresh;
+    intern(&mut w,LOCAL,id,ty,0)
+}
+// A binder used only to compare two terms needs to be fresh for both
+// terms and its domain. The free-variable bound includes the types of
+// locals, since a local is always allocated above its own dependencies.
+// This choice lets repeated comparisons of closed subterms share work.
+fn comparison_local(w: &mut Work, x: usize, y: usize, ty: usize) -> Option<usize> uses alloc {
+    let mut largest = w.data[ty+5];
+    if w.data[x+5] > largest { largest = w.data[x+5]; }
+    if w.data[y+5] > largest { largest = w.data[y+5]; }
+    let id = largest+1;
+    if id > w.fresh { w.fresh = id; }
+    intern(&mut w,LOCAL,id,ty,0)
+}
+fn subst(w: &mut Work, t: usize, arg: usize, close: bool, n: usize, depth: usize) -> Option<usize> uses alloc {
+    tick(&mut w,depth)?;
+    let a = node(&w,t);
+    if close {
+        if w.data[t+5] < first(&w,arg) { return Some(t); }
+        if t == arg { return intern(&mut w,VAR,n,0,0); }
+    } else {
+        if w.data[t+4] <= n { return Some(t); }
+        if a.tag == VAR && a.x == n { return Some(arg); }
+    }
+    if a.tag < PI || a.tag > PROJ { return Some(t); }
+    let key = if close { CLOSE } else { OPEN };
+    let cache = intern(&mut w,key,t,arg,n)?;
+    if w.data[cache+6] != 0 { return Some(w.data[cache+6]); }
+    let x = subst(&mut w,a.x,arg,close,n,depth+1)?;
+    let mut y = a.y;
+    let mut z = a.z;
+    if a.tag != PROJ {
+        let m = if a.tag == LAM || a.tag == PI { n+1 } else { n };
+        let b = subst(&mut w,a.y,arg,close,m,depth+1)?;
+        y = b;
+    }
+    if a.tag == LET {
+        let b = subst(&mut w,a.z,arg,close,n+1,depth+1)?;
+        z = b;
+    }
+    let u = intern(&mut w,a.tag,x,y,z)?;
+    w.data[cache+6] = u;
+    Some(u)
+}
+fn open_term(w: &mut Work, body: usize, arg: usize) -> Option<usize> uses alloc {
+    if w.data[body+4] > 1 || w.data[arg+4] != 0 { return None; }
+    subst(&mut w,body,arg,false,0,0)
+}
+
+fn reference(g: &Graph, current: usize, id: usize) -> Option<usize> {
+    let to = graph::name(&g,id).decl;
+    if to == 0 { return None; }
+    let parent = graph::decl(&g,current);
+    if parent.group == 0 {
+        if to >= current { return None; }
+    } else {
+        let block = graph::block(&g,parent.group);
+        if to >= block.first {
+            let other = graph::decl(&g,to);
+            if other.group != parent.group { return None; }
+            // A family cannot use itself in its kind. Constructors can
+            // use the families and recursor signatures can use both.
+            if parent.tag == 8 || other.tag == 7 || (parent.tag == 6 && other.tag != 8) { return None; }
+        }
+    }
+    Some(to)
+}
+fn level(g: &Graph, l: &mut Levels, w: &Work, env: usize, id: usize) -> Option<usize> {
+    if id == 0 { return Some(0usize); }
+    let v = node(&w,env);
+    let owner = graph::decl(&g,v.x);
+    let mut args = [0usize;31];
+    let mut tail = v.y;
+    if owner.count > 31 { return None; }
+    for i in 0usize..owner.count {
+        if tail == 0 { return None; }
+        args[i] = first(&w,tail);
+        tail = second(&w,tail);
+    }
+    if tail != 0 { return None; }
+    universe::subst(&mut l,id,&g.params[owner.first..owner.first+owner.count],&args[0..owner.count])
+}
+fn instantiate(g: &Graph, l: &mut Levels, w: &mut Work, env: usize, id: usize, depth: usize) -> Option<usize> uses alloc {
+    tick(&mut w,depth)?;
+    let key = intern(&mut w,IMPORT,id,env,0)?;
+    if w.data[key+6] != 0 { return Some(w.data[key+6]); }
+    let t = graph::term(&g,id);
+    let mut x = t.x;
+    let mut y = 0usize;
+    let mut z = 0usize;
+    if t.tag == SORT {
+        let u = level(&g,&mut l,&w,env,t.x)?;
+        x = u;
+    } else if t.tag == CST {
+        let decl = reference(&g,w.current,t.x)?;
+        if graph::decl(&g,decl).count != t.z { return None; }
+        x = decl;
+        for k in 0usize..t.z {
+            let u = level(&g,&mut l,&w,env,g.levels[t.y+t.z-1-k])?;
+            let list = intern(&mut w,LEVELS,u,y,0)?;
+            y = list;
+        }
+    } else if t.tag >= PI && t.tag <= PROJ {
+        let a = instantiate(&g,&mut l,&mut w,env,t.x,depth+1)?;
+        x = a;
+        if t.tag == PROJ {
+            let decl = reference(&g,w.current,t.y)?;
+            y = decl;
+            z = t.z;
+        } else {
+            let b = instantiate(&g,&mut l,&mut w,env,t.y,depth+1)?;
+            y = b;
+            if t.tag == LET {
+                let c = instantiate(&g,&mut l,&mut w,env,t.z,depth+1)?;
+                z = c;
+            }
+        }
+    } else if t.tag == 17 {
+        // Source let without an annotation. Work index zero is reserved
+        // and can never be an imported term. Check the value in infer.
+        let value = instantiate(&g,&mut l,&mut w,env,t.x,depth+1)?;
+        let body = instantiate(&g,&mut l,&mut w,env,t.y,depth+1)?;
+        let v = intern(&mut w,LET,0,value,body)?;
+        w.data[key+6] = v;
+        return Some(v);
+    } else if t.tag == NUM {
+        if t.y == 0 || t.y > 18 { return None; }
+        x = 0;
+        for k in 0usize..t.y {
+            let c = g.bytes[t.x+k];
+            if c < 48 || c > 57 { return None; }
+            x = 10*x+(c as usize)-48;
+        }
+    } else if t.tag == STR { y = t.y; }
+    else if t.tag != VAR { return None; }
+    let out = intern(&mut w,t.tag,x,y,z)?;
+    w.data[key+6] = out;
+    Some(out)
+}
+
+fn root(w: &Work, term: usize) -> usize {
+    let mut t = term;
+    while kind(&w,t) == APP { t = first(&w,t); }
+    t
+}
+fn arity(w: &Work, term: usize) -> usize {
+    let mut t = term;
+    let mut n = 0usize;
+    while kind(&w,t) == APP { t = first(&w,t); n += 1; }
+    n
+}
+fn arg(w: &Work, term: usize, n: usize, index: usize) -> Option<usize> {
+    if index >= n { return None; }
+    let mut t = term;
+    for j in 0usize..n-1-index {
+        if kind(&w,t) != APP { return None; }
+        t = first(&w,t);
+    }
+    if kind(&w,t) != APP { return None; }
+    Some(second(&w,t))
+}
+fn arguments(w: &mut Work, f: usize, src: usize, n: usize, start: usize, end: usize) -> Option<usize> uses alloc {
+    if end > n || n > 2048 { return None; }
+    let mut out = f;
+    for j in start..end {
+        let v = arg(&w,src,n,j)?;
+        let app = intern(&mut w,APP,out,v,0)?;
+        out = app;
+    }
+    Some(out)
+}
+fn signature(g: &Graph, l: &mut Levels, w: &mut Work, c: usize) -> Option<usize> uses alloc {
+    let d = graph::decl(&g,first(&w,c));
+    instantiate(&g,&mut l,&mut w,c,d.ty,0)
+}
+fn unfold_num(w: &mut Work, t: usize) -> Option<usize> uses alloc {
+    if w.succ == 0 || w.zero == 0 || w.succ >= w.current || w.zero >= w.current { return None; }
+    let n = first(&w,t);
+    if n == 0 {
+        let z = w.zero;
+        return intern(&mut w,CST,z,0,0);
+    }
+    let s = w.succ;
+    let c = intern(&mut w,CST,s,0,0)?;
+    let a = intern(&mut w,NUM,n-1,0,0)?;
+    intern(&mut w,APP,c,a,0)
+}
+
+// Reduce at the major premise, with all parameters, motives and minors
+// supplied. The separate inductive pass checks the rule expressions.
+fn iota(g: &Graph, l: &mut Levels, w: &mut Work, t: usize, c: usize, d: &Decl, depth: usize) -> Option<usize> uses alloc {
+    let n = arity(&w,t);
+    let prefix = d.nparams+d.nmotives+d.nminors;
+    if n != prefix+d.nindices+1 { return Some(t); }
+    let major = second(&w,t);
+    let mut m = head(&g,&mut l,&mut w,major,depth+1)?;
+    if kind(&w,m) == NUM {
+        let x = unfold_num(&mut w,m)?;
+        m = x;
+    }
+    let base = root(&w,m);
+    let mut constructor = 0usize;
+    if kind(&w,base) == CST {
+        let a = graph::decl(&g,first(&w,base));
+        if a.tag == 6 { constructor = a.name; }
+    }
+    // K reduction is legal only when the canonical constructor
+    // applied to the parameters has the type of the actual major.
+    if constructor == 0 && d.k && d.nrules == 1 {
+        let r = graph::rule(&g,d.rules);
+        let id = graph::name(&g,r.ctor).decl;
+        let ct = graph::decl(&g,id);
+        if ct.nfields != 0 || ct.count > d.count { return None; }
+        let mut us = second(&w,c);
+        for j in 0usize..d.count-ct.count {
+            if us == 0 { return None; }
+            us = second(&w,us);
+        }
+        let symbol = intern(&mut w,CST,id,us,0)?;
+        let val = arguments(&mut w,symbol,t,n,0,d.nparams)?;
+        let ty = known_type(&g,&mut l,&mut w,major,depth+1)?;
+        let vt = infer(&g,&mut l,&mut w,val,depth+1)?;
+        let ok = equal(&g,&mut l,&mut w,ty,vt,depth+1)?;
+        if ok { constructor = r.ctor; m = val; }
+    }
+    // A neutral nonrecursive record is definitionally its constructor
+    // applied to its projections. The parameters come from its own type.
+    if constructor == 0 && d.nrules == 1 && d.nindices == 0 && !d.k {
+        let r = graph::rule(&g,d.rules);
+        let ctor = graph::name(&g,r.ctor).decl;
+        let ct = graph::decl(&g,ctor);
+        let parent = graph::name(&g,ct.parent).decl;
+        let family = graph::decl(&g,parent);
+        if family.tag == 8 && family.nctors == 1 && !family.recursive && family.nindices == 0 {
+            let type_of = known_type(&g,&mut l,&mut w,major,depth+1)?;
+            let ty = head(&g,&mut l,&mut w,type_of,depth+1)?;
+            let f = node(&w,root(&w,ty));
+            if f.tag != CST || f.x != parent || arity(&w,ty) != family.nparams { return None; }
+            let symbol = intern(&mut w,CST,ctor,f.y,0)?;
+            let mut val = arguments(&mut w,symbol,ty,family.nparams,0,family.nparams)?;
+            let restricted = is_prop(&g,&mut l,&mut w,ty,depth+1)?;
+            for j in 0usize..ct.nfields {
+                // A neutral existential proof has no data projection.
+                // Inspect the constructor domain before creating a
+                // projection. The original recursor stays stuck there.
+                if restricted {
+                    let rest = known_type(&g,&mut l,&mut w,val,depth+1)?;
+                    let tel = head(&g,&mut l,&mut w,rest,depth+1)?;
+                    if kind(&w,tel) != PI { return None; }
+                    let domain = first(&w,tel);
+                    let ok = is_prop(&g,&mut l,&mut w,domain,depth+1)?;
+                    if !ok { return Some(t); }
+                }
+                let field = intern(&mut w,PROJ,major,parent,j)?;
+                let v = intern(&mut w,APP,val,field,0)?;
+                val = v;
+            }
+            constructor = r.ctor;
+            m = val;
+        }
+    }
+    if constructor == 0 { return Some(t); }
+    for j in 0usize..d.nrules {
+        let r = graph::rule(&g,d.rules+j);
+        if r.ctor == constructor {
+            let rhs = instantiate(&g,&mut l,&mut w,c,r.rhs,0)?;
+            let with_params = arguments(&mut w,rhs,t,n,0,prefix)?;
+            let fields = arity(&w,m);
+            if fields < r.nfields { return None; }
+            return arguments(&mut w,with_params,m,fields,fields-r.nfields,fields);
+        }
+    }
+    Some(t)
+}
+fn quotient(g: &Graph, l: &mut Levels, w: &mut Work, t: usize, code: usize, depth: usize) -> Option<usize> uses alloc {
+    let n = arity(&w,t);
+    if !((code == 3 && n == 6) || (code == 4 && n == 5)) { return Some(t); }
+    let major = second(&w,t);
+    let u = head(&g,&mut l,&mut w,major,depth+1)?;
+    let c = node(&w,root(&w,u));
+    if c.tag == CST && arity(&w,u) == 3 {
+        let d = graph::decl(&g,c.x);
+        if d.tag == 2 && d.quot == 2 {
+            let f = arg(&w,t,n,3)?;
+            let v = second(&w,u);
+            return intern(&mut w,APP,f,v,0);
+        }
+    }
+    Some(t)
+}
+fn head(g: &Graph, l: &mut Levels, w: &mut Work, t: usize, depth: usize) -> Option<usize> uses alloc {
+    if depth > 4096 && w.site == 0 { w.site = t; }
+    tick(&mut w,depth)?;
+    if w.data[t+4] != 0 { return None; }
+    if w.data[t+6] != 0 { return Some(w.data[t+6]); }
+    let u = node(&w,t);
+    let mut out = t;
+    if u.tag == LET {
+        let v = open_term(&mut w,u.z,u.y)?;
+        let a = head(&g,&mut l,&mut w,v,depth+1)?;
+        out = a;
+    } else if u.tag == CST {
+        let d = graph::decl(&g,u.x);
+        if u.x == w.zero { return intern(&mut w,NUM,0,0,0); }
+        for k in 0usize..6 {
+            if u.x == w.ops[k] && w.fast[k] { return Some(t); }
+        }
+        if d.tag == 3 {
+            let v = instantiate(&g,&mut l,&mut w,t,d.value,0)?;
+            let a = head(&g,&mut l,&mut w,v,depth+1)?;
+            out = a;
+        }
+    } else if u.tag == APP {
+        let fast = evaluate(&g,&mut l,&mut w,t,depth+1)?;
+        if fast != 0 {
+            w.data[t+6] = fast;
+            return Some(fast);
+        }
+        let f = head(&g,&mut l,&mut w,u.x,depth+1)?;
+        let rebuilt = intern(&mut w,APP,f,u.y,0)?;
+        let mut next = rebuilt;
+        if kind(&w,f) == LAM {
+            let body = second(&w,f);
+            let v = open_term(&mut w,body,u.y)?;
+            next = v;
+        } else {
+            let c = root(&w,f);
+            if kind(&w,c) == CST {
+                let decl = graph::decl(&g,first(&w,c));
+                if first(&w,c) == w.succ && f == c {
+                    let v = head(&g,&mut l,&mut w,u.y,depth+1)?;
+                    if kind(&w,v) == NUM && first(&w,v) < MAX_NUM {
+                        let n = first(&w,v);
+                        let r = intern(&mut w,NUM,n+1,0,0)?;
+                        next = r;
+                    }
+                }
+                if decl.tag == 3 && arity(&w,rebuilt) == 2 {
+                    let fast = evaluate(&g,&mut l,&mut w,rebuilt,depth+1)?;
+                    if fast != 0 { next = fast; }
+                    else {
+                        let defn = instantiate(&g,&mut l,&mut w,c,decl.value,0)?;
+                        let expanded = arguments(&mut w,defn,rebuilt,2,0,2)?;
+                        next = expanded;
+                    }
+                }
+                if decl.tag == 7 {
+                    let v = iota(&g,&mut l,&mut w,rebuilt,c,&decl,depth+1)?;
+                    next = v;
+                } else if decl.tag == 2 {
+                    let v = quotient(&g,&mut l,&mut w,rebuilt,decl.quot,depth+1)?;
+                    next = v;
+                }
+            }
+        }
+        if next == rebuilt { out = rebuilt; }
+        else {
+            let v = head(&g,&mut l,&mut w,next,depth+1)?;
+            out = v;
+        }
+    } else if u.tag == PROJ {
+        let target = head(&g,&mut l,&mut w,u.x,depth+1)?;
+        let ctor = node(&w,root(&w,target));
+        if ctor.tag == CST {
+            let row = graph::decl(&g,ctor.x);
+            if row.tag == 6 && graph::name(&g,row.parent).decl == u.y {
+                let field = arg(&w,target,arity(&w,target),row.nparams+u.z)?;
+                let value = head(&g,&mut l,&mut w,field,depth+1)?;
+                out = value;
+            }
+        }
+    }
+    w.data[t+6] = out;
+    Some(out)
+}
+
+fn sort_level(g: &Graph, l: &mut Levels, w: &mut Work, t: usize, depth: usize) -> Option<usize> uses alloc {
+    let ty = infer(&g,&mut l,&mut w,t,depth+1)?;
+    let norm = head(&g,&mut l,&mut w,ty,depth+1)?;
+    if kind(&w,norm) != SORT { w.site = t; w.got = norm; return None; }
+    Some(first(&w,norm))
+}
+fn known_level(g: &Graph, l: &mut Levels, w: &mut Work, t: usize, depth: usize) -> Option<usize> uses alloc {
+    let ty = known_type(&g,&mut l,&mut w,t,depth+1)?;
+    let h = head(&g,&mut l,&mut w,ty,depth+1)?;
+    if kind(&w,h) != SORT { return None; }
+    Some(first(&w,h))
+}
+fn is_prop(g: &Graph, l: &mut Levels, w: &mut Work, ty: usize, depth: usize) -> Option<bool> uses alloc {
+    let s = known_level(&g,&mut l,&mut w,ty,depth+1)?;
+    universe::equal(&l,s,0)
+}
+
+// Within conversion both inputs are already well typed. To look up
+// their sorts, walk a typed application spine without rechecking the
+// arguments. Keep this cache separate from successful type derivations.
+fn known_type(g: &Graph, l: &mut Levels, w: &mut Work, t: usize, depth: usize) -> Option<usize> uses alloc {
+    tick(&mut w,depth)?;
+    if w.data[t+7] != 0 { return Some(w.data[t+7]); }
+    if w.data[t+10] != 0 { return Some(w.data[t+10]); }
+    let row = node(&w,t);
+    if row.tag != APP {
+        let mut answer = 0usize;
+        if row.tag == PROJ {
+            let ty = known_type(&g,&mut l,&mut w,row.x,depth+1)?;
+            let v = projection(&g,&mut l,&mut w,&row,ty,depth+1)?;
+            answer = v;
+        } else if row.tag == LET {
+            let body = open_term(&mut w,row.z,row.y)?;
+            let v = known_type(&g,&mut l,&mut w,body,depth+1)?;
+            answer = v;
+        } else if row.tag == PI || row.tag == LAM {
+            let local = fresh(&mut w,row.x)?;
+            let body = open_term(&mut w,row.y,local)?;
+            if row.tag == PI {
+                let dom = known_level(&g,&mut l,&mut w,row.x,depth+1)?;
+                let cod = known_level(&g,&mut l,&mut w,body,depth+1)?;
+                let s = universe::imax(&mut l,dom,cod)?;
+                let v = intern(&mut w,SORT,s,0,0)?;
+                answer = v;
+            } else {
+                let ret = known_type(&g,&mut l,&mut w,body,depth+1)?;
+                let closed = subst(&mut w,ret,local,true,0,0)?;
+                let v = intern(&mut w,PI,row.x,closed,0)?;
+                answer = v;
+            }
+        } else { return infer(&g,&mut l,&mut w,t,depth+1); }
+        w.data[t+10] = answer;
+        return Some(answer);
+    }
+    let ft = known_type(&g,&mut l,&mut w,row.x,depth+1)?;
+    let ty = head(&g,&mut l,&mut w,ft,depth+1)?;
+    if kind(&w,ty) != PI { return None; }
+    let body = second(&w,ty);
+    let out = open_term(&mut w,body,row.y)?;
+    w.data[t+10] = out;
+    Some(out)
+}
+fn compare_levels(l: &Levels, w: &Work, x: usize, y: usize) -> Option<bool> {
+    let mut a = x;
+    let mut b = y;
+    while a != b {
+        if a == 0 || b == 0 { return Some(false); }
+        let ok = universe::equal(&l,first(&w,a),first(&w,b))?;
+        if !ok { return Some(false); }
+        a = second(&w,a);
+        b = second(&w,b);
+    }
+    Some(true)
+}
+// Compare the arguments of a common head from left to right. Unfolding
+// partial applications on a failed argument can expand a large hierarchy
+// of unused record fields. Leave unfolding to the complete application.
+fn spine_equal(g: &Graph, l: &mut Levels, w: &mut Work, x: usize, y: usize, depth: usize) -> Option<bool> uses alloc {
+    tick(&mut w,depth)?;
+    if x == y { return Some(true); }
+    let a = node(&w,x);
+    let b = node(&w,y);
+    if a.tag != APP || b.tag != APP {
+        if a.tag == APP || b.tag == APP { return Some(false); }
+        return structural(&g,&mut l,&mut w,x,y,depth+1);
+    }
+    let same = spine_equal(&g,&mut l,&mut w,a.x,b.x,depth+1)?;
+    if !same { return Some(false); }
+    if a.y == b.y { return Some(true); }
+    // Both applications are typed, hence agreement of the functions
+    // entails agreement of their domains.
+    let ft = known_type(&g,&mut l,&mut w,a.x,depth+1)?;
+    let tel = head(&g,&mut l,&mut w,ft,depth+1)?;
+    if kind(&w,tel) != PI { return None; }
+    let domain = first(&w,tel);
+    let irrelevant = is_prop(&g,&mut l,&mut w,domain,depth+1)?;
+    if irrelevant { return Some(true); }
+    equal(&g,&mut l,&mut w,a.y,b.y,depth+1)
+}
+fn structural(g: &Graph, l: &mut Levels, w: &mut Work, x: usize, y: usize, depth: usize) -> Option<bool> uses alloc {
+    let a = node(&w,x);
+    let b = node(&w,y);
+    if x == y { return Some(true); }
+    if a.tag != b.tag { return Some(false); }
+    if a.tag == SORT { return universe::equal(&l,a.x,b.x); }
+    if a.tag == CST && a.x == b.x { return compare_levels(&l,&w,a.y,b.y); }
+    if a.tag == STR && a.y == b.y { return Some(graph::same_bytes(&g,a.x,b.x,a.y)); }
+    if a.tag == PROJ && a.y == b.y && a.z == b.z {
+        return equal(&g,&mut l,&mut w,a.x,b.x,depth+1);
+    }
+    if a.tag == APP { return spine_equal(&g,&mut l,&mut w,x,y,depth+1); }
+    if a.tag == LAM || a.tag == PI {
+        let same = equal(&g,&mut l,&mut w,a.x,b.x,depth+1)?;
+        if !same { return Some(false); }
+        let param = comparison_local(&mut w,x,y,a.x)?;
+        let left = open_term(&mut w,a.y,param)?;
+        let right = open_term(&mut w,b.y,param)?;
+        return equal(&g,&mut l,&mut w,left,right,depth+1);
+    }
+    Some(false)
+}
+fn eta_fun(g: &Graph, l: &mut Levels, w: &mut Work, x: usize, y: usize, depth: usize) -> Option<bool> uses alloc {
+    let f = node(&w,x);
+    let ty = known_type(&g,&mut l,&mut w,y,depth+1)?;
+    let ty_head = head(&g,&mut l,&mut w,ty,depth+1)?;
+    let a = node(&w,ty_head);
+    if a.tag != PI { return Some(false); }
+    let ok = equal(&g,&mut l,&mut w,f.x,a.x,depth+1)?;
+    if !ok { return Some(false); }
+    let z = comparison_local(&mut w,x,y,f.x)?;
+    let left = open_term(&mut w,f.y,z)?;
+    let right = intern(&mut w,APP,y,z,0)?;
+    equal(&g,&mut l,&mut w,left,right,depth+1)
+}
+fn eta_record(g: &Graph, l: &mut Levels, w: &mut Work, x: usize, y: usize, depth: usize) -> Option<bool> uses alloc {
+    let c = node(&w,root(&w,x));
+    if c.tag != CST { return Some(false); }
+    let ctor = graph::decl(&g,c.x);
+    if ctor.tag != 6 { return Some(false); }
+    let family = graph::name(&g,ctor.parent).decl;
+    let d = graph::decl(&g,family);
+    if d.tag != 8 || d.recursive || d.nindices != 0 || d.nctors != 1 { return Some(false); }
+    let n = arity(&w,x);
+    if n != d.nparams+ctor.nfields { return Some(false); }
+    let tx = known_type(&g,&mut l,&mut w,x,depth+1)?;
+    let ty = known_type(&g,&mut l,&mut w,y,depth+1)?;
+    let same = equal(&g,&mut l,&mut w,tx,ty,depth+1)?;
+    if !same { return Some(false); }
+    for k in 0usize..ctor.nfields {
+        let a = arg(&w,x,n,d.nparams+k)?;
+        let b = intern(&mut w,PROJ,y,family,k)?;
+        let ok = equal(&g,&mut l,&mut w,a,b,depth+1)?;
+        if !ok { return Some(false); }
+    }
+    Some(true)
+}
+// Try congruence after beta and zeta reduction before expanding a shared
+// definition. In particular a type mentioning a large numeral need not
+// run the arithmetic programs in its indices.
+fn light(w: &mut Work, t: usize, depth: usize) -> Option<usize> uses alloc {
+    tick(&mut w,depth)?;
+    if w.data[t+9] != 0 { return Some(w.data[t+9]); }
+    let a = node(&w,t);
+    let mut out = t;
+    if a.tag == LET {
+        let v = open_term(&mut w,a.z,a.y)?;
+        let u = light(&mut w,v,depth+1)?;
+        out = u;
+    } else if a.tag == APP {
+        let f = light(&mut w,a.x,depth+1)?;
+        if kind(&w,f) == LAM {
+            let body = second(&w,f);
+            let v = open_term(&mut w,body,a.y)?;
+            let u = light(&mut w,v,depth+1)?;
+            out = u;
+        } else if f != a.x {
+            let u = intern(&mut w,APP,f,a.y,0)?;
+            out = u;
+        }
+    }
+    w.data[t+9] = out;
+    Some(out)
+}
+// Expose just the outer operation. Two expression interpreters may
+// denote the same sum without evaluating addition in the target ring.
+fn rank(g: &Graph, w: &Work, t: usize) -> usize {
+    let u = node(&w,root(&w,t));
+    if u.tag == PROJ { return graph::decls(&g); }
+    if u.tag != CST { return 0; }
+    let d = graph::decl(&g,u.x);
+    if d.tag == 3 || d.tag == 7 { return u.x; }
+    0
+}
+fn expose(g: &Graph, l: &mut Levels, w: &mut Work, t: usize, depth: usize) -> Option<usize> uses alloc {
+    let base = root(&w,t);
+    let u = node(&w,base);
+    let n = arity(&w,t);
+    let mut used = 0usize;
+    let mut value = 0usize;
+    if u.tag == CST {
+        let d = graph::decl(&g,u.x);
+        if d.tag == 3 {
+            for i in 0usize..6 {
+                if w.fast[i] && u.x == w.ops[i] { return Some(t); }
+            }
+            let v = instantiate(&g,&mut l,&mut w,base,d.value,0)?;
+            value = v;
+        } else if d.tag == 7 {
+            used = d.nparams+d.nmotives+d.nminors+d.nindices+1;
+            if n < used { return Some(t); }
+            let mut rec = t;
+            for i in used..n { rec = first(&w,rec); }
+            let v = iota(&g,&mut l,&mut w,rec,base,&d,depth+1)?;
+            if v == rec { return Some(t); }
+            value = v;
+        } else { return Some(t); }
+    } else if u.tag == PROJ {
+        let obj = head(&g,&mut l,&mut w,u.x,depth+1)?;
+        let c = node(&w,root(&w,obj));
+        if c.tag != CST { return Some(t); }
+        let d = graph::decl(&g,c.x);
+        if d.tag != 6 || graph::name(&g,d.parent).decl != u.y { return Some(t); }
+        let v = arg(&w,obj,arity(&w,obj),d.nparams+u.z)?;
+        value = v;
+    } else { return Some(t); }
+    let applied = arguments(&mut w,value,t,n,used,n)?;
+    light(&mut w,applied,depth+1)
+}
+fn align(g: &Graph, l: &mut Levels, w: &mut Work, x: usize, y: usize, depth: usize) -> Option<bool> uses alloc {
+    let mut a = x;
+    let mut b = y;
+    let mut ra = rank(&g,&w,a);
+    let mut rb = rank(&g,&w,b);
+    for step in 0usize..96 {
+        if ra == 0 && rb == 0 { break; }
+        let move_a = ra >= rb;
+        let move_b = rb >= ra;
+        if move_a {
+            let v = expose(&g,&mut l,&mut w,a,depth+1)?;
+            ra = if v == a { 0usize } else { rank(&g,&w,v) };
+            a = v;
+        }
+        if move_b {
+            let v = expose(&g,&mut l,&mut w,b,depth+1)?;
+            rb = if v == b { 0usize } else { rank(&g,&w,v) };
+            b = v;
+        }
+        if a == b { return Some(true); }
+        if root(&w,a) == root(&w,b) && kind(&w,a) == APP && arity(&w,a) == arity(&w,b) {
+            let ok = structural(&g,&mut l,&mut w,a,b,depth+1)?;
+            if ok { return Some(true); }
+            break;
+        }
+    }
+    Some(false)
+}
+fn compare(g: &Graph, l: &mut Levels, w: &mut Work, x: usize, y: usize, depth: usize) -> Option<bool> uses alloc {
+    let left = light(&mut w,x,depth+1)?;
+    let right = light(&mut w,y,depth+1)?;
+    if left == right { return Some(true); }
+    let rx = node(&w,root(&w,left));
+    let ry = node(&w,root(&w,right));
+    let tried = rx.tag == ry.tag && (rx.tag != CST || rx.x == ry.x)
+        && (rx.tag != PROJ || rx.x == ry.x);
+    if tried {
+        let ok = structural(&g,&mut l,&mut w,left,right,depth)?;
+        if ok { return Some(true); }
+    } else if (rx.tag == CST || rx.tag == PROJ) && (ry.tag == CST || ry.tag == PROJ) {
+        let ok = align(&g,&mut l,&mut w,left,right,depth)?;
+        if ok { return Some(true); }
+    }
+    let u = head(&g,&mut l,&mut w,x,depth+1)?;
+    let v = head(&g,&mut l,&mut w,y,depth+1)?;
+    if u == v { return Some(true); }
+    let a = kind(&w,u);
+    let b = kind(&w,v);
+    if !tried || u != left || v != right {
+        let exact = structural(&g,&mut l,&mut w,u,v,depth)?;
+        if exact { return Some(true); }
+    }
+    if a == SORT || b == SORT || a == PI || b == PI { return Some(false); }
+    if a == NUM || b == NUM {
+        if a == b { return Some(false); }
+        let lit = if a == NUM { u } else { v };
+        let other = if a == NUM { v } else { u };
+        let c = node(&w,root(&w,other));
+        if c.tag != CST || (c.x != w.zero && c.x != w.succ) { return Some(false); }
+        let expanded = unfold_num(&mut w,lit)?;
+        return equal(&g,&mut l,&mut w,expanded,other,depth+1);
+    }
+    // Proof irrelevance requires convertible propositions.
+    let tx = known_type(&g,&mut l,&mut w,x,depth+1)?;
+    let sx = known_type(&g,&mut l,&mut w,tx,depth+1)?;
+    let st = head(&g,&mut l,&mut w,sx,depth+1)?;
+    if kind(&w,st) != SORT { return None; }
+    let prop = universe::equal(&l,first(&w,st),0)?;
+    if prop {
+        let ty = known_type(&g,&mut l,&mut w,y,depth+1)?;
+        return equal(&g,&mut l,&mut w,tx,ty,depth+1);
+    }
+    if a == LAM && b != LAM { return eta_fun(&g,&mut l,&mut w,u,v,depth+1); }
+    if a != LAM && b == LAM { return eta_fun(&g,&mut l,&mut w,v,u,depth+1); }
+    let record = eta_record(&g,&mut l,&mut w,u,v,depth+1)?;
+    if record { return Some(true); }
+    eta_record(&g,&mut l,&mut w,v,u,depth+1)
+}
+fn equal(g: &Graph, l: &mut Levels, w: &mut Work, x: usize, y: usize, depth: usize) -> Option<bool> uses alloc {
+    tick(&mut w,depth)?;
+    if x == y { return Some(true); }
+    let key = intern(&mut w,EQUIV,x,y,0)?;
+    let state = w.data[key+6];
+    // A nested comparison may request the pair we are trying to prove.
+    // No proof is available along that path. Try independent reductions.
+    if state == 3 { return Some(false); }
+    if state != 0 { return Some(state == 1); }
+    w.data[key+6] = 3;
+    let outcome = compare(&g,&mut l,&mut w,x,y,depth);
+    if outcome == None && w.got == 0 { w.got = x; w.want = y; }
+    let ok = outcome?;
+    w.data[key+6] = if ok { 1usize } else { 2usize };
+    Some(ok)
+}
+
+fn projection(g: &Graph, l: &mut Levels, w: &mut Work, u: &Term, ty: usize, depth: usize) -> Option<usize> uses alloc {
+    let norm = head(&g,&mut l,&mut w,ty,depth+1)?;
+    let family = node(&w,root(&w,norm));
+    if family.tag != CST || family.x != u.y { return None; }
+    let d = graph::decl(&g,family.x);
+    if d.tag != 8 || d.nctors != 1 || d.nindices != 0 || arity(&w,norm) != d.nparams { return None; }
+    let ctor = graph::name(&g,g.members[d.ctors]).decl;
+    let row = graph::decl(&g,ctor);
+    if row.tag != 6 || u.z >= row.nfields { return None; }
+    let c = intern(&mut w,CST,ctor,family.y,0)?;
+    let mut params = signature(&g,&mut l,&mut w,c)?;
+    let restricted = is_prop(&g,&mut l,&mut w,ty,depth+1)?;
+    for j in 0usize..d.nparams+u.z+1 {
+        let a = head(&g,&mut l,&mut w,params,depth+1)?;
+        let t = node(&w,a);
+        if t.tag != PI { return None; }
+        let mut v = 0usize;
+        if j < d.nparams {
+            let p = arg(&w,norm,d.nparams,j)?;
+            v = p;
+        } else {
+            if restricted {
+                let prop = is_prop(&g,&mut l,&mut w,t.x,depth+1)?;
+                if !prop { return None; }
+            }
+            if j == d.nparams+u.z { return Some(t.x); }
+            let p = intern(&mut w,PROJ,u.x,u.y,j-d.nparams)?;
+            v = p;
+        }
+        let body = open_term(&mut w,t.y,v)?;
+        params = body;
+    }
+    None
+}
+fn check(g: &Graph, l: &mut Levels, w: &mut Work, t: usize, ty: usize, depth: usize) -> Option<()> uses alloc {
+    let actual = infer(&g,&mut l,&mut w,t,depth+1)?;
+    let ok = equal(&g,&mut l,&mut w,actual,ty,depth+1)?;
+    if !ok {
+        w.site = t;
+        w.want = ty;
+        w.got = actual;
+        return None;
+    }
+    Some(())
+}
+fn infer(g: &Graph, l: &mut Levels, w: &mut Work, t: usize, depth: usize) -> Option<usize> uses alloc {
+    tick(&mut w,depth)?;
+    if w.data[t+4] != 0 { return None; }
+    if w.data[t+7] != 0 { return Some(w.data[t+7]); }
+    let u = node(&w,t);
+    let mut ty = 0usize;
+    if u.tag == SORT {
+        let s = universe::successor(&mut l,u.x)?;
+        let v = intern(&mut w,SORT,s,0,0)?;
+        ty = v;
+    } else if u.tag == LOCAL { ty = u.y; }
+    else if u.tag == CST {
+        let v = signature(&g,&mut l,&mut w,t)?;
+        ty = v;
+    } else if u.tag == NUM || u.tag == STR {
+        let id = if u.tag == NUM { w.naturals } else { w.strings };
+        if id == 0 || id >= w.current { return None; }
+        let v = intern(&mut w,CST,id,0,0)?;
+        ty = v;
+    } else if u.tag == LET {
+        if u.x == 0 {
+            let inferred = infer(&g,&mut l,&mut w,u.y,depth+1)?;
+        } else {
+            let s = sort_level(&g,&mut l,&mut w,u.x,depth+1)?;
+            check(&g,&mut l,&mut w,u.y,u.x,depth+1)?;
+        }
+        let body = open_term(&mut w,u.z,u.y)?;
+        let v = infer(&g,&mut l,&mut w,body,depth+1)?;
+        ty = v;
+    } else if u.tag == APP {
+        let ft = infer(&g,&mut l,&mut w,u.x,depth+1)?;
+        let h = head(&g,&mut l,&mut w,ft,depth+1)?;
+        let p = node(&w,h);
+        if p.tag != PI { w.site = t; w.got = h; return None; }
+        check(&g,&mut l,&mut w,u.y,p.x,depth+1)?;
+        let v = open_term(&mut w,p.y,u.y)?;
+        ty = v;
+    } else if u.tag == PI || u.tag == LAM {
+        let dom = sort_level(&g,&mut l,&mut w,u.x,depth+1)?;
+        let local = fresh(&mut w,u.x)?;
+        let body = open_term(&mut w,u.y,local)?;
+        if u.tag == PI {
+            let cod = sort_level(&g,&mut l,&mut w,body,depth+1)?;
+            let s = universe::imax(&mut l,dom,cod)?;
+            let v = intern(&mut w,SORT,s,0,0)?;
+            ty = v;
+        } else {
+            let res = infer(&g,&mut l,&mut w,body,depth+1)?;
+            let closed = subst(&mut w,res,local,true,0,0)?;
+            let v = intern(&mut w,PI,u.x,closed,0)?;
+            ty = v;
+        }
+    } else if u.tag == PROJ {
+        let owner = infer(&g,&mut l,&mut w,u.x,depth+1)?;
+        let v = projection(&g,&mut l,&mut w,&u,owner,depth+1)?;
+        ty = v;
+    } else { return None; }
+    if ty == 0 || w.data[ty+4] != 0 { return None; }
+    w.data[t+7] = ty;
+    Some(ty)
+}
+
+fn named(g: &Graph, parent: usize, s: &[u8]) -> usize {
+    for i in 1usize..graph::names(&g) {
+        let a = graph::name(&g,i);
+        if a.parent == parent && !a.num && a.len == s.len() {
+            let mut ok = true;
+            for j in 0usize..a.len {
+                if s[j] != g.bytes[a.start+j] { ok = false; }
+            }
+            if ok { return i; }
+        }
+    }
+    0
+}
+fn initialize(g: &Graph, w: &mut Work) -> Option<()> uses alloc {
+    if !vec_try_reserve(&mut w.slots,2*SIZE) || !vec_try_reserve(&mut w.data,STRIDE) { return None; }
+    for i in 0usize..2*SIZE { vec_push(&mut w.slots,0); }
+    for i in 0usize..STRIDE { vec_push(&mut w.data,0); }
+    let n = named(&g,0,b"Nat");
+    if n != 0 {
+        w.naturals = graph::name(&g,n).decl;
+        w.zero = graph::name(&g,named(&g,n,b"zero")).decl;
+        w.succ = graph::name(&g,named(&g,n,b"succ")).decl;
+        w.ops[0] = graph::name(&g,named(&g,n,b"add")).decl;
+        w.ops[1] = graph::name(&g,named(&g,n,b"mul")).decl;
+        w.ops[2] = graph::name(&g,named(&g,n,b"pow")).decl;
+        w.ops[3] = graph::name(&g,named(&g,n,b"ble")).decl;
+        w.ops[4] = graph::name(&g,named(&g,n,b"beq")).decl;
+        w.ops[5] = graph::name(&g,named(&g,n,b"sub")).decl;
+    }
+    let b = named(&g,0,b"Bool");
+    if b != 0 {
+        w.ops[6] = graph::name(&g,named(&g,b,b"false")).decl;
+        w.ops[7] = graph::name(&g,named(&g,b,b"true")).decl;
+    }
+    w.strings = graph::name(&g,named(&g,0,b"String")).decl;
+    Some(())
+}
+fn reset(w: &mut Work, i: usize) {
+    w.current = i;
+    w.serial += 1;
+    w.next = STRIDE;
+    w.fresh = 0;
+    w.budget = 200000000;
+    w.site = 0;
+    w.want = 0;
+    w.got = 0;
+    w.error = 0;
+}
+fn symbol(g: &Graph, l: &mut Levels, w: &mut Work, i: usize) -> Option<usize> uses alloc {
+    let d = graph::decl(&g,i);
+    let mut ls = 0usize;
+    for k in 0usize..d.count {
+        let lev = universe::parameter(&mut l,g.params[d.first+d.count-1-k])?;
+        let seq = intern(&mut w,LEVELS,lev,ls,0)?;
+        ls = seq;
+    }
+    intern(&mut w,CST,i,ls,0)
+}
+fn declaration(g: &Graph, l: &mut Levels, w: &mut Work, i: usize) -> Option<()> uses alloc {
+    reset(&mut w,i);
+    let d = graph::decl(&g,i);
+    let env = symbol(&g,&mut l,&mut w,i)?;
+    let ty = signature(&g,&mut l,&mut w,env)?;
+    let s = sort_level(&g,&mut l,&mut w,ty,0)?;
+    if d.tag == 5 {
+        let proposition = universe::equal(&l,s,0)?;
+        if !proposition { return None; }
+    }
+    if d.tag == 3 || d.tag == 4 || d.tag == 5 {
+        let value = instantiate(&g,&mut l,&mut w,env,d.value,0)?;
+        check(&g,&mut l,&mut w,value,ty,0)?;
+    }
+    Some(())
+}
+
+fn print_name(g: &Graph, id: usize, depth: usize) uses io {
+    if id == 0 || depth == 0 { return; }
+    let a = graph::name(&g,id);
+    if a.parent != 0 {
+        print_name(&g,a.parent,depth-1);
+        print_str(".");
+    }
+    if a.num { print_uint(a.start as u64); }
+    else { print_bytes(&g.bytes[a.start..a.start+a.len]); }
+}
+fn describe(g: &Graph, w: &Work, t: usize, depth: usize) uses io {
+    if depth == 0 { print_str("..."); return; }
+    let u = node(&w,t);
+    if u.tag == CST { print_name(&g,graph::decl(&g,u.x).name,32); }
+    else if u.tag == APP || u.tag == PI || u.tag == LAM || u.tag == LET {
+        print_str("(");
+        if u.tag == PI { print_str("Pi "); }
+        if u.tag == LAM { print_str("fn "); }
+        if u.tag == LET { print_str("let "); }
+        describe(&g,&w,u.x,depth-1);
+        print_str(" ");
+        describe(&g,&w,u.y,depth-1);
+        print_str(")");
+    } else if u.tag == PROJ {
+        describe(&g,&w,u.x,depth-1);
+        print_str(".");
+        print_uint(u.z as u64);
+    } else {
+        if u.tag == SORT { print_str("Sort:"); }
+        if u.tag == LOCAL { print_str("$"); }
+        if u.tag == VAR { print_str("#"); }
+        print_uint(u.x as u64);
+    }
+}
+fn run(g: &Graph, l: &mut Levels) -> u8 uses alloc, io {
+    let mut w = Work { data: vec_new(), slots: vec_new(), next: STRIDE, serial: 0,
+        current: 0, fresh: 0, budget: 0, site: 0, want: 0, got: 0,
+        naturals: 0, zero: 0, succ: 0, strings: 0, ops: [0usize;8], fast: [false;6], error: 0 };
+    if initialize(&g,&mut w) == None { return 1; }
+    if !boundary::validate(&g,&mut l) {
+        print_str("Unsupported primitive declaration\n");
+        return 1;
+    }
+    let mut bodies = 0usize;
+    let mark = universe::checkpoint(&l);
+    for id in 1usize..graph::blocks(&g) {
+        if universe::rewind(&mut l,mark) == None { return 1; }
+        let code = indcheck::validate(&g,&mut l,id);
+        let b = graph::block(&g,id);
+        let family = b.first+b.nctors+b.nrecs;
+        if (code != 0 && code != 9) || validate_block(&g,&mut l,&mut w,family,code == 9) == None {
+            print_str("Open inductive family ");
+            print_name(&g,graph::decl(&g,family).name,32);
+            print_str(" shape ");
+            print_uint(code as u64);
+            print_str(" field check ");
+            print_uint(w.error as u64);
+            print_str("\n");
+            return 1;
+        }
+    }
+    for i in 1usize..graph::decls(&g) {
+        if universe::rewind(&mut l,mark) == None { return 1; }
+        let d = graph::decl(&g,i);
+        if declaration(&g,&mut l,&mut w,i) == None {
+            print_str("Open term at declaration ");
+            print_uint(i as u64);
+            print_str(" ");
+            print_name(&g,d.name,32);
+            print_str(" after ");
+            print_uint(bodies as u64);
+            print_str(" bodies. Nodes ");
+            print_uint((w.next/STRIDE) as u64);
+            print_str(" reason ");
+            print_uint(w.error as u64);
+            print_str(" levels ");
+            print_uint(universe::checkpoint(&l) as u64);
+            print_str("\n");
+            if w.site != 0 { print_str("term "); describe(&g,&w,w.site,8); print_str("\n"); }
+            if w.want != 0 { print_str("expected "); describe(&g,&w,w.want,9); print_str("\n"); }
+            if w.got != 0 { print_str("inferred "); describe(&g,&w,w.got,9); print_str("\n"); }
+            return 1;
+        }
+        if d.tag >= 3 && d.tag <= 5 { bodies += 1; }
+        if i%10000 == 0 {
+            let mut total = [48u8;7];
+            let mut n = i;
+            let mut k = total.len();
+            while n != 0 {
+                k -= 1;
+                total[k] = 48u8+((n%10) as u8);
+                n /= 10;
+            }
+            eprint_bytes(&total[k..7]);
+            eprint_bytes(b" declarations checked\n");
+        }
+        for k in 0usize..6 {
+            if i == w.ops[k] && d.tag == 3 && d.count == 0 && i+1 < graph::decls(&g) {
+                reset(&mut w,i+1);
+                let test = qualify(&g,&mut l,&mut w,k);
+                w.fast[k] = test == Some(true);
+                if !w.fast[k] { print_str("Generic reduction for "); print_name(&g,d.name,32); print_str("\n"); }
+            }
+        }
+    }
+    print_str("Checked primitive signatures, ");
+    print_uint((graph::blocks(&g)-1) as u64);
+    print_str(" inductive blocks and ");
+    print_uint(bodies as u64);
+    print_str(" declaration bodies. Scope and statement checks required.\n");
+    0
+}
+fn main() -> u8 uses fs, env, io, alloc {
+    let mut path = [0u8;4096];
+    let mut extra = [0u8;8];
+    let n = os_arg(1,&mut path);
+    let count = os_arg(2,&mut extra);
+    let source = count == 5 && extra[0] == 106 && extra[1] == 111 && extra[2] == 105
+        && extra[3] == 110 && extra[4] == 116;
+    if n <= 0 || (!source && count != -2) || os_arg(3,&mut extra) != -2 { return 2; }
+    let fd = os_open(&path,n as usize,0);
+    if fd < 0 { return 1; }
+    let mut l = universe::empty();
+    let mut map = levelread::empty();
+    let mut g = Graph { terms: vec_new(), levels: vec_new(), decls: vec_new(), params: vec_new(),
+        names: vec_new(), bytes: vec_new(), members: vec_new(), blocks: vec_new(),
+        rules: vec_new(), buckets: vec_new(), line: 0 };
+    let ok = graph::read(fd,&mut g,&mut map,&mut l);
+    if os_close(fd) != 0 || ok == None { return 1; }
+    if !source { return run(&g,&mut l); }
+    let before = graph::decls(&g);
+    match joint::append(&mut g,&mut l) {
+        Some(checks) => {
+            if run(&g,&mut l) != 0 { return 1; }
+            print_str("Joint replay includes ");
+            print_uint((graph::decls(&g)-before-checks) as u64);
+            print_str(" native declarations and ");
+            print_uint(checks as u64);
+            print_str(" required conclusions\n");
+            0
+        },
+        None => { 1 },
+    }
+}
+
+// A candidate arithmetic operation earns an evaluator only after its open
+// defining equations convert by ordinary reduction on fresh variables.
+// Previously qualified operations can compute closed subexpressions.
+fn binary(w: &mut Work, id: usize, x: usize, y: usize) -> Option<usize> uses alloc {
+    if id == 0 || id >= w.current { return None; }
+    let f = intern(&mut w,CST,id,0,0)?;
+    let a = intern(&mut w,APP,f,x,0)?;
+    intern(&mut w,APP,a,y,0)
+}
+fn qualify(g: &Graph, l: &mut Levels, w: &mut Work, k: usize) -> Option<bool> uses alloc {
+    if (k == 1 || k == 2) && !w.fast[k-1] { return Some(false); }
+    let id = w.ops[k];
+    let n = w.naturals;
+    let s = w.succ;
+    let false_id = w.ops[6];
+    let true_id = w.ops[7];
+    if n == 0 || n >= w.current || s == 0 || s >= w.current || w.zero == 0 || w.zero >= w.current { return None; }
+    let ty = intern(&mut w,CST,n,0,0)?;
+    let x = fresh(&mut w,ty)?;
+    let y = fresh(&mut w,ty)?;
+    let z = intern(&mut w,NUM,0,0,0)?;
+    let one = intern(&mut w,NUM,1,0,0)?;
+    let succ = intern(&mut w,CST,s,0,0)?;
+    let sx = intern(&mut w,APP,succ,x,0)?;
+    let sy = intern(&mut w,APP,succ,y,0)?;
+    let xy = binary(&mut w,id,x,y)?;
+    let x0 = binary(&mut w,id,x,z)?;
+    let xsy = binary(&mut w,id,x,sy)?;
+    let mut lhs = [0usize;3];
+    let mut rhs = [0usize;3];
+    let mut count = 2usize;
+    lhs[0] = x0;
+    rhs[0] = x;
+    lhs[1] = xsy;
+    if k == 0 {
+        let term = intern(&mut w,APP,succ,xy,0)?;
+        rhs[1] = term;
+    } else if k == 1 || k == 2 {
+        rhs[0] = if k == 1 { z } else { one };
+        let op = w.ops[k-1];
+        let term = binary(&mut w,op,xy,x)?;
+        rhs[1] = term;
+    } else if k == 5 {
+        // Subtraction recurses on the second argument. Its step takes
+        // the predecessor of the recursive result. Check both cases of
+        // predecessor before relying on truncated subtraction.
+        let pred = boundary::find(&g,b"Nat.pred");
+        if pred == 0 || pred >= id || graph::decl(&g,pred).count != 0 { return None; }
+        let op = intern(&mut w,CST,pred,0,0)?;
+        let pz = intern(&mut w,APP,op,z,0)?;
+        let ps = intern(&mut w,APP,op,sx,0)?;
+        check(&g,&mut l,&mut w,pz,ty,0)?;
+        check(&g,&mut l,&mut w,ps,ty,0)?;
+        if equal(&g,&mut l,&mut w,pz,z,0) != Some(true)
+            || equal(&g,&mut l,&mut w,ps,x,0) != Some(true) { return Some(false); }
+        let step = intern(&mut w,APP,op,xy,0)?;
+        rhs[1] = step;
+    } else {
+        let u = binary(&mut w,id,sx,sy)?;
+        lhs[2] = u;
+        rhs[2] = xy;
+        count = 3;
+            if true_id == 0 || false_id == 0 || true_id >= w.current || false_id >= w.current { return None; }
+            let yes = intern(&mut w,CST,true_id,0,0)?;
+            let no = intern(&mut w,CST,false_id,0,0)?;
+            let start = if k == 3 { y } else { z };
+            let a = binary(&mut w,id,z,start)?;
+            lhs[0] = a;
+            rhs[0] = yes;
+            let b = binary(&mut w,id,sx,z)?;
+            lhs[1] = b;
+            rhs[1] = no;
+            if k == 4 {
+                let c = binary(&mut w,id,z,sy)?;
+                let bool_ty = infer(&g,&mut l,&mut w,no,0)?;
+                check(&g,&mut l,&mut w,c,bool_ty,0)?;
+                let same = equal(&g,&mut l,&mut w,c,no,0)?;
+                if !same { return Some(false); }
+            }
+    }
+    for j in 0usize..count {
+        let actual = infer(&g,&mut l,&mut w,lhs[j],0)?;
+        check(&g,&mut l,&mut w,rhs[j],actual,0)?;
+        let ok = equal(&g,&mut l,&mut w,lhs[j],rhs[j],0)?;
+        if !ok { return Some(false); }
+    }
+    Some(true)
+}
+const MAX_NUM: usize = 999999999999999999;
+fn evaluate(g: &Graph, l: &mut Levels, w: &mut Work, t: usize, depth: usize) -> Option<usize> uses alloc {
+    let f = first(&w,t);
+    let y = second(&w,t);
+    if kind(&w,f) == CST && first(&w,f) == w.succ && kind(&w,y) == NUM {
+        let a = first(&w,y);
+        if a < MAX_NUM { return intern(&mut w,NUM,a+1,0,0); }
+    }
+    if kind(&w,f) != APP { return Some(0usize); }
+    let c = node(&w,first(&w,f));
+    if c.tag != CST { return Some(0usize); }
+    for k in 0usize..6 {
+        if c.x == w.ops[k] && w.fast[k] {
+            let x = second(&w,f);
+            let a = head(&g,&mut l,&mut w,x,depth+1)?;
+            if kind(&w,a) != NUM { return Some(0usize); }
+            let b = head(&g,&mut l,&mut w,y,depth+1)?;
+            if kind(&w,b) != NUM { return Some(0usize); }
+            let m = first(&w,a);
+            let n = first(&w,b);
+            let mut r = 0usize;
+            if k == 0 {
+                if m > MAX_NUM-n { return Some(0usize); }
+                r = m+n;
+            } else if k == 1 {
+                if m != 0 && n > MAX_NUM/m { return Some(0usize); }
+                r = m*n;
+            } else if k == 2 {
+                if n > 64 { return Some(0usize); }
+                r = 1;
+                for j in 0usize..n {
+                    if m != 0 && r > MAX_NUM/m { return Some(0usize); }
+                    r *= m;
+                }
+            } else if k == 5 {
+                if m > n { r = m-n; }
+            } else {
+                let id = if m == n || (k == 3 && m < n) { w.ops[7] } else { w.ops[6] };
+                return intern(&mut w,CST,id,0,0);
+            }
+            return intern(&mut w,NUM,r,0,0);
+        }
+    }
+    Some(0usize)
+}
+
+// Open only the index telescope, after using the same fresh parameters
+// for the family and its recursor. For a transparent family kind check
+// every index domain against the motive and require the final sort Prop.
+fn family_sort(g: &Graph, l: &mut Levels, w: &mut Work, family: usize, recid: usize, convert: bool) -> Option<usize> uses alloc {
+    let f = graph::decl(&g,family);
+    let c = symbol(&g,&mut l,&mut w,family)?;
+    let mut ty = signature(&g,&mut l,&mut w,c)?;
+    let r = symbol(&g,&mut l,&mut w,recid)?;
+    let mut rec_ty = signature(&g,&mut l,&mut w,r)?;
+    for i in 0usize..f.nparams+f.nindices {
+        let a = head(&g,&mut l,&mut w,ty,0)?;
+        let row = node(&w,a);
+        if row.tag != PI { return None; }
+        let x = fresh(&mut w,row.x)?;
+        if convert {
+            if i == f.nparams {
+                if kind(&w,rec_ty) != PI { return None; }
+                rec_ty = first(&w,rec_ty);
+            }
+            let v = node(&w,rec_ty);
+            if v.tag != PI { return None; }
+            let eq = equal(&g,&mut l,&mut w,row.x,v.x,0)?;
+            if !eq { return None; }
+            let opened = open_term(&mut w,v.y,x)?;
+            rec_ty = opened;
+        }
+        let body = open_term(&mut w,row.y,x)?;
+        ty = body;
+    }
+    let a = head(&g,&mut l,&mut w,ty,0)?;
+    if kind(&w,a) != SORT { return None; }
+    let level = first(&w,a);
+    if convert && universe::equal(&l,level,0) != Some(true) { return None; }
+    Some(level)
+}
+
+// A singleton proposition can eliminate to data if each non-proof field
+// can be recovered as a direct index of the major premise.
+fn field_check(g: &Graph, l: &mut Levels, w: &mut Work, ctor: usize, level: usize, prop: bool, large: bool) -> Option<()> uses alloc {
+    let d = graph::decl(&g,ctor);
+    let f = graph::decl(&g,graph::name(&g,d.parent).decl);
+    let c = symbol(&g,&mut l,&mut w,ctor)?;
+    let mut ty = signature(&g,&mut l,&mut w,c)?;
+    let mut recover = [0usize;64];
+    if d.nfields > recover.len() { return None; }
+    for j in 0usize..d.nparams+d.nfields {
+        let a = node(&w,ty);
+        if a.tag != PI { return None; }
+        let x = fresh(&mut w,a.x)?;
+        if j >= d.nparams {
+            let s = sort_level(&g,&mut l,&mut w,a.x,0)?;
+            if !prop {
+                if universe::leq(&l,s,level) != Some(true) { w.error = 11; return None; }
+            } else if large {
+                let proof_field = universe::equal(&l,s,0)?;
+                if !proof_field { recover[j-d.nparams] = x; }
+            }
+        }
+        let body = open_term(&mut w,a.y,x)?;
+        ty = body;
+    }
+    let n = arity(&w,ty);
+    if n != f.nparams+f.nindices { return None; }
+    for j in 0usize..d.nfields {
+        if recover[j] != 0 {
+            let mut found = false;
+            for i in f.nparams..n {
+                let index = arg(&w,ty,n,i)?;
+                if index == recover[j] { found = true; }
+            }
+            if !found { w.error = 12; return None; }
+        }
+    }
+    Some(())
+}
+fn validate_block(g: &Graph, l: &mut Levels, w: &mut Work, family: usize, convert: bool) -> Option<()> uses alloc {
+    let f = graph::decl(&g,family);
+    let b = graph::block(&g,f.group);
+    let recid = b.first+b.nctors;
+    let rec = graph::decl(&g,recid);
+    reset(&mut w,recid);
+    w.error = 5;
+    let s = family_sort(&g,&mut l,&mut w,family,recid,convert)?;
+    let prop = universe::equal(&l,s,0)?;
+    let one = universe::successor(&mut l,0)?;
+    let positive = universe::leq(&l,one,s)?;
+    if !prop && !positive && f.nctors > 1 { w.error = 8; return None; }
+    let large = rec.count > f.count;
+    if prop && large && f.nctors > 1 { return None; }
+    for j in 0usize..b.nctors {
+        reset(&mut w,b.first+j);
+        w.error = 10;
+        field_check(&g,&mut l,&mut w,b.first+j,s,prop,large)?;
+    }
+    Some(())
+}

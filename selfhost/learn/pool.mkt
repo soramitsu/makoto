@@ -49,7 +49,11 @@ pub fn span(p: &Pool, axis: usize) -> u128 {
 fn distance(p: &Pool, a: &[u128], b: &[u128]) -> u64 {
     let mut sum = 0u64;
     for j in 0usize..p.width {
-        sum = real::add(sum, history::squared_gap(a[j], b[j], span(&p, j)));
+        // Equal coordinates contribute +0, including absent links. Keep
+        // the original width in the divisor and the same summation order.
+        if a[j] != b[j] {
+            sum = real::add(sum, history::squared_gap(a[j], b[j], span(&p, j)));
+        }
     }
     real::div(sum, real::f(p.width))
 }
@@ -71,11 +75,15 @@ pub fn next(p: &mut Pool, rows: &[u128], costs: &[u128], best: usize,
         let mut top = 0u64;
         for i in 0usize..n {
             if p.neighbors[i] != usize::MAX {
-                let at = i*width;
-                let d = distance(&p, &rows[start..start+width], &rows[at..at+width]);
-                if count == 1 || d < p.distances[i] {
-                    p.distances[i] = d;
-                    p.neighbors[i] = count-1;
+                // A zero distance cannot improve. Preserve the first
+                // neighbor on ties and still recompute its priority.
+                if count == 1 || p.distances[i] != 0 {
+                    let at = i*width;
+                    let d = distance(&p, &rows[start..start+width], &rows[at..at+width]);
+                    if count == 1 || d < p.distances[i] {
+                        p.distances[i] = d;
+                        p.neighbors[i] = count-1;
+                    }
                 }
                 let score = history::priority(p.distances[i], costs[p.neighbors[i]],
                                               costs[best], high, count % 4 == 0);
@@ -133,6 +141,29 @@ fn distinct_rows_with_identical_features() uses alloc {
     assert next(&mut p, &rows, &costs, 3, 999) == None;
     assert predict(&p, &rows, &costs, &rows[0..2]) == Some(999u128);
     assert predict(&p, &rows, &costs, &rows[0..1]) == None;
+}
+
+#[test]
+fn zero_distance_keeps_the_first_neighbor() uses alloc {
+    let mut rows: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut rows,10) && vec_try_reserve(&mut costs,4);
+    for i in 0usize..4 {
+        vec_push(&mut rows,5u128);
+        vec_push(&mut rows,7u128);
+    }
+    let mut p = new(&rows,2);
+    for i in 0usize..4 {
+        let best = if i < 2 { 0usize } else { 1usize };
+        assert next(&mut p,&rows,&costs,best,9) == Some(i);
+        if i > 0 && i < 3 { assert p.neighbors[i+1] == 0; }
+        vec_push(&mut costs,if i == 1 { 1u128 } else { 9u128 });
+    }
+    assert predict(&p,&rows,&costs,&rows[0..2]) == Some(9u128);
+    // Even a constant column may differ on a new prediction input.
+    vec_push(&mut rows,6u128);
+    vec_push(&mut rows,7u128);
+    assert distance(&p,&rows[0..2],&rows[8..10]) == 0x3fe0000000000000;
 }
 
 #[test]

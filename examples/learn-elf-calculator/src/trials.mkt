@@ -1,0 +1,129 @@
+// Four original rows followed by six independent deterministic fixtures.
+// Every generated target list is strictly increasing, including the
+// stratified random rows. The comparison uses the same rows on both sides.
+pub fn label(k: usize) uses io {
+    if k == 0 { print_str("toy"); }
+    if k == 1 { print_str("independent"); }
+    if k == 2 { print_str("shared"); }
+    if k == 3 { print_str("products"); }
+    if k == 4 { print_str("wide"); }
+    if k == 5 { print_str("sparse_multiples"); }
+    if k == 6 { print_str("stride"); }
+    if k == 7 { print_str("alternating"); }
+    if k == 8 { print_str("squares"); }
+    if k == 9 { print_str("mixed"); }
+}
+
+pub fn fill(k: usize, out: &mut [u64]) -> usize {
+    if k == 0 {
+        out[0] = 1; out[1] = 2; out[2] = 5; out[3] = 8;
+        return 4;
+    }
+    let mut rng = [20261230u64];
+    if k > 3 { rng[0] = 8881234 + (k as u64)*7351; }
+    let n = if k <= 3 { 24usize } else { 18usize };
+    for i in 0usize..n {
+        let x = (i+1) as u64;
+        let draw = history::word(&mut rng);
+        if k == 1 { out[i] = x*1000000000000 + draw%1000000000000; }
+        if k == 2 { out[i] = 777777777777777700 + x*3; }
+        if k == 3 { out[i] = 1234567891011*x*x; }
+        if k == 4 { out[i] = x*50000000000000000 + draw%50000000000000000; }
+        if k == 5 { out[i] = 79123450123*(101+x*(x+17)); }
+        if k == 6 { out[i] = 72301465029980001 + x*17003338911; }
+        if k == 7 { out[i] = 999991018191 + x*721019107 + (x%2)*3110121; }
+        if k == 8 {
+            let root = x*1000000 + draw%1000000;
+            out[i] = root*root;
+        }
+        if k == 9 {
+            if i%3 == 0 { out[i] = x*1000000000000 + draw%1000000000000; }
+            if i%3 == 1 { out[i] = out[i-1]+373993; }
+            if i%3 == 2 { out[i] = out[i-1]+188777; }
+        }
+    }
+    n
+}
+
+fn row(k: usize, start: &[u64], goals: &[u64], limit: u64, totals: &mut [usize])
+        -> bool uses alloc, io {
+    let mut code = [0u8;16384];
+    let mut prior = 0usize;
+    match search::solve(&start,&goals,limit,60,true,&mut code) {
+        None => { return false; },
+        Some(original) => {
+            prior = original.best;
+            if replay::score(&start,&goals,limit,&code[0..4*prior]) != Some(prior) { return false; }
+        }
+    }
+    match search::portfolio(&start,&goals,limit,&mut code) {
+        None => false,
+        Some(now) => {
+            if now.best > now.unshared || now.unshared > prior ||
+               replay::score(&start,&goals,limit,&code[0..4*now.best]) != Some(now.best) {
+                return false;
+            }
+            label(k);
+            print_str(","); print_uint(prior as u64);
+            print_str(","); print_uint(now.unshared as u64);
+            print_str(","); print_uint(now.best as u64);
+            print_str(","); print_uint((prior-now.best) as u64);
+            print_str(","); print_uint(now.probes as u64); print_str("\n");
+            totals[0] += prior;
+            totals[1] += now.best;
+            totals[2] += now.probes;
+            totals[3] += now.unshared;
+            true
+        }
+    }
+}
+
+pub fn compare() -> bool uses alloc, io {
+    let mut totals = [0usize;4];
+    let start = [3u64,7,11,19,23];
+    let fresh = [2u64,5,13,17,29];
+    let mut goals = [0u64;24];
+    print_str("case,original60,arithmetic,extended,saved,probes\n");
+    for k in 0usize..10 {
+        let n = fill(k,&mut goals);
+        if k == 0 {
+            if !row(k,&start[0..1],&goals[0..n],9,&mut totals) { return false; }
+        } else if k <= 3 {
+            if !row(k,&start,&goals[0..n],1000000000000000000,&mut totals) { return false; }
+        } else {
+            if !row(k,&fresh,&goals[0..n],goals[n-1],&mut totals) { return false; }
+        }
+    }
+    print_str("total,"); print_uint(totals[0] as u64);
+    print_str(","); print_uint(totals[3] as u64);
+    print_str(","); print_uint(totals[1] as u64);
+    print_str(","); print_uint((totals[0]-totals[1]) as u64);
+    print_str(","); print_uint(totals[2] as u64); print_str("\n");
+    true
+}
+
+#[test]
+fn new_rows_match_frozen_reference_and_replay() uses alloc {
+    let start = [2u64,5,13,17,29];
+    let before = [309usize,71,53,54,230,116];
+    let arithmetic = [297usize,64,52,52,130,109];
+    let after = [297usize,61,52,51,130,104];
+    let mut goals = [0u64;24];
+    let mut code = [0u8;16384];
+    for j in 0usize..6 {
+        let n = fill(j+4,&mut goals);
+        let limit = goals[n-1];
+        match search::solve(&start,&goals[0..n],limit,60,true,&mut code) {
+            None => { assert false; },
+            Some(prior) => { assert prior.best == before[j]; }
+        }
+        match search::portfolio(&start,&goals[0..n],limit,&mut code) {
+            None => { assert false; },
+            Some(now) => {
+                assert now.best == after[j] && now.unshared == arithmetic[j];
+                assert now.probes <= 140 && now.best <= before[j];
+                assert replay::score(&start,&goals[0..n],limit,&code[0..4*now.best]) == Some(after[j]);
+            }
+        }
+    }
+}

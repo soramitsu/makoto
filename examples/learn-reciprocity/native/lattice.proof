@@ -1,0 +1,61 @@
+; Native signed pentagonal coefficient interface.
+; For k=0,1,2,... take the signed integer indices 0,1,-1,2,-2,...
+; Write k=4q+i. The coordinate |6j-1| at the corresponding integer j
+; is 12q + r[i], with r = 1,5,7,11. The pentagonal exponent j(3j-1)/2
+; is 6q^2 + r[i] q + c[i], with c = 0,1,2,5.
+(def CbSelect (-> Nat Nat Nat Nat Nat)
+  (fn a Nat b Nat c Nat n Nat
+    (rec (fn k Nat Nat) a
+      (fn k Nat ih Nat (rec (fn j Nat Nat) b (fn j Nat ih2 Nat c) k)) n)))
+(def CbPick4 (-> Nat Nat Nat Nat Nat Nat)
+  (fn a Nat b Nat c Nat d Nat i Nat
+    (CbSelect a b (CbIfZero (CbPred (CbPred i)) c d) i)))
+(def CbPhase (-> Nat Nat)
+  (rec (fn k Nat Nat) 0 (fn k Nat i Nat (CbPick4 1 2 3 0 i))))
+(def CbBlock (-> Nat Nat)
+  (rec (fn k Nat Nat) 0 (fn k Nat q Nat (CbPick4 q q q (succ q) (CbPhase k)))))
+(def CbOffset (-> Nat Nat) (CbPick4 1 5 7 11))
+(def CbStart (-> Nat Nat) (CbPick4 0 1 2 5))
+(def CbParity (-> Nat Nat) (CbPick4 0 1 1 0))
+(def CbCoordinate (-> Nat Nat)
+  (fn k Nat (add (mul 12 (CbBlock k)) (CbOffset (CbPhase k)))))
+(def CbPentagon (-> Nat Nat)
+  (fn k Nat
+    (let q (CbBlock k)
+    (let i (CbPhase k)
+      (add (mul 6 (mul q q)) (add (mul (CbOffset i) q) (CbStart i)))))))
+(def CbDegree (-> Nat Nat Nat)
+  (fn k Nat l Nat (succ (add (CbPentagon k) (mul 23 (CbPentagon l))))))
+(def CbDifferent (-> Nat Nat Nat)
+  (fn x Nat y Nat (CbIfZero (CbMatches x y) 1 0)))
+(def CbSign (-> Nat Nat Nat)
+  (fn k Nat l Nat (CbDifferent (CbParity (CbPhase k)) (CbParity (CbPhase l)))))
+
+; A coefficient of q^n needs only k,l <= 2n. Sign bit 0 means a
+; positive term and sign bit 1 means a negative term.
+(def CbWidth (-> Nat Nat) (fn n Nat (succ (mul 2 n))))
+(def CbCount (-> Nat (-> Nat Nat) Nat)
+  (fn n Nat f (-> Nat Nat)
+    (rec (fn i Nat Nat) 0 (fn i Nat x Nat (add x (f i))) n)))
+(def CbDoubleSum (-> Nat CbSeries Nat)
+  (fn w Nat M CbSeries (CbCount w (fn i Nat (CbCount w (M i))))))
+(def CbEntry (-> Nat Nat CbSeries)
+  (fn n Nat s Nat k Nat l Nat
+    (mul (CbMatches (CbDegree k l) n) (CbMatches (CbSign k l) s))))
+(def CbLattice (-> Nat Nat Nat)
+  (fn n Nat s Nat (CbDoubleSum (CbWidth n) (CbEntry n s))))
+(def CbPent (-> Nat Prop)
+  (fn n Nat
+    (CbEq (add (CbEta n 0) (CbLattice n 1)) (add (CbEta n 1) (CbLattice n 0)))))
+
+; Single product and generalized pentagonal sum at every degree.
+(def EulerProduct (-> Nat CbSeries)
+  (rec (fn k Nat CbSeries) (CbEtaProduct 0)
+    (fn k Nat f CbSeries (CbFactor f (succ k)))))
+(def EulerTerms (-> Nat Nat Nat)
+  (fn n Nat s Nat
+    (CbCount (CbWidth (succ n)) (fn k Nat
+      (mul (CbMatches (CbPentagon k) n) (CbMatches (CbParity (CbPhase k)) s))))))
+(def EulerIdentity Prop
+  (Pi n Nat (Eq Nat (add (EulerProduct n n 0) (EulerTerms n 1))
+                    (add (EulerTerms n 0) (EulerProduct n n 1)))))

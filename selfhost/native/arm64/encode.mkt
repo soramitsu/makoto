@@ -1,0 +1,225 @@
+// A64 instructions, as the words of the machine code. All registers are 64
+// bits wide unless a comment says otherwise. Register 31 is the zero
+// register unless a comment says SP. A field out of range is an error of
+// the caller and stops the program. The branches are the exception. Their
+// distance comes from the input, so they return None if it is too large.
+
+pub const SP: u32 = 31;
+pub const ZERO: u32 = 31;
+
+// Three registers: d = n op m.
+pub const ADD: u32 = 0x8b000000;
+pub const ADDS: u32 = 0xab000000;
+pub const SUB: u32 = 0xcb000000;
+pub const SUBS: u32 = 0xeb000000;
+pub const AND: u32 = 0x8a000000;
+pub const ORR: u32 = 0xaa000000;
+pub const ORN: u32 = 0xaa200000;
+pub const EOR: u32 = 0xca000000;
+pub const MUL: u32 = 0x9b007c00;
+pub const SMULH: u32 = 0x9b407c00;
+pub const UMULH: u32 = 0x9bc07c00;
+pub const UDIV: u32 = 0x9ac00800;
+pub const SDIV: u32 = 0x9ac00c00;
+pub const LSL: u32 = 0x9ac02000;
+pub const LSR: u32 = 0x9ac02400;
+pub const ASR: u32 = 0x9ac02800;
+/// d = n + m, where register 31 as n is SP.
+pub const ADD_SP: u32 = 0x8b206000;
+
+// Two registers and a 12-bit immediate. Register 31 is SP, except as the
+// destination of the forms that set flags, where it discards the result.
+pub const ADD_IMMEDIATE: u32 = 0x91000000;
+pub const SUB_IMMEDIATE: u32 = 0xd1000000;
+pub const ADDS_IMMEDIATE: u32 = 0xb1000000;
+pub const SUBS_IMMEDIATE: u32 = 0xf1000000;
+/// Add to one of the four to scale the immediate by 4096.
+pub const SCALED: u32 = 0x400000;
+
+// Condition codes. Flipping the low bit negates one.
+pub const EQ: u32 = 0;
+pub const NE: u32 = 1;
+pub const HS: u32 = 2;
+pub const LO: u32 = 3;
+pub const VS: u32 = 6;
+pub const VC: u32 = 7;
+pub const HI: u32 = 8;
+pub const LS: u32 = 9;
+pub const GE: u32 = 10;
+pub const LT: u32 = 11;
+pub const GT: u32 = 12;
+pub const LE: u32 = 13;
+// Two more for branches only: a register is zero, or it is not.
+pub const Z: u32 = 16;
+pub const NZ: u32 = 17;
+
+// How a load extends a value of fewer than 64 bits.
+pub const STORE: u32 = 0;
+pub const LOAD: u32 = 0x400000;
+pub const LOAD_SIGNED: u32 = 0x800000;
+
+// Pairs of registers: x for eight bytes each and q for sixteen.
+pub const STORE_X: u32 = 0xa9000000;
+pub const LOAD_X: u32 = 0xa9400000;
+pub const STORE_Q: u32 = 0xad000000;
+pub const LOAD_Q: u32 = 0xad400000;
+
+pub fn registers(op: u32, d: u32, n: u32, m: u32) -> u32 {
+    assert d < 32 && n < 32 && m < 32;
+    op | (m <<% 16) | (n <<% 5) | d
+}
+
+/// The three-register forms from ADD to EOR take m shifted left.
+pub fn shifted(op: u32, d: u32, n: u32, m: u32, shift: u32) -> u32 {
+    assert shift < 64;
+    registers(op | (shift <<% 10), d, n, m)
+}
+
+pub fn immediate(op: u32, d: u32, n: u32, value: u32) -> u32 {
+    assert d < 32 && n < 32 && value < 4096;
+    op | (value <<% 10) | (n <<% 5) | d
+}
+
+/// d = a + n * m.
+pub fn multiply_add(d: u32, n: u32, m: u32, a: u32) -> u32 {
+    assert a < 32;
+    registers(0x9b000000 | (a <<% 10), d, n, m)
+}
+
+/// d = a - n * m.
+pub fn multiply_subtract(d: u32, n: u32, m: u32, a: u32) -> u32 {
+    assert a < 32;
+    registers(0x9b008000 | (a <<% 10), d, n, m)
+}
+
+/// Extend the low bits of n to 64.
+pub fn extend(d: u32, n: u32, bits: u32, signed: bool) -> u32 {
+    assert bits > 0 && bits <= 64;
+    let op = if signed { 0x93400000u32 } else { 0xd3400000u32 };
+    immediate(op, d, n, bits - 1)
+}
+
+/// Shift n right by a constant, with copies of the sign if signed.
+pub fn shift_right(d: u32, n: u32, count: u32, signed: bool) -> u32 {
+    assert count < 64;
+    let op = if signed { 0x93400000u32 } else { 0xd3400000u32 };
+    immediate(op | (count <<% 16), d, n, 63)
+}
+
+/// Shift n left by a constant.
+pub fn shift_left(d: u32, n: u32, count: u32) -> u32 {
+    assert count < 64;
+    immediate(0xd3400000 | (((64 - count) % 64) <<% 16), d, n, 63 - count)
+}
+
+/// Compare n with its own low bits, extended to 64. They are equal exactly
+/// when n is a value of the narrow type.
+pub fn compare_extended(n: u32, bits: u32, signed: bool) -> u32 {
+    assert bits == 8 || bits == 16 || bits == 32;
+    // 0, 1 and 2 for bytes, halves and words.
+    let size = bits / 16;
+    let option = if signed { size + 4 } else { size };
+    registers(0xeb200000 | (option <<% 13), 31, n, n)
+}
+
+/// Compare n with the sign of m, repeated in every bit.
+pub fn compare_sign(n: u32, m: u32) -> u32 { registers(0xeb80fc00, 31, n, m) }
+
+/// Set d to 1 if the condition holds and to 0 otherwise.
+pub fn set_if(d: u32, condition: u32) -> u32 {
+    assert d < 32 && condition < 14;
+    0x9a9f07e0 | ((condition ^ 1) <<% 12) | d
+}
+
+/// Set d to 16 bits of a constant at the given halfword. The other bits
+/// become 0, or 1 for the negated form, which also negates the 16 bits.
+pub fn move_wide(d: u32, half: u32, value: u32, negated: bool) -> u32 {
+    assert d < 31 && half < 4 && value < 65536;
+    let op = if negated { 0x92800000u32 } else { 0xd2800000u32 };
+    op | (half <<% 21) | (value <<% 5) | d
+}
+
+/// Replace 16 bits of d.
+pub fn move_keep(d: u32, half: u32, value: u32) -> u32 {
+    assert d < 31 && half < 4 && value < 65536;
+    0xf2800000 | (half <<% 21) | (value <<% 5) | d
+}
+
+// The size field of 1, 2, 4 or 8 bytes.
+fn size(bytes: u32) -> u32 {
+    if bytes == 1 { return 0; }
+    if bytes == 2 { return 0x40000000; }
+    if bytes == 4 { return 0x80000000; }
+    assert bytes == 8;
+    0xc0000000
+}
+
+/// Whether an instruction has room for the offset of a load or store.
+pub fn direct(offset: usize, bytes: usize) -> bool {
+    offset < 256 || (offset % bytes == 0 && offset / bytes < 4096)
+}
+
+/// Load or store x at n plus a direct offset. Register 31 as n is SP.
+pub fn memory(op: u32, x: u32, n: u32, offset: u32, bytes: u32) -> u32 {
+    let form = size(bytes) | op;
+    if offset % bytes == 0 { return immediate(0x39000000 | form, x, n, offset / bytes); }
+    assert x < 32 && n < 32 && offset < 256;
+    0x38000000 | form | (offset <<% 12) | (n <<% 5) | x
+}
+
+/// Load or store x at n plus m. Register 31 as n is SP.
+pub fn memory_at(op: u32, x: u32, n: u32, m: u32, bytes: u32) -> u32 {
+    registers(0x38206800 | size(bytes) | op, x, n, m)
+}
+
+/// Load or store two registers at n plus an offset, for one of the four
+/// constants above. Register 31 as n is SP.
+pub fn pair(op: u32, first: u32, second: u32, n: u32, offset: u32) -> u32 {
+    let bytes = if op >= STORE_Q { 16u32 } else { 8u32 };
+    assert first < 32 && second < 32 && n < 32 && (first != second || op == STORE_X);
+    assert offset % bytes == 0 && offset / bytes < 64;
+    op | ((offset / bytes) <<% 15) | (second <<% 10) | (n <<% 5) | first
+}
+
+/// Push the frame record: x29 and x30 below SP, which moves down by 16.
+pub fn push_record() -> u32 { 0xa9bf7bfd }
+
+pub fn pop_record() -> u32 { 0xa8c17bfd }
+
+pub fn ret() -> u32 { 0xd65f03c0 }
+
+// The distance between two instructions as a field of the given width, or
+// None if it is too far. Positions count instructions.
+fn distance(from: usize, to: usize, bits: u32) -> Option<u32> {
+    let half = 1usize <<% (bits - 1);
+    if to >= from {
+        let forward = to - from;
+        if forward >= half { return None; }
+        return Some(forward as u32);
+    }
+    let backward = from - to;
+    if backward > half { return None; }
+    Some((2 * half - backward) as u32)
+}
+
+pub fn branch(from: usize, to: usize) -> Option<u32> {
+    let field = distance(from, to, 26)?;
+    Some(0x14000000 | field)
+}
+
+/// Branch if the condition holds. Only Z and NZ read the register.
+pub fn conditional(from: usize, to: usize, condition: u32, x: u32) -> Option<u32> {
+    assert x < 32 && (condition < 14 || condition == Z || condition == NZ);
+    let field = distance(from, to, 19)?;
+    if condition >= Z { return Some(0xb4000000 | ((condition - Z) <<% 24) | (field <<% 5) | x); }
+    Some(0x54000000 | (field <<% 5) | condition)
+}
+
+/// A call whose target the linker fills in.
+pub fn call() -> u32 { 0x94000000 }
+
+/// The page of an address that the linker fills in.
+pub fn page(d: u32) -> u32 {
+    assert d < 32;
+    0x90000000 | d
+}

@@ -1,0 +1,375 @@
+// Canonical package policy for the informational specification review.
+// The resolver validates Kamotsu.toml first. Its line-oriented grammar
+// allows us to read verification keys without inferring them from source.
+use std::bytes::equal;
+use std::byte_index::Key;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+fn byte(s: &[u8], pos: usize) -> u8 {
+    if pos < s.len() { s[pos] } else { 0u8 }
+}
+
+fn skip(s: &[u8], start: usize, lines: bool) -> usize {
+    let mut i = start;
+    while i < s.len() {
+        let c = s[i];
+        if lines && c == 35 {
+            while i < s.len() && s[i] != 10 { i += 1; }
+        } else if c == 32 || c == 9 || (lines && (c == 10 || c == 13)) {
+            i += 1;
+        } else { break; }
+    }
+    i
+}
+
+// Only a genuine key in [verification] counts. Library module names,
+// dependency names, file names and comments can contain the same words.
+#[derive(Copy)]
+struct Requirements {
+    memory: bool, arithmetic: bool, functional: bool,
+    sequential: bool, dependencies: bool, ledger: bool,
+}
+
+fn requirements(s: &[u8]) -> Option<Requirements> {
+    if !manifest::manifest_valid(&s) { return None; }
+    let mut v = Requirements { memory:false, arithmetic:false, functional:false,
+        sequential:false, dependencies:false, ledger:false };
+    let mut reading = false;
+    let mut p = skip(&s,0,true);
+    while p < s.len() {
+        if s[p] == 91 {
+            let name = skip(&s,p+1,false);
+            reading = equal(&s[name..manifest::manifest_end(&s,name)],b"verification");
+        } else if reading {
+            // In the checked bootstrap subset these entries have a single
+            // accepted value each. Refuse any future grammar expansion here.
+            let stop = manifest::manifest_end(&s,p);
+            let eq = skip(&s,stop,false);
+            if byte(&s,eq) != 61 { return None; }
+            let value = skip(&s,eq+1,false);
+            if equal(&s[p..stop],b"verified_dependencies") {
+                if !equal(&s[value..manifest::manifest_end(&s,value)],b"true") { return None; }
+                v.dependencies = true;
+            } else if equal(&s[p..stop],b"verified_codegen") || equal(&s[p..stop],b"allow_unproven_assumptions") {
+                if !equal(&s[value..manifest::manifest_end(&s,value)],b"false") { return None; }
+                if equal(&s[p..stop],b"allow_unproven_assumptions") { v.ledger = true; }
+            } else {
+                if value >= s.len() || !equal(&s[value+1..manifest::manifest_end(&s,value+1)],b"required") { return None; }
+                if equal(&s[p..stop],b"memory_safety") { v.memory = true; }
+                else if equal(&s[p..stop],b"arithmetic_safety") { v.arithmetic = true; }
+                else if equal(&s[p..stop],b"functional_correctness") { v.functional = true; }
+                else if equal(&s[p..stop],b"concurrency_safety") { v.sequential = true; }
+                else { return None; }
+            }
+        }
+        while p < s.len() && s[p] != 10 { p += 1; }
+        p = skip(&s,p,true);
+    }
+    Some(v)
+}
+
+fn flag(w: &mut Writer, enabled: bool) uses alloc {
+    if enabled { put(&mut w,b"true"); } else { put(&mut w,b"false"); }
+}
+
+fn families(w: &mut Writer, v: &Requirements) uses alloc {
+    // The verification families have their own order, independent of
+    // alphabetical order and the order of the manifest declarations.
+    put(&mut w,b"[");
+    if v.memory { put(&mut w,b"\"memory_safety\""); }
+    if v.arithmetic {
+        if v.memory { put(&mut w,b","); }
+        put(&mut w,b"\"arithmetic_safety\"");
+    }
+    if v.functional {
+        if v.memory || v.arithmetic { put(&mut w,b","); }
+        put(&mut w,b"\"functional_correctness\",\"termination\",\"spec_wellformedness\",\"specification_evidence\"");
+    }
+    put(&mut w,b"]");
+}
+
+// The granted set comes from Kamotsu.toml. Kotowari.toml's allow list
+// is a separate ceiling, which can even be empty.
+pub fn grants(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !manifest::manifest_valid(&doc) { return None; }
+    let mut w = writer();
+    put(&mut w,b"[");
+    let mut comma = false;
+    let names = b"alloc env fs io net rand thread time ";
+    let mut start = 0usize;
+    for i in 0usize..names.len() {
+        if names[i] != 32 { continue; }
+        if manifest::manifest_cap(&doc,&names[start..i]) {
+            if comma { put(&mut w,b","); }
+            put(&mut w,b"\"");
+            put(&mut w,&names[start..i]);
+            put(&mut w,b"\"");
+            comma = true;
+        }
+        start = i+1;
+    }
+    put(&mut w,b"]");
+    finish(w)
+}
+
+// Only ordinary tables, known keys and literal values enter the policy.
+// String contents are whitelisted below, so these spans never need
+// escaping when written as JSON. Refuse unsupported TOML spellings.
+#[derive(Copy)]
+struct Span { start: usize, end: usize, next: usize }
+
+fn token(s: &[u8], p: usize, quoted: bool) -> Option<Span> {
+    let c = byte(&s,p);
+    if c == 34 || c == 39 {
+        let mut end = p + 1;
+        while end < s.len() && s[end] != c { end += 1; }
+        if end == s.len() { return None; }
+        return Some(Span { start:p+1, end:end, next:end+1 });
+    }
+    if quoted { return None; }
+    let end = manifest::manifest_end(&s,p);
+    if end <= p { return None; }
+    Some(Span { start:p, end:end, next:end })
+}
+
+fn kernel(name: &[u8]) -> bool {
+    if name.len() != 71 || !equal(&name[0..7],b"sha256:") { return false; }
+    for i in 7usize..71 {
+        let c = name[i];
+        if !(48 <= c && c <= 57) && !(97 <= c && c <= 102) { return false; }
+    }
+    true
+}
+
+fn permitted(name: &[u8], modern: bool) -> bool {
+    if equal(&name,b"io") { return true; }
+    modern && (equal(&name,b"alloc") || equal(&name,b"env") || equal(&name,b"fs")
+        || equal(&name,b"net") || equal(&name,b"rand") || equal(&name,b"thread") || equal(&name,b"time"))
+}
+
+fn list(s: &[u8], p: usize, kernels: bool, modern: bool, items: &mut Vec<Key>) -> Option<usize> uses alloc {
+    if byte(&s,p) != 91 { return None; }
+    let mut i = skip(&s,p+1,true);
+    while i < s.len() && s[i] != 93 {
+        let v = token(&s,i,true)?;
+        if kernels {
+            if !kernel(&s[v.start..v.end]) { return None; }
+        } else if !permitted(&s[v.start..v.end],modern) { return None; }
+        if !vec_try_reserve(&mut items,1) { return None; }
+        vec_push(&mut items,Key { start:v.start, end:v.end, value:0 });
+        i = skip(&s,v.next,true);
+        if byte(&s,i) == 93 { break; }
+        if byte(&s,i) != 44 { return None; }
+        i = skip(&s,i+1,true);
+    }
+    if byte(&s,i) != 93 || !std::byte_index::sort_unique(&s,&mut items) { return None; }
+    Some(i+1)
+}
+
+// A nonnegative TOML integer below 2^32. Base prefixes take no sign.
+// Allow underscores only between digits, and reject decimal leading zeros.
+fn count(text: &[u8]) -> Option<u64> {
+    let mut p = 0usize;
+    let mut base = 10u64;
+    if byte(&text,0) == 45 || byte(&text,0) == 43 { p = 1; }
+    else if text.len() > 2 && text[0] == 48 {
+        if text[1] == 120 { base = 16; }
+        if text[1] == 111 { base = 8; }
+        if text[1] == 98 { base = 2; }
+        if base != 10 { p = 2; }
+    }
+    if base == 10 && byte(&text,p) == 48 && text.len() != p+1 { return None; }
+    let mut n = 0u64;
+    let mut digit = false;
+    while p < text.len() {
+        let c = text[p];
+        p += 1;
+        if c == 95 && digit { digit = false; continue; }
+        let mut d = 16u64;
+        if 48 <= c && c <= 57 { d = (c-48) as u64; }
+        if 65 <= c && c <= 70 { d = (c-55) as u64; }
+        if 97 <= c && c <= 102 { d = (c-87) as u64; }
+        if d >= base { return None; }
+        digit = true;
+        n = n*base+d;
+        if n > 4294967295 { return None; }
+    }
+    if !digit || (n != 0 && text[0] == 45) { return None; }
+    Some(n)
+}
+
+fn table_id(name: &[u8]) -> usize {
+    if equal(&name,b"policy") { return 1; }
+    if equal(&name,b"specification") { return 2; }
+    if equal(&name,b"capabilities") { return 4; }
+    if equal(&name,b"reproducibility") { return 8; }
+    if equal(&name,b"updates") { return 16; }
+    0
+}
+
+const STAGE: usize = 1;
+const KERNELS: usize = 2;
+const PARTIAL: usize = 4;
+const SEALED: usize = 8;
+const POSITIVE: usize = 16;
+const NEGATIVE: usize = 32;
+const ATTESTATIONS: usize = 64;
+const ALLOW: usize = 128;
+const REBUILD: usize = 256;
+const CERTIFIED: usize = 512;
+
+fn key_id(table: usize, name: &[u8], modern: bool) -> usize {
+    if table == 1 {
+        if equal(&name,b"minimum_stage") { return STAGE; }
+        if equal(&name,b"kernels") { return KERNELS; }
+        if modern && equal(&name,b"allow_partial") { return PARTIAL; }
+    }
+    if table == 2 {
+        if equal(&name,b"public_contracts_in_spec_files") { return SEALED; }
+        if equal(&name,b"positive_examples") { return POSITIVE; }
+        if equal(&name,b"negative_examples") { return NEGATIVE; }
+        if equal(&name,b"review_attestations") { return ATTESTATIONS; }
+        // A package may never choose its own reviewers.
+    }
+    if table == 4 && equal(&name,b"allow") { return ALLOW; }
+    if table == 8 && equal(&name,b"rebuild") { return REBUILD; }
+    if table == 16 && equal(&name,b"require_certified") { return CERTIFIED; }
+    0
+}
+
+struct Policy {
+    stage: u64, allow_partial: bool, rebuild: bool,
+    positive: u64, negative: u64, attestations: u64,
+    explicit_allow: bool,
+}
+
+fn value(s: &[u8], p: usize, key: usize, policy: &mut Policy) -> Option<usize> {
+    if key == STAGE {
+        let v = token(&s,p,true)?;
+        if v.end-v.start != 2 || s[v.start] != 83 { return None; }
+        let c = s[v.start+1];
+        if c < 48 || c > 52 { return None; }
+        policy.stage = (c-48) as u64;
+        return Some(v.next);
+    }
+    let mut i = p;
+    if byte(&s,p) == 43 { i += 1; }
+    let stop = manifest::manifest_end(&s,i);
+    if key == POSITIVE || key == NEGATIVE || key == ATTESTATIONS {
+        let n = count(&s[p..stop])?;
+        if key == POSITIVE && n > policy.positive { policy.positive = n; }
+        if key == NEGATIVE && n > policy.negative { policy.negative = n; }
+        if key == ATTESTATIONS { policy.attestations = n; }
+    } else {
+        let enabled = equal(&s[p..stop],b"true");
+        if !enabled && !equal(&s[p..stop],b"false") { return None; }
+        if key == PARTIAL { policy.allow_partial = enabled; }
+        if key == REBUILD { policy.rebuild = enabled; }
+        // The package defaults already require sealed contracts.
+        // [updates] is validated but excluded from the policy identity.
+    }
+    Some(stop)
+}
+
+fn parse(s: &[u8], modern: bool, policy: &mut Policy, kernels: &mut Vec<Key>, allow: &mut Vec<Key>) -> Option<()> uses alloc {
+    if s.len() > 16777216 || !std::utf8::valid(&s) { return None; }
+    for i in 0usize..s.len() {
+        let c = s[i];
+        if c == 13 {
+            if byte(&s,i+1) != 10 { return None; }
+        } else if c == 127 || (c < 32 && c != 9 && c != 10) { return None; }
+    }
+    let mut p = skip(&s,0,true);
+    let mut table = 0usize;
+    let mut tables = 0usize;
+    let mut keys = 0usize;
+    while p < s.len() {
+        if s[p] == 91 {
+            let header = token(&s,skip(&s,p+1,false),false)?;
+            table = table_id(&s[header.start..header.end]);
+            if table == 0 || (tables & table) != 0 { return None; }
+            tables |= table;
+            let close = skip(&s,header.next,false);
+            if byte(&s,close) != 93 { return None; }
+            p = close+1;
+        } else {
+            let name = token(&s,p,false)?;
+            let key = key_id(table,&s[name.start..name.end],modern);
+            if key == 0 || (keys & key) != 0 { return None; }
+            keys |= key;
+            let eq = skip(&s,name.next,false);
+            if byte(&s,eq) != 61 { return None; }
+            p = skip(&s,eq+1,false);
+            if key == KERNELS { p = list(&s,p,true,modern,&mut kernels)?; }
+            else if key == ALLOW {
+                policy.explicit_allow = true;
+                p = list(&s,p,false,modern,&mut allow)?;
+            } else { p = value(&s,p,key,&mut policy)?; }
+        }
+        p = skip(&s,p,false);
+        let c = byte(&s,p);
+        if p < s.len() && c != 35 && c != 10 && c != 13 { return None; }
+        p = skip(&s,p,true);
+    }
+    Some(())
+}
+
+fn strings(out: &mut Writer, s: &[u8], keys: &[Key]) uses alloc {
+    put(&mut out,b"[");
+    for i in 0usize..keys.len() {
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&s[keys[i].start..keys[i].end]);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"]");
+}
+
+// Missing Kotowari.toml leaves the ceiling unrestricted and does not
+// request a rebuild. A present but empty file inherits the strict defaults.
+// The manifest and the policy can only increase source example minima.
+pub fn canonical(doc: &[u8], kotowari: &[u8], present: bool) -> Option<Vec<u8>> uses alloc {
+    let v = requirements(&doc)?;
+    let mut p = Policy { stage:0, allow_partial:false, rebuild:present,
+        positive:1, negative:1, attestations:0, explicit_allow:false };
+    let mut kernels: Vec<Key> = vec_new();
+    let mut allow: Vec<Key> = vec_new();
+    if present {
+        parse(&kotowari,manifest::manifest_02(&doc),&mut p,&mut kernels,&mut allow)?;
+    } else if kotowari.len() != 0 { return None; }
+
+    let mut w = writer();
+    put(&mut w,b"{");
+    if p.allow_partial { put(&mut w,b"\"allow_partial\":true,"); }
+    put(&mut w,b"\"capabilities\":");
+    if p.explicit_allow { strings(&mut w,&kotowari,&allow); }
+    else if present { put(&mut w,b"[\"io\"]"); }
+    else { put(&mut w,b"null"); }
+    put(&mut w,b",\"empty_ledger\":");
+    flag(&mut w,v.ledger);
+    put(&mut w,b",\"families\":");
+    families(&mut w,&v);
+    put(&mut w,b",\"kernels\":");
+    if kernels.len() == 0 { put(&mut w,b"null"); }
+    else { strings(&mut w,&kotowari,&kernels); }
+    put(&mut w,b",\"minimum_stage\":\"S");
+    number(&mut w,p.stage);
+    put(&mut w,b"\",\"negative_examples\":");
+    number(&mut w,p.negative);
+    put(&mut w,b",\"policy\":1,\"positive_examples\":");
+    number(&mut w,p.positive);
+    put(&mut w,b",\"public_contracts_in_spec_files\":true,\"rebuild\":");
+    flag(&mut w,p.rebuild);
+    put(&mut w,b",\"review_attestations\":");
+    number(&mut w,p.attestations);
+    put(&mut w,b",\"reviewers\":null,\"sequential_only\":");
+    flag(&mut w,v.sequential);
+    put(&mut w,b",\"unproven_assumptions_requested\":false,\"verified_codegen\":false,\"verified_dependencies\":");
+    flag(&mut w,v.dependencies);
+    put(&mut w,b"}");
+    finish(w)
+}

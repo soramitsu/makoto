@@ -1,0 +1,246 @@
+// Fit row counts and byte pairs together. Build the expected sequences
+// independently of the learned selectors and fitted networks.
+mod data;
+mod network;
+mod readout;
+mod search;
+mod forest;
+mod train;
+mod heap;
+mod gate;
+mod emissions;
+mod tree;
+mod graph;
+mod graph_tests;
+mod timing;
+
+fn emit(labels: &mut Vec<u8>, copies: usize, a: u8, b: u8) uses alloc {
+    for i in 0usize..copies {
+        vec_push(&mut labels, a);
+        vec_push(&mut labels, b);
+    }
+}
+
+fn ring(rows: &mut Vec<u64>, n: usize, seed: usize) uses alloc {
+    assert vec_try_reserve(&mut rows, 4 + 3*n);
+    vec_push(&mut rows, n as u64);
+    vec_push(&mut rows, n as u64);
+    vec_push(&mut rows, 0u64);
+    vec_push(&mut rows, 0u64);
+    for i in 0usize..n {
+        let a = (seed + 23*i) % 256;
+        let b = (seed*51 + i) % 256;
+        let mut flag = (seed*3 + 7*i) % 10;
+        if seed == 0 { flag = 4; }
+        if seed == 1 { flag = 5; }
+        vec_push(&mut rows, (a + 256*b + 65536*flag) as u64);
+    }
+    for i in 0usize..n {
+        let dst = (i+1) % n;
+        vec_push(&mut rows, (i + 65536*dst) as u64);
+        vec_push(&mut rows, 0u64);
+    }
+}
+
+// The flag belongs to the receiver. Both output bytes come from its
+// predecessor, including the wraparound edge into the first vertex.
+fn predecessor(g: &[u64], labels: &mut Vec<u8>, copies: usize) uses alloc {
+    let n = g[0] as usize;
+    assert vec_try_reserve(&mut labels, 2*copies*n);
+    for i in 0usize..n {
+        if g[4+i] / 65536 >= 5 {
+            let prev = g[4+(i+n-1)%n];
+            emit(&mut labels, copies, (prev%256) as u8, ((prev/256)%256) as u8);
+        }
+    }
+}
+
+fn clip(x: i64) -> i64 {
+    if x < 0 { return 0; }
+    if x > 255 { return 255; }
+    x
+}
+
+// Reset both totals at each new leaf. All child indices refer to the
+// complete forest, including the earlier chains.
+fn chain(nodes: &mut Vec<u64>, labels: &mut Vec<u8>, depth: usize,
+         seed: usize, copies: usize) uses alloc {
+    assert vec_try_reserve(&mut nodes, 5*depth);
+    assert vec_try_reserve(&mut labels, 2*copies*depth);
+    let mut first = 0i64;
+    let mut second = 0i64;
+    for j in 0usize..depth {
+        let score = ((seed*3 + j*31) % 11) as i64 - 5;
+        let balance = ((seed*7 + j*17) % 13) as i64 - 6;
+        let flag = (j*13 + seed) % 10;
+        let mut left = u64::MAX;
+        let mut right = u64::MAX;
+        if j != 0 {
+            let child = (nodes.len()/5 - 1) as u64;
+            if j % 2 == 0 { left = child; } else { right = child; }
+        }
+        vec_push(&mut nodes, score as% u64);
+        vec_push(&mut nodes, balance as% u64);
+        vec_push(&mut nodes, flag as u64);
+        vec_push(&mut nodes, left);
+        vec_push(&mut nodes, right);
+        first = clip(first + score);
+        second = clip(second + balance);
+        if flag >= 5 { emit(&mut labels, copies, first as u8, second as u8); }
+    }
+}
+
+fn same_model(actual: &[u64], expected: &[u64]) {
+    assert actual.len() == expected.len();
+    for i in 0usize..actual.len() { assert actual[i] == expected[i]; }
+}
+
+fn same_output(actual: &[u8], expected: &[u8]) {
+    assert actual.len() == expected.len();
+    for i in 0usize..actual.len() { assert actual[i] == expected[i]; }
+}
+
+fn fit_time(rings: bool, copies: usize, ns: u64) uses io {
+    if rings { print_str("Fit 32 rings, 0 or "); }
+    else { print_str("Fit 32 chains, 0 or "); }
+    print_uint(copies as u64);
+    print_str(" copies");
+    let length = if rings { 27usize } else { 28usize };
+    timing::wide(length, 56, ns);
+}
+
+fn predict(input: &[u64], model: &[u64], rings: bool) -> Option<Vec<u8>> uses alloc {
+    if rings { return graph::predict(&input, &model); }
+    tree::predict(&input, &model)
+}
+
+fn measure(input: &[u64], model: &[u64], expected: &[u8], rings: bool) -> Option<()> uses alloc, time, io {
+    let first = predict(&input, &model, rings)?;
+    let mut times = [0u64;11];
+    for i in 0usize..11 {
+        let start = os_steady_ns();
+        let actual = predict(&input, &model, rings)?;
+        timing::record(&mut times, i, start);
+        same_output(&actual, &first);
+    }
+    let rows = (expected.len()/2) as u64;
+    let mut length = 35usize;
+    if rings { print_str("Predict 4096 vertices, "); }
+    else {
+        let depth = (input.len()/5) as u64;
+        print_str("Predict depth ");
+        print_uint(depth);
+        print_str(", ");
+        length = 28 + timing::digits(depth);
+    }
+    print_uint(rows);
+    print_str(" output rows");
+    timing::wide(length + timing::digits(rows), 56, times[5]);
+    same_output(&first, &expected);
+    Some(())
+}
+
+fn graphs(copies: usize) -> Option<()> uses alloc, time, io {
+    let mut rows: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    let mut lengths = [0usize;32];
+    for i in 0usize..32 {
+        let start = rows.len();
+        let before = labels.len();
+        ring(&mut rows, 16+i, i);
+        predecessor(&rows[start..rows.len()], &mut labels, copies);
+        lengths[i] = (labels.len()-before)/2;
+    }
+    let models = graph::fit(&rows, &labels, &lengths, 3, 0, 2, 2, 2)?;
+    assert models.len() >= graph::WORDS;
+    let mut times = [0u64;11];
+    // The benchmark evaluates the first fitted depth.
+    for i in 0usize..11 {
+        let start = os_steady_ns();
+        let actual = graph::fit(&rows, &labels, &lengths, 3, 0, 2, 2, 2)?;
+        timing::record(&mut times, i, start);
+        assert actual.len() >= graph::WORDS;
+        same_model(&actual[0..graph::WORDS], &models[0..graph::WORDS]);
+    }
+    fit_time(true, copies, times[5]);
+    let seeds = [0usize,1,93];
+    for i in 0usize..3 {
+        let mut g: Vec<u64> = vec_new();
+        let mut expected: Vec<u8> = vec_new();
+        ring(&mut g, 4096, seeds[i]);
+        predecessor(&g, &mut expected, copies);
+        measure(&g, &models[0..graph::WORDS], &expected, true)?;
+    }
+    Some(())
+}
+
+fn trees(copies: usize) -> Option<()> uses alloc, time, io {
+    let mut nodes: Vec<u64> = vec_new();
+    let mut roots = [0usize;32];
+    let mut labels: Vec<u8> = vec_new();
+    let mut lengths = [0usize;32];
+    for i in 0usize..32 {
+        let before = labels.len();
+        chain(&mut nodes, &mut labels, i+1, i, copies);
+        roots[i] = nodes.len()/5 - 1;
+        lengths[i] = (labels.len()-before)/2;
+    }
+    let model = tree::fit(&nodes, 3, 2, &roots, &labels, &lengths, 2, 2)?;
+    let mut times = [0u64;11];
+    for i in 0usize..11 {
+        let start = os_steady_ns();
+        let actual = tree::fit(&nodes, 3, 2, &roots, &labels, &lengths, 2, 2)?;
+        timing::record(&mut times, i, start);
+        same_model(&actual, &model);
+    }
+    fit_time(false, copies, times[5]);
+    let depths = [4096usize,262144];
+    for i in 0usize..2 {
+        let mut held: Vec<u64> = vec_new();
+        let mut expected: Vec<u8> = vec_new();
+        chain(&mut held, &mut expected, depths[i], 51, copies);
+        measure(&held, &model, &expected, false)?;
+    }
+    Some(())
+}
+
+fn main() uses alloc, time, io {
+    let copies = [1usize,4];
+    for i in 0usize..2 {
+        assert graphs(copies[i]) == Some(());
+        assert trees(copies[i]) == Some(());
+    }
+}
+
+#[test]
+fn receiver_filter() uses alloc {
+    let mut g: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    ring(&mut g, 4, 0);
+    predecessor(&g, &mut labels, 4);
+    assert labels.len() == 0;
+    ring(&mut g, 4, 1);
+    predecessor(&g[16..32], &mut labels, 1);
+    let full = [70u8,54,1,51,24,52,47,53];
+    same_output(&labels, &full);
+    ring(&mut g, 4, 2);
+    predecessor(&g[32..48], &mut labels, 4);
+    let repeated = [71u8,105,71,105,71,105,71,105,48,104,48,104,48,104,48,104];
+    same_output(&labels[8..labels.len()], &repeated);
+    assert g[32+14] == 3 && g[32+15] == 0;
+}
+
+#[test]
+fn separate_chains() uses alloc {
+    let mut nodes: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    chain(&mut nodes, &mut labels, 6, 0, 1);
+    chain(&mut nodes, &mut labels, 6, 1, 1);
+    assert nodes.len() == 60 && nodes[0] as% i64 == -5;
+    assert nodes[33] == u64::MAX && nodes[34] == u64::MAX;
+    assert nodes[38] == u64::MAX && nodes[39] == 6;
+    assert nodes[43] == 7 && nodes[44] == u64::MAX;
+    let expected = [6u8,2,6,8,0,6,5,2,8,1];
+    same_output(&labels, &expected);
+    assert clip(-1) == 0 && clip(255) == 255 && clip(256) == 255;
+}

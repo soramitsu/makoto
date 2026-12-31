@@ -1,0 +1,332 @@
+// Lower a frozen bit forest without consulting the teacher. Try the first
+// shared Boolean guard, then whole-word masks, then the original decisions.
+use forest::Forest;
+use std::bytes::append_decimal;
+use std::bytes::equal;
+
+// The replacement linker accepts at most this many bytes. Apply the
+// limit before copying projections, which can recur in many decisions.
+pub const SOURCE: usize = 262144;
+
+fn append(out: &mut Vec<u8>, data: &[u8]) -> bool uses alloc {
+    if out.len() > SOURCE || data.len() > SOURCE-out.len() { return false; }
+    std::bytes::append(&mut out,&data)
+}
+
+fn word(width: usize) -> bool {
+    width == 8 || width == 16 || width == 32 || width == 64
+}
+
+fn contains(f: &Forest, node: usize, test: usize) -> bool
+    decreases node
+{
+    node >= 2 && (f.tests[node] == test || contains(&f, f.low[node], test)
+        || contains(&f, f.high[node], test))
+}
+
+// The representatives point into the original forest. Different nodes
+// can describe identical trees after a guard is fixed.
+fn same(f: &Forest, reps: &[usize], a: usize, b: usize) -> bool
+    decreases a
+{
+    if a == b { return true; }
+    if a < 2 || b < 2 || f.tests[a] != f.tests[b] { return false; }
+    same(&f, &reps, reps[f.low[a]], reps[f.low[b]])
+        && same(&f, &reps, reps[f.high[a]], reps[f.high[b]])
+}
+
+fn restrict(f: &Forest, guard: usize, value: bool, reps: &mut [usize]) {
+    for i in 2usize..f.tests.len() {
+        let lo = reps[f.low[i]];
+        let hi = reps[f.high[i]];
+        if f.tests[i] == guard {
+            reps[i] = if value { hi } else { lo };
+        } else if same(&f, &reps, lo, hi) {
+            reps[i] = lo;
+        } else {
+            reps[i] = i;
+        }
+    }
+}
+
+fn constant(width: usize, on: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if !on && !append(&mut out, b"0") { return None; }
+    if !append(&mut out, b"u") || !append_decimal(&mut out, width as u64) { return None; }
+    if on && !append(&mut out, b"::MAX") { return None; }
+    Some(out)
+}
+
+fn select(mask: &[u8], low: &[u8], high: &[u8], width: usize) -> Option<Vec<u8>> uses alloc {
+    if equal(&low, &high) { return std::bytes::copy(&low); }
+    let zero = constant(width, false)?;
+    let ones = constant(width, true)?;
+    let mut out: Vec<u8> = vec_new();
+    if equal(&low, &zero) {
+        if equal(&high, &ones) { return std::bytes::copy(&mask); }
+        if !append(&mut out, b"(") || !append(&mut out, &mask) || !append(&mut out, b" & ")
+            || !append(&mut out, &high) || !append(&mut out, b")") { return None; }
+    } else if equal(&high, &zero) {
+        if equal(&low, &ones) {
+            if !append(&mut out, b"(!") || !append(&mut out, &mask) || !append(&mut out, b")") { return None; }
+        } else if !append(&mut out, b"((!") || !append(&mut out, &mask) || !append(&mut out, b") & ")
+            || !append(&mut out, &low) || !append(&mut out, b")") { return None; }
+    } else if !append(&mut out, b"((") || !append(&mut out, &mask) || !append(&mut out, b" & ")
+        || !append(&mut out, &high) || !append(&mut out, b") | ((!") || !append(&mut out, &mask)
+        || !append(&mut out, b") & ") || !append(&mut out, &low) || !append(&mut out, b"))") {
+        return None;
+    }
+    Some(out)
+}
+
+// Lane i must test bit i of the same word in every tree. A mix of
+// constants and tests is not an aligned word.
+fn packed(f: &Forest, widths: &[usize], code: &[u8], paths: &[usize], reps: &[usize],
+          roots: &[usize], depth: usize) -> Option<Vec<u8>> uses alloc
+    decreases depth
+{
+    let width = roots.len();
+    let first = reps[roots[0]];
+    if first < 2 {
+        for i in 1usize..width {
+            if reps[roots[i]] != first { return None; }
+        }
+        return constant(width, first == 1);
+    }
+    let column = f.tests[first]/64;
+    if width != widths[column] || depth == 0 { return None; }
+    let mut lows = [0usize; 64];
+    let mut highs = [0usize; 64];
+    for i in 0usize..width {
+        let node = reps[roots[i]];
+        if node < 2 || f.tests[node] != 64*column+i { return None; }
+        lows[i] = f.low[node];
+        highs[i] = f.high[node];
+    }
+    let lo = packed(&f, &widths, &code, &paths, &reps, &lows[0..width], depth-1)?;
+    let hi = packed(&f, &widths, &code, &paths, &reps, &highs[0..width], depth-1)?;
+    select(&code[paths[column]..paths[column+1]], &lo, &hi, width)
+}
+
+fn guarded(f: &Forest, widths: &[usize], code: &[u8], paths: &[usize], reps: &mut [usize],
+           test: usize) -> Option<Vec<u8>> uses alloc {
+    restrict(&f, test, true, &mut reps);
+    let yes = packed(&f, &widths, &code, &paths, &reps, &f.roots, 32)?;
+    restrict(&f, test, false, &mut reps);
+    let no = packed(&f, &widths, &code, &paths, &reps, &f.roots, 32)?;
+    let col = test/64;
+    let mut out: Vec<u8> = vec_new();
+    if !append(&mut out, b"if ") || !append(&mut out, &code[paths[col]..paths[col+1]])
+        || !append(&mut out, b" { ") || !append(&mut out, &yes)
+        || !append(&mut out, b" } else { ") || !append(&mut out, &no)
+        || !append(&mut out, b" }") { return None; }
+    Some(out)
+}
+
+fn write_bit(f: &Forest, widths: &[usize], code: &[u8], paths: &[usize],
+             node: usize, index: usize, out: &mut Vec<u8>) -> bool uses alloc
+    decreases node
+{
+    if node < 2 {
+        return append_decimal(&mut out, (node as u64) << (index as u32))
+            && append(&mut out, b"u") && append_decimal(&mut out, f.roots.len() as u64);
+    }
+    let test = f.tests[node];
+    let col = test/64;
+    if !append(&mut out, b"(if ") { return false; }
+    if widths[col] != 1 && !append(&mut out, b"(") { return false; }
+    if !append(&mut out, &code[paths[col]..paths[col+1]]) { return false; }
+    if widths[col] != 1 && (!append(&mut out, b" & ")
+        || !append_decimal(&mut out, 1u64 << ((test%64) as u32))
+        || !append(&mut out, b") != 0")) { return false; }
+    append(&mut out, b" { ")
+        && write_bit(&f, &widths, &code, &paths, f.high[node], index, &mut out)
+        && append(&mut out, b" } else { ")
+        && write_bit(&f, &widths, &code, &paths, f.low[node], index, &mut out)
+        && append(&mut out, b" })")
+}
+
+// Paths are offsets into concatenated, typed expressions supplied by the
+// caller. A projection omitted for an inactive column has an empty span.
+pub fn expression(f: &Forest, widths: &[usize], code: &[u8], paths: &[usize])
+    -> Option<Vec<u8>> uses alloc {
+    let n = widths.len();
+    if !word(f.roots.len()) || paths.len() != n+1 || paths[0] != 0
+        || paths[n] != code.len() || !forest::valid(&f) { return None; }
+    for i in 0usize..n {
+        if paths[i] > paths[i+1] || (widths[i] != 1 && !word(widths[i])) { return None; }
+    }
+    let active = forest::active(&f);
+    for i in 0usize..active.len() {
+        let test = active[i];
+        let col = test/64;
+        if col >= n || test%64 >= widths[col] || paths[col] == paths[col+1]
+            || paths[col+1]-paths[col] > SOURCE { return None; }
+    }
+    let mut reps: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut reps, f.tests.len()) { return None; }
+    for i in 0usize..f.tests.len() { vec_push(&mut reps, i); }
+    for i in 0usize..active.len() {
+        let test = active[i];
+        if widths[test/64] != 1 { continue; }
+        let mut shared = true;
+        for j in 0usize..f.roots.len() {
+            if !contains(&f, f.roots[j], test) { shared = false; break; }
+        }
+        if shared {
+            let branch = guarded(&f, &widths, &code, &paths, &mut reps, test);
+            match branch {
+                Some(text) => { return std::bytes::copy(&text); },
+                None => {},
+            }
+            // Undo even a partially successful restriction before fallback.
+            for j in 2usize..reps.len() { reps[j] = j; }
+            break;
+        }
+    }
+    let whole = packed(&f, &widths, &code, &paths, &reps, &f.roots, 32);
+    match whole {
+        Some(text) => { return std::bytes::copy(&text); },
+        None => {},
+    }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..f.roots.len() {
+        if f.roots[i] != 0 {
+            if out.len() != 0 && !append(&mut out, b" | ") { return None; }
+            if !write_bit(&f, &widths, &code, &paths, f.roots[i], i, &mut out)
+                || out.len() > SOURCE { return None; }
+        }
+    }
+    Some(out)
+}
+
+fn test_node(f: &mut Forest, test: usize, low: usize, high: usize) -> usize uses alloc {
+    let i = f.tests.len();
+    assert vec_try_reserve(&mut f.tests, 1) && vec_try_reserve(&mut f.low, 1)
+        && vec_try_reserve(&mut f.high, 1);
+    vec_push(&mut f.tests, test);
+    vec_push(&mut f.low, low);
+    vec_push(&mut f.high, high);
+    i
+}
+
+fn check(f: &Forest, widths: &[usize], code: &[u8], paths: &[usize], want: &[u8]) uses alloc {
+    let actual = expression(&f, &widths, &code, &paths);
+    match actual {
+        Some(text) => { assert equal(&text, &want); },
+        None => { assert false; },
+    }
+}
+
+#[test]
+fn fallback_preserves_nested_tests_and_skips_zero_terms() uses alloc {
+    let mut f = forest::empty();
+    let nested = test_node(&mut f, 64+7, 1, 0);
+    let root = test_node(&mut f, 0, 0, nested);
+    assert vec_try_reserve(&mut f.roots, 8);
+    for i in 0usize..8 {
+        let id = if i == 2 { root } else if i == 6 { 1usize } else { 0usize };
+        vec_push(&mut f.roots, id);
+    }
+    let widths = [1usize, 8];
+    let paths = [0usize, 4, 5];
+    check(&f, &widths, b"flagv", &paths,
+        b"(if flag { (if (v & 128) != 0 { 0u8 } else { 4u8 }) } else { 0u8 }) | 64u8");
+    let short = [1usize, 1];
+    let invalid = expression(&f, &short, b"flagv", &paths);
+    match invalid { Some(_) => { assert false; }, None => {}, }
+    let empty = [0usize, 4, 4];
+    let missing = expression(&f, &widths, b"flag", &empty);
+    match missing { Some(_) => { assert false; }, None => {}, }
+}
+
+#[test]
+fn guard_can_be_above_or_below_a_word_split() uses alloc {
+    let mut f = forest::empty();
+    assert vec_try_reserve(&mut f.roots, 8);
+    for i in 0usize..8 {
+        let value = 64+i;
+        let neg = test_node(&mut f, value, 1, 0);
+        let pos = test_node(&mut f, value, 0, 1);
+        let above = test_node(&mut f, 0, neg, pos);
+        let no = test_node(&mut f, 0, 1, 0);
+        let yes = test_node(&mut f, 0, 0, 1);
+        let below = test_node(&mut f, value, no, yes);
+        // These children become structurally equal only after fixing
+        // the first guard. The second Boolean test must then disappear.
+        let root = test_node(&mut f, 128, above, below);
+        vec_push(&mut f.roots, root);
+    }
+    let widths = [1usize, 8, 1, 16];
+    let paths = [0usize, 4, 5, 6, 6];
+    check(&f, &widths, b"flagvg", &paths, b"if flag { v } else { (!v) }");
+}
+
+#[test]
+fn unaligned_guard_arm_preserves_each_original_test() uses alloc {
+    let mut f = forest::empty();
+    assert vec_try_reserve(&mut f.roots, 8);
+    for i in 0usize..8 {
+        let root = test_node(&mut f, 0, i%2, 1);
+        vec_push(&mut f.roots, root);
+    }
+    let widths = [1usize];
+    let paths = [0usize, 1];
+    let actual = expression(&f, &widths, b"g", &paths);
+    match actual {
+        Some(text) => {
+            assert std::bytes::occurrences(&text, b"(if g { ") == 8;
+            assert std::bytes::starts_with(&text, b"(if g { 1u8 } else { 0u8 }) | ");
+            assert std::bytes::ends_with(&text, b" | (if g { 128u8 } else { 128u8 })");
+        },
+        None => { assert false; },
+    }
+}
+
+#[test]
+fn whole_word_masks() uses alloc {
+    let widths = [64usize, 64, 64];
+    let paths = [0usize, 1, 2, 3];
+    for mode in 0usize..4 {
+        let mut f = forest::empty();
+        assert vec_try_reserve(&mut f.roots, 64);
+        for i in 0usize..64 {
+            let mut lo = 0usize;
+            let mut hi = 0usize;
+            if mode != 0 { lo = test_node(&mut f, 64+i, 0, 1); }
+            if mode != 1 {
+                let col = if mode == 2 { 64usize } else { 128usize };
+                hi = test_node(&mut f, col+i, 0, 1);
+            }
+            let id = test_node(&mut f, i, lo, hi);
+            vec_push(&mut f.roots, id);
+        }
+        if mode == 0 { check(&f, &widths, b"mxy", &paths, b"(m & y)"); }
+        if mode == 1 { check(&f, &widths, b"mxy", &paths, b"((!m) & x)"); }
+        if mode == 2 { check(&f, &widths, b"mxy", &paths, b"x"); }
+        if mode == 3 { check(&f, &widths, b"mxy", &paths, b"((m & y) | ((!m) & x))"); }
+    }
+}
+
+#[test]
+fn packed_identity_and_nonlocal_fallback() uses alloc {
+    let mut rows = [0u64; 256];
+    let mut swapped = [0u64; 256];
+    for i in 0usize..256 {
+        let v = i as u64;
+        rows[i] = v;
+        swapped[i] = (v >> 7) | ((v & 1) << 7);
+    }
+    let widths = [8usize];
+    let paths = [0usize, 1];
+    let mut identity = forest::empty();
+    assert forest::fit(&rows, &widths, &rows, 8, &mut identity) == 0;
+    check(&identity, &widths, b"v", &paths, b"v");
+    let wrong = [0usize];
+    let missing = expression(&identity, &widths, b"v", &wrong);
+    match missing { Some(_) => { assert false; }, None => {}, }
+    let mut nonlocal = forest::empty();
+    assert forest::fit(&rows, &widths, &swapped, 8, &mut nonlocal) == 0;
+    check(&nonlocal, &widths, b"v", &paths,
+        b"(if (v & 128) != 0 { 1u8 } else { 0u8 }) | (if (v & 1) != 0 { 128u8 } else { 0u8 })");
+}

@@ -1,0 +1,244 @@
+// Exact denominator sieve for a reduced extension u/v. Before adding one,
+// the denominator against n/d is (d*v)/(gcd(n,v)*gcd(d,u)). Adding one
+// preserves this reduced denominator. It must be a square for every pair.
+const LIMIT: usize = 1000000;
+
+// k(x) is the product of primes with odd exponent in x.
+pub fn kernel(x: i128) -> i128 {
+    let mut a = x;
+    let mut odd = 1i128;
+    let mut p = 2i128;
+    while p*p <= a {
+        while a%(p*p) == 0 { a /= p*p; }
+        // Peel off the remaining copy too, so products of many small
+        // odd factors in the additional families shrink during the loop.
+        if a%p == 0 { odd *= p; a /= p; }
+        p += 1;
+    }
+    odd*a
+}
+
+pub fn table(extended: bool) -> Vec<usize> uses alloc {
+    let mut k: Vec<usize> = vec_new();
+    if !extended { return k; }
+    assert vec_try_reserve(&mut k,LIMIT+1);
+    for i in 0usize..(LIMIT+1) { vec_push(&mut k,i); }
+    let mut p = 2usize;
+    while p*p <= LIMIT {
+        let sq = p*p;
+        let mut i = sq;
+        while i <= LIMIT {
+            while k[i]%sq == 0 { k[i] /= sq; }
+            i += sq;
+        }
+        p += 1;
+    }
+    k
+}
+
+// If p occurs to odd order in v and divides neither n nor d, it survives
+// to odd order in the denominator, since p cannot divide u. Thus k(v)
+// divides every n*d.
+pub fn prepare(seed: &[u64], odd: &mut [u64]) -> i128 {
+    let mut common = 0i128;
+    for i in 0usize..seed.len()/2 {
+        let a = fraction::read(&seed,i);
+        common = fraction::gcd(common,a.n*a.d);
+        odd[i] = kernel(a.d) as u64;
+    }
+    common
+}
+
+// Primes with odd exponent in d outside v
+// must divide u. Inside v the exponent is fixed independently of u.
+pub fn step(seed: &[u64], odd: &[u64], v: i128, bound: i128) -> i128 {
+    let mut stride = 1i128;
+    for i in 0usize..seed.len()/2 {
+        let a = fraction::read(&seed,i);
+        let k = odd[i] as i128;
+        let required = k/fraction::gcd(k,v);
+        let residual = (a.d/required)*(v/fraction::gcd(a.n,v));
+        if fraction::root(residual) < 0 { return 0; }
+        stride = (stride/fraction::gcd(stride,required))*required;
+        if stride > bound { return 0; }
+    }
+    stride
+}
+
+// If p does not divide v, a square requires (d+n*x)*d to be a square
+// modulo p, where x=u/v mod p. Include p only if x=0 is the sole option.
+pub fn allowed(seed: &[u64], p: i128) -> u128 {
+    let mut square = [false;100];
+    let mut bits = 1u128;
+    for j in 0usize..(p as usize) { square[j*j%(p as usize)] = true; }
+    for x in 1usize..(p as usize) {
+        let mut ok = true;
+        for i in 0usize..seed.len()/2 {
+            let a = fraction::read(&seed,i);
+            let d = a.d%p;
+            let r = (d+(a.n%p)*(x as i128))%p;
+            if !square[((p+r)*d%p) as usize] { ok = false; break; }
+        }
+        if ok { bits = bits | (1u128 << (x as u32)); }
+    }
+    bits
+}
+
+pub fn forced(seed: &[u64]) -> i128 {
+    let primes = [3u64,5,7,11,13,17,19,23,29,31,37,41,43,47,53,59,61,67,71,73,79,83,89,97];
+    let mut m = 1i128;
+    for i in 0usize..24 {
+        let p = primes[i] as i128;
+        if allowed(&seed,p) == 1 { m *= p; }
+    }
+    m
+}
+
+pub fn join(base: i128, m: i128, v: i128, bound: i128) -> i128 {
+    if base == 0 { return 0; }
+    let factor = m/fraction::gcd(m,base*v);
+    if factor > bound/base { return 0; }
+    base*factor
+}
+
+// For u=j*stride, reduce j*(stride/v) modulo p. Returning coefficient
+// zero when p divides v disables the filter (zero is always admissible).
+pub fn coefficient(stride: usize, v: usize, p: usize) -> usize {
+    if v%p == 0 { return 0; }
+    for i in 0usize..p {
+        if i*v%p == stride%p { return i; }
+    }
+    assert false;
+    0
+}
+
+fn passes(bits: u128, j: usize, c: usize, p: usize) -> bool {
+    (bits & (1u128 << ((j*c%p) as u32))) != 0
+}
+
+pub fn scan(seed: &[u64], k: &[usize], counts: &mut [usize]) -> fraction::Q {
+    let limit = k.len()-1;
+    let mut odd = [0u64;6];
+    let common = prepare(&seed,&mut odd);
+    let m = forced(&seed);
+    let a = allowed(&seed,59);
+    let b = allowed(&seed,61);
+    let c = allowed(&seed,67);
+    for v in 1usize..k.len() {
+        if common%(k[v] as i128) != 0 { continue; }
+        let base = step(&seed,&odd,v as i128,limit as i128);
+        let stride = join(base,m,v as i128,limit as i128) as usize;
+        if stride == 0 { continue; }
+        counts[0] += 1;
+        let n = limit/stride;
+        counts[1] += 2*n;
+        let ca = coefficient(stride,v,59);
+        let cb = coefficient(stride,v,61);
+        let cc = coefficient(stride,v,67);
+        for sign in 0usize..2 {
+            let x = if sign == 0 { ca } else { 59-ca };
+            let y = if sign == 0 { cb } else { 61-cb };
+            let z = if sign == 0 { cc } else { 67-cc };
+            for j in 1usize..(n+1) {
+                if !passes(a,j,x,59) || !passes(b,j,y,61) || !passes(c,j,z,67) { continue; }
+                let mag = (j*stride) as i128;
+                if fraction::gcd(mag,v as i128) != 1 { continue; }
+                let u = if sign == 0 { mag } else { -mag };
+                let value = fraction::Q { n: u, d: v as i128 };
+                if fraction::contains(&seed,value) { continue; }
+                counts[2] += 1;
+                let mut ok = true;
+                for i in 0usize..seed.len()/2 {
+                    if !fraction::edge(fraction::read(&seed,i),value) { ok = false; break; }
+                }
+                if ok { return value; }
+            }
+        }
+    }
+    fraction::zero()
+}
+
+pub fn run(seed: &[u64], k: &[usize], parameter: fraction::Q, olive: bool, totals: &mut [usize]) -> bool uses io {
+    assert fraction::replay(&seed) == 15;
+    let mut counts = [0usize;3];
+    let hit = scan(&seed,&k,&mut counts);
+    if olive { print_str("olive,"); } else { print_str("piezas,"); }
+    fraction::show(parameter);
+    totals[0] += 1;
+    for i in 0usize..3 {
+        totals[i+1] += counts[i];
+        print_str(",");
+        print_uint(counts[i] as u64);
+    }
+    print_str(",");
+    if hit.n != 0 {
+        let mut tuple = [0u64;14];
+        for j in 0usize..12 { tuple[j] = seed[j]; }
+        fraction::write(&mut tuple,6,hit);
+        assert fraction::replay(&tuple) == 21;
+        fraction::show(hit);
+        println();
+        return true;
+    }
+    println();
+    false
+}
+
+// For small domains, independently enumerate *all* extensions without
+// filters. Check every true extension survives and compare the first hit.
+fn compare(seed: &[u64], k: &[usize]) {
+    let mut counts = [0usize;3];
+    let found = scan(&seed,&k,&mut counts);
+    let mut odd = [0u64;6];
+    let common = prepare(&seed,&mut odd);
+    let m = forced(&seed);
+    let limit = (k.len()-1) as i128;
+    let mut tuple = [0u64;14];
+    for i in 0usize..seed.len() { tuple[i] = seed[i]; }
+    let size = seed.len()/2;
+    let mut seen = false;
+    for v in 1usize..k.len() {
+        let base = step(&seed,&odd,v as i128,limit);
+        let stride = join(base,m,v as i128,limit);
+        for sign in 0usize..2 {
+            for j in 1usize..k.len() {
+                if fraction::gcd(j as i128,v as i128) != 1 { continue; }
+                let n = if sign == 0 { j as i128 } else { -(j as i128) };
+                fraction::write(&mut tuple,size,fraction::Q { n: n, d: v as i128 });
+                if fraction::replay(&tuple[0..seed.len()+2]) != ((size*(size+1)/2) as i64) { continue; }
+                assert common%(k[v] as i128) == 0 && stride > 0 && n%stride == 0;
+                let primes = [59usize,61,67];
+                for i in 0usize..3 {
+                    let p = primes[i];
+                    let a = coefficient(stride as usize,v,p);
+                    let c = if sign == 0 { a } else { p-a };
+                    assert passes(allowed(&seed,p as i128),j/(stride as usize),c,p);
+                }
+                if !seen { assert found.n == n && found.d == v as i128; }
+                seen = true;
+            }
+        }
+    }
+    assert seen == (found.n != 0);
+}
+
+#[test]
+fn sieve_agrees_with_direct_search() uses alloc {
+    let k = table(true);
+    for i in 1usize..4097 { assert k[i] == kernel(i as i128) as usize; }
+    let triple = [1u64,1,3,1,8,1];
+    let mut mixed = [0u64;4];
+    fraction::write(&mut mixed,0,fraction::reduced(-3,4));
+    fraction::write(&mut mixed,1,fraction::reduced(4,3));
+    compare(&triple,&k[0..121]);
+    compare(&mixed,&k[0..81]);
+    compare(&mixed[0..2],&k[0..81]);
+    let mut seed = [0u64;12];
+    families::piezas(3,2,&mut seed);
+    compare(&seed,&k[0..33]);
+    let mut counts = [0usize;3];
+    let hit = scan(&seed[0..10],&k,&mut counts);
+    assert hit.n != 0;
+    fraction::write(&mut seed,5,hit);
+    assert fraction::replay(&seed) == 15;
+}

@@ -1,0 +1,340 @@
+// Eight trial slots: affine, rectifier widths 1, 2, 4 and 8, then
+// chains of depth 2, 3 and 4. Each model has a unit count, 19 words
+// for its quantized readout and six words per unit. A zero divisor
+// denotes an absent model. Shallow units with zero weight are removed.
+pub const MODEL: usize = 68;
+pub const PATH: usize = 544;
+
+// Remove duplicates within a family in proposal order, before looking
+// at validation errors. Two equal refits can have different initial fits.
+pub fn duplicate(path: &[u64], slot: usize, width: usize) -> bool {
+    if slot < 2 || slot >= 5 { return false; }
+    let at = slot*MODEL;
+    let n = path[at] as usize;
+    for i in 1usize..slot {
+        let prev = i*MODEL;
+        if path[prev] != path[at] || path[prev+2] == 0 { continue; }
+        let mut same = true;
+        for j in 1usize..(3+width+n) { if path[at+j] != path[prev+j] { same = false; } }
+        for j in 20usize..(20+6*n) { if path[at+j] != path[prev+j] { same = false; } }
+        if same { return true; }
+    }
+    false
+}
+
+// Return an encoded byte. For signed fits division truncates toward
+// zero *before* adding the offset, even for negative fractions.
+pub fn output(model: &[u64], row: &[u8], offset: u8) -> u8 {
+    let mut v = (model[1] as% i64) as i128;
+    for i in 0usize..row.len() {
+        v += (row[i] as i128)*((model[i+3] as% i64) as i128);
+    }
+    let mut h = 0i64;
+    for i in 0usize..(model[0] as usize) {
+        let at = 20+6*i;
+        h = knots::activate(&model[at..at+6],&row,h);
+        v += (h as i128)*((model[row.len()+3+i] as% i64) as i128);
+    }
+    let y = v/(model[2] as i128)+(offset as i128);
+    if y <= 0 { return 0; }
+    if y >= 255 { return 255; }
+    y as u8
+}
+
+pub fn predict(model: &[u64], row: &[u8]) -> u8 {
+    output(&model,&row,0)
+}
+
+// Compare maximum and total absolute error lexicographically.
+pub fn errors(model: &[u64], x: &[u8], y: &[u8], width: usize) -> u64 {
+    loss(&model,&x,&y,width,0)
+}
+
+fn loss(model: &[u64], x: &[u8], y: &[u8], width: usize, offset: u8) -> u64 {
+    let mut peak = 0u64;
+    let mut total = 0u64;
+    for i in 0usize..y.len() {
+        let v = output(&model,&x[i*width..(i+1)*width],offset) as u64;
+        let label = y[i] as u64;
+        let error = if label > v { label-v } else { v-label };
+        total += error;
+        if error > peak { peak = error; }
+    }
+    (peak << 32)+total
+}
+
+pub fn latency(model: &[u64], width: usize, domain: u8, deep: bool) -> Option<usize> {
+    let n = model[0] as usize;
+    cost::measure(&model[1..20],&model[20..20+6*n],width,domain,deep)
+}
+
+fn extend(x: &[u8], width: usize, state: &mut [u64], units: &mut [u64],
+          index: usize, mode: usize, probe: &mut [u64]) -> bool {
+    let depth = if mode == 0 { 0usize } else { index };
+    let at = 6*index;
+    // The projection search on a deep chain sees only the first
+    // 8192 / width shuffled rows. The readout uses every training row.
+    if probe.len() != 0 {
+        let end = width*(probe[0] as usize);
+        if !knots::choose(&x[0..end],width,&probe,depth,mode,&mut units[at..at+6]) { return false; }
+    } else if !knots::choose(&x,width,&state,depth,mode,&mut units[at..at+6]) { return false; }
+    let mut data = [0u64;4096];
+    let n = x.len()/width;
+    let mut start = 0usize;
+    if depth > 0 { start = basis::raw(&state,basis::count(&state)-1); }
+    for i in 0usize..n {
+        let prev = if depth == 0 { 0i64 } else { state[start+i] as i64 };
+        data[i] = knots::activate(&units[at..at+6],&x[i*width..(i+1)*width],prev) as u64;
+    }
+    if probe.len() != 0 {
+        let rows = probe[0] as usize;
+        if !basis::add(&mut probe,&data[0..rows],width+index) { return false; }
+    }
+    basis::add(&mut state,&data[0..n],width+index)
+}
+
+fn pack(weights: &[u64], units: &[u64], width: usize, deep: bool, model: &mut [u64]) -> bool {
+    let mut kept = 0usize;
+    for i in 0usize..(2+width) { model[i+1] = weights[i]; }
+    for i in 0usize..(units.len()/6) {
+        let w = weights[2+width+i];
+        if !deep && w == 0 { continue; }
+        model[3+width+kept] = w;
+        for j in 0usize..6 { model[20+6*kept+j] = units[6*i+j]; }
+        kept += 1;
+    }
+    model[0] = kept as u64;
+    if kept == 0 && units.len() != 0 { model[2] = 0; return false; }
+    true
+}
+
+fn copy(model: &[u64], out: &mut [u64], slot: usize) {
+    for i in 0usize..MODEL { out[slot*MODEL+i] = model[i]; }
+}
+
+fn shallow(x: &[u8], y: &[u8], width: usize, offset: u8, state: &mut [u64], out: &mut [u64]) {
+    let mut empty = [0u64;1];
+    let mut units = [0u64;48];
+    let mut weights = [0u64;19];
+    let mut model = [0u64;68];
+    let mut size = 0usize;
+    let mut next = 1usize;
+    let mut slot = 1usize;
+    while size < 8 {
+        if !extend(&x,width,&mut state,&mut units,size,0,&mut empty[0..0]) { break; }
+        size += 1;
+        if size != next { continue; }
+        if quantize::fit(&state,&y,offset,&mut weights)
+            && pack(&weights,&units[0..6*size],width,false,&mut model) {
+            copy(&model,&mut out,slot);
+        }
+        slot += 1;
+        next *= 2;
+    }
+    // Early convergence at an unrequested width still supplies all
+    // larger trials. The refit and the training pass may stop differently.
+    if size == 0 || size == 8 { return; }
+    if 2*size != next {
+        if !quantize::fit(&state,&y,offset,&mut weights)
+            || !pack(&weights,&units[0..6*size],width,false,&mut model) { return; }
+    } else if out[(slot-1)*MODEL+2] == 0 { return; }
+    for i in slot..5 { copy(&model,&mut out,i); }
+}
+
+fn chain(x: &[u8], y: &[u8], width: usize, offset: u8, state: &mut [u64], mode: usize,
+         probe: &mut [u64], best: &mut [u64], out: &mut [u64]) {
+    let mut units = [0u64;24];
+    let mut weights = [0u64;19];
+    let mut model = [0u64;68];
+    for i in 0usize..4 {
+        if !extend(&x,width,&mut state,&mut units,i,mode,&mut probe) { break; }
+        if i == 0 || !quantize::fit(&state,&y,offset,&mut weights) || weights[2+width+i] == 0 { continue; }
+        assert pack(&weights,&units[0..6*(i+1)],width,true,&mut model);
+        let error = loss(&model,&x,&y,width,offset);
+        if error < best[i-1] {
+            best[i-1] = error;
+            copy(&model,&mut out,4+i);
+        }
+        if error == 0 { break; }
+    }
+}
+
+pub fn path(x: &[u8], y: &[u8], width: usize, out: &mut [u64]) -> bool {
+    if out.len() < PATH || y.len() == 0 || y.len() > 512 || width == 0
+        || width > 9 || x.len() != width*y.len() { return false; }
+    let mut empty = [0u64;1];
+    if y.len() <= 8 {
+        // Keep the frequent eight-point survey on the stack.
+        let mut initial = [0u64;606];
+        let mut scratch = [0u64;606];
+        return train(&x,&y,width,0,&mut out,&mut initial,&mut scratch,&mut empty[0..0]);
+    }
+    let mut initial = [0u64;18246];
+    let mut scratch = [0u64;18246];
+    train(&x,&y,width,0,&mut out,&mut initial,&mut scratch,&mut empty[0..0])
+}
+
+// Larger sensor grids also use the same path. Keep the full QR workspaces
+// off the stack. Use a separate probe only when the search prefix differs.
+pub fn search(x: &[u8], y: &[u8], width: usize, offset: u8, out: &mut [u64]) -> bool uses alloc {
+    if out.len() < PATH || y.len() == 0 || y.len() > 4096 || width == 0 || width > 9
+        || x.len() != width*y.len() || (offset != 0 && offset != 128) { return false; }
+    let mut initial: Vec<u64> = vec_new();
+    let mut scratch: Vec<u64> = vec_new();
+    let mut probe: Vec<u64> = vec_new();
+    let n = basis::words(y.len());
+    let limit = 8192/width;
+    let m = if y.len() > limit { basis::words(limit) } else { 0usize };
+    if !vec_try_reserve(&mut initial,n) || !vec_try_reserve(&mut scratch,n)
+        || !vec_try_reserve(&mut probe,m) { return false; }
+    for i in 0usize..n {
+        vec_push(&mut initial,0u64);
+        vec_push(&mut scratch,0u64);
+    }
+    for i in 0usize..m { vec_push(&mut probe,0u64); }
+    train(&x,&y,width,offset,&mut out,&mut initial,&mut scratch,&mut probe)
+}
+
+fn train(x: &[u8], y: &[u8], width: usize, offset: u8, out: &mut [u64],
+         initial: &mut [u64], scratch: &mut [u64], probe: &mut [u64]) -> bool {
+    if !basis::start(&x,&y,width,offset,&mut initial) { return false; }
+    for k in 0usize..8 { out[k*MODEL+2] = 0; }
+    out[0] = 0;
+    if !quantize::fit(&initial,&y,offset,&mut out[1..20]) { out[2] = 0; }
+    let mut best = [u64::MAX;3];
+    let modes = if width == 1 { 4usize } else { 3usize };
+    let n = basis::words(y.len());
+    for mode in 0usize..modes {
+        // On a nonnegative single axis a zero threshold is linear.
+        // A first fold at 128 on the lower half gives an all-zero column.
+        if width == 1 && mode == 1 { continue; }
+        if mode == 3 {
+            let mut above = false;
+            for j in 0usize..x.len() { if x[j] > 128 { above = true; break; } }
+            if !above { continue; }
+        }
+        for i in 0usize..n { scratch[i] = initial[i]; }
+        if mode == 0 {
+            shallow(&x,&y,width,offset,&mut scratch[0..n],&mut out);
+        } else {
+            if probe.len() != 0 {
+                let m = 8192/width;
+                if !basis::start(&x[0..width*m],&y[0..m],width,offset,&mut probe) { return false; }
+            }
+            chain(&x,&y,width,offset,&mut scratch[0..n],mode,&mut probe,&mut best,&mut out);
+        }
+    }
+    true
+}
+
+#[test]
+fn two_bit_interaction_and_dependence() {
+    let x = [0u8,0,0,1,1,0,1,1];
+    let y = [0u8,1,1,0];
+    let mut out = [0u64;544];
+    assert path(&x,&y,2,&mut out);
+    assert out[MODEL+2] != 0 && out[MODEL] == 1;
+    assert errors(&out[MODEL..2*MODEL],&x,&y,2) == 0;
+    assert latency(&out[MODEL..2*MODEL],2,1,false) == Some(4usize);
+    let same = [5u8;4];
+    assert path(&x,&same,2,&mut out);
+    assert errors(&out[0..MODEL],&x,&same,2) == 0;
+    for slot in 1usize..8 { assert out[slot*MODEL+2] == 0; }
+    assert !path(&x,&y,1,&mut out) && !path(&x,&y,2,&mut out[0..2]);
+}
+
+fn target(mode: usize, a: u8, b: u8) -> u8 {
+    let lo = if a < b { a } else { b };
+    let hi = if a < b { b } else { a };
+    if mode == 0 { return hi-lo; }
+    if mode == 1 { return lo; }
+    hi
+}
+
+#[test]
+fn unseen_knot_inside_a_projection_gap() {
+    // Even first coordinate, odd second coordinate. No equal pair is
+    // observed in training, but the best threshold is exactly zero.
+    let mut x = [0u8;988];
+    let mut y = [0u8;494];
+    let mut row = [0u8;2];
+    let mut out = [0u64;544];
+    for mode in 0usize..3 {
+        for i in 0usize..494 {
+            let a = (14*(i/26)) as u8;
+            let b = (1+10*(i%26)) as u8;
+            x[i*2] = a;
+            x[i*2+1] = b;
+            y[i] = target(mode,a,b);
+        }
+        assert path(&x,&y,2,&mut out);
+        assert out[MODEL] == 1 && out[MODEL+2] != 0 && out[MODEL+25] == 0;
+        for i in 0usize..256 {
+            row[0] = i as u8;
+            for j in 0usize..256 {
+                row[1] = j as u8;
+                assert predict(&out[MODEL..2*MODEL],&row) == target(mode,row[0],row[1]);
+            }
+        }
+    }
+}
+
+#[test]
+fn two_layer_maximum() {
+    let mut x = [0u8;1536];
+    let mut y = [0u8;512];
+    let mut seed = 42u64;
+    for i in 0usize..512 {
+        for j in 0usize..3 {
+            seed = seed ^ (seed <<% 13);
+            seed = seed ^ (seed >> 7);
+            seed = seed ^ (seed <<% 17);
+            let v = (seed >> 56) as u8;
+            x[3*i+j] = v;
+            if v > y[i] { y[i] = v; }
+        }
+    }
+    let mut out = [0u64;544];
+    assert path(&x,&y,3,&mut out);
+    let at = 5*MODEL;
+    assert out[at] == 2 && out[at+2] != 0;
+    assert errors(&out[at..at+MODEL],&x,&y,3) == 0;
+    assert latency(&out[at..at+MODEL],3,255,true) == Some(6usize);
+    let mut row = [0u8;3];
+    for i in 0usize..4096 {
+        let mut hi = 0u8;
+        for j in 0usize..3 {
+            row[j] = (17*((i >> ((4*j) as u32))&15)) as u8;
+            if row[j] > hi { hi = row[j]; }
+        }
+        assert predict(&out[at..at+MODEL],&row) == hi;
+    }
+}
+
+#[test]
+fn signed_division_and_probe_limit() uses alloc {
+    let mut model = [0u64;68];
+    model[1] = (-3i64) as% u64;
+    model[2] = 2;
+    model[3] = 2;
+    let row = [0u8,1,255];
+    assert output(&model,&row[0..1],128) == 127;
+    assert output(&model,&row[1..2],128) == 128;
+    assert output(&model,&row[2..3],128) == 255;
+    let mut x = [0u8;24576];
+    let mut y = [128u8;4096];
+    let mut out = [0u64;544];
+    for i in 0usize..4096 {
+        // No variation on the projection sample, two independent
+        // axes beyond it. Only the full-width search sees the step.
+        if i >= 1365 {
+            x[6*i] = (i%2) as u8;
+            x[6*i+1] = ((i/2)%2) as u8;
+            y[i] -= x[6*i] ^ x[6*i+1];
+        }
+    }
+    assert search(&x,&y,6,128,&mut out);
+    assert out[MODEL+2] != 0 && loss(&out[MODEL..2*MODEL],&x,&y,6,128) == 0;
+    for slot in 5usize..8 { assert out[slot*MODEL+2] == 0; }
+    assert !search(&x,&y,6,1,&mut out) && !search(&x,&y,5,128,&mut out);
+}

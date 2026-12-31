@@ -1,0 +1,216 @@
+// Exact evolution from one live cell at position 0 and time 0 on the infinite
+// zero background. The rules used here send 000 to 0 and a cell depends on
+// its three upper neighbors, so by induction every cell outside [-t,t] is
+// zero at time t. An array covering [-radius,radius] therefore holds the
+// complete row for all t <= radius and has no boundary effect.
+const LIMIT: usize = 131072;
+
+pub struct Packed {
+    pub cells: Vec<u64>,
+    pub center: usize,
+    pub radius: usize,
+    pub time: usize,
+}
+
+// Position x is bit center+x. At least one zero word remains on each side.
+pub fn start(radius: usize) -> Packed uses alloc {
+    assert radius < LIMIT;
+    let words = 2*(radius/64)+5;
+    let mut p = Packed { cells: vec_new(), center: 64*(radius/64+2), radius: radius, time: 0 };
+    assert vec_try_reserve(&mut p.cells, words);
+    for i in 0usize..words { vec_push(&mut p.cells, 0u64); }
+    let middle = p.center/64;
+    p.cells[middle] = 1;
+    p
+}
+
+pub fn bit(p: &Packed, at: usize) -> u8 {
+    ((p.cells[at/64] >> ((at%64) as u32)) & 1) as u8
+}
+
+// Rule 30 on 64 cells at once: new = left XOR (center OR right).
+// Refuse a step whose support would leave the array.
+pub fn step(p: &mut Packed) -> bool {
+    if p.time >= p.radius { return false; }
+    let t = p.time+1;
+    let low = (p.center-t)/64;
+    let high = (p.center+t)/64;
+    assert low >= 1 && high+1 < p.cells.len();
+    let mut left = p.cells[low-1];
+    let mut here = p.cells[low];
+    assert left == 0 && p.cells[high+1] == 0;
+    for i in low..high+1 {
+        let right = p.cells[i+1];
+        p.cells[i] = ((here <<% 1) | (left >> 63)) ^ (here | (here >> 1) | (right <<% 63));
+        left = here;
+        here = right;
+    }
+    p.time = t;
+    // 001 and 100 both give 1, so the two extreme cells stay alive.
+    assert bit(&p, p.center-t) == 1 && bit(&p, p.center+t) == 1;
+    true
+}
+
+// Center cells at times 0..count.
+pub fn column(count: usize) -> Vec<u8> uses alloc {
+    assert count > 0;
+    let mut out: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut out, count);
+    let mut p = start(count-1);
+    vec_push(&mut out, bit(&p, p.center));
+    for t in 1usize..count {
+        assert step(&mut p);
+        vec_push(&mut out, bit(&p, p.center));
+    }
+    assert !step(&mut p);
+    out
+}
+
+pub struct Replay {
+    pub row: Vec<u8>,
+    pub column: Vec<u8>,
+}
+
+// Move the origin with the left edge. At time t the old cells consulted
+// by bit i are i-2, i-1, i. No bit beyond the last requested center can
+// affect any earlier one. Iterate high words first so all inputs are old.
+pub fn diagonal_check(x: &[u8]) -> bool uses alloc {
+    if x.len() == 0 || x.len() > LIMIT || x[0] != 1 { return false; }
+    let words = (x.len()+63)/64;
+    let mut row: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut row,words);
+    for i in 0usize..words { vec_push(&mut row,0u64); }
+    row[0] = 1;
+    for t in 1usize..x.len() {
+        let mut i = (2*t)/64+1;
+        if i > words { i = words; }
+        while i > 0 {
+            i -= 1;
+            let prev = if i == 0 { 0u64 } else { row[i-1] };
+            let c = row[i];
+            let b = (c <<% 1) | (prev >> 63);
+            let a = (c <<% 2) | (prev >> 62);
+            let na = a ^ u64::MAX;
+            let nb = b ^ u64::MAX;
+            let nc = c ^ u64::MAX;
+            // The four live neighborhoods in the binary digits of 30.
+            row[i] = (na & nb & c) | (na & b & nc) | (na & b & c) | (a & nb & nc);
+        }
+        if ((row[t/64] >> ((t%64) as u32)) & 1) != x[t] as u64 { return false; }
+    }
+    true
+}
+
+#[test]
+fn moving_origin_detects_corruption() uses alloc {
+    let mut row = column(2051);
+    assert diagonal_check(&row) && !diagonal_check(&row[0..0]);
+    row[2050] = 1-row[2050];
+    assert !diagonal_check(&row);
+    row[2050] = 1-row[2050];
+    row[64] = 1-row[64];
+    assert !diagonal_check(&row);
+}
+
+// Independent reference, one byte per cell and any rule number, by table
+// lookup on 4*left+2*center+right. row is the final row with position x at
+// index last+1+x, and column holds the center cells at times 0..=last. An
+// empty result refuses a rule number above 255 or an odd one, which would
+// turn the infinite zero background on.
+pub fn reference(rule: usize, last: usize) -> Replay uses alloc {
+    let mut out = Replay { row: vec_new(), column: vec_new() };
+    if rule > 255 || rule%2 == 1 || last >= LIMIT { return out; }
+    let mut table = [0u8;8];
+    let mut digits = rule;
+    for k in 0usize..8 {
+        table[k] = (digits%2) as u8;
+        digits /= 2;
+    }
+    let width = 2*last+3;
+    let mut fresh: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut out.row, width);
+    assert vec_try_reserve(&mut fresh, width);
+    assert vec_try_reserve(&mut out.column, last+1);
+    for i in 0usize..width {
+        vec_push(&mut out.row, if i == last+1 { 1u8 } else { 0u8 });
+        vec_push(&mut fresh, 0u8);
+    }
+    vec_push(&mut out.column, 1u8);
+    for t in 1usize..last+1 {
+        for i in 1usize..width-1 {
+            let k = 4*(out.row[i-1] as usize)+2*(out.row[i] as usize)+(out.row[i+1] as usize);
+            fresh[i] = table[k];
+        }
+        for i in 0usize..width { out.row[i] = fresh[i]; }
+        vec_push(&mut out.column, out.row[last+1]);
+    }
+    out
+}
+
+// Every cell of the array, including the zeros beyond the support.
+pub fn same_row(p: &Packed, row: &[u8]) -> bool {
+    if row.len() != 2*p.time+3 { return false; }
+    let shift = p.center-(p.time+1);
+    for at in 0usize..64*p.cells.len() {
+        let expected = if at < shift || at >= shift+row.len() { 0u8 } else { row[at-shift] };
+        if bit(&p, at) != expected { return false; }
+    }
+    true
+}
+
+#[test]
+fn first_cells_from_the_rule_table() uses alloc {
+    let expected = [1u8,1,0,1,1,1,0,0,1,1,0,0,0,1,0,1];
+    let slow = reference(30, 15);
+    let fast = column(16);
+    assert slow.column.len() == 16 && fast.len() == 16;
+    for t in 0usize..16 { assert slow.column[t] == expected[t] && fast[t] == expected[t]; }
+    // Hand computed rows 2 and 3 are 11001 and 1101111.
+    let a = reference(30, 2);
+    let b = reference(30, 3);
+    let two = [0u8,1,1,0,0,1,0];
+    let three = [0u8,1,1,0,1,1,1,1,0];
+    assert a.column.len() == 3 && b.column.len() == 4;
+    assert a.row.len() == 7 && b.row.len() == 9;
+    for i in 0usize..7 { assert a.row[i] == two[i]; }
+    for i in 0usize..9 { assert b.row[i] == three[i]; }
+}
+
+#[test]
+fn whole_rows_agree_across_word_boundaries() uses alloc {
+    let times = [0usize,1,2,31,62,63,64,65,127,128,129,191,192,193,320];
+    for j in 0usize..15 {
+        let mut p = start(times[j]);
+        for t in 0usize..times[j] { assert step(&mut p); }
+        let mut slow = reference(30, times[j]);
+        assert slow.column.len() == times[j]+1;
+        assert same_row(&p, &slow.row);
+        // A single changed cell must be noticed.
+        let at = times[j]/2+1;
+        slow.row[at] = 1-slow.row[at];
+        assert !same_row(&p, &slow.row);
+    }
+}
+
+#[test]
+fn support_and_arguments_are_checked() uses alloc {
+    let mut p = start(3);
+    for t in 0usize..3 { assert step(&mut p); }
+    assert !step(&mut p) && p.time == 3;
+    let high = reference(256, 4);
+    let odd = reference(31, 4);
+    let long = reference(30, LIMIT);
+    assert high.column.len() == 0 && odd.column.len() == 0 && long.column.len() == 0;
+    assert high.row.len() == 0 && odd.row.len() == 0 && long.row.len() == 0;
+    // Rule 86 is the mirror image of Rule 30 and has the same center.
+    // Rule 110 does not.
+    let a = column(200);
+    let b = reference(86, 199);
+    let c = reference(110, 199);
+    let mut different = false;
+    for t in 0usize..200 {
+        assert a[t] == b.column[t];
+        if a[t] != c.column[t] { different = true; }
+    }
+    assert different;
+}

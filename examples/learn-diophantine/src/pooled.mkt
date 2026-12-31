@@ -1,0 +1,253 @@
+// Join the inputs across all trials, including both signs. Store only
+// positive representatives and index their two signs as 2*i and 2*i+1.
+pub fn include(magnitudes: &mut Vec<BigInt>, row: &[BigInt]) uses alloc {
+    for i in 0usize..row.len()/2 {
+        arrivals::insert(&mut magnitudes,arrivals::unsigned(sixths::get(&row,i)));
+    }
+}
+
+pub fn value(pool: &[BigInt], i: usize) -> interpolate::Ratio {
+    let mut x = sixths::get(&pool,i/2);
+    if i%2 != 0 { x.n = -x.n; }
+    x
+}
+
+// Row i stores neighbors of positive value i. Simultaneous negation
+// preserves every edge, including between opposite signs of one value.
+fn mark(bits: &mut Vec<u64>, words: usize, i: usize, j: usize) uses alloc {
+    let col = 2*(j/2)+(j+i)%2;
+    let slot = (i/2)*words+col/64;
+    bits[slot] = bits[slot] | (1u64 << ((col%64) as u32));
+}
+
+pub fn edge(bits: &[u64], words: usize, i: usize, j: usize) -> bool {
+    let col = 2*(j/2)+(j+i)%2;
+    bits[(i/2)*words+col/64] & (1u64 << ((col%64) as u32)) != 0
+}
+
+pub fn build(pool: &[BigInt], words: usize, bits: &mut Vec<u64>, stats: &mut [usize]) uses alloc {
+    let n = pool.len();
+    assert n%2 == 0 && n <= 50000;
+    let mut square = [false;4096];
+    let mut residues: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut residues,32*n);
+    let mut primes = [0usize;16];
+    for k in 0usize..16 {
+        let p = projective::prime(52-k);
+        primes[k] = p;
+        for i in 0usize..p { square[256*k+i*i%p] = true; }
+    }
+    for i in 0usize..n {
+        let x = value(&pool,i);
+        for k in 0usize..16 {
+            vec_push(&mut residues,arrivals::small(x.n,primes[k]));
+            vec_push(&mut residues,arrivals::small(x.d,primes[k]));
+        }
+    }
+    let size = words*(n/2);
+    assert vec_try_reserve(&mut bits,size);
+    for i in 0usize..size { vec_push(&mut bits,0); }
+    stats[0] = n;
+    for h in 0usize..n/2 {
+        let i = 2*h;
+        for j in (i+1)..n {
+            stats[1] += 1;
+            let mut ok = true;
+            for k in 0usize..16 {
+                let a = i*32+2*k;
+                let b = j*32+2*k;
+                let d = residues[a+1]*residues[b+1];
+                let t = d+residues[a]*residues[b];
+                if !square[256*k+(d*t)%primes[k]] { ok = false; break; }
+            }
+            if !ok { continue; }
+            stats[2] += 1;
+            if !sixths::edge(value(&pool,i),value(&pool,j)) { continue; }
+            mark(&mut bits,words,i,j);
+            mark(&mut bits,words,j,i);
+            stats[3] += if j == i+1 { 1usize } else { 2usize };
+        }
+    }
+}
+
+// A seven-set has at least one magnitude occurring only once. Use its
+// lowest such index to select one of two simultaneous sign reversals.
+fn canonical(ids: &[usize]) -> bool {
+    let mut best = 50000usize;
+    for i in 0usize..7 {
+        let mut paired = false;
+        for j in 0usize..7 {
+            if i != j && ids[i]/2 == ids[j]/2 { paired = true; }
+        }
+        if !paired && ids[i] < best { best = ids[i]; }
+    }
+    assert best != 50000;
+    best%2 == 0
+}
+
+fn known(row: &[BigInt]) -> bool uses alloc {
+    for k in 0usize..27 {
+        let mut puzzle: Vec<BigInt> = vec_new();
+        triangles::reference(k,&mut puzzle);
+        for sign in 0usize..2 {
+            let mut yes = true;
+            for i in 0usize..7 {
+                let mut x = sixths::get(&puzzle,i);
+                if sign == 1 { x.n = -x.n; }
+                if !arrivals::same(&row,x) { yes = false; break; }
+            }
+            if yes { return true; }
+        }
+    }
+    false
+}
+
+fn record(pool: &[BigInt], ids: &[usize], score: usize, stats: &mut [usize], controls: bool) uses alloc, io {
+    if !canonical(&ids) { return; }
+    let mut row: Vec<BigInt> = vec_new();
+    for i in 0usize..7 { arrivals::insert(&mut row,value(&pool,ids[i])); }
+    let x = sixths::get(&row,6);
+    assert row.len() == 14 && sixths::audit(&row[0..12],x) == score;
+    stats[score-18] += 1;
+    if score == 20 && known(&row) {
+        stats[4] += 1;
+        if !controls { return; }
+    }
+    print_str("set,0,0,");
+    if score == 20 { sixths::witness(&row[0..12],x,20); }
+    else {
+        print_str("21");
+        for h in 0usize..7 { print_str(","); sixths::show(sixths::get(&row,h)); }
+        print_str(",0"); println();
+    }
+}
+
+// Ascending five-clique. Common neighbors may precede its first
+// vertex. For a missing edge this is the unique possible common five.
+// Count a full clique only when the additional indices are largest.
+fn join(pool: &[BigInt], bits: &[u64], words: usize, ids: &mut [usize], depth: usize, list: &[usize], stats: &mut [usize], controls: bool) uses alloc, io {
+    if depth == 5 {
+        stats[0] += 1;
+        for j in 0usize..list.len() {
+            let y = list[j];
+            if y > ids[4] { stats[1] += 1; }
+            for i in 0usize..j {
+                let x = list[i];
+                let full = edge(&bits,words,x,y);
+                if full && x < ids[4] { continue; }
+                ids[5] = x;
+                ids[6] = y;
+                record(&pool,&ids,if full { 21usize } else { 20usize },&mut stats,controls);
+            }
+        }
+        return;
+    }
+    if list.len() < 5-depth { return; }
+    for i in 0usize..list.len() {
+        let v = list[i];
+        if v <= ids[depth-1] { continue; }
+        ids[depth] = v;
+        let mut next: Vec<usize> = vec_new();
+        assert vec_try_reserve(&mut next,list.len());
+        for j in 0usize..list.len() {
+            if edge(&bits,words,v,list[j]) { vec_push(&mut next,list[j]); }
+        }
+        join(&pool,&bits,words,&mut ids,depth+1,&next,&mut stats,controls);
+    }
+}
+
+pub fn search(pool: &[BigInt], bits: &[u64], words: usize, stats: &mut [usize]) uses alloc, io {
+    scan(&pool,&bits,words,&mut stats,false);
+}
+
+pub fn scan(pool: &[BigInt], bits: &[u64], words: usize, stats: &mut [usize], controls: bool) uses alloc, io {
+    let mut ids = [0usize;7];
+    for i in 0usize..pool.len() {
+        let mut list: Vec<usize> = vec_new();
+        for k in 0usize..words {
+            if bits[(i/2)*words+k] == 0 { continue; }
+            for j in (64*k)..(64*k+64) {
+                if edge(&bits,words,i,j) {
+                    assert j < pool.len() && vec_try_reserve(&mut list,1);
+                    vec_push(&mut list,j);
+                }
+            }
+        }
+        ids[0] = i;
+        join(&pool,&bits,words,&mut ids,1,&list,&mut stats,controls);
+    }
+}
+
+pub fn run(pool: &[BigInt]) uses alloc, io {
+    report(&pool,false);
+}
+
+pub fn report(pool: &[BigInt], controls: bool) uses alloc, io {
+    let mut bits: Vec<u64> = vec_new();
+    let words = (pool.len()+63)/64;
+    let mut info = [0usize;4];
+    build(&pool,words,&mut bits,&mut info);
+    print_str("# pooled,signed,pair_orbits,passes,edges"); println();
+    print_str("pooled,"); triangles::show(&info);
+    let mut stats = [0usize;5];
+    scan(&pool,&bits,words,&mut stats,controls);
+    print_str("# join,oriented_fives,oriented_sixes,t20,t21,known20"); println();
+    print_str("join,"); triangles::show(&stats);
+}
+
+#[test]
+fn union_against_all_subsets() uses alloc, io {
+    let mut row: Vec<BigInt> = vec_new();
+    triangles::reference(0,&mut row);
+    let mut pool: Vec<BigInt> = vec_new();
+    include(&mut pool,&row);
+    include(&mut pool,&row);
+    assert pool.len() == 14;
+    let mut bits: Vec<u64> = vec_new();
+    let mut info = [0usize;4];
+    build(&pool,1,&mut bits,&mut info);
+    let mut direct = [false;196];
+    let mut count = 0usize;
+    for i in 0usize..14 {
+        for j in 0usize..14 {
+            direct[i*14+j] = i != j && sixths::edge(value(&pool,i),value(&pool,j));
+            assert edge(&bits,1,i,j) == direct[i*14+j];
+            if i < j && direct[i*14+j] { count += 1; }
+        }
+    }
+    assert info[1] == 49 && info[3] == count;
+    let mut expected = [0usize;4];
+    for mask in 1u64..16384 {
+        let mut size = 0usize;
+        let mut score = 0usize;
+        for i in 0usize..14 {
+            if (mask >> (i as u32)) & 1 == 0 { continue; }
+            size += 1;
+            for j in 0usize..i {
+                if (mask >> (j as u32)) & 1 == 1 && direct[i*14+j] { score += 1; }
+            }
+        }
+        if size == 5 && score == 10 { expected[0] += 1; }
+        if size == 6 && score == 15 { expected[1] += 1; }
+        if size == 7 && score >= 20 { expected[score-18] += 1; }
+    }
+    let mut stats = [0usize;5];
+    search(&pool,&bits,1,&mut stats);
+    assert stats[0] == expected[0] && stats[1] == expected[1];
+    assert 2*stats[2] == expected[2] && 2*stats[3] == expected[3];
+    assert stats[2] == 1 && stats[3] == 0 && stats[4] == 1;
+}
+
+#[test]
+fn signs_across_word_boundary() uses alloc {
+    let mut bits: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut bits,66);
+    for h in 0usize..66 { vec_push(&mut bits,0); }
+    mark(&mut bits,2,63,64);
+    mark(&mut bits,2,64,63);
+    assert edge(&bits,2,63,64) && edge(&bits,2,62,65) && edge(&bits,2,65,62);
+    assert !edge(&bits,2,62,64) && !edge(&bits,2,64,62);
+    let ids = [0usize,1,2,3,5,6,7];
+    let other = [1usize,0,3,2,4,7,6];
+    assert !canonical(&ids) && canonical(&other);
+}

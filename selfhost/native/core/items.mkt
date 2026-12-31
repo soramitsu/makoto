@@ -1,0 +1,476 @@
+// What a name refers to, and types as they are written. The seed's own
+// lookups decide. They search the table of all declarations every time, so
+// each answer is kept.
+use core::Core;
+use core::NONE;
+use core::push;
+use lex::at;
+use lex::ident;
+use lex::next;
+use lex::same_token;
+use lex::skip;
+use number::number_value;
+use scope::OPEN;
+use scope::Scope;
+use scope::shut;
+use scope::type_at;
+
+// The types that every program has, in this order.
+pub const BYTES: usize = 16;
+pub const MAYBE_BYTE: usize = 17;
+
+pub fn common_types(c: &mut Core) uses alloc {
+    let _ = core::intern(&mut c, core::SLICE, core::U8, NONE);
+    let _ = core::intern(&mut c, core::OPTION, core::U8, NONE);
+}
+
+// The seed's table of declarations: the names of functions and the markers
+// of files, then the constants, imports and records.
+pub fn index(b: &mut Scope, s: &[u8]) -> bool uses alloc {
+    push(&mut b.table, 1);
+    let mut first_spec: usize = 0;
+    let mut p = skip(&s, 0);
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let prior = p;
+        let count = b.table.len();
+        if at(&s, p, b"spec") && at(&s, next(&s, p), b"fn") {
+            p = next(&s, p);
+        } else if at(&s, p, b"fn") {
+            push(&mut b.table, next(&s, p));
+        } else if at(&s, p, b"#") && !at(&s, next(&s, p), b"[") {
+            if first_spec == 0 && at(&s, next(&s, p), b"spec") { first_spec = count; }
+            push(&mut b.table, p);
+        } else if at(&s, p, b"{") { p = shut(&b, &s, p); }
+        p = next(&s, p);
+        if p <= prior { return false; }
+    }
+    let used = b.table.len();
+    if first_spec == 0 { first_spec = used; }
+    b.table[0] = first_spec as u64;
+    p = skip(&s, 0);
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let prior = p;
+        if at(&s, p, b"{") { p = shut(&b, &s, p); }
+        else if at(&s, p, b"use") || at(&s, p, b"type") || at(&s, p, b"const") {
+            push(&mut b.table, ITEM + p);
+            push(&mut b.table, ITEM);
+        } else if at(&s, p, b"#") || at(&s, p, b"pub") || at(&s, p, b"struct") || at(&s, p, b"enum") {
+            let name = symbols::record_name(&s, p);
+            if name < s.len() {
+                push(&mut b.table, ITEM + p);
+                push(&mut b.table, ITEM + name);
+                p = name;
+            }
+        }
+        p = next(&s, p);
+        if p <= prior { return false; }
+    }
+    push(&mut b.table, 40000000 + used);
+    // The seed holds this many words.
+    return b.table.len() <= 16384;
+}
+
+const ITEM: usize = 16777218;
+
+// Answers. A row has the kind of the question, the module that asks, the
+// one or two tokens it asks about, and the answer.
+const ROW: usize = 5;
+const ROWS: usize = 32768;
+const FUNCTION: usize = 1;
+const CONSTANT: usize = 2;
+
+fn prepare(b: &mut Scope) uses alloc {
+    let mut left = ROW * ROWS;
+    while left > 0
+        decreases left
+    {
+        push(&mut b.known, NONE);
+        left -= 1;
+    }
+}
+
+fn mix(s: &[u8], p: usize, seed: usize) -> usize {
+    let limit = lex::end(&s, p);
+    let mut h = seed;
+    let mut i = p;
+    while i < limit && i < s.len()
+        decreases limit - i
+    {
+        h = (h * 31 + s[i] as usize) % 1048573;
+        i += 1;
+    }
+    return h;
+}
+
+// The row for a question, which is free if its first word is NONE. The
+// result is NONE when the table is full.
+fn row_of(b: &Scope, s: &[u8], what: usize, p: usize, q: usize) -> usize {
+    let mut h = mix(&s, p, (b.home * 7 + what) % 1048573);
+    if q != NONE { h = mix(&s, q, h + 1); }
+    let mut r = h % ROWS;
+    let mut left = ROWS;
+    while left > 0
+        decreases left
+    {
+        let at = r * ROW;
+        if b.known[at] == NONE as u64 { return r; }
+        if b.known[at] == what as u64 && b.known[at + 1] == b.home as u64 && same_token(&s, b.known[at + 2] as usize, p) {
+            let second = b.known[at + 3] as usize;
+            if second == q || (second != NONE && q != NONE && same_token(&s, second, q)) { return r; }
+        }
+        r = (r + 1) % ROWS;
+        left -= 1;
+    }
+    return NONE;
+}
+
+fn keep(b: &mut Scope, r: usize, what: usize, p: usize, q: usize, answer: usize) {
+    if r == NONE { return; }
+    let home = b.home;
+    b.known[r * ROW] = what as u64;
+    b.known[r * ROW + 1] = home as u64;
+    b.known[r * ROW + 2] = p as u64;
+    b.known[r * ROW + 3] = q as u64;
+    b.known[r * ROW + 4] = answer as u64;
+}
+
+// The second name of a path, or NONE.
+pub fn member(s: &[u8], p: usize) -> usize {
+    if !at(&s, next(&s, p), b"::") { return NONE; }
+    return next(&s, next(&s, p));
+}
+
+// The token after a name or path.
+pub fn after_path(s: &[u8], p: usize) -> usize {
+    let q = member(&s, p);
+    if q == NONE { return next(&s, p); }
+    return next(&s, q);
+}
+
+fn intrinsic(s: &[u8], p: usize) -> usize {
+    if at(&s, p, b"print_int") { return core::PRINT_INT; }
+    if at(&s, p, b"print_uint") { return core::PRINT_UINT; }
+    if at(&s, p, b"print_bool") { return core::PRINT_BOOL; }
+    if at(&s, p, b"print_str") { return core::PRINT_STR; }
+    if at(&s, p, b"println") { return core::PRINTLN; }
+    if at(&s, p, b"print_bytes") { return core::PRINT_BYTES; }
+    if at(&s, p, b"eprint_bytes") { return core::EPRINT_BYTES; }
+    if at(&s, p, b"read_byte") { return core::READ_BYTE; }
+    if at(&s, p, b"vec_new") { return core::VEC_NEW; }
+    if at(&s, p, b"vec_try_reserve") { return core::VEC_TRY_RESERVE; }
+    if at(&s, p, b"vec_push") { return core::VEC_PUSH; }
+    if at(&s, p, b"vec_extend_from_slice") { return core::VEC_EXTEND_FROM_SLICE; }
+    if at(&s, p, b"vec_remove") { return core::VEC_REMOVE; }
+    return NONE;
+}
+
+// The function whose name is at the offset decl, or NONE.
+pub fn func_at(c: &Core, decl: usize) -> usize {
+    let count = core::func_count(&c);
+    let mut low = core::INTRINSICS;
+    let mut high = count;
+    while low < high
+        decreases high - low
+    {
+        let mid = low + (high - low) / 2;
+        if core::func_name_first(&c, mid) < decl { low = mid + 1; } else { high = mid; }
+    }
+    if low < count && core::func_name_first(&c, low) == decl { return low; }
+    return NONE;
+}
+
+// The function that the name or path at p calls, or NONE. Intrinsics have
+// fixed names.
+pub fn find_func(c: &Core, b: &mut Scope, s: &[u8], p: usize) -> usize uses alloc {
+    if !ident(&s, p) { return NONE; }
+    let q = member(&s, p);
+    if q == NONE {
+        let own = intrinsic(&s, p);
+        if own != NONE { return own; }
+    }
+    if b.known.len() == 0 { prepare(&mut b); }
+    let r = row_of(&b, &s, FUNCTION, p, q);
+    if r != NONE && b.known[r * ROW] != NONE as u64 { return b.known[r * ROW + 4] as usize; }
+    let mut f = NONE;
+    let decl = symbols::find_fn(&b.table, &s, p);
+    if decl < s.len() {
+        let mut open = false;
+        if q == NONE { open = modules::visible(&b.table, &s, b.name, decl); }
+        else { open = modules::qualified(&b.table, &s, b.name, p, decl); }
+        if open { f = func_at(&c, decl); }
+    }
+    keep(&mut b, r, FUNCTION, p, q, f);
+    return f;
+}
+
+// The declared name of the constant that the name or path at p refers to,
+// or NONE.
+pub fn find_constant(b: &mut Scope, s: &[u8], p: usize) -> usize uses alloc {
+    if !ident(&s, p) { return NONE; }
+    let q = member(&s, p);
+    if b.known.len() == 0 { prepare(&mut b); }
+    let r = row_of(&b, &s, CONSTANT, p, q);
+    if r != NONE && b.known[r * ROW] != NONE as u64 { return b.known[r * ROW + 4] as usize; }
+    let mut decl = s.len();
+    if q == NONE { decl = modules::constant(&b.table, &s, b.name, p); }
+    else { decl = modules::qualified_value(&b.table, &s, b.name, p, false); }
+    if decl >= s.len() { decl = NONE; }
+    keep(&mut b, r, CONSTANT, p, q, decl);
+    return decl;
+}
+
+// The type of the constant declared at decl, or zero. Only scalar ones are
+// supported.
+pub fn constant_type(s: &[u8], decl: usize) -> usize {
+    return type_at(&s, next(&s, next(&s, decl)));
+}
+
+// The literal of a constant, or the first one of a sum.
+pub fn constant_literal(s: &[u8], decl: usize) -> usize {
+    return next(&s, next(&s, next(&s, next(&s, decl))));
+}
+
+// Whether a constant is a sum of literals and other constants.
+pub fn constant_sum(s: &[u8], decl: usize, ty: usize) -> bool {
+    let op = modules::scalar_end(&s, constant_literal(&s, decl), scalar_code(ty));
+    return at(&s, op, b"+") || at(&s, op, b"-");
+}
+
+// The value of a constant modulo 2^64. The seed has checked its form.
+pub fn constant_value(s: &[u8], decl: usize, ty: usize) -> u64 {
+    let first = constant_literal(&s, decl);
+    if constant_sum(&s, decl, ty) { return number::unsigned_total(&s, first, scalar_code(ty), false); }
+    return literal_value(&s, first, ty);
+}
+
+// The value of true, false, a number with or without a sign, or the least
+// or greatest value of a type.
+pub fn literal_value(s: &[u8], first: usize, ty: usize) -> u64 {
+    let after = next(&s, first);
+    if ty == core::BOOL {
+        if at(&s, first, b"true") { return 1; }
+        return 0;
+    }
+    if at(&s, after, b"::") {
+        if at(&s, next(&s, after), b"MAX") { return core::maximum(ty); }
+        if core::signed(ty) { return 0u64 -% core::maximum(ty) -% 1; }
+        return 0;
+    }
+    if at(&s, first, b"-") { return 0u64 -% number_value(&s, after); }
+    return number_value(&s, first);
+}
+
+// Types. The seed names each type it supports by a number.
+pub fn scalar_code(ty: usize) -> usize {
+    if ty == core::UNIT { return 1; }
+    if ty == core::BOOL { return 2; }
+    if ty == core::U8 { return 3; }
+    if ty == core::U16 { return 27; }
+    if ty == core::U32 { return 4; }
+    if ty == core::U64 { return 5; }
+    if ty == core::USIZE { return 6; }
+    if ty == core::I8 { return 60; }
+    if ty == core::I16 { return 61; }
+    if ty == core::I32 { return 28; }
+    if ty == core::I64 { return 18; }
+    return 0;
+}
+
+// The code of a struct or enum, or zero.
+fn named_code(c: &Core, ty: usize) -> usize {
+    let what = core::shape(&c, ty);
+    if what == core::STRUCT { return 100 + core::def_name_first(&c, core::definition(&c, ty)); }
+    if what == core::ENUM { return 20000100 + core::def_name_first(&c, core::definition(&c, ty)); }
+    return 0;
+}
+
+// Whether a type can be copied. A struct says so.
+pub fn copied(c: &Core, ty: usize) -> bool {
+    let what = core::shape(&c, ty);
+    if what == 0 || what == core::ENUM { return true; }
+    if what == core::STRUCT { return core::def_copy(&c, core::definition(&c, ty)); }
+    if what == core::OPTION || what == core::ARRAY { return copied(&c, core::element(&c, ty)); }
+    return false;
+}
+
+fn value_code(c: &Core, ty: usize) -> usize {
+    let what = core::shape(&c, ty);
+    if what == 0 { return scalar_code(ty); }
+    if what == core::STRUCT || what == core::ENUM { return named_code(&c, ty); }
+    let e = core::element(&c, ty);
+    let part = core::shape(&c, e);
+    if what == core::ARRAY {
+        if e == core::BOOL { return 50; }
+        if e == core::U8 { return 8; }
+        if e == core::U16 { return 47; }
+        if e == core::U32 { return 19; }
+        if e == core::U64 { return 12; }
+        if e == core::USIZE { return 35; }
+        if e == core::I64 { return 51; }
+        if part == core::STRUCT && copied(&c, e) { return 153554434 + named_code(&c, e); }
+        return 0;
+    }
+    if what == core::VEC {
+        if e == core::BOOL { return 70; }
+        if e == core::U8 { return 15; }
+        if e == core::U32 { return 64; }
+        if e == core::U64 { return 56; }
+        if e == core::USIZE { return 54; }
+        if e == core::I64 { return 91; }
+        if part == core::STRUCT && copied(&c, e) { return 170331651 + named_code(&c, e); }
+        if part == core::STRUCT { return 2640000000 + named_code(&c, e); }
+        return 0;
+    }
+    if what == core::OPTION {
+        if e == core::UNIT { return 41; }
+        if e == core::BOOL { return 42; }
+        if e == core::U8 { return 43; }
+        if e == core::U16 { return 67; }
+        if e == core::U32 { return 44; }
+        if e == core::U64 { return 45; }
+        if e == core::USIZE { return 46; }
+        if e == core::I32 { return 68; }
+        if e == core::I64 { return 58; }
+        if part == core::STRUCT || part == core::ENUM { return 40000000 + named_code(&c, e); }
+        if part == core::VEC {
+            let item = core::element(&c, e);
+            if item == core::U8 { return 89; }
+            if item == core::U32 { return 65; }
+            if item == core::U64 { return 96; }
+            if item == core::USIZE { return 97; }
+            if item == core::I64 { return 95; }
+            if core::shape(&c, item) == core::STRUCT && copied(&c, item) { return 2860000000 + named_code(&c, item); }
+            if core::shape(&c, item) == core::STRUCT { return 2900000000 + named_code(&c, item); }
+        }
+    }
+    return 0;
+}
+
+// The seed's number for a type passed in this mode. Zero means that the
+// type is not supported here, which includes all that the seed refuses.
+pub fn code(c: &Core, ty: usize, mode: usize) -> usize {
+    if mode == core::VALUE { return value_code(&c, ty); }
+    let what = core::shape(&c, ty);
+    let shared = mode == core::REF;
+    if what == 0 {
+        if shared { return 0; }
+        if ty == core::BOOL { return 22; }
+        if ty == core::U8 { return 23; }
+        if ty == core::U32 { return 24; }
+        if ty == core::U64 { return 25; }
+        if ty == core::USIZE { return 26; }
+        if ty == core::I64 { return 38; }
+        return 0;
+    }
+    if what == core::STRUCT { return pick(shared, 100000000, 120000000) + named_code(&c, ty); }
+    if what == core::ENUM || what == core::OPTION { return 0; }
+    let e = core::element(&c, ty);
+    let item = core::shape(&c, e);
+    if what == core::VEC {
+        if shared {
+            if e == core::U64 { return 90; }
+            return 0;
+        }
+        if e == core::U8 { return 16; }
+        if e == core::U64 { return 57; }
+        if e == core::USIZE { return 55; }
+        if e == core::I64 { return 98; }
+        if item == core::STRUCT { return 187108868 + named_code(&c, e); }
+        return 0;
+    }
+    let fixed = what == core::ARRAY;
+    if e == core::BOOL && shared && !fixed { return 62; }
+    if e == core::U8 {
+        if fixed { return pick(shared, 32, 31); }
+        return pick(shared, 7, 17);
+    }
+    if e == core::U16 { return pick(shared, 48, 49); }
+    if e == core::U32 { return pick(shared, 20, 21); }
+    if e == core::U64 {
+        if fixed { return pick(shared, 13, 14); }
+        return pick(shared, 11, 33);
+    }
+    if e == core::USIZE { return pick(shared, 36, 37); }
+    if e == core::I64 && !fixed { return pick(shared, 69, 16777508); }
+    if item == core::STRUCT && copied(&c, e) { return pick(shared, 136777217, 153554434) + named_code(&c, e); }
+    return 0;
+}
+
+fn pick(first: bool, a: usize, b: usize) -> usize {
+    if first { return a; }
+    return b;
+}
+
+// The struct or enum whose name has the given offset, or zero.
+fn defined(c: &Core, name: usize) -> usize {
+    let count = core::type_count(&c);
+    let mut r: usize = 0;
+    while r < count
+        decreases count - r
+    {
+        let ty = core::COMPOSITE + r;
+        let what = core::shape(&c, ty);
+        if (what == core::STRUCT || what == core::ENUM) && core::def_name_first(&c, core::definition(&c, ty)) == name { return ty; }
+        r += 1;
+    }
+    return 0;
+}
+
+// The type written at p, or zero.
+fn written(c: &mut Core, b: &Scope, s: &[u8], p: usize, fuel: usize) -> usize uses alloc {
+    if fuel == 0 { return 0; }
+    let scalar = type_at(&s, p);
+    if scalar != 0 { return scalar; }
+    let q = next(&s, p);
+    if at(&s, p, b"(") && at(&s, q, b")") { return core::UNIT; }
+    if at(&s, p, b"[") {
+        let e = written(&mut c, &b, &s, q, fuel - 1);
+        if e == 0 { return 0; }
+        let after = symbols::after_type_in(&b.table, &s, q);
+        if at(&s, after, b"]") { return core::intern(&mut c, core::SLICE, e, NONE); }
+        if !at(&s, after, b";") { return 0; }
+        return core::intern(&mut c, core::ARRAY, e, symbols::array_len_in(&b.table, &s, p) as usize);
+    }
+    let mut outer: usize = 0;
+    if at(&s, p, b"Vec") { outer = core::VEC; }
+    if at(&s, p, b"Option") { outer = core::OPTION; }
+    if outer != 0 && at(&s, q, b"<") {
+        let e = written(&mut c, &b, &s, next(&s, q), fuel - 1);
+        if e == 0 { return 0; }
+        return core::intern(&mut c, outer, e, NONE);
+    }
+    if !ident(&s, p) { return 0; }
+    let known = symbols::type_code_in(&b.table, &s, p);
+    if known >= 100 && known <= 16777316 { return defined(&c, known - 100); }
+    if known >= 20000100 && known <= 36777316 { return defined(&c, known - 20000100); }
+    return 0;
+}
+
+// The type written at p for a value, or zero if it is not supported.
+pub fn value_type(c: &mut Core, b: &Scope, s: &[u8], p: usize) -> usize uses alloc {
+    let ty = written(&mut c, &b, &s, p, 4);
+    if ty == 0 || code(&c, ty, core::VALUE) != symbols::type_code_in(&b.table, &s, p) { return 0; }
+    return ty;
+}
+
+// The mode of the parameter type written at p.
+pub fn mode_at(s: &[u8], p: usize) -> usize {
+    if !at(&s, p, b"&") { return core::VALUE; }
+    if at(&s, next(&s, p), b"mut") { return core::REF_MUT; }
+    return core::REF;
+}
+
+// The type written at p for a parameter, without its mode, or zero.
+pub fn param_type(c: &mut Core, b: &Scope, s: &[u8], p: usize) -> usize uses alloc {
+    let mode = mode_at(&s, p);
+    let mut form = p;
+    if mode != core::VALUE { form = next(&s, p); }
+    if mode == core::REF_MUT { form = next(&s, form); }
+    let ty = written(&mut c, &b, &s, form, 4);
+    if ty == 0 || code(&c, ty, mode) == 0 || code(&c, ty, mode) != symbols::type_code_in(&b.table, &s, p) { return 0; }
+    return ty;
+}

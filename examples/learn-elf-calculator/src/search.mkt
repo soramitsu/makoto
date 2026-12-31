@@ -1,0 +1,256 @@
+pub struct ResultRow {
+    pub baseline: usize,
+    pub unshared: usize,
+    pub best: usize,
+    pub probes: usize,
+    pub lower: usize,
+    pub radix: u64,
+    pub policy: usize,
+    pub reverse: bool,
+}
+
+// Binary expansion with the same direct shortcuts, initial values,
+// coverage tracking and dead-instruction pruning is always the first probe.
+pub fn solve(start: &[u64], targets: &[u64], limit: u64, budget: usize, adaptive: bool,
+             out: &mut [u8]) -> Option<ResultRow> uses alloc {
+    run(&start,&targets,limit,budget,adaptive,false,false,&mut out)
+}
+
+pub fn portfolio(start: &[u64], targets: &[u64], limit: u64,
+                 out: &mut [u8]) -> Option<ResultRow> uses alloc {
+    run(&start,&targets,limit,60,true,true,false,&mut out)
+}
+
+pub fn dictionary(start: &[u64], targets: &[u64], limit: u64,
+            out: &mut [u8]) -> Option<ResultRow> uses alloc {
+    run(&start,&targets,limit,60,true,true,true,&mut out)
+}
+
+pub fn joint(start: &[u64], targets: &[u64], limit: u64,
+            out: &mut [u8]) -> Option<ResultRow> uses alloc {
+    finish(&start,&targets,limit,false,&mut out)
+}
+
+pub fn file(start: &[u64], targets: &[u64], limit: u64,
+            out: &mut [u8]) -> Option<ResultRow> uses alloc {
+    finish(&start,&targets,limit,true,&mut out)
+}
+
+fn finish(start: &[u64], targets: &[u64], limit: u64,
+          optimize: bool, out: &mut [u8]) -> Option<ResultRow> uses alloc {
+    let mut winner = dictionary(&start,&targets,limit,&mut out)?;
+    if winner.best > winner.lower {
+        let joint = reuse::final_sweep(&start,&targets,limit,winner.best,optimize,&mut out)?;
+        winner.probes += joint.probes;
+        if joint.best < winner.best {
+            winner.best = joint.best;
+            if joint.radix != 0 {
+                winner.radix = joint.radix;
+                winner.reverse = joint.reverse;
+            }
+            winner.policy = if optimize { 9usize } else { 8usize };
+        }
+    }
+    Some(winner)
+}
+
+fn run(start: &[u64], targets: &[u64], limit: u64, budget: usize,
+       adaptive: bool, extend: bool, windows: bool, out: &mut [u8]) -> Option<ResultRow> uses alloc {
+    if !replay::valid(&start,&targets,limit) || budget == 0 || budget > 60 ||
+       out.len() < 16384 { return None; }
+    let lower = replay::missing(&start,&targets);
+    if lower > 4096 { return None; }
+    let radices = [2u64,4,6,8,12,16,20,24,28,32];
+    let mut rows: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    if !vec_try_reserve(&mut rows,180) || !vec_try_reserve(&mut costs,budget) { return None; }
+    for i in 0usize..radices.len() {
+        for j in 0usize..6 {
+            vec_push(&mut rows,radices[i] as u128);
+            vec_push(&mut rows,(j/2) as u128);
+            vec_push(&mut rows,(j%2) as u128);
+        }
+    }
+    let mut pool_state = pool::new(&rows,3);
+    // A shuffled suffix supplies an equal-budget control with
+    // the same first observation and no information from earlier costs.
+    let mut order = [0u8;60];
+    for i in 0usize..60 { order[i] = i as u8; }
+    let mut rng = [20261230u64];
+    let mut best = 0usize;
+    let mut high = 0u128;
+    let mut code = [0u8;16384];
+    let mut winner = ResultRow { baseline: 4097, unshared: 4097, best: 4097, probes: 0, lower: lower,
+                                radix: 0, policy: 0, reverse: false };
+    for i in 0usize..budget {
+        let mut choice = 0usize;
+        if adaptive {
+            choice = pool::next(&mut pool_state,&rows,&costs,best,high)?;
+        } else if i > 0 {
+            let j = i + ((history::word(&mut rng)%((60-i) as u64)) as usize);
+            choice = order[j] as usize;
+            order[j] = order[i];
+        }
+        let radix = rows[3*choice] as u64;
+        let policy = rows[3*choice+1] as usize;
+        let reverse = rows[3*choice+2] == 1;
+        // An exhausted construction budget is a censored loss, never a
+        // candidate. A completed program failing replay aborts the search.
+        let mut cost = 4097usize;
+        match chain::run(&start,&targets,limit,radix,policy,reverse,&mut code) {
+            None => {},
+            Some(n) => {
+                cost = replay::score(&start,&targets,limit,&code[0..n])?;
+                if cost < winner.best {
+                    for j in 0usize..n { out[j] = code[j]; }
+                    winner.best = cost;
+                    winner.radix = radix;
+                    winner.policy = policy;
+                    winner.reverse = reverse;
+                    best = i;
+                }
+            }
+        }
+        if i == 0 { winner.baseline = cost; }
+        winner.probes += 1;
+        if cost as u128 > high { high = cost as u128; }
+        vec_push(&mut costs,cost as u128);
+        if winner.best == lower { break; }
+    }
+    winner.unshared = winner.best;
+    if extend && winner.best > lower {
+        let refined = reuse::refine(&start,&targets,limit,winner.best,lower,&mut out)?;
+        winner.probes += refined.probes;
+        winner.unshared = refined.unshared;
+        if refined.best < winner.best {
+            winner.best = refined.best;
+            winner.radix = refined.radix;
+            winner.reverse = refined.reverse;
+            winner.policy = 3+refined.variant;
+        }
+    }
+    if windows && winner.best > lower {
+        let extra = reuse::sweep(&start,&targets,limit,winner.best,false,&mut out)?;
+        winner.probes += extra.probes;
+        if extra.best < winner.best {
+            winner.best = extra.best;
+            winner.radix = extra.radix;
+            winner.reverse = extra.reverse;
+            winner.policy = 7;
+        }
+    }
+    if winner.best > 4096 { return None; }
+    Some(winner)
+}
+
+#[test]
+fn reaches_lower_bound() uses alloc {
+    let start = [3u64];
+    let targets = [1u64,2,5,8];
+    let mut code = [0u8;16384];
+    match solve(&start,&targets,9,12,true,&mut code) {
+        None => { assert false; },
+        Some(row) => { assert row.best == 4 && row.lower == 4 && row.probes == 1; }
+    }
+}
+
+#[test]
+fn all_policies_replay_after_evictions() {
+    let start = [2u64,7,13,18,29];
+    let targets = [1u64,2,4,18,21,51,123,177,70000,1000003,987654321,987654333,8888888888,
+                   151515151515,922337203685477583,999999999999999999,1000000000000000000];
+    let mut out = [0u8;16384];
+    for k in 0usize..6 {
+        for r in 2usize..33 {
+            match chain::run(&start,&targets,targets[16],r as u64,k/2,k%2 == 1,&mut out) {
+                Some(n) => {
+                    assert replay::score(&start,&targets,targets[16],&out[0..n]) == Some(n/4);
+                },
+                None => { assert false; }
+            }
+        }
+    }
+}
+
+#[test]
+fn old_sixty_setting_regression() uses alloc {
+    let start = [2u64,7,13,18,29];
+    let targets = [1u64,2,4,18,21,51,123,177,70000,1000003,987654321,987654333,8888888888,
+                   151515151515,922337203685477583,999999999999999999,1000000000000000000];
+    let mut out = [0u8;16384];
+    match solve(&start,&targets,targets[16],60,true,&mut out) {
+        Some(r) => { assert r.best == 69 && r.probes == 60; },
+        None => { assert false; }
+    }
+    match portfolio(&start,&targets,targets[16],&mut out) {
+        Some(r) => {
+            assert r.best == 55;
+            assert replay::score(&start,&targets,targets[16],&out[0..4*r.best]) == Some(55usize);
+        },
+        None => { assert false; }
+    }
+}
+
+#[test]
+fn shuffled_and_adaptive_agree_when_exhaustive() uses alloc {
+    let start = [3u64,7,11,19,23];
+    let goals = [11111113u64,33333339,99999989,100000023,200000045,400000090];
+    let mut saved = [0u8;16384];
+    let mut control = [0u8;16384];
+    match solve(&start,&goals,400000090,60,true,&mut saved) {
+        None => { assert false; },
+        Some(a) => {
+            match solve(&start,&goals,400000090,60,false,&mut control) {
+                None => { assert false; },
+                Some(b) => {
+                    assert a.probes == 60 && b.probes == 60;
+                    assert a.baseline == b.baseline && a.best == b.best && a.best < a.baseline;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn exhausted_budget_is_never_a_solution() uses alloc {
+    let start = [1u64];
+    let mut goals = [0u64;100];
+    let mut rng = [17u64];
+    for i in 0usize..100 {
+        goals[i] = ((i+1) as u64)*1000000000000000 + history::word(&mut rng)%1000000000000000;
+    }
+    let mut out = [0u8;16384];
+    let limit = 1000000000000000000u64;
+    match solve(&start,&goals,limit,1,true,&mut out) {
+        Some(_) => { assert false; },
+        None => {}
+    }
+    match solve(&start,&goals,limit,4,true,&mut out) {
+        Some(row) => { assert row.best < 4097 && row.baseline == 4097; },
+        None => { assert false; }
+    }
+}
+
+#[test]
+fn bounded_stress_with_full_registers_and_tight_limits() {
+    let mut start = [0u64;48];
+    let mut goals = [0u64;12];
+    let mut rng = [7711u64];
+    let mut out = [0u8;16384];
+    for j in 0usize..128 {
+        let range = 1u64 << ((j%56) as u32);
+        let limit = 12*range;
+        for i in 0usize..48 { start[i] = 1+history::word(&mut rng)%limit; }
+        for i in 0usize..12 {
+            goals[i] = (i as u64)*range + 1 + history::word(&mut rng)%range;
+        }
+        let n = if j%2 == 0 { 48usize } else { 1usize };
+        let radix = 2+history::word(&mut rng)%31;
+        match chain::run(&start[0..n],&goals,limit,radix,j%3,j%4 < 2,&mut out) {
+            Some(size) => {
+                assert replay::score(&start[0..n],&goals,limit,&out[0..size]) == Some(size/4);
+            },
+            None => { assert false; }
+        }
+    }
+}

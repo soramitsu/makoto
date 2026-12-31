@@ -1,0 +1,376 @@
+// C representations. The definitions follow Core traversal, each member's
+// complete type before the aggregate that contains it. A heap pointer needs
+// only a declared pointee, so a type that is recursive through Box or Vec
+// gets a forward typedef where the recursion is found.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use cg_unit::Unit;
+use cg_unit::bad;
+use cg_unit::unsupported;
+use cg_unit::push;
+use cg_text::lit;
+use cg_text::num;
+use cg_text::named;
+use cg_text::f1;
+use cg_text::f2;
+use cg_text::f3;
+use cg_text::f4;
+use cg_text::cat;
+use core_ids::ENUMDEF_PAYLOADS;
+use core_ids::ENUMDEF_VARIANTS;
+use core_ids::FIELDDEF_TY;
+use core_ids::REFINEDEF_BASE;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::TYPEDEF_ENUM;
+use core_ids::TYPEDEF_REFINE;
+use core_ids::TYPEDEF_STRUCT;
+use core_ids::TY_ARRAY;
+use core_ids::TY_ATOMIC;
+use core_ids::TY_BIGINT;
+use core_ids::TY_BIGUINT;
+use core_ids::TY_BOOL;
+use core_ids::TY_BOX;
+use core_ids::TY_ENUM;
+use core_ids::TY_INT;
+use core_ids::TY_MUTEX;
+use core_ids::TY_OPTION;
+use core_ids::TY_REFINED;
+use core_ids::TY_SHARED;
+use core_ids::TY_SLICE;
+use core_ids::TY_STRUCT;
+use core_ids::TY_TASK;
+use core_ids::TY_UNIT;
+use core_ids::TY_VEC;
+
+const NAME: u64 = 0;
+// A component stored by value. Slices stay behind loans.
+const MEMBER: u64 = 1;
+// The pointee of a heap pointer. A declaration suffices.
+const POINTEE: u64 = 2;
+const SCALAR: u64 = 3;
+const DEFINE: u64 = 4;
+
+fn sized(u: &mut Unit) uses alloc {
+    let n = u.ty.tag.len();
+    while u.layout.names.len() < n {
+        push(&mut u.layout.names,0);
+        push(&mut u.layout.active,0);
+    }
+}
+
+pub fn niche(p: &Image, u: &mut Unit, ty: u64) -> bool uses alloc {
+    let b = cg_types::base(&mut u.ty,&p,ty);
+    if !cg_types::is(&u.ty,b,TY_OPTION) { return false; }
+    let inside = cg_types::inner(&u.ty,b);
+    let inner = cg_types::base(&mut u.ty,&p,inside);
+    cg_types::is(&u.ty,inner,TY_BOX) || cg_types::is(&u.ty,inner,TY_SHARED)
+}
+
+// Append a declaration once under this name.
+fn emit(u: &mut Unit, name: u64, declaration: u64) uses alloc {
+    if cg_unit::listed(&u.t,&u.layout.defined,name) { return; }
+    push(&mut u.layout.defined,name);
+    cg_text::puts(&mut u.definitions,&u.t,declaration);
+}
+
+fn build(p: &Image, u: &mut Unit, mode: u64, ty: u64, fuel: usize) -> Option<u64> uses alloc decreases fuel {
+    if fuel == 0 { bad(&mut u,b"type nesting too deep"); return None; }
+    sized(&mut u);
+    let k = cg_types::kind(&u.ty,ty);
+    if mode == MEMBER || mode == POINTEE {
+        let b = cg_types::base(&mut u.ty,&p,ty);
+        sized(&mut u);
+        if mode == POINTEE && u.layout.active[b as usize] != 0 {
+            let bk = cg_types::kind(&u.ty,b);
+            let id = cg_types::inner(&u.ty,b);
+            if bk != TY_STRUCT && bk != TY_ENUM { bad(&mut u,b"recursive layout through a non-nominal type"); return None; }
+            let name = if bk == TY_STRUCT { named(&mut u.t,b"mk_s",id) } else { named(&mut u.t,b"mk_e",id) };
+            if !cg_unit::listed(&u.t,&u.layout.tagged,name) {
+                push(&mut u.layout.tagged,name);
+                let text = f2(&mut u.t,b"typedef struct # #;\n",name,name);
+                cg_text::puts(&mut u.definitions,&u.t,text);
+            }
+            return Some(name);
+        }
+        if cg_types::is(&u.ty,b,TY_SLICE) { bad(&mut u,b"slice stored by value"); return None; }
+        return build(&p,&mut u,NAME,ty,fuel-1);
+    }
+    if mode == SCALAR {
+        if k == TY_BOOL || k == TY_INT || k == TY_BIGINT || k == TY_BIGUINT || k == TY_ENUM || k == TY_REFINED {
+            return build(&p,&mut u,NAME,ty,fuel-1);
+        }
+        unsupported(&mut u,b"non-scalar element or refinement base");
+        return None;
+    }
+    if mode == NAME {
+        let known = u.layout.names[ty as usize];
+        if known != 0 { return Some(known); }
+        if u.layout.active[ty as usize] != 0 {
+            // The first repeated type can be the pointer itself. It uses the
+            // forward declaration of its active pointee.
+            let pointer = if k == TY_OPTION { cg_types::inner(&u.ty,ty) } else { ty };
+            if cg_types::is(&u.ty,pointer,TY_BOX) {
+                let inside = cg_types::inner(&u.ty,pointer);
+                let b = cg_types::base(&mut u.ty,&p,inside);
+                sized(&mut u);
+                if u.layout.active[b as usize] != 0 { return build(&p,&mut u,DEFINE,pointer,fuel-1); }
+            }
+            bad(&mut u,b"recursive by-value layout");
+            return None;
+        }
+        u.layout.active[ty as usize] = 1;
+        let name = build(&p,&mut u,DEFINE,ty,fuel-1)?;
+        u.layout.active[ty as usize] = 0;
+        u.layout.names[ty as usize] = name;
+        return Some(name);
+    }
+    assert mode == DEFINE;
+    let inner = cg_types::inner(&u.ty,ty);
+    let mut name = 0u64;
+    let mut members = 0u64;
+    let mut check = 0u64;
+    if k == TY_UNIT {
+        name = lit(&mut u.t,b"mk_unit");
+        members = lit(&mut u.t,b"uint8_t sentinel;");
+        check = lit(&mut u.t,b"sizeof(mk_unit) == 1");
+    } else if k == TY_BOOL { return Some(lit(&mut u.t,b"uint8_t")); }
+    else if k == TY_BIGINT || k == TY_BIGUINT { u.layout.big = true; return Some(lit(&mut u.t,b"mk_big")); }
+    else if k == TY_INT {
+        if cg_types::is_wide(inner) { u.layout.wide = true; return Some(lit(&mut u.t,b"mk_u128")); }
+        let bits = num(&mut u.t,cg_types::bits(inner));
+        return Some(f1(&mut u.t,b"uint#_t",bits));
+    } else if k == TY_REFINED {
+        if cg_types::def_kind(&p,inner) != TYPEDEF_REFINE { bad(&mut u,b"unknown refinement type"); return None; }
+        let b = cg_types::at(&mut u.ty,&p,get(&p,cg_types::def(&p,inner),REFINEDEF_BASE));
+        let scalar = cg_types::is_scalar(&mut u.ty,&p,b);
+        return build(&p,&mut u,if scalar { SCALAR } else { NAME },b,fuel-1);
+    } else if k == TY_ENUM {
+        if cg_types::def_kind(&p,inner) != TYPEDEF_ENUM { bad(&mut u,b"unknown enum type"); return None; }
+        let def = cg_types::def(&p,inner);
+        let variants = len(&p,get(&p,def,ENUMDEF_VARIANTS));
+        if variants == 0 { unsupported(&mut u,b"empty enums"); return None; }
+        name = named(&mut u.t,b"mk_e",inner);
+        if cg_types::has_payloads(&p,inner) {
+            let payloads = get(&p,def,ENUMDEF_PAYLOADS);
+            if len(&p,payloads) != variants { bad(&mut u,b"enum payload lists differ from its variants"); return None; }
+            let mut arms = lit(&mut u.t,b"");
+            for i in 0usize..variants {
+                let payload = item(&p,payloads,i);
+                if payload == 0 { continue; }
+                let mut fields = lit(&mut u.t,b"");
+                for j in 0usize..len(&p,payload) {
+                    let field = cg_types::at(&mut u.ty,&p,item(&p,payload,j));
+                    let c = build(&p,&mut u,MEMBER,field,fuel-1)?;
+                    let n = num(&mut u.t,j as u64);
+                    let blank = cg_text::either(&mut u.t,j == 0,b"",b" ");
+                    fields = f4(&mut u.t,b"### f#;",fields,blank,c,n);
+                }
+                let n = num(&mut u.t,i as u64);
+                let blank = cg_text::either(&mut u.t,cg_text::size(arms) == 0,b"",b" ");
+                arms = f4(&mut u.t,b"##struct { # } v#;",arms,blank,fields,n);
+            }
+            members = f1(&mut u.t,b"uint32_t tag; union { # } u;",arms);
+            check = f1(&mut u.t,b"offsetof(#, tag) == 0",name);
+        } else {
+            members = lit(&mut u.t,b"uint32_t tag;");
+            check = f2(&mut u.t,b"offsetof(#, tag) == 0 && sizeof(#) == 4",name,name);
+        }
+    } else if k == TY_STRUCT {
+        if cg_types::def_kind(&p,inner) != TYPEDEF_STRUCT { bad(&mut u,b"unknown struct type"); return None; }
+        let fields = get(&p,cg_types::def(&p,inner),STRUCTDEF_FIELDS);
+        name = named(&mut u.t,b"mk_s",inner);
+        members = lit(&mut u.t,b"");
+        for i in 0usize..len(&p,fields) {
+            let field = cg_types::at(&mut u.ty,&p,get(&p,item(&p,fields,i),FIELDDEF_TY));
+            let c = build(&p,&mut u,MEMBER,field,fuel-1)?;
+            let n = num(&mut u.t,i as u64);
+            let blank = cg_text::either(&mut u.t,i == 0,b"",b" ");
+            members = f4(&mut u.t,b"### f#;",members,blank,c,n);
+        }
+        if len(&p,fields) == 0 {
+            members = lit(&mut u.t,b"uint8_t sentinel;");
+            check = f1(&mut u.t,b"sizeof(#) == 1",name);
+        } else { check = f1(&mut u.t,b"offsetof(#, f0) == 0",name); }
+    } else if k == TY_ARRAY || k == TY_SLICE {
+        let n = cg_types::count(&u.ty,ty);
+        if k == TY_ARRAY && n > 65535 { unsupported(&mut u,b"array lengths above 65535"); return None; }
+        let scalar = cg_types::is_scalar(&mut u.ty,&p,inner);
+        let element = build(&p,&mut u,if scalar { SCALAR } else { MEMBER },inner,fuel-1)?;
+        if k == TY_SLICE {
+            name = f1(&mut u.t,b"mk_slice_#",element);
+            check = f3(&mut u.t,b"offsetof(#, data) == 0 && offsetof(#, len) == 8 && sizeof(#) == 16",name,name,name);
+            members = f1(&mut u.t,b"# *data; uint64_t len;",element);
+        } else {
+            let size = num(&mut u.t,n);
+            name = f2(&mut u.t,b"mk_a#_#",size,element);
+            if n == 0 {
+                members = lit(&mut u.t,b"uint8_t sentinel;");
+                check = f1(&mut u.t,b"sizeof(#) == 1",name);
+            } else {
+                members = f2(&mut u.t,b"# data[#];",element,size);
+                check = f4(&mut u.t,b"offsetof(#, data) == 0 && sizeof(#) == # * sizeof(#)",name,name,size,element);
+            }
+        }
+    } else if k == TY_OPTION {
+        // None is the null pointer and Some(p) is p itself.
+        if niche(&p,&mut u,ty) { return build(&p,&mut u,NAME,inner,fuel-1); }
+        let c = build(&p,&mut u,MEMBER,inner,fuel-1)?;
+        name = f1(&mut u.t,b"mk_opt_#",c);
+        check = f2(&mut u.t,b"offsetof(#, tag) == 0 && offsetof(#, value) >= sizeof(uint8_t)",name,name);
+        members = f1(&mut u.t,b"uint8_t tag; # value;",c);
+    } else if k == TY_BOX {
+        let c = build(&p,&mut u,POINTEE,inner,fuel-1)?;
+        name = f1(&mut u.t,b"mk_box_#",c);
+        let text = f2(&mut u.t,b"typedef # *#;\n",c,name);
+        emit(&mut u,name,text);
+        return Some(name);
+    } else if k == TY_VEC {
+        let c = build(&p,&mut u,POINTEE,inner,fuel-1)?;
+        name = f1(&mut u.t,b"mk_vec_#",c);
+        check = f4(&mut u.t,b"offsetof(#, ptr) == 0 && offsetof(#, len) == 8 && offsetof(#, cap) == 16 && sizeof(#) == 24",
+            name,name,name,name);
+        members = f1(&mut u.t,b"# *ptr; uint64_t len; uint64_t cap;",c);
+    } else if k == TY_SHARED {
+        // The reference count precedes the value in one allocation.
+        u.layout.atomics = true;
+        let c = build(&p,&mut u,MEMBER,inner,fuel-1)?;
+        let cell = f1(&mut u.t,b"mk_rc_#",c);
+        let text = f4(&mut u.t,b"typedef struct { _Atomic uint64_t rc; # value; } #;\n_Static_assert(offsetof(#, rc) == 0, \"# layout\");\n",
+            c,cell,cell,cell);
+        emit(&mut u,cell,text);
+        name = f1(&mut u.t,b"mk_shared_#",c);
+        let pointer = f2(&mut u.t,b"typedef # *#;\n",cell,name);
+        emit(&mut u,name,pointer);
+        return Some(name);
+    } else if k == TY_MUTEX {
+        let c = build(&p,&mut u,MEMBER,inner,fuel-1)?;
+        let lock = lit(&mut u.t,b"mk_lock");
+        if !cg_unit::listed(&u.t,&u.layout.defined,lock) {
+            push(&mut u.layout.defined,lock);
+            cg_files::add(&mut u.definitions,b"lock_type");
+        }
+        name = f1(&mut u.t,b"mk_mutex_#",c);
+        check = f1(&mut u.t,b"offsetof(#, lock) == 0",name);
+        members = f1(&mut u.t,b"mk_lock lock; # value;",c);
+    } else if k == TY_ATOMIC {
+        let i = cg_types::as_int(&mut u.ty,&p,inner);
+        if i == cg_types::NOT_INT { bad(&mut u,b"atomic cell of a non-integer type"); return None; }
+        if cg_types::is_wide(i) { unsupported(&mut u,b"128-bit atomic cells"); return None; }
+        // A one-member struct keeps by-value moves free of qualified types.
+        u.layout.atomics = true;
+        let bits = num(&mut u.t,cg_types::bits(i));
+        let carrier = f1(&mut u.t,b"uint#_t",bits);
+        name = f1(&mut u.t,b"mk_atomic_#",carrier);
+        check = f3(&mut u.t,b"offsetof(#, value) == 0 && sizeof(#) == sizeof(#)",name,name,carrier);
+        members = f1(&mut u.t,b"_Atomic # value;",carrier);
+    } else if k == TY_TASK { return Some(lit(&mut u.t,b"uint64_t")); }
+    else { unsupported(&mut u,b"specification types in executable storage"); return None; }
+    if !cg_unit::listed(&u.t,&u.layout.defined,name) {
+        let tagged = cg_unit::listed(&u.t,&u.layout.tagged,name);
+        let body = if tagged { f2(&mut u.t,b"struct # { # };\n",name,members) }
+            else { f2(&mut u.t,b"typedef struct { # } #;\n",members,name) };
+        let text = f3(&mut u.t,b"#_Static_assert(#, \"# layout\");\n",body,check,name);
+        emit(&mut u,name,text);
+    }
+    Some(name)
+}
+
+pub fn name(p: &Image, u: &mut Unit, ty: u64) -> Option<u64> uses alloc { build(&p,&mut u,NAME,ty,512) }
+
+fn array_scalar(p: &Image, u: &mut Unit, element: u64) -> u64 uses alloc {
+    let b = cg_types::base(&mut u.ty,&p,element);
+    if cg_types::is(&u.ty,b,TY_BOOL) { return 8; }
+    if cg_types::is(&u.ty,b,TY_INT) && !cg_types::is_wide(cg_types::inner(&u.ty,b)) { return cg_types::bits(cg_types::inner(&u.ty,b)); }
+    if cg_types::is(&u.ty,b,TY_ENUM) && !cg_types::has_payloads(&p,cg_types::inner(&u.ty,b)) { return 33; }
+    0
+}
+
+// The equality of two evaluated values. Only aggregates need helpers.
+fn compare(p: &Image, u: &mut Unit, ty: u64, a: u64, b: u64, fuel: usize) -> Option<u64> uses alloc decreases fuel {
+    if fuel == 0 { bad(&mut u,b"type nesting too deep"); return None; }
+    let c = name(&p,&mut u,ty)?;
+    // This also avoids C's diagnostic for a comparison of a value with itself.
+    if cg_text::same(&u.t,a,b) { return Some(lit(&mut u.t,b"1")); }
+    let base = cg_types::base(&mut u.ty,&p,ty);
+    let k = cg_types::kind(&u.ty,base);
+    let inner = cg_types::inner(&u.ty,base);
+    if k == TY_UNIT { return Some(lit(&mut u.t,b"1")); }
+    if k == TY_BIGINT || k == TY_BIGUINT { return Some(f2(&mut u.t,b"(mk_big_cmp(#, #) == 0)",a,b)); }
+    if k == TY_BOOL || k == TY_INT { return Some(f2(&mut u.t,b"((#) == (#))",a,b)); }
+    if k == TY_ENUM && !cg_types::has_payloads(&p,inner) { return Some(f2(&mut u.t,b"((#).tag == (#).tag)",a,b)); }
+    if !cg_unit::listed(&u.t,&u.layout.equalities,c) {
+        push(&mut u.layout.equalities,c);
+        let mut body = 0u64;
+        if k == TY_ARRAY {
+            let n = cg_types::count(&u.ty,base);
+            let kind = array_scalar(&p,&mut u,inner);
+            let bits = if kind == 33 { 32 } else { kind };
+            // A constant width lets the compiler vectorize each group.
+            let end = if bits == 0 { 0 } else { n-n % (128/bits) };
+            let size = num(&mut u.t,n);
+            if n == 0 { body = lit(&mut u.t,b"(void)a; (void)b; return 1;"); }
+            else if end != 0 {
+                let field = cg_text::either(&mut u.t,kind == 33,b".tag",b"");
+                let last = num(&mut u.t,end);
+                let tail = if end == n { lit(&mut u.t,b"") } else {
+                    f4(&mut u.t,b"for (size_t i = #; i < #; ++i) { if (a->data[i]# != b->data[i]#) return 0; }\n    ",last,size,field,field)
+                };
+                let lanes = num(&mut u.t,128/bits);
+                let width = num(&mut u.t,bits);
+                let open = f4(&mut u.t,b"for (size_t i = 0; i < #; i += #) {\n        uint#_t diff = 0;\n        for (size_t j = 0; j < #; ++j) {\n",last,lanes,width,lanes);
+                body = f4(&mut u.t,b"#            diff |= a->data[i + j]# ^ b->data[i + j]#;\n        }\n        if (diff) return 0;\n    }\n    #return 1;",open,field,field,tail);
+            } else {
+                let x = lit(&mut u.t,b"a->data[i]");
+                let y = lit(&mut u.t,b"b->data[i]");
+                let same = compare(&p,&mut u,inner,x,y,fuel-1)?;
+                body = f2(&mut u.t,b"for (size_t i = 0; i < #; ++i) { if (!#) return 0; }\n    return 1;",size,same);
+            }
+        } else if k == TY_OPTION {
+            let x = lit(&mut u.t,b"a->value");
+            let y = lit(&mut u.t,b"b->value");
+            let same = compare(&p,&mut u,inner,x,y,fuel-1)?;
+            body = f1(&mut u.t,b"return a->tag == b->tag && (!a->tag || #);",same);
+        } else if k == TY_STRUCT {
+            let fields = get(&p,cg_types::def(&p,inner),STRUCTDEF_FIELDS);
+            let mut terms = lit(&mut u.t,b"");
+            for i in 0usize..len(&p,fields) {
+                let field = cg_types::at(&mut u.ty,&p,get(&p,item(&p,fields,i),FIELDDEF_TY));
+                let x = named(&mut u.t,b"a->f",i as u64);
+                let y = named(&mut u.t,b"b->f",i as u64);
+                let same = compare(&p,&mut u,field,x,y,fuel-1)?;
+                terms = if i == 0 { same } else { f2(&mut u.t,b"# && #",terms,same) };
+            }
+            body = if len(&p,fields) == 0 { lit(&mut u.t,b"(void)a; (void)b; return 1;") }
+                else { f1(&mut u.t,b"return #;",terms) };
+        } else if k == TY_ENUM {
+            // Compare only the payload of the variant both values hold.
+            let payloads = get(&p,cg_types::def(&p,inner),ENUMDEF_PAYLOADS);
+            let mut arms = lit(&mut u.t,b"");
+            for i in 0usize..len(&p,payloads) {
+                let payload = item(&p,payloads,i);
+                if payload == 0 { continue; }
+                let variant = num(&mut u.t,i as u64);
+                let mut terms = lit(&mut u.t,b"");
+                for j in 0usize..len(&p,payload) {
+                    let field = cg_types::at(&mut u.ty,&p,item(&p,payload,j));
+                    let n = num(&mut u.t,j as u64);
+                    let x = f2(&mut u.t,b"a->u.v#.f#",variant,n);
+                    let y = f2(&mut u.t,b"b->u.v#.f#",variant,n);
+                    let same = compare(&p,&mut u,field,x,y,fuel-1)?;
+                    terms = if j == 0 { same } else { f2(&mut u.t,b"# && #",terms,same) };
+                }
+                arms = f3(&mut u.t,b"#    if (a->tag == UINT32_C(#)) return #;\n",arms,variant,terms);
+            }
+            body = f1(&mut u.t,b"if (a->tag != b->tag) return 0;\n#    return 1;",arms);
+        } else { bad(&mut u,b"expected a comparable executable type"); return None; }
+        let text = f4(&mut u.t,b"static uint8_t eq_#(const # *a, const # *b) {\n    #\n}\n",c,c,c,body);
+        cg_text::puts(&mut u.helpers,&u.t,text);
+    }
+    Some(f3(&mut u.t,b"eq_#(&(#), &(#))",c,a,b))
+}
+
+pub fn equality(p: &Image, u: &mut Unit, ty: u64, a: u64, b: u64) -> Option<u64> uses alloc {
+    compare(&p,&mut u,ty,a,b,512)
+}

@@ -1,0 +1,140 @@
+// Encode layers in the same order as (own, incoming, bias). This keeps
+// the signed lexicographic tie break independent of the host word size.
+pub fn layer(own: i64, incoming: i64, bias: i64) -> u64 {
+    ((own+2)*2555+(incoming+2)*511+bias+255) as u64
+}
+
+pub fn valid(code: u64) -> bool {
+    code < 12775 && (code/511)%5 != 2
+}
+
+pub fn activate(code: u64, own: u8, sum: u64) -> u8 {
+    let x = ((code/2555) as i64-2)*(own as i64)
+          + (((code/511)%5) as i64-2)*(sum as i64)
+          + (code%511) as i64-255;
+    if x <= 0 { return 0; }
+    if x >= 255 { return 255; }
+    x as u8
+}
+
+pub fn grid(i: usize) -> i64 {
+    if i == 0 { return -255; }
+    if i == 16 { return 255; }
+    (i as i64)*32-256
+}
+
+fn cost(path: &[u64]) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..path.len() {
+        let own = path[i]/2555;
+        if own != 2 { n += 1; }
+        if own == 0 || own == 4 { n += 1; }
+        if (path[i]/511)%5 != 3 { n += 1; }
+        if path[i]%511 != 255 { n += 1; }
+    }
+    n
+}
+
+fn compare(a: &[u64], b: &[u64]) -> i64 {
+    for i in 0usize..a.len() {
+        if a[i] < b[i] { return -1; }
+        if a[i] > b[i] { return 1; }
+    }
+    0
+}
+
+// Twelve entries of one loss and up to eight layers. Losses are finite
+// nonnegative binary64 values, so unsigned order is numerical order.
+pub fn offer(entries: &mut [u64], size: usize, path: &[u64], loss: u64) -> usize {
+    if size == 12 && entries[99] < loss { return size; }
+    let mut pos = 0usize;
+    while pos < size {
+        let at = 9*pos;
+        if entries[at] > loss { break; }
+        if entries[at] == loss {
+            let before = cost(&entries[at+1..at+1+path.len()]);
+            let after = cost(&path);
+            if before > after { break; }
+            if before == after {
+                let order = compare(&path,&entries[at+1..at+1+path.len()]);
+                if order == 0 { return size; }
+                if order < 0 { break; }
+            }
+        }
+        pos += 1;
+    }
+    if pos == 12 { return size; }
+    let count = if size == 12 { 12usize } else { size+1 };
+    let mut j = count-1;
+    while j > pos {
+        for i in 0usize..9 { entries[9*j+i] = entries[9*(j-1)+i]; }
+        j -= 1;
+    }
+    entries[9*pos] = loss;
+    for i in 0usize..path.len() { entries[9*pos+1+i] = path[i]; }
+    count
+}
+
+fn add(paths: &mut [u64], size: usize, path: &[u64]) -> usize {
+    for i in 0usize..size {
+        if compare(&path,&paths[8*i..8*i+path.len()]) == 0 { return size; }
+    }
+    for i in 0usize..path.len() { paths[8*size+i] = path[i]; }
+    size+1
+}
+
+// Distant signals can be invisible to every earlier root. In addition
+// to the surviving beam, try constant, single-switch and alternating
+// passes. Try every signed unit direction for the second hop.
+pub fn seeds(entries: &[u64], size: usize, n: usize, paths: &mut [u64]) -> usize {
+    let mut count = 0usize;
+    let mut steps = [0u64;8];
+    for i in 0usize..size {
+        count = add(&mut paths,count,&entries[9*i+1..9*i+1+n]);
+    }
+    for side in 0usize..2 {
+        let first = side as i64;
+        for split in 0usize..(n+1) {
+            for j in 0usize..n {
+                let left = if split == n { j%2 == 0 } else { j < split };
+                let own = if left { first } else { 1-first };
+                steps[j] = layer(own,1,0);
+            }
+            count = add(&mut paths,count,&steps[0..n]);
+        }
+    }
+    if n == 1 {
+        for a in 0usize..3 {
+            for b in 0usize..2 {
+                for i in 0usize..17 {
+                    steps[0] = layer((a as i64)-1,2*(b as i64)-1,grid(i));
+                    count = add(&mut paths,count,&steps[0..1]);
+                }
+            }
+        }
+    }
+    count
+}
+
+#[test]
+fn order_and_coverage() {
+    let mut entries = [0u64;108];
+    let mut paths = [0u64;1024];
+    assert seeds(&entries,0,0,&mut paths) == 1;
+    assert seeds(&entries,0,1,&mut paths) == 102;
+    assert seeds(&entries,0,3,&mut paths) == 8;
+    let mut path = [layer(1,1,0)];
+    assert offer(&mut entries,0,&path,3) == 1;
+    assert offer(&mut entries,1,&path,3) == 1;
+    path[0] = layer(0,1,0);
+    assert offer(&mut entries,1,&path,3) == 2 && entries[1] == path[0];
+    for i in 0usize..17 {
+        path[0] = layer(0,-1,grid(16-i));
+        let n = offer(&mut entries,if i < 10 { i+2 } else { 12usize },&path,2);
+        assert n <= 12;
+    }
+    assert entries[1] == layer(0,-1,0) && entries[10] == layer(0,-1,-255);
+    assert !valid(layer(1,0,0)) && !valid(12775);
+    assert activate(layer(-1,2,-3),100,52) == 1;
+    assert activate(layer(2,2,255),255,4096*255) == 255;
+}

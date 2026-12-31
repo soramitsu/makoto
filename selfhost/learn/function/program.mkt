@@ -1,0 +1,566 @@
+// A symbolic program is a preorder tree of five-word records
+// [kind, a, b, no child, extra]. A terminal table starts with
+// [10, channels, width] and lists strictly increasing triples
+// [full index, row, context]. Bytes in packed words start at bit 56.
+pub const MAX_DEPTH: usize = 12;
+pub const MAX_NODES: usize = 63;
+pub const MAX_DECISIONS: usize = 1048576;
+
+fn before(tree: &[u64], at: usize, index: u64, row: u64, ctx: u64) -> bool {
+    if tree[at] != index { return tree[at] < index; }
+    if tree[at+1] != row { return tree[at+1] < row; }
+    tree[at+2] < ctx
+}
+
+fn table(tree: &[u64], width: usize, channels: usize) -> bool {
+    if tree.len()%3 != 0 || tree.len() > 3*(MAX_DECISIONS+1)
+        || tree[1] != channels as u64 || tree[2] != width as u64 { return false; }
+    for i in 1usize..(tree.len()/3) {
+        let at = 3*i;
+        if tree[at] > usize::MAX as u64 || !ordering::padded(tree[at+1],channels)
+            || !ordering::padded(tree[at+2],width) { return false; }
+        if i > 1 && !before(&tree,at-3,tree[at],tree[at+1],tree[at+2]) { return false; }
+    }
+    true
+}
+
+fn lookup(tree: &[u64], index: u64, row: u64, ctx: u64) -> bool {
+    let mut lo = 1usize;
+    let mut hi = tree.len()/3;
+    while lo < hi {
+        let mid = (lo+hi)/2;
+        if before(&tree,3*mid,index,row,ctx) { lo = mid+1; }
+        else { hi = mid; }
+    }
+    let at = 3*lo;
+    at < tree.len() && tree[at] == index && tree[at+1] == row && tree[at+2] == ctx
+}
+
+fn feature(f: u64, width: usize, channels: usize) -> bool {
+    f < channels as u64 || (f >= 8 && f < (8+width) as u64) || f == 12
+        || (f >= 16 && f <= 271)
+}
+
+fn test_valid(kind: u64, a: u64, b: u64, extra: u64, width: usize, channels: usize) -> bool {
+    if kind == 5 {
+        return a < 12 && feature(a,width,channels) && b >= 2 && b <= 255 && extra < b;
+    }
+    if kind == 6 {
+        if !ordering::padded(b,channels) || !ordering::padded(extra,width) { return false; }
+        let mut sum = 0u64;
+        for i in 0usize..channels { sum += ordering::byte(b,i); }
+        for i in 0usize..width { sum += ordering::byte(extra,i); }
+        return a <= (usize::MAX as u64)-255*sum;
+    }
+    if extra != 0 { return false; }
+    if kind == 7 {
+        if a == 13 { return b <= usize::MAX as u64; }
+        return feature(a,width,channels) && b <= (usize::MAX as u64)-255;
+    }
+    if kind == 8 { return b == 0 && a <= usize::MAX as u64; }
+    if kind == 9 { return b == 0 && a < 64 && (1u64 << (a as u32)) <= usize::MAX as u64; }
+    if !feature(a,width,channels) { return false; }
+    if kind == 4 { return b < 8; }
+    (kind == 2 || kind == 3) && feature(b,width,channels)
+}
+
+// Each pending subtree must consume its full interval. The no child
+// inherits the end, and its start is the end of the yes subtree.
+pub fn valid(tree: &[u64], width: usize, channels: usize) -> bool {
+    if tree.len() == 0 || width > 4 || channels == 0 || channels > 8 { return false; }
+    if tree[0] == 10 { return table(&tree,width,channels); }
+    if tree.len()%5 != 0 || tree.len() > 5*MAX_NODES { return false; }
+    let mut ends = [0usize;13];
+    let mut depths = [0usize;13];
+    let mut pending = 1usize;
+    ends[0] = tree.len()/5;
+    for i in 0usize..(tree.len()/5) {
+        if pending == 0 { return false; }
+        pending -= 1;
+        let depth = depths[pending];
+        let kind = tree[5*i];
+        let a = tree[5*i+1];
+        let b = tree[5*i+2];
+        let split = tree[5*i+3];
+        let extra = tree[5*i+4];
+        if kind <= 1 {
+            if ends[pending] != i+1 || (a|b|split|extra) != 0 { return false; }
+            continue;
+        }
+        if depth >= MAX_DEPTH || split <= (i+1) as u64 || split >= ends[pending] as u64
+            || !test_valid(kind,a,b,extra,width,channels) { return false; }
+        depths[pending] = depth+1;
+        depths[pending+1] = depth+1;
+        ends[pending+1] = split as usize;
+        pending += 2;
+    }
+    pending == 0
+}
+
+pub fn is_symbolic(tree: &[u64]) -> bool {
+    tree.len() != 0 && tree[0] != 10 && valid(&tree,4,8)
+}
+
+pub fn any_of(tree: &[u64], tests: &mut [u64]) -> Option<usize> {
+    if !is_symbolic(&tree) || tree[tree.len()-5] != 0 { return None; }
+    let n = tree.len()/10;
+    if tests.len() < 4*n { return None; }
+    for i in 0usize..n { if tree[10*i+5] != 1 { return None; } }
+    for i in 0usize..n {
+        for j in 0usize..3 { tests[4*i+j] = tree[10*i+j]; }
+        tests[4*i+3] = tree[10*i+4];
+    }
+    Some(n)
+}
+
+fn value(f: u64, row: &[u8], ctx: &[u8], index: usize) -> u64 {
+    if f < 8 { return row[f as usize] as u64; }
+    if f < 12 { return ctx[(f-8) as usize] as u64; }
+    if f == 12 { return (index%256) as u64; }
+    if f == 13 { return 0; }
+    f-16
+}
+
+fn dot(weights: u64, values: &[u8]) -> u64 {
+    let mut sum = 0u64;
+    for i in 0usize..values.len() { sum += ordering::byte(weights,i)*(values[i] as u64); }
+    sum
+}
+
+fn threshold(test: &[u64], row: &[u8], ctx: &[u8], index: usize) -> u64 {
+    if test[0] == 6 { return test[1]+dot(test[2],&row)+dot(test[4],&ctx); }
+    test[2]+value(test[1],&row,&ctx,index)
+}
+
+// A single validated branch. Only the byte feature 12 wraps the index.
+pub fn matches(test: &[u64], row: &[u8], ctx: &[u8], index: usize) -> bool {
+    let kind = test[0];
+    if kind == 9 { return ((index as u64) & (1u64 << (test[1] as u32))) != 0; }
+    if kind == 8 { return index as u64 == test[1]; }
+    if kind >= 6 { return index as u64 >= threshold(&test,&row,&ctx,index); }
+    let a = value(test[1],&row,&ctx,index);
+    if kind == 5 { return a%test[2] == test[4]; }
+    if kind == 4 { return (a & (1u64 << (test[2] as u32))) != 0; }
+    let b = value(test[2],&row,&ctx,index);
+    if kind == 2 { a <= b } else { a == b }
+}
+
+fn fires(tree: &[u64], row: &[u8], ctx: &[u8], index: usize) -> bool {
+    if tree[0] == 10 { return lookup(&tree,index as u64,ordering::pack(&row),ordering::pack(&ctx)); }
+    let mut at = 0usize;
+    while tree[at] > 1 {
+        if matches(&tree[at..at+5],&row,&ctx,index) { at += 5; }
+        else { at = 5*(tree[at+3] as usize); }
+    }
+    tree[at] == 1
+}
+
+pub fn evaluate(tree: &[u64], row: &[u8], ctx: &[u8], index: usize) -> Option<bool> {
+    if !valid(&tree,ctx.len(),row.len()) { return None; }
+    Some(fires(&tree,&row,&ctx,index))
+}
+
+// A channel can stay fixed even when its siblings change. Require an
+// exact copy of that channel with zero context, index and bias terms.
+pub fn fixed(model: &[u64], width: usize, channel: usize) -> bool {
+    if model.len() != decoder::WORDS || width > 4 || model[0] != width as u64
+        || model[1] > 8 || channel >= model[1] as usize { return false; }
+    let start = 128+14*channel;
+    if model[start+13] != 255 { return false; }
+    for i in 0usize..(width+(model[1] as usize)+1) {
+        let want = if i == width+channel { 256u64 } else { 255u64 };
+        if model[start+i] != want { return false; }
+    }
+    true
+}
+
+fn stable(f: u64, model: &[u64], width: usize) -> bool {
+    if f < 8 { return fixed(&model,width,f as usize); }
+    f != 12
+}
+
+// For a validated branch and decoder, the first positive position
+// must be determined solely by the initial row and fixed context.
+pub fn can_precompute(test: &[u64], model: &[u64], width: usize) -> bool {
+    if test[0] >= 8 { return true; }
+    if test[0] == 6 {
+        for c in 0usize..(model[1] as usize) {
+            if ordering::byte(test[2],c) != 0 && !fixed(&model,width,c) { return false; }
+        }
+        return true;
+    }
+    stable(test[1],&model,width) && (test[0] >= 4 || stable(test[2],&model,width))
+}
+
+fn count(model: &[u64], ctx: &[u8], tree: &[u64], limit: usize) -> Option<usize> {
+    if limit == 0 || tree[0] == 1 { return Some(0usize); }
+    if tree[0] == 0 { return Some(limit); }
+    let channels = model[1] as usize;
+    let mut initial = [0u8;8];
+    for i in 0usize..channels { initial[i] = decoder::initial(&model,&ctx,i); }
+    if tree[0] == 10 {
+        for c in 0usize..channels {
+            if !fixed(&model,ctx.len(),c) { return None; }
+        }
+        let row = ordering::pack(&initial[0..channels]);
+        let context = ordering::pack(&ctx);
+        for i in 1usize..(tree.len()/3) {
+            if tree[3*i] >= limit as u64 { break; }
+            if tree[3*i+1] == row && tree[3*i+2] == context { return Some(tree[3*i] as usize); }
+        }
+        return Some(limit);
+    }
+    // A disjunction first fires at the minimum of its event times.
+    let mut n = limit;
+    let mut at = 0usize;
+    while tree[at] > 1 {
+        if tree[at+5] != 1 || !can_precompute(&tree[at..at+5],&model,ctx.len()) { return None; }
+        let kind = tree[at];
+        let mut hit = n;
+        if kind <= 5 {
+            if matches(&tree[at..at+5],&initial[0..channels],&ctx,0) { return Some(0usize); }
+        } else if kind <= 7 {
+            hit = threshold(&tree[at..at+5],&initial[0..channels],&ctx,0) as usize;
+        } else if kind == 8 {
+            hit = tree[at+1] as usize;
+        } else {
+            hit = (1u64 << (tree[at+1] as u32)) as usize;
+        }
+        if hit < n { n = hit; }
+        at = 5*(tree[at+3] as usize);
+    }
+    if tree[at] == 1 { return None; }
+    Some(n)
+}
+
+// Inner recurrence, channel count, full index, done and dynamic guard.
+// Keep the program and context unchanged while this cursor is live.
+pub const STATE: usize = 90;
+
+pub fn close(state: &mut [u64]) {
+    if state.len() != STATE { return; }
+    state[86] = 0;
+    state[88] = 1;
+}
+
+pub fn new(model: &[u64], ctx: &[u8], tree: &[u64], limit: usize, state: &mut [u64]) -> bool {
+    if state.len() != STATE { return false; }
+    close(&mut state);
+    if !decoder::valid_readouts(&model,ctx.len()) || !valid(&tree,ctx.len(),model[1] as usize) {
+        return false;
+    }
+    let mut n = limit;
+    state[89] = 1;
+    match count(&model,&ctx,&tree,limit) {
+        Some(exact) => { n = exact; state[89] = 0; },
+        None => {},
+    }
+    if !rows::new(&model,&ctx,n,&mut state[0..86]) { return false; }
+    state[86] = model[1];
+    state[87] = 0;
+    state[88] = 0;
+    true
+}
+
+pub fn remaining(state: &[u64]) -> usize {
+    if state.len() != STATE || state[88] != 0 { return 0; }
+    rows::remaining(&state[0..86])
+}
+
+fn step(state: &mut [u64], ctx: &[u8], tree: &[u64], out: &mut [u8]) -> bool {
+    if state[88] != 0 { return false; }
+    if state[89] != 0 {
+        let mut row = [0u8;8];
+        if !rows::current(&state[0..86],&mut row) { return false; }
+        if fires(&tree,&row[0..state[86] as usize],&ctx,state[87] as usize) {
+            state[88] = 1;
+            return false;
+        }
+    }
+    if !rows::next(&mut state[0..86],&mut out) { return false; }
+    state[87] += 1;
+    true
+}
+
+fn ready(state: &[u64], ctx: &[u8], tree: &[u64]) -> bool {
+    state.len() == STATE && state[86] > 0 && state[86] <= 8
+        && state[87] <= (usize::MAX-remaining(&state)) as u64
+        && valid(&tree,ctx.len(),state[86] as usize)
+}
+
+pub fn next(state: &mut [u64], ctx: &[u8], tree: &[u64], out: &mut [u8]) -> bool {
+    if !ready(&state,&ctx,&tree) || out.len() < state[86] as usize { return false; }
+    step(&mut state,&ctx,&tree,&mut out)
+}
+
+fn collect(state: &mut [u64], ctx: &[u8], tree: &[u64], bulk: bool,
+           reserve: usize) -> Option<Vec<u8>> uses alloc {
+    let channels = state[86] as usize;
+    if state[89] == 0 {
+        let n = remaining(&state);
+        if n > (usize::MAX/2)/channels { return None; }
+        if bulk {
+            let bytes = rows::rest(&mut state[0..86],true)?;
+            state[87] += n as u64;
+            return Some(bytes);
+        }
+    }
+    // A repeating row and low position byte do not imply that a
+    // full-index guard will keep accepting. Test each dynamic row.
+    let mut bytes: Vec<u8> = vec_new();
+    if !bulk && (reserve > usize::MAX/2 || !vec_try_reserve(&mut bytes,reserve)) { return None; }
+    let mut row = [0u8;8];
+    while step(&mut state,&ctx,&tree,&mut row) {
+        if bytes.len() > usize::MAX/2-channels || !vec_try_reserve(&mut bytes,channels) { return None; }
+        vec_extend_from_slice(&mut bytes,&row[0..channels]);
+    }
+    Some(bytes)
+}
+
+pub fn rest(state: &mut [u64], ctx: &[u8], tree: &[u64]) -> Option<Vec<u8>> uses alloc {
+    if !ready(&state,&ctx,&tree) { return None; }
+    collect(&mut state,&ctx,&tree,true,0)
+}
+
+pub fn generate(model: &[u64], ctx: &[u8], tree: &[u64], limit: usize,
+                bulk: bool, reserve: usize) -> Option<Vec<u8>> uses alloc {
+    let mut state = [0u64;90];
+    if !new(&model,&ctx,&tree,limit,&mut state) { return None; }
+    collect(&mut state,&ctx,&tree,bulk,reserve)
+}
+
+#[test]
+fn deadlines_and_machine_bounds() {
+    let row = [255u8;8];
+    let ctx = [255u8;4];
+    let top = usize::MAX;
+    let mut d = [6u64,0,0xffffffffffffffff,2,0xffffffff00000000, 1,0,0,0,0, 0,0,0,0,0];
+    d[1] = (top-12*255*255) as u64;
+    assert evaluate(&d,&row,&ctx,top) == Some(true);
+    assert evaluate(&d,&row,&ctx,top-1) == Some(false);
+    assert !valid(&d,3,8) && !valid(&d,4,7);
+    assert evaluate(&d,&row,&ctx[0..3],top) == None;
+    assert evaluate(&d,&row[0..7],&ctx,top) == None;
+    d[1] += 1;
+    assert !valid(&d,4,8);
+    assert evaluate(&d,&row,&ctx,top) == None;
+    d[0] = 7;
+    d[1] = 13;
+    d[2] = top as u64;
+    d[4] = 0;
+    assert evaluate(&d,&row,&ctx,top) == Some(true);
+    let zero = [0u8];
+    assert evaluate(&d,&zero,&ctx[0..0],top) == Some(true);
+    d[1] = 8;
+    assert !valid(&d,4,8);
+    assert evaluate(&d,&row,&ctx,top) == None;
+    d[0] = 9;
+    d[1] = 64;
+    d[2] = 0;
+    assert !valid(&d,4,8);
+    assert evaluate(&d,&row,&ctx,top) == None;
+    d[1] = 9;
+    assert evaluate(&d,&row,&ctx,512) == Some(true);
+    assert evaluate(&d,&row,&ctx,1024) == Some(false);
+    d[0] = 8;
+    d[1] = 17;
+    assert evaluate(&d,&row,&ctx,17) == Some(true);
+    assert evaluate(&d,&row,&ctx,273) == Some(false);
+    d[0] = 3;
+    d[1] = 12;
+    d[2] = 33;
+    assert evaluate(&d,&row,&ctx,273) == Some(true);
+}
+
+#[test]
+fn sorted_unique_full_keys() {
+    let mut keys = [10u64,2,1,
+        17,0x0102000000000000,0x0300000000000000,
+        17,0x0102000000000000,0x0400000000000000,
+        17,0x0201000000000000,0x0300000000000000,
+        273,0x0201000000000000,0x0300000000000000];
+    let row = [1u8,2];
+    let ctx = [3u8];
+    let swapped = [2u8,1];
+    assert !is_symbolic(&keys);
+    assert evaluate(&keys,&row,&ctx,17) == Some(true);
+    assert evaluate(&keys,&row,&ctx,273) == Some(false);
+    assert evaluate(&keys,&swapped,&ctx,273) == Some(true);
+    assert evaluate(&keys[0..3],&row,&ctx,17) == Some(false);
+    keys[12] = usize::MAX as u64;
+    assert evaluate(&keys,&swapped,&ctx,usize::MAX) == Some(true);
+    keys[12] = 17;
+    assert !valid(&keys,1,2);
+    keys[12] = 16;
+    assert !valid(&keys,1,2);
+    keys[12] = 19;
+    keys[13] += 1;
+    assert !valid(&keys,1,2);
+    keys[13] -= 1;
+    keys[14] += 1;
+    assert !valid(&keys,1,2);
+    assert !valid(&keys[0..2],1,2) && !valid(&keys[0..14],1,2);
+}
+
+#[test]
+fn malformed_branches_and_moduli() {
+    let mut t = [5u64,8,11,2,5, 1,0,0,0,0, 0,0,0,0,0];
+    let row = [0u8];
+    let mut ctx = [0u8];
+    for i in 0usize..256 {
+        ctx[0] = i as u8;
+        assert evaluate(&t,&row,&ctx,i) == Some(i%11 == 5);
+    }
+    t[1] = 12;
+    assert !valid(&t,1,1);
+    t[1] = 16;
+    assert !valid(&t,1,1);
+    t[1] = 0;
+    let two = [2u8];
+    let bad = [0u64,0, 1,0, 3,3, 7,255];
+    for i in 0usize..4 {
+        t[2] = bad[2*i];
+        t[4] = bad[2*i+1];
+        assert evaluate(&t,&two,&ctx[0..0],0) == None;
+    }
+    t[4] = 5;
+    t[2] = 256;
+    assert !valid(&t,1,1);
+    t[2] = 5;
+    assert !valid(&t,1,1);
+    t[4] = 0;
+    t[2] = 1;
+    assert !valid(&t,1,1);
+    t[2] = 2;
+    t[10] = 10;
+    assert evaluate(&t,&row,&ctx,0) == None;
+    t[10] = 0;
+    t[3] = 1;
+    assert !valid(&t,1,1);
+    t[3] = u64::MAX;
+    assert !valid(&t,1,1);
+    let mut chain = [0u64;135];
+    for i in 0usize..13 {
+        chain[10*i] = 4;
+        chain[10*i+1] = 12;
+        chain[10*i+3] = (2*i+2) as u64;
+        chain[10*i+5] = 1;
+        assert valid(&chain[0..10*i+15],0,1) == (i < 12);
+    }
+}
+
+fn drift() -> Option<()> uses alloc {
+    let mut m = [255u64;240];
+    m[0] = 1;
+    m[1] = 2;
+    m[16] = 256;
+    m[129] = 256;
+    m[144] = 256;
+    m[155] = 256;
+    let deadline = [6u64,257,0x0200000000000000,2,0, 1,0,0,0,0, 0,0,0,0,0];
+    let mut modulo = [5u64,0,7,2,3, 1,0,0,0,0, 0,0,0,0,0];
+    let ctx = [5u8];
+    let three = [3u8];
+    assert count(&m,&ctx,&deadline,usize::MAX) == Some(267usize);
+    assert count(&m,&three,&modulo,usize::MAX) == Some(0usize);
+    modulo[1] = 1;
+    assert count(&m,&three,&modulo,usize::MAX) == None;
+    let hit = generate(&m,&three,&modulo,usize::MAX,true,0)?;
+    let expected = [3u8,0,3,1,3,2];
+    assert hit.len() == expected.len();
+    for i in 0usize..expected.len() { assert hit[i] == expected[i]; }
+    for moving in 0usize..2 {
+        m[141] = (255+moving) as u64;
+        let n = if moving == 0 { 267usize } else { 767usize };
+        if moving == 1 { assert count(&m,&ctx,&deadline,usize::MAX) == None; }
+        let fast = generate(&m,&ctx,&deadline,usize::MAX,true,0)?;
+        let literal = generate(&m,&ctx,&deadline,usize::MAX,false,2*n)?;
+        assert fast.len() == 2*n && literal.len() == 2*n;
+        for i in 0usize..n {
+            let a = 5+i*moving;
+            let x = if a > 255 { 255u8 } else { a as u8 };
+            let y = if i > 255 { 255u8 } else { i as u8 };
+            assert fast[2*i] == x && fast[2*i+1] == y;
+            assert literal[2*i] == x && literal[2*i+1] == y;
+        }
+    }
+    Some(())
+}
+
+#[test]
+fn precompute_only_fixed_operands() uses alloc {
+    assert drift() == Some(());
+}
+
+fn table_cursor() -> Option<()> uses alloc {
+    let mut m = [255u64;240];
+    m[0] = 1;
+    m[1] = 1;
+    m[16] = 256;
+    m[129] = 256;
+    let ctx = [9u8];
+    let keys = [10u64,1,1, 65537,0,0x0900000000000000, 66001,0x0900000000000000,0x0900000000000000];
+    assert count(&m,&ctx,&keys,usize::MAX) == Some(66001usize);
+    let bytes = generate(&m,&ctx,&keys,usize::MAX,true,0)?;
+    assert bytes.len() == 66001 && bytes[66000] == 9;
+    m[141] = 254;
+    assert count(&m,&ctx,&keys,usize::MAX) == None;
+    let mut state = [0u64;90];
+    let mut row = [0u8;1];
+    assert new(&m,&ctx,&keys,65538,&mut state);
+    assert next(&mut state,&ctx,&keys,&mut row) && row[0] == 9;
+    let tail = rest(&mut state,&ctx,&keys)?;
+    assert tail.len() == 65536 && tail[0] == 8 && tail[65535] == 0;
+    assert remaining(&state) == 0 && !next(&mut state,&ctx,&keys,&mut row);
+    Some(())
+}
+
+#[test]
+fn changing_rows_check_full_table_position() uses alloc {
+    assert table_cursor() == Some(());
+}
+
+fn size(m: &[u64], ctx: &[u8], tree: &[u64], bulk: bool) -> Option<usize> uses alloc {
+    let out = generate(&m,&ctx,&tree,usize::MAX,bulk,0)?;
+    Some(out.len())
+}
+
+#[test]
+fn disjunction_uses_the_earliest_event() uses alloc {
+    let mut m = [255u64;240];
+    m[0] = 2;
+    m[1] = 1;
+    m[16] = 256;
+    m[130] = 256;
+    let tree = [5u64,0,7,2,3, 1,0,0,0,0,
+                6,257,0x0200000000000000,4,0x0100000000000000, 1,0,0,0,0,
+                7,9,300,6,0, 1,0,0,0,0, 0,0,0,0,0];
+    let want = [5u64,0,7,3, 6,257,0x0200000000000000,0x0100000000000000, 7,9,300,0];
+    let mut tests = [0u64;12];
+    assert any_of(&tree,&mut tests[0..11]) == None;
+    assert any_of(&tree,&mut tests) == Some(3usize);
+    for i in 0usize..12 { assert tests[i] == want[i]; }
+    let mut ctx = [0u8;2];
+    for x in 0usize..256 {
+        ctx[0] = x as u8;
+        ctx[1] = (255-x) as u8;
+        let mut n = 257+3*x;
+        if 555-x < n { n = 555-x; }
+        if x%7 == 3 { n = 0; }
+        assert size(&m,&ctx,&tree,true) == Some(n);
+        assert size(&m,&ctx,&tree,false) == Some(n);
+    }
+    let mut event = [7u64,12,256,2,0, 1,0,0,0,0, 0,0,0,0,0];
+    assert count(&m,&ctx,&event,usize::MAX) == None;
+    assert size(&m,&ctx,&event,true) == Some(256usize);
+    event[1] = 13;
+    event[2] = usize::MAX as u64;
+    assert size(&m,&ctx,&event,true) == None && size(&m,&ctx,&event,false) == None;
+    event[0] = 9;
+    event[1] = 9;
+    event[2] = 0;
+    assert size(&m,&ctx,&event,true) == Some(512usize);
+    event[0] = 8;
+    event[1] = 1025;
+    assert size(&m,&ctx,&event,true) == Some(1025usize);
+}

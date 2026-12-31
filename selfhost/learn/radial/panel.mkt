@@ -1,5 +1,5 @@
 // Score the radial sampler on synthetic functions with known boundaries.
-// By default a 32 by 32 panel also compares the earlier conic sampler, and
+// By default a 32 by 32 panel also compares the conic sampler, and
 // the radial fit on that sampler's points. --holdout uses byte grids with
 // cutoffs through off-axis points. --fresh uses different centers and
 // spacing plus four thin bands. --paths scores every prefix on the four
@@ -18,7 +18,9 @@ mod rings;
 mod votes;
 mod audit;
 mod probe;
-mod conic;
+mod curve;
+use probe::Step;
+use rings::Area;
 use rings::NONE;
 use rings::WIDTH;
 
@@ -37,6 +39,7 @@ const LIMITS: usize = 1000;
 
 struct Grid {
     side: usize,
+    area: Area,
     models: bool,
     trace: bool,
     pow: Vec<u64>,
@@ -109,25 +112,24 @@ fn put_kind(out: &mut Vec<u8>, kind: usize) uses alloc {
     else { put(&mut out, b"interior,"); }
 }
 
-fn log_steps(side: usize, name: &[u8], id: usize, steps: &[probe::Step]) uses alloc, io {
+fn log_steps(area: Area, name: &[u8], id: usize, steps: &[Step]) uses alloc, io {
     let mut out: Vec<u8> = vec_new();
     for j in 0usize..steps.len() {
         let step = steps[j];
-        let check = step.check;
         put(&mut out, &name);
         put(&mut out, b",");
         field(&mut out, id);
         field(&mut out, j + 1);
         field(&mut out, step.index);
-        field(&mut out, rings::pool_x(side, step.index));
-        field(&mut out, rings::pool_y(side, step.index));
+        field(&mut out, rings::pool_x(area, step.index));
+        field(&mut out, rings::pool_y(area, step.index));
         field(&mut out, step.label as usize);
         field(&mut out, step.cuts);
         field(&mut out, step.remaining);
-        put_kind(&mut out, check.kind);
-        if check.kind != audit::FIT { assert std::bytes::append_decimal(&mut out, check.predicted); }
+        put_kind(&mut out, step.kind);
+        if step.kind != audit::FIT { assert std::bytes::append_decimal(&mut out, step.predicted); }
         put(&mut out, b",");
-        assert std::bytes::append_decimal(&mut out, check.alternatives as u64);
+        assert std::bytes::append_decimal(&mut out, step.alternatives as u64);
         put(&mut out, b"\n");
     }
     eprint_bytes(&out);
@@ -143,25 +145,6 @@ fn complain(name: &[u8], id: usize, active: bool, queries: usize) uses alloc, io
     assert std::bytes::append_decimal(&mut out, queries as u64);
     put(&mut out, b" probes\n");
     eprint_bytes(&out);
-}
-
-// The fitter shuffles its rows first. Only the first row matters, since its
-// label decides which class should score lower.
-fn first_row(count: usize) -> usize uses alloc {
-    let mut order = rings::indices(count);
-    for i in 0usize..count { order[i] = i; }
-    let mut seed = 0x72616e6b73656564u64;
-    for back in 1usize..count {
-        let i = count - back;
-        seed = seed ^ (seed <<% 13);
-        seed = seed ^ (seed >> 7);
-        seed = seed ^ (seed <<% 17);
-        let j = (seed % ((i + 1) as u64)) as usize;
-        let held = order[i];
-        order[i] = order[j];
-        order[j] = held;
-    }
-    order[0]
 }
 
 fn print_model(degree: usize, cuts: usize, h: usize, k: usize) uses io {
@@ -188,42 +171,48 @@ fn constant(labels: &[u64], value: u64) -> Score {
 }
 
 fn score_radial(grid: &Grid, labels: &[u64], order: &[usize], n: usize) -> Score uses alloc {
-    let side = grid.side;
+    let area = grid.area;
     let mut data = rings::empty();
     for i in 0usize..n {
         let at = order[i];
-        assert rings::push(&mut data, rings::pool_x(side, at), rings::pool_y(side, at), labels[at]);
+        assert rings::push(&mut data, rings::pool_x(area, at), rings::pool_y(area, at), labels[at]);
     }
     if data.values.len() == 1 { return constant(&labels, data.values[0]); }
     let mut scratch = rings::numbers(n);
-    let axis = rings::fit(&grid.pow, side, &data, &mut scratch);
+    let axis = rings::fit(&grid.pow, area, &data, &mut scratch);
     if axis == NONE { return no_fit(); }
     let mut profile = rings::numbers(rings::STRIDE);
-    rings::describe(&grid.pow, side, axis, &data.points, &mut scratch, &mut profile, 0);
+    rings::describe(&grid.pow, area, axis, &data.points, &mut scratch, &mut profile, 0);
     let mut wrong = 0usize;
-    for i in 0usize..side * side {
-        let class = rings::predict(&grid.pow, &profile, rings::pool_x(side, i), rings::pool_y(side, i));
+    for i in 0usize..rings::size(area) {
+        let class = rings::predict(&grid.pow, &profile, rings::pool_x(area, i), rings::pool_y(area, i));
         if data.values[class] != labels[i] { wrong += 1; }
     }
-    let degree = 2 * (rings::row_of(side, axis) / WIDTH) + 2;
-    Score { errors: wrong, degree: degree, cuts: profile[rings::COUNT] as usize, h: rings::x_of(side, axis), k: rings::y_of(side, axis) }
+    let degree = 2 * (rings::row_of(area, axis) / WIDTH) + 2;
+    Score { errors: wrong, degree: degree, cuts: profile[rings::COUNT] as usize, h: rings::x_of(area, axis), k: rings::y_of(area, axis) }
 }
 
-fn score_conic(side: usize, labels: &[u64], order: &[usize], n: usize) -> Score uses alloc {
-    let low = labels[order[first_row(n)]];
-    let mut first: Vec<u64> = vec_new();
-    let mut second: Vec<u64> = vec_new();
-    assert vec_try_reserve(&mut first, n) && vec_try_reserve(&mut second, n);
+fn pool(area: Area) -> Vec<u64> uses alloc {
+    let mut out = rings::numbers(rings::size(area));
+    for i in 0usize..out.len() { out[i] = curve::pack(rings::pool_x(area, i), rings::pool_y(area, i)); }
+    out
+}
+
+fn score_conic(area: Area, labels: &[u64], order: &[usize], n: usize) -> Score uses alloc {
+    let points = pool(area);
+    let mut measured = rings::numbers(n);
+    let mut outputs = rings::numbers(n);
     for i in 0usize..n {
-        let at = order[i];
-        let point = (rings::pool_x(side, at) + WIDTH * rings::pool_y(side, at)) as u64;
-        if labels[at] == low { vec_push(&mut first, point); } else { vec_push(&mut second, point); }
+        measured[i] = points[order[i]];
+        outputs[i] = labels[order[i]];
     }
-    if second.len() == 0 { return constant(&labels, low); }
-    let mut center = [0usize; 2];
-    let wrong = conic::errors(side, &labels, &first, &second, low, &mut center);
-    if wrong == NONE { return no_fit(); }
-    Score { errors: wrong, degree: 2, cuts: 1, h: center[0], k: center[1] }
+    let first = curve::lead(n);
+    let cut = curve::fit(area.width, area.height, &measured, &outputs, first);
+    if cut.kind == curve::NO_FIT { return no_fit(); }
+    if cut.kind == curve::CONSTANT { return constant(&labels, cut.below); }
+    let mut wrong = 0usize;
+    for i in 0usize..points.len() { if curve::predict(&cut, points[i]) != labels[i] { wrong += 1; } }
+    Score { errors: wrong, degree: 2, cuts: 1, h: cut.x as usize, k: cut.y as usize }
 }
 
 fn report(grid: &Grid, name: &[u8], id: usize, labels: &[u64], policy: usize, stop: usize, order: &[usize], remaining: &[usize]) uses alloc, io {
@@ -238,7 +227,7 @@ fn report(grid: &Grid, name: &[u8], id: usize, labels: &[u64], policy: usize, st
             last = n;
             // The fit alone may still use the rows a failed sampler observed.
             if infeasible && policy != FIT_ONLY { score = no_fit(); }
-            else if policy == PREVIOUS { score = score_conic(grid.side, &labels, &order, n); }
+            else if policy == PREVIOUS { score = score_conic(grid.area, &labels, &order, n); }
             else { score = score_radial(&grid, &labels, &order, n); }
         }
         print_bytes(&name);
@@ -270,30 +259,37 @@ fn report(grid: &Grid, name: &[u8], id: usize, labels: &[u64], policy: usize, st
 
 fn check(grid: &Grid, name: &[u8], id: usize, t: Truth) uses alloc, io {
     let side = grid.side;
-    let area = side * side;
-    let mut labels = rings::numbers(area);
-    for i in 0usize..area { labels[i] = label(t, rings::pool_x(side, i), rings::pool_y(side, i)); }
+    let area = grid.area;
+    let mut labels = rings::numbers(rings::size(area));
+    for i in 0usize..labels.len() { labels[i] = label(t, rings::pool_x(area, i), rings::pool_y(area, i)); }
     let budget = grid.caps[grid.caps.len() - 1];
     let mut order: Vec<usize> = vec_new();
     let mut remaining: Vec<usize> = vec_new();
-    let mut steps: Vec<probe::Step> = vec_new();
     assert vec_try_reserve(&mut order, budget) && vec_try_reserve(&mut remaining, budget);
-    let stop = probe::run(&grid.pow, side, &labels, budget, &mut steps);
+    let mut steps: Vec<Step> = vec_new();
+    let search = probe::run(area, &labels, budget, &mut steps);
+    let stop = search.stop;
     for i in 0usize..steps.len() {
         let step = steps[i];
         vec_push(&mut order, step.index);
         vec_push(&mut remaining, step.remaining);
     }
     if stop == probe::INFEASIBLE { complain(&name, id, true, order.len()); }
-    else if grid.trace { log_steps(side, &name, id, &steps); }
+    else if grid.trace { log_steps(area, &name, id, &steps); }
     report(&grid, &name, id, &labels, ACTIVE, stop, &order, &remaining);
     if side == WIDTH { return; }
-    let mut path: Vec<usize> = vec_new();
-    let mut counts: Vec<usize> = vec_new();
-    let ended = conic::run(side, &labels, budget, &mut path, &mut counts);
-    if ended == conic::INFEASIBLE { complain(&name, id, false, path.len()); }
-    report(&grid, &name, id, &labels, FIT_ONLY, ended, &path, &counts);
-    report(&grid, &name, id, &labels, PREVIOUS, ended, &path, &counts);
+    let points = pool(area);
+    let mut other = curve::start(side, side, &points, budget);
+    while other.stop == curve::ASKING {
+        let output = labels[other.next];
+        curve::tell(&mut other, output);
+    }
+    let mut ended = probe::INFEASIBLE;
+    if other.stop == curve::BUDGET { ended = probe::BUDGET; }
+    else if other.stop == curve::AGREEMENT { ended = probe::AGREEMENT; }
+    else { complain(&name, id, false, other.order.len()); }
+    report(&grid, &name, id, &labels, FIT_ONLY, ended, &other.order, &other.remaining);
+    report(&grid, &name, id, &labels, PREVIOUS, ended, &other.order, &other.remaining);
 }
 
 // Two cutoffs just around a closed band of radii.
@@ -510,7 +506,8 @@ fn main() -> u8 uses alloc, env, io {
     else { for i in 0usize..11 { vec_push(&mut caps, CAPS[i]); } }
     let side = if panel == DEFAULT { 32usize } else { WIDTH };
     let pow = rings::powers();
-    let grid = Grid { side: side, models: models, trace: trace, pow: pow, caps: caps };
+    let area = rings::square(side);
+    let grid = Grid { side: side, area: area, models: models, trace: trace, pow: pow, caps: caps };
     if trace { eprint_bytes(b"family,id,query,index,x,y,label,cuts,remaining,kind,predicted,alternatives\n"); }
     print_str("family,id,side,policy,cap,queries,stop,remaining,errors");
     if models { print_str(",degree,thresholds,h,k"); }
@@ -522,13 +519,6 @@ fn main() -> u8 uses alloc, env, io {
         shifted(&grid, panel == HOLDOUT);
     }
     0
-}
-
-#[test]
-fn the_shuffle_keeps_its_recorded_first_rows() uses alloc {
-    let sizes = [1usize, 2, 8, 12, 16, 20, 24, 32, 40, 48, 64, 72, 96];
-    let rows = [0usize, 1, 3, 8, 8, 17, 21, 21, 7, 31, 15, 58, 50];
-    for i in 0usize..13 { assert first_row(sizes[i]) == rows[i]; }
 }
 
 #[test]

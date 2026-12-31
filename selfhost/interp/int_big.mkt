@@ -1,0 +1,247 @@
+// Magnitudes of arbitrary size, least significant 64-bit limb first. The
+// caller provides separate buffers and ignores high zero limbs in results.
+// selfhost/runtime/magnitude.mkt does the same for the compiler with 32-bit
+// limbs. Executed programs reach values with thousands of digits, so this
+// one divides by whole limbs. The seed lends no mutable part of a vector, so
+// a buffer that is written comes with the number of limbs to use.
+
+pub fn width(a: &[u64]) -> usize {
+    let mut n = a.len();
+    while n > 0 && a[n-1] == 0 { n -= 1; }
+    n
+}
+
+// 0 for smaller, 1 for equal, 2 for larger. Both inputs have no high zeros.
+pub fn order(a: &[u64], b: &[u64]) -> u64 {
+    if a.len() < b.len() { return 0; }
+    if a.len() > b.len() { return 2; }
+    let mut n = a.len();
+    while n > 0 {
+        n -= 1;
+        if a[n] < b[n] { return 0; }
+        if a[n] > b[n] { return 2; }
+    }
+    1
+}
+
+// size is one limb more than the longer operand.
+pub fn add(dst: &mut [u64], size: usize, a: &[u64], b: &[u64]) {
+    assert size > a.len() && size > b.len();
+    let mut carry = 0u64;
+    for i in 0usize..size {
+        let x = if i < a.len() { a[i] } else { 0u64 };
+        let y = if i < b.len() { b[i] } else { 0u64 };
+        let s = x +% y;
+        let t = s +% carry;
+        carry = if s < x || t < s { 1u64 } else { 0u64 };
+        dst[i] = t;
+    }
+}
+
+// a - b for a >= b.
+pub fn sub(dst: &mut [u64], a: &[u64], b: &[u64]) {
+    assert dst.len() >= a.len() && a.len() >= b.len();
+    let mut borrow = 0u64;
+    for i in 0usize..a.len() {
+        let y = if i < b.len() { b[i] } else { 0u64 };
+        let x = a[i];
+        let s = x -% y;
+        dst[i] = s -% borrow;
+        borrow = if x < y || s < borrow { 1u64 } else { 0u64 };
+    }
+    assert borrow == 0;
+}
+
+// dst must be zero on entry.
+pub fn mul(dst: &mut [u64], a: &[u64], b: &[u64]) {
+    assert dst.len() >= a.len()+b.len();
+    for i in 0usize..a.len() {
+        let x = a[i] as u128;
+        let mut carry = 0u64;
+        for j in 0usize..b.len() {
+            let t = x *% (b[j] as u128) +% (dst[i+j] as u128) +% (carry as u128);
+            dst[i+j] = t as% u64;
+            carry = (t >> 64) as% u64;
+        }
+        dst[i+b.len()] = carry;
+    }
+}
+
+// a = a * m + c in place. Returns the limb that does not fit.
+pub fn scale(a: &mut [u64], n: usize, m: u64, c: u64) -> u64 {
+    let mut carry = c;
+    for i in 0usize..n {
+        let t = (a[i] as u128) *% (m as u128) +% (carry as u128);
+        a[i] = t as% u64;
+        carry = (t >> 64) as% u64;
+    }
+    carry
+}
+
+// a = a / d in place. Returns the remainder.
+pub fn shorten(a: &mut [u64], n: usize, d: u64) -> u64 {
+    let mut rest = 0u64;
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        let t = ((rest as u128) << 64) | (a[i] as u128);
+        a[i] = (t / (d as u128)) as% u64;
+        rest = (t % (d as u128)) as% u64;
+    }
+    rest
+}
+
+pub fn leading_zeros(x: u64) -> u32 {
+    if x == 0 { return 64; }
+    let mut n = 0u32;
+    let mut y = x;
+    if y >> 32 == 0 { n += 32; y = y << 32; }
+    if y >> 48 == 0 { n += 16; y = y <<% 16; }
+    if y >> 56 == 0 { n += 8; y = y <<% 8; }
+    if y >> 60 == 0 { n += 4; y = y <<% 4; }
+    if y >> 62 == 0 { n += 2; y = y <<% 2; }
+    if y >> 63 == 0 { n += 1; }
+    n
+}
+
+// Shift left by fewer than 64 bits in place. Returns the bits shifted out.
+fn lift(a: &mut [u64], n: usize, k: u32) -> u64 {
+    if k == 0 { return 0; }
+    let mut carry = 0u64;
+    for i in 0usize..n {
+        let x = a[i];
+        a[i] = (x <<% k) | carry;
+        carry = x >> (64-k);
+    }
+    carry
+}
+
+fn lower(a: &mut [u64], n: usize, k: u32) {
+    if k == 0 { return; }
+    let mut carry = 0u64;
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        let x = a[i];
+        a[i] = (x >> k) | carry;
+        carry = x <<% (64-k);
+    }
+}
+
+// Knuth's algorithm D. On entry the first m limbs of r hold the dividend
+// with one extra zero limb, and n of b the divisor, n >= 2 and the highest
+// nonzero. On exit r holds the remainder and q the quotient. b is left
+// normalized.
+pub fn div(q: &mut [u64], r: &mut [u64], m: usize, b: &mut [u64], n: usize) {
+    assert n >= 2 && b[n-1] != 0 && m > n && q.len() >= m-n;
+    let k = leading_zeros(b[n-1]);
+    let lost = lift(&mut b,n,k);
+    let high = lift(&mut r,m,k);
+    assert lost == 0 && high == 0;
+    let v1 = b[n-1] as u128;
+    let v2 = b[n-2] as u128;
+    let mut j = m-n;
+    while j > 0 {
+        j -= 1;
+        let top = ((r[j+n] as u128) << 64) | (r[j+n-1] as u128);
+        let mut guess = top/v1;
+        let mut rest = top%v1;
+        while guess >> 64 != 0 || guess *% v2 > ((rest << 64) | (r[j+n-2] as u128)) {
+            guess -= 1;
+            rest += v1;
+            if rest >> 64 != 0 { break; }
+        }
+        let g = guess as% u64;
+        let mut borrow = 0u64;
+        let mut carry = 0u64;
+        for i in 0usize..n {
+            let t = (g as u128) *% (b[i] as u128) +% (carry as u128);
+            carry = (t >> 64) as% u64;
+            let y = t as% u64;
+            let x = r[i+j];
+            let s = x -% y;
+            r[i+j] = s -% borrow;
+            borrow = if x < y || s < borrow { 1u64 } else { 0u64 };
+        }
+        let x = r[j+n];
+        let s = x -% carry;
+        r[j+n] = s -% borrow;
+        let negative = x < carry || s < borrow;
+        let mut digit = g;
+        if negative {
+            digit -= 1;
+            let mut c = 0u64;
+            for i in 0usize..n {
+                let u = r[i+j];
+                let s1 = u +% b[i];
+                let s2 = s1 +% c;
+                c = if s1 < u || s2 < s1 { 1u64 } else { 0u64 };
+                r[i+j] = s2;
+            }
+            r[j+n] = r[j+n] +% c;
+        }
+        q[j] = digit;
+    }
+    lower(&mut r,m,k);
+}
+
+// a * 2^k. dst must be zero on entry and have k/64 + 1 limbs more than a.
+pub fn shift_left(dst: &mut [u64], a: &[u64], k: u32) {
+    let words = (k/64) as usize;
+    let bits = k%64;
+    assert dst.len() > a.len()+words;
+    let mut carry = 0u64;
+    for i in 0usize..a.len() {
+        let x = a[i];
+        dst[words+i] = (x <<% bits) | carry;
+        carry = if bits == 0 { 0u64 } else { x >> (64-bits) };
+    }
+    dst[words+a.len()] = carry;
+}
+
+// a / 2^k rounded down. Returns whether a nonzero bit was dropped.
+pub fn shift_right(dst: &mut [u64], a: &[u64], k: u32) -> bool {
+    let words = (k/64) as usize;
+    let bits = k%64;
+    let mut dropped = false;
+    for i in 0usize..a.len() {
+        if i < words {
+            if a[i] != 0 { dropped = true; }
+        } else {
+            let next = if bits != 0 && i+1 < a.len() { a[i+1] <<% (64-bits) } else { 0u64 };
+            dst[i-words] = (a[i] >> bits) | next;
+            if i == words && bits != 0 && a[i] <<% (64-bits) != 0 { dropped = true; }
+        }
+    }
+    dropped
+}
+
+// Bitwise and, or, exclusive or (op 0, 1, 2) of two integers given by sign
+// and magnitude, as infinite two's complement. size is a limb more
+// than either operand. dst receives the magnitude. Returns the sign.
+pub fn bits(dst: &mut [u64], size: usize, a: &[u64], na: bool, b: &[u64], nb: bool, op: u64) -> bool {
+    assert size > a.len() && size > b.len();
+    // The complement of (magnitude - 1) is the two's complement form.
+    let mut ca = if na { 1u64 } else { 0u64 };
+    let mut cb = if nb { 1u64 } else { 0u64 };
+    for i in 0usize..size {
+        let x = if i < a.len() { a[i] } else { 0u64 };
+        let y = if i < b.len() { b[i] } else { 0u64 };
+        let mut u = x -% ca;
+        let mut v = y -% cb;
+        ca = if x < ca { 1u64 } else { 0u64 };
+        cb = if y < cb { 1u64 } else { 0u64 };
+        if na { u = !u; }
+        if nb { v = !v; }
+        if op == 0 { dst[i] = u & v; } else if op == 1 { dst[i] = u | v; } else { dst[i] = u ^ v; }
+    }
+    if dst[size-1] == 0 { return false; }
+    let mut carry = 1u64;
+    for i in 0usize..size {
+        let x: u64 = !dst[i];
+        let s = x +% carry;
+        carry = if s < x { 1u64 } else { 0u64 };
+        dst[i] = s;
+    }
+    true
+}

@@ -1,0 +1,154 @@
+// The larger search again, for thirteen to sixteen cells. Sixteen is the
+// most a shape key can hold. The start is a fresh random lineage, so these
+// shapes do not descend from the ones the larger mode chose.
+const FIRST: usize = 13;
+pub const LAST: usize = 16;
+// The last complete list, and the shapes kept at each size after it.
+const COMPLETE: usize = 8;
+const LINEAGE: usize = 600;
+
+fn plan() -> larger::Plan {
+    larger::Plan { sample: 2400, parents: 40, probes: 240, shallow: 400, middle: 1200, deep: 4000,
+                   small: 4, period: 9, studied: 12, study: 40000 }
+}
+
+// Grow every hole-free shape by one cell and keep a random part, repeatedly.
+pub fn lineage(cells: usize, keep: usize, rng: &mut [u64]) -> Vec<u64> uses alloc {
+    let mut list = larger::complete(COMPLETE);
+    for n in COMPLETE+1..cells+1 {
+        let all = hex::grow(&list, n-1);
+        let draws = rank::shuffle(all.len()/2, &mut rng);
+        let mut next: Vec<u64> = vec_new();
+        assert vec_try_reserve(&mut next, 2*keep);
+        for i in 0usize..draws.len() {
+            if next.len() == 2*keep { break; }
+            let x = draws[i];
+            if !hex::hole_free(point::get(&all, x), n) { continue; }
+            vec_push(&mut next, all[2*x]);
+            vec_push(&mut next, all[2*x+1]);
+        }
+        list = next;
+    }
+    list
+}
+
+pub fn report() uses io, alloc {
+    let p = plan();
+    larger::limits(&p);
+    let mut rng = [20270113u64];
+    let parents = lineage(FIRST-1, LINEAGE, &mut rng);
+    print_str("lineage,complete_through"); larger::comma(COMPLETE);
+    print_str(",kept"); larger::comma(LINEAGE); print_str(",parents"); larger::comma(parents.len()/2);
+    println();
+    larger::search(&parents, FIRST, LAST, &p, &mut rng);
+}
+
+// A straight bar and a slanted block of the given rows, as keys.
+fn block(wide: usize, tall: usize) -> u128 {
+    let mut qs = [0i64; 16];
+    let mut rs = [0i64; 16];
+    for i in 0usize..wide*tall { qs[i] = (i % wide) as i64; rs[i] = (i / wide) as i64; }
+    hex::free(&qs, &rs, wide*tall)
+}
+
+#[test]
+fn sixteen_cells_fit_a_key() uses alloc {
+    let bar = block(16, 1);
+    let square = block(4, 4);
+    assert hex::reach(bar, 16) == 15 && hex::reach(square, 16) == 6;
+    assert hex::hole_free(bar, 16) && hex::hole_free(square, 16);
+    let mut qs = [0i64; 16];
+    let mut rs = [0i64; 16];
+    hex::unpack(square, 16, &mut qs, &mut rs);
+    for t in 0usize..12 {
+        let turned = hex::oriented(&qs, &rs, 16, t);
+        let mut us = [0i64; 16];
+        let mut vs = [0i64; 16];
+        hex::unpack(turned, 16, &mut us, &mut vs);
+        assert hex::free(&us, &vs, 16) == square && hex::reach(turned, 16) == 6;
+    }
+    // Growing the fifteen-cell bar reaches the sixteen-cell one.
+    let short = block(15, 1);
+    let mut list: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut list, 2);
+    vec_push(&mut list, short as% u64);
+    vec_push(&mut list, (short >> 64) as u64);
+    let grown = hex::grow(&list, 15);
+    let mut found = 0usize;
+    for i in 0usize..grown.len()/2 { if point::get(&grown, i) == bar { found += 1; } }
+    assert found == 1;
+}
+
+#[test]
+fn sixteen_cell_block_passes_and_damage_fails() uses alloc {
+    let square = block(4, 4);
+    let mut s = layers::new(square, 16);
+    assert layers::run(&mut s, 3, 20000) == corona::REACHED;
+    let mut cells = survey::placed(&s.patch[0..s.kept]);
+    let size = cells.len();
+    assert larger::witness(square, 16, &cells, 3) && !larger::witness(block(8, 2), 16, &cells, 3);
+    cells[size-2] += 1;
+    assert !check::patch(square, 16, &cells, 3);
+    let mut t = lattice::new(500);
+    assert lattice::find(&mut t, square, 16, 1);
+    let mut tile = lattice::placed(&t, square, 16);
+    assert check::periodic(square, 16, &tile, t.a, t.b, t.d);
+    tile[0] += 1;
+    assert !check::periodic(square, 16, &tile, t.a, t.b, t.d);
+}
+
+#[test]
+fn long_shapes_hit_the_grid_limit() uses alloc {
+    // Seven coronas of this bar could leave the grid, so nothing is decided.
+    let bar = block(16, 1);
+    let mut s = layers::new(bar, 16);
+    assert layers::run(&mut s, 7, 20000) == corona::LIMIT && s.steps == 0;
+    assert layers::run(&mut s, 3, 20000) == corona::REACHED;
+}
+
+// The checker's own solver shares no placement, pruning or hole code with
+// the searches. They drop some gaps that whole tiles cannot fill, not all,
+// so their answer lies between its strict and its loose one. An exhausted
+// search must never miss a strict cover. Disk coronas have to match exactly.
+fn compared(key: u128, n: usize) -> bool uses alloc {
+    let strict = check::enclosed(key, n);
+    let loose = check::surrounded(key, n);
+    assert loose || !strict;
+    let mut plain = corona::new(key, n, 1, 50000, false);
+    let code = corona::run(&mut plain);
+    assert code != corona::LIMIT;
+    assert (code == corona::REACHED || !strict) && (code != corona::REACHED || loose);
+    let mut s = layers::new(key, n);
+    let other = layers::run(&mut s, 1, 500);
+    if other != corona::LIMIT {
+        let found = other == corona::REACHED || s.loose;
+        assert (found || !strict) && (!found || loose);
+        assert (other == corona::REACHED) == check::ringed(key, n);
+    }
+    strict
+}
+
+#[test]
+fn first_corona_agrees_through_sixteen_cells() uses alloc {
+    let mut rng = [7u64];
+    let mut with = 0usize;
+    let mut without = 0usize;
+    for n in 9usize..LAST+1 {
+        let list = lineage(n, 6, &mut rng);
+        for i in 0usize..list.len()/2 {
+            if compared(point::get(&list, i), n) { with += 1; } else { without += 1; }
+        }
+    }
+    assert with > 0 && without > 0;
+}
+
+#[test]
+fn unfillable_gaps_do_not_count() uses alloc {
+    // This shape can be surrounded only by leaving a gap too small for whole
+    // tiles, so it has no first corona in either search and cannot tile.
+    let qs = [2i64,3,4,5,6,0,1,2,1,2,3,2,1,0];
+    let rs = [0i64,0,0,0,0,1,1,1,2,2,2,3,4,5];
+    let key = hex::free(&qs, &rs, 14);
+    assert check::surrounded(key, 14) && !check::enclosed(key, 14);
+    assert !compared(key, 14);
+}

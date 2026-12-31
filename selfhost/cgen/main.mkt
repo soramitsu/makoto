@@ -1,0 +1,57 @@
+// Print the C translation of a checked Core program.
+//   core-emit-c FILE [--release] [--library|--header|--library-json|--kernels]
+// The input must be validated Core. This program does not check its types.
+use std::file_args::path_argument;
+use std::bytes::equal;
+
+struct Options { release: bool, mode: u64, runtime: cg_program::Runtime }
+
+fn options() -> Option<Options> uses env,alloc {
+    let mut o = Options { release: false, mode: 0, runtime: cg_program::Runtime { workers: 0, stack: 256, handles: 65536 } };
+    let mut i = 2usize;
+    let mut byte = [0u8;1];
+    while i < 64 && os_arg(i,&mut byte) != -2 {
+        let word = path_argument(i)?;
+        if equal(&word,b"--release") { o.release = true; }
+        else { return None; }
+        i += 1;
+    }
+    Some(o)
+}
+
+fn refuse(p: &image::Image, u: &cg_unit::Unit) uses alloc,io {
+    let mut out: Vec<u8> = vec_new();
+    cg_text::put(&mut out,b"error[C0");
+    cg_text::put_num(&mut out,u.code_number);
+    cg_text::put(&mut out,b"]: ");
+    cg_text::puts(&mut out,&u.t,u.message);
+    if u.span != 0 {
+        cg_text::put(&mut out,b" at ");
+        let known = cg_expr::location(&p,u.span,&mut out);
+        if !known { cg_text::put(&mut out,b"an unknown file"); }
+    }
+    cg_text::put(&mut out,b"\n");
+    eprint_bytes(&out);
+}
+
+fn run() -> Option<u8> uses alloc,env,fs,io {
+    let path = path_argument(1)?;
+    let o = options()?;
+    let input = match std::file_snapshot::read(&path,268435456) { Ok(data) => data, Err(_) => { return None; }, };
+    let s = image::schema()?;
+    let p = image::decode(&s,wire::named(&s,b"Program")?,&input)?;
+    let mut u = cg_unit::unit(&p,o.release,false);
+    match cg_program::emit(&p,&mut u,&o.runtime) {
+        Some(out) => { print_bytes(&out); return Some(0); },
+        None => {},
+    }
+    refuse(&p,&u);
+    Some(1)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(status) => status,
+        None => { eprint_bytes(b"core-emit-c: cannot read the arguments or the program\n"); 2 },
+    }
+}

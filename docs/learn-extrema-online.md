@@ -93,7 +93,7 @@ The strongest fixed schedule at that budget was 128 with 0.2109% error.
 
 ## How the updates work
 
-The [search](../crates/makoto-learn/src/extrema/series/multiscale/online.rs)
+The [search](../selfhost/learn/extrema/feedback.mkt)
 keeps the original uniform quarter-budget pilot. It spends 16, 64 or
 128 reads on that pilot and 48, 192 or 384 on refinement. The
 [paired pilot](learn-extrema-paired.md) spent some of the initial reads
@@ -115,14 +115,14 @@ on partners. Here the extra information comes from refinement itself.
    undersized windows and skipped stages keep the ordinary reduction.
 4. Recompute the allocation for the remaining reads. Continue to
    stride one. Observations are never reread. Only the initial uniform
-   draws contribute to `uniform_calls`.
+   draws count as uniform reads.
 
-`Mode::Local` always probes neighbors of the best eligible rows.
-`Mode::Coverage` splits the widest contiguous unread interval at its
-midpoint while the stride exceeds both one and the recording length
-divided by the budget. It then uses the same neighbor search.
-`Mode::Even` applies this gap filling rule without changing the ordinary
-schedule. In the gap filling phase the stride controls the time spent
+Local updates always probe neighbors of the best eligible rows.
+Gap filling splits the widest contiguous unread interval at its midpoint
+while the stride exceeds both one and the recording length divided by
+the budget. It then uses the same neighbor search. The controls called
+`even` in the results apply this gap filling rule without changing the
+ordinary schedule. In the gap filling phase the stride controls the time spent
 exploring, while the gap determines the actual distance to the next read.
 
 Across 273,912 online test searches, the rule changed 672,197 of
@@ -135,7 +135,7 @@ length available on these recordings.
 
 ## Protocol and reproduction
 
-The [benchmark](../crates/makoto-learn/benches/extrema_online.rs) uses
+The [benchmark](../selfhost/learn/extrema/online.mkt) uses
 the [open data and attribution notices](learn-extrema-cross-domain.md#sources-and-attribution)
 and the [existing splits](learn-extrema-cross-domain.md#experimental-design).
 We hold out one of four folds of Kepler stars or EEG participants, or
@@ -152,20 +152,24 @@ This gives 699,930 training searches and 1,027,170 test searches.
 These cohorts informed earlier experiments, so results are exploratory.
 Repeated seeds do not add independent subjects or events.
 
+Run from the repository root with a [bootstrapped seed](../selfhost/README.md#start-without-rust).
+The decision file must be new.
+
 ```sh
 set -e
 mkdir -p target/extrema
-cargo test --locked --offline -p makoto-learn --lib extrema::series::multiscale::online
-cargo bench --locked --offline -p makoto-learn --bench extrema_online -- --train \
-    > target/extrema/online-train.csv
-MAKOTO_ONLINE_DECISIONS="$PWD/target/extrema/online-decisions.csv" \
-    cargo bench --locked --offline -p makoto-learn --bench extrema_online \
+work=$(mktemp -d)
+data=crates/makoto-learn/examples/extrema/data
+sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/online" online
+"$work/online" "$data" --train > target/extrema/online-train.csv
+"$work/online" "$data" --decisions target/extrema/online-decisions.csv \
     > target/extrema/online.csv
 python3 -B crates/makoto-learn/examples/extrema/online.py \
     < target/extrema/online.csv > target/extrema/online-summary.csv
 python3 -B crates/makoto-learn/examples/extrema/online_fit.py target/extrema/online-train.csv \
     --choices target/extrema/online-choices.csv \
     < target/extrema/online.csv > target/extrema/online-fit.csv
+sh selfhost/learn/extrema/pilot-check.sh target/selfhost/makoto-seed
 ```
 
 The [summary](../crates/makoto-learn/examples/extrema/online.py) accepts

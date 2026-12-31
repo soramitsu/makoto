@@ -1,0 +1,166 @@
+// Learn one decoder for each distinct set of encoder contexts. Context
+// rows, labels and the lengths in rows all follow training example order.
+// A candidate is eligible only if its length head matches every example.
+pub fn valid(lengths: &[usize], bytes: usize, width: usize, channels: usize, stream: bool) -> bool {
+    if width == 0 || width > 4 || channels == 0 || channels > 8
+        || lengths.len() == 0 || lengths.len() > 65536 { return false; }
+    let mut count = 0usize;
+    for i in 0usize..lengths.len() {
+        if (!stream && lengths[i] > 255) || lengths[i] > bytes/channels-count { return false; }
+        count += lengths[i];
+    }
+    count*channels == bytes
+}
+
+// Reuse one feature matrix across the heads for a row. At a transition,
+// the features include the observed preceding row and the new index.
+// An empty sequence contributes to length alone.
+pub fn train_rows(ctx: &[u8], labels: &[u8], lengths: &[usize], model: &mut [u64],
+        initial: bool, recurrent: bool) -> bool uses alloc {
+    let width = model[0] as usize;
+    let channels = model[1] as usize;
+    let start = if initial { 16usize } else { 128usize };
+    let dim = if initial { width } else { width+channels+1 };
+    let mut count = 0usize;
+    for i in 0usize..lengths.len() {
+        if lengths[i] > 0 {
+            if initial { count += 1; } else { count += lengths[i]-1; }
+        }
+    }
+    let mut x: Vec<u8> = vec_new();
+    let mut y: Vec<u8> = vec_new();
+    if count > usize::MAX/dim || !vec_try_reserve(&mut x,count*dim) || !vec_try_reserve(&mut y,count) { return false; }
+    let mut at = 0usize;
+    for i in 0usize..lengths.len() {
+        let first = if initial { 0usize } else { 1usize };
+        let end = if initial && lengths[i] > 0 { 1usize } else { lengths[i] };
+        for j in first..end {
+            for k in 0usize..width { vec_push(&mut x,ctx[i*width+k]); }
+            if !initial {
+                let prev = at+(j-1)*channels;
+                for k in 0usize..channels { vec_push(&mut x,labels[prev+k]); }
+                vec_push(&mut x,(j%256) as u8);
+            }
+            vec_push(&mut y,labels[at+j*channels]);
+        }
+        at += lengths[i]*channels;
+    }
+    for c in 0usize..channels {
+        if c > 0 {
+            at = 0;
+            let mut pos = 0usize;
+            for i in 0usize..lengths.len() {
+                let first = if initial { 0usize } else { 1usize };
+                let end = if initial && lengths[i] > 0 { 1usize } else { lengths[i] };
+                for j in first..end {
+                    y[pos] = labels[at+j*channels+c];
+                    pos += 1;
+                }
+                at += lengths[i]*channels;
+            }
+        }
+        let slot = start+14*c;
+        if !heads::fit(&x,&y,dim,width,c,recurrent,false,&mut model[slot..slot+14]) { return false; }
+    }
+    true
+}
+
+// The first error component is the largest byte difference. Even for
+// machine-sized sequences the sum of squared errors needs at most 80 bits.
+pub struct Best {
+    pub loss: u128,
+    pub model: [u64;240],
+}
+
+pub fn empty() -> Best {
+    Best { loss: u128::MAX, model: [0u64;240] }
+}
+
+pub fn compare(prediction: &[u8], expected: &[u8], prior: u128) -> u128 {
+    let mut peak = prior >> 80;
+    let mut squared = prior & ((1u128 << 80)-1);
+    for j in 0usize..prediction.len() {
+        let a = prediction[j] as u128;
+        let b = expected[j] as u128;
+        let error = if a > b { a-b } else { b-a };
+        if error > peak { peak = error; }
+        squared += error*error;
+    }
+    (peak << 80) | squared
+}
+
+fn score(ctx: &[u8], labels: &[u8], lengths: &[usize], model: &[u64],
+         limit: u128, stream: bool) -> Option<u128> uses alloc {
+    let width = model[0] as usize;
+    let channels = model[1] as usize;
+    if !decoder::valid(&model,width) { return None; }
+    let mut loss = 0u128;
+    let mut at = 0usize;
+    let mut state = [0u64;86];
+    let mut row = [0u8;8];
+    for i in 0usize..lengths.len() {
+        if stream {
+            // Feed predictions back one row at a time without allocating
+            // another copy of a potentially long training sequence.
+            if !rows::new(&model,&ctx[i*width..(i+1)*width],lengths[i],&mut state) { return None; }
+            for j in 0usize..lengths[i] {
+                if !rows::next(&mut state,&mut row) { return None; }
+                loss = compare(&row[0..channels],&labels[at..at+channels],loss);
+                at += channels;
+                if loss >= limit { return Some(loss); }
+            }
+        } else {
+            let out = decoder::generate(&model,&ctx[i*width..(i+1)*width])?;
+            if out.len() != lengths[i]*channels { return None; }
+            loss = compare(&out,&labels[at..at+out.len()],loss);
+            at += out.len();
+            if loss >= limit { break; }
+        }
+    }
+    Some(loss)
+}
+
+pub fn known(ctx: &[u8], seen: &[u8]) -> bool {
+    for i in 0usize..(seen.len()/ctx.len()) {
+        let mut same = true;
+        for j in 0usize..ctx.len() {
+            if ctx[j] != seen[i*ctx.len()+j] { same = false; break; }
+        }
+        if same { return true; }
+    }
+    false
+}
+
+// An external count rule has already established all stream lengths. The caller
+// keeps the matching graph or tree network on a strict improvement.
+pub fn consider(ctx: &[u8], labels: &[u8], lengths: &[usize], width: usize, channels: usize,
+                seen: &mut Vec<u8>, best: &mut Best, stream: bool) -> Option<bool> uses alloc {
+    if !valid(&lengths,labels.len(),width,channels,stream) || ctx.len() != width*lengths.len() { return None; }
+    if known(&ctx,&seen) { return Some(false); }
+    let mut model = [255u64;240];
+    model[0] = width as u64;
+    model[1] = channels as u64;
+    if !stream {
+        let mut counts: Vec<u8> = vec_new();
+        if !vec_try_reserve(&mut counts,lengths.len()) { return None; }
+        for i in 0usize..lengths.len() { vec_push(&mut counts,lengths[i] as u8); }
+        if !heads::fit(&ctx,&counts,width,width,0,false,true,&mut model[2..16]) { return Some(false); }
+    }
+    if !vec_try_reserve(&mut seen,ctx.len()) { return None; }
+    for i in 0usize..ctx.len() { vec_push(&mut seen,ctx[i]); }
+    if !train_rows(&ctx,&labels,&lengths,&mut model,true,false)
+        || !train_rows(&ctx,&labels,&lengths,&mut model,false,true) { return None; }
+    let before = best.loss;
+    for mode in 0usize..2 {
+        // Feedback may compound a small one-step error. Also try a
+        // position-and-context transition with no previous-row weights.
+        if mode == 1 && !train_rows(&ctx,&labels,&lengths,&mut model,false,false) { return None; }
+        let loss = score(&ctx,&labels,&lengths,&model,best.loss,stream)?;
+        if loss < best.loss {
+            best.loss = loss;
+            for j in 0usize..decoder::WORDS { best.model[j] = model[j]; }
+        }
+        if best.loss == 0 { break; }
+    }
+    Some(best.loss < before)
+}

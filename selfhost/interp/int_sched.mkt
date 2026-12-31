@@ -1,0 +1,277 @@
+// Tasks, cells and the seeded cooperative scheduler
+// (kotowari/03-core.md section 6.4, 05-toolchain.md section 11.8).
+//
+// A task leaves the processor only at a switch point. The scheduler then
+// picks the next one among the runnable tasks with SplitMix64, so a seed
+// fixes the interleaving. Time is virtual: a timed wait ends only when no
+// task is runnable, and the clock moves to its deadline.
+use core_types::put;
+use int_heap::V;
+use int_heap::Heap;
+
+pub const MAIN: u64 = 1;
+pub const MAX_LIVE: u64 = 4096;
+pub const NEVER: u64 = 18446744073709551615;
+pub const MISSING: usize = 18446744073709551615;
+
+// Cells of a task. Rows are in the order of their identities.
+pub const ID: usize = 0;
+pub const STATE: usize = 1;
+pub const WAIT: usize = 2;
+pub const UNTIL: usize = 3;
+pub const DST: usize = 4;
+pub const WAKE: usize = 5;
+pub const PERMIT: usize = 7;
+pub const CANCELLED: usize = 8;
+pub const DETACHED: usize = 9;
+pub const RETURNED: usize = 10;
+pub const FRAME: usize = 12;
+pub const DEPTH: usize = 13;
+const ROW: usize = 14;
+
+pub const LIVE: u64 = 0;
+pub const DONE: u64 = 1;
+const GONE: u64 = 2;
+
+pub const READY: u64 = 0;
+pub const PARK: u64 = 1;
+pub const SLEEP: u64 = 2;
+pub const JOIN: u64 = 3;
+
+pub struct Sched {
+    random: u64,
+    pub tasks: Vec<u64>,
+    count: usize,
+    gone: usize,
+    // Tasks that have not returned, the running one included.
+    pub live: u64,
+    next_task: u64,
+    pub current: u64,
+    // Mutex and atomic cells: identity, tag and payload. An absent content
+    // has tag 0, a consumed cell the tag NEVER.
+    cells: Vec<u64>,
+    cell_count: usize,
+    cells_gone: usize,
+    next_cell: u64,
+    pub spawned: u64,
+    pub clock: u64,
+}
+
+pub fn mix(state: &mut u64) -> u64 {
+    state = state +% 11400714819323198485;
+    let mut z = state;
+    z = (z ^ (z >> 30)) *% 13787848793156543929;
+    z = (z ^ (z >> 27)) *% 10723151780598845931;
+    z ^ (z >> 31)
+}
+
+pub fn sched() -> Sched {
+    Sched { random: 0, tasks: vec_new(), count: 0, gone: 0, live: 0, next_task: 2, current: MAIN, cells: vec_new(),
+        cell_count: 0, cells_gone: 0, next_cell: 1, spawned: 0, clock: 0 }
+}
+
+// Forget everything a run left behind. The first word of a frame names the
+// frame of its caller.
+pub fn reset(s: &mut Sched, h: &mut Heap, seed: u64) uses alloc {
+    for i in 0usize..s.count {
+        let k = ROW*i;
+        if s.tasks[k+STATE] == GONE { continue; }
+        int_heap::release(&mut h,V { t: s.tasks[k+WAKE], d: s.tasks[k+WAKE+1] });
+        int_heap::release(&mut h,V { t: s.tasks[k+RETURNED], d: s.tasks[k+RETURNED+1] });
+        let mut frame = s.tasks[k+FRAME];
+        while frame != 0 {
+            let caller = h.cells[(frame as usize)+int_heap::HEAD+1];
+            int_heap::release(&mut h,V { t: int_heap::ARRAY, d: frame });
+            frame = caller;
+        }
+    }
+    for i in 0usize..s.cell_count {
+        if s.cells[3*i+1] == NEVER { continue; }
+        int_heap::release(&mut h,V { t: s.cells[3*i+1], d: s.cells[3*i+2] });
+    }
+    s.random = seed;
+    s.count = 0;
+    s.gone = 0;
+    s.live = 0;
+    s.next_task = 2;
+    s.current = MAIN;
+    s.cell_count = 0;
+    s.cells_gone = 0;
+    s.next_cell = 1;
+    s.spawned = 0;
+    s.clock = 0;
+}
+
+// The first word of a task's row.
+pub fn find(s: &Sched, id: u64) -> usize {
+    let mut low = 0usize;
+    let mut high = s.count;
+    while low < high {
+        let mid = low+(high-low)/2;
+        if s.tasks[ROW*mid] < id { low = mid+1; } else { high = mid; }
+    }
+    if low == s.count || s.tasks[ROW*low] != id || s.tasks[ROW*low+STATE] == GONE { return MISSING; }
+    ROW*low
+}
+
+// Another task than the running one, which the operations on task handles
+// cannot name.
+pub fn other(s: &Sched, id: u64) -> usize {
+    if id == s.current { return MISSING; }
+    find(&s,id)
+}
+
+fn append(s: &mut Sched, id: u64, frame: u64) uses alloc {
+    let k = ROW*s.count;
+    int_heap::grow(&mut s.tasks,k+ROW);
+    for i in 0usize..ROW { s.tasks[k+i] = 0; }
+    s.tasks[k+ID] = id;
+    s.tasks[k+FRAME] = frame;
+    s.tasks[k+DEPTH] = 1;
+    s.count += 1;
+    s.live += 1;
+}
+
+pub fn start(s: &mut Sched, frame: u64) uses alloc { append(&mut s,MAIN,frame); }
+
+pub fn spawn(s: &mut Sched, frame: u64) -> u64 uses alloc {
+    let id = s.next_task;
+    s.next_task += 1;
+    s.spawned += 1;
+    append(&mut s,id,frame);
+    id
+}
+
+pub fn has_others(s: &Sched) -> bool { s.live > 1 }
+
+// Drop a row whose values the caller has taken.
+pub fn remove(s: &mut Sched, k: usize) {
+    s.tasks[k+STATE] = GONE;
+    s.gone += 1;
+    if s.gone < 32 || 2*s.gone < s.count { return; }
+    let mut n = 0usize;
+    for i in 0usize..s.count {
+        if s.tasks[ROW*i+STATE] == GONE { continue; }
+        for j in 0usize..ROW { let x = s.tasks[ROW*i+j]; s.tasks[ROW*n+j] = x; }
+        n += 1;
+    }
+    s.count = n;
+    s.gone = 0;
+}
+
+// Make a blocked task runnable, delivering a value to its suspended call.
+pub fn wake(s: &mut Sched, k: usize, v: V) {
+    s.tasks[k+WAIT] = READY;
+    s.tasks[k+WAKE] = v.t;
+    s.tasks[k+WAKE+1] = v.d;
+}
+
+// The row of a task that waits for `id`.
+pub fn joiner(s: &Sched, id: u64) -> usize {
+    for i in 0usize..s.count {
+        let k = ROW*i;
+        if s.tasks[k+STATE] == LIVE && s.tasks[k+WAIT] == JOIN && s.tasks[k+UNTIL] == id { return k; }
+    }
+    MISSING
+}
+
+// Pick the next task. MISSING when every task waits without a deadline.
+// A timed waiter gets `expired` after a park and `slept` after a sleep.
+pub fn pick(s: &mut Sched, expired: V, slept: V) -> usize {
+    let mut ready = 0u64;
+    let mut last = 0usize;
+    for i in 0usize..s.count {
+        let k = ROW*i;
+        if s.tasks[k+STATE] == LIVE && s.tasks[k+WAIT] == READY { ready += 1; last = k; }
+    }
+    if ready == 1 { return last; }
+    if ready > 1 {
+        let draw = mix(&mut s.random);
+        let mut left = draw%ready;
+        for i in 0usize..s.count {
+            let k = ROW*i;
+            if s.tasks[k+STATE] == LIVE && s.tasks[k+WAIT] == READY {
+                if left == 0 { return k; }
+                left -= 1;
+            }
+        }
+    }
+    let mut best = MISSING;
+    for i in 0usize..s.count {
+        let k = ROW*i;
+        let wait = s.tasks[k+WAIT];
+        if s.tasks[k+STATE] != LIVE || wait != PARK && wait != SLEEP || s.tasks[k+UNTIL] == NEVER { continue; }
+        if best == MISSING || s.tasks[k+UNTIL] < s.tasks[best+UNTIL] { best = k; }
+    }
+    if best == MISSING { return best; }
+    if s.tasks[best+UNTIL] > s.clock { s.clock = s.tasks[best+UNTIL]; }
+    let v: V = if s.tasks[best+WAIT] == PARK { expired } else { slept };
+    wake(&mut s,best,v);
+    best
+}
+
+pub fn deadlock(s: &Sched, out: &mut Vec<u8>) uses alloc {
+    put(&mut out,b"deadlock: no runnable task (");
+    let mut first = true;
+    for i in 0usize..s.count {
+        let k = ROW*i;
+        if s.tasks[k+STATE] != LIVE { continue; }
+        if !first { put(&mut out,b", "); }
+        first = false;
+        put(&mut out,b"task ");
+        int_heap::put_word(&mut out,s.tasks[k]);
+        let wait = s.tasks[k+WAIT];
+        if wait == READY { put(&mut out,b" is runnable"); }
+        if wait == PARK { put(&mut out,b" is parked"); }
+        if wait == SLEEP { put(&mut out,b" sleeps until "); int_heap::put_word(&mut out,s.tasks[k+UNTIL]); }
+        if wait == JOIN { put(&mut out,b" joins task "); int_heap::put_word(&mut out,s.tasks[k+UNTIL]); }
+    }
+    put(&mut out,b")");
+}
+
+// ---- Cells ------------------------------------------------------------------------
+
+pub fn new_cell(s: &mut Sched, v: V) -> u64 uses alloc {
+    let id = s.next_cell;
+    s.next_cell += 1;
+    let k = 3*s.cell_count;
+    int_heap::grow(&mut s.cells,k+3);
+    s.cells[k] = id;
+    s.cells[k+1] = v.t;
+    s.cells[k+2] = v.d;
+    s.cell_count += 1;
+    id
+}
+
+pub fn cell(s: &Sched, id: u64) -> usize {
+    let mut low = 0usize;
+    let mut high = s.cell_count;
+    while low < high {
+        let mid = low+(high-low)/2;
+        if s.cells[3*mid] < id { low = mid+1; } else { high = mid; }
+    }
+    if low == s.cell_count || s.cells[3*low] != id || s.cells[3*low+1] == NEVER { return MISSING; }
+    3*low
+}
+
+pub fn content(s: &Sched, k: usize) -> V { V { t: s.cells[k+1], d: s.cells[k+2] } }
+
+pub fn put_content(s: &mut Sched, k: usize, v: V) {
+    s.cells[k+1] = v.t;
+    s.cells[k+2] = v.d;
+}
+
+// Consume a cell whose content the caller has taken.
+pub fn remove_cell(s: &mut Sched, k: usize) {
+    s.cells[k+1] = NEVER;
+    s.cells_gone += 1;
+    if s.cells_gone < 64 || 2*s.cells_gone < s.cell_count { return; }
+    let mut n = 0usize;
+    for i in 0usize..s.cell_count {
+        if s.cells[3*i+1] == NEVER { continue; }
+        for j in 0usize..3 { let x = s.cells[3*i+j]; s.cells[3*n+j] = x; }
+        n += 1;
+    }
+    s.cell_count = n;
+    s.cells_gone = 0;
+}

@@ -1,5 +1,8 @@
 // Build a typed search adapter from the compiler's framed module stream.
 mod shape;
+mod admission;
+mod frozen;
+mod links;
 mod modules;
 mod symbols;
 mod tokens;
@@ -10,6 +13,7 @@ mod lex;
 use lex::next;
 use lex::at;
 use shape::Objective;
+use shape::Parameter;
 use std::byte_writer::put;
 use std::byte_writer::number;
 use std::byte_writer::writer;
@@ -32,24 +36,39 @@ fn read() -> Option<Vec<u8>> uses io, alloc {
 
 // The selected functions are explicit build inputs. Never emit the
 // requested path itself. Use only identifiers resolved by the compiler.
-fn emit_calls(s: &[u8], items: &[Objective], out: &mut Writer) -> Option<()> uses alloc {
+fn emit_calls(s: &[u8], items: &[Objective], count: usize, locked: bool,
+              out: &mut Writer) -> Option<()> uses alloc {
+    let mut params: Vec<Parameter> = vec_new();
+    let mut starts: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut starts,items.len()+1) { return None; }
+    vec_push(&mut starts,0usize);
+    let mut signed = false;
+    let mut histories = false;
     for i in 0usize..items.len() {
         let f = items[i];
-        shape::adapter(&s,&f,i,&mut out)?;
+        if f.encoding == shape::SIGNED { signed = true; }
+        if f.encoding == shape::RECURSIVE { histories = true; }
+        shape::adapter(&s,&f,i,locked,&mut params,&mut out)?;
+        vec_push(&mut starts,params.len());
     }
+    if locked { frozen::guide(&s,&items,&mut out); }
+    else { shape::guides(&s,&items,count,&params,&starts,&mut out)?; }
     put(&mut out,b"\npub fn select(name: &[u8]) -> Option<Source> {\n");
-    for i in 0usize..items.len() {
+    for i in 0usize..count {
         let f = items[i];
         put(&mut out,b"    if equal(&name,b\"");
         shape::path(&mut out,&s,&f);
         put(&mut out,b"\") { return Some(Source { prefix: 0, calls: 0, item: ");
         number(&mut out,i as u64);
-        if f.sequence { put(&mut out,b", encoded: true"); }
-        else { put(&mut out,b", encoded: false"); }
-        put(&mut out,b" }); }\n");
+        if f.encoding == shape::GRAPH { put(&mut out,b", encoding: GRAPH"); }
+        else if f.encoding == shape::RECURSIVE { put(&mut out,b", encoding: RECURSIVE"); }
+        else if f.encoding == shape::SIGNED { put(&mut out,b", encoding: SIGNED"); }
+        else if f.encoding == shape::SEQUENCE { put(&mut out,b", encoding: SEQUENCE"); }
+        else { put(&mut out,b", encoding: NUMERIC"); }
+        put(&mut out,b", guide: usize::MAX, child: 0, channel: 0 }); }\n");
     }
     put(&mut out,b"    None\n}\n\npub fn signature(s: &Source, axes: &mut Vec<Axis>) -> Option<exact::Signature> uses alloc {\n");
-    for i in 0usize..items.len() {
+    for i in 0usize..count {
         put(&mut out,b"    if s.item == ");
         number(&mut out,i as u64);
         put(&mut out,b" { return signature_");
@@ -57,17 +76,24 @@ fn emit_calls(s: &[u8], items: &[Objective], out: &mut Writer) -> Option<()> use
         put(&mut out,b"(&mut axes); }\n");
     }
     put(&mut out,b"    None\n}\n\npub fn digest(s: &Source, out: &mut Vec<u8>) -> bool uses alloc {\n");
-    for i in 0usize..items.len() {
+    for i in 0usize..count {
         let f = items[i];
         put(&mut out,b"    if s.item == ");
         number(&mut out,i as u64);
         put(&mut out,b" { return ");
-        put(&mut out,&s[f.module_name..lex::end(&s,f.module_name)]);
-        put(&mut out,b"_digest(&mut out); }\n");
+        if locked {
+            let hash = std::sha256::hex(&s);
+            put(&mut out,b"__std_bytes::append(&mut out,b\"");
+            put(&mut out,&hash);
+            put(&mut out,b"\"); }\n");
+        } else {
+            put(&mut out,&s[f.module_name..lex::end(&s,f.module_name)]);
+            put(&mut out,b"_digest(&mut out); }\n");
+        }
     }
     put(&mut out,b"    false\n}\n\nfn evaluate(s: &Source, x: &[BigInt]) -> Option<BigInt> uses alloc {\n");
     for i in 0usize..items.len() {
-        if items[i].sequence { continue; }
+        if items[i].encoding != shape::NUMERIC { continue; }
         put(&mut out,b"    if s.item == ");
         number(&mut out,i as u64);
         put(&mut out,b" { return eval_");
@@ -75,20 +101,36 @@ fn emit_calls(s: &[u8], items: &[Objective], out: &mut Writer) -> Option<()> use
         put(&mut out,b"(&x); }\n");
     }
     put(&mut out,b"    None\n}\n\nfn evaluate_bytes(s: &Source, x: &[u8]) -> Option<BigInt> uses alloc {\n");
+    if signed { put(&mut out,b"    if s.encoding == SIGNED { return signed_value(&s,&x); }\n"); }
+    encoded_calls(&s,&items,shape::SEQUENCE,&mut out);
+    if signed {
+        put(&mut out,b"\nfn evaluate_signed(s: &Source, x: &Vec<i8>) -> Option<BigInt> uses alloc {\n");
+        encoded_calls(&s,&items,shape::SIGNED,&mut out);
+    }
+    put(&mut out,b"\nfn evaluate_graph(s: &Source, nodes: &[u8], src: &[u32], dst: &[u32], root: u32) -> Option<BigInt> uses alloc {\n");
+    encoded_calls(&s,&items,shape::GRAPH,&mut out);
+    put(&mut out,b"\nfn evaluate_history(s: &Source, x: &[u8]) -> Option<BigInt> uses alloc {\n");
+    if histories { links::construct(&mut out); }
+    encoded_calls(&s,&items,shape::RECURSIVE,&mut out);
+    Some(())
+}
+
+fn encoded_calls(s: &[u8], items: &[Objective], encoding: usize, out: &mut Writer) uses alloc {
     for i in 0usize..items.len() {
         let f = items[i];
-        if f.sequence {
+        if f.encoding == encoding {
             put(&mut out,b"    if s.item == ");
             number(&mut out,i as u64);
             put(&mut out,b" { return Some(");
             shape::path(&mut out,&s,&f);
-            put(&mut out,b"(&x)");
+            if encoding == shape::GRAPH { put(&mut out,b"(&nodes,&src,&dst,root)"); }
+            else if encoding == shape::RECURSIVE { put(&mut out,b"(&root)"); }
+            else { put(&mut out,b"(&x)"); }
             if !at(&s,f.output,b"BigInt") { put(&mut out,b" as BigInt"); }
             put(&mut out,b"); }\n");
         }
     }
     put(&mut out,b"    None\n}\n");
-    Some(())
 }
 
 fn checked(s: &[u8]) -> Option<usize> {
@@ -105,15 +147,43 @@ fn checked(s: &[u8]) -> Option<usize> {
     None
 }
 
-fn generate() -> Option<Vec<u8>> uses io, env, alloc {
+fn generate() -> Option<Vec<u8>> uses io, env, fs, alloc {
     let s = read()?;
+    let mut mode = [0u8;32];
+    let size = os_arg(1,&mut mode);
+    if size > 0 {
+        if std::bytes::equal(&mode[0..size as usize],b"--locked") {
+            let items = admission::select(&s,3)?;
+            let mut calls = writer();
+            emit_calls(&s,&items,1,true,&mut calls)?;
+            let adapter = finish(calls)?;
+            return frozen::link(&s,&items,&adapter);
+        }
+        if std::bytes::equal(&mode[0..size as usize],b"--admit") {
+            return admission::check(&s);
+        }
+        let body = std::bytes::equal(&mode[0..size as usize],b"--link-body");
+        let companion_file = std::bytes::equal(&mode[0..size as usize],b"--link-spec");
+        if body || companion_file {
+            if os_arg(2,&mut mode) != -2 { return None; }
+            return links::lower(&s,companion_file);
+        }
+    }
     let first = checked(&s)?;
     let mut items: Vec<Objective> = vec_new();
     let mut arg = [0u8;512];
-    for i in 0usize..257 {
+    // One optional separator marks subsequent functions as guide-only.
+    // Count at most 256 resolved functions across both sections.
+    let mut split = 0usize;
+    for i in 0usize..258 {
         let n = os_arg(i+1,&mut arg);
         if n == -2 { break; }
-        if n <= 0 || i == 256 { return None; }
+        if n <= 0 || items.len() == 256 { return None; }
+        if std::bytes::equal(&arg[0..n as usize],b"--guides") {
+            if split != 0 || items.len() == 0 { return None; }
+            split = items.len();
+            continue;
+        }
         let f = shape::resolve(&s,first,&arg[0..n as usize])?;
         for j in 0usize..items.len() {
             if items[j].name == f.name { return None; }
@@ -121,16 +191,24 @@ fn generate() -> Option<Vec<u8>> uses io, env, alloc {
         if !vec_try_reserve(&mut items,1) { return None; }
         vec_push(&mut items,f);
     }
-    if items.len() == 0 { return None; }
+    if items.len() == split { return None; }
+    if split == 0 { split = items.len(); }
     let mut out = writer();
-    emit_calls(&s,&items,&mut out)?;
+    emit_calls(&s,&items,split,false,&mut out)?;
     finish(out)
 }
 
-fn main() -> u8 uses io, env, alloc {
+fn main() -> u8 uses io, env, fs, alloc {
     match generate() {
         Some(text) => { print_bytes(&text); 0u8 },
         None => {
+            let mut mode = [0u8;32];
+            let size = os_arg(1,&mut mode);
+            if (size == 7 && std::bytes::equal(&mode[0..7],b"--admit"))
+                || (size == 8 && std::bytes::equal(&mode[0..8],b"--locked")) {
+                eprint_bytes(b"Cannot admit scalar objective or guide in this package.\n");
+                return 1u8;
+            }
             eprint_bytes(b"Cannot link search objective. Check the companion, item, parameter layout and integer return type.\n");
             1u8
         },

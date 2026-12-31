@@ -1,0 +1,37 @@
+// Split only complete emissions. Even copies from the same position
+// get independent storage so the caller can take or edit any row.
+pub fn rows(bytes: &[u8], channels: usize) -> Option<Vec<Vec<u8>>> uses alloc {
+    if channels == 0 || channels > 8 || bytes.len()%channels != 0 { return None; }
+    let n = bytes.len()/channels;
+    let mut table: Vec<Vec<u8>> = vec_new();
+    if !vec_try_reserve(&mut table,n) { return None; }
+    for i in 0usize..n {
+        let mut row: Vec<u8> = vec_new();
+        if !vec_try_reserve(&mut row,channels) { return None; }
+        vec_extend_from_slice(&mut row,&bytes[i*channels..(i+1)*channels]);
+        vec_push(&mut table,row);
+    }
+    Some(table)
+}
+
+fn separate(bytes: &[u8], width: usize) -> Option<()> uses alloc {
+    let mut table = rows(&bytes,width)?;
+    assert table.len() == 2;
+    let mut first = vec_remove(&mut table,0);
+    let second = vec_remove(&mut table,0);
+    assert first.len() == width && second.len() == width;
+    first[0] = 89;
+    assert first[0] == 89 && second[0] == 11 && bytes[0] == 11;
+    Some(())
+}
+
+#[test]
+fn complete_independent_rows() uses alloc {
+    let bytes = [11u8;18];
+    for width in 1usize..9 {
+        assert separate(&bytes[0..2*width],width) == Some(());
+    }
+    assert separate(&bytes,0) == None;
+    assert separate(&bytes,9) == None;
+    assert separate(&bytes[0..5],2) == None;
+}

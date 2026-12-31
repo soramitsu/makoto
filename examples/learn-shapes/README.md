@@ -1,9 +1,10 @@
 # Learning from sequences and graphs
 
 This package contains three pairs of public functions. Each `preview` starts
-by calling the teacher. Kamotsu learns an integer implementation from the
+by calling the teacher. The learner fits an integer implementation to the
 teacher's outputs, checks it against the sealed specification, and writes
-a new package. See the [learning guide](../../docs/learn.md) for limits and
+a new package. The channels have a learner written in Makoto. Sequences and
+graphs still need `kamotsu learn`. See the [learning guide](../../docs/learn.md) for limits and
 the selection protocol.
 
 The [order-sensitive fold benchmark](../../docs/learn-ordered-trees.md#sequences)
@@ -24,16 +25,27 @@ specifies the maximum.
 
 ## Fit all three functions
 
-Start in the repository root with [the native tools](../../README.md#build-from-source)
-and Clang installed.
+Start in the repository root. The first command needs only the
+[self-hosted tools](../../selfhost/README.md) and a C11 compiler. It fits 1,024
+of the 16,777,216 inputs, then runs the result and the original on all of them.
+
+```sh
+sh selfhost/bootstrap.sh --snapshot
+out="$(mktemp -d)"
+sh selfhost/learn/general/learn.sh examples/learn-shapes \
+  --item channels::brightest --as channels::preview \
+  --samples 1024 --compare --out "$out/channels"
+cat "$out/channels/src/channels.mkt" "$out/channels/learn.json"
+```
+
+The others need [the native tools](../../README.md#build-from-source) and Clang.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target/learn-demo"
 cargo build --locked --release -p kamotsu -p makotoc
 k="$CARGO_TARGET_DIR/release/kamotsu"
-out="$(mktemp -d)"
 
-"$k" --package examples/learn-shapes learn \
+"$k" --package "$out/channels" learn \
   --item samples::energy --as samples::preview --max-error 0 \
   --inputs examples/learn-shapes/sequences.json --architecture affine \
   --out "$out/samples"
@@ -41,19 +53,15 @@ out="$(mktemp -d)"
 "$k" --package "$out/samples" learn \
   --item network::influence --as network::preview --max-error 0 \
   --inputs examples/learn-shapes/graphs.json --architecture affine \
-  --out "$out/network"
-
-"$k" --package "$out/network" learn \
-  --item channels::brightest --as channels::preview --max-error 0 \
-  --samples 1024 --architecture auto --selection native --out "$out/all"
+  --out "$out/all"
 
 "$k" --package "$out/all" test --native
-cat "$out/all/src/channels.mkt" "$out/all/learn.json"
+cat "$out/all/src/network.mkt" "$out/all/learn.json"
 ```
 
 Use `--samples 128` in place of either file to generate variable-size
-training arguments. To search only networks with two to four hidden layers,
-pass `--architecture deep`. The report lists each layer's weights and bias.
+training arguments. To search only networks with two to four hidden layers
+for the channels, pass `--architecture deep`. The report lists each layer's weights and bias.
 Generated inference uses ordinary Makoto arithmetic and branches.
 
 ## Read a graph input

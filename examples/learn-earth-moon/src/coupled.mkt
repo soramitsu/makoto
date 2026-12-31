@@ -1,0 +1,438 @@
+// Disjoint nine-critical cores. A color class is a pair of vertex
+// indices. The last index, EMPTY, contributes zero to a singleton.
+const EMPTY: usize = 13;
+const WIDTH: usize = 18;
+
+fn connect(g: &mut [u64], x: usize, y: usize) {
+    g[x] = g[x] | color::bit(y);
+    g[y] = g[y] | color::bit(x);
+}
+
+fn core(id: usize, g: &mut [u64]) -> usize {
+    assert id < 4;
+    for i in 0usize..EMPTY { g[i] = 0; }
+    let n = if id < 2 { 11+id } else { 13usize };
+    let hubs = 17-n;
+    for i in 0usize..hubs {
+        for j in i+1..n { connect(&mut g,i,j); }
+    }
+    if id == 0 {
+        for i in 0usize..5 { connect(&mut g,hubs+i,hubs+(i+1)%5); }
+    } else if id == 1 {
+        // The non-universal vertices of the seed-2921 subgraph, in
+        // the order 3,7,6,10,9,8,23. Keep only edges of its lower bound.
+        let path = [1usize,2,3,4];
+        for i in 0usize..4 {
+            connect(&mut g,hubs,hubs+path[i]);
+            if i > 0 { connect(&mut g,hubs+path[i-1],hubs+path[i]); }
+        }
+        for i in 5usize..7 {
+            connect(&mut g,hubs+i,hubs+4);
+            connect(&mut g,hubs+i,hubs+1+2*(i-5));
+        }
+        connect(&mut g,hubs+5,hubs+6);
+    } else {
+        // Delete one or two edges from the 13-vertex subgraph in start 32.
+        let mut missing = [0u64;9];
+        let list = [0usize,1,0,4,0,7,1,2,1,3,1,8,2,5,2,7,3,4,4,5,4,8,6,7,6,8];
+        for i in 0usize..13 { connect(&mut missing,list[2*i],list[2*i+1]); }
+        connect(&mut missing,5,6);
+        if id == 3 { connect(&mut missing,3,6); }
+        for i in 0usize..9 {
+            for j in 0usize..i {
+                if (missing[i]&color::bit(j)) == 0 { connect(&mut g,hubs+i,hubs+j); }
+            }
+        }
+    }
+    n
+}
+
+fn enumerate(g: &[u64], free: u64, left: usize, row: &mut [usize], out: &mut [usize],
+             count: usize) -> usize decreases left {
+    if left == 0 {
+        if free != 0 { return count; }
+        assert (count+1)*WIDTH <= out.len();
+        for i in 0usize..WIDTH { out[count*WIDTH+i] = row[i]; }
+        return count+1;
+    }
+    let active = color::size(free);
+    if active < left || active > 2*left { return count; }
+    let mut v = 0usize;
+    while (free&color::bit(v)) == 0 { v += 1; }
+    let rem = free ^ color::bit(v);
+    let slot = WIDTH-2*left;
+    row[slot] = v;
+    row[slot+1] = EMPTY;
+    let mut next = enumerate(&g,rem,left-1,&mut row,&mut out,count);
+    for w in v+1..g.len() {
+        if (rem&color::bit(w)) == 0 || (g[v]&color::bit(w)) != 0 { continue; }
+        row[slot+1] = w;
+        next = enumerate(&g,rem^color::bit(w),left-1,&mut row,&mut out,next);
+    }
+    next
+}
+
+fn heavy(parts: &[usize], pos: usize, loads: &[usize]) -> bool {
+    let mut many = 0usize;
+    for i in 0usize..9 {
+        let slot = pos*WIDTH+2*i;
+        if loads[parts[slot]] + loads[parts[slot+1]] >= 8 {
+            many += 1;
+            if many >= 2 { return true; }
+        }
+    }
+    false
+}
+
+struct Counts {
+    generated: usize,
+    eligible: usize,
+    forced: usize,
+    rim: usize,
+}
+
+fn counters() -> Counts {
+    Counts { generated: 0, eligible: 0, forced: 0, rim: 0 }
+}
+
+// The two largest loads alone suffice for a useful Euler filter.
+// Checking just this chosen pair can only leave extra profiles.
+fn inspect(g: &[u64], parts: &[usize], d: &[usize], cap: usize,
+           stats: &mut Counts) {
+    stats.generated += 1;
+    let mut a = 0usize;
+    let mut b = 1usize;
+    if d[b] > d[a] { a = 1; b = 0; }
+    for i in 2usize..g.len() {
+        if d[i] > d[a] { b = a; a = i; }
+        else if d[i] > d[b] { b = i; }
+    }
+    if d[a] > cap { return; }
+    let adj = if (g[a]&color::bit(b)) != 0 { 1usize } else { 0usize };
+    if d[a]+d[b]+adj > cap+6 { return; }
+    stats.eligible += 1;
+    for i in 0usize..parts.len()/WIDTH {
+        if !heavy(&parts,i,&d) { return; }
+    }
+    stats.forced += 1;
+    if g.len() == 11 {
+        for i in 0usize..6 { if d[i] != 0 { return; } }
+        for i in 6usize..11 { if d[i] != 4 { return; } }
+        stats.rim += 1;
+    }
+}
+
+// Add the remaining units in nondecreasing order of their recipient.
+fn extras(g: &[u64], parts: &[usize], d: &mut [usize], available: u64, start: usize,
+          cap: usize, left: usize, stats: &mut Counts) decreases left {
+    inspect(&g,&parts,&d,cap,&mut stats);
+    if left == 0 { return; }
+    for v in start..g.len() {
+        if (available&color::bit(v)) != 0 {
+            d[v] += 1;
+            extras(&g,&parts,&mut d,available,v,cap,left-1,&mut stats);
+            d[v] -= 1;
+        }
+    }
+}
+
+// In the first partition there can be at most two heavy classes.
+// Fix those two classes, assign their exact loads, then distribute
+// unused capacity over other vertices. Every eligible profile with two
+// heavy classes in that first partition is produced exactly once.
+fn profiles(g: &[u64], parts: &[usize], cap: usize, limit: usize, stats: &mut Counts) {
+    assert limit >= 16 && limit <= 20 && parts.len() >= WIDTH;
+    let mut d = [0usize;14];
+    for i in 0usize..9 {
+        for j in i+1..9 {
+            let a = parts[2*i];
+            let b = parts[2*i+1];
+            let c = parts[2*j];
+            let e = parts[2*j+1];
+            let occupied = color::bit(a)|color::bit(b)|color::bit(c)|color::bit(e);
+            let free = (color::bit(g.len())-1)&(u64::MAX ^ occupied);
+            for r in 8usize..limit-7 {
+                for s in 8usize..limit-r+1 {
+                    let end_b = if b == EMPTY { 1usize } else { r+1 };
+                    let end_e = if e == EMPTY { 1usize } else { s+1 };
+                    for x in 0usize..end_b {
+                        for y in 0usize..end_e {
+                            d[a] = r-x; d[b] = x; d[c] = s-y; d[e] = y;
+                            extras(&g,&parts,&mut d,free,0,cap,limit-r-s,&mut stats);
+                            d[a] = 0; d[b] = 0; d[c] = 0; d[e] = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn clique(g: &[u64], set: u64) -> bool {
+    for v in 0usize..g.len() {
+        if (set&color::bit(v)) != 0 && (g[v]&set) != (set^color::bit(v)) { return false; }
+    }
+    true
+}
+
+fn missed(parts: &[usize], p: usize, touched: u64) -> usize {
+    let mut count = 0usize;
+    for j in 0usize..9 {
+        let a = parts[p*WIDTH+2*j];
+        let b = parts[p*WIDTH+2*j+1];
+        if ((color::bit(a)|color::bit(b))&touched) == 0 { count += 1; }
+    }
+    count
+}
+
+// X = contacts of the nontrivial piece. Y = contacts of one of its
+// two heavy classes. The same partition needs to shrink both supports.
+fn repair(parts: &[usize], x: u64, y: u64) -> bool {
+    for p in 0usize..parts.len()/WIDTH {
+        if missed(&parts,p,x) >= 1 && missed(&parts,p,y) >= 2 { return true; }
+    }
+    false
+}
+
+// When the opposite core splits into two connected pieces, can both
+// pieces simultaneously miss a class? They may miss different classes.
+// Sets smaller than nine automatically miss a class. The contraction
+// test rules out every set containing an entire eight-clique.
+fn masks(g: &[u64], parts: &[usize], cap: usize) -> [usize;5] {
+    let mut ok = [0u64;1024];
+    let mut n = 0usize;
+    let mut pairs = 0usize;
+    let mut fail = 0usize;
+    let mut nested = 0usize;
+    let mut blocked = 0usize;
+    for set in 0u64..color::bit(g.len()) {
+        let size = color::size(set);
+        if size < 8 || size > cap { continue; }
+        let mut exclude = false;
+        let mut sub = set;
+        while sub != 0 {
+            if color::size(sub) == 8 && clique(&g,sub) { exclude = true; break; }
+            sub = (sub-1)&set;
+        }
+        if exclude { continue; }
+        // If the whole side is touched, the isolated vertex contributes
+        // at least n - |X| contacts. The lighter of two heavy classes
+        // contributes at most half the remaining budget of twenty.
+        let limit = (20+size-g.len())/2;
+        sub = set;
+        while sub != 0 {
+            let q = color::size(sub);
+            if q >= 8 && q <= limit {
+                nested += 1;
+                if !repair(&parts,set,sub) { blocked += 1; }
+            }
+            sub = (sub-1)&set;
+        }
+        if size < 9 { continue; }
+        let mut choices = 0u64;
+        for p in 0usize..parts.len()/WIDTH {
+            if missed(&parts,p,set) >= 1 { choices = choices | color::bit(p); }
+        }
+        assert choices != 0 && n < ok.len();
+        for j in 0usize..n {
+            pairs += 1;
+            if (choices&ok[j]) == 0 { fail += 1; }
+        }
+        ok[n] = choices;
+        n += 1;
+    }
+    [n,pairs,fail,nested,blocked]
+}
+
+fn audit(g: &[u64], parts: &[usize]) {
+    assert parts.len() >= WIDTH && parts.len()%WIDTH == 0 && parts.len()/WIDTH <= 64;
+    let full = color::bit(g.len())-1;
+    let mut singletons = 0u64;
+    for p in 0usize..parts.len()/WIDTH {
+        let mut used = 0u64;
+        for j in 0usize..9 {
+            let a = parts[p*WIDTH+2*j];
+            let b = parts[p*WIDTH+2*j+1];
+            assert a < g.len() && a < b;
+            let mut set = color::bit(a);
+            if b == EMPTY { singletons = singletons | set; }
+            else {
+                assert b < g.len() && (g[a]&color::bit(b)) == 0;
+                set = set | color::bit(b);
+            }
+            assert (set&used) == 0;
+            used = used | set;
+        }
+        assert used == full;
+    }
+    assert singletons == full;
+    for set in 0u64..full+1 {
+        if color::size(set) == 3 {
+            let mut edge = false;
+            for i in 0usize..g.len() {
+                if (set&color::bit(i)) != 0 && (set&g[i]) != 0 { edge = true; }
+            }
+            assert edge;
+        }
+    }
+    let mut labels = [0usize;13];
+    assert color::exact(&g,&mut labels[0..g.len()]) == 9;
+}
+
+pub fn run() uses io {
+    for id in 0usize..4 {
+        let mut g = [0u64;13];
+        let n = core(id,&mut g);
+        let mut parts = [0usize;1152];
+        let mut row = [0usize;18];
+        let k = enumerate(&g[0..n],color::bit(n)-1,9,&mut row,&mut parts,0);
+        audit(&g[0..n],&parts[0..k*WIDTH]);
+        let mut arcs = 0usize;
+        for i in 0usize..n { arcs += color::size(g[i]); }
+        let deficit = 6*n-12-arcs/2;
+        assert deficit >= 2 && deficit <= 4;
+        let sets = masks(&g[0..n],&parts[0..k*WIDTH],6+deficit);
+        print_str("core="); print_uint(id as u64);
+        print_str(" order="); print_uint(n as u64);
+        print_str(" edges="); print_uint((arcs/2) as u64);
+        print_str(" partitions="); print_uint(k as u64);
+        print_str(" masks="); print_uint(sets[0] as u64);
+        print_str(" mask_pairs="); print_uint(sets[1] as u64);
+        print_str(" incompatible="); print_uint(sets[2] as u64);
+        print_str(" nested="); print_uint(sets[3] as u64);
+        print_str(" blocked="); print_uint(sets[4] as u64); println();
+        assert sets[2] == 0 && sets[4] == 0;
+        let mut stats = counters();
+        profiles(&g[0..n],&parts[0..k*WIDTH],10,16+deficit,&mut stats);
+        print_str("profiles="); print_uint(stats.generated as u64);
+        print_str(" filtered="); print_uint(stats.eligible as u64);
+        print_str(" forced="); print_uint(stats.forced as u64);
+        print_str(" pentagon="); print_uint(stats.rim as u64); println();
+        assert stats.forced == stats.rim && stats.rim <= 1;
+    }
+}
+
+// Stars and bars, independent of the multiset recursion in extras.
+fn count_expected(n: usize, first: &[usize], limit: usize) -> usize {
+    let mut total = 0usize;
+    for a in 0usize..9 {
+        for b in 0usize..a {
+            let pair_a = first[2*a+1] != EMPTY;
+            let pair_b = first[2*b+1] != EMPTY;
+            let mut other = n-2;
+            if pair_a { other -= 1; }
+            if pair_b { other -= 1; }
+            for i in 8usize..limit+1 {
+                for j in 8usize..limit+1 {
+                    if i+j > limit { continue; }
+                    let mut ways = 1usize;
+                    for h in 1usize..limit+1-i-j { ways = ways*(other+h)/h; }
+                    if pair_a { ways *= i+1; }
+                    if pair_b { ways *= j+1; }
+                    total += ways;
+                }
+            }
+        }
+    }
+    total
+}
+
+#[test]
+fn coupled_degree_counts_and_corners() {
+    let counts = [5usize,11,29,40];
+    let limits = [20usize,19,18,19];
+    let pair_counts = [1275usize,20706,0,246051];
+    for id in 0usize..4 {
+        let mut g = [0u64;13];
+        let n = core(id,&mut g);
+        let mut parts = [0usize;1152];
+        let mut row = [0usize;18];
+        let k = enumerate(&g[0..n],color::bit(n)-1,9,&mut row,&mut parts,0);
+        assert k == counts[id];
+        audit(&g[0..n],&parts[0..k*WIDTH]);
+        let checks = masks(&g[0..n],&parts[0..k*WIDTH],limits[id]-10);
+        assert checks[1] == pair_counts[id] && checks[2] == 0;
+        assert checks[4] == 0;
+        let mut stats = counters();
+        profiles(&g[0..n],&parts[0..k*WIDTH],10,limits[id],&mut stats);
+        assert stats.generated == count_expected(n,&parts[0..WIDTH],limits[id]);
+        assert stats.forced == stats.rim;
+        if id == 0 {
+            assert stats.rim == 1;
+            // A connected opposite piece touching a whole eight-clique
+            // would invalidate the nested-mask argument. A single rim
+            // substitution removes that clique and restores the repair.
+            let complete = 255u64;
+            let altered = 127u64 | color::bit(8);
+            assert clique(&g[0..n],complete) && !clique(&g[0..n],altered);
+            assert !repair(&parts[0..k*WIDTH],complete,complete);
+            assert repair(&parts[0..k*WIDTH],altered,altered);
+            let mut loads = [0usize;14];
+            for i in 6usize..11 { loads[i] = 4; }
+            for p in 0usize..k { assert heavy(&parts,p,&loads); }
+            loads[6] -= 1;
+            let mut fails = 0usize;
+            for p in 0usize..k { if heavy(&parts,p,&loads) { fails += 1; } }
+            assert fails == 1;
+        } else { assert stats.forced == 0; }
+    }
+}
+
+#[test]
+fn coupled_cores_have_planar_layer_witnesses() {
+    let mut table = [0usize;1568];
+    let mut fixed = [0u64;171];
+    let mut union = [0u64;28];
+    for id in 0usize..4 {
+        let mut names = [0usize,1,2,3,4,5,6,7,8,9,10,11,12];
+        if id == 0 {
+            maps::generate(&mut table,31);
+        } else if id == 1 {
+            names = [0usize,1,2,4,5,3,7,6,10,9,8,23,12];
+            maps::generate(&mut table,2921);
+        } else {
+            names = [5usize,7,10,18,3,9,12,13,16,19,21,22,25];
+            assert critical::witness(&mut table,&mut fixed) != 0;
+        }
+        maps::graph(&table,&mut union);
+        let mut g = [0u64;13];
+        let n = core(id,&mut g);
+        for i in 0usize..n {
+            for j in 0usize..i {
+                assert names[i] != names[j];
+                if (g[i]&color::bit(j)) != 0 {
+                    assert (union[names[i]]&color::bit(names[j])) != 0;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn coupled_color_controls() {
+    let mut a = [0u64;13];
+    let mut b = [0u64;13];
+    assert core(0,&mut a) == 11 && core(1,&mut b) == 12;
+    let mut g = [0u64;23];
+    let mut labels = [0usize;23];
+    for i in 0usize..11 { g[i] = a[i]; }
+    for i in 0usize..12 { g[11+i] = b[i] << 11; }
+    // A single bridge between the two separately drawn graphs is planar
+    // in either layer. The lower witness comes from either induced graph.
+    connect(&mut g,0,11);
+    assert color::exact(&g,&mut labels) == 9;
+    assert color::proper(&g,&labels,9);
+    // Coloring controls only. Hold A's nonedge {6,8} monochromatic
+    // and block it collectively at all twelve vertices of B. The pinned
+    // pair cannot be retained as B uses every color. Changing A repairs it.
+    for i in 0usize..12 { connect(&mut g,6+2*(i%2),11+i); }
+    assert (g[6]&color::bit(8)) == 0;
+    assert color::exact(&g,&mut labels) == 9 && labels[6] != labels[8];
+    // Moving all twelve contacts to one vertex really needs ten,
+    // violating the single-vertex Euler bound. No geometric claim.
+    for i in 0usize..11 { g[i] = a[i]; }
+    for i in 0usize..12 { g[11+i] = b[i] << 11; }
+    connect(&mut g,0,11);
+    for i in 0usize..12 { connect(&mut g,6,11+i); }
+    assert !color::nine(&g,&mut labels) && color::exact(&g,&mut labels) == 10;
+}

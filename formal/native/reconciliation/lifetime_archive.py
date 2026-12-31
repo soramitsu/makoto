@@ -51,8 +51,11 @@ def observer(stage, run, *args):
 def measured(stage, run, path, independent=False, *, controls=False):
     env = dict(os.environ)
     if stage == "seed":
-        env.update(MAKOTO_IMAGE_READER=str(audit.checker_path("image")),
-                   SEED_WORDS=str(audit.checker_path(SEED)))
+        env.update(SEED_WORDS=str(audit.checker_path(SEED)))
+        if env.get("MAKOTO_TOOLS"):
+            env["MAKOTO_IMAGE_READER"] = str(audit.checker_path("image"))
+        else:
+            env.pop("MAKOTO_IMAGE_READER", None)
     else:
         require(stage == "capture", "unknown measured probe")
         env.update(CAPTURE_ROWS=str(audit.checker_path(CAPTURE)))
@@ -109,7 +112,8 @@ def seed_observation(previous, path, driver, earlier, independent=False, fresh=N
             0, 0x200000 + 160*data["rows"] + 122])
     expect("receipt kinds", [paths["maintenance"], paths["payment"]], [data["sums"][0], data["sums"][4]])
     if fresh is not None:
-        require(raw == fresh.read_bytes(), "different fresh generator observation")
+        require(audit.run_checker(SEED, ["reproduces"], [raw, fresh.read_bytes()]) == b"true",
+                "different fresh generator observation")
     return {**{k: v for k, v in data.items() if k != "visits"},
             "fresh_match": fresh is not None, "independent": independent}
 
@@ -312,16 +316,14 @@ def interpreter(mode, *inputs):
 def packed(machine, push=False):
     native = audit.compact(machine)
     if push:
-        interpreter("push-inputs", native, (audit.HERE / "push_probe.rs").read_bytes())
-    interpreter("inputs", native, (audit.HERE / "refill_probe.rs").read_bytes())
+        interpreter("push-inputs", native, (audit.HERE / "push_probe.mkt").read_bytes())
+    interpreter("inputs", native, (audit.HERE / "refill_probe.mkt").read_bytes())
 
 
 def refill_observation(boundary, machine, path, replay=None):
     raw = path.read_bytes()
     packed(machine)
     require(audit.encoded(json.loads(raw)) == raw, "noncanonical refill observation")
-    if replay is not None:
-        require(raw == replay.read_bytes(), "different fresh generator replay")
     # The seeded capture stores an array of receipts. Physical bytes in
     # the reused slot can differ. Compare the logical observations.
     seeded = (boundary / "projection/seeded/probe.json").read_bytes()

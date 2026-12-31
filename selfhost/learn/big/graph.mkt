@@ -1,0 +1,189 @@
+// Keep the original directed multigraph for each call. Distances use
+// reductions around the chosen root, which can coincide for different rows.
+use std::bytes::equal;
+use std::json::element;
+use std::decimal::parse_u64;
+
+pub const WIDTH: usize = 8;
+const MAX_ROWS: usize = 4096;
+const MAX_LEN: usize = 4096;
+const MAX_VALUES: usize = 262144;
+
+pub struct Table {
+    pub nodes: Vec<u8>,
+    pub offsets: Vec<usize>,
+    // Each range counts individual endpoints, interleaved source then destination.
+    pub endpoints: Vec<usize>,
+    pub ranges: Vec<usize>,
+    pub roots: Vec<usize>,
+}
+
+pub fn empty() -> Table uses alloc {
+    Table { nodes: vec_new(), offsets: vec_new(), endpoints: vec_new(), ranges: vec_new(), roots: vec_new() }
+}
+
+fn vertices(doc: &[u8], table: &mut Table) -> Option<usize> uses alloc {
+    if doc.len() < 2 || doc[0] != 91 { return None; }
+    let base = table.nodes.len();
+    let mut p = 1usize;
+    while p < doc.len() && doc[p] != 93 {
+        if table.nodes.len()-base >= MAX_LEN || table.nodes.len()+table.endpoints.len() >= MAX_VALUES {
+            return None;
+        }
+        let cell = element(&doc,p)?;
+        let x = parse_u64(&doc[p..cell.limit])?;
+        if x > 255 || !vec_try_reserve(&mut table.nodes,1) { return None; }
+        vec_push(&mut table.nodes,x as u8);
+        p = cell.next;
+    }
+    Some(table.nodes.len()-base)
+}
+
+fn reduce(doc: &[u8], n: usize, root: usize, table: &mut Table,
+          rows: &mut Vec<BigInt>) -> Option<()> uses alloc {
+    if doc.len() < 2 || doc[0] != 91 { return None; }
+    let base = table.nodes.len()-n;
+    let mut count = 0usize;
+    let mut outgoing = 0usize;
+    let mut incoming = 0usize;
+    let mut loops = 0usize;
+    let mut out_sum = 0usize;
+    let mut in_sum = 0usize;
+    let mut p = 1usize;
+    while p < doc.len() && doc[p] != 93 {
+        if doc[p] != 91 || count >= MAX_LEN || table.nodes.len()+table.endpoints.len() > MAX_VALUES-2 {
+            return None;
+        }
+        let first = element(&doc,p+1)?;
+        let last = element(&doc,first.next)?;
+        if doc[last.limit] != 93 { return None; }
+        let src = parse_u64(&doc[first.start..first.limit])?;
+        let dst = parse_u64(&doc[last.start..last.limit])?;
+        if src >= n as u64 || dst >= n as u64 || !vec_try_reserve(&mut table.endpoints,2) { return None; }
+        let u = src as usize;
+        let v = dst as usize;
+        vec_push(&mut table.endpoints,u);
+        vec_push(&mut table.endpoints,v);
+        // Count a self-loop in both directions. Parallel edges contribute
+        // once per occurrence, exactly as in the measured function.
+        if u == root {
+            outgoing += 1;
+            out_sum += table.nodes[base+v] as usize;
+            if v == root { loops += 1; }
+        }
+        if v == root {
+            incoming += 1;
+            in_sum += table.nodes[base+u] as usize;
+        }
+        count += 1;
+        p = last.limit+1;
+        if p < doc.len() && doc[p] == 44 { p += 1; }
+    }
+    if !vec_try_reserve(&mut rows,WIDTH) { return None; }
+    vec_push(&mut rows,n as BigInt);
+    vec_push(&mut rows,count as BigInt);
+    vec_push(&mut rows,table.nodes[base+root] as BigInt);
+    vec_push(&mut rows,outgoing as BigInt);
+    vec_push(&mut rows,incoming as BigInt);
+    vec_push(&mut rows,loops as BigInt);
+    vec_push(&mut rows,out_sum as BigInt);
+    vec_push(&mut rows,in_sum as BigInt);
+    Some(())
+}
+
+// Decode only the three keys, including escaped spellings. Once the
+// unsigned numbers and arrays pass validation their compact spellings
+// are canonical. Reorder whole fields for the legacy source digest.
+fn row(doc: &[u8], at: usize, table: &mut Table, rows: &mut Vec<BigInt>,
+       canonical: &mut Vec<u8>) -> Option<usize> uses alloc {
+    if doc[at] != 123 { return None; }
+    let mut nodes = 0usize;
+    let mut edges = 0usize;
+    let mut vertex = 0usize;
+    let mut node_end = 0usize;
+    let mut edge_end = 0usize;
+    let mut vertex_end = 0usize;
+    let mut p = at+1;
+    for i in 0usize..3 {
+        let m = std::json::member(&doc,p)?;
+        // The longest accepted name has five ASCII letters, each at most
+        // six bytes with a Unicode escape. Include both quotes and colon.
+        if m.value-m.key > 33 { return None; }
+        let name = std::json_value::string(&doc,m.key)?;
+        if nodes == 0 && equal(&name,b"nodes") { nodes = m.value; node_end = m.limit; }
+        else if edges == 0 && equal(&name,b"edges") { edges = m.value; edge_end = m.limit; }
+        else if vertex == 0 && equal(&name,b"root") { vertex = m.value; vertex_end = m.limit; }
+        else { return None; }
+        p = m.next;
+    }
+    if p >= doc.len() || doc[p] != 125 { return None; }
+    let n = vertices(&doc[nodes..node_end],&mut table)?;
+    let root = parse_u64(&doc[vertex..vertex_end])?;
+    if root >= n as u64 { return None; }
+    reduce(&doc[edges..edge_end],n,root as usize,&mut table,&mut rows)?;
+    if !vec_try_reserve(&mut table.roots,1) || !vec_try_reserve(&mut table.offsets,1)
+        || !vec_try_reserve(&mut table.ranges,1) { return None; }
+    vec_push(&mut table.roots,root as usize);
+    let node_count = table.nodes.len();
+    let endpoint_count = table.endpoints.len();
+    vec_push(&mut table.offsets,node_count);
+    vec_push(&mut table.ranges,endpoint_count);
+    vec_extend_from_slice(&mut canonical,b"{\"edges\":");
+    vec_extend_from_slice(&mut canonical,&doc[edges..edge_end]);
+    vec_extend_from_slice(&mut canonical,b",\"nodes\":");
+    vec_extend_from_slice(&mut canonical,&doc[nodes..node_end]);
+    vec_extend_from_slice(&mut canonical,b",\"root\":");
+    vec_extend_from_slice(&mut canonical,&doc[vertex..vertex_end]);
+    vec_push(&mut canonical,125u8);
+    Some(p+1)
+}
+
+pub fn load(raw: &[u8], table: &mut Table, rows: &mut Vec<BigInt>) -> Option<Vec<u8>> uses alloc {
+    if rows.len() != 0 || table.nodes.len() != 0 || table.endpoints.len() != 0
+        || table.offsets.len() != 0 || table.ranges.len() != 0 || table.roots.len() != 0 { return None; }
+    let doc = std::json_text::compact(&raw)?;
+    // Canonical keys can only be shorter than or equal to the input keys.
+    let mut canonical: Vec<u8> = vec_new();
+    if doc.len() < 2 || doc[0] != 91 || !vec_try_reserve(&mut canonical,doc.len())
+        || !vec_try_reserve(&mut table.offsets,1) || !vec_try_reserve(&mut table.ranges,1) { return None; }
+    vec_push(&mut table.offsets,0usize);
+    vec_push(&mut table.ranges,0usize);
+    vec_push(&mut canonical,91u8);
+    let mut p = 1usize;
+    while p < doc.len() && doc[p] != 93 {
+        if table.roots.len() >= MAX_ROWS { return None; }
+        if table.roots.len() != 0 { vec_push(&mut canonical,44u8); }
+        let after = row(&doc,p,&mut table,&mut rows,&mut canonical)?;
+        p = after;
+        if p < doc.len() && doc[p] == 44 { p += 1; }
+    }
+    if p+1 != doc.len() || table.roots.len() < 2 { return None; }
+    vec_push(&mut canonical,93u8);
+    std::makoto_digest::v1(b"source",&canonical)
+}
+
+pub fn describe(id: &mut Vec<u8>) -> bool uses alloc {
+    std::bytes::append(&mut id,b"\"kind\":\"graph\",\"features\":[\"node_count\",\"edge_count\",\"root_value\",\"out_degree\",\"in_degree\",\"self_loops\",\"out_sum\",\"in_sum\"],\"feature_min\":[0,0,0,0,0,0,0,0]")
+}
+
+fn check_rows() -> Option<usize> uses alloc {
+    let mut table = empty();
+    let mut rows: Vec<BigInt> = vec_new();
+    let digest = load(b"[ {\"root\":1,\"nodes\":[5,7,19],\"edges\":[[0,1],[1,0],[1,0],[1,1],[2,1],[2,2]]}, {\"nodes\":[0],\"edges\":[],\"r\\u006fot\":0} ]",&mut table,&mut rows)?;
+    assert equal(&digest,b"sha256:fff415c41f583952ad0a291a8e084f68d0a6ad69096242d8135e31ff91df5e8f");
+    let expected = [3u64,6,7,3,3,1,17,31,1,0,0,0,0,0,0,0];
+    assert rows.len() == expected.len();
+    for i in 0usize..expected.len() { assert rows[i] == expected[i] as BigInt; }
+    assert table.nodes.len() == 4 && table.nodes[2] == 19 && table.nodes[3] == 0;
+    assert table.offsets[0] == 0 && table.offsets[1] == 3 && table.offsets[2] == 4;
+    assert table.ranges[0] == 0 && table.ranges[1] == 12 && table.ranges[2] == 12;
+    assert table.roots[0] == 1 && table.roots[1] == 0;
+    let edges = [0usize,1,1,0,1,0,1,1,2,1,2,2];
+    for j in 0usize..edges.len() { assert table.endpoints[j] == edges[j]; }
+    Some(table.roots.len())
+}
+
+#[test]
+fn directed_multigraph_reductions_and_arguments() uses alloc {
+    assert check_rows() == Some(2usize);
+}

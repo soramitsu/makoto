@@ -1,0 +1,110 @@
+// Model: network word count, identity encoder, decoder and full-position
+// guard. A valid request without a matching model returns an empty vector.
+// Training with the generalizing variants excludes exact-state tables.
+fn train(graph: bool, inputs: &[u64], roots: &[usize], labels: &[u8], lengths: &[usize],
+         fields: usize, links: usize, hops: usize, width: usize, channels: usize,
+         limits: &[usize], symbolic: bool) -> Option<Vec<u64>> uses alloc {
+    let mut starts = [0usize;4096];
+    let mut ctx: Vec<u8> = vec_new();
+    let samples = trials::setup(graph,&inputs,&roots,labels.len(),&lengths,fields,links,hops,
+                                width,channels,&limits,false,&mut starts,&mut ctx)?;
+    let mut seen: Vec<u8> = vec_new();
+    let mut best = fit::empty();
+    let mut net = [0u64;397];
+    let mut winner = [0u64;397];
+    let words = if graph { sequence::GRAPH } else { sequence::TREE };
+    let mut tree: Vec<u64> = vec_new();
+    let mut proposal = 0usize;
+    while true {
+        let ready = trials::propose(proposal,graph,&inputs,&roots,&starts,fields,links,width,hops,
+                                    &mut net[0..words],&mut ctx)?;
+        if !ready || samples == 0 { break; }
+        let better = full::consider(&ctx,&labels,&lengths,width,channels,&limits,samples,
+                                    symbolic,&mut seen,&mut best,&mut tree)?;
+        if better {
+            for i in 0usize..words { winner[i] = net[i]; }
+            if best.loss == 0 { break; }
+        }
+        proposal += 1;
+    }
+    trials::finish(&winner[0..words],&best,&tree)
+}
+
+pub fn fit_graph(graphs: &[u64], labels: &[u8], lengths: &[usize], nodes: usize,
+                 edges: usize, hops: usize, width: usize, channels: usize,
+                 limits: &[usize]) -> Option<Vec<u64>> uses alloc {
+    train(true,&graphs,&lengths[0..0],&labels,&lengths,nodes,edges,hops,width,channels,&limits,false)
+}
+
+pub fn fit_tree(nodes: &[u64], fields: usize, links: usize, roots: &[usize], labels: &[u8],
+                lengths: &[usize], width: usize, channels: usize,
+                limits: &[usize]) -> Option<Vec<u64>> uses alloc {
+    train(false,&nodes,&roots,&labels,&lengths,fields,links,0,width,channels,&limits,false)
+}
+
+pub fn fit_graph_generalizing(graphs: &[u64], labels: &[u8], lengths: &[usize], nodes: usize,
+                 edges: usize, hops: usize, width: usize, channels: usize,
+                 limits: &[usize]) -> Option<Vec<u64>> uses alloc {
+    train(true,&graphs,&lengths[0..0],&labels,&lengths,nodes,edges,hops,width,channels,&limits,true)
+}
+
+pub fn fit_tree_generalizing(nodes: &[u64], fields: usize, links: usize, roots: &[usize], labels: &[u8],
+                lengths: &[usize], width: usize, channels: usize,
+                limits: &[usize]) -> Option<Vec<u64>> uses alloc {
+    train(false,&nodes,&roots,&labels,&lengths,fields,links,0,width,channels,&limits,true)
+}
+
+// The four-byte context buffer and guard suffix stay live for program::next
+// and program::rest. Pass the returned context width and start the suffix
+// at trials::boundary(&model,3). A failed reopen discards the old cursor.
+pub fn open(input: &[u64], model: &[u64], limit: Option<usize>, ctx: &mut [u8],
+            state: &mut [u64]) -> Option<usize> uses alloc {
+    if state.len() != program::STATE { return None; }
+    program::close(&mut state);
+    let end = trials::boundary(&model,3)?;
+    let width = sequence::encode(&input,&model[1..end],&mut ctx)?;
+    if !program::new(&model[end-decoder::WORDS..end],&ctx[0..width],&model[end..model.len()],
+                     sequence::limit(limit),&mut state) { return None; }
+    Some(width)
+}
+
+pub fn predict(input: &[u64], model: &[u64], limit: Option<usize>,
+               bulk: bool, reserve: usize) -> Option<Vec<u8>> uses alloc {
+    let end = trials::boundary(&model,3)?;
+    let mut ctx = [0u8;4];
+    let width = sequence::encode(&input,&model[1..end],&mut ctx)?;
+    program::generate(&model[end-decoder::WORDS..end],&ctx[0..width],&model[end..model.len()],
+                       sequence::limit(limit),bulk,reserve)
+}
+
+// Read the channel count only after the encoder and decoder validate.
+pub fn predict_rows(input: &[u64], model: &[u64], limit: Option<usize>) -> Option<Vec<Vec<u8>>> uses alloc {
+    let bytes = predict(&input,&model,limit,true,0)?;
+    let start = 1+(model[0] as usize);
+    emissions::rows(&bytes,model[start+1] as usize)
+}
+
+pub fn predict_forest(nodes: &[u64], roots: &[usize], model: &[u64], limits: &[usize],
+                      offsets: &mut [usize]) -> Option<Vec<u8>> uses alloc {
+    let end = trials::boundary(&model,3)?;
+    let start = end-decoder::WORDS;
+    if model[0] != sequence::TREE as u64 || offsets.len() != roots.len()+1
+        || roots.len() > nodes.len() || (limits.len() != 0 && limits.len() != roots.len())
+        || !encoder::tree_valid(&model[1..start]) { return None; }
+    let width = model[1+142] as usize;
+    let mut ctx: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut ctx,roots.len()*width) { return None; }
+    for i in 0usize..(roots.len()*width) { vec_push(&mut ctx,0u8); }
+    if !encoder::contexts(&nodes,&roots,&model[1..start],&mut ctx) { return None; }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..roots.len() {
+        let cap = if limits.len() == 0 { sequence::DEFAULT_LIMIT } else { limits[i] };
+        let part = program::generate(&model[start..end],&ctx[i*width..(i+1)*width],
+                                      &model[end..model.len()],cap,true,0)?;
+        offsets[i] = out.len();
+        if part.len() > usize::MAX/2-out.len() || !vec_try_reserve(&mut out,part.len()) { return None; }
+        vec_extend_from_slice(&mut out,&part);
+    }
+    offsets[roots.len()] = out.len();
+    Some(out)
+}

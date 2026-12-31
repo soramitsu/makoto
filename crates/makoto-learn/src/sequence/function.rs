@@ -8,8 +8,7 @@
 //! finite decision set within the training budget.
 //! On an unseen key the table continues to the next row or the safety limit.
 //! Neither representation guarantees accuracy
-//! on inputs outside the training data. Use [fit_graph_generalizing],
-//! [fit_tree_generalizing] or [Function::fit_generalizing] to exclude tables.
+//! on inputs outside the training data.
 //! Hold back entire inputs to test extrapolation independently.
 //!
 //! Each fit accepts up to 1,048,576 decisions including inferred terminal
@@ -18,16 +17,14 @@
 use super::{
     check_graphs, check_labels, check_trees, encoder, graph_encoder, hidden_fold, hidden_graph,
     predicate::{self, check_decisions},
-    stop::{rows, train::Search},
-    stream, tree_context, tree_encoder, Context, Decoder, Graph, Node, MAX_OUTPUTS, MAX_WIDTH,
+    stop::train::Search,
+    stream, tree_encoder, Context, Decoder, Graph, Node, MAX_OUTPUTS, MAX_WIDTH,
 };
 pub use super::{
     predicate::{Decision, Feature},
     stop::DEFAULT_LIMIT,
 };
 mod learn;
-#[cfg(test)]
-mod tests;
 
 pub const MAX_DEPTH: usize = 12;
 pub const MAX_NODES: usize = 63;
@@ -179,17 +176,6 @@ pub enum Function {
     Table(Vec<Key>),
 }
 impl Function {
-    /// Fit a program or exact finite table from individual decisions.
-    pub fn fit(data: &[Decision<'_>]) -> Result<Self, String> {
-        learn::fit::<false>(data)
-    }
-
-    /// Exclude the exact-state table fallback. A symbolic rule can still
-    /// overfit, including by isolating a single position or byte.
-    pub fn fit_generalizing(data: &[Decision<'_>]) -> Result<Self, String> {
-        learn::fit::<true>(data)
-    }
-
     /// Whether this program avoids terminal tables. This is a structural
     /// property, not an accuracy estimate or proof on unseen states.
     pub fn is_symbolic(&self) -> bool {
@@ -234,12 +220,6 @@ impl Function {
         width <= MAX_WIDTH
             && (1..=MAX_OUTPUTS).contains(&channels)
             && check(self, width, channels, 0, &mut budget)
-    }
-
-    /// Evaluate an individual decision, validating all references first.
-    pub fn evaluate(&self, row: &[u8], context: &[u8], index: usize) -> Option<bool> {
-        self.valid(context.len(), row.len())
-            .then(|| self.fires(row, context, index))
     }
 
     fn fires(&self, row: &[u8], x: &[u8], i: usize) -> bool {
@@ -423,17 +403,6 @@ impl GraphModel {
             .then(|| encoder::pool(net, g))
     }
 
-    /// Generate until the first stop or the safety limit.
-    pub fn stream(&self, g: &Graph, limit: Option<usize>) -> Option<Rows<'_>> {
-        let x = self.context(g)?;
-        Some(Rows::new(
-            &self.function,
-            &self.decoder,
-            &x[..self.network.node_weights.len()],
-            limit.unwrap_or(DEFAULT_LIMIT),
-        ))
-    }
-
     /// Return accepted rows as contiguous bytes.
     pub fn predict_flat(&self, g: &Graph, limit: Option<usize>) -> Option<Vec<u8>> {
         let x = self.context(g)?;
@@ -442,10 +411,6 @@ impl GraphModel {
             &x[..self.network.node_weights.len()],
             limit.unwrap_or(DEFAULT_LIMIT),
         )
-    }
-
-    pub fn predict(&self, g: &Graph, limit: Option<usize>) -> Option<Vec<Vec<u8>>> {
-        rows(self.predict_flat(g, limit)?, self.decoder.initial.len())
     }
 }
 
@@ -464,38 +429,6 @@ impl TreeModel {
         tree_encoder(&self.network)
             && self.decoder.valid_readouts(w)
             && self.function.valid(w, self.decoder.initial.len())
-    }
-
-    fn context(&self, nodes: &[Node]) -> Option<Context> {
-        if !self.valid() {
-            return None;
-        }
-        tree_context(&self.network, nodes)
-    }
-
-    /// Generate until the first stop or the safety limit.
-    pub fn stream(&self, nodes: &[Node], limit: Option<usize>) -> Option<Rows<'_>> {
-        let x = self.context(nodes)?;
-        Some(Rows::new(
-            &self.function,
-            &self.decoder,
-            &x[..self.network.payload.len()],
-            limit.unwrap_or(DEFAULT_LIMIT),
-        ))
-    }
-
-    /// Return accepted rows as contiguous bytes.
-    pub fn predict_flat(&self, nodes: &[Node], limit: Option<usize>) -> Option<Vec<u8>> {
-        let x = self.context(nodes)?;
-        self.function.generate(
-            &self.decoder,
-            &x[..self.network.payload.len()],
-            limit.unwrap_or(DEFAULT_LIMIT),
-        )
-    }
-
-    pub fn predict(&self, nodes: &[Node], limit: Option<usize>) -> Option<Vec<Vec<u8>>> {
-        rows(self.predict_flat(nodes, limit)?, self.decoder.initial.len())
     }
 
     /// Restart both the test and decoder for each consecutive tree.

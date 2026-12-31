@@ -1,0 +1,287 @@
+; EvSucc through EvCall are generated directly from terms.mkt by
+; evaluate.mkt. The successful head relation includes reading a NUM
+; node. The constant and operation arrays carry denotations. Equality
+; of two constant indices entails equality of their denotations.
+(def EvZero V VEmpty)
+(def EvOne V (VNext EvZero))
+(def EvTwo V (VNext EvOne))
+(def EvThree V (VNext EvTwo))
+(def EvFour V (VNext EvThree))
+(def EvFive V (VNext EvFour))
+(def EvSix V (VNext EvFive))
+(def EvSeven V (VNext EvSix))
+; Keep the numeral literal here so replay compares it directly with
+; the emitted cap without normalizing a nested chain of successors.
+(def EvCap V
+  (VNext (VNext (VNext (VNext (VNext (VNext (VNext (VNext
+    (VNext (VNext (VNext (VNext (VNext (VNext (VNext (VNext
+      (VNext (VNext (VNext (VNext (VNext (VNext (VNext (VNext
+        (VNext (VNext (VNext (VNext (VNext (VNext (VNext (VNext
+          (VNext (VNext (VNext (VNext (VNext (VNext (VNext (VNext
+            (VNext (VNext (VNext (VNext (VNext (VNext (VNext (VNext
+              (VNext (VNext (VNext (VNext (VNext (VNext (VNext (VNext
+                (VNext (VNext (VNext (VNext (VNext (VNext (VNext (VNext VEmpty
+                )))))))) )))))))) )))))))) )))))))) )))))))) )))))))) )))))))) )))))))))
+(def EvWord (-> V V Prop) (fn K V x V (And (mem x VNat) (ANLe x K))))
+(def EvNumeric (-> V V V Prop) (fn K V x V y V (And (VEq x y) (EvWord K y))))
+(thm EvNumericIn
+  (Pi K V x V y V (-> (VEq x y) (mem x VNat) (ANLe x K) (EvNumeric K x y)))
+  (fn K V x V y V e (VEq x y) hx (mem x VNat) le (ANLe x K)
+    (pair (VEq x y) (EvWord K y) e (e (EvWord K) (pair (mem x VNat) (ANLe x K) hx le)))))
+(thm EvNotGreater
+  (-> VTheory VInfinity (Pi x V y V
+    (-> (mem x VNat) (mem y VNat) (Not (mem y x)) (ANLe x y))))
+  (fn t VTheory inf VInfinity x V y V hx (mem x VNat) hy (mem y VNat) h (Not (mem y x))
+    (ANTrichotomy t inf x y hx hy (ANLe x y)
+      (fn le (ANLe x y) le) (fn gt (mem y x) (h gt (ANLe x y))))))
+(thm EvSuccSound
+  (-> VTheory VInfinity (Pi K V x V out V
+    (-> (mem K VNat) (mem x VNat) (EvSucc K x out) (EvNumeric K (VApp VSucc x) out))))
+  (fn t VTheory inf VInfinity K V x V out V hK (mem K VNat) hx (mem x VNat) h (EvSucc K x out)
+    (h (EvNumeric K (VApp VSucc x) out)
+      (fn lt (mem x K) e (VEq (VNext x) out)
+        (VSym (VApp VSucc x) (VNext x) (VNSuccBeta t x hx)
+          (fn a V (EvNumeric K a out))
+          (EvNumericIn K (VNext x) out e (VNNext t inf x hx) (ANSuccBound t inf x K hK lt)))))))
+(thm EvAddSound
+  (-> VTheory VInfinity (Pi K V m V n V out V
+    (-> (mem K VNat) (mem m VNat) (EvWord K n) (EvAdd K m n out) (EvNumeric K (ANAdd m n) out))))
+  (fn t VTheory inf VInfinity K V m V n V out V hK (mem K VNat) hm (mem m VNat)
+      word (EvWord K n) h (EvAdd K m n out)
+    (let G (EvNumeric K (ANAdd m n) out)
+      (word G (fn hn (mem n VNat) le (ANLe n K)
+        (h G (fn test (Not (mem (ANSub K n) m)) e (VEq (ANAdd m n) out)
+          (EvNumericIn K (ANAdd m n) out e (ANAddNat t inf m hm n hn)
+            (ANAddBound t inf K m n hK hm hn le
+              (EvNotGreater t inf m (ANSub K n) hm (ANSubNat t inf K hK n hn) test))))))))))
+
+; div is the word operation x -> K/x. The only hypothesis about
+; division is that on nonzero inputs its quotient is natural and
+; K is a product plus a natural remainder. Both orders of the factors
+; are stated explicitly. No quotient value is used when x=0.
+(def EvRemainder (-> V V ANFn Prop)
+  (fn K V q V f ANFn (Pi p Prop
+    (-> (Pi r V (-> (mem r VNat) (VEq (ANAdd (f q) r) K) p)) p))))
+(def EvDivision (-> V ANFn Prop)
+  (fn K V div ANFn (Pi m V (-> (mem m VNat) (Not (VEq m VEmpty))
+    (And (mem (div m) VNat)
+      (And (EvRemainder K (div m) (ANMul m)) (EvRemainder K (div m) (ANTimes m))))))))
+(def EvTest (-> ANFn V V Prop)
+  (fn div ANFn m V n V (Not (And (Not (VEq m VEmpty)) (mem (div m) n)))))
+(thm EvGuard
+  (-> VTheory VInfinity (Pi K V div ANFn m V n V f ANFn
+    (-> (EvDivision K div) (mem m VNat) (mem n VNat) (EvTest div m n)
+        (-> (EvRemainder K (div m) (ANMul m)) (EvRemainder K (div m) (ANTimes m))
+            (EvRemainder K (div m) f))
+        (ANMulGuard K m n f))))
+  (fn t VTheory inf VInfinity K V div ANFn m V n V f ANFn
+      hd (EvDivision K div) hm (mem m VNat) hn (mem n VNat) test (EvTest div m n)
+      pick (-> (EvRemainder K (div m) (ANMul m)) (EvRemainder K (div m) (ANTimes m))
+               (EvRemainder K (div m) f))
+    (let Q (Pi p Prop (-> (Pi q V r V (-> (mem q VNat) (mem r VNat)
+        (VEq (ANAdd (f q) r) K) (ANLe n q) p)) p))
+      (let G (ANMulGuard K m n f)
+        (ANTrichotomy t inf m VEmpty hm (VNBase t inf) G
+          (fn le (ANLe m VEmpty)
+            (le G (inl (VEq m VEmpty) Q) (fn lt (mem m VEmpty) (VVoid t m lt G))))
+          (fn lt (mem VEmpty m)
+            (let nz (fn e (VEq m VEmpty) (VVoid t VEmpty (e (mem VEmpty) lt)))
+              (let q (div m)
+                (hd m hm nz G
+                  (fn hq (mem q VNat)
+                      data (And (EvRemainder K q (ANMul m)) (EvRemainder K q (ANTimes m)))
+                    (inr (VEq m VEmpty) Q
+                      (fn p Prop k (Pi a V r V (-> (mem a VNat) (mem r VNat)
+                              (VEq (ANAdd (f a) r) K) (ANLe n a) p))
+                        (data (EvRemainder K q f) pick p
+                          (fn r V hr (mem r VNat) eq (VEq (ANAdd (f q) r) K)
+                            (k q r hq hr eq
+                              (EvNotGreater t inf n q hn hq
+                                (fn gt (mem q n)
+                                  (test (pair (Not (VEq m VEmpty)) (mem q n) nz gt)))))))))))))))))))
+(thm EvMulSound
+  (-> VTheory VInfinity (Pi K V div ANFn m V n V out V
+    (-> (mem K VNat) (EvDivision K div) (mem m VNat) (mem n VNat)
+      (EvMul div m n out) (EvNumeric K (ANMul m n) out))))
+  (fn t VTheory inf VInfinity K V div ANFn m V n V out V hK (mem K VNat) hd (EvDivision K div)
+      hm (mem m VNat) hn (mem n VNat) h (EvMul div m n out)
+    (h (EvNumeric K (ANMul m n) out)
+      (fn test (EvTest div m n) e (VEq (ANMul m n) out)
+        (EvNumericIn K (ANMul m n) out e (ANMulNat t inf m hm n hn)
+          (ANMulBound t inf K m n hK hm hn
+            (EvGuard t inf K div m n (ANMul m) hd hm hn test
+              (fn a (EvRemainder K (div m) (ANMul m)) b (EvRemainder K (div m) (ANTimes m)) a))))))))
+
+; The power-loop induction keeps the original arithmetic graph plus
+; naturalness of the accumulator. The guard uses the old accumulator.
+(def EvIterate (-> ANFn V V V Prop)
+  (fn div ANFn m V n V out V (Pi P VNRel
+    (-> (P VEmpty ANOne) (EvStep div m n P) (P n out)))))
+(thm EvPowerLoop
+  (-> VTheory VInfinity (Pi K V div ANFn m V n V out V
+    (-> (EvDivision K div) (mem m VNat) (EvPow div m n out)
+        (And (Not (mem EvCap n)) (ANLoop K m n out)))))
+  (fn t VTheory inf VInfinity K V div ANFn m V n V out V hd (EvDivision K div)
+      hm (mem m VNat) h (EvPow div m n out)
+    (let P (fn i V r V (And (mem r VNat) (ANLoop K m i r)))
+      (h (And (Not (mem EvCap n)) (ANLoop K m n out))
+        (fn cap (Not (mem EvCap n)) run (EvIterate div m n out)
+          (pair (Not (mem EvCap n)) (ANLoop K m n out) cap
+            (right (mem out VNat) (ANLoop K m n out)
+              (run P
+                (pair (mem ANOne VNat) (ANLoop K m VEmpty ANOne)
+                  (ANOneNat t inf) (ANLoopInit K m))
+                (fn i V r V ih (P i r) test (EvTest div m r)
+                  (ih (P (VNext i) (ANMul r m))
+                    (fn hr (mem r VNat) g (ANLoop K m i r)
+                      (pair (mem (ANMul r m) VNat) (ANLoop K m (VNext i) (ANMul r m))
+                        (ANMulNat t inf r hr m hm)
+                        (ANLoopAdvance K m i r g
+                          (EvGuard t inf K div m r (ANTimes m) hd hm hr test
+                            (fn a (EvRemainder K (div m) (ANMul m))
+                                b (EvRemainder K (div m) (ANTimes m)) b)))))))))))))))
+(thm EvPowerSound
+  (-> VTheory VInfinity (Pi K V div ANFn m V n V out V
+    (-> (mem K VNat) (ANLe ANOne K) (EvDivision K div) (mem m VNat)
+        (EvPow div m n out) (EvNumeric K (ANPow m n) out))))
+  (fn t VTheory inf VInfinity K V div ANFn m V n V out V hK (mem K VNat) one (ANLe ANOne K)
+      hd (EvDivision K div) hm (mem m VNat) h (EvPow div m n out)
+    (let G (EvNumeric K (ANPow m n) out)
+      (let B (ANLe out K) (let E (VEq (ANPow m n) out)
+        (ANLoopInvariant t inf K m hK hm one n out
+          (right (Not (mem EvCap n)) (ANLoop K m n out) (EvPowerLoop t inf K div m n out hd hm h))
+          G (fn hn (mem n VNat) data (And (mem out VNat) (And B E))
+            (data G (fn ho (mem out VNat) q (And B E)
+              (pair E (EvWord K out) (right B E q)
+                (pair (mem out VNat) B ho (left B E q))))))))))))
+(thm EvSubValue
+  (-> VTheory VInfinity (Pi m V n V out V
+    (-> (mem m VNat) (mem n VNat) (EvSub m n out) (VEq (ANSub m n) out))))
+  (fn t VTheory inf VInfinity m V n V out V hm (mem m VNat) hn (mem n VNat) h (EvSub m n out)
+    (let G (VEq (ANSub m n) out)
+      (h G (right (mem n m) G)
+        (fn z (And (Not (mem n m)) (VEq VEmpty out))
+          (z G (fn test (Not (mem n m)) e (VEq VEmpty out)
+            (VTrans (ANSub m n) VEmpty out
+              (ANSubSaturate t inf m n hm hn (EvNotGreater t inf m n hm hn test)) e))))))))
+(thm EvSubSound
+  (-> VTheory VInfinity (Pi K V m V n V out V
+    (-> (mem K VNat) (EvWord K m) (mem n VNat) (EvSub m n out) (EvNumeric K (ANSub m n) out))))
+  (fn t VTheory inf VInfinity K V m V n V out V hK (mem K VNat) word (EvWord K m)
+      hn (mem n VNat) h (EvSub m n out)
+    (word (EvNumeric K (ANSub m n) out)
+      (fn hm (mem m VNat) le (ANLe m K)
+        (let hr (ANSubNat t inf m hm n hn)
+          (EvNumericIn K (ANSub m n) out (EvSubValue t inf m n out hm hn h) hr
+            (ANSubBound t inf K m n (ANSub m n) hK hm hn hr le
+              (ANDifferenceTotal t inf m n hm hn))))))))
+(def EvBool (-> ANFn V Prop)
+  (fn ops ANFn out V (Or (VEq out (ops EvSeven)) (VEq out (ops EvSix)))))
+(def EvOutput (-> V ANFn V Prop)
+  (fn K V ops ANFn out V (Or (EvWord K out) (EvBool ops out))))
+(def EvResult (-> V ANFn V V Prop)
+  (fn K V ops ANFn v V out V (And (VEq v out) (EvOutput K ops out))))
+(thm EvSelected
+  (Pi P Prop ops ANFn out V v V K V
+    (-> (EvSelect P ops out) (ANBranch P v (ops EvSeven) (ops EvSix)) (EvResult K ops v out)))
+  (fn P Prop ops ANFn out V v V K V h (EvSelect P ops out)
+      cmp (ANBranch P v (ops EvSeven) (ops EvSix))
+    (let A (VEq out (ops EvSeven)) (let B (VEq out (ops EvSix))
+      (pair (VEq v out) (EvOutput K ops out)
+        (ANBranchUnique P v out (ops EvSeven) (ops EvSix) cmp h)
+        (inr (EvWord K out) (EvBool ops out)
+          (h (EvBool ops out)
+            (fn a (And P A) (inl A B (right P A a)))
+            (fn b (And (Not P) B) (inr A B (right (Not P) B b))))))))))
+(thm EvNumber
+  (Pi K V ops ANFn v V x V out V (-> (VEq v x) (EvNumeric K x out) (EvResult K ops v out)))
+  (fn K V ops ANFn v V x V out V e (VEq v x) num (EvNumeric K x out)
+    (num (EvResult K ops v out) (fn eq (VEq x out) h (EvWord K out)
+      (pair (VEq v out) (EvOutput K ops out) (VTrans v x out e eq)
+        (inl (EvWord K out) (EvBool ops out) h))))))
+
+; These are obligations on the fast flags set by qualify. They are
+; open equations about the operators, not claims about returned values.
+; The previous-slot requirements are the dependency tests for mul/pow.
+(type EvFlags (-> V Prop))
+(def EvAddOK (-> ANFn EvFlags Prop)
+  (fn ops ANFn fast EvFlags (-> (fast EvZero) (ANQualAdd (ops EvZero)))))
+(def EvMulOK (-> ANFn EvFlags Prop)
+  (fn ops ANFn fast EvFlags (-> (fast EvOne)
+    (And (fast EvZero) (ANQualMul (ops EvOne) (ops EvZero))))))
+(def EvPowOK (-> ANFn EvFlags Prop)
+  (fn ops ANFn fast EvFlags (-> (fast EvTwo)
+    (And (fast EvOne) (ANQualPow (ops EvTwo) (ops EvOne))))))
+(def EvLeOK (-> ANFn EvFlags Prop)
+  (fn ops ANFn fast EvFlags (-> (fast EvThree) (ANQualLe (ops EvThree) (ops EvSeven) (ops EvSix)))))
+(def EvEqOK (-> ANFn EvFlags Prop)
+  (fn ops ANFn fast EvFlags (-> (fast EvFour) (ANQualEq (ops EvFour) (ops EvSeven) (ops EvSix)))))
+(def EvSubOK (-> ANFn EvFlags V Prop)
+  (fn ops ANFn fast EvFlags pred V (-> (fast EvFive)
+    (And (ANQualPred pred) (ANQualSub (ops EvFive) pred)))))
+(def EvQualified (-> ANFn EvFlags V Prop)
+  (fn ops ANFn fast EvFlags pred V
+    (Pi G Prop (-> (-> (EvAddOK ops fast) (EvMulOK ops fast) (EvPowOK ops fast)
+      (EvLeOK ops fast) (EvEqOK ops fast) (EvSubOK ops fast pred) G) G))))
+(def EvCorrect (-> V ANFn V V V V Prop)
+  (fn K V ops ANFn op V m V n V out V (EvResult K ops (VApply2 op m n) out)))
+(thm EvDispatch
+  (-> VTheory VInfinity (Pi K V div ANFn ops ANFn fast EvFlags pred V op V m V n V out V
+    (-> (mem K VNat) (ANLe ANOne K) (EvDivision K div) (EvQualified ops fast pred)
+        (EvWord K m) (EvWord K n) (EvCases K div ops fast op m n out)
+        (EvCorrect K ops op m n out))))
+  (fn t VTheory inf VInfinity K V div ANFn ops ANFn fast EvFlags pred V op V m V n V out V
+      hK (mem K VNat) one (ANLe ANOne K) hd (EvDivision K div) qual (EvQualified ops fast pred)
+      wm (EvWord K m) wn (EvWord K n) run (EvCases K div ops fast op m n out)
+    (let hm (left (mem m VNat) (ANLe m K) wm) (let hn (left (mem n VNat) (ANLe n K) wn)
+    (let C (fn f V (EvCorrect K ops f m n out))
+    (let A (ops EvZero) (let M (ops EvOne) (let P (ops EvTwo) (let S (ops EvFive)
+    (let yes (ops EvSeven) (let no (ops EvSix)
+      (qual (C op) (fn add (EvAddOK ops fast) mul (EvMulOK ops fast) pow (EvPowOK ops fast)
+          le (EvLeOK ops fast) eq (EvEqOK ops fast) sub (EvSubOK ops fast pred)
+        (run (C op)
+          (fn e (VEq op A) ok (fast EvZero) h (EvAdd K m n out)
+            (VSym op A e C
+              (EvNumber K ops (VApply2 A m n) (ANAdd m n) out
+                (ANEvalAdd t inf A (add ok) m n hm hn) (EvAddSound t inf K m n out hK hm wn h))))
+          (fn e (VEq op M) ok (fast EvOne) h (EvMul div m n out)
+            (VSym op M e C (mul ok (C M) (fn prev (fast EvZero) q (ANQualMul M A)
+              (EvNumber K ops (VApply2 M m n) (ANMul m n) out
+                (ANEvalMul t inf M A (add prev) q m n hm hn)
+                (EvMulSound t inf K div m n out hK hd hm hn h))))))
+          (fn e (VEq op P) ok (fast EvTwo) h (EvPow div m n out)
+            (VSym op P e C (pow ok (C P) (fn u (fast EvOne) qp (ANQualPow P M)
+              (mul u (C P) (fn prev (fast EvZero) qm (ANQualMul M A)
+                (EvNumber K ops (VApply2 P m n) (ANPow m n) out
+                  (ANEvalPow t inf P M A (add prev) qm qp m n hm hn)
+                  (EvPowerSound t inf K div m n out hK one hd hm h))))))))
+          (fn e (VEq op (ops EvThree)) ok (fast EvThree) h (EvSelect (ANLe m n) ops out)
+            (VSym op (ops EvThree) e C
+              (EvSelected (ANLe m n) ops out (VApply2 (ops EvThree) m n) K h
+                (ANEvalLe t inf (ops EvThree) yes no (le ok) m n hm hn))))
+          (fn e (VEq op (ops EvFour)) ok (fast EvFour) h (EvSelect (VEq m n) ops out)
+            (VSym op (ops EvFour) e C
+              (EvSelected (VEq m n) ops out (VApply2 (ops EvFour) m n) K h
+                (ANEvalEq t inf (ops EvFour) yes no (eq ok) m n hm hn))))
+          (fn e (VEq op S) ok (fast EvFive) h (EvSub m n out)
+            (VSym op S e C (sub ok (C S) (fn p (ANQualPred pred) s (ANQualSub S pred)
+              (EvNumber K ops (VApply2 S m n) (ANSub m n) out
+                (ANEvalSub t inf S pred p s m n hm hn)
+                (EvSubSound t inf K m n out hK wm hn h))))))))))))))))))))
+(def EvHeads (-> V VNRel Prop)
+  (fn K V head VNRel (Pi x V n V (-> (head x n) (EvNumeric K x n)))))
+(thm EvCallSound
+  (-> VTheory VInfinity (Pi K V div ANFn ops ANFn fast EvFlags pred V head VNRel op V x V y V out V
+    (-> (mem K VNat) (ANLe ANOne K) (EvDivision K div) (EvQualified ops fast pred)
+        (EvHeads K head) (EvCall K div ops fast head op x y out)
+        (And (VEq (VApply2 op x y) out) (EvOutput K ops out)))))
+  (fn t VTheory inf VInfinity K V div ANFn ops ANFn fast EvFlags pred V head VNRel op V x V y V out V
+      hK (mem K VNat) one (ANLe ANOne K) hd (EvDivision K div) qual (EvQualified ops fast pred)
+      hh (EvHeads K head) run (EvCall K div ops fast head op x y out)
+    (let G (EvCorrect K ops op x y out)
+      (run G (fn a V b V ha (head x a) hb (head y b) path (EvCases K div ops fast op a b out)
+        (hh x a ha G (fn ex (VEq x a) wa (EvWord K a)
+          (hh y b hb G (fn ey (VEq y b) wb (EvWord K b)
+            (VSym x a ex (fn i V (EvCorrect K ops op i y out))
+              (VSym y b ey (fn i V (EvCorrect K ops op a i out))
+                (EvDispatch t inf K div ops fast pred op a b out hK one hd qual wa wb path))))))))))))

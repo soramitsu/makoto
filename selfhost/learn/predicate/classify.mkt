@@ -1,0 +1,102 @@
+// Fit the stopping decision on free-running predictions. A learned
+// predicate sees only the position byte. A supplied function receives
+// the full index and can reject a trial before it reaches the end.
+use fit::Best;
+
+fn overwrite(out: &mut [u8], data: &[u8]) {
+    for i in 0usize..data.len() { out[i] = data[i]; }
+}
+
+// The caller retains the matching network when the error improves.
+// Save predicted bytes only for a supplied function, without invoking
+// that function again after selection.
+fn score(ctx: &[u8], labels: &[u8], lengths: &[usize], limits: &[usize], samples: usize,
+         id: usize, model: &[u64], best: &mut Best, tree: &mut [u64], answers: &mut Vec<u8>,
+         trace: &mut [u64]) -> Option<bool> uses alloc {
+    let width = model[0] as usize;
+    let channels = model[1] as usize;
+    let mut data: Vec<u8> = vec_new();
+    let bytes = if id == 0 { samples*(channels+width+2) } else { labels.len() };
+    if !vec_try_reserve(&mut data,bytes) { return None; }
+    let mut state = [0u64;86];
+    let mut row = [0u8;8];
+    let mut at = 0usize;
+    let mut loss = 0u128;
+    for i in 0usize..lengths.len() {
+        let cap = if limits.len() == 0 { sequence::DEFAULT_LIMIT } else { limits[i] };
+        let mut n = lengths[i];
+        if n < cap { n += 1; }
+        let start = i*width;
+        if !rows::new(&model,&ctx[start..start+width],n,&mut state) { return None; }
+        for j in 0usize..n {
+            if !rows::next(&mut state,&mut row) { return None; }
+            let omitted = j == lengths[i];
+            if !omitted {
+                loss = fit::compare(&row[0..channels],&labels[at..at+channels],loss);
+                if loss >= best.loss { return Some(false); }
+                at += channels;
+            }
+            if id == 0 {
+                vec_extend_from_slice(&mut data,&row[0..channels]);
+                vec_extend_from_slice(&mut data,&ctx[start..start+width]);
+                vec_push(&mut data,(j%256) as u8);
+                vec_push(&mut data,if omitted { 1u8 } else { 0u8 });
+            } else {
+                let answer = feedback::observe(id,&row[0..channels],&ctx[start..start+width],j,&mut trace);
+                if answer != Some(omitted) { return Some(false); }
+                if !omitted { vec_extend_from_slice(&mut data,&row[0..channels]); }
+            }
+        }
+    }
+    if loss >= best.loss { return Some(false); }
+    if id == 0 {
+        let mut fitted: Vec<u64> = vec_new();
+        let found = split::fit(&data,width,channels,&mut fitted)?;
+        if !found { return Some(false); }
+        if fitted.len()+1 > tree.len() || !decision::valid(&fitted,width,channels) { return None; }
+        tree[0] = fitted.len() as u64;
+        for i in 0usize..fitted.len() { tree[1+i] = fitted[i]; }
+    } else {
+        // A false leaf leaves all decisions to the caller for replay.
+        tree[0] = 4;
+        for i in 1usize..5 { tree[i] = 0; }
+        if answers.len() == 0 {
+            if !vec_try_reserve(&mut answers,data.len()) { return None; }
+            vec_extend_from_slice(&mut answers,&data);
+        } else {
+            overwrite(&mut answers,&data);
+        }
+    }
+    best.loss = loss;
+    for i in 0usize..decoder::WORDS { best.model[i] = model[i]; }
+    Some(true)
+}
+
+// Keep proposal order identical to the comparison guard. In particular,
+// an initial context projection can separate empty examples even when
+// all observed first rows agree on a constant.
+pub fn consider(ctx: &[u8], labels: &[u8], lengths: &[usize], width: usize, channels: usize,
+                limits: &[usize], samples: usize, id: usize, seen: &mut Vec<u8>, best: &mut Best,
+                tree: &mut [u64], answers: &mut Vec<u8>, trace: &mut [u64]) -> Option<bool> uses alloc {
+    if fit::known(&ctx,&seen) { return Some(false); }
+    let mut first = [255u64;240];
+    first[0] = width as u64;
+    first[1] = channels as u64;
+    if !fit::train_rows(&ctx,&labels,&lengths,&mut first,true,false)
+        || !fit::train_rows(&ctx,&labels,&lengths,&mut first,false,true) { return None; }
+    let before = best.loss;
+    let mut model = [255u64;240];
+    for mode in 0usize..2 {
+        let distinct = terminal::transition(&ctx,&labels,&lengths,&first,mode == 1,&mut model)?;
+        if !distinct { continue; }
+        for offset in 0usize..(width+1) {
+            if offset != 0 && !terminal::project(&ctx,&labels,&lengths,&first,offset,&mut model) { continue; }
+            let better = score(&ctx,&labels,&lengths,&limits,samples,id,&model,&mut best,&mut tree,
+                               &mut answers,&mut trace)?;
+            if better && best.loss == 0 { return Some(true); }
+        }
+    }
+    if !vec_try_reserve(&mut seen,ctx.len()) { return None; }
+    vec_extend_from_slice(&mut seen,&ctx);
+    Some(best.loss < before)
+}

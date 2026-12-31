@@ -1,0 +1,262 @@
+// Emit only from a frozen memory. The optional word-level representation
+// must first agree over every stored region. Otherwise use the cuts and
+// original responses directly.
+use model::Model;
+use model::Block;
+use std::bytes::append;
+use std::bytes::append_decimal;
+
+fn literal(out: &mut Vec<u8>, width: usize, value: i128) -> bool uses alloc {
+    if value < 0 || value > model::limit(width) as i128 { return false; }
+    append_decimal(&mut out, value as u64) && append(&mut out, b"u")
+        && append_decimal(&mut out, width as u64)
+}
+
+fn address(m: &Model, names: &[u8], offsets: &[usize], bounds: &[u64], size: usize,
+           out: &mut Vec<u8>) -> bool uses alloc {
+    let mut length = 1usize;
+    let mut varying = 0usize;
+    for i in 0usize..m.axes.len() {
+        let span = bounds[2*i+1]-bounds[2*i];
+        if span >= (size/length) as u64 { return false; }
+        length *= (span as usize)+1;
+        if span != 0 { varying += 1; }
+    }
+    if length != size { return false; }
+    if varying == 0 { return append(&mut out, b"0"); }
+    // Emit the left-associated row-major index without copying its prefix.
+    for i in 1usize..varying { if !append(&mut out, b"(") { return false; } }
+    let mut first = true;
+    for i in 0usize..m.axes.len() {
+        let lo = bounds[2*i];
+        let hi = bounds[2*i+1];
+        if lo == hi { continue; }
+        if !first {
+            if !append(&mut out, b") * ") || !append_decimal(&mut out, hi-lo+1)
+                || !append(&mut out, b" + (") { return false; }
+        }
+        let axis = m.axes[i];
+        let from = offsets[axis.column];
+        let end = offsets[axis.column+1];
+        if end-from > pack::SOURCE { return false; }
+        if axis.width == 1 {
+            if !append(&mut out, b"if ") || !append(&mut out, &names[from..end])
+                || !append(&mut out, b" { 1usize } else { 0usize }") { return false; }
+        } else if lo == 0 {
+            if !append(&mut out, &names[from..end]) || !append(&mut out, b" as usize") { return false; }
+        } else {
+            if !append(&mut out, b"(") || !append(&mut out, &names[from..end])
+                || !append(&mut out, b" - ") || !append_decimal(&mut out, lo)
+                || !append(&mut out, b") as usize") { return false; }
+        }
+        if !first && !append(&mut out, b")") { return false; }
+        if out.len() > pack::SOURCE { return false; }
+        first = false;
+    }
+    true
+}
+
+fn table(m: &Model, b: Block, base: i128, local: &[u8], out: &mut Vec<u8>) -> Option<()> uses alloc {
+    if b.start > m.entries.len() || b.length > m.entries.len()-b.start { return None; }
+    if local.len() != 0 && (!append(&mut out, b"let ") || !append(&mut out, &local)
+            || !append(&mut out, b" = ")) { return None; }
+    if !append(&mut out, b"[") { return None; }
+    for i in 0usize..b.length {
+        if out.len() > pack::SOURCE { return None; }
+        if i != 0 && !append(&mut out, b", ") { return None; }
+        let y = model::plus(base, m.entries[b.start+i].value)?;
+        if !literal(&mut out, m.output, y) { return None; }
+    }
+    if !append(&mut out, b"]") { return None; }
+    if local.len() != 0 && (!append(&mut out, b"; ") || !append(&mut out, &local)) { return None; }
+    if !append(&mut out, b"[") { return None; }
+    Some(())
+}
+
+fn region(m: &Model, names: &[u8], offsets: &[usize], local: &[u8], bounds: &mut [u64], node: usize,
+          base: i128, out: &mut Vec<u8>, left: &mut usize, depth: usize) -> Option<()> uses alloc
+    decreases depth
+{
+    let begin = out.len();
+    if depth == 0 || node >= m.blocks.len() || begin > pack::SOURCE { return None; }
+    let b = m.blocks[node];
+    if b.kind == model::FLAT {
+        if !literal(&mut out, m.output, base) { return None; }
+    } else if b.kind == model::TABLE {
+        table(&m, b, base, &local, &mut out)?;
+        if !address(&m, &names, &offsets, &bounds, b.length, &mut out)
+            || !append(&mut out, b"]") { return None; }
+    } else if b.kind == model::SPLIT {
+        if b.axis >= m.axes.len() || b.low >= node || b.high >= node { return None; }
+        let i = 2*b.axis;
+        let lo = bounds[i];
+        let hi = bounds[i+1];
+        if b.cut == 0 || b.cut > hi-lo { return None; }
+        let pivot = lo+b.cut;
+        let upper = model::plus(base, b.delta)?;
+        let axis = m.axes[b.axis];
+        let from = offsets[axis.column];
+        let end = offsets[axis.column+1];
+        if end-from > pack::SOURCE || !append(&mut out, b"if ")
+            || !append(&mut out, &names[from..end]) { return None; }
+        // A true Boolean selects the upper region. For a numeric test the
+        // first arm is the region below the pivot.
+        let flag = axis.width == 1;
+        if !flag && (!append(&mut out, b" < ") || !append_decimal(&mut out, pivot)) { return None; }
+        if !append(&mut out, b" { ") { return None; }
+        for arm in 0usize..2 {
+            if arm == 1 && !append(&mut out, b" } else { ") { return None; }
+            if (arm == 0) == flag {
+                bounds[i] = pivot;
+                region(&m, &names, &offsets, &local, &mut bounds, b.high, upper, &mut out, &mut left, depth-1)?;
+                bounds[i] = lo;
+            } else {
+                bounds[i+1] = pivot-1;
+                region(&m, &names, &offsets, &local, &mut bounds, b.low, base, &mut out, &mut left, depth-1)?;
+                bounds[i+1] = hi;
+            }
+        }
+        if !append(&mut out, b" }") { return None; }
+    } else { return None; }
+    // Charge the complete expression at each node, including its children.
+    let size = out.len()-begin;
+    if size > left { return None; }
+    left -= size;
+    Some(())
+}
+
+fn source(m: &Model, names: &[u8], offsets: &[usize], local: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !pack::layout(&m, &names, &offsets) { return None; }
+    let proposed = pack::expression(&m, &names, &offsets);
+    match proposed {
+        Some(text) => { return std::bytes::copy(&text); },
+        None => {},
+    }
+    let mut out: Vec<u8> = vec_new();
+    let mut bounds: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut bounds, 2*m.axes.len()) { return None; }
+    for i in 0usize..m.axes.len() {
+        vec_push(&mut bounds, 0u64);
+        vec_push(&mut bounds, model::limit(m.axes[i].width));
+    }
+    let mut left = pack::SOURCE;
+    region(&m, &names, &offsets, &local, &mut bounds, m.root, m.base, &mut out, &mut left, 257)?;
+    Some(out)
+}
+
+pub fn expression(m: &Model, names: &[u8], offsets: &[usize]) -> Option<Vec<u8>> uses alloc {
+    source(&m, &names, &offsets, b"")
+}
+
+// The bootstrap compiler indexes arrays through a binding. Use a fresh
+// name in the leaf's scope so a field path cannot refer to the table.
+pub fn body(m: &Model, names: &[u8], offsets: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let mut local = std::bytes::copy(b"memory_page")?;
+    let mut start = 0usize;
+    while start < names.len() {
+        let at = std::bytes::find(&names, &local, start);
+        if at == names.len() { break; }
+        start = at + local.len();
+        while start < names.len() && names[start] == 95 { start += 1; }
+        while local.len() <= start-at {
+            if local.len() >= pack::SOURCE || !append(&mut local, b"_") { return None; }
+        }
+    }
+    source(&m, &names, &offsets, &local)
+}
+
+fn threshold(width: usize, cut: u64, delta: i128, depth: usize) -> Model uses alloc {
+    let mut axes: Vec<model::Axis> = vec_new();
+    let mut blocks: Vec<Block> = vec_new();
+    let entries: Vec<model::Offset> = vec_new();
+    assert vec_try_reserve(&mut axes, 1) && vec_try_reserve(&mut blocks, depth+1);
+    vec_push(&mut axes, model::Axis { column: 0, width: width });
+    vec_push(&mut blocks, model::flat());
+    for i in 0usize..depth {
+        let mut b = model::flat();
+        b.kind = model::SPLIT;
+        b.low = i;
+        b.high = i;
+        b.cut = cut << (i as u32);
+        b.delta = delta;
+        vec_push(&mut blocks, b);
+    }
+    let m = Model { axes: axes, blocks: blocks, entries: entries, output: 8,
+                root: depth, base: 255, queries: 0, reused: 0 };
+    m
+}
+
+#[test]
+fn guards_and_unaligned_cuts_select_the_right_arms() uses alloc {
+    let offsets = [0usize, 1];
+    let flag = threshold(1, 1, -255, 1);
+    let guard = expression(&flag, b"c", &offsets);
+    match guard {
+        Some(text) => { assert std::bytes::equal(&text, b"if c { 0u8 } else { u8::MAX }"); },
+        None => { assert false; },
+    }
+    let word = threshold(8, 91, -255, 1);
+    let branch = expression(&word, b"x", &offsets);
+    match branch {
+        Some(text) => { assert std::bytes::equal(&text, b"if x < 91 { 255u8 } else { 0u8 }"); },
+        None => { assert false; },
+    }
+}
+
+#[test]
+fn malformed_layout_arithmetic_and_excess_source_are_refused() uses alloc {
+    let offsets = [0usize, 1];
+    for i in 0usize..4 {
+        let width = if i == 0 { 4usize } else { 16usize };
+        let cut = if i == 1 { 0u64 } else { 1u64 };
+        let delta = if i == 2 { i128::MAX } else { 0i128 };
+        let depth = if i == 3 { 16usize } else { 1usize };
+        let bad = threshold(width, cut, delta, depth);
+        let text = expression(&bad, b"x", &offsets);
+        match text { Some(_) => { assert false; }, None => {}, }
+    }
+    let flag = threshold(1, 1, -255, 1);
+    let short = [0usize, 2];
+    let missing = expression(&flag, b"x", &short);
+    match missing { Some(_) => { assert false; }, None => {}, }
+}
+
+#[test]
+fn table_uses_original_columns_and_local_row_major_coordinates() uses alloc {
+    let offsets = [0usize, 1, 5];
+    for length in 3usize..5 {
+        let mut axes: Vec<model::Axis> = vec_new();
+        let mut blocks: Vec<Block> = vec_new();
+        let mut entries: Vec<model::Offset> = vec_new();
+        assert vec_try_reserve(&mut axes, 2) && vec_try_reserve(&mut blocks, 3)
+            && vec_try_reserve(&mut entries, 4);
+        vec_push(&mut axes, model::Axis { column: 1, width: 1 });
+        vec_push(&mut axes, model::Axis { column: 0, width: 8 });
+        vec_push(&mut blocks, model::flat());
+        let mut leaf = model::flat();
+        leaf.kind = model::TABLE;
+        leaf.length = length;
+        vec_push(&mut blocks, leaf);
+        let mut split = model::flat();
+        split.kind = model::SPLIT;
+        split.axis = 1;
+        split.high = 1;
+        split.cut = 254;
+        split.delta = 1;
+        vec_push(&mut blocks, split);
+        vec_push(&mut entries, model::Offset { value: 0 });
+        vec_push(&mut entries, model::Offset { value: -1 });
+        vec_push(&mut entries, model::Offset { value: 1 });
+        vec_push(&mut entries, model::Offset { value: 2 });
+        let m = Model { axes: axes, blocks: blocks, entries: entries, output: 8,
+            root: 2, base: 5, queries: 0, reused: 0 };
+        let text = expression(&m, b"xflag", &offsets);
+        match text {
+            Some(v) => {
+                assert length == 4;
+                assert std::bytes::equal(&v, b"if x < 254 { 5u8 } else { [6u8, 5u8, 7u8, 8u8][(if flag { 1usize } else { 0usize }) * 2 + ((x - 254) as usize)] }");
+            },
+            None => { assert length == 3; },
+        }
+    }
+}

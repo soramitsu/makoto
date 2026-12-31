@@ -1,0 +1,954 @@
+// The rules that types, traits, instances and signatures share. They need
+// each other, so they are one module (see fr_state for the layers).
+//
+// Every rule reports its errors and returns None or false when it failed.
+// While `waiting(&e)` holds, all of them fail at once and report nothing.
+use diag::Span;
+use fr_state::Ctx;
+use fr_state::Env;
+use fr_state::cell;
+use fr_state::def;
+use fr_state::def_index;
+use fr_state::def_kind;
+use fr_state::enter;
+use fr_state::err;
+use fr_state::fail;
+use fr_state::find;
+use fr_state::h;
+use fr_state::h_core;
+use fr_state::is;
+use fr_state::item;
+use fr_state::len;
+use fr_state::list;
+use fr_state::part;
+use fr_state::part2;
+use fr_state::say;
+use fr_state::say_def;
+use fr_state::say_num;
+use fr_state::say_text;
+use fr_state::say_ty;
+use fr_state::set;
+use fr_state::tag;
+use fr_state::text;
+use fr_state::ty0;
+use fr_state::ty1;
+use fr_state::user_type;
+use fr_state::waiting;
+
+// Where a type occurs, for the formation rules of kotowari/01, 3.
+pub const POS_EXEC: usize = 0; // a local, value parameter, result or constant
+pub const POS_FIELD: usize = 1; // a struct field or a payload
+pub const POS_SPEC: usize = 2; // ghosts, spec functions, lemmas, binders
+
+fn node(e: &Env, n: usize, field: usize) -> usize { syn_ast::get(&e.tree, n, field) }
+fn count(e: &Env, l: usize) -> usize { syn_ast::len(&e.tree, l) }
+fn child(e: &Env, l: usize, i: usize) -> usize { syn_ast::item(&e.tree, l, i) }
+fn kind(e: &Env, n: usize) -> usize { syn_ast::kind(&e.tree, n) }
+fn span(e: &Env, n: usize) -> Span { syn_ast::span(&e.tree, n) }
+fn name(e: &Env, ident: usize) -> usize { syn_ast::name(&e.tree, ident) }
+// The name of an item or a trait member.
+fn item_name(e: &Env, n: usize) -> usize { name(&e, node(&e, n, syn_ast::ITEM_NAME)) }
+fn name_place(e: &Env, n: usize) -> Span { span(&e, node(&e, n, syn_ast::ITEM_NAME)) }
+// The text id of a path of one word, or 0.
+fn word_of(e: &Env, path: usize) -> usize {
+    if node(&e, path, syn_ast::PATH_PREFIX) != 0 { 0 } else { name(&e, node(&e, path, syn_ast::PATH_NAME)) }
+}
+// Whether a list with rows of `step` cells has a value in its first column.
+fn listed(items: &[usize], step: usize, value: usize) -> bool {
+    let mut i = 0usize;
+    while i < items.len() {
+        if items[i] == value { return true; }
+        i += step;
+    }
+    false
+}
+
+// ---- Integer types and literals --------------------------------------------
+
+// The INTTY_ number of an integer type code I8..I128 of the tree.
+pub fn int_width(code: usize) -> u64 {
+    let widths = b"\x00\x05\x06\x07\x08\x00\x01\x02\x03\x04\x09\x0a";
+    assert code >= syn_ast::I8 && code <= syn_ast::I128;
+    widths[code] as u64
+}
+// The type of a literal suffix.
+pub fn suffix_ty(e: &mut Env, code: usize) -> u64 uses alloc {
+    if code == syn_ast::BIG_INT { return ty0(&mut e, core_ids::TY_BIGINT); }
+    if code == syn_ast::BIG_UINT { return ty0(&mut e, core_ids::TY_BIGUINT); }
+    ty1(&mut e, core_ids::TY_INT, int_width(code))
+}
+pub fn int_ty(e: &mut Env, width: u64) -> u64 uses alloc { ty1(&mut e, core_ids::TY_INT, width) }
+
+// `value` is the text id of the canonical decimal.
+#[derive(Copy)]
+pub struct Literal { pub ty: u64, pub value: usize }
+
+// An INT node in code, constants and specifications (`logical`). A suffix
+// wins over `hint`, the type that the context wants, or 0.
+pub fn integer_literal(e: &mut Env, lit: usize, negative: bool, hint: u64, place: Span, logical: bool) -> Option<Literal> uses alloc {
+    if waiting(&e) { return None; }
+    let digits = node(&e, lit, syn_ast::INT_VALUE);
+    let minus = negative && !is(&e, digits, b"0");
+    let mut value = digits;
+    if minus {
+        let mut words: Vec<u8> = vec_new();
+        fr_state::put(&mut words, b"-");
+        fr_state::put_text(&mut words, &e.tree, digits);
+        value = text(&mut e, &words);
+    }
+    let suffix = node(&e, lit, syn_ast::INT_SUFFIX);
+    let mut ty = 0u64;
+    if suffix != 0 { ty = suffix_ty(&mut e, suffix); }
+    if ty == 0 && hint != 0 {
+        let bare = strip(&mut e, hint);
+        let t = tag(&e, bare);
+        if t == core_ids::TY_INT || fr_state::is_big(&e, bare) || (t == core_ids::TY_MATHNAT && logical && !minus) { ty = bare; }
+    }
+    if ty == 0 { ty = if logical { ty0(&mut e, core_ids::TY_MATHINT) } else { int_ty(&mut e, core_ids::INTTY_I32) }; }
+    let t = tag(&e, ty);
+    let mut fits = true;
+    if t == core_ids::TY_INT { fits = in_width(&e.tree, part(&e, ty), value); }
+    if t == core_ids::TY_BIGUINT { fits = !minus; }
+    if !fits {
+        say(&mut e, b"literal `");
+        if negative { say(&mut e, b"-"); }
+        fr_state::say_source(&mut e, syn_ast::span(&e.tree, lit));
+        say(&mut e, b"` is out of the range of `");
+        say_ty(&mut e, ty);
+        say(&mut e, b"`");
+        fail(&mut e, fr_codes::LITERAL_RANGE, place);
+        return None;
+    }
+    Some(Literal { ty: ty, value: value })
+}
+fn in_width(tree: &syn_ast::Ast, width: u64, value: usize) -> bool { core_types::int_contains(width, &tree.texts[value]) }
+
+// ---- Resolution of types ---------------------------------------------------
+
+fn wrap(e: &mut Env, cx: Ctx, t: usize, outer: u64) -> Option<u64> uses alloc {
+    let inner = resolve_type(&mut e, cx, node(&e, t, syn_ast::TY_ELEMENT))?;
+    Some(ty1(&mut e, outer, inner))
+}
+
+// The Core type of a type node. Reference types belong to parameters only.
+pub fn resolve_type(e: &mut Env, cx: Ctx, t: usize) -> Option<u64> uses alloc {
+    if waiting(&e) { return None; }
+    let k = kind(&e, t);
+    let place = span(&e, t);
+    if k == syn_ast::PATH { return resolve_path(&mut e, cx, t); }
+    if k == syn_ast::TY_BOOL { return Some(ty0(&mut e, core_ids::TY_BOOL)); }
+    if k == syn_ast::TY_INT { let width = int_width(node(&e, t, syn_ast::TY_INT_TYPE)); return Some(int_ty(&mut e, width)); }
+    if k == syn_ast::TY_UNIT { return Some(ty0(&mut e, core_ids::TY_UNIT)); }
+    if k == syn_ast::TY_MATH_INT { return Some(ty0(&mut e, core_ids::TY_MATHINT)); }
+    if k == syn_ast::TY_NAT { return Some(ty0(&mut e, core_ids::TY_MATHNAT)); }
+    if k == syn_ast::TY_SEQ { return wrap(&mut e, cx, t, core_ids::TY_SEQ); }
+    if k == syn_ast::TY_OPTION { return wrap(&mut e, cx, t, core_ids::TY_OPTION); }
+    if k == syn_ast::TY_ARRAY {
+        let element = resolve_type(&mut e, cx, node(&e, t, syn_ast::TY_ELEMENT))?;
+        let length = eval_array_len(&mut e, cx, node(&e, t, syn_ast::TY_ARRAY_LEN))?;
+        return Some(fr_state::ty_array(&mut e, element, length));
+    }
+    if k == syn_ast::TY_REF || k == syn_ast::TY_SLICE {
+        err(&mut e, fr_codes::BAD_TYPE_POSITION, place, b"a reference type may only be the type of an executable function parameter");
+        return None;
+    }
+    if k == syn_ast::TY_TUPLE && e.v02 {
+        let elements = node(&e, t, syn_ast::TY_TUPLE_ELEMENTS);
+        let mut out: Vec<usize> = vec_new();
+        let mut i = 0usize;
+        while i < count(&e, elements) {
+            let x = resolve_type(&mut e, cx, child(&e, elements, i))?;
+            cell(&mut out, x as usize);
+            i += 1;
+        }
+        let types = list(&mut e, &out);
+        return Some(fr_state::tuple_ty(&mut e, types));
+    }
+    if k == syn_ast::TY_INSTANCE && e.v02 { return resolve_instance(&mut e, cx, t); }
+    if k == syn_ast::TY_SELF && e.v02 {
+        let own = impl_self_ty(&mut e, cx);
+        if own == 0 { err(&mut e, fr_codes::UNKNOWN_NAME, place, b"`Self` is the type of an `impl` block and is not available here"); return None; }
+        return Some(own);
+    }
+    let mut code = fr_codes::STRING_VALUES;
+    if k == syn_ast::TY_TUPLE { code = fr_codes::TUPLES; }
+    if k == syn_ast::TY_FN { code = fr_codes::CLOSURES; }
+    if k == syn_ast::TY_SELF { code = fr_codes::METHODS; }
+    if k == syn_ast::TY_INSTANCE {
+        let word = name(&e, node(&e, node(&e, t, syn_ast::TY_INSTANCE_PATH), syn_ast::PATH_NAME));
+        code = fr_codes::GENERICS;
+        if is(&e, word, b"Result") { code = fr_codes::RESULT_TYPE; }
+        if is(&e, word, b"Box") || is(&e, word, b"Vec") || is(&e, word, b"String") { code = fr_codes::HEAP_ALLOCATION; }
+    }
+    fr_state::beyond(&mut e, code, place);
+    None
+}
+
+fn resolve_path(e: &mut Env, cx: Ctx, p: usize) -> Option<u64> uses alloc {
+    let place = span(&e, p);
+    let bound = substitution(&e, cx, p);
+    if bound != 0 { return argument_type(&mut e, bound, place); }
+    let word = word_of(&e, p);
+    // Names of the 0.2 prelude. A type of the package wins over them.
+    let free = word != 0 && fr_env::lookup(&e, cx.module, word) == 0;
+    if free && (is(&e, word, b"BigInt") || is(&e, word, b"BigUint")) {
+        if !e.v02 {
+            say(&mut e, b"`");
+            say_text(&mut e, word);
+            say(&mut e, b"` requires Makoto 0.2");
+            fail(&mut e, fr_codes::BAD_TYPE_POSITION, place);
+            return None;
+        }
+        let which = if is(&e, word, b"BigInt") { core_ids::TY_BIGINT } else { core_ids::TY_BIGUINT };
+        return Some(ty0(&mut e, which));
+    }
+    if free && e.v02 && is(&e, word, b"AllocError") { return Some(fr_state::alloc_error_ty(&mut e)); }
+    let d = fr_env::resolve(&mut e, cx, p)?;
+    if def_kind(d) != fr_state::DEF_TYPE {
+        say(&mut e, b"`");
+        say_def(&mut e, d);
+        say(&mut e, b"` is not a type");
+        fail(&mut e, fr_codes::NOT_A_TYPE, place);
+        return None;
+    }
+    if generic_record(&e, def_index(d)) != 0 {
+        err(&mut e, fr_codes::WRONG_TYPE_ARGUMENT_COUNT, place, b"a generic record requires its type arguments");
+        return None;
+    }
+    type_of(&mut e, def_index(d), place)
+}
+
+// The GENERICS node of a struct type item without an invariant, or 0.
+fn generic_record(e: &Env, t: usize) -> usize {
+    if h(&e, e.types[t], fr_state::TYPE_FORM) != fr_state::FORM_STRUCT { return 0; }
+    node(&e, type_item(&e, t), syn_ast::ITEM_GENERICS)
+}
+fn type_item(e: &Env, t: usize) -> usize { h(&e, h(&e, e.types[t], fr_state::TYPE_SRC), fr_state::SRC_ITEM) }
+
+fn resolve_instance(e: &mut Env, cx: Ctx, t: usize) -> Option<u64> uses alloc {
+    let path = node(&e, t, syn_ast::TY_INSTANCE_PATH);
+    let args = node(&e, t, syn_ast::TY_INSTANCE_ARGS);
+    let word = word_of(&e, path);
+    if is(&e, word, b"Map") || is(&e, word, b"Set") { return collection_type(&mut e, cx, word, args); }
+    let given = node(&e, args, syn_ast::GENERIC_ARGS_LIST);
+    let place = span(&e, args);
+    let mut types = 0usize;
+    let mut i = 0usize;
+    while i < count(&e, given) {
+        if syn_ast::is_type(kind(&e, child(&e, given, i))) { types += 1; }
+        i += 1;
+    }
+    if is(&e, word, b"Result") {
+        if types != 2 || count(&e, given) != 2 {
+            say(&mut e, b"`Result` takes 2 type arguments, ");
+            say_num(&mut e, count(&e, given));
+            say(&mut e, b" given");
+            fail(&mut e, fr_codes::WRONG_TYPE_ARGUMENT_COUNT, place);
+            return None;
+        }
+        let ok = resolve_type(&mut e, cx, child(&e, given, 0))?;
+        let error = resolve_type(&mut e, cx, child(&e, given, 1))?;
+        return Some(fr_state::result_ty(&mut e, ok, error));
+    }
+    let owner = owner_tag(&e, word);
+    if owner == 0 { return record_instance(&mut e, cx, path, args); }
+    if types != 1 || count(&e, given) != 1 {
+        say(&mut e, b"`");
+        say_text(&mut e, word);
+        say(&mut e, b"` takes one type argument");
+        fail(&mut e, fr_codes::WRONG_TYPE_ARGUMENT_COUNT, place);
+        return None;
+    }
+    let inner = resolve_type(&mut e, cx, child(&e, given, 0))?;
+    if owner == core_ids::TY_ATOMIC && machine_int(&mut e, inner) == 0 {
+        if waiting(&e) { return None; }
+        err(&mut e, fr_codes::NON_INTEGER_ATOMIC, place, b"the type inside Atomic must be a machine integer or a refinement of one");
+        return None;
+    }
+    Some(ty1(&mut e, owner, inner))
+}
+
+// The TY_ number of a built-in owner of one type, or 0.
+pub fn owner_tag(e: &Env, word: usize) -> u64 {
+    if is(&e, word, b"Box") { return core_ids::TY_BOX; }
+    if is(&e, word, b"Vec") { return core_ids::TY_VEC; }
+    if is(&e, word, b"Shared") { return core_ids::TY_SHARED; }
+    if is(&e, word, b"Mutex") { return core_ids::TY_MUTEX; }
+    if is(&e, word, b"Atomic") { return core_ids::TY_ATOMIC; }
+    if is(&e, word, b"Task") { return core_ids::TY_TASK; }
+    0
+}
+
+// `Map<K, V>` and `Set<T>`, where `args` is a GENERIC_ARGS node.
+pub fn collection_type(e: &mut Env, cx: Ctx, word: usize, args: usize) -> Option<u64> uses alloc {
+    if waiting(&e) { return None; }
+    let given = node(&e, args, syn_ast::GENERIC_ARGS_LIST);
+    let n = count(&e, given);
+    let map = is(&e, word, b"Map");
+    let mut good = if map { n == 2 } else { n == 1 };
+    let mut i = 0usize;
+    while i < n {
+        if !syn_ast::is_type(kind(&e, child(&e, given, i))) { good = false; }
+        i += 1;
+    }
+    if !good {
+        let place = span(&e, args);
+        say(&mut e, b"`");
+        say_text(&mut e, word);
+        if map { say(&mut e, b"` expects two types"); } else { say(&mut e, b"` expects one type"); }
+        fail(&mut e, fr_codes::WRONG_TYPE_ARGUMENT_COUNT, place);
+        return None;
+    }
+    let first = resolve_type(&mut e, cx, child(&e, given, 0))?;
+    if !map { return Some(ty1(&mut e, core_ids::TY_MATHSET, first)); }
+    let second = resolve_type(&mut e, cx, child(&e, given, 1))?;
+    Some(fr_state::ty_map(&mut e, first, second))
+}
+
+// The type that a type item denotes: a struct, an enum, a refinement, or the
+// target of a transparent alias.
+pub fn type_of(e: &mut Env, t: usize, place: Span) -> Option<u64> uses alloc {
+    if waiting(&e) { return None; }
+    let at = e.types[t];
+    let form = h(&e, at, fr_state::TYPE_FORM);
+    let core = h_core(&e, at, fr_state::TYPE_CORE);
+    if form == fr_state::FORM_ALIAS && core == 0 {
+        if !force_type(&mut e, t, place) || h(&e, at, fr_state::TYPE_KIND) != fr_state::RES_ALIAS { return None; }
+        return Some(h_core(&e, at, fr_state::TYPE_BODY));
+    }
+    if core == 0 { return None; }
+    if form == fr_state::FORM_STRUCT { return Some(ty1(&mut e, core_ids::TY_STRUCT, core - 1)); }
+    if form == fr_state::FORM_ENUM { return Some(ty1(&mut e, core_ids::TY_ENUM, core - 1)); }
+    Some(ty1(&mut e, core_ids::TY_REFINED, core - 1))
+}
+
+// ---- Type items ------------------------------------------------------------
+
+// Resolve a type item once: TYPE_KIND and TYPE_BODY hold what it is.
+pub fn force_type(e: &mut Env, t: usize, place: Span) -> bool uses alloc {
+    if waiting(&e) { return false; }
+    let at = e.types[t];
+    let state = h(&e, at, fr_state::TYPE_STATE);
+    if state == fr_state::DONE { return true; }
+    if state == fr_state::FAILED { return false; }
+    if state == fr_state::BUSY {
+        let defined = span(&e, type_item(&e, t));
+        say(&mut e, b"the definition of type `");
+        say_text(&mut e, h(&e, at, fr_state::TYPE_NAME));
+        say(&mut e, b"` depends on itself");
+        fail(&mut e, fr_codes::TYPE_CYCLE, place);
+        fr_state::label(&mut e, defined, b"defined here");
+        if e.quiet == 0 { set(&mut e, at, fr_state::TYPE_STATE, fr_state::FAILED); }
+        return false;
+    }
+    set(&mut e, at, fr_state::TYPE_STATE, fr_state::BUSY);
+    let body = define_type(&mut e, t);
+    // A cycle found inside has already marked the entry.
+    if h(&e, at, fr_state::TYPE_STATE) == fr_state::FAILED { return false; }
+    let ok = match body {
+        Some(b) => { set(&mut e, at, fr_state::TYPE_KIND, b.kind); set(&mut e, at, fr_state::TYPE_BODY, b.body); true },
+        None => false,
+    };
+    fr_state::settle(&mut e, at, fr_state::TYPE_STATE, ok);
+    ok
+}
+
+#[derive(Copy)]
+struct Resolved { kind: usize, body: usize }
+
+fn duplicate(e: &mut Env, what: &[u8], word: usize, place: Span) uses alloc {
+    say(&mut e, b"duplicate ");
+    say(&mut e, &what);
+    say(&mut e, b" `");
+    say_text(&mut e, word);
+    say(&mut e, b"`");
+    fail(&mut e, fr_codes::DUPLICATE_MEMBER, place);
+}
+
+// One field: its type at a field position. 0 when it failed.
+fn one_field(e: &mut Env, cx: Ctx, word: usize, place: Span, ty: usize, public: bool) -> usize uses alloc {
+    match resolve_type(&mut e, cx, ty) {
+        Some(r) => {
+            let at = span(&e, ty);
+            if !check_formation(&mut e, r, POS_FIELD, at) { return 0; }
+            fr_state::field_info(&mut e, word, place, r, public)
+        },
+        None => 0,
+    }
+}
+
+// The fields `0`, `1`, .. of types, or None.
+fn numbered(e: &mut Env, cx: Ctx, types: usize, public: bool) -> Option<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut ok = true;
+    let mut i = 0usize;
+    while i < count(&e, types) {
+        let t = child(&e, types, i);
+        let word = fr_state::number(&mut e, i);
+        let place = span(&e, t);
+        let f = one_field(&mut e, cx, word, place, t, public);
+        if f == 0 { ok = false; } else { cell(&mut out, f); }
+        i += 1;
+    }
+    if !ok { return None; }
+    Some(list(&mut e, &out))
+}
+
+fn struct_body(e: &mut Env, cx: Ctx, s: usize) -> Option<Resolved> uses alloc {
+    let tuple = node(&e, s, syn_ast::STRUCT_TUPLE);
+    if tuple != 0 {
+        let public = fr_state::item_pub(&e, s);
+        let fields = numbered(&mut e, cx, tuple, public)?;
+        return Some(Resolved { kind: fr_state::RES_FIELDS, body: fields });
+    }
+    let fields = node(&e, s, syn_ast::STRUCT_FIELDS);
+    let sealed = node(&e, s, syn_ast::STRUCT_PREDICATE) != 0;
+    let mut out: Vec<usize> = vec_new();
+    let mut seen: Vec<usize> = vec_new();
+    let mut ok = true;
+    let mut i = 0usize;
+    while i < count(&e, fields) {
+        let f = child(&e, fields, i);
+        i += 1;
+        let public = node(&e, f, syn_ast::FIELD_DECL_PUB) != 0;
+        let place = span(&e, f);
+        if sealed && public {
+            err(&mut e, fr_codes::PRIVATE_FIELD, place, b"the fields of an invariant struct must be private to its module");
+            ok = false;
+        }
+        let ident = node(&e, f, syn_ast::FIELD_DECL_NAME);
+        let word = name(&e, ident);
+        if listed(&seen, 1, word) {
+            let at = span(&e, ident);
+            duplicate(&mut e, b"field", word, at);
+            ok = false;
+            continue;
+        }
+        cell(&mut seen, word);
+        let info = one_field(&mut e, cx, word, place, node(&e, f, syn_ast::FIELD_DECL_TYPE), public);
+        if info == 0 { ok = false; } else { cell(&mut out, info); }
+    }
+    if !ok { return None; }
+    Some(Resolved { kind: fr_state::RES_FIELDS, body: list(&mut e, &out) })
+}
+
+// The fields of `V { a: A, .. }`.
+fn named_payload(e: &mut Env, cx: Ctx, fields: usize, public: bool) -> Option<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut seen: Vec<usize> = vec_new();
+    let mut ok = true;
+    let mut i = 0usize;
+    while i < count(&e, fields) {
+        let f = child(&e, fields, i);
+        i += 1;
+        let word = name(&e, node(&e, f, syn_ast::FIELD_DECL_NAME));
+        let place = span(&e, f);
+        if listed(&seen, 1, word) { duplicate(&mut e, b"field", word, place); ok = false; continue; }
+        cell(&mut seen, word);
+        let info = one_field(&mut e, cx, word, place, node(&e, f, syn_ast::FIELD_DECL_TYPE), public);
+        if info == 0 { ok = false; } else { cell(&mut out, info); }
+    }
+    if !ok { return None; }
+    Some(list(&mut e, &out))
+}
+
+fn variant_info(e: &mut Env, word: usize, shape: usize, fields: usize) -> usize uses alloc {
+    let row = fr_state::record(&mut e, fr_state::VI_CELLS);
+    set(&mut e, row, fr_state::VI_NAME, word);
+    set(&mut e, row, fr_state::VI_SHAPE, shape);
+    set(&mut e, row, fr_state::VI_FIELDS, fields);
+    row
+}
+
+fn enum_body(e: &mut Env, cx: Ctx, n: usize) -> Option<Resolved> uses alloc {
+    let variants = node(&e, n, syn_ast::ENUM_VARIANTS);
+    // The fields are as visible as the enum.
+    let public = fr_state::item_pub(&e, n);
+    let mut out: Vec<usize> = vec_new();
+    let mut seen: Vec<usize> = vec_new();
+    let mut ok = true;
+    let mut i = 0usize;
+    while i < count(&e, variants) {
+        let v = child(&e, variants, i);
+        i += 1;
+        let shape = node(&e, v, syn_ast::VARIANT_SHAPE);
+        if !e.v02 && shape != syn_ast::SHAPE_UNIT { let place = span(&e, v); fr_state::beyond(&mut e, fr_codes::ENUM_PAYLOADS, place); return None; }
+        let ident = node(&e, v, syn_ast::VARIANT_NAME);
+        let word = name(&e, ident);
+        if listed(&seen, 1, word) { let place = span(&e, ident); duplicate(&mut e, b"variant", word, place); return None; }
+        cell(&mut seen, word);
+        let payload = node(&e, v, syn_ast::VARIANT_FIELDS);
+        let mut fields = 0usize;
+        if shape != syn_ast::SHAPE_UNIT {
+            let r = if shape == syn_ast::SHAPE_TUPLE { numbered(&mut e, cx, payload, public) } else { named_payload(&mut e, cx, payload, public) };
+            match r { Some(l) => { fields = l; }, None => { ok = false; }, }
+        }
+        let row = variant_info(&mut e, word, shape, fields);
+        cell(&mut out, row);
+    }
+    if !ok { return None; }
+    Some(Resolved { kind: fr_state::RES_VARIANTS, body: list(&mut e, &out) })
+}
+
+fn define_type(e: &mut Env, t: usize) -> Option<Resolved> uses alloc {
+    let at = e.types[t];
+    let form = h(&e, at, fr_state::TYPE_FORM);
+    if form == fr_state::FORM_INVARIANT {
+        let base = ty1(&mut e, core_ids::TY_STRUCT, h_core(&e, at, fr_state::TYPE_BASE));
+        return Some(Resolved { kind: fr_state::RES_BASE, body: base as usize });
+    }
+    let src = h(&e, at, fr_state::TYPE_SRC);
+    let cx = fr_state::with_record(fr_state::src_ctx(&e, src), t + 1);
+    let n = h(&e, src, fr_state::SRC_ITEM);
+    if form == fr_state::FORM_STRUCT { return struct_body(&mut e, cx, n); }
+    if form == fr_state::FORM_ENUM { return enum_body(&mut e, cx, n); }
+    let target = node(&e, n, syn_ast::ALIAS_TYPE);
+    let place = span(&e, target);
+    let ty = resolve_type(&mut e, cx, target)?;
+    if node(&e, n, syn_ast::ALIAS_WHERE) == 0 {
+        if !check_formation(&mut e, ty, POS_SPEC, place) { return None; }
+        return Some(Resolved { kind: fr_state::RES_ALIAS, body: ty as usize });
+    }
+    if !is_scalar(&e, ty) {
+        say(&mut e, b"the base of a refinement must be a scalar (bool, a machine integer, an enum or a refinement of one) in 0.1, not `");
+        say_ty(&mut e, ty);
+        say(&mut e, b"`");
+        fail(&mut e, fr_codes::BAD_TYPE_POSITION, place);
+        return None;
+    }
+    Some(Resolved { kind: fr_state::RES_BASE, body: ty as usize })
+}
+
+// ---- Parts of types --------------------------------------------------------
+
+fn synth_field(e: &mut Env, i: usize, ty: usize) -> usize uses alloc {
+    let word = fr_state::number(&mut e, i);
+    fr_state::field_info(&mut e, word, diag::generated(), ty as u64, true)
+}
+
+// The FI list of a struct or tuple, empty when its definition failed.
+pub fn struct_fields(e: &mut Env, id: u64) -> usize uses alloc {
+    let s = fr_state::synth_of(&e, id);
+    if s != 0 {
+        if h(&e, s, fr_state::SYNTH_KIND) != fr_state::SYNTH_TUPLE { return 0; }
+        if h(&e, s, fr_state::SYNTH_INFO) != 0 { return h(&e, s, fr_state::SYNTH_INFO); }
+        let types = h(&e, s, fr_state::SYNTH_TYPES);
+        let mut out: Vec<usize> = vec_new();
+        let mut i = 0usize;
+        while i < len(&e, types) { let f = synth_field(&mut e, i, item(&e, types, i)); cell(&mut out, f); i += 1; }
+        let info = list(&mut e, &out);
+        set(&mut e, s, fr_state::SYNTH_INFO, info);
+        return info;
+    }
+    body_of(&mut e, id, fr_state::RES_FIELDS)
+}
+
+// The VI list of an enum, empty when its definition failed.
+pub fn enum_variants(e: &mut Env, id: u64) -> usize uses alloc {
+    let s = fr_state::synth_of(&e, id);
+    if s != 0 {
+        if h(&e, s, fr_state::SYNTH_KIND) != fr_state::SYNTH_RESULT { return 0; }
+        if h(&e, s, fr_state::SYNTH_INFO) != 0 { return h(&e, s, fr_state::SYNTH_INFO); }
+        let types = h(&e, s, fr_state::SYNTH_TYPES);
+        let good = [synth_field(&mut e, 0, item(&e, types, 0))];
+        let bad = [synth_field(&mut e, 0, item(&e, types, 1))];
+        let good_fields = list(&mut e, &good);
+        let bad_fields = list(&mut e, &bad);
+        let ok_word = text(&mut e, b"Ok");
+        let err_word = text(&mut e, b"Err");
+        let both = [variant_info(&mut e, ok_word, syn_ast::SHAPE_TUPLE, good_fields), variant_info(&mut e, err_word, syn_ast::SHAPE_TUPLE, bad_fields)];
+        let info = list(&mut e, &both);
+        set(&mut e, s, fr_state::SYNTH_INFO, info);
+        return info;
+    }
+    body_of(&mut e, id, fr_state::RES_VARIANTS)
+}
+
+fn body_of(e: &mut Env, id: u64, wanted: usize) -> usize uses alloc {
+    let u = user_type(&e, id);
+    if u == 0 || !force_type(&mut e, u - 1, diag::generated()) { return 0; }
+    let at = e.types[u - 1];
+    if h(&e, at, fr_state::TYPE_KIND) == wanted { h(&e, at, fr_state::TYPE_BODY) } else { 0 }
+}
+
+// The index of a named row of an FI or VI list plus one, or 0.
+pub fn index_named(e: &Env, rows: usize, word: usize) -> usize {
+    let mut i = 0usize;
+    while i < len(&e, rows) {
+        if h(&e, item(&e, rows, i), 0) == word { return i + 1; }
+        i += 1;
+    }
+    0
+}
+
+// The module of a struct or enum plus one. 0 for a type without a source
+// item, whose members are all public.
+pub fn type_module(e: &Env, id: u64) -> usize {
+    let u = user_type(&e, id);
+    if u == 0 { 0 } else { h(&e, h(&e, e.types[u - 1], fr_state::TYPE_SRC), fr_state::SRC_MODULE) + 1 }
+}
+
+// Whether an enum has a payload. The source says so before the payload types
+// are resolved.
+pub fn has_payloads(e: &Env, id: u64) -> bool {
+    let u = user_type(&e, id);
+    if u == 0 {
+        let s = fr_state::synth_of(&e, id);
+        return s != 0 && h(&e, s, fr_state::SYNTH_KIND) == fr_state::SYNTH_RESULT;
+    }
+    if h(&e, e.types[u - 1], fr_state::TYPE_FORM) != fr_state::FORM_ENUM { return false; }
+    let variants = node(&e, type_item(&e, u - 1), syn_ast::ENUM_VARIANTS);
+    let mut i = 0usize;
+    while i < count(&e, variants) {
+        if node(&e, child(&e, variants, i), syn_ast::VARIANT_SHAPE) != syn_ast::SHAPE_UNIT { return true; }
+        i += 1;
+    }
+    false
+}
+
+fn derives_copy(e: &Env, t: usize) -> bool { fr_state::derives(&e, type_item(&e, t), b"Copy") }
+// Whether every type of a list is Copy.
+fn all_copy(e: &Env, types: usize) -> bool {
+    let mut i = 0usize;
+    while i < len(&e, types) {
+        if !is_copy(&e, item(&e, types, i) as u64) { return false; }
+        i += 1;
+    }
+    true
+}
+pub fn struct_is_copy(e: &Env, id: u64) -> bool {
+    let u = user_type(&e, id);
+    if u != 0 { return derives_copy(&e, u - 1); }
+    let s = fr_state::synth_of(&e, id);
+    if s == 0 { return false; }
+    let k = h(&e, s, fr_state::SYNTH_KIND);
+    k == fr_state::SYNTH_ALLOC_ERROR || (k == fr_state::SYNTH_TUPLE && all_copy(&e, h(&e, s, fr_state::SYNTH_TYPES)))
+}
+fn is_fn_enum(e: &Env, t: usize) -> bool { starts(&e.tree, h(&e, e.types[t], fr_state::TYPE_NAME)) }
+fn starts(tree: &syn_ast::Ast, word: usize) -> bool { fn_text(&tree.texts[word]) }
+fn fn_text(t: &[u8]) -> bool { t.len() >= 4 && t[0] == 123 && t[1] == 102 && t[2] == 110 && t[3] == 35 }
+pub fn enum_is_copy(e: &Env, id: u64) -> bool {
+    let u = user_type(&e, id);
+    if u != 0 { return !is_fn_enum(&e, u - 1) && (!has_payloads(&e, id) || derives_copy(&e, u - 1)); }
+    let s = fr_state::synth_of(&e, id);
+    s != 0 && h(&e, s, fr_state::SYNTH_KIND) == fr_state::SYNTH_RESULT && all_copy(&e, h(&e, s, fr_state::SYNTH_TYPES))
+}
+
+// kotowari/01, 3.1.
+pub fn is_copy(e: &Env, ty: u64) -> bool {
+    let t = tag(&e, ty);
+    if t == core_ids::TY_REFINED { let b = fr_state::invariant_base(&e, part(&e, ty)); return b == 0 || struct_is_copy(&e, (b - 1) as u64); }
+    if t == core_ids::TY_ENUM { return enum_is_copy(&e, part(&e, ty)); }
+    if t == core_ids::TY_STRUCT { return struct_is_copy(&e, part(&e, ty)); }
+    if t == core_ids::TY_ARRAY || t == core_ids::TY_OPTION { return is_copy(&e, part(&e, ty)); }
+    t != core_ids::TY_SLICE && t != core_ids::TY_BOX && t != core_ids::TY_VEC && t != core_ids::TY_SHARED
+        && t != core_ids::TY_MUTEX && t != core_ids::TY_ATOMIC && t != core_ids::TY_TASK
+}
+
+// A bool, an executable integer, an enum without payloads or a refinement.
+pub fn is_scalar(e: &Env, ty: u64) -> bool {
+    let t = tag(&e, ty);
+    if t == core_ids::TY_REFINED { return fr_state::invariant_base(&e, part(&e, ty)) == 0; }
+    if t == core_ids::TY_ENUM { return !has_payloads(&e, part(&e, ty)); }
+    t == core_ids::TY_BOOL || t == core_ids::TY_INT || fr_state::is_big(&e, ty)
+}
+
+// The base of a refinement, one level, or 0 when its definition failed.
+pub fn refine_base(e: &mut Env, id: u64) -> u64 uses alloc { body_of(&mut e, id, fr_state::RES_BASE) as u64 }
+
+// Named refinements removed. `nat` is kept.
+pub fn strip(e: &mut Env, ty: u64) -> u64 uses alloc {
+    let mut current = ty;
+    let mut fuel = e.types.len() + 1;
+    while tag(&e, current) == core_ids::TY_REFINED && fuel > 0 {
+        let b = refine_base(&mut e, part(&e, current));
+        if b == 0 { return ty0(&mut e, core_ids::TY_BOOL); }
+        current = b;
+        fuel -= 1;
+    }
+    current
+}
+// The erased scalar base: refinements removed and `nat` as `int`.
+pub fn base(e: &mut Env, ty: u64) -> u64 uses alloc {
+    let bare = strip(&mut e, ty);
+    if tag(&e, bare) == core_ids::TY_MATHNAT { ty0(&mut e, core_ids::TY_MATHINT) } else { bare }
+}
+// The refinements from `ty` down to its unrefined base, outermost first.
+pub fn refinement_chain(e: &mut Env, ty: u64) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    fr_state::word(&mut out, ty);
+    let mut current = ty;
+    let mut fuel = e.types.len() + 1;
+    while tag(&e, current) == core_ids::TY_REFINED && fuel > 0 {
+        current = refine_base(&mut e, part(&e, current));
+        if current == 0 { return out; }
+        fr_state::word(&mut out, current);
+        fuel -= 1;
+    }
+    out
+}
+// The INTTY_ number of the machine integer under refinements plus one, or 0.
+pub fn machine_int(e: &mut Env, ty: u64) -> u64 uses alloc {
+    let bare = strip(&mut e, ty);
+    if tag(&e, bare) == core_ids::TY_INT { part(&e, bare) + 1 } else { 0 }
+}
+pub fn is_int_like(e: &mut Env, ty: u64) -> bool uses alloc {
+    let b = base(&mut e, ty);
+    let t = tag(&e, b);
+    t == core_ids::TY_INT || t == core_ids::TY_MATHINT || fr_state::is_big(&e, b)
+}
+fn is_spec_only(e: &Env, ty: u64) -> bool { core_types::is_spec_only(&e.img, ty) }
+pub fn is_option_payload(e: &Env, ty: u64) -> bool {
+    if is_spec_only(&e, ty) { return false; }
+    if e.v02 { tag(&e, ty) != core_ids::TY_SLICE } else { is_copy(&e, ty) }
+}
+
+// ---- Formation -------------------------------------------------------------
+
+// Whether a type can stand at a position. Reports why not.
+pub fn check_formation(e: &mut Env, ty: u64, pos: usize, place: Span) -> bool uses alloc {
+    if waiting(&e) { return false; }
+    if !formed(&mut e, ty, pos == POS_SPEC) { fail(&mut e, fr_codes::BAD_TYPE_POSITION, place); return false; }
+    let t = tag(&e, ty);
+    if pos == POS_FIELD && !e.v02 && !is_scalar(&e, ty) && t != core_ids::TY_ARRAY && t != core_ids::TY_STRUCT {
+        say(&mut e, b"`");
+        say_ty(&mut e, ty);
+        say(&mut e, b"` is not a field type (fields are scalars, arrays of scalars and structs)");
+        fail(&mut e, fr_codes::BAD_TYPE_POSITION, place);
+        return false;
+    }
+    true
+}
+
+fn quoted(e: &mut Env, before: &[u8], ty: u64, after: &[u8]) -> bool uses alloc {
+    say(&mut e, &before);
+    say_ty(&mut e, ty);
+    say(&mut e, &after);
+    false
+}
+fn beyond_01(e: &mut Env, ty: u64) -> bool uses alloc { quoted(&mut e, b"`", ty, b"`: not supported in 0.1") }
+fn spec_only(e: &mut Env, ty: u64) -> bool uses alloc {
+    quoted(&mut e, b"the specification-only type `", ty, b"` cannot be used in executable code")
+}
+
+// Writes the reason, without reporting it, when the answer is no.
+fn formed(e: &mut Env, ty: u64, logical: bool) -> bool uses alloc {
+    let t = tag(&e, ty);
+    let v02 = e.v02;
+    if t == core_ids::TY_INT { if core_types::int_wide(part(&e, ty)) && !v02 { return beyond_01(&mut e, ty); } return true; }
+    if fr_state::is_big(&e, ty) { if !v02 { return beyond_01(&mut e, ty); } return true; }
+    if t == core_ids::TY_UNIT || t == core_ids::TY_BOOL || (t >= core_ids::TY_STRUCT && t <= core_ids::TY_REFINED) { return true; }
+    if t >= core_ids::TY_BOX && t <= core_ids::TY_TASK {
+        if !v02 { return beyond_01(&mut e, ty); }
+        let inner = part(&e, ty);
+        return formed(&mut e, inner, false);
+    }
+    if t == core_ids::TY_MATHMAP || t == core_ids::TY_MATHSET {
+        if !v02 { return beyond_01(&mut e, ty); }
+        if !logical { return spec_only(&mut e, ty); }
+        let first = part(&e, ty);
+        if !formed(&mut e, first, true) { return false; }
+        if t == core_ids::TY_MATHSET { return true; }
+        let second = part2(&e, ty);
+        return formed(&mut e, second, true);
+    }
+    if t == core_ids::TY_ARRAY {
+        let inner = part(&e, ty);
+        if !formed(&mut e, inner, logical) { return false; }
+        if v02 {
+            if tag(&e, inner) != core_ids::TY_SLICE { return true; }
+            say(&mut e, b"array elements cannot be slices");
+            return false;
+        }
+        if is_scalar(&e, inner) { return true; }
+        return quoted(&mut e, b"array elements must be scalars, not `", inner, b"`");
+    }
+    if t == core_ids::TY_OPTION {
+        let inner = part(&e, ty);
+        // Map::get returns an Option of a specification value.
+        if v02 && logical { return formed(&mut e, inner, true); }
+        if !formed(&mut e, inner, false) { return false; }
+        if is_option_payload(&e, inner) { return true; }
+        if v02 { return quoted(&mut e, b"the payload of `Option` must be an executable type, not `", inner, b"`"); }
+        return quoted(&mut e, b"the payload of `Option` must be an executable Copy type, not `", inner, b"`");
+    }
+    if t == core_ids::TY_SLICE { say(&mut e, b"a slice occurs only behind a reference parameter"); return false; }
+    if !logical { return spec_only(&mut e, ty); }
+    if t == core_ids::TY_SEQ { let inner = part(&e, ty); return formed(&mut e, inner, true); }
+    true
+}
+
+// ---- Recursion and Copy ----------------------------------------------------
+
+// The nominal types that a value contains by value: through arrays, options,
+// tuples and results, not through Box and Vec.
+fn contained(e: &Env, ty: u64, out: &mut Vec<usize>) uses alloc {
+    let t = tag(&e, ty);
+    let p = part(&e, ty);
+    if t == core_ids::TY_REFINED { let b = fr_state::invariant_base(&e, p); if b != 0 { cell(&mut out, b - 1); } return; }
+    if t == core_ids::TY_ARRAY || t == core_ids::TY_OPTION { contained(&e, p, &mut out); return; }
+    if t != core_ids::TY_STRUCT && t != core_ids::TY_ENUM { return; }
+    if user_type(&e, p) != 0 { cell(&mut out, p as usize); return; }
+    let s = fr_state::synth_of(&e, p);
+    if s == 0 { return; }
+    let types = h(&e, s, fr_state::SYNTH_TYPES);
+    let mut i = 0usize;
+    while i < len(&e, types) { contained(&e, item(&e, types, i) as u64, &mut out); i += 1; }
+}
+
+fn field_types(e: &Env, fields: usize, out: &mut Vec<u64>) uses alloc {
+    let mut i = 0usize;
+    while i < len(&e, fields) { fr_state::word(&mut out, h_core(&e, item(&e, fields, i), fr_state::FI_TY)); i += 1; }
+}
+// The types of the fields of a struct or of the payloads of an enum.
+fn component_types(e: &mut Env, id: u64, out: &mut Vec<u64>) uses alloc {
+    let fields = struct_fields(&mut e, id);
+    field_types(&e, fields, &mut out);
+    let variants = enum_variants(&mut e, id);
+    let mut i = 0usize;
+    while i < len(&e, variants) { field_types(&e, h(&e, item(&e, variants, i), fr_state::VI_FIELDS), &mut out); i += 1; }
+}
+
+// Whether a type of the package contains itself by value.
+fn contains_itself(e: &mut Env, id: usize) -> bool uses alloc {
+    let mut stack: Vec<usize> = vec_new();
+    let mut seen: Vec<usize> = vec_new();
+    let mut cyclic = false;
+    cell(&mut stack, id);
+    let mut done = 0usize;
+    while done < stack.len() {
+        let mut parts: Vec<u64> = vec_new();
+        component_types(&mut e, stack[done] as u64, &mut parts);
+        done += 1;
+        let mut next: Vec<usize> = vec_new();
+        let mut i = 0usize;
+        while i < parts.len() { contained(&e, parts[i], &mut next); i += 1; }
+        i = 0;
+        while i < next.len() {
+            if next[i] == id { cyclic = true; }
+            else if !listed(&seen, 1, next[i]) { cell(&mut seen, next[i]); cell(&mut stack, next[i]); }
+            i += 1;
+        }
+    }
+    cyclic
+}
+
+// After every type is resolved.
+pub fn check_struct_recursion(e: &mut Env) uses alloc {
+    let mut t = 0usize;
+    while t < e.types.len() {
+        let at = e.types[t];
+        let form = h(&e, at, fr_state::TYPE_FORM);
+        let core = h(&e, at, fr_state::TYPE_CORE);
+        let is_enum = form == fr_state::FORM_ENUM;
+        let checked = core != 0 && (form == fr_state::FORM_STRUCT || (is_enum && has_payloads(&e, (core - 1) as u64)));
+        if checked && contains_itself(&mut e, core - 1) {
+            let place = span(&e, type_item(&e, t));
+            if is_enum { say(&mut e, b"enum `"); } else { say(&mut e, b"struct `"); }
+            say_text(&mut e, h(&e, at, fr_state::TYPE_NAME));
+            if e.v02 {
+                say(&mut e, b"` contains itself by value (recursion must go through `Box` or `Vec`)");
+                fail(&mut e, fr_codes::UNBOXED_RECURSIVE_TYPE, place);
+            } else {
+                say(&mut e, b"` contains itself by value");
+                fail(&mut e, fr_codes::TYPE_CYCLE, place);
+            }
+        }
+        t += 1;
+    }
+}
+
+// Whether a value contains a cell or a task, also inside owners. They have no
+// specification value, so equality cannot compare them (kotowari/02, 11.1).
+pub fn contains_handle(e: &mut Env, ty: u64) -> bool uses alloc {
+    let mut todo: Vec<u64> = vec_new();
+    let mut seen: Vec<usize> = vec_new();
+    fr_state::word(&mut todo, ty);
+    let mut done = 0usize;
+    while done < todo.len() {
+        let current = todo[done];
+        done += 1;
+        // Types are shared, so a type that was seen has the same number.
+        if listed(&seen, 1, current as usize) { continue; }
+        cell(&mut seen, current as usize);
+        let t = tag(&e, current);
+        if t == core_ids::TY_MUTEX || t == core_ids::TY_ATOMIC || t == core_ids::TY_TASK { return true; }
+        if t == core_ids::TY_REFINED { let b = strip(&mut e, current); fr_state::word(&mut todo, b); continue; }
+        if t == core_ids::TY_STRUCT || t == core_ids::TY_ENUM { let id = part(&e, current); component_types(&mut e, id, &mut todo); continue; }
+        if core_types::ty_child(&e.img, current) != 0 { fr_state::word(&mut todo, part(&e, current)); }
+        if t == core_ids::TY_MATHMAP { fr_state::word(&mut todo, part2(&e, current)); }
+    }
+    false
+}
+
+// The rest of `… derives Copy, but … of a type that is not Copy`.
+fn not_copy(e: &mut Env, before: &[u8], ty: u64, place: Span) uses alloc {
+    say(&mut e, &before);
+    say_ty(&mut e, ty);
+    say(&mut e, b"`");
+    fail(&mut e, fr_codes::BAD_DERIVE_COPY, place);
+}
+
+// What `derive(Copy)` and `derive(Eq)` need of the fields.
+pub fn check_derive_copy(e: &mut Env) uses alloc {
+    let mut t = 0usize;
+    while t < e.types.len() {
+        let index = t;
+        t += 1;
+        let at = e.types[index];
+        if h(&e, at, fr_state::TYPE_CORE) == 0 { continue; }
+        let id = h_core(&e, at, fr_state::TYPE_CORE) - 1;
+        let form = h(&e, at, fr_state::TYPE_FORM);
+        let n = type_item(&e, index);
+        let place = span(&e, n);
+        if fr_state::derives(&e, n, b"Eq") && !fr_state::hidden_fields(&e, index) {
+            match type_of(&mut e, index, place) {
+                Some(ty) => {
+                    if contains_handle(&mut e, ty) {
+                        err(&mut e, fr_codes::BAD_OPERANDS, place, b"cannot derive Eq for a type containing Mutex, Atomic or Task");
+                    }
+                },
+                None => {},
+            }
+        }
+        if form == fr_state::FORM_ENUM && has_payloads(&e, id) && derives_copy(&e, index) { check_enum_copy(&mut e, index, id); continue; }
+        if form != fr_state::FORM_STRUCT || !struct_is_copy(&e, id) { continue; }
+        if fr_state::has_attr(&e, n, b"linear") { err(&mut e, fr_codes::BAD_DERIVE_COPY, place, b"a linear struct cannot derive Copy"); }
+        let fields = struct_fields(&mut e, id);
+        let mut i = 0usize;
+        while i < len(&e, fields) {
+            let f = item(&e, fields, i);
+            let ty = h_core(&e, f, fr_state::FI_TY);
+            i += 1;
+            if is_copy(&e, ty) { continue; }
+            say(&mut e, b"struct `");
+            say_text(&mut e, h(&e, at, fr_state::TYPE_NAME));
+            say(&mut e, b"` derives Copy, but field `");
+            say_text(&mut e, h(&e, f, fr_state::FI_NAME));
+            let where_field = fr_state::h_span(&e, f, fr_state::FI_SPAN);
+            not_copy(&mut e, b"` has the non-Copy type `", ty, where_field);
+        }
+    }
+}
+fn check_enum_copy(e: &mut Env, t: usize, id: u64) uses alloc {
+    let variants = enum_variants(&mut e, id);
+    let mut i = 0usize;
+    while i < len(&e, variants) {
+        let v = item(&e, variants, i);
+        let fields = h(&e, v, fr_state::VI_FIELDS);
+        let mut j = 0usize;
+        while j < len(&e, fields) {
+            let f = item(&e, fields, j);
+            let ty = h_core(&e, f, fr_state::FI_TY);
+            j += 1;
+            if is_copy(&e, ty) { continue; }
+            say(&mut e, b"enum `");
+            say_text(&mut e, h(&e, e.types[t], fr_state::TYPE_NAME));
+            say(&mut e, b"` derives Copy, but variant `");
+            say_text(&mut e, h(&e, v, fr_state::VI_NAME));
+            let where_field = fr_state::h_span(&e, f, fr_state::FI_SPAN);
+            not_copy(&mut e, b"` has a payload of the non-Copy type `", ty, where_field);
+        }
+        i += 1;
+    }
+}

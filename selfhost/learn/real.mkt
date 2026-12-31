@@ -12,9 +12,76 @@ fn number(value_or_error: Option<u64>) -> u64 {
     }
 }
 
-pub fn add(a: u64, b: u64) -> u64 { number(std::binary64::add(a, b)) }
-pub fn sub(a: u64, b: u64) -> u64 { number(std::binary64::sub(a, b)) }
-pub fn mul(a: u64, b: u64) -> u64 { number(std::binary64::mul(a, b)) }
+// Fitting spends its time in sums and products. Both have a short way for
+// ordinary numbers. The standard library handles results that are tiny or
+// could overflow, and refuses infinite ones.
+const UNIT: u64 = 0x10000000000000;
+
+pub fn add(a: u64, b: u64) -> u64 {
+    let swap = abs(a) < abs(b);
+    let x = if swap { b } else { a };
+    let y = if swap { a } else { b };
+    let high = (x >> 52) & 2047;
+    let low = (y >> 52) & 2047;
+    if low == 0 || high < 64 || high > 2045 {
+        if abs(y) == 0 && abs(x) != 0 && high < 2047 { return x; }
+        return number(std::binary64::add(a, b));
+    }
+    let distance = (high -% low) as% u32;
+    if distance > 54 { return x; }
+    // Ten more bits than the significand. The last one also stands for all
+    // bits of the smaller number that do not fit.
+    let left = ((x & FRACTION) | UNIT) <<% 10;
+    let wide = ((y & FRACTION) | UNIT) <<% 10;
+    let mut right = wide >> distance;
+    if (right <<% distance) != wide { right = right | 1; }
+    let mut sum = 0u64;
+    let mut e = high -% 1;
+    if (x ^ y) < SIGN {
+        sum = left +% right;
+        if sum >= SIGN {
+            sum = (sum >> 1) | (sum & 1);
+            e = e +% 1;
+        }
+    } else {
+        sum = left -% right;
+        if sum == 0 { return 0; }
+        let mut step = 32u32;
+        while sum < 0x4000000000000000 {
+            if sum < (0x8000000000000000 >> step) {
+                sum = sum <<% step;
+                e = e -% (step as u64);
+            }
+            step = step >> 1;
+        }
+    }
+    let kept = sum >> 10;
+    let rest = sum & 1023;
+    let up = if rest > 512 || (rest == 512 && (kept & 1) == 1) { 1u64 } else { 0 };
+    (x & SIGN) | ((e <<% 52) +% kept +% up)
+}
+
+pub fn sub(a: u64, b: u64) -> u64 { add(a, neg(b)) }
+
+pub fn mul(a: u64, b: u64) -> u64 {
+    let x = (a >> 52) & 2047;
+    let y = (b >> 52) & 2047;
+    let sum = x +% y;
+    if x == 0 || y == 0 || x == 2047 || y == 2047 || sum < 1025 || sum > 3067 {
+        if (abs(a) == 0 && y != 2047) || (abs(b) == 0 && x != 2047) { return (a ^ b) & SIGN; }
+        return number(std::binary64::mul(a, b));
+    }
+    // One extra bit when the product of the significands reaches two.
+    let product = (((a & FRACTION) | UNIT) as u128) *% (((b & FRACTION) | UNIT) as u128);
+    let extra = (product >> 105) as% u64;
+    let shift = 52u32 +% (extra as% u32);
+    let kept = (product >> shift) as% u64;
+    let rest = (product as% u64) & ((1u64 <<% shift) -% 1);
+    let half = 1u64 <<% (shift -% 1);
+    let up = if rest > half || (rest == half && (kept & 1) == 1) { 1u64 } else { 0 };
+    ((a ^ b) & SIGN) | (((sum -% 1024 +% extra) <<% 52) +% kept +% up)
+}
+
 pub fn div(a: u64, b: u64) -> u64 { number(std::binary64::div(a, b)) }
 pub fn abs(a: u64) -> u64 { a & 0x7fffffffffffffff }
 pub fn neg(a: u64) -> u64 { a ^ SIGN }

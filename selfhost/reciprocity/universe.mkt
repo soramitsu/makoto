@@ -1,0 +1,487 @@
+// Extensional order and equality of symbolic universe levels over Nat.
+// Level ids index an append-only graph. Slot 0 denotes zero. Parameter
+// names use the caller's nonzero, canonical name ids. No rule assumes that
+// a parameter is positive. In particular imax(u,0) is always zero.
+const PARAM: u8 = 1;
+const SUCC: u8 = 2;
+const MAX: u8 = 3;
+const IMAX: u8 = 4;
+
+#[derive(Copy)]
+pub struct Levels {
+    n: usize,
+    op: [u8; 32768],
+    a: [usize; 32768],
+    b: [usize; 32768],
+    slots: [usize; 65535],
+}
+
+pub fn empty() -> Levels {
+    Levels { n: 1, op: [0u8; 32768], a: [0usize; 32768],
+        b: [0usize; 32768], slots: [0usize; 65535] }
+}
+
+pub fn valid(l: &Levels, id: usize) -> bool {
+    id < l.n
+}
+
+// Only the input graph survives a declaration. Temporary levels created
+// by instantiation can be reclaimed once no term refers to them. Removing
+// a suffix in reverse insertion order preserves linear probing chains.
+pub fn checkpoint(l: &Levels) -> usize { l.n }
+
+pub fn rewind(l: &mut Levels, mark: usize) -> Option<()> {
+    if mark == 0 || mark > l.n { return None; }
+    while l.n > mark {
+        let id = l.n-1;
+        let mut slot = ((l.a[id]%65535)*40507 + l.b[id]*317 + (l.op[id] as usize))%65535;
+        while l.slots[slot] != id {
+            if l.slots[slot] == 0 { return None; }
+            slot = (slot+1)%65535;
+        }
+        l.slots[slot] = 0;
+        l.n = id;
+    }
+    Some(())
+}
+
+// Hashes select probes only. Preserve the original syntax, even free
+// parameters erased by imax, until declaration scope has been checked.
+fn intern(l: &mut Levels, op: u8, a: usize, b: usize) -> Option<usize> {
+    let mut slot = ((a%65535)*40507 + b*317 + (op as usize))%65535;
+    for k in 0usize..65535 {
+        let i = l.slots[slot];
+        if i == 0 {
+            let id = l.n;
+            if id >= l.op.len() { return None; }
+            l.op[id] = op;
+            l.a[id] = a;
+            l.b[id] = b;
+            l.slots[slot] = id;
+            l.n += 1;
+            return Some(id);
+        }
+        if l.op[i] == op && l.a[i] == a && l.b[i] == b { return Some(i); }
+        slot = (slot+1)%65535;
+    }
+    None
+}
+
+pub fn parameter(l: &mut Levels, name: usize) -> Option<usize> {
+    if name == 0 { return None; }
+    intern(&mut l, PARAM, name, 0)
+}
+
+pub fn successor(l: &mut Levels, x: usize) -> Option<usize> {
+    if x >= l.n { return None; }
+    intern(&mut l, SUCC, x, 0)
+}
+
+pub fn maximum(l: &mut Levels, x: usize, y: usize) -> Option<usize> {
+    if x >= l.n || y >= l.n { return None; }
+    intern(&mut l, MAX, x, y)
+}
+
+pub fn imax(l: &mut Levels, x: usize, y: usize) -> Option<usize> {
+    if x >= l.n || y >= l.n { return None; }
+    intern(&mut l, IMAX, x, y)
+}
+
+// Copy just the reachable nodes in topological order. Each parameter
+// gets one column. Positive is either ALWAYS, or a bit set of parameters
+// such that the node is positive iff at least one of them is positive.
+const ALWAYS: usize = 2147483648;
+
+#[derive(Copy)]
+struct Plan {
+    n: usize,
+    source: [usize; 256],
+    a: [usize; 256],
+    b: [usize; 256],
+    positive: [usize; 256],
+    params: usize,
+    tested: usize,
+}
+
+fn start() -> Plan {
+    Plan { n: 1, source: [0usize; 256], a: [0usize; 256], b: [0usize; 256],
+        positive: [0usize; 256], params: 0, tested: 0 }
+}
+
+fn visit(l: &Levels, p: &mut Plan, id: usize, depth: usize) -> Option<usize> {
+    if id >= l.n || depth == 0 { return None; }
+    for i in 0usize..p.n {
+        if p.source[i] == id { return Some(i); }
+    }
+    let op = l.op[id];
+    let mut a = 0usize;
+    let mut b = 0usize;
+    let mut positive = ALWAYS;
+    if op == PARAM {
+        if p.params == 31 { return None; }
+        positive = 1usize << (p.params as u32);
+        p.params += 1;
+        a = p.params;
+    } else {
+        let left = visit(&l, &mut p, l.a[id], depth-1)?;
+        a = left;
+        if op == MAX || op == IMAX {
+            let right = visit(&l, &mut p, l.b[id], depth-1)?;
+            b = right;
+            if op == MAX {
+                if p.positive[a] != ALWAYS && p.positive[b] != ALWAYS {
+                    positive = p.positive[a] | p.positive[b];
+                }
+            } else {
+                positive = p.positive[b];
+                if positive != ALWAYS { p.tested |= positive; }
+            }
+        } else if op != SUCC { return None; }
+    }
+    let j = p.n;
+    if j >= p.source.len() { return None; }
+    p.source[j] = id;
+    p.a[j] = a;
+    p.b[j] = b;
+    p.positive[j] = positive;
+    p.n += 1;
+    Some(j)
+}
+
+fn distinct(names: &[usize]) -> bool {
+    if names.len() > 31 { return false; }
+    for i in 0usize..names.len() {
+        if names[i] == 0 { return false; }
+        for j in 0usize..i { if names[j] == names[i] { return false; } }
+    }
+    true
+}
+
+fn find(names: &[usize], name: usize) -> Option<usize> {
+    for i in 0usize..names.len() { if names[i] == name { return Some(i); } }
+    None
+}
+
+// Call on every sort and every level argument at a constant occurrence,
+// including occurrences hidden by reduction or by proof irrelevance.
+pub fn scoped(l: &Levels, id: usize, names: &[usize]) -> bool {
+    if !distinct(&names) || id >= l.n { return false; }
+    if id == 0 { return true; }
+    if l.op[id] == PARAM { return find(&names,l.a[id]) != None; }
+    let mut p = start();
+    if visit(&l, &mut p, id, 256) == None { return false; }
+    for i in 1usize..p.n {
+        let key = p.source[i];
+        if l.op[key] == PARAM && find(&names,l.a[key]) == None { return false; }
+    }
+    true
+}
+
+// Total simultaneous instantiation of declaration parameters. Arguments
+// belong to the caller's context and are never substituted into each other.
+pub fn subst(l: &mut Levels, id: usize, names: &[usize], args: &[usize]) -> Option<usize> {
+    if names.len() != args.len() || !distinct(&names) || id >= l.n { return None; }
+    for i in 0usize..args.len() { if args[i] >= l.n { return None; } }
+    if id == 0 { return Some(0usize); }
+    if l.op[id] == PARAM {
+        let j = find(&names, l.a[id])?;
+        return Some(args[j]);
+    }
+    let mut p = start();
+    let root = visit(&l, &mut p, id, 256)?;
+    let mut dst = [0usize; 256];
+    for i in 1usize..p.n {
+        let key = p.source[i];
+        let op = l.op[key];
+        if op == PARAM {
+            let j = find(&names, l.a[key])?;
+            dst[i] = args[j];
+        } else {
+            let v = intern(&mut l, op, dst[p.a[i]], dst[p.b[i]])?;
+            dst[i] = v;
+        }
+    }
+    Some(dst[root])
+}
+
+// In one region each parameter is either zero, a fresh variable t, or
+// t+1. Every imax then has a fixed branch. Column zero holds the value
+// at t=0 for all t. Column j>0 holds 1+d for the largest offset d of t_j,
+// or zero when absent. Together they denote max(C, t_j+d_j for all j).
+fn region(l: &Levels, p: &Plan, active: usize, values: &mut [usize]) {
+    for i in 1usize..p.n {
+        let here = 32*i;
+        let op = l.op[p.source[i]];
+        let a = p.a[i];
+        if op == PARAM {
+            let bit = p.positive[i];
+            if (bit & p.tested) == 0 {
+                values[here] = 0;
+                values[here+a] = 1;
+            } else if (bit & active) != 0 {
+                values[here] = 1;
+                values[here+a] = 2;
+            } else {
+                values[here] = 0;
+                values[here+a] = 0;
+            }
+        } else if op == SUCC {
+            for j in 0usize..p.params+1 {
+                let v = values[32*a+j];
+                values[here+j] = if j == 0 || v != 0 { v+1 } else { 0usize };
+            }
+        } else {
+            let b = p.b[i];
+            let zero = op == IMAX && values[32*b] == 0;
+            for j in 0usize..p.params+1 {
+                let left = values[32*a+j];
+                let right = values[32*b+j];
+                if zero { values[here+j] = 0; }
+                else { values[here+j] = if left > right { left } else { right }; }
+            }
+        }
+    }
+}
+
+// Componentwise order is sufficient by monotonicity. It is necessary
+// by evaluating at all zeroes and letting each t_j grow without bound.
+// Enumerate only zero tests, never finite samples of the level values.
+fn compare(l: &Levels, x: usize, y: usize, both: bool) -> Option<bool> {
+    if x >= l.n || y >= l.n { return None; }
+    if x == y || (!both && x == 0) { return Some(true); }
+    let mut p = start();
+    let a = visit(&l, &mut p, x, 256)?;
+    let b = visit(&l, &mut p, y, 256)?;
+    let mut work = p.n*(p.params+1);
+    let mut bits = p.tested;
+    while bits != 0 {
+        work *= 2;
+        if work > 33554432 { return None; }
+        bits &= bits-1;
+    }
+    let mut values = [0usize; 8192];
+    let mut active = p.tested;
+    while true {
+        region(&l, &p, active, &mut values);
+        for j in 0usize..p.params+1 {
+            let left = values[32*a+j];
+            let right = values[32*b+j];
+            if left > right || (both && left != right) { return Some(false); }
+        }
+        if active == 0 { break; }
+        active = (active-1) & p.tested;
+    }
+    Some(true)
+}
+
+pub fn leq(l: &Levels, x: usize, y: usize) -> Option<bool> {
+    compare(&l, x, y, false)
+}
+
+pub fn equal(l: &Levels, x: usize, y: usize) -> Option<bool> {
+    compare(&l, x, y, true)
+}
+
+fn laws() -> Option<()> {
+    let mut l = empty();
+    let x = parameter(&mut l,1)?;
+    let y = parameter(&mut l,2)?;
+    let z = parameter(&mut l,3)?;
+    let one = successor(&mut l,0)?;
+    let two = successor(&mut l,one)?;
+    let xx = imax(&mut l,x,x)?;
+    let xz = imax(&mut l,x,z)?;
+    let yz = imax(&mut l,y,z)?;
+    let xy = maximum(&mut l,x,y)?;
+    let jo = imax(&mut l,xy,z)?;
+    let nest = imax(&mut l,x,yz)?;
+    let spread = maximum(&mut l,xz,yz)?;
+    let sx = successor(&mut l,x)?;
+    let sy = successor(&mut l,y)?;
+    let sxy = successor(&mut l,xy)?;
+    let lifted = maximum(&mut l,sx,sy)?;
+    let px = imax(&mut l,one,x)?;
+    let qx = imax(&mut l,two,x)?;
+    let guarded = imax(&mut l,sx,sy)?;
+    let conditional = imax(&mut l,z,xy)?;
+    let zx = imax(&mut l,z,x)?;
+    let zy = imax(&mut l,z,y)?;
+    let either = maximum(&mut l,zx,zy)?;
+    assert equal(&l,x,xx) == Some(true);
+    assert equal(&l,jo,nest) == Some(true);
+    assert equal(&l,jo,spread) == Some(true);
+    assert equal(&l,sxy,lifted) == Some(true);
+    assert equal(&l,guarded,lifted) == Some(true);
+    assert equal(&l,either,conditional) == Some(true);
+    assert equal(&l,px,x) == Some(true);
+    assert equal(&l,qx,x) == Some(false);
+    assert equal(&l,xy,zx) == Some(false);
+    assert leq(&l,x,zx) == Some(true);
+    assert leq(&l,z,zx) == Some(false);
+    assert leq(&l,one,px) == Some(false);
+    assert leq(&l,px,one) == Some(false);
+    assert leq(&l,x,xy) == Some(true);
+    assert leq(&l,xy,x) == Some(false);
+    assert leq(&l,one,sx) == Some(true);
+    assert leq(&l,sx,one) == Some(false);
+    Some(())
+}
+
+#[test]
+fn symbolic_identities() {
+    assert laws() == Some(());
+}
+
+fn substitution() -> Option<()> {
+    let mut l = empty();
+    // Two names with the same initial hash bucket are still independent.
+    let x = parameter(&mut l,1)?;
+    let y = parameter(&mut l,65536)?;
+    let again = parameter(&mut l,1)?;
+    let big = parameter(&mut l,usize::MAX)?;
+    assert x == again && x != y && big != y && big != x;
+    assert equal(&l,x,y) == Some(false);
+    let a = imax(&mut l,x,y)?;
+    let b = imax(&mut l,y,x)?;
+    let hidden = imax(&mut l,y,0)?;
+    let names = [1usize,65536];
+    let args = [y,x];
+    let dup = [1usize,1];
+    let bad = [1usize,0];
+    let absent = [x,usize::MAX];
+    let erase = [x,0usize];
+    let zero = subst(&mut l,a,&names,&erase)?;
+    assert equal(&l,hidden,0) == Some(true) && equal(&l,zero,0) == Some(true);
+    assert scoped(&l,hidden,&names) && !scoped(&l,hidden,&names[0..1]);
+    assert scoped(&l,a,&names) && !scoped(&l,a,&dup) && !scoped(&l,0,&bad);
+    assert !scoped(&l,usize::MAX,&names);
+    assert subst(&mut l,a,&names,&args) == Some(b);
+    assert subst(&mut l,b,&names,&args) == Some(a);
+    assert subst(&mut l,a,&dup,&args) == None;
+    assert subst(&mut l,a,&names,&args[0..1]) == None;
+    assert subst(&mut l,hidden,&names[0..1],&args[0..1]) == None;
+    assert subst(&mut l,0,&names,&absent) == None;
+    assert parameter(&mut l,0) == None;
+    assert successor(&mut l,usize::MAX) == None;
+    assert maximum(&mut l,x,usize::MAX) == None;
+    assert imax(&mut l,usize::MAX,x) == None;
+    assert equal(&l,usize::MAX,usize::MAX) == None;
+    assert leq(&l,0,usize::MAX) == None;
+    Some(())
+}
+
+#[test]
+fn names_and_scope() {
+    assert substitution() == Some(());
+}
+
+fn recycling() -> Option<()> {
+    let mut l = empty();
+    // Parameter ids separated by the table size have the same home slot.
+    let a = parameter(&mut l,1)?;
+    let b = parameter(&mut l,65536)?;
+    let mark = checkpoint(&l);
+    let c = parameter(&mut l,131071)?;
+    let d = successor(&mut l,c)?;
+    assert rewind(&mut l,0) == None;
+    assert rewind(&mut l,d+2) == None;
+    rewind(&mut l,mark)?;
+    assert !valid(&l,c);
+    assert parameter(&mut l,65536) == Some(b);
+    let e = parameter(&mut l,196606)?;
+    assert e == c;
+    let f = parameter(&mut l,131071)?;
+    assert f != e;
+    assert equal(&l,e,f) == Some(false);
+    rewind(&mut l,mark)?;
+    assert parameter(&mut l,1) == Some(a);
+    assert checkpoint(&l) == mark;
+    Some(())
+}
+
+#[test]
+fn release_instantiated_levels() {
+    assert recycling() == Some(());
+}
+
+fn bounds() -> Option<()> {
+    let mut l = empty();
+    let x = parameter(&mut l,1)?;
+    let mut n = 0usize;
+    for i in 0usize..256 {
+        let k = successor(&mut l,n)?;
+        n = k;
+        if i == 199 { assert leq(&l,x,n) == Some(false); }
+    }
+    assert equal(&l,n,0) == None;
+    let mut guarded = 0usize;
+    for i in 1usize..21 {
+        let z = parameter(&mut l,i)?;
+        let next = imax(&mut l,guarded,z)?;
+        guarded = next;
+    }
+    assert equal(&l,x,guarded) == None;
+    Some(())
+}
+
+#[test]
+fn exhausted_comparison() {
+    assert bounds() == Some(());
+}
+
+// Independent concrete interpreter for a small differential test. The
+// test expressions contain at most two successors along any path.
+fn interpret(l: &Levels, id: usize, x: usize, y: usize) -> usize {
+    if id == 0 { return 0; }
+    if l.op[id] == PARAM {
+        if l.a[id] == 1 { return x; }
+        return y;
+    }
+    let a = interpret(&l,l.a[id],x,y);
+    if l.op[id] == SUCC { return a+1; }
+    let b = interpret(&l,l.b[id],x,y);
+    if l.op[id] == IMAX && b == 0 { return 0; }
+    if a > b { return a; }
+    b
+}
+
+fn differential() -> Option<()> {
+    let mut l = empty();
+    let x = parameter(&mut l,1)?;
+    let y = parameter(&mut l,2)?;
+    for i in 0usize..3 {
+        let sx = successor(&mut l,i)?;
+        for j in 0usize..3 {
+            let m = maximum(&mut l,i,j)?;
+            let f = imax(&mut l,i,j)?;
+        }
+    }
+    let stop = l.n;
+    for i in 0usize..stop {
+        let f = imax(&mut l,x,i)?;
+        let g = successor(&mut l,i)?;
+        let h = imax(&mut l,i,y)?;
+    }
+    for i in 0usize..l.n {
+        for j in 0usize..l.n {
+            let mut order = true;
+            let mut same = true;
+            for a in 0usize..5 {
+                for b in 0usize..5 {
+                    let left = interpret(&l,i,a,b);
+                    let right = interpret(&l,j,a,b);
+                    if left > right { order = false; }
+                    if left != right { same = false; }
+                }
+            }
+            assert leq(&l,i,j) == Some(order);
+            assert equal(&l,i,j) == Some(same);
+        }
+    }
+    Some(())
+}
+
+#[test]
+fn concrete_cross_check() {
+    assert differential() == Some(());
+}

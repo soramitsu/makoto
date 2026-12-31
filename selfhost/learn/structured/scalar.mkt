@@ -1,0 +1,360 @@
+// Byte-labelled scalar graph study. Each saved model is the depth,
+// eight layer slots and an affine readout of the root's history.
+pub const WORDS: usize = 20;
+
+// Fill one feature row per example with the successive root readings.
+// The last incoming sum supplies the next proposal. Scatter all edges
+// before updating any state, even for loops and repeated senders.
+fn prefix(graphs: &[u64], path: &[u64], x: &mut [u8], incoming: &mut [u64]) {
+    let mut state = [0u8;4096];
+    let mut sums = [0u64;4096];
+    let mut at = 0usize;
+    let mut row = 0usize;
+    let dim = path.len()+1;
+    while at < graphs.len() {
+        let n = graphs[at] as usize;
+        let m = graphs[at+1] as usize;
+        let root = graphs[at+2] as usize;
+        for v in 0usize..n { state[v] = graphs[at+4+v] as u8; }
+        for k in 0usize..dim {
+            x[row*dim+k] = state[root];
+            for v in 0usize..n { sums[v] = 0; }
+            for e in 0usize..m {
+                let pair = graphs[at+4+n+2*e];
+                sums[(pair/65536) as usize] += state[(pair%65536) as usize] as u64;
+            }
+            if k == path.len() {
+                incoming[row] = sums[root];
+            } else {
+                for v in 0usize..n { state[v] = beam::activate(path[k],state[v],sums[v]); }
+            }
+        }
+        at += 4+n+2*m;
+        row += 1;
+    }
+}
+
+pub fn predict(g: &[u64], model: &[u64]) -> Option<u8> uses alloc {
+    if model.len() != WORDS || model[0] == 0 || model[0] > 8 || !data::valid(&g,1,0) { return None; }
+    let dim = (model[0] as usize)+1;
+    for i in 1usize..dim {
+        if !beam::valid(model[i]) { return None; }
+    }
+    let mut row = [0u8;9];
+    let mut sum = [0u64;1];
+    prefix(&g,&model[1..dim],&mut row,&mut sum);
+    affine::predict(&row[0..dim],&model[9..11+dim])
+}
+
+// A constant column cannot contribute after centering. In particular,
+// all paths can be uninformative until a distant signal arrives.
+fn evaluate(x: &[u8], sums: &[u64], basis: &[u64], dim: usize, layer: u64,
+            column: &mut [u8]) -> u64 {
+    let mut varies = false;
+    for i in 0usize..column.len() {
+        column[i] = beam::activate(layer,x[(i+1)*dim-1],sums[i]);
+        if column[i] != column[0] { varies = true; }
+    }
+    if !varies { return u64::MAX; }
+    match affine::incremental_loss(&basis,&column) {
+        Some(loss) => loss,
+        None => u64::MAX,
+    }
+}
+
+fn propose(x: &[u8], sums: &[u64], y: &[u8], path: &mut [u64],
+           entries: &mut [u64], prior: usize) -> Option<usize> uses alloc {
+    let depth = path.len();
+    let end = depth-1;
+    let basis = affine::prepare(&x[0..depth*y.len()],&y,depth)?;
+    let mut size = prior;
+    let mut column = [0u8;4096];
+    let directions = [-2i64,-1,1,2];
+    for a in 0usize..5 {
+        for b in 0usize..4 {
+            for k in 0usize..17 {
+                path[end] = beam::layer((a as i64)-2,directions[b],beam::grid(k));
+                let loss = evaluate(&x,&sums,&basis,depth,path[end],&mut column[0..y.len()]);
+                if loss != u64::MAX { size = beam::offer(&mut entries,size,&path[0..depth],loss); }
+            }
+        }
+    }
+    Some(size)
+}
+
+fn extend(graphs: &[u64], y: &[u8], depth: usize, paths: &[u64], count: usize,
+          entries: &mut [u64]) -> usize uses alloc {
+    let mut x = [0u8;36864];
+    let mut sums = [0u64;4096];
+    let mut path = [0u64;8];
+    let mut size = 0usize;
+    let end = depth-1;
+    for i in 0usize..count {
+        for j in 0usize..end { path[j] = paths[8*i+j]; }
+        prefix(&graphs,&path[0..end],&mut x,&mut sums);
+        let mut varies = false;
+        for j in 1usize..y.len() {
+            if sums[j] != sums[0] || x[j*depth+end] != x[end] { varies = true; break; }
+        }
+        if !varies { continue; }
+        let proposed = propose(&x,&sums,&y,&mut path[0..depth],&mut entries,size);
+        size = match proposed {
+            Some(new_size) => new_size,
+            None => size,
+        };
+    }
+    size
+}
+
+// A change before the final layer affects all its descendants. For a
+// final bias change only the new column needs to be projected.
+fn trial(graphs: &[u64], y: &[u8], path: &[u64], column: &mut [u8]) -> Option<u64> uses alloc {
+    let mut x = [0u8;36864];
+    let mut sums = [0u64;4096];
+    let dim = path.len();
+    prefix(&graphs,&path[0..dim-1],&mut x,&mut sums);
+    let basis = affine::prepare(&x[0..dim*y.len()],&y,dim)?;
+    Some(evaluate(&x,&sums,&basis,dim,path[dim-1],&mut column))
+}
+
+fn adjust(graphs: &[u64], y: &[u8], path: &mut [u64], i: usize, initial: u64,
+          basis: &[u64], x: &[u8], sums: &[u64]) -> u64 uses alloc {
+    let mut loss = initial;
+    let mut column = [0u8;4096];
+    let mut step = 16i64;
+    while step != 0 {
+        let start = (path[i]%511) as i64;
+        for sign in 0usize..2 {
+            let bias = if sign == 0 { start-step } else { start+step };
+            if bias < 0 || bias > 510 { continue; }
+            let saved = path[i];
+            path[i] = (saved/511)*511+(bias as u64);
+            let mut score = u64::MAX;
+            if basis.len() == 0 {
+                score = match trial(&graphs,&y,&path,&mut column[0..y.len()]) {
+                    Some(value) => value,
+                    None => u64::MAX,
+                };
+            } else {
+                score = evaluate(&x,&sums,&basis,path.len(),path[i],&mut column[0..y.len()]);
+            }
+            if score < loss {
+                loss = score;
+                if loss == 0 { return 0; }
+            } else { path[i] = saved; }
+        }
+        step = step/2;
+    }
+    loss
+}
+
+fn refine(graphs: &[u64], y: &[u8], path: &mut [u64], initial: u64) -> u64 uses alloc {
+    if initial == 0 { return 0; }
+    let mut loss = initial;
+    let mut x = [0u8;36864];
+    let mut sums = [0u64;4096];
+    let dim = path.len();
+    for i in 0usize..(dim-1) {
+        loss = adjust(&graphs,&y,&mut path,i,loss,&sums[0..0],&x,&sums);
+        if loss == 0 { return 0; }
+    }
+    prefix(&graphs,&path[0..dim-1],&mut x,&mut sums);
+    match last_bias(&graphs,&y,&mut path,loss,&x,&sums) {
+        Some(value) => value,
+        None => loss,
+    }
+}
+
+fn last_bias(graphs: &[u64], y: &[u8], path: &mut [u64], loss: u64,
+             x: &[u8], sums: &[u64]) -> Option<u64> uses alloc {
+    let dim = path.len();
+    let basis = affine::prepare(&x[0..dim*y.len()],&y,dim)?;
+    Some(adjust(&graphs,&y,&mut path,dim-1,loss,&basis,&x,&sums))
+}
+
+fn readout_score(x: &[u8], y: &[u8], dim: usize, saved: &mut [u64]) -> Option<u64> uses alloc {
+    let model = affine::fit(&x,&y,dim)?;
+    if model[dim-1] == 0 { return None; }
+    let mut peak = 0u64;
+    let mut total = 0u64;
+    for j in 0usize..y.len() {
+        let a = y[j] as u64;
+        let b = affine::predict(&x[j*dim..(j+1)*dim],&model)?;
+        let v = b as u64;
+        let d = if v > a { v-a } else { a-v };
+        if d > peak { peak = d; }
+        total += d;
+    }
+    for i in 0usize..model.len() { saved[i] = model[i]; }
+    Some((peak << 32) | total)
+}
+
+// Rank integer readouts by largest absolute error, then total absolute
+// error. A layer unused after quantization adds no model at that depth.
+fn select(graphs: &[u64], y: &[u8], entries: &[u64], size: usize,
+          depth: usize, out: &mut Vec<u64>) -> bool uses alloc {
+    let mut x = [0u8;36864];
+    let mut sums = [0u64;4096];
+    let mut best = u64::MAX;
+    let mut winner = [0u64;20];
+    let dim = depth+1;
+    for i in 0usize..size {
+        let start = 9*i+1;
+        prefix(&graphs,&entries[start..start+depth],&mut x,&mut sums);
+        let mut model = [0u64;11];
+        let score = match readout_score(&x[0..dim*y.len()],&y,dim,&mut model) {
+            Some(loss) => loss,
+            None => u64::MAX,
+        };
+        if score < best {
+            best = score;
+            winner[0] = depth as u64;
+            for j in 0usize..depth { winner[1+j] = entries[start+j]; }
+            for j in 0usize..model.len() { winner[9+j] = model[j]; }
+            if best == 0 { break; }
+        }
+    }
+    if best != u64::MAX {
+        for i in 0usize..WORDS { vec_push(&mut out,winner[i]); }
+    }
+    best == 0
+}
+
+pub fn fit(graphs: &[u64], hops: usize) -> Option<Vec<u64>> uses alloc {
+    if hops == 0 || hops > 8 { return None; }
+    let mut ids = [0usize;4096];
+    let mut tags = [0usize;4096];
+    let mut labels = [0u8;4096];
+    let n = data::order(&graphs,1,0,&labels[0..0],1,data::scope(false),&mut ids,&mut tags)?;
+    // Keep the original example order for all projections, even for
+    // ties. Discard disconnected vertices once before beginning search.
+    data::index(&graphs,&mut ids[0..n]);
+    for i in 0usize..n { labels[i] = graphs[ids[i]+3] as u8; }
+    let visible = data::neighborhoods(&graphs,&ids[0..n],n,hops)?;
+    let mut entries = [0u64;108];
+    let mut next = [0u64;108];
+    let mut paths = [0u64;1024];
+    let mut size = 0usize;
+    let mut out: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut out,WORDS*hops) { return None; }
+    for depth in 1usize..(hops+1) {
+        let count = beam::seeds(&entries,size,depth-1,&mut paths);
+        let total = extend(&visible,&labels[0..n],depth,&paths,count,&mut next);
+        size = 0;
+        for i in 0usize..total {
+            let start = 9*i+1;
+            let before = next[9*i];
+            let loss = refine(&visible,&labels[0..n],&mut next[start..start+depth],before);
+            size = beam::offer(&mut entries,size,&next[start..start+depth],loss);
+        }
+        if select(&visible,&labels[0..n],&entries,size,depth,&mut out) { break; }
+    }
+    Some(out)
+}
+
+fn length(graphs: &[u64], hops: usize) -> Option<usize> uses alloc {
+    let models = fit(&graphs,hops)?;
+    Some(models.len())
+}
+
+#[test]
+fn cycles_and_refusals() uses alloc {
+    let mut graph = [3u64,5,0,0,2,3,5,65536,0,65536,0,65537,0,131073,0,2,0];
+    let expected = [5u8,3,7];
+    let mut model = [0u64;20];
+    for i in 1usize..4 {
+        model[0] = i as u64;
+        model[i] = beam::layer(0,1,0);
+        model[9+i] = 1;
+        model[11+i] = 1;
+        assert predict(&graph,&model) == Some(expected[i-1]);
+        model[9+i] = 0;
+        model[11+i] = 0;
+    }
+    model[12] = 1;
+    assert predict(&graph,&model) == None;
+    model[14] = 1;
+    assert predict(&graph,&model) == Some(7u8);
+    model[9] = 0x7fffffffffffffff;
+    assert predict(&graph,&model) == None;
+    model[9] = 0;
+    assert length(&graph,0) == None && length(&graph,9) == None;
+    assert length(&graph[0..16],1) == None;
+    graph[7] = 3;
+    assert length(&graph,1) == None && predict(&graph,&model) == None;
+}
+
+fn draw(state: &mut [u64], n: usize) -> usize {
+    let mut x = state[0];
+    // Xorshift64 discards high bits on the two left shifts.
+    x = x ^ (x *% 8192);
+    x = x ^ (x >> 7);
+    x = x ^ (x *% 131072);
+    state[0] = x;
+    (x%(n as u64)) as usize
+}
+
+// Count each sender's excess over 37, including all its own senders.
+// This nested scan is independent of the fitter's synchronous updates.
+fn excess(g: &[u64]) -> u8 {
+    let start = 4+(g[0] as usize);
+    let mut score = 0u64;
+    for i in 0usize..(g[1] as usize) {
+        let pair = g[start+2*i];
+        if pair/65536 == g[2] {
+            let sender = pair%65536;
+            let mut sum = g[4+(sender as usize)];
+            for j in 0usize..(g[1] as usize) {
+                let edge = g[start+2*j];
+                if edge/65536 == sender { sum += g[4+((edge%65536) as usize)]; }
+            }
+            if sum > 37 { score += sum-37; }
+        }
+    }
+    if score > 255 { return 255; }
+    score as u8
+}
+
+fn threshold() -> Option<()> uses alloc {
+    let mut g: Vec<u64> = vec_new();
+    let mut seed = [17u64];
+    let mut split = 0usize;
+    assert vec_try_reserve(&mut g,128*48);
+    for i in 0usize..128 {
+        let at = g.len();
+        let n = 3+draw(&mut seed,7);
+        vec_push(&mut g,n as u64);
+        for j in 0usize..3 { vec_push(&mut g,0u64); }
+        for j in 0usize..n { vec_push(&mut g,draw(&mut seed,192) as u64); }
+        let m = n+draw(&mut seed,n);
+        g[at+1] = m as u64;
+        for j in 0usize..m {
+            let from = draw(&mut seed,n);
+            let to = draw(&mut seed,n);
+            vec_push(&mut g,(from+65536*to) as u64);
+            vec_push(&mut g,0u64);
+        }
+        g[at+2] = draw(&mut seed,n) as u64;
+        if i < 96 {
+            let label = excess(&g[at..g.len()]);
+            g[at+3] = label as u64;
+            split = g.len();
+        }
+    }
+    let models = fit(&g[0..split],3)?;
+    assert models.len() >= WORDS;
+    let last = models.len()-WORDS;
+    assert models[last] == 2 && models[last+1] == beam::layer(1,1,-37);
+    assert models[last+2] == beam::layer(0,1,0);
+    for i in 96usize..128 {
+        let end = split+data::length(&g,split);
+        assert predict(&g[split..end],&models[last..models.len()]) == Some(excess(&g[split..end]));
+        split = end;
+    }
+    Some(())
+}
+
+#[test]
+fn between_grid_points() uses alloc {
+    assert threshold() == Some(());
+}

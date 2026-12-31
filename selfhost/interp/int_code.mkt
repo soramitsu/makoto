@@ -1,0 +1,698 @@
+// Specification expressions as code for the stack machine in int_eval.
+//
+// The reference evaluator recurses over the tree. Recursive specification
+// functions reach a depth of 1,000 calls, which the C stack of a seed-built
+// tool does not hold, so every expression becomes a flat unit once and runs
+// on explicit stacks.
+//
+// An instruction is one word, the operation in bits 0..8, the evaluation
+// steps to charge first in bits 8..32 and an operand above, followed by the
+// words noted at each operation. Every node costs one step on entry. Steps
+// of nested entries with nothing in between are charged together: once the
+// limit is exceeded, every later node fails in the same way, so only the
+// final message could tell the difference, and it is the same.
+//
+// An expression leaves one value. A failed operation unwinds to the
+// innermost region [start, end) of its unit that contains it. The failure
+// becomes the value of that operand and execution continues at `end`.
+// Operators that evaluate both operands before they report a failure, the
+// connectives and the quantifiers use regions. The table lists inner
+// regions first, so the first match is the innermost.
+use image::Image;
+use image::get;
+use image::len;
+use image::item;
+use image::tag;
+use image::payload;
+use core_ids::TY_MATHNAT;
+use core_ids::SPEC_KIND;
+use core_ids::SPEC_SPAN;
+use core_ids::SPEC_TY;
+use core_ids::SPECKIND_LOCAL;
+use core_ids::SPECKIND_BOUND;
+use core_ids::SPECKIND_SELFVALUE;
+use core_ids::SPECKIND_RESULT;
+use core_ids::SPECKIND_UNIT;
+use core_ids::SPECKIND_COERCE;
+use core_ids::SPECKIND_SEQCONCAT;
+use core_ids::SPECKIND_BIGBITS;
+use core_ids::SPECKIND_OLD;
+use core_ids::SPECKIND_INT;
+use core_ids::SPECKIND_BOOL;
+use core_ids::SPECKIND_INTMIN;
+use core_ids::SPECKIND_INTMAX;
+use core_ids::SPECKIND_LIFT;
+use core_ids::SPECKIND_NOT;
+use core_ids::SPECKIND_NEG;
+use core_ids::SPECKIND_BINARY;
+use core_ids::SPECKIND_MACHINE;
+use core_ids::SPECKIND_FIELD;
+use core_ids::SPECKIND_VIEW;
+use core_ids::SPECKIND_SEQLEN;
+use core_ids::SPECKIND_SEQINDEX;
+use core_ids::SPECKIND_SEQUPDATE;
+use core_ids::SPECKIND_SEQSUBRANGE;
+use core_ids::SPECKIND_SEQPUSH;
+use core_ids::SPECKIND_SEQEMPTY;
+use core_ids::SPECKIND_SEQLIT;
+use core_ids::SPECKIND_CALL;
+use core_ids::SPECKIND_IF;
+use core_ids::SPECKIND_MATCH;
+use core_ids::SPECKIND_LET;
+use core_ids::SPECKIND_FORALL;
+use core_ids::SPECKIND_EXISTS;
+use core_ids::SPECKIND_STRUCT;
+use core_ids::SPECKIND_ARRAY;
+use core_ids::SPECKIND_REPEAT;
+use core_ids::SPECKIND_SOME;
+use core_ids::SPECKIND_NONE;
+use core_ids::SPECKIND_VARIANT;
+use core_ids::SPECKIND_MAPEMPTY;
+use core_ids::SPECKIND_MAPINSERT;
+use core_ids::SPECKIND_MAPREMOVE;
+use core_ids::SPECKIND_MAPGET;
+use core_ids::SPECKIND_MAPDOM;
+use core_ids::SPECKIND_SETEMPTY;
+use core_ids::SPECKIND_SETINSERT;
+use core_ids::SPECKIND_SETREMOVE;
+use core_ids::SPECKIND_SETCONTAINS;
+use core_ids::SPECKIND_SETLEN;
+use core_ids::SPECKIND_TAG;
+use core_ids::SPECKIND_CAPACITY;
+use core_ids::SPECBITS_0;
+use core_ids::SPECBITS_1;
+use core_ids::SPECVARIANT_0;
+use core_ids::SPECVARIANT_1;
+use core_ids::SPECVARIANT_2;
+use core_ids::SPECBIND_BINDERS;
+use core_ids::SPECBIND_VARIANT;
+use core_ids::SPECPATTERN_SOME;
+use core_ids::SPECPATTERN_VARIANT;
+use core_ids::SPECPATTERN_INT;
+use core_ids::SPECPATTERN_BOOL;
+use core_ids::SPECPATTERN_BIND;
+use core_ids::SPECBINOP_AND;
+use core_ids::SPECBINOP_IMPLIES;
+use core_ids::SPECBINARY_0;
+use core_ids::SPECBINARY_1;
+use core_ids::SPECBINARY_2;
+use core_ids::SPECMACHINE_0;
+use core_ids::SPECMACHINE_1;
+use core_ids::SPECMACHINE_2;
+use core_ids::SPECFIELD_0;
+use core_ids::SPECFIELD_1;
+use core_ids::SPECPAIR_0;
+use core_ids::SPECPAIR_1;
+use core_ids::SPECTRIPLE_0;
+use core_ids::SPECTRIPLE_1;
+use core_ids::SPECTRIPLE_2;
+use core_ids::SPECCALL_0;
+use core_ids::SPECCALL_1;
+use core_ids::SPECMATCH_0;
+use core_ids::SPECMATCH_1;
+use core_ids::SPECLET_0;
+use core_ids::SPECLET_1;
+use core_ids::SPECLET_2;
+use core_ids::QUANTIFIER_0;
+use core_ids::QUANTIFIER_1;
+use core_ids::SPECSTRUCT_0;
+use core_ids::SPECSTRUCT_1;
+use core_ids::SPECREPEAT_0;
+use core_ids::SPECREPEAT_1;
+use core_ids::BINDER_ID;
+use core_ids::BINDER_NAME;
+use core_ids::BINDER_RANGE;
+use core_ids::SPECARM_BODY;
+use core_ids::SPECARM_PATTERN;
+use core_ids::CLAUSE_PROP;
+use core_ids::SPECFN_BODY;
+use core_ids::SPECFN_PARAMS;
+use core_ids::SPECFN_REQUIRES;
+use int_heap::V;
+use int_heap::Heap;
+
+pub const STEP: u64 = 0;
+pub const LOCAL: u64 = 1;          // local
+pub const LOCAL_OLD: u64 = 2;      // local
+pub const PICK: u64 = 3;           // stack slot of the frame
+pub const OUTER: u64 = 4;          // binder of an enclosing ghost statement
+pub const RESULT: u64 = 5;
+pub const PUSH: u64 = 6;           // tag, payload
+pub const REFUSE: u64 = 7;         // message, argument
+pub const ENTRY: u64 = 8;
+pub const NATURAL: u64 = 9;        // span
+pub const REFINE: u64 = 10;        // type, span
+pub const NOT: u64 = 11;
+pub const NEG: u64 = 12;
+pub const BINARY: u64 = 13;        // SpecBinOp, span
+pub const LEFT: u64 = 14;          // SpecBinOp, end
+pub const RIGHT: u64 = 15;         // SpecBinOp
+pub const JUMP: u64 = 16;          // target
+pub const BRANCH: u64 = 17;        // target if false
+pub const FIELD: u64 = 18;         // index
+pub const LENGTH: u64 = 19;
+pub const INDEX: u64 = 20;         // span
+pub const UPDATE: u64 = 21;        // span
+pub const SUBRANGE: u64 = 22;      // span
+pub const APPEND: u64 = 23;
+pub const CONCAT: u64 = 24;
+pub const SEQUENCE: u64 = 25;      // count
+pub const REPEAT: u64 = 26;        // count
+pub const RECORD: u64 = 27;        // count, tag
+pub const PRESENT: u64 = 28;
+pub const CHOICE: u64 = 29;        // count, tag, variant
+pub const MACHINE: u64 = 30;       // op | type << 4 | count << 8, span
+pub const BITS: u64 = 31;          // op | count << 4
+pub const CALL: u64 = 32;          // function, count, span
+pub const REQUIRE: u64 = 33;       // clause number
+pub const RETURN: u64 = 34;
+pub const TRUTH: u64 = 35;
+pub const ARM: u64 = 36;           // kind, next, first, second
+pub const SLIDE: u64 = 37;         // values below the result
+pub const RANGE: u64 = 38;
+pub const HEAD: u64 = 39;          // forall, end
+pub const NEXT: u64 = 40;          // forall, head, end
+pub const MAP_INSERT: u64 = 41;
+pub const MAP_REMOVE: u64 = 42;
+pub const MAP_GET: u64 = 43;
+pub const MAP_DOMAIN: u64 = 44;
+pub const SET_INSERT: u64 = 45;
+pub const SET_REMOVE: u64 = 46;
+pub const SET_CONTAINS: u64 = 47;
+pub const SET_LENGTH: u64 = 48;
+pub const TAG: u64 = 49;
+pub const CAPACITY: u64 = 50;      // whether the operand is a chain of selectors
+
+// Messages of REFUSE. The argument is a number or a string identity.
+pub const NO_LOCAL: u64 = 0;
+pub const NO_BINDER: u64 = 1;
+pub const NO_SELF: u64 = 2;
+pub const NO_RESULT: u64 = 3;
+pub const NO_ENTRY: u64 = 4;
+pub const BAD_INTEGER: u64 = 5;
+pub const NO_ARM: u64 = 6;
+pub const UNBOUNDED: u64 = 7;
+pub const NO_OPERANDS: u64 = 8;
+pub const NOT_A_REFINEMENT: u64 = 9;
+
+// What an expression may refer to: the slots of a frame, the parameters of
+// a specification function, or `self`.
+pub const FRAME: u64 = 0;
+pub const PARAMS: u64 = 1;
+pub const SELF: u64 = 2;
+
+pub struct Code {
+    pub words: Vec<u64>,
+    // Start, end and stack depth of each region.
+    pub regions: Vec<u64>,
+    // Constants of the units, owned here.
+    pool: Vec<u64>,
+    pending: u64,
+    // Binder identities and their stack slots, innermost last.
+    scope: Vec<u64>,
+    bound: usize,
+    mode: u64,
+    params: u64,
+    // Units by the address of their expression.
+    keys: Vec<u64>,
+    units: Vec<u64>,
+    count: usize,
+    // Decimal strings already converted, two cells per string identity.
+    pub numbers: Vec<u64>,
+}
+
+pub fn code() -> Code uses alloc {
+    let mut c = Code { words: vec_new(), regions: vec_new(), pool: vec_new(), pending: 0, scope: vec_new(), bound: 0,
+        mode: 0, params: 0, keys: vec_new(), units: vec_new(), count: 0, numbers: vec_new() };
+    int_heap::widen(&mut c.keys,1024);
+    int_heap::widen(&mut c.units,1024);
+    c
+}
+
+fn add(out: &mut Vec<u64>, x: u64) uses alloc {
+    let ok = vec_try_reserve(&mut out,1);
+    assert ok;
+    vec_push(&mut out,x);
+}
+
+// The integer named by a decimal string of the program, without a type.
+// EMPTY when it is not a number. The table keeps the reference.
+pub fn number(c: &mut Code, h: &mut Heap, p: &Image, text: u64) -> V uses alloc {
+    let k = text as usize;
+    if 2*k+1 >= c.numbers.len() { int_heap::widen(&mut c.numbers,2*(image::string_count(&p)+1)); }
+    if c.numbers[2*k] == 0 {
+        let v = match int_heap::parse(&mut h,int_heap::MATH,&p.bytes[p.starts[k]..p.starts[k+1]]) {
+            Some(n) => n,
+            None => int_heap::plain(int_heap::UNIT),
+        };
+        c.numbers[2*k] = v.t;
+        c.numbers[2*k+1] = v.d;
+    }
+    let v = V { t: c.numbers[2*k], d: c.numbers[2*k+1] };
+    if v.t == int_heap::UNIT { return int_heap::plain(int_heap::EMPTY); }
+    v
+}
+
+// ---- Emission ------------------------------------------------------------------
+
+fn op(c: &mut Code, k: u64, operand: u64) uses alloc {
+    add(&mut c.words,k | (c.pending << 8) | (operand << 32));
+    c.pending = 0;
+}
+
+// The address of the next instruction. Steps belong to the path so far.
+fn label(c: &mut Code) -> u64 uses alloc {
+    if c.pending != 0 { op(&mut c,STEP,0); }
+    c.words.len() as u64
+}
+
+fn refuse(c: &mut Code, message: u64, argument: u64) uses alloc {
+    op(&mut c,REFUSE,message);
+    add(&mut c.words,argument);
+}
+
+fn constant(c: &mut Code, v: V) uses alloc {
+    if int_heap::is_block(v) { add(&mut c.pool,v.t); add(&mut c.pool,v.d); }
+    op(&mut c,PUSH,0);
+    add(&mut c.words,v.t);
+    add(&mut c.words,v.d);
+}
+
+fn close(c: &mut Code, start: u64, depth: usize) uses alloc {
+    let end = label(&mut c);
+    add(&mut c.regions,start);
+    add(&mut c.regions,end);
+    add(&mut c.regions,depth as u64);
+}
+
+fn bind(c: &mut Code, id: u64, depth: usize) uses alloc {
+    let k = 2*c.bound;
+    int_heap::grow(&mut c.scope,k+2);
+    c.scope[k] = id;
+    c.scope[k+1] = depth as u64;
+    c.bound += 1;
+}
+
+fn fix(c: &mut Code, at: usize) uses alloc {
+    let here = label(&mut c);
+    c.words[at] = here;
+}
+
+// Whether an expression only selects from a local or the result. Such a
+// chain keeps sight of the executable value, and of a Vec's capacity.
+fn is_chain(p: &Image, e: u64) -> bool {
+    let mut at = e;
+    while true {
+        let kind = get(&p,at,SPEC_KIND);
+        let k = tag(&p,kind);
+        if k == SPECKIND_LOCAL || k == SPECKIND_RESULT { return true; }
+        if k == SPECKIND_FIELD { at = get(&p,payload(&p,kind),SPECFIELD_0); }
+        else if k == SPECKIND_VIEW || k == SPECKIND_OLD { at = payload(&p,kind); }
+        else { return false; }
+    }
+    false
+}
+
+fn list_of(c: &mut Code, h: &mut Heap, p: &Image, items: u64, depth: usize, entry: bool, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    for i in 0usize..len(&p,items) { expression(&mut c,&mut h,&p,item(&p,items,i),depth+i,entry,fuel-1); }
+}
+
+// Emit `e` with `depth` values of the frame below it. `entry` selects the
+// entry state inside old(..).
+fn expression(c: &mut Code, h: &mut Heap, p: &Image, e: u64, depth: usize, entry: bool, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let f = fuel-1;
+    let d = depth;
+    let kind = get(&p,e,SPEC_KIND);
+    let span = get(&p,e,SPEC_SPAN);
+    let k = tag(&p,kind);
+    let v = payload(&p,kind);
+    c.pending += 1;
+    if c.pending > 10000 { op(&mut c,STEP,0); }
+    if k == SPECKIND_LOCAL {
+        if c.mode == FRAME { op(&mut c,if entry { LOCAL_OLD } else { LOCAL },v); return; }
+        if c.mode == PARAMS {
+            let mut i = len(&p,c.params);
+            while i > 0 {
+                i -= 1;
+                if item(&p,c.params,i) == v { op(&mut c,PICK,i as u64); return; }
+            }
+        }
+        refuse(&mut c,NO_LOCAL,v);
+        return;
+    }
+    if k == SPECKIND_BOUND {
+        let mut i = c.bound;
+        while i > 0 {
+            i -= 1;
+            if c.scope[2*i] == v { let slot = c.scope[2*i+1]; op(&mut c,PICK,slot); return; }
+        }
+        if c.mode == FRAME { op(&mut c,OUTER,v); } else { refuse(&mut c,NO_BINDER,v); }
+        return;
+    }
+    if k == SPECKIND_SELFVALUE {
+        if c.mode == SELF { op(&mut c,PICK,0); } else { refuse(&mut c,NO_SELF,0); }
+        return;
+    }
+    if k == SPECKIND_RESULT {
+        if c.mode == FRAME { op(&mut c,RESULT,0); } else { refuse(&mut c,NO_RESULT,0); }
+        return;
+    }
+    if k == SPECKIND_UNIT { constant(&mut c,int_heap::plain(int_heap::UNIT)); return; }
+    if k == SPECKIND_COERCE {
+        expression(&mut c,&mut h,&p,v,d,entry,f);
+        let to = get(&p,e,SPEC_TY);
+        let from = get(&p,v,SPEC_TY);
+        if tag(&p,to) == TY_MATHNAT && tag(&p,from) != TY_MATHNAT { op(&mut c,NATURAL,0); add(&mut c.words,span); }
+        let ids = int_types::missing(&p,from,to);
+        for i in 0usize..ids.len() { op(&mut c,REFINE,ids[i]); add(&mut c.words,span); }
+        return;
+    }
+    if k == SPECKIND_LIFT || k == SPECKIND_VIEW { expression(&mut c,&mut h,&p,v,d,entry,f); return; }
+    if k == SPECKIND_OLD {
+        if c.mode != FRAME { refuse(&mut c,NO_ENTRY,0); return; }
+        op(&mut c,ENTRY,0);
+        expression(&mut c,&mut h,&p,v,d,true,f);
+        return;
+    }
+    if k == SPECKIND_INT {
+        let n = number(&mut c,&mut h,&p,v);
+        if n.t == int_heap::EMPTY { refuse(&mut c,BAD_INTEGER,v); return; }
+        // The table owns the block for as long as the code exists.
+        op(&mut c,PUSH,0);
+        add(&mut c.words,n.t);
+        add(&mut c.words,n.d);
+        return;
+    }
+    if k == SPECKIND_BOOL { constant(&mut c,int_heap::boolean(v == 1)); return; }
+    if k == SPECKIND_INTMIN { let n = int_heap::min_of(&mut h,v,int_heap::MATH); constant(&mut c,n); return; }
+    if k == SPECKIND_INTMAX { let n = int_heap::max_of(&mut h,v,int_heap::MATH); constant(&mut c,n); return; }
+    if k == SPECKIND_NOT { expression(&mut c,&mut h,&p,v,d,entry,f); op(&mut c,NOT,0); return; }
+    if k == SPECKIND_NEG { expression(&mut c,&mut h,&p,v,d,entry,f); op(&mut c,NEG,0); return; }
+    if k == SPECKIND_BINARY {
+        let o = get(&p,v,SPECBINARY_0);
+        let connective = o >= SPECBINOP_AND && o <= SPECBINOP_IMPLIES;
+        let start = c.words.len() as u64;
+        expression(&mut c,&mut h,&p,get(&p,v,SPECBINARY_1),d,entry,f);
+        close(&mut c,start,d);
+        let mut hole = 0usize;
+        if connective { op(&mut c,LEFT,o); hole = c.words.len(); add(&mut c.words,0); }
+        let middle = c.words.len() as u64;
+        expression(&mut c,&mut h,&p,get(&p,v,SPECBINARY_2),d+1,entry,f);
+        close(&mut c,middle,d+1);
+        if connective { op(&mut c,RIGHT,o); fix(&mut c,hole); return; }
+        op(&mut c,BINARY,o);
+        add(&mut c.words,span);
+        return;
+    }
+    if k == SPECKIND_BIGBITS {
+        let args = get(&p,v,SPECBITS_1);
+        let n = len(&p,args);
+        if n == 0 { refuse(&mut c,NO_OPERANDS,0); return; }
+        list_of(&mut c,&mut h,&p,args,d,entry,f);
+        op(&mut c,BITS,get(&p,v,SPECBITS_0) | ((n as u64) << 4));
+        return;
+    }
+    if k == SPECKIND_MACHINE {
+        let args = get(&p,v,SPECMACHINE_2);
+        list_of(&mut c,&mut h,&p,args,d,entry,f);
+        op(&mut c,MACHINE,get(&p,v,SPECMACHINE_0) | (get(&p,v,SPECMACHINE_1) << 4) | ((len(&p,args) as u64) << 8));
+        add(&mut c.words,span);
+        return;
+    }
+    if k == SPECKIND_FIELD {
+        expression(&mut c,&mut h,&p,get(&p,v,SPECFIELD_0),d,entry,f);
+        op(&mut c,FIELD,get(&p,v,SPECFIELD_1));
+        return;
+    }
+    if k == SPECKIND_SEQLEN { expression(&mut c,&mut h,&p,v,d,entry,f); op(&mut c,LENGTH,0); return; }
+    if k == SPECKIND_SEQEMPTY { constant(&mut c,int_heap::plain(int_heap::ARRAY)); return; }
+    if k == SPECKIND_SEQLIT || k == SPECKIND_ARRAY {
+        list_of(&mut c,&mut h,&p,v,d,entry,f);
+        op(&mut c,SEQUENCE,len(&p,v) as u64);
+        return;
+    }
+    if k == SPECKIND_CALL {
+        let args = get(&p,v,SPECCALL_1);
+        list_of(&mut c,&mut h,&p,args,d,entry,f);
+        op(&mut c,CALL,get(&p,v,SPECCALL_0));
+        add(&mut c.words,len(&p,args) as u64);
+        add(&mut c.words,span);
+        return;
+    }
+    if k == SPECKIND_IF {
+        expression(&mut c,&mut h,&p,get(&p,v,SPECTRIPLE_0),d,entry,f);
+        op(&mut c,BRANCH,0);
+        let other = c.words.len();
+        add(&mut c.words,0);
+        expression(&mut c,&mut h,&p,get(&p,v,SPECTRIPLE_1),d,entry,f);
+        op(&mut c,JUMP,0);
+        let end = c.words.len();
+        add(&mut c.words,0);
+        fix(&mut c,other);
+        expression(&mut c,&mut h,&p,get(&p,v,SPECTRIPLE_2),d,entry,f);
+        fix(&mut c,end);
+        return;
+    }
+    if k == SPECKIND_MATCH {
+        expression(&mut c,&mut h,&p,get(&p,v,SPECMATCH_0),d,entry,f);
+        let arms = get(&p,v,SPECMATCH_1);
+        let mut ends: Vec<u64> = vec_new();
+        for i in 0usize..len(&p,arms) {
+            let a = item(&p,arms,i);
+            let outer = c.bound;
+            let next = pattern(&mut c,&mut h,&p,get(&p,a,SPECARM_PATTERN),d+1);
+            let n = c.bound-outer;
+            expression(&mut c,&mut h,&p,get(&p,a,SPECARM_BODY),d+1+n,entry,f);
+            c.bound = outer;
+            op(&mut c,SLIDE,(1+n) as u64);
+            op(&mut c,JUMP,0);
+            add(&mut ends,c.words.len() as u64);
+            add(&mut c.words,0);
+            fix(&mut c,next);
+        }
+        refuse(&mut c,NO_ARM,0);
+        for i in 0usize..ends.len() { fix(&mut c,ends[i] as usize); }
+        return;
+    }
+    if k == SPECKIND_LET {
+        expression(&mut c,&mut h,&p,get(&p,v,SPECLET_1),d,entry,f);
+        bind(&mut c,get(&p,get(&p,v,SPECLET_0),BINDER_ID),d);
+        expression(&mut c,&mut h,&p,get(&p,v,SPECLET_2),d+1,entry,f);
+        c.bound -= 1;
+        op(&mut c,SLIDE,1);
+        return;
+    }
+    if k == SPECKIND_FORALL || k == SPECKIND_EXISTS {
+        let binders = get(&p,v,QUANTIFIER_0);
+        for i in 0usize..len(&p,binders) {
+            let b = item(&p,binders,i);
+            if get(&p,b,BINDER_RANGE) == 0 { refuse(&mut c,UNBOUNDED,get(&p,b,BINDER_NAME)); return; }
+        }
+        quantifier(&mut c,&mut h,&p,binders,0,get(&p,v,QUANTIFIER_1),if k == SPECKIND_FORALL { 1u64 } else { 0u64 },d,entry,f);
+        return;
+    }
+    if k == SPECKIND_STRUCT {
+        let items = get(&p,v,SPECSTRUCT_1);
+        list_of(&mut c,&mut h,&p,items,d,entry,f);
+        op(&mut c,RECORD,len(&p,items) as u64);
+        add(&mut c.words,int_heap::STRUCT | (get(&p,v,SPECSTRUCT_0) << 32));
+        return;
+    }
+    if k == SPECKIND_REPEAT {
+        expression(&mut c,&mut h,&p,get(&p,v,SPECREPEAT_0),d,entry,f);
+        op(&mut c,REPEAT,get(&p,v,SPECREPEAT_1));
+        return;
+    }
+    if k == SPECKIND_SOME { expression(&mut c,&mut h,&p,v,d,entry,f); op(&mut c,PRESENT,0); return; }
+    if k == SPECKIND_NONE { constant(&mut c,int_heap::plain(int_heap::NONE)); return; }
+    if k == SPECKIND_VARIANT {
+        let items = get(&p,v,SPECVARIANT_2);
+        let ty = get(&p,v,SPECVARIANT_0) << 32;
+        let variant = get(&p,v,SPECVARIANT_1);
+        if len(&p,items) == 0 { constant(&mut c,V { t: int_heap::ENUM | ty, d: variant }); return; }
+        list_of(&mut c,&mut h,&p,items,d,entry,f);
+        op(&mut c,CHOICE,len(&p,items) as u64);
+        add(&mut c.words,int_heap::VARIANT | ty);
+        add(&mut c.words,variant);
+        return;
+    }
+    if k == SPECKIND_MAPEMPTY { constant(&mut c,int_heap::plain(int_heap::MAP)); return; }
+    if k == SPECKIND_SETEMPTY { constant(&mut c,int_heap::plain(int_heap::SET)); return; }
+    if k == SPECKIND_MAPDOM { expression(&mut c,&mut h,&p,v,d,entry,f); op(&mut c,MAP_DOMAIN,0); return; }
+    if k == SPECKIND_SETLEN { expression(&mut c,&mut h,&p,v,d,entry,f); op(&mut c,SET_LENGTH,0); return; }
+    if k == SPECKIND_TAG { expression(&mut c,&mut h,&p,v,d,entry,f); op(&mut c,TAG,0); return; }
+    if k == SPECKIND_CAPACITY {
+        let chain = c.mode == FRAME && is_chain(&p,v);
+        expression(&mut c,&mut h,&p,v,d,entry,f);
+        op(&mut c,CAPACITY,if chain { 1u64 } else { 0u64 });
+        return;
+    }
+    // The remaining kinds evaluate two or three operands in order.
+    let three = k == SPECKIND_SEQUPDATE || k == SPECKIND_SEQSUBRANGE || k == SPECKIND_MAPINSERT;
+    expression(&mut c,&mut h,&p,get(&p,v,0),d,entry,f);
+    expression(&mut c,&mut h,&p,get(&p,v,1),d+1,entry,f);
+    if three { expression(&mut c,&mut h,&p,get(&p,v,2),d+2,entry,f); }
+    if k == SPECKIND_SEQINDEX { op(&mut c,INDEX,0); add(&mut c.words,span); return; }
+    if k == SPECKIND_SEQUPDATE { op(&mut c,UPDATE,0); add(&mut c.words,span); return; }
+    if k == SPECKIND_SEQSUBRANGE { op(&mut c,SUBRANGE,0); add(&mut c.words,span); return; }
+    if k == SPECKIND_SEQPUSH { op(&mut c,APPEND,0); return; }
+    if k == SPECKIND_SEQCONCAT { op(&mut c,CONCAT,0); return; }
+    if k == SPECKIND_MAPINSERT { op(&mut c,MAP_INSERT,0); return; }
+    if k == SPECKIND_MAPREMOVE { op(&mut c,MAP_REMOVE,0); return; }
+    if k == SPECKIND_MAPGET { op(&mut c,MAP_GET,0); return; }
+    if k == SPECKIND_SETINSERT { op(&mut c,SET_INSERT,0); return; }
+    if k == SPECKIND_SETREMOVE { op(&mut c,SET_REMOVE,0); return; }
+    assert k == SPECKIND_SETCONTAINS;
+    op(&mut c,SET_CONTAINS,0);
+}
+
+// Test the value on top of the stack and bind its parts. Returns the word
+// that holds the address of the next arm.
+fn pattern(c: &mut Code, h: &mut Heap, p: &Image, at: u64, depth: usize) -> usize uses alloc {
+    let k = tag(&p,at);
+    let v = payload(&p,at);
+    let mut first = 0u64;
+    let mut second = 0u64;
+    if k == SPECPATTERN_SOME && v != 0 { first = 1; bind(&mut c,get(&p,v-1,BINDER_ID),depth); }
+    if k == SPECPATTERN_VARIANT || k == SPECPATTERN_BOOL { first = v; }
+    if k == SPECPATTERN_INT {
+        let n = number(&mut c,&mut h,&p,v);
+        first = n.t;
+        second = n.d;
+    }
+    if k == SPECPATTERN_BIND {
+        // The operands are the variant and a list of optional binders.
+        first = get(&p,v,SPECBIND_VARIANT);
+        second = get(&p,v,SPECBIND_BINDERS);
+        let mut slot = depth;
+        for i in 0usize..len(&p,second) {
+            let b = item(&p,second,i);
+            if b != 0 { bind(&mut c,get(&p,b-1,BINDER_ID),slot); slot += 1; }
+        }
+    }
+    op(&mut c,ARM,k);
+    let next = c.words.len();
+    add(&mut c.words,0);
+    add(&mut c.words,first);
+    add(&mut c.words,second);
+    next
+}
+
+// One bounded binder and what it scopes over. The loop keeps the current
+// value, the end and the first unknown instance on the stack. The current
+// value is the bound variable.
+fn quantifier(c: &mut Code, h: &mut Heap, p: &Image, binders: u64, i: usize, body: u64, all: u64, d: usize, entry: bool, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    if i == len(&p,binders) {
+        expression(&mut c,&mut h,&p,body,d,entry,fuel-1);
+        op(&mut c,TRUTH,0);
+        return;
+    }
+    let b = item(&p,binders,i);
+    let ends = get(&p,b,BINDER_RANGE)-1;
+    expression(&mut c,&mut h,&p,get(&p,ends,SPECPAIR_0),d,entry,fuel-1);
+    expression(&mut c,&mut h,&p,get(&p,ends,SPECPAIR_1),d+1,entry,fuel-1);
+    op(&mut c,RANGE,0);
+    let head = label(&mut c);
+    op(&mut c,HEAD,all);
+    let first = c.words.len();
+    add(&mut c.words,0);
+    bind(&mut c,get(&p,b,BINDER_ID),d);
+    let start = c.words.len() as u64;
+    quantifier(&mut c,&mut h,&p,binders,i+1,body,all,d+3,entry,fuel-1);
+    close(&mut c,start,d+3);
+    c.bound -= 1;
+    op(&mut c,NEXT,all);
+    add(&mut c.words,head);
+    let second = c.words.len();
+    add(&mut c.words,0);
+    fix(&mut c,first);
+    fix(&mut c,second);
+}
+
+// ---- Units -----------------------------------------------------------------------
+
+fn slot_of(c: &Code, key: u64) -> usize {
+    let size = c.keys.len();
+    let mut at = ((key *% 11400714819323198485) >> 20) as usize % size;
+    while c.keys[at] != 0 && c.keys[at] != key { at = if at+1 == size { 0usize } else { at+1 }; }
+    at
+}
+
+fn remember(c: &mut Code, key: u64, unit: u64) uses alloc {
+    if 2*(c.count+1) > c.keys.len() {
+        let size = c.keys.len();
+        let mut keys: Vec<u64> = vec_new();
+        let mut units: Vec<u64> = vec_new();
+        for i in 0usize..size { add(&mut keys,c.keys[i]); add(&mut units,c.units[i]); c.keys[i] = 0; }
+        int_heap::widen(&mut c.keys,2*size);
+        int_heap::widen(&mut c.units,2*size);
+        for i in 0usize..size {
+            if keys[i] != 0 {
+                let at = slot_of(&c,keys[i]);
+                c.keys[at] = keys[i];
+                c.units[at] = units[i];
+            }
+        }
+    }
+    let at = slot_of(&c,key);
+    c.keys[at] = key;
+    c.units[at] = unit;
+    c.count += 1;
+}
+
+// A unit starts with two words, the first region and their number.
+fn open(c: &mut Code, mode: u64, params: u64) -> usize uses alloc {
+    c.mode = mode;
+    c.params = params;
+    c.bound = 0;
+    c.pending = 0;
+    let unit = c.words.len();
+    add(&mut c.words,c.regions.len() as u64);
+    add(&mut c.words,0);
+    unit
+}
+
+fn seal(c: &mut Code, unit: usize) uses alloc {
+    op(&mut c,RETURN,0);
+    let from = c.words[unit];
+    c.words[unit+1] = (c.regions.len() as u64-from)/3;
+}
+
+// The unit of an expression in a frame, or of a refinement predicate.
+pub fn unit(c: &mut Code, h: &mut Heap, p: &Image, e: u64, mode: u64) -> usize uses alloc {
+    let at = slot_of(&c,e);
+    if c.keys[at] == e { return c.units[at] as usize; }
+    let start = open(&mut c,mode,0);
+    expression(&mut c,&mut h,&p,e,if mode == SELF { 1usize } else { 0usize },false,4096);
+    seal(&mut c,start);
+    remember(&mut c,e,start as u64);
+    start
+}
+
+// A specification function: its requires clauses, then its body. The
+// arguments are the first values of the frame.
+pub fn function(c: &mut Code, h: &mut Heap, p: &Image, f: u64) -> usize uses alloc {
+    let at = slot_of(&c,f);
+    if c.keys[at] == f { return c.units[at] as usize; }
+    let params = get(&p,f,SPECFN_PARAMS);
+    let n = len(&p,params);
+    let start = open(&mut c,PARAMS,params);
+    let clauses = get(&p,f,SPECFN_REQUIRES);
+    for i in 0usize..len(&p,clauses) {
+        expression(&mut c,&mut h,&p,get(&p,item(&p,clauses,i),CLAUSE_PROP),n,false,4096);
+        op(&mut c,REQUIRE,(i+1) as u64);
+    }
+    expression(&mut c,&mut h,&p,get(&p,f,SPECFN_BODY),n,false,4096);
+    seal(&mut c,start);
+    remember(&mut c,f,start as u64);
+    start
+}

@@ -34,8 +34,13 @@ the workflow. Use the defaults and a quiet host for measurements.
   [sequence and reduction](../../examples/learn-sequence-graph/bench/src/main.mkt)
   workloads generate reproducible inputs and independent reference answers.
   C adapters call the compiled functions and check complete buffers outside
-  the timed sections. Geometry, conic and radial check all byte pairs through
-  the public C interface and a directly linked Makoto package.
+  the timed sections.
+* The photometry example has a [Makoto driver](../../examples/learn-general/bench/src/main.mkt)
+  that compares originals and learned functions with independent formulas on
+  every input and times both. It needs only the self-hosted tools.
+* The geometry, conic and radial examples use a
+  [separate launcher](../../selfhost/learn/plane/compare.sh) that needs only
+  the self-hosted tools. It checks all byte pairs and measures no times.
 * The [stopping-function driver](../../examples/learn-function-table/bench/src/main.mkt)
   calls the freshly fitted Makoto functions directly and times them with
   `os_steady_ns()`.

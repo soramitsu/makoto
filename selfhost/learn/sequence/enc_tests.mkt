@@ -1,0 +1,162 @@
+// Compare the pooled path with separate, dense vertex predictions.
+fn check_graph(g: &[u64], model: &[u64]) -> Option<()> uses alloc {
+    let all = network::predict_multi(&g,&model,true)?;
+    let width = model[396] as usize;
+    let mut out = [33u8;4];
+    assert encoder::pool(&g,&model,&mut out[0..width]);
+    for j in 0usize..width {
+        let mut sum = 0usize;
+        for i in 0usize..(g[0] as usize) { sum += all[i*width+j] as usize; }
+        assert out[j] == if sum > 255 { 255u8 } else { sum as u8 };
+    }
+    Some(())
+}
+
+#[test]
+fn graph_order_and_pooling() uses alloc {
+    // A repeated edge, a loop and two destinations. The first depth
+    // has seven base choices and two pairs of rotated projections.
+    let g = [2u64,4,1,0,0x030207,0x090805, 65536,0x0103, 65536,0x0409, 1,0x0203, 65537,0xfa01];
+    let mut model = [0u64;397];
+    let mut out = [0u8;2];
+    for index in 0usize..18 {
+        assert encoder::graph(index,3,2,2,2,&mut model);
+        assert encoder::graph_valid(&model);
+        assert model[360] == if index < 11 { 1u64 } else { 2u64 };
+        assert check_graph(&g,&model) == Some(());
+        assert encoder::pool(&g,&model,&mut out);
+        if index == 0 { assert out[0] == 24 && out[1] == 20; }
+        if index == 1 { assert out[0] == 36 && out[1] == 30; }
+        if index == 2 { assert out[0] == 12 && out[1] == 10; }
+        if index == 3 { assert out[0] == 2 && out[1] == 2; }
+        if index == 4 { assert out[0] == 40 && out[1] == 255; }
+        if index == 5 { assert out[0] == 10 && out[1] == 7; }
+        if index == 6 { assert out[0] == 16 && out[1] == 255; }
+        if index == 7 { assert out[0] == 20 && out[1] == 24; }
+        if index == 10 { assert out[0] == 12 && out[1] == 12; }
+        if index == 11 { assert out[0] == 48 && out[1] == 40; }
+    }
+    assert !encoder::graph(18,3,2,2,2,&mut model);
+    assert encoder::graph(17,1,0,1,8,&mut model) && model[360] == 8;
+    assert !encoder::graph(18,1,0,1,8,&mut model);
+    assert !encoder::graph(0,1,0,1,0,&mut model);
+    assert !encoder::graph(0,1,0,1,9,&mut model);
+}
+
+#[test]
+fn rectangular_projections_and_refusals() uses alloc {
+    let mut g = [1u64,1,0,0,200,0,0x070a81];
+    let mut model = [0u64;397];
+    let mut out = [45u8;4];
+    assert encoder::graph(4,1,3,4,1,&mut model);
+    assert encoder::pool(&g,&model,&mut out);
+    assert out[0] == 255 && out[1] == 10 && out[2] == 7 && out[3] == 0;
+    // A partial identity cannot be fused as an all-channel offset.
+    model[41] = 255;
+    assert encoder::pool(&g,&model,&mut out);
+    assert out[0] == 255 && out[1] == 0 && out[2] == 7 && out[3] == 0;
+    assert !encoder::pool(&g,&model,&mut out[0..3]);
+    g[5] = 1;
+    assert !encoder::pool(&g,&model,&mut out);
+    assert !encoder::graph_valid(&model[0..396]);
+    model[365] = 256;
+    assert network::valid_multi(&model) && !encoder::graph_valid(&model);
+    model[365] = 255;
+    model[353] = 256;
+    assert network::valid_multi(&model) && !encoder::graph_valid(&model);
+    model[353] = 255;
+    model[396] = 3;
+    assert network::valid_multi(&model) && !encoder::graph_valid(&model);
+}
+
+#[test]
+fn selective_subtrees_and_counts() uses alloc {
+    let none = u64::MAX;
+    let nodes = [1u64,10,none,none, 2,20,none,none, 4,40,0,1, 8,80,none,none];
+    let roots = [2usize,3];
+    let first = [7u8,4,5,6,70,40,50,60,3];
+    let mut model = [0u64;144];
+    let mut out = [0u8;2];
+    for i in 0usize..9 {
+        assert encoder::tree(i,2,2,1,&mut model) && encoder::tree_valid(&model);
+        assert encoder::contexts(&nodes,&roots,&model,&mut out);
+        assert out[0] == first[i];
+        assert out[1] == if i == 8 { 1u8 } else if i >= 4 { 80u8 } else { 8u8 };
+    }
+    assert !encoder::tree(9,2,2,1,&mut model);
+    assert encoder::tree(2,2,1,4,&mut model) && model[99] == 256;
+    assert !encoder::tree(3,2,1,4,&mut model);
+    assert !encoder::tree(0,17,1,4,&mut model);
+}
+
+#[test]
+fn signed_trees_and_arbitrary_leaf() uses alloc {
+    let none = u64::MAX;
+    let nodes = [4u64,7,none,none, 200,10,none,none, 140,8,none,none, (-100i64) as% u64,1,1,2];
+    let roots = [0usize,3];
+    let mut model = [0u64;144];
+    let mut out = [99u8;4];
+    assert encoder::tree(0,2,2,2,&mut model);
+    assert encoder::contexts(&nodes,&roots,&model,&mut out);
+    // The negative parent offsets both children before saturation.
+    assert out[0] == 4 && out[1] == 7 && out[2] == 240 && out[3] == 19;
+    model[0] = 254; model[1] = 256; model[16] = 257; model[17] = 253;
+    model[96] = 265; model[97] = 250;
+    assert encoder::contexts(&nodes[0..4],&roots[0..1],&model,&mut out[0..2]);
+    assert out[0] == 13 && out[1] == 0;
+    assert encoder::contexts(&nodes,&roots,&model,&mut out);
+    assert out[0] == 13 && out[1] == 0;
+    model[109] = 256;
+    assert forest::valid(&model) && !encoder::tree_valid(&model);
+    model[109] = 255;
+    model[105] = 256;
+    assert forest::valid(&model) && !encoder::tree_valid(&model);
+    model[105] = 255;
+    model[143] = 1;
+    assert forest::valid(&model) && !encoder::tree_valid(&model);
+}
+
+#[test]
+fn strict_postorder() uses alloc {
+    let none = u64::MAX;
+    let mut nodes = [1u64,none,none, 4,none,none, 2,0,1];
+    let roots = [0usize,2];
+    let mut model = [0u64;144];
+    let mut out = [0u8;2];
+    assert encoder::tree(0,1,2,2,&mut model);
+    assert encoder::contexts(&nodes,&roots[1..2],&model,&mut out);
+    assert out[0] == 7 && out[1] == 0;
+    assert !encoder::contexts(&nodes,&roots[1..2],&model,&mut out[0..1]);
+    let mut both = [0u8;4];
+    assert !encoder::contexts(&nodes,&roots,&model,&mut both);
+    assert !encoder::contexts(&nodes[0..0],&roots[0..0],&model,&mut out[0..0]);
+    nodes[7] = 1;
+    assert !encoder::contexts(&nodes,&roots[1..2],&model,&mut out);
+    nodes[8] = 0;
+    assert !encoder::contexts(&nodes,&roots[1..2],&model,&mut out);
+    nodes[8] = none;
+    assert !encoder::contexts(&nodes,&roots[1..2],&model,&mut out);
+    assert encoder::contexts(&nodes,&roots,&model,&mut both);
+    nodes[0] = 4294967296;
+    assert !encoder::contexts(&nodes,&roots,&model,&mut both);
+    nodes[0] = (-2147483649i64) as% u64;
+    assert !encoder::contexts(&nodes,&roots,&model,&mut both);
+}
+
+#[test]
+fn deep_postorder_chain() uses alloc {
+    let mut model = [0u64;144];
+    assert encoder::tree(0,1,1,1,&mut model);
+    let mut nodes: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut nodes,524288);
+    for i in 0usize..262144 {
+        vec_push(&mut nodes,1u64);
+        let child = if i == 0 { u64::MAX } else { (i-1) as u64 };
+        vec_push(&mut nodes,child);
+    }
+    let roots = [262143usize];
+    let mut out = [0u8;1];
+    assert encoder::contexts(&nodes,&roots,&model,&mut out) && out[0] == 255;
+    nodes[524286] = (-17i64) as% u64;
+    assert encoder::contexts(&nodes,&roots,&model,&mut out) && out[0] == 238;
+}

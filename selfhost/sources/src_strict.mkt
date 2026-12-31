@@ -1,0 +1,300 @@
+// Read a TOML document that must have exactly the fields of a schema: source
+// locks, registry indexes and catalogs. The first problem in document order
+// is reported with its line, as the original reader did.
+//
+// A schema has one record per line: its name, then `field:TYPE`, or
+// `field?TYPE` when the field may be absent. A TYPE is
+//   s text      u u32       b Boolean     d digest text
+//   [T array    {T table with any keys    Name another record
+//   |Name       text, or the record Name, reported as `DependencyRequest`
+use cert_text::byte;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use std::byte_index::Key;
+use std::byte_index::compare;
+
+pub struct Fault { lo: usize, hi: usize, words: Vec<u8> }
+
+fn stop(f: &mut Fault, lo: usize, hi: usize, words: &[u8]) uses alloc {
+    f.lo = lo;
+    f.hi = hi;
+    put(&mut f.words,&words);
+}
+
+// The line that holds an offset, a marker under the range and the words.
+pub fn put_place(out: &mut Vec<u8>, source: &[u8], lo: usize, hi: usize, words: &[u8]) uses alloc {
+    let mut at = lo;
+    if source.len() == 0 { at = 0; } else if at >= source.len() { at = source.len()-1; }
+    let mut start = at;
+    while start > 0 && source[start-1] != 10 decreases start { start -= 1; }
+    let mut line = 1u64;
+    let mut i = 0usize;
+    while i < start decreases start-i { if source[i] == 10 { line += 1; } i += 1; }
+    let mut column = lo-at;
+    i = start;
+    while i < at decreases at-i { i += cert_text::scalar_size(&source,i); column += 1; }
+    let mut end = start;
+    while end < source.len() && source[end] != 10 decreases source.len()-end { end += 1; }
+    let mut width = hi-lo;
+    let left = if end-start > column { end-start-column } else { 0usize };
+    if width > left { width = left; }
+    let mut number: Vec<u8> = vec_new();
+    cert_text::number(&mut number,line);
+    put(&mut out,b"TOML parse error at line ");
+    put(&mut out,&number);
+    put(&mut out,b", column ");
+    cert_text::number(&mut out,column as u64+1);
+    byte(&mut out,10);
+    spaces(&mut out,number.len()+1);
+    put(&mut out,b"|\n");
+    put(&mut out,&number);
+    put(&mut out,b" | ");
+    put(&mut out,&source[start..end]);
+    byte(&mut out,10);
+    spaces(&mut out,number.len()+1);
+    byte(&mut out,124);
+    spaces(&mut out,column+1);
+    byte(&mut out,94);
+    i = 1;
+    while i < width decreases width-i { byte(&mut out,94); i += 1; }
+    byte(&mut out,10);
+    put(&mut out,&words);
+    byte(&mut out,10);
+}
+
+fn spaces(out: &mut Vec<u8>, n: usize) uses alloc {
+    let mut i = 0usize;
+    while i < n decreases n-i { byte(&mut out,32); i += 1; }
+}
+
+// The end of a word that ends at a space, a line end or the schema's end.
+fn word_end(schema: &[u8], at: usize) -> usize {
+    let mut i = at;
+    while i < schema.len() && schema[i] != 32 && schema[i] != 10 decreases schema.len()-i { i += 1; }
+    i
+}
+
+// Where the fields of a record start.
+fn record(schema: &[u8], name: &[u8]) -> usize {
+    let mut at = 0usize;
+    while at < schema.len() decreases schema.len()-at {
+        let end = word_end(&schema,at);
+        if compare(&schema[at..end],&name) == 0 { return end; }
+        at = end;
+        while at < schema.len() && schema[at] != 10 decreases schema.len()-at { at += 1; }
+        if at < schema.len() { at += 1; }
+    }
+    assert false;
+    0
+}
+
+// The mark between a field's name and its type.
+fn mark(schema: &[u8], at: usize) -> usize {
+    let mut i = at;
+    while schema[i] != 58 && schema[i] != 63 decreases schema.len()-i { i += 1; }
+    i
+}
+
+fn put_found(out: &mut Vec<u8>, source: &[u8], d: &Doc, n: usize) uses alloc {
+    let k = cert_value::kind(&d,n);
+    if k == cert_value::INTEGER {
+        put(&mut out,b"integer `");
+        cert_text::signed(&mut out,cert_value::value(&d,n));
+        byte(&mut out,96);
+    } else if k == cert_value::BOOL {
+        if cert_value::is_true(&d,n) { put(&mut out,b"boolean `true`"); } else { put(&mut out,b"boolean `false`"); }
+    } else if k == cert_value::STRING {
+        let words = cert_value::text(&d,n);
+        put(&mut out,b"string ");
+        src_object::quoted(&mut out,&words);
+    } else if k == cert_value::FLOAT {
+        put(&mut out,b"floating point `");
+        put(&mut out,&source[cert_value::get(&d,n,cert_value::LO)..cert_value::get(&d,n,cert_value::HI)]);
+        byte(&mut out,96);
+    } else if k == cert_value::ARRAY { put(&mut out,b"sequence"); }
+    else { put(&mut out,b"map"); }
+}
+
+// Report at a value, or at its key when it has no text of its own.
+fn at_node(f: &mut Fault, d: &Doc, n: usize, words: &[u8]) uses alloc {
+    let mut lo = cert_value::get(&d,n,cert_value::LO);
+    let mut hi = cert_value::get(&d,n,cert_value::HI);
+    if lo == NONE {
+        lo = cert_value::get(&d,n,cert_value::KEY_LO);
+        hi = cert_value::get(&d,n,cert_value::KEY_HI);
+    }
+    if lo == NONE { lo = 0; hi = 0; }
+    stop(&mut f,lo,hi,&words);
+}
+
+fn wrong(f: &mut Fault, source: &[u8], d: &Doc, n: usize, what: &[u8], expected: &[u8]) uses alloc {
+    let mut words: Vec<u8> = vec_new();
+    put(&mut words,&what);
+    put_found(&mut words,&source,&d,n);
+    put(&mut words,b", expected ");
+    put(&mut words,&expected);
+    at_node(&mut f,&d,n,&words);
+}
+
+fn unknown(f: &mut Fault, d: &Doc, n: usize, schema: &[u8], fields: usize) uses alloc {
+    let name = cert_value::key(&d,n);
+    let mut words = fill(b"unknown field `{}`, expected ",&name,b"",b"");
+    let mut count = 0usize;
+    let mut at = fields;
+    while at < schema.len() && schema[at] == 32 decreases schema.len()-at { at = word_end(&schema,at+1); count += 1; }
+    if count > 2 { put(&mut words,b"one of "); }
+    at = fields;
+    let mut i = 0usize;
+    while i < count decreases count-i {
+        if i > 0 { if count == 2 { put(&mut words,b" or "); } else { put(&mut words,b", "); } }
+        byte(&mut words,96);
+        put(&mut words,&schema[at+1..mark(&schema,at+1)]);
+        byte(&mut words,96);
+        at = word_end(&schema,at+1);
+        i += 1;
+    }
+    stop(&mut f,cert_value::get(&d,n,cert_value::KEY_LO),cert_value::get(&d,n,cert_value::KEY_HI),&words);
+}
+
+fn fields_ok(f: &mut Fault, source: &[u8], d: &Doc, n: usize, schema: &[u8], fields: usize, depth: usize) -> bool uses alloc decreases depth {
+    assert depth > 0;
+    let mut c = cert_value::first(&d,n);
+    while c != NONE {
+        let mut at = fields;
+        let mut found = false;
+        while !found && at < schema.len() && schema[at] == 32 decreases schema.len()-at {
+            let middle = mark(&schema,at+1);
+            let end = word_end(&schema,at+1);
+            if cert_value::key_is(&d,c,&schema[at+1..middle]) {
+                found = true;
+                let ok = shape_ok(&mut f,&source,&d,c,&schema,middle+1,end,depth-1);
+                if !ok { return false; }
+            }
+            at = end;
+        }
+        if !found { unknown(&mut f,&d,c,&schema,fields); return false; }
+        c = cert_value::next(&d,c);
+    }
+    let mut need = fields;
+    while need < schema.len() && schema[need] == 32 decreases schema.len()-need {
+        let middle = mark(&schema,need+1);
+        if schema[middle] == 58 && cert_value::find(&d,n,&schema[need+1..middle]) == NONE {
+            let words = fill(b"missing field `{}`",&schema[need+1..middle],b"",b"");
+            at_node(&mut f,&d,n,&words);
+            return false;
+        }
+        need = word_end(&schema,need+1);
+    }
+    true
+}
+
+fn shape_ok(f: &mut Fault, source: &[u8], d: &Doc, n: usize, schema: &[u8], lo: usize, hi: usize, depth: usize) -> bool uses alloc decreases depth {
+    assert depth > 0 && lo < hi;
+    let t = schema[lo];
+    let k = cert_value::kind(&d,n);
+    if t == 115 || t == 100 {
+        if k != cert_value::STRING { wrong(&mut f,&source,&d,n,b"invalid type: ",b"a string"); return false; }
+        if t == 100 {
+            let words = cert_value::text(&d,n);
+            if !cert_digest::is_digest(&words) {
+                at_node(&mut f,&d,n,b"expected `sha256:` followed by 64 lower-case hex digits");
+                return false;
+            }
+        }
+        return true;
+    }
+    if t == 117 {
+        if k != cert_value::INTEGER { wrong(&mut f,&source,&d,n,b"invalid type: ",b"u32"); return false; }
+        let v = cert_value::value(&d,n);
+        if v < 0 || v > 4294967295 { wrong(&mut f,&source,&d,n,b"invalid value: ",b"u32"); return false; }
+        return true;
+    }
+    if t == 98 {
+        if k != cert_value::BOOL { wrong(&mut f,&source,&d,n,b"invalid type: ",b"a boolean"); return false; }
+        return true;
+    }
+    if t == 91 || t == 123 {
+        if t == 91 && k != cert_value::ARRAY { wrong(&mut f,&source,&d,n,b"invalid type: ",b"a sequence"); return false; }
+        if t == 123 && k != cert_value::TABLE { wrong(&mut f,&source,&d,n,b"invalid type: ",b"a map"); return false; }
+        let mut c = cert_value::first(&d,n);
+        while c != NONE {
+            let ok = shape_ok(&mut f,&source,&d,c,&schema,lo+1,hi,depth-1);
+            if !ok { return false; }
+            c = cert_value::next(&d,c);
+        }
+        return true;
+    }
+    if t == 124 {
+        if k == cert_value::STRING { return true; }
+        if k == cert_value::TABLE {
+            let mut inner = Fault { lo: 0, hi: 0, words: vec_new() };
+            let fields = record(&schema,&schema[lo+1..hi]);
+            let ok = fields_ok(&mut inner,&source,&d,n,&schema,fields,depth-1);
+            if ok { return true; }
+        }
+        at_node(&mut f,&d,n,b"data did not match any variant of untagged enum DependencyRequest");
+        return false;
+    }
+    if k != cert_value::TABLE {
+        let expected = fill(b"struct {}",&schema[lo..hi],b"",b"");
+        wrong(&mut f,&source,&d,n,b"invalid type: ",&expected);
+        return false;
+    }
+    let fields = record(&schema,&schema[lo..hi]);
+    fields_ok(&mut f,&source,&d,n,&schema,fields,depth-1)
+}
+
+// Order the members of every table by the bytes of their names, so that a
+// walk visits them as the sorted maps of the canonical formats do.
+fn sort_tables(d: &mut Doc, n: usize, depth: usize) uses alloc decreases depth {
+    assert depth > 0;
+    let k = cert_value::kind(&d,n);
+    if k != cert_value::TABLE && k != cert_value::ARRAY { return; }
+    let mut keys: Vec<Key> = vec_new();
+    let room = vec_try_reserve(&mut keys,cert_value::size(&d,n));
+    assert room;
+    let mut c = cert_value::first(&d,n);
+    while c != NONE {
+        vec_push(&mut keys,Key { start: cert_value::get(&d,c,cert_value::KEY), end: cert_value::get(&d,c,cert_value::KEY_END), value: c });
+        c = cert_value::next(&d,c);
+    }
+    let mut i = 0usize;
+    let count = keys.len();
+    while i < count decreases count-i { sort_tables(&mut d,keys[i].value,depth-1); i += 1; }
+    if k == cert_value::ARRAY { return; }
+    let unique = std::byte_index::sort_unique(&d.pool,&mut keys);
+    assert unique;
+    i = 0;
+    while i < count decreases count-i {
+        let head = cert_value::first(&d,n);
+        cert_value::remove(&mut d,n,head);
+        i += 1;
+    }
+    i = 0;
+    while i < count decreases count-i { cert_value::push(&mut d,n,keys[i].value); i += 1; }
+}
+
+const DEPTH: usize = 256;
+
+// The root table, with its members sorted, or NONE with the reason in
+// `problem`. The first record of the schema describes the document.
+pub fn read(source: &[u8], schema: &[u8], d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc {
+    let parsed = cert_toml::read(&source,&mut d);
+    if parsed.root == NONE {
+        put_place(&mut problem,&source,parsed.lo,parsed.hi,&parsed.problem);
+        return NONE;
+    }
+    let root = parsed.root;
+    let mut f = Fault { lo: 0, hi: 0, words: vec_new() };
+    let ok = fields_ok(&mut f,&source,&d,root,&schema,word_end(&schema,0),DEPTH);
+    if !ok {
+        // The document itself covers all of its text.
+        if f.hi == 0 { f.hi = source.len(); }
+        put_place(&mut problem,&source,f.lo,f.hi,&f.words);
+        return NONE;
+    }
+    sort_tables(&mut d,root,DEPTH);
+    root
+}

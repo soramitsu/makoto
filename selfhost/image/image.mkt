@@ -1,0 +1,410 @@
+// One Core program in memory, with constant-time access to every field.
+//
+// A value is one u64 cell. What it means depends on its declared type.
+//   u8, u32, bool   the number itself, true is 1
+//   str             a string identity. Equal text has equal identities and
+//                   the empty string is 0. See `starts`.
+//   ?T              0 for null, otherwise the value of T plus one
+//   *T              the address of a block holding the length, then the
+//                   elements. The empty list is always 0.
+//   choice          the variant's ordinal when no variant has a payload.
+//                   Otherwise the address of a block [ordinal, payload].
+//   record, tuple   the address of a block with the fields in schema order
+// An address is an index into `cells`. Cell 0 is reserved and holds 0, so
+// address 0 reads as an empty list, and an omitted default is always 0.
+// The names of field offsets and ordinals are generated in core_ids.mkt.
+use wire::Layout;
+use wire::Type;
+use wire::Rule;
+use wire::child;
+use std::json_object::index;
+use std::byte_index::compare;
+
+pub struct Image {
+    pub cells: Vec<u64>,
+    pub bytes: Vec<u8>,
+    // String k occupies bytes[starts[k]..starts[k + 1]].
+    pub starts: Vec<usize>,
+    // Open addressing over string identities plus one. Zero is free.
+    buckets: Vec<usize>,
+    pub root: u64,
+}
+
+// Mark the choices whose variants carry no payload, by rule identity.
+pub fn plain_choices(s: &Layout) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut out,s.rules.len()) { return None; }
+    for i in 0usize..s.rules.len() {
+        let r = s.rules[i];
+        let mut plain = r.form == wire::CHOICE;
+        if plain {
+            for j in r.first..r.end { if s.slots[j].id != 0 { plain = false; } }
+        }
+        vec_push(&mut out,if plain { 1u8 } else { 0u8 });
+    }
+    Some(out)
+}
+
+pub fn empty() -> Option<Image> uses alloc {
+    let mut img = Image { cells: vec_new(), bytes: vec_new(), starts: vec_new(), buckets: vec_new(), root: 0 };
+    if !vec_try_reserve(&mut img.cells,1) || !vec_try_reserve(&mut img.starts,2)
+        || !vec_try_reserve(&mut img.buckets,1024) { return None; }
+    vec_push(&mut img.cells,0u64);
+    vec_push(&mut img.starts,0usize);
+    vec_push(&mut img.starts,0usize);
+    let mut left = 1024usize;
+    while left > 0 { vec_push(&mut img.buckets,0usize); left -= 1; }
+    Some(img)
+}
+
+pub fn string_count(img: &Image) -> usize { img.starts.len()-1 }
+
+fn hash(text: &[u8]) -> u64 {
+    let mut h = 2166136261u64;
+    for i in 0usize..text.len() {
+        h = ((h ^ (text[i] as u64)) * 16777619) & 4294967295;
+    }
+    h
+}
+
+fn same_text(img: &Image, id: usize, text: &[u8]) -> bool {
+    let a = img.starts[id];
+    let b = img.starts[id+1];
+    if b-a != text.len() { return false; }
+    for i in 0usize..text.len() { if img.bytes[a+i] != text[i] { return false; } }
+    true
+}
+
+pub fn is_text(img: &Image, id: u64, text: &[u8]) -> bool {
+    id < (img.starts.len()-1) as u64 && same_text(&img,id as usize,&text)
+}
+
+// Order by bytes, as the Rust and Lean tools order names.
+pub fn compare_strings(img: &Image, a: u64, b: u64) -> i32 {
+    if a == b { return 0; }
+    let i = a as usize;
+    let j = b as usize;
+    compare(&img.bytes[img.starts[i]..img.starts[i+1]],&img.bytes[img.starts[j]..img.starts[j+1]])
+}
+
+fn grow(img: &mut Image) -> Option<()> uses alloc {
+    let size = img.buckets.len()*2;
+    let mut next: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut next,size) { return None; }
+    let mut left = size;
+    while left > 0 { vec_push(&mut next,0usize); left -= 1; }
+    for id in 1usize..img.starts.len()-1 {
+        let h = hash(&img.bytes[img.starts[id]..img.starts[id+1]]);
+        let mut at = (h % (size as u64)) as usize;
+        while next[at] != 0 { at = if at+1 == size { 0usize } else { at+1 }; }
+        next[at] = id+1;
+    }
+    img.buckets = next;
+    Some(())
+}
+
+pub fn find(img: &Image, text: &[u8]) -> Option<u64> {
+    if text.len() == 0 { return Some(0); }
+    let size = img.buckets.len();
+    let mut at = (hash(&text) % (size as u64)) as usize;
+    let mut left = size;
+    while left > 0 {
+        left -= 1;
+        let entry = img.buckets[at];
+        if entry == 0 { return None; }
+        if same_text(&img,entry-1,&text) { return Some((entry-1) as u64); }
+        at = if at+1 == size { 0usize } else { at+1 };
+    }
+    None
+}
+
+pub fn intern(img: &mut Image, text: &[u8]) -> Option<u64> uses alloc {
+    match find(&img,&text) { Some(id) => { return Some(id); }, None => {}, }
+    let count = img.starts.len()-1;
+    if (count+1)*2 > img.buckets.len() { grow(&mut img)?; }
+    if !vec_try_reserve(&mut img.bytes,text.len()) || !vec_try_reserve(&mut img.starts,1) { return None; }
+    vec_extend_from_slice(&mut img.bytes,&text);
+    let end = img.bytes.len();
+    vec_push(&mut img.starts,end);
+    let size = img.buckets.len();
+    let mut at = (hash(&text) % (size as u64)) as usize;
+    while img.buckets[at] != 0 { at = if at+1 == size { 0usize } else { at+1 }; }
+    img.buckets[at] = count+1;
+    Some(count as u64)
+}
+
+// Reserve a zeroed block. The caller fills it, so children may be built
+// after their parent.
+pub fn block(img: &mut Image, size: usize) -> Option<usize> uses alloc {
+    let at = img.cells.len();
+    if !vec_try_reserve(&mut img.cells,size) { return None; }
+    let mut left = size;
+    while left > 0 { vec_push(&mut img.cells,0u64); left -= 1; }
+    Some(at)
+}
+
+// Copy a finished record, tuple or [ordinal, payload] block.
+pub fn node(img: &mut Image, fields: &[u64]) -> Option<u64> uses alloc {
+    let at = img.cells.len();
+    if !vec_try_reserve(&mut img.cells,fields.len()) { return None; }
+    for i in 0usize..fields.len() { vec_push(&mut img.cells,fields[i]); }
+    Some(at as u64)
+}
+
+pub fn list(img: &mut Image, items: &[u64]) -> Option<u64> uses alloc {
+    if items.len() == 0 { return Some(0); }
+    let at = img.cells.len();
+    if !vec_try_reserve(&mut img.cells,items.len()+1) { return None; }
+    vec_push(&mut img.cells,items.len() as u64);
+    for i in 0usize..items.len() { vec_push(&mut img.cells,items[i]); }
+    Some(at as u64)
+}
+
+pub fn get(img: &Image, at: u64, field: usize) -> u64 { img.cells[(at as usize)+field] }
+pub fn set(img: &mut Image, at: u64, field: usize, value: u64) { img.cells[(at as usize)+field] = value; }
+pub fn len(img: &Image, at: u64) -> usize { img.cells[at as usize] as usize }
+pub fn item(img: &Image, at: u64, i: usize) -> u64
+    requires (i as u64) < u64::MAX
+{
+    assert i < img.cells[at as usize] as usize;
+    img.cells[(at as usize)+1+i]
+}
+pub fn tag(img: &Image, at: u64) -> u64 { img.cells[at as usize] }
+pub fn payload(img: &Image, at: u64) -> u64 { img.cells[(at as usize)+1] }
+
+fn inner(ty: Type) -> Type { Type { id: ty.id, wrappers: ty.wrappers >> 2 } }
+
+fn variant(s: &Layout, r: Rule, label: &[u8], loaded: bool) -> Option<usize> {
+    for i in r.first..r.end {
+        let k = s.slots[i];
+        if (k.id != 0) == loaded && compare(&s.text[k.start..k.end],&label) == 0 { return Some(i-r.first); }
+    }
+    None
+}
+
+fn read(s: &Layout, plain: &[u8], ty: Type, d: &[u8], at: usize, img: &mut Image, fuel: usize) -> Option<u64>
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 || at >= d.len() { return None; }
+    let r = s.rules[ty.id];
+    if (ty.wrappers & 3) == wire::OPTIONAL {
+        if std::json::is_value(&d,at,b"null") { return Some(0); }
+        let v = read(&s,&plain,inner(ty),&d,at,&mut img,fuel-1)?;
+        return Some(v+1);
+    }
+    if (ty.wrappers & 3) == wire::LIST {
+        let rows = std::json_value::array_offsets(&d,at)?;
+        if rows.len() == 0 { return Some(0); }
+        let base = block(&mut img,rows.len()+1)?;
+        img.cells[base] = rows.len() as u64;
+        for i in 0usize..rows.len() {
+            let v = read(&s,&plain,inner(ty),&d,rows[i],&mut img,fuel-1)?;
+            img.cells[base+1+i] = v;
+        }
+        return Some(base as u64);
+    }
+    if r.form == wire::NUMBER {
+        let n = std::json_value::unsigned(&d,at)?;
+        if n > r.max { return None; }
+        return Some(n);
+    }
+    if r.form == wire::BOOLEAN {
+        let b = std::json_value::boolean(&d,at)?;
+        return Some(if b { 1u64 } else { 0u64 });
+    }
+    if r.form == wire::STRING {
+        let text = std::json_value::string(&d,at)?;
+        return intern(&mut img,&text);
+    }
+    if r.form == wire::CHOICE {
+        if d[at] == 34 {
+            let label = std::json_value::string(&d,at)?;
+            let k = variant(&s,r,&label,false)?;
+            if plain[ty.id] == 1 { return Some(k as u64); }
+            let base = block(&mut img,2)?;
+            img.cells[base] = k as u64;
+            return Some(base as u64);
+        }
+        let table = index(&d,at)?;
+        if table.keys.len() != 1 { return None; }
+        let k = variant(&s,r,&table.names,true)?;
+        let base = block(&mut img,2)?;
+        img.cells[base] = k as u64;
+        let v = read(&s,&plain,child(s.slots[r.first+k]),&d,table.keys[0].value,&mut img,fuel-1)?;
+        img.cells[base+1] = v;
+        return Some(base as u64);
+    }
+    let base = block(&mut img,r.end-r.first)?;
+    if r.form == wire::TUPLE {
+        let parts = std::json_value::array_offsets(&d,at)?;
+        if parts.len() > r.end-r.first { return None; }
+        for i in r.first..r.end {
+            if i-r.first < parts.len() {
+                let v = read(&s,&plain,child(s.slots[i]),&d,parts[i-r.first],&mut img,fuel-1)?;
+                img.cells[base+(i-r.first)] = v;
+            } else if !s.slots[i].omit { return None; }
+        }
+        return Some(base as u64);
+    }
+    if r.form != wire::RECORD { return None; }
+    let table = index(&d,at)?;
+    let mut next = 0usize;
+    for i in r.first..r.end {
+        let slot = s.slots[i];
+        let mut present = false;
+        if next < table.keys.len() {
+            let a = table.keys[next].start;
+            let b = table.keys[next].end;
+            present = compare(&table.names[a..b],&s.text[slot.start..slot.end]) == 0;
+        }
+        if !present {
+            if !slot.omit { return None; }
+            continue;
+        }
+        let mut v = read(&s,&plain,child(slot),&d,table.keys[next].value,&mut img,fuel-1)?;
+        next += 1;
+        // An enum whose arms are all fieldless has no payload table.
+        if slot.omit && child(slot).wrappers == wire::LIST + (wire::LIST << 2) {
+            let mut bare = true;
+            for j in 0usize..len(&img,v) { if item(&img,v,j) != 0 { bare = false; } }
+            if bare { v = 0; }
+        }
+        img.cells[base+(i-r.first)] = v;
+    }
+    if next != table.keys.len() { return None; }
+    Some(base as u64)
+}
+
+// Read one value of type `root` from JSON text. Unknown keys, misplaced
+// keys, wrong arities and values out of range are refused.
+pub fn decode(s: &Layout, root: Type, input: &[u8]) -> Option<Image> uses alloc {
+    let d = std::json_text::compact(&input)?;
+    let plain = plain_choices(&s)?;
+    let mut img = empty()?;
+    let v = read(&s,&plain,root,&d,0,&mut img,256)?;
+    img.root = v;
+    Some(img)
+}
+
+fn put(out: &mut Vec<u8>, part: &[u8]) -> Option<()> uses alloc {
+    if !vec_try_reserve(&mut out,part.len()) { return None; }
+    vec_extend_from_slice(&mut out,&part);
+    Some(())
+}
+
+fn quote(out: &mut Vec<u8>, text: &[u8]) -> Option<()> uses alloc {
+    put(&mut out,b"\"")?;
+    put(&mut out,&text)?;
+    put(&mut out,b"\"")
+}
+
+fn write(s: &Layout, plain: &[u8], ty: Type, img: &Image, v: u64, out: &mut Vec<u8>, fuel: usize) -> Option<()>
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let r = s.rules[ty.id];
+    if (ty.wrappers & 3) == wire::OPTIONAL {
+        if v == 0 { return put(&mut out,b"null"); }
+        return write(&s,&plain,inner(ty),&img,v-1,&mut out,fuel-1);
+    }
+    if (ty.wrappers & 3) == wire::LIST {
+        put(&mut out,b"[")?;
+        for i in 0usize..len(&img,v) {
+            if i > 0 { put(&mut out,b",")?; }
+            write(&s,&plain,inner(ty),&img,item(&img,v,i),&mut out,fuel-1)?;
+        }
+        return put(&mut out,b"]");
+    }
+    if r.form == wire::NUMBER {
+        if v > r.max { return None; }
+        let digits = std::decimal::digits(v)?;
+        return put(&mut out,&digits);
+    }
+    if r.form == wire::BOOLEAN {
+        if v > 1 { return None; }
+        if v == 1 { return put(&mut out,b"true"); }
+        return put(&mut out,b"false");
+    }
+    if r.form == wire::STRING {
+        if v >= (img.starts.len()-1) as u64 { return None; }
+        let a = img.starts[v as usize];
+        let b = img.starts[(v as usize)+1];
+        let text = std::json_string::encode(&img.bytes[a..b])?;
+        return put(&mut out,&text);
+    }
+    if r.form == wire::CHOICE {
+        let k = if plain[ty.id] == 1 { v } else { tag(&img,v) };
+        if k >= (r.end-r.first) as u64 { return None; }
+        let slot = s.slots[r.first+k as usize];
+        if slot.id == 0 { return quote(&mut out,&s.text[slot.start..slot.end]); }
+        put(&mut out,b"{")?;
+        quote(&mut out,&s.text[slot.start..slot.end])?;
+        put(&mut out,b":")?;
+        write(&s,&plain,child(slot),&img,payload(&img,v),&mut out,fuel-1)?;
+        return put(&mut out,b"}");
+    }
+    let record = r.form == wire::RECORD;
+    if !record && r.form != wire::TUPLE { return None; }
+    if record { put(&mut out,b"{")?; } else { put(&mut out,b"[")?; }
+    let mut comma = false;
+    for i in r.first..r.end {
+        let slot = s.slots[i];
+        let field = get(&img,v,i-r.first);
+        if slot.omit && field == 0 { continue; }
+        if comma { put(&mut out,b",")?; }
+        comma = true;
+        if record {
+            quote(&mut out,&s.text[slot.start..slot.end])?;
+            put(&mut out,b":")?;
+        }
+        write(&s,&plain,child(slot),&img,field,&mut out,fuel-1)?;
+    }
+    if record { put(&mut out,b"}")?; } else { put(&mut out,b"]")?; }
+    Some(())
+}
+
+// Canonical JSON of the value `v` of type `ty`, without a trailing LF.
+// This is the text that Core digests are computed over.
+pub fn encode(s: &Layout, ty: Type, img: &Image, v: u64) -> Option<Vec<u8>> uses alloc {
+    let plain = plain_choices(&s)?;
+    let mut out: Vec<u8> = vec_new();
+    write(&s,&plain,ty,&img,v,&mut out,256)?;
+    Some(out)
+}
+
+// SHA-256 over the Core domain prefix and the canonical text, in hex.
+pub fn core_digest(canonical: &[u8]) -> Option<[u8; 64]> uses alloc {
+    let mut hash = std::sha256::stream();
+    let zero = [0u8];
+    if !std::sha256::update(&mut hash,b"makoto.core.v1") || !std::sha256::update(&mut hash,&zero)
+        || !std::sha256::update(&mut hash,&canonical) { return None; }
+    std::sha256::finalize(&hash)
+}
+
+// The complete 0.2 schema. A stored 0.1 program has the same bytes in it.
+pub fn schema() -> Option<Layout> uses alloc {
+    let mut s = wire::schema();
+    declarations::define(&mut s,true);
+    specs::define(&mut s,true);
+    execution::define(&mut s,true);
+    wire::link(&s)
+}
+
+// Each rule is one line of the schema text, a form byte and then its name.
+pub fn rule_name(s: &Layout, id: usize) -> Option<Vec<u8>> uses alloc {
+    let mut at = 0usize;
+    let mut line = 0usize;
+    while line < id {
+        while at < s.text.len() && s.text[at] != 10 { at += 1; }
+        if at == s.text.len() { return None; }
+        at += 1;
+        line += 1;
+    }
+    let start = at+1;
+    let mut end = start;
+    while end < s.text.len() && s.text[end] != 32 { end += 1; }
+    if end >= s.text.len() { return None; }
+    std::bytes::copy(&s.text[start..end])
+}

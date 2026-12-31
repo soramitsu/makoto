@@ -1,0 +1,3571 @@
+// The parser (kotowari/01-language.md, section 2): recursive descent, with
+// precedence climbing for expressions. The tree is that of `syn_ast`.
+//
+//   let mut p = syn_parse::parser();
+//   let f = syn_parse::parse(&mut p, &text, file, syn_ast::ROLE_IMPL);
+//   // `p.tree` holds f and every file parsed before, `p.diags` the
+//   // diagnostics of this one.
+//
+// ERRORS. A function that cannot go on has reported why and gives None. That
+// unwinds to the nearest statement, proof step, member or item, where the
+// parser skips to a point from which it can go on. The construct is missing
+// from the tree. An error that does not disturb the parse is reported and the
+// parse goes on, so that one run finds every independent error.
+//
+// The parser accepts 0.2 and refuses what 0.2 excludes (kotowari/09, section
+// 1). `syn_profile` finds what 0.1 excludes.
+use diag::Diagnostics;
+use diag::Span;
+use syn_ast::Ast;
+use syn_ast::get;
+use syn_codes::put;
+use syn_codes::refuse;
+use syn_codes::report;
+use syn_codes::report3;
+use syn_codes::text_of;
+use syn_lex::Tokens;
+use syn_lex::NAME;
+use syn_lex::NUMBER;
+use syn_lex::LABEL;
+use syn_lex::TEXT;
+use syn_lex::BYTES;
+use syn_lex::ERROR;
+use syn_lex::EOF;
+use syn_lex::KW_AS;
+use syn_lex::KW_ASSERT;
+use syn_lex::KW_ASSUME;
+use syn_lex::KW_AXIOM;
+use syn_lex::KW_BOOL;
+use syn_lex::KW_BREAK;
+use syn_lex::KW_BY;
+use syn_lex::KW_CHAR;
+use syn_lex::KW_CONST;
+use syn_lex::KW_CONTINUE;
+use syn_lex::KW_DECREASES;
+use syn_lex::KW_ELSE;
+use syn_lex::KW_ENSURES;
+use syn_lex::KW_ENUM;
+use syn_lex::KW_EXAMPLE;
+use syn_lex::KW_EXISTS;
+use syn_lex::KW_EXTERN;
+use syn_lex::KW_F32;
+use syn_lex::KW_F64;
+use syn_lex::KW_FALSE;
+use syn_lex::KW_FN;
+use syn_lex::KW_FOR;
+use syn_lex::KW_FORALL;
+use syn_lex::KW_GHOST;
+use syn_lex::KW_IF;
+use syn_lex::KW_IMPL;
+use syn_lex::KW_IN;
+use syn_lex::KW_INT;
+use syn_lex::KW_INVARIANT;
+use syn_lex::KW_ISIZE;
+use syn_lex::KW_LEMMA;
+use syn_lex::KW_LET;
+use syn_lex::KW_LOOP;
+use syn_lex::KW_MATCH;
+use syn_lex::KW_MOD;
+use syn_lex::KW_MOVE;
+use syn_lex::KW_MUT;
+use syn_lex::KW_NAT;
+use syn_lex::KW_NONE;
+use syn_lex::KW_OLD;
+use syn_lex::KW_OPTION;
+use syn_lex::KW_PARTIAL;
+use syn_lex::KW_PROOF;
+use syn_lex::KW_PUB;
+use syn_lex::KW_REQUIRES;
+use syn_lex::KW_RESULT;
+use syn_lex::KW_RETURN;
+use syn_lex::KW_SELF_TYPE;
+use syn_lex::KW_SELF_VALUE;
+use syn_lex::KW_SEQ;
+use syn_lex::KW_SOME;
+use syn_lex::KW_SPEC;
+use syn_lex::KW_STR;
+use syn_lex::KW_STRUCT;
+use syn_lex::KW_TRAIT;
+use syn_lex::KW_TRUE;
+use syn_lex::KW_TRUSTED;
+use syn_lex::KW_TYPE;
+use syn_lex::KW_UNDERSCORE;
+use syn_lex::KW_UNREACHABLE;
+use syn_lex::KW_USE;
+use syn_lex::KW_USES;
+use syn_lex::KW_USIZE;
+use syn_lex::KW_WHERE;
+use syn_lex::KW_WHILE;
+use syn_lex::P_AND;
+use syn_lex::P_AND_AND;
+use syn_lex::P_AND_ASSIGN;
+use syn_lex::P_ARROW;
+use syn_lex::P_AS_WRAP;
+use syn_lex::P_AT;
+use syn_lex::P_BANG;
+use syn_lex::P_CARET;
+use syn_lex::P_CARET_ASSIGN;
+use syn_lex::P_COLON;
+use syn_lex::P_COLON_COLON;
+use syn_lex::P_COMMA;
+use syn_lex::P_DOT;
+use syn_lex::P_DOT_DOT;
+use syn_lex::P_DOT_DOT_EQ;
+use syn_lex::P_EQ;
+use syn_lex::P_EQ_EQ;
+use syn_lex::P_FAT_ARROW;
+use syn_lex::P_GE;
+use syn_lex::P_GT;
+use syn_lex::P_HASH;
+use syn_lex::P_IFF;
+use syn_lex::P_IMPLIES;
+use syn_lex::P_LBRACE;
+use syn_lex::P_LBRACKET;
+use syn_lex::P_LE;
+use syn_lex::P_LPAREN;
+use syn_lex::P_LT;
+use syn_lex::P_MINUS;
+use syn_lex::P_MINUS_ASSIGN;
+use syn_lex::P_MINUS_WRAP;
+use syn_lex::P_NE;
+use syn_lex::P_OR;
+use syn_lex::P_OR_ASSIGN;
+use syn_lex::P_OR_OR;
+use syn_lex::P_PERCENT;
+use syn_lex::P_PERCENT_ASSIGN;
+use syn_lex::P_PLUS;
+use syn_lex::P_PLUS_ASSIGN;
+use syn_lex::P_PLUS_WRAP;
+use syn_lex::P_QUESTION;
+use syn_lex::P_RBRACE;
+use syn_lex::P_RBRACKET;
+use syn_lex::P_RPAREN;
+use syn_lex::P_SEMI;
+use syn_lex::P_SHL;
+use syn_lex::P_SHL_ASSIGN;
+use syn_lex::P_SHL_WRAP;
+use syn_lex::P_SHR;
+use syn_lex::P_SHR_ASSIGN;
+use syn_lex::P_SLASH;
+use syn_lex::P_SLASH_ASSIGN;
+use syn_lex::P_STAR;
+use syn_lex::P_STAR_ASSIGN;
+use syn_lex::P_STAR_WRAP;
+
+// Where an expression stands. The mode is executable, an argument of an
+// executable call, or a specification (kotowari/01, 2.2).
+const EXEC: usize = 0;
+const NEUTRAL: usize = 1;
+const SPEC: usize = 2;
+// Two limits that a delimiter lifts: no struct literal outside parentheses,
+// and a single `|` ends the expression.
+const NO_STRUCT: usize = 4;
+const NO_BAR: usize = 8;
+
+fn mode(ctx: usize) -> usize {
+    ctx & 3
+}
+
+// Where a type stands, which decides whether it may be a reference.
+const EXEC_PARAM: usize = 0;
+const SPEC_PARAM: usize = 1;
+const RETURN: usize = 2;
+const SPEC_RETURN: usize = 3;
+const FIELD: usize = 4;
+const LOCAL: usize = 5;
+const ALIAS: usize = 6;
+const CONST: usize = 7;
+const BINDER: usize = 8;
+const CAST: usize = 9;
+const INNER: usize = 10;
+// A parameter of a closure, a function type or a closure trait.
+const FN_PARAM: usize = 11;
+
+// What a list of clauses belongs to.
+const OF_FN: usize = 0;
+const OF_SPEC_FN: usize = 1;
+const OF_LEMMA: usize = 2;
+const OF_AXIOM: usize = 3;
+const OF_LOOP: usize = 4;
+const OF_FN_TYPE: usize = 5;
+const OF_CLOSURE: usize = 6;
+
+// Where a pattern stands.
+const IN_ARM: usize = 0;
+const IN_LET: usize = 1;
+const IN_PATTERN: usize = 2;
+
+const NOT_ASSIGN: usize = 99;
+
+// Without a role, any item is accepted, as the formatter needs.
+pub const ANY_ROLE: usize = 3;
+
+// The deepest nesting accepted. Each nested expression, type, pattern and
+// block counts, and each operator of a chain. It bounds every tree, so that
+// recursive passes need a small stack.
+const MAX_NESTING: usize = 64;
+
+pub struct Source { bytes: Vec<u8> }
+
+pub struct Parser {
+    pub tree: Ast,
+    pub diags: Diagnostics,
+    // The tokens as the parser used them: with every `>>`, `>=` and `>>=` that
+    // closed a type argument list cut in two.
+    pub lexed: Tokens,
+    src: Source,
+    file: usize,
+    role: usize,
+    pos: usize,
+    last_hi: usize,
+    depth: usize,
+    // The depth at which a subslice may end a borrowed place, or 0.
+    place_depth: usize,
+    allow_result: bool,
+    in_old: bool,
+    // `self` in a refinement predicate, and in a function with a receiver.
+    allow_self: bool,
+    receiver: bool,
+    // Finished nodes that wait for the list they belong to.
+    stack: Vec<usize>,
+    splits: Vec<usize>,
+    // The set of `syn_check::enter` and the number of its last use.
+    seen: Vec<usize>,
+    serial: usize,
+    head: Head,
+    chain_at: Span,
+}
+
+// ---- Tokens ----------------------------------------------------------------
+
+fn source(text: &[u8]) -> Source uses alloc {
+    let mut bytes: Vec<u8> = vec_new();
+    put(&mut bytes, &text);
+    let s = Source { bytes: bytes };
+    s
+}
+
+pub fn source_length(s: &Source) -> usize {
+    s.bytes.len()
+}
+
+pub fn source_byte(s: &Source, i: usize) -> u8 {
+    s.bytes[i]
+}
+
+fn kind(p: &Parser) -> usize {
+    syn_lex::kind(&p.lexed, p.pos)
+}
+
+fn kind_at(p: &Parser, n: usize) -> usize {
+    let last = syn_lex::count(&p.lexed) - 1;
+    syn_lex::kind(&p.lexed, if p.pos + n < last { p.pos + n } else { last })
+}
+
+fn word(p: &Parser) -> usize {
+    syn_lex::text(&p.lexed, p.pos)
+}
+
+// Whether the current token is the name `text`, which is not reserved.
+fn at_name(p: &Parser, text: &[u8]) -> bool {
+    syn_lex::kind(&p.lexed, p.pos) == NAME && syn_ast::text_is(&p.tree, word(&p), &text)
+}
+
+fn here(p: &Parser) -> Span {
+    diag::span(p.file, syn_lex::lo(&p.lexed, p.pos), syn_lex::hi(&p.lexed, p.pos))
+}
+
+fn from(p: &Parser) -> usize {
+    syn_lex::lo(&p.lexed, p.pos)
+}
+
+// The span from `lo` to the end of the last consumed token.
+fn since(p: &Parser, lo: usize) -> Span {
+    diag::span(p.file, lo, if p.last_hi > lo { p.last_hi } else { lo })
+}
+
+// Consume the current token, which is not the end of the file.
+fn advance(p: &mut Parser) {
+    p.last_hi = syn_lex::hi(&p.lexed, p.pos);
+    p.pos += 1;
+}
+
+fn bump(p: &mut Parser) {
+    if kind(&p) != EOF { advance(&mut p); }
+}
+
+fn eat(p: &mut Parser, k: usize) -> bool {
+    if kind(&p) != k { return false; }
+    advance(&mut p);
+    true
+}
+
+// ---- Diagnostics -----------------------------------------------------------
+
+// Each of these gives None, the mark of a construct that cannot go on. Its
+// caller passes it on up to the nearest statement, proof step, member or item.
+
+fn found(p: &Parser) -> Vec<u8> uses alloc {
+    let k = kind(&p);
+    let mut out: Vec<u8> = vec_new();
+    if k == NAME || k == LABEL {
+        if k == NAME { put(&mut out, b"identifier `"); } else { put(&mut out, b"label `'"); }
+        let id = word(&p);
+        let name = text_of(&p.tree, id);
+        put(&mut out, &name);
+        put(&mut out, b"`");
+    } else if k == NUMBER {
+        let at = here(&p);
+        put(&mut out, b"integer literal `");
+        put(&mut out, &p.src.bytes[at.lo..at.hi]);
+        put(&mut out, b"`");
+    } else if k == TEXT {
+        put(&mut out, b"a string literal");
+    } else if k == BYTES {
+        put(&mut out, b"a byte string literal");
+    } else if k == ERROR {
+        put(&mut out, b"an invalid token");
+    } else if k == EOF {
+        put(&mut out, b"end of file");
+    } else {
+        if syn_lex::is_keyword(k) { put(&mut out, b"keyword "); }
+        quoted(&mut out, &p.tree, k);
+    }
+    out
+}
+
+// The spelling of a keyword or punctuation in backquotes.
+fn quoted(out: &mut Vec<u8>, a: &Ast, k: usize) uses alloc {
+    put(&mut out, b"`");
+    if syn_lex::is_keyword(k) { put(&mut out, &a.texts[k - syn_lex::KEYWORD]); }
+    else { syn_lex::spell(&mut out, k); }
+    put(&mut out, b"`");
+}
+
+// `expected <what>, found <current token>`, unless the current token is an
+// invalid one, which has its own diagnostic.
+fn unexpected(p: &mut Parser, what: &[u8]) -> Option<usize> uses alloc {
+    if kind(&p) != ERROR {
+        let seen = found(&p);
+        let at = here(&p);
+        let mut message: Vec<u8> = vec_new();
+        put(&mut message, b"expected ");
+        put(&mut message, &what);
+        put(&mut message, b", found ");
+        put(&mut message, &seen);
+        report(&mut p.diags, syn_codes::UNEXPECTED_TOKEN, at, &message);
+    }
+    None
+}
+
+fn fatal(p: &mut Parser, code: usize, at: Span, message: &[u8]) -> Option<usize> uses alloc {
+    report(&mut p.diags, code, at, &message);
+    None
+}
+
+// The same at the current token.
+fn stop(p: &mut Parser, code: usize, message: &[u8]) -> Option<usize> uses alloc {
+    let at = here(&p);
+    report(&mut p.diags, code, at, &message);
+    None
+}
+
+// The same with the keyword at the current token between two texts.
+fn stop_word(p: &mut Parser, code: usize, before: &[u8], after: &[u8]) -> Option<usize> uses alloc {
+    let at = here(&p);
+    let mut name: Vec<u8> = vec_new();
+    quoted(&mut name, &p.tree, kind(&p));
+    report3(&mut p.diags, code, at, &before, &name, &after);
+    None
+}
+
+fn refused(p: &mut Parser, code: usize, at: Span) -> Option<usize> uses alloc {
+    refuse(&mut p.diags, code, at);
+    None
+}
+
+fn refused_here(p: &mut Parser, code: usize) -> Option<usize> uses alloc {
+    let at = here(&p);
+    refuse(&mut p.diags, code, at);
+    None
+}
+
+// Gives where the token starts.
+fn expect(p: &mut Parser, k: usize) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    if eat(&mut p, k) { return Some(lo); }
+    let mut what: Vec<u8> = vec_new();
+    quoted(&mut what, &p.tree, k);
+    unexpected(&mut p, &what)
+}
+
+fn too_deep(p: &mut Parser) -> Option<usize> uses alloc {
+    stop(&mut p, syn_codes::TOO_DEEP, b"nesting deeper than 64 levels (an implementation limit: each nested expression, block or type counts one level, and so does each operator of a chain)")
+}
+
+// Go one level deeper. The caller goes back with `p.depth -= 1`.
+fn enter(p: &mut Parser) -> Option<usize> uses alloc {
+    if p.depth >= MAX_NESTING { return too_deep(&mut p); }
+    p.depth += 1;
+    Some(0)
+}
+
+// A construct of specifications in executable code is an error that does not
+// disturb the parse.
+fn only_in_spec(p: &mut Parser, ctx: usize, at: Span, what: &[u8]) uses alloc {
+    if mode(ctx) == EXEC {
+        report3(&mut p.diags, syn_codes::SPEC_ONLY_IN_EXEC, at, &what, b" only exist in specification contexts", b"");
+    }
+}
+
+// ---- Nodes -----------------------------------------------------------------
+
+fn mark(p: &mut Parser, at: Span) -> usize uses alloc {
+    syn_ast::node(&mut p.tree, syn_ast::MARK, at)
+}
+
+// A MARK over the keyword or token `k` if it is next, or 0.
+fn eat_mark(p: &mut Parser, k: usize) -> usize uses alloc {
+    if kind(&p) != k { return 0; }
+    let at = here(&p);
+    advance(&mut p);
+    mark(&mut p, at)
+}
+
+fn hold(p: &mut Parser, n: usize) uses alloc {
+    let room = vec_try_reserve(&mut p.stack, 1);
+    assert room;
+    vec_push(&mut p.stack, n);
+}
+
+// Forget the pending nodes from `top` on.
+fn drop_to(p: &mut Parser, top: usize) {
+    let mut n = p.stack.len();
+    while n > top {
+        n -= 1;
+        let _ = vec_remove(&mut p.stack, n);
+    }
+}
+
+// The pending nodes from `top` on, as a list.
+fn gather(p: &mut Parser, top: usize) -> usize uses alloc {
+    let l = syn_ast::list(&mut p.tree, &p.stack, top);
+    drop_to(&mut p, top);
+    l
+}
+
+fn ident(p: &mut Parser, what: &[u8]) -> Option<usize> uses alloc {
+    if kind(&p) == NAME {
+        let at = here(&p);
+        let id = word(&p);
+        advance(&mut p);
+        return Some(syn_ast::node1(&mut p.tree, syn_ast::IDENT, at, id));
+    }
+    if kind(&p) == KW_UNDERSCORE {
+        let at = here(&p);
+        report3(&mut p.diags, syn_codes::UNEXPECTED_TOKEN, at, b"expected ", &what, b"; `_` is not a name");
+        return None;
+    }
+    unexpected(&mut p, &what)
+}
+
+// ---- Type argument lists ---------------------------------------------------
+
+fn at_type_close(p: &Parser) -> bool {
+    let k = kind(&p);
+    k == P_GT || k == P_SHR || k == P_GE || k == P_SHR_ASSIGN
+}
+
+// A `>>`, `>=` or `>>=` that closes a list gives its first `>` to it. The rest
+// stays the current token. `splits` keeps the `>` for the token list.
+fn type_close(p: &mut Parser) -> Option<usize> uses alloc {
+    let k = kind(&p);
+    if k == P_GT {
+        advance(&mut p);
+        return Some(0);
+    }
+    let rest = if k == P_SHR { P_GT } else if k == P_GE { P_EQ } else if k == P_SHR_ASSIGN { P_GE } else { 0usize };
+    if rest == 0 { return unexpected(&mut p, b"`>`"); }
+    let at = here(&p);
+    let room = vec_try_reserve(&mut p.splits, 1);
+    assert room;
+    vec_push(&mut p.splits, p.pos);
+    syn_lex::cut(&mut p.lexed, p.pos, rest);
+    p.last_hi = at.lo + 1;
+    Some(0)
+}
+
+// ---- Items -----------------------------------------------------------------
+
+fn is_item_word(k: usize) -> bool {
+    k == KW_FN || k == KW_SPEC || k == KW_LEMMA || k == KW_AXIOM || k == KW_EXAMPLE || k == KW_STRUCT
+        || k == KW_ENUM || k == KW_TYPE || k == KW_CONST || k == KW_USE || k == KW_MOD || k == KW_IMPL
+        || k == KW_TRAIT || k == KW_EXTERN || k == KW_TRUSTED || k == KW_PARTIAL
+}
+
+fn at_item_start(p: &Parser) -> bool {
+    let k = kind(&p);
+    if k == KW_PUB { return is_item_word(kind_at(&p, 1)); }
+    if k == P_HASH { return kind_at(&p, 1) == P_LBRACKET; }
+    is_item_word(k)
+}
+
+fn items(p: &mut Parser) uses alloc {
+    let mut recovering = false;
+    while kind(&p) != EOF {
+        if recovering && !at_item_start(&p) {
+            advance(&mut p);
+        } else {
+            recovering = false;
+            let start = p.pos;
+            let top = p.stack.len();
+            match item(&mut p) {
+                Some(n) => {
+                    if n > 0 { hold(&mut p, n); }
+                },
+                None => {
+                    drop_to(&mut p, top);
+                    recovering = true;
+                    if p.pos == start && kind(&p) != EOF { advance(&mut p); }
+                },
+            }
+        }
+    }
+}
+
+// Skip an unsupported item up to and with its first `;` or balanced `{ }`.
+fn skip_item_body(p: &mut Parser) {
+    let mut depth = 0usize;
+    while kind(&p) != EOF {
+        let k = kind(&p);
+        advance(&mut p);
+        if k == P_SEMI && depth == 0 { return; }
+        if k == P_LBRACE { depth += 1; }
+        if k == P_RBRACE && depth > 0 {
+            depth -= 1;
+            if depth == 0 { return; }
+        }
+    }
+}
+
+// The first comment at or after a position.
+fn comment_from(p: &Parser, at: usize) -> usize {
+    let mut lo = 0usize;
+    let mut hi = syn_lex::comment_count(&p.lexed);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if syn_lex::comment_lo(&p.lexed, mid) < at { lo = mid + 1; } else { hi = mid; }
+    }
+    lo
+}
+
+fn trimmed(s: &Source, lo: usize, hi: usize) -> usize {
+    let mut end = hi;
+    while end > lo {
+        let mut at = end - 1;
+        while at > lo && s.bytes[at] >= 128 && s.bytes[at] < 192 { at -= 1; }
+        if !syn_unicode::white_space(syn_lex::scalar_value(&s.bytes, at)) { return end; }
+        end = at;
+    }
+    end
+}
+
+// Hold the lines of the run of `///` comments right before the current token.
+// Gives the span of all lines so far, packed, or 0.
+fn docs(p: &mut Parser, before: usize) -> usize uses alloc {
+    let lo = if p.pos == 0 { 0usize } else { syn_lex::hi(&p.lexed, p.pos - 1) };
+    let first = comment_from(&p, lo);
+    let end = comment_from(&p, from(&p));
+    let mut k = end;
+    while k > first && syn_lex::comment_kind(&p.lexed, k - 1) == syn_lex::DOC_COMMENT { k -= 1; }
+    let mut whole = before;
+    while k < end {
+        let from = syn_lex::comment_lo(&p.lexed, k);
+        let to = syn_lex::comment_hi(&p.lexed, k);
+        whole = syn_ast::pack(if whole > 0 { whole & 4294967295 } else { from }, to);
+        let stop = trimmed(&p.src, from + 3, to);
+        let line_at = diag::span(p.file, from + 3, stop);
+        let line = mark(&mut p, line_at);
+        hold(&mut p, line);
+        k += 1;
+    }
+    whole
+}
+
+// The parts before the keyword of an item.
+#[derive(Copy)]
+struct Head { lo: usize, doc: usize, attrs: usize, shown: usize }
+
+fn head(p: &mut Parser) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    let top = p.stack.len();
+    let mut whole = docs(&mut p, 0);
+    // Attributes wait outside the stack, which holds the lines.
+    let mut attrs: Vec<usize> = vec_new();
+    while kind(&p) == P_HASH {
+        let attr = attribute(&mut p)?;
+        let room = vec_try_reserve(&mut attrs, 1);
+        assert room;
+        vec_push(&mut attrs, attr);
+        whole = docs(&mut p, whole);
+    }
+    let mut doc = 0usize;
+    if p.stack.len() > top {
+        let lines = gather(&mut p, top);
+        let at = diag::span(p.file, whole & 4294967295, whole >> 32);
+        doc = syn_ast::node1(&mut p.tree, syn_ast::DOC, at, lines);
+    }
+    let list = syn_ast::list(&mut p.tree, &attrs, 0);
+    let shown = eat_mark(&mut p, KW_PUB);
+    p.head = Head { lo: lo, doc: doc, attrs: list, shown: shown };
+    Some(0)
+}
+
+// The common fields of an item. The caller adds the rest at once.
+fn open_item(p: &mut Parser, kind: usize, h: Head, name: usize, generics: usize) -> usize uses alloc {
+    let at = since(&p, h.lo);
+    syn_ast::node5(&mut p.tree, kind, at, h.doc, h.attrs, h.shown, name, generics)
+}
+
+fn rest(p: &mut Parser, value: usize) uses alloc {
+    syn_ast::field(&mut p.tree, value);
+}
+
+// `example`, `use` and `mod` take neither attributes nor `pub`.
+fn bare_item(p: &mut Parser, h: Head) uses alloc {
+    let k = kind(&p);
+    let mut name: Vec<u8> = vec_new();
+    quoted(&mut name, &p.tree, k);
+    if h.attrs > 0 {
+        let at = syn_ast::span(&p.tree, syn_ast::item(&p.tree, h.attrs, 0));
+        report3(&mut p.diags, syn_codes::MODIFIER_NOT_ALLOWED, at, b"attributes are not allowed on ", &name, b" items");
+    }
+    if h.shown > 0 {
+        let at = syn_ast::span(&p.tree, h.shown);
+        if k == KW_USE {
+            refuse(&mut p.diags, syn_codes::RE_EXPORTS, at);
+        } else {
+            report3(&mut p.diags, syn_codes::MODIFIER_NOT_ALLOWED, at, b"`pub` is not allowed on ", &name, b" items");
+        }
+    }
+}
+
+fn skip_refused(p: &mut Parser, code: usize) -> Option<usize> uses alloc {
+    let at = here(&p);
+    refuse(&mut p.diags, code, at);
+    skip_item_body(&mut p);
+    Some(0)
+}
+
+fn const_fn(p: &mut Parser, h: Head) -> Option<usize> uses alloc {
+    let at = here(&p);
+    advance(&mut p);
+    let n = fn_item(&mut p, h, 0)?;
+    let params = get(&p.tree, n, syn_ast::FN_PARAMS);
+    let mut plain = h.attrs == 0 && get(&p.tree, n, syn_ast::FN_BODY) > 0 && get(&p.tree, n, syn_ast::FN_CLAUSES) == 0
+        && get(&p.tree, n, syn_ast::FN_SELF) == 0 && get(&p.tree, n, syn_ast::ITEM_GENERICS) == 0;
+    let mut i = 0usize;
+    while i < syn_ast::len(&p.tree, params) {
+        if get(&p.tree, syn_ast::item(&p.tree, params, i), syn_ast::PARAM_GHOST) > 0 { plain = false; }
+        i += 1;
+    }
+    if !plain {
+        report(&mut p.diags, syn_codes::MODIFIER_NOT_ALLOWED, at, b"a const fn needs a body and plain parameters without attributes, generics, effects or contracts");
+    }
+    let token = mark(&mut p, at);
+    syn_ast::set(&mut p.tree, n, syn_ast::FN_CONST, token);
+    Some(n)
+}
+
+fn not_an_item(p: &mut Parser) -> Option<usize> uses alloc {
+    if kind(&p) != ERROR {
+        let seen = found(&p);
+        let at = here(&p);
+        report3(&mut p.diags, syn_codes::EXPECTED_ITEM, at, b"expected an item, found ", &seen, b"");
+    }
+    None
+}
+
+// The item after its head. Gives 0 for one that was skipped.
+fn item_body(p: &mut Parser, h: Head) -> Option<usize> uses alloc {
+    let k = kind(&p);
+    if k == KW_FN { return fn_item(&mut p, h, 0); }
+    if k == KW_PARTIAL {
+        let part = eat_mark(&mut p, KW_PARTIAL);
+        if kind(&p) != KW_FN { return unexpected(&mut p, b"`fn` after `partial`"); }
+        return fn_item(&mut p, h, part);
+    }
+    if k == KW_SPEC { return spec_fn_item(&mut p, h); }
+    if k == KW_LEMMA { return lemma_item(&mut p, h, false); }
+    if k == KW_AXIOM { return axiom_item(&mut p, h); }
+    if k == KW_TRAIT { return trait_item(&mut p, h); }
+    if k == KW_IMPL { return impl_item(&mut p, h); }
+    if k == KW_STRUCT { return struct_item(&mut p, h); }
+    if k == KW_ENUM { return enum_item(&mut p, h); }
+    if k == KW_TYPE { return type_item(&mut p, h); }
+    if k == KW_CONST {
+        if kind_at(&p, 1) == KW_FN { return const_fn(&mut p, h); }
+        return const_item(&mut p, h);
+    }
+    if k == KW_EXAMPLE || k == KW_USE || k == KW_MOD {
+        bare_item(&mut p, h);
+        if k == KW_EXAMPLE { return example_item(&mut p, h); }
+        if k == KW_USE { return use_item(&mut p, h); }
+        return mod_item(&mut p, h);
+    }
+    if k == KW_EXTERN { return skip_refused(&mut p, syn_codes::EXTERN_FN); }
+    if k == KW_TRUSTED { return refused_here(&mut p, syn_codes::TRUSTED_FN); }
+    if at_name(&p, b"async") && kind_at(&p, 1) == KW_FN { return skip_refused(&mut p, syn_codes::ASYNC_AWAIT); }
+    if at_name(&p, b"macro_rules") && kind_at(&p, 1) == P_BANG { return skip_refused(&mut p, syn_codes::MACROS); }
+    not_an_item(&mut p)
+}
+
+fn check_attributes(p: &mut Parser, n: usize, member: bool) uses alloc {
+    let serial = p.serial + 1;
+    p.serial += 2;
+    syn_check::attributes(&p.tree, &mut p.diags, &mut p.seen, serial, n, member);
+}
+
+fn item(p: &mut Parser) -> Option<usize> uses alloc {
+    head(&mut p)?;
+    let h = p.head;
+    let n = item_body(&mut p, h)?;
+    if n > 0 {
+        check_attributes(&mut p, n, false);
+        if p.role < ANY_ROLE { syn_check::placement(&p.tree, &mut p.diags, n, p.role); }
+    }
+    Some(n)
+}
+
+// Contract attributes take string literals. All other arguments are names.
+fn attribute(p: &mut Parser) -> Option<usize> uses alloc {
+    let lo = expect(&mut p, P_HASH)?;
+    expect(&mut p, P_LBRACKET)?;
+    let name = ident(&mut p, b"an attribute name")?;
+    let model = syn_ast::named(&p.tree, name, b"contract_model");
+    let quoted = model || syn_ast::named(&p.tree, name, b"contract_cases");
+    let top = p.stack.len();
+    if eat(&mut p, P_LPAREN) {
+        let mut more = true;
+        while more {
+            if !quoted {
+                let arg = ident(&mut p, b"an identifier")?;
+                hold(&mut p, arg);
+            } else {
+                if kind(&p) != TEXT {
+                    if model { return unexpected(&mut p, b"a quoted model digest"); }
+                    return unexpected(&mut p, b"a quoted contract case");
+                }
+                let text = string(&mut p, syn_ast::STR);
+                hold(&mut p, text);
+            }
+            more = eat(&mut p, P_COMMA);
+        }
+        expect(&mut p, P_RPAREN)?;
+    }
+    expect(&mut p, P_RBRACKET)?;
+    let list = gather(&mut p, top);
+    let at = since(&p, lo);
+    Some(syn_ast::node3(&mut p.tree, syn_ast::ATTR, at, name, if quoted { 0usize } else { list }, if quoted { list } else { 0usize }))
+}
+
+// The literal at the current token.
+fn string(p: &mut Parser, k: usize) -> usize uses alloc {
+    let at = here(&p);
+    let id = word(&p);
+    advance(&mut p);
+    syn_ast::node1(&mut p.tree, k, at, id)
+}
+
+fn trait_item(p: &mut Parser, h: Head) -> Option<usize> uses alloc {
+    expect(&mut p, KW_TRAIT)?;
+    let name = ident(&mut p, b"a trait name")?;
+    let generics = opt_generics(&mut p)?;
+    let supers = opt_bounds(&mut p)?;
+    let list = members(&mut p, true)?;
+    let n = open_item(&mut p, syn_ast::TRAIT_ITEM, h, name, generics);
+    rest(&mut p, supers);
+    rest(&mut p, list);
+    Some(n)
+}
+
+// The trait of `impl T for S`, which was read as a type.
+fn implemented(p: &mut Parser, first: usize) -> Option<usize> uses alloc {
+    let k = syn_ast::kind(&p.tree, first);
+    let at = syn_ast::span(&p.tree, first);
+    if k != syn_ast::PATH && k != syn_ast::TY_INSTANCE {
+        return fatal(&mut p, syn_codes::UNEXPECTED_TOKEN, at, b"expected a trait name before `for`");
+    }
+    let path = if k == syn_ast::PATH { first } else { get(&p.tree, first, syn_ast::TY_INSTANCE_PATH) };
+    let args = if k == syn_ast::PATH { 0usize } else { get(&p.tree, first, syn_ast::TY_INSTANCE_ARGS) };
+    let name = get(&p.tree, path, syn_ast::PATH_NAME);
+    if get(&p.tree, path, syn_ast::PATH_PREFIX) == 0 && syn_ast::named(&p.tree, name, b"Drop") {
+        refuse(&mut p.diags, syn_codes::DROP_IMPLS, at);
+    }
+    Some(syn_ast::node2(&mut p.tree, syn_ast::TRAIT_REF, at, path, args))
+}
+
+fn impl_item(p: &mut Parser, h: Head) -> Option<usize> uses alloc {
+    expect(&mut p, KW_IMPL)?;
+    let generics = opt_generics(&mut p)?;
+    let mut of = ty(&mut p, INNER)?;
+    let mut trait_ref = 0usize;
+    if eat(&mut p, KW_FOR) {
+        trait_ref = implemented(&mut p, of)?;
+        of = ty(&mut p, INNER)?;
+    }
+    let list = members(&mut p, false)?;
+    let n = open_item(&mut p, syn_ast::IMPL_ITEM, h, 0, generics);
+    rest(&mut p, trait_ref);
+    rest(&mut p, of);
+    rest(&mut p, list);
+    Some(n)
+}
+
+fn at_member_start(p: &Parser) -> bool {
+    let k = kind(&p);
+    if k == P_HASH { return kind_at(&p, 1) == P_LBRACKET; }
+    if k == NAME { return at_name(&p, b"async") && kind_at(&p, 1) == KW_FN; }
+    k == KW_FN || k == KW_SPEC || k == KW_LEMMA || k == KW_PARTIAL || k == KW_TYPE || k == KW_CONST || k == KW_PUB
+}
+
+fn members(p: &mut Parser, in_trait: bool) -> Option<usize> uses alloc {
+    expect(&mut p, P_LBRACE)?;
+    let top = p.stack.len();
+    while kind(&p) != P_RBRACE {
+        if kind(&p) == EOF || at_item_start(&p) && !at_member_start(&p) { return unexpected(&mut p, b"`}`"); }
+        let start = p.pos;
+        let held = p.stack.len();
+        match member(&mut p, in_trait) {
+            Some(n) => {
+                if n > 0 { hold(&mut p, n); }
+            },
+            None => {
+                drop_to(&mut p, held);
+                recover_member(&mut p, start);
+            },
+        }
+    }
+    expect(&mut p, P_RBRACE)?;
+    Some(gather(&mut p, top))
+}
+
+// Skip to the next member at the depth of the list, or to the `}` of the list.
+fn recover_member(p: &mut Parser, start: usize) {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < p.pos {
+        let k = syn_lex::kind(&p.lexed, i);
+        if k == P_LBRACE { depth += 1; }
+        if k == P_RBRACE && depth > 0 { depth -= 1; }
+        i += 1;
+    }
+    let begin = p.pos;
+    let mut skipping = true;
+    while skipping {
+        let k = kind(&p);
+        if k == EOF || k == P_RBRACE && depth == 0 { skipping = false; }
+        else if k == P_LBRACE { depth += 1; }
+        else if k == P_RBRACE { depth -= 1; }
+        else if depth == 0 && p.pos > begin && (at_member_start(&p) || at_item_start(&p)) { skipping = false; }
+        if skipping { advance(&mut p); }
+    }
+    if p.pos == start && kind(&p) != EOF && kind(&p) != P_RBRACE { advance(&mut p); }
+}
+
+fn member_body(p: &mut Parser, h: Head, in_trait: bool) -> Option<usize> uses alloc {
+    let k = kind(&p);
+    if k == KW_FN { return fn_item(&mut p, h, 0); }
+    if k == KW_PARTIAL && kind_at(&p, 1) == KW_FN {
+        let part = eat_mark(&mut p, KW_PARTIAL);
+        return fn_item(&mut p, h, part);
+    }
+    if k == KW_SPEC { return spec_fn_item(&mut p, h); }
+    if k == KW_LEMMA { return lemma_item(&mut p, h, true); }
+    if k == KW_TYPE || k == KW_CONST { return skip_refused(&mut p, syn_codes::ASSOCIATED_ITEMS); }
+    if at_name(&p, b"async") && kind_at(&p, 1) == KW_FN { return skip_refused(&mut p, syn_codes::ASYNC_AWAIT); }
+    if in_trait { return unexpected(&mut p, b"`fn`, `spec fn` or `lemma` in a trait"); }
+    unexpected(&mut p, b"`fn`, `spec fn` or `lemma` in an impl")
+}
+
+fn member(p: &mut Parser, in_trait: bool) -> Option<usize> uses alloc {
+    head(&mut p)?;
+    let h = p.head;
+    let n = member_body(&mut p, h, in_trait)?;
+    if n == 0 { return Some(0); }
+    if !in_trait {
+        check_attributes(&mut p, n, true);
+        return Some(n);
+    }
+    if h.attrs > 0 {
+        let at = syn_ast::span(&p.tree, syn_ast::item(&p.tree, h.attrs, 0));
+        report(&mut p.diags, syn_codes::MODIFIER_NOT_ALLOWED, at, b"attributes are not allowed on trait items");
+    }
+    if h.shown > 0 {
+        let at = syn_ast::span(&p.tree, h.shown);
+        report(&mut p.diags, syn_codes::MODIFIER_NOT_ALLOWED, at, b"trait items have the visibility of the trait; `pub` is not allowed on them");
+    }
+    Some(n)
+}
+
+// ---- Generics --------------------------------------------------------------
+
+fn generic_param(p: &mut Parser) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    if eat(&mut p, KW_CONST) {
+        let name = ident(&mut p, b"a const parameter name")?;
+        expect(&mut p, P_COLON)?;
+        if !eat(&mut p, KW_USIZE) { return unexpected(&mut p, b"`usize` (a const parameter is an array length)"); }
+        let at = since(&p, lo);
+        return Some(syn_ast::node1(&mut p.tree, syn_ast::CONST_PARAM, at, name));
+    }
+    let name = ident(&mut p, b"a type parameter name")?;
+    let list = opt_bounds(&mut p)?;
+    let at = since(&p, lo);
+    Some(syn_ast::node2(&mut p.tree, syn_ast::TYPE_PARAM, at, name, list))
+}
+
+fn opt_generics(p: &mut Parser) -> Option<usize> uses alloc {
+    if kind(&p) != P_LT { return Some(0); }
+    let lo = from(&p);
+    advance(&mut p);
+    let top = p.stack.len();
+    let mut more = true;
+    while more {
+        let param = generic_param(&mut p)?;
+        hold(&mut p, param);
+        more = eat(&mut p, P_COMMA) && !at_type_close(&p);
+    }
+    type_close(&mut p)?;
+    let list = gather(&mut p, top);
+    let at = since(&p, lo);
+    Some(syn_ast::node1(&mut p.tree, syn_ast::GENERICS, at, list))
+}
+
+// `: Bound + Bound`, if a colon is next.
+fn opt_bounds(p: &mut Parser) -> Option<usize> uses alloc {
+    if !eat(&mut p, P_COLON) { return Some(0); }
+    let top = p.stack.len();
+    let mut more = true;
+    while more {
+        let b = bound(&mut p)?;
+        hold(&mut p, b);
+        more = eat(&mut p, P_PLUS);
+    }
+    Some(gather(&mut p, top))
+}
+
+fn closure_bound(p: &mut Parser, which: usize) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    advance(&mut p);
+    advance(&mut p);
+    let top = p.stack.len();
+    let mut more = kind(&p) != P_RPAREN;
+    while more {
+        let t = ty(&mut p, FN_PARAM)?;
+        hold(&mut p, t);
+        more = eat(&mut p, P_COMMA);
+    }
+    expect(&mut p, P_RPAREN)?;
+    let list = gather(&mut p, top);
+    let ret = opt_return(&mut p)?;
+    let at = since(&p, lo);
+    Some(syn_ast::node3(&mut p.tree, syn_ast::FN_BOUND, at, which, list, ret))
+}
+
+fn bound(p: &mut Parser) -> Option<usize> uses alloc {
+    if kind_at(&p, 1) == P_LPAREN {
+        if at_name(&p, b"Fn") { return closure_bound(&mut p, syn_ast::CLOSURE_FN); }
+        if at_name(&p, b"FnMut") { return closure_bound(&mut p, syn_ast::CLOSURE_FN_MUT); }
+        if at_name(&p, b"FnOnce") { return closure_bound(&mut p, syn_ast::CLOSURE_FN_ONCE); }
+    }
+    if at_name(&p, b"dyn") { return refused_here(&mut p, syn_codes::DYN_TRAIT); }
+    let lo = from(&p);
+    let name = path(&mut p)?;
+    let args = if kind(&p) == P_LT { generic_args(&mut p)? } else { 0usize };
+    let at = since(&p, lo);
+    Some(syn_ast::node2(&mut p.tree, syn_ast::TRAIT_REF, at, name, args))
+}
+
+// An expression argument is an integer, a negated one or a block. A name is a
+// type.
+fn generic_arg(p: &mut Parser) -> Option<usize> uses alloc {
+    let k = kind(&p);
+    if k != NUMBER && k != P_MINUS && k != P_LBRACE { return ty(&mut p, INNER); }
+    enter(&mut p)?;
+    let r = unary(&mut p, EXEC);
+    p.depth -= 1;
+    r
+}
+
+fn generic_args(p: &mut Parser) -> Option<usize> uses alloc {
+    let lo = expect(&mut p, P_LT)?;
+    let top = p.stack.len();
+    let mut more = true;
+    while more {
+        let arg = generic_arg(&mut p)?;
+        hold(&mut p, arg);
+        more = eat(&mut p, P_COMMA) && !at_type_close(&p);
+    }
+    type_close(&mut p)?;
+    let list = gather(&mut p, top);
+    let at = since(&p, lo);
+    Some(syn_ast::node1(&mut p.tree, syn_ast::GENERIC_ARGS, at, list))
+}
+
+// ---- Functions -------------------------------------------------------------
+
+fn opt_return(p: &mut Parser) -> Option<usize> uses alloc {
+    if !eat(&mut p, P_ARROW) { return Some(0); }
+    ty(&mut p, RETURN)
+}
+
+fn function(p: &mut Parser, k: usize, h: Head, name: usize, generics: usize, me: usize, params: usize, ret: usize, clauses: usize, body: usize, part: usize) -> usize uses alloc {
+    let n = open_item(&mut p, k, h, name, generics);
+    rest(&mut p, me);
+    rest(&mut p, params);
+    rest(&mut p, ret);
+    rest(&mut p, clauses);
+    rest(&mut p, body);
+    rest(&mut p, 0);
+    rest(&mut p, part);
+    n
+}
+
+// Without a body: a contract declaration at the top level (see
+// `syn_check::placement`), a required method in a trait.
+fn fn_item(p: &mut Parser, h: Head, part: usize) -> Option<usize> uses alloc {
+    expect(&mut p, KW_FN)?;
+    let name = ident(&mut p, b"a function name")?;
+    let generics = opt_generics(&mut p)?;
+    let me = receiver(&mut p)?;
+    let list = params(&mut p, EXEC_PARAM)?;
+    let before = p.receiver;
+    p.receiver = me > 0;
+    let r = fn_rest(&mut p, h, name, generics, me, list, part);
+    p.receiver = before;
+    r
+}
+
+fn fn_rest(p: &mut Parser, h: Head, name: usize, generics: usize, me: usize, list: usize, part: usize) -> Option<usize> uses alloc {
+    let ret = opt_return(&mut p)?;
+    let conditions = clauses(&mut p, OF_FN)?;
+    let mut body = 0usize;
+    if kind(&p) == P_LBRACE {
+        p.allow_result = false;
+        p.in_old = false;
+        p.allow_self = false;
+        body = exec_block(&mut p, EXEC)?;
+    } else if !eat(&mut p, P_SEMI) {
+        return unexpected(&mut p, b"a clause, `{` or `;`");
+    }
+    Some(function(&mut p, syn_ast::FN_ITEM, h, name, generics, me, list, ret, conditions, body, part))
+}
+
+fn spec_fn_item(p: &mut Parser, h: Head) -> Option<usize> uses alloc {
+    expect(&mut p, KW_SPEC)?;
+    expect(&mut p, KW_FN)?;
+    let name = ident(&mut p, b"a spec function name")?;
+    let generics = opt_generics(&mut p)?;
+    let me = receiver(&mut p)?;
+    let list = params(&mut p, SPEC_PARAM)?;
+    let before = p.receiver;
+    p.receiver = me > 0;
+    let r = spec_fn_rest(&mut p, h, name, generics, me, list);
+    p.receiver = before;
+    r
+}
+
+fn spec_fn_rest(p: &mut Parser, h: Head, name: usize, generics: usize, me: usize, list: usize) -> Option<usize> uses alloc {
+    if !eat(&mut p, P_ARROW) { return unexpected(&mut p, b"`->` and the result type of the spec fn"); }
+    let ret = ty(&mut p, SPEC_RETURN)?;
+    let conditions = clauses(&mut p, OF_SPEC_FN)?;
+    let mut body = 0usize;
+    if !eat(&mut p, P_SEMI) {
+        if kind(&p) != P_LBRACE { return unexpected(&mut p, b"a clause or the `{` of the spec fn body"); }
+        let before = p.in_old;
+        p.in_old = false;
+        let r = spec_block(&mut p);
+        p.in_old = before;
+        body = r?;
+    }
+    Some(function(&mut p, syn_ast::SPEC_FN_ITEM, h, name, generics, me, list, ret, conditions, body, 0))
+}
+
+fn lemma_item(p: &mut Parser, h: Head, member: bool) -> Option<usize> uses alloc {
+    expect(&mut p, KW_LEMMA)?;
+    let name = ident(&mut p, b"a lemma name")?;
+    let generics = opt_generics(&mut p)?;
+    let me = receiver(&mut p)?;
+    let list = params(&mut p, SPEC_PARAM)?;
+    let before = p.receiver;
+    p.receiver = me > 0;
+    let r = lemma_rest(&mut p, h, name, generics, me, list, member);
+    p.receiver = before;
+    r
+}
+
+fn lemma_rest(p: &mut Parser, h: Head, name: usize, generics: usize, me: usize, list: usize, member: bool) -> Option<usize> uses alloc {
+    if kind(&p) == P_ARROW {
+        return stop(&mut p, syn_codes::UNEXPECTED_TOKEN, b"a lemma has no return value; state its conclusion with `ensures`");
+    }
+    let conditions = clauses(&mut p, OF_LEMMA)?;
+    let mut body = 0usize;
+    if !(member && eat(&mut p, P_SEMI)) {
+        if kind(&p) != P_LBRACE { return unexpected(&mut p, b"a clause or the `{` of the lemma body"); }
+        body = proof_block(&mut p)?;
+    }
+    Some(function(&mut p, syn_ast::LEMMA_ITEM, h, name, generics, me, list, 0, conditions, body, 0))
+}
+
+fn axiom_item(p: &mut Parser, h: Head) -> Option<usize> uses alloc {
+    expect(&mut p, KW_AXIOM)?;
+    let name = ident(&mut p, b"an axiom name")?;
+    let generics = opt_generics(&mut p)?;
+    let me = receiver(&mut p)?;
+    let list = params(&mut p, SPEC_PARAM)?;
+    if me > 0 {
+        let at = syn_ast::span(&p.tree, me);
+        report(&mut p.diags, syn_codes::MISPLACED_SELF, at, b"an axiom has no receiver");
+    }
+    let conditions = clauses(&mut p, OF_AXIOM)?;
+    if kind(&p) == P_LBRACE {
+        return stop(&mut p, syn_codes::UNEXPECTED_TOKEN, b"an axiom has no body; end it with `;` (or make it a `lemma` and prove it)");
+    }
+    expect(&mut p, P_SEMI)?;
+    Some(function(&mut p, syn_ast::AXIOM_ITEM, h, name, generics, 0, list, 0, conditions, 0, 0))
+}
+
+// `(` and the receiver with its comma, if one is next. That it belongs to a
+// member of a trait or impl is a check of the front end.
+fn receiver(p: &mut Parser) -> Option<usize> uses alloc {
+    expect(&mut p, P_LPAREN)?;
+    let lo = from(&p);
+    let mut how = syn_ast::SELF_BY_VALUE;
+    let mut words = 1usize;
+    if kind(&p) == P_AND {
+        how = if kind_at(&p, 1) == KW_MUT { syn_ast::SELF_BY_MUT } else { syn_ast::SELF_BY_REF };
+        words = if kind_at(&p, 1) == KW_MUT { 3usize } else { 2usize };
+    }
+    if kind_at(&p, words - 1) != KW_SELF_VALUE { return Some(0); }
+    while words > 0 {
+        advance(&mut p);
+        words -= 1;
+    }
+    if kind(&p) == P_COLON {
+        return stop(&mut p, syn_codes::UNEXPECTED_TOKEN, b"a receiver is written `self`, `&self` or `&mut self`, without a type");
+    }
+    let at = since(&p, lo);
+    let me = syn_ast::node1(&mut p.tree, syn_ast::SELF_PARAM, at, how);
+    if !eat(&mut p, P_COMMA) && kind(&p) != P_RPAREN { return unexpected(&mut p, b"`,` or `)` after the receiver"); }
+    Some(me)
+}
+
+// The parameters after the receiver, and `)`.
+fn params(p: &mut Parser, pos: usize) -> Option<usize> uses alloc {
+    let top = p.stack.len();
+    let mut more = true;
+    while more && kind(&p) != P_RPAREN {
+        let n = param(&mut p, pos)?;
+        hold(&mut p, n);
+        more = eat(&mut p, P_COMMA);
+    }
+    expect(&mut p, P_RPAREN)?;
+    Some(gather(&mut p, top))
+}
+
+fn param(p: &mut Parser, pos: usize) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    if kind(&p) == KW_MUT {
+        return stop(&mut p, syn_codes::UNEXPECTED_TOKEN, b"parameters are immutable bindings; to change an owned argument, move it into a `let mut`");
+    }
+    if kind(&p) == P_LPAREN {
+        return stop(&mut p, syn_codes::UNEXPECTED_TOKEN, b"a parameter is a name; destructure a tuple with `let` in the body");
+    }
+    let hidden = eat_mark(&mut p, KW_GHOST);
+    let name = ident(&mut p, b"a parameter name")?;
+    expect(&mut p, P_COLON)?;
+    let t = ty(&mut p, pos)?;
+    let at = since(&p, lo);
+    Some(syn_ast::node3(&mut p.tree, syn_ast::PARAM, at, hidden, name, t))
+}
+
+// ---- Clauses ---------------------------------------------------------------
+
+fn allows(owner: usize, k: usize) -> bool {
+    if k == KW_REQUIRES { return owner != OF_LOOP; }
+    if k == KW_ENSURES { return owner != OF_LOOP && owner != OF_SPEC_FN; }
+    if k == KW_DECREASES { return owner == OF_FN || owner == OF_SPEC_FN || owner == OF_LEMMA || owner == OF_LOOP; }
+    if k == KW_USES { return owner == OF_FN || owner == OF_FN_TYPE || owner == OF_CLOSURE; }
+    owner == OF_LOOP
+}
+
+fn owner_name(owner: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if owner == OF_FN { put(&mut out, b"an exec function"); }
+    if owner == OF_SPEC_FN { put(&mut out, b"a spec fn"); }
+    if owner == OF_LEMMA { put(&mut out, b"a lemma"); }
+    if owner == OF_AXIOM { put(&mut out, b"an axiom"); }
+    if owner == OF_LOOP { put(&mut out, b"a loop"); }
+    if owner == OF_FN_TYPE { put(&mut out, b"a function type"); }
+    if owner == OF_CLOSURE { put(&mut out, b"a closure"); }
+    out
+}
+
+fn no_clause(p: &mut Parser, owner: usize, at: Span, name: &[u8]) uses alloc {
+    let mut message = owner_name(owner);
+    put(&mut message, b" takes no `");
+    put(&mut message, &name);
+    put(&mut message, b"` clause");
+    report(&mut p.diags, syn_codes::CLAUSE_NOT_ALLOWED, at, &message);
+}
+
+// Any clause is parsed. One that the owner does not take is reported.
+fn clauses(p: &mut Parser, owner: usize) -> Option<usize> uses alloc {
+    let top = p.stack.len();
+    let mut uses_seen = false;
+    let mut decreases_seen = false;
+    let mut more = true;
+    while more {
+        let k = kind(&p);
+        // `writes` is no keyword. An identifier cannot follow here otherwise.
+        if at_name(&p, b"writes") && kind_at(&p, 1) == NAME && kind_at(&p, 2) == P_LBRACKET {
+            let c = writes_clause(&mut p, owner)?;
+            hold(&mut p, c);
+        } else if k == KW_REQUIRES || k == KW_ENSURES || k == KW_DECREASES || k == KW_USES || k == KW_INVARIANT {
+            let at = here(&p);
+            advance(&mut p);
+            if !allows(owner, k) {
+                let name = text_of(&p.tree, k - syn_lex::KEYWORD);
+                no_clause(&mut p, owner, at, &name);
+            }
+            if k == KW_DECREASES {
+                if decreases_seen {
+                    report(&mut p.diags, syn_codes::DUPLICATE_CLAUSE, at, b"at most one `decreases` clause; write one tuple `decreases a, b`");
+                }
+                decreases_seen = true;
+                let c = measures(&mut p, at.lo)?;
+                hold(&mut p, c);
+            } else if k == KW_USES {
+                if uses_seen {
+                    report(&mut p.diags, syn_codes::DUPLICATE_CLAUSE, at, b"at most one `uses` clause; list all effects in it");
+                }
+                uses_seen = true;
+                let c = effects(&mut p, at.lo)?;
+                hold(&mut p, c);
+            } else {
+                // `result` is legal in the postconditions of what returns.
+                let returns = owner == OF_FN || owner == OF_FN_TYPE || owner == OF_CLOSURE;
+                let e = clause_expr(&mut p, k == KW_ENSURES && returns)?;
+                let c = if k == KW_REQUIRES { syn_ast::REQUIRES } else if k == KW_ENSURES { syn_ast::ENSURES } else { syn_ast::INVARIANT };
+                let whole = since(&p, at.lo);
+                let n = syn_ast::node1(&mut p.tree, c, whole, e);
+                hold(&mut p, n);
+            }
+        } else {
+            more = false;
+        }
+    }
+    Some(gather(&mut p, top))
+}
+
+fn measures(p: &mut Parser, lo: usize) -> Option<usize> uses alloc {
+    let top = p.stack.len();
+    let mut more = true;
+    while more {
+        let e = clause_expr(&mut p, false)?;
+        hold(&mut p, e);
+        more = eat(&mut p, P_COMMA);
+    }
+    let list = gather(&mut p, top);
+    let at = since(&p, lo);
+    Some(syn_ast::node1(&mut p.tree, syn_ast::DECREASES, at, list))
+}
+
+fn is_effect(a: &Ast, e: usize) -> bool {
+    syn_ast::named(&a, e, b"io") || syn_ast::named(&a, e, b"alloc") || syn_ast::named(&a, e, b"fs")
+        || syn_ast::named(&a, e, b"net") || syn_ast::named(&a, e, b"time") || syn_ast::named(&a, e, b"rand")
+        || syn_ast::named(&a, e, b"env") || syn_ast::named(&a, e, b"thread")
+}
+
+fn effects(p: &mut Parser, lo: usize) -> Option<usize> uses alloc {
+    let top = p.stack.len();
+    p.serial += 1;
+    let serial = p.serial;
+    let mut more = true;
+    while more {
+        let e = ident(&mut p, b"an effect name")?;
+        let at = syn_ast::span(&p.tree, e);
+        let id = syn_ast::name(&p.tree, e);
+        let name = text_of(&p.tree, id);
+        if syn_ast::named(&p.tree, e, b"ffi") || syn_ast::named(&p.tree, e, b"hw") {
+            report3(&mut p.diags, syn_codes::EFFECT, at, b"not supported in 0.2: effect `", &name, b"`");
+        } else if !is_effect(&p.tree, e) {
+            report3(&mut p.diags, syn_codes::BAD_EFFECT, at, b"unknown effect `", &name, b"`; the effects are `io`, `alloc`, `fs`, `net`, `time`, `rand`, `env` and `thread`");
+        }
+        if !syn_check::enter(&mut p.seen, id, serial) {
+            report3(&mut p.diags, syn_codes::BAD_EFFECT, at, b"duplicate effect `", &name, b"`");
+        }
+        hold(&mut p, e);
+        more = eat(&mut p, P_COMMA);
+    }
+    let list = gather(&mut p, top);
+    let at = since(&p, lo);
+    Some(syn_ast::node1(&mut p.tree, syn_ast::USES, at, list))
+}
+
+// `writes buf[lo..hi]`, the window clause of a host record.
+fn writes_clause(p: &mut Parser, owner: usize) -> Option<usize> uses alloc {
+    let at = here(&p);
+    advance(&mut p);
+    if owner != OF_FN { no_clause(&mut p, owner, at, b"writes"); }
+    let buffer = ident(&mut p, b"the name of the written buffer")?;
+    expect(&mut p, P_LBRACKET)?;
+    let lo = clause_expr(&mut p, false)?;
+    expect(&mut p, P_DOT_DOT)?;
+    let hi = clause_expr(&mut p, false)?;
+    expect(&mut p, P_RBRACKET)?;
+    let whole = since(&p, at.lo);
+    Some(syn_ast::node3(&mut p.tree, syn_ast::WRITES, whole, buffer, lo, hi))
+}
+
+fn clause_expr(p: &mut Parser, result_allowed: bool) -> Option<usize> uses alloc {
+    if kind(&p) == P_LBRACE {
+        return stop(&mut p, syn_codes::BLOCK_CONDITION, b"a block used as a clause operand must be parenthesised");
+    }
+    let before = p.allow_result;
+    p.allow_result = result_allowed;
+    let r = spec_root(&mut p, NO_STRUCT);
+    p.allow_result = before;
+    r
+}
+
+// The root of a specification. It is outside any `old`, and takes `result` and
+// `self` as the caller has set them.
+fn spec_root(p: &mut Parser, limits: usize) -> Option<usize> uses alloc {
+    let before = p.in_old;
+    p.in_old = false;
+    let r = expr(&mut p, SPEC | limits);
+    p.in_old = before;
+    r
+}
+
+// A specification where `result` is not legal, and `self` only as given.
+fn closed_spec(p: &mut Parser, limits: usize, self_allowed: bool) -> Option<usize> uses alloc {
+    let result_before = p.allow_result;
+    let self_before = p.allow_self;
+    p.allow_result = false;
+    p.allow_self = self_allowed;
+    let r = spec_root(&mut p, limits);
+    p.allow_result = result_before;
+    p.allow_self = self_before;
+    r
+}
+
+// ---- Data ------------------------------------------------------------------
+
+fn tuple_struct(p: &mut Parser, h: Head, name: usize, generics: usize) -> Option<usize> uses alloc {
+    let top = p.stack.len();
+    let mut more = true;
+    while more {
+        let t = ty(&mut p, FIELD)?;
+        hold(&mut p, t);
+        more = eat(&mut p, P_COMMA) && kind(&p) != P_RPAREN;
+    }
+    expect(&mut p, P_RPAREN)?;
+    expect(&mut p, P_SEMI)?;
+    let list = gather(&mut p, top);
+    let n = open_item(&mut p, syn_ast::STRUCT_ITEM, h, name, generics);
+    rest(&mut p, 0);
+    rest(&mut p, list);
+    rest(&mut p, 0);
+    Some(n)
+}
+
+fn struct_item(p: &mut Parser, h: Head) -> Option<usize> uses alloc {
+    expect(&mut p, KW_STRUCT)?;
+    let name = ident(&mut p, b"a struct name")?;
+    let generics = opt_generics(&mut p)?;
+    if eat(&mut p, P_LPAREN) { return tuple_struct(&mut p, h, name, generics); }
+    if kind(&p) == P_SEMI {
+        return stop(&mut p, syn_codes::UNEXPECTED_TOKEN, b"expected `{`; a struct without fields is written `struct S {}`");
+    }
+    expect(&mut p, P_LBRACE)?;
+    let fields = field_decls(&mut p)?;
+    expect(&mut p, P_RBRACE)?;
+    let predicate = if kind(&p) == KW_INVARIANT { struct_invariant(&mut p)? } else { 0usize };
+    let n = open_item(&mut p, syn_ast::STRUCT_ITEM, h, name, generics);
+    rest(&mut p, fields);
+    rest(&mut p, 0);
+    rest(&mut p, predicate);
+    Some(n)
+}
+
+// Named fields up to `}`, which is not consumed.
+fn field_decls(p: &mut Parser) -> Option<usize> uses alloc {
+    let top = p.stack.len();
+    let mut more = true;
+    while more && kind(&p) != P_RBRACE {
+        let lo = from(&p);
+        let shown = eat_mark(&mut p, KW_PUB);
+        let name = ident(&mut p, b"a field name")?;
+        expect(&mut p, P_COLON)?;
+        let t = ty(&mut p, FIELD)?;
+        let at = since(&p, lo);
+        let n = syn_ast::node3(&mut p.tree, syn_ast::FIELD_DECL, at, shown, name, t);
+        hold(&mut p, n);
+        more = eat(&mut p, P_COMMA);
+    }
+    Some(gather(&mut p, top))
+}
+
+// The predicate has no end mark. No item starts with a token that continues an
+// expression.
+fn struct_invariant(p: &mut Parser) -> Option<usize> uses alloc {
+    let lo = expect(&mut p, KW_INVARIANT)?;
+    if kind(&p) == P_OR_OR {
+        return stop(&mut p, syn_codes::UNEXPECTED_TOKEN, b"a struct invariant names the struct value: `invariant |s| \xE2\x80\xA6`");
+    }
+    expect(&mut p, P_OR)?;
+    let binder = ident(&mut p, b"the name of the struct value")?;
+    expect(&mut p, P_OR)?;
+    let predicate = closed_spec(&mut p, 0, false)?;
+    let at = since(&p, lo);
+    Some(syn_ast::node2(&mut p.tree, syn_ast::STRUCT_INVARIANT, at, binder, predicate))
+}
+
+fn variant(p: &mut Parser) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    let name = ident(&mut p, b"a variant name")?;
+    let open = from(&p);
+    let top = p.stack.len();
+    let mut shape = syn_ast::SHAPE_UNIT;
+    let mut fields = 0usize;
+    if eat(&mut p, P_LPAREN) {
+        shape = syn_ast::SHAPE_TUPLE;
+        let mut more = true;
+        while more && kind(&p) != P_RPAREN {
+            let t = ty(&mut p, FIELD)?;
+            hold(&mut p, t);
+            more = eat(&mut p, P_COMMA);
+        }
+        expect(&mut p, P_RPAREN)?;
+        fields = gather(&mut p, top);
+        if fields == 0 {
+            let at = since(&p, open);
+            report(&mut p.diags, syn_codes::UNEXPECTED_TOKEN, at, b"a tuple variant has at least one field; a variant without fields is written `V`");
+        }
+    } else if eat(&mut p, P_LBRACE) {
+        shape = syn_ast::SHAPE_NAMED;
+        fields = field_decls(&mut p)?;
+        expect(&mut p, P_RBRACE)?;
+        if fields == 0 {
+            let at = since(&p, open);
+            report(&mut p.diags, syn_codes::UNEXPECTED_TOKEN, at, b"a variant with named fields has at least one; a variant without fields is written `V`");
+        }
+    }
+    if kind(&p) == P_EQ {
+        return stop(&mut p, syn_codes::UNEXPECTED_TOKEN, b"explicit discriminants do not exist");
+    }
+    let at = since(&p, lo);
+    Some(syn_ast::node3(&mut p.tree, syn_ast::VARIANT, at, name, shape, fields))
+}
+
+fn enum_item(p: &mut Parser, h: Head) -> Option<usize> uses alloc {
+    expect(&mut p, KW_ENUM)?;
+    let name = ident(&mut p, b"an enum name")?;
+    let generics = opt_generics(&mut p)?;
+    let open = expect(&mut p, P_LBRACE)?;
+    let top = p.stack.len();
+    let mut more = true;
+    while more && kind(&p) != P_RBRACE {
+        let v = variant(&mut p)?;
+        hold(&mut p, v);
+        more = eat(&mut p, P_COMMA);
+    }
+    expect(&mut p, P_RBRACE)?;
+    let list = gather(&mut p, top);
+    if list == 0 {
+        let at = since(&p, open);
+        report(&mut p.diags, syn_codes::EMPTY_ENUM, at, b"an enum needs at least one variant");
+    }
+    let n = open_item(&mut p, syn_ast::ENUM_ITEM, h, name, generics);
+    rest(&mut p, list);
+    Some(n)
+}
+
+fn type_clauses(p: &mut Parser) -> Option<usize> uses alloc {
+    let result_before = p.allow_result;
+    let self_before = p.allow_self;
+    p.allow_self = false;
+    let r = clauses(&mut p, OF_FN_TYPE);
+    p.allow_result = result_before;
+    p.allow_self = self_before;
+    r
+}
+
+fn type_item(p: &mut Parser, h: Head) -> Option<usize> uses alloc {
+    expect(&mut p, KW_TYPE)?;
+    let name = ident(&mut p, b"a type name")?;
+    let generics = opt_generics(&mut p)?;
+    expect(&mut p, P_EQ)?;
+    let t = ty(&mut p, ALIAS)?;
+    let conditions = if syn_ast::kind(&p.tree, t) == syn_ast::TY_FN { type_clauses(&mut p)? } else { 0usize };
+    let mut predicate = 0usize;
+    if conditions == 0 && eat(&mut p, KW_WHERE) { predicate = closed_spec(&mut p, 0, true)?; }
+    expect(&mut p, P_SEMI)?;
+    let n = open_item(&mut p, syn_ast::TYPE_ITEM, h, name, generics);
+    rest(&mut p, t);
+    rest(&mut p, predicate);
+    rest(&mut p, conditions);
+    Some(n)
+}
+
+// The initializer may be a string literal, a constant of type `str`.
+fn const_item(p: &mut Parser, h: Head) -> Option<usize> uses alloc {
+    expect(&mut p, KW_CONST)?;
+    let name = ident(&mut p, b"a constant name")?;
+    expect(&mut p, P_COLON)?;
+    let t = ty(&mut p, CONST)?;
+    expect(&mut p, P_EQ)?;
+    let text = kind(&p) == TEXT && kind_at(&p, 1) == P_SEMI;
+    let value = if text { string(&mut p, syn_ast::STR) } else { expr(&mut p, EXEC)? };
+    expect(&mut p, P_SEMI)?;
+    let n = open_item(&mut p, syn_ast::CONST_ITEM, h, name, 0);
+    rest(&mut p, t);
+    rest(&mut p, value);
+    Some(n)
+}
+
+fn example_arg(p: &mut Parser) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    let mut before = 0usize;
+    // A closed example lends the literals that an executable call lends.
+    if kind(&p) == TEXT && (kind_at(&p, 1) == P_COMMA || kind_at(&p, 1) == P_RPAREN) {
+        before = string(&mut p, syn_ast::STR);
+    } else {
+        before = closed_spec(&mut p, 0, false)?;
+    }
+    let mut after = 0usize;
+    if eat(&mut p, P_FAT_ARROW) { after = closed_spec(&mut p, 0, false)?; }
+    let at = since(&p, lo);
+    Some(syn_ast::node2(&mut p.tree, syn_ast::EXAMPLE_ARG, at, before, after))
+}
+
+fn example_outcome(p: &mut Parser) -> Option<usize> uses alloc {
+    let k = kind(&p);
+    let mut test = 9usize;
+    if at_name(&p, b"admits") { test = syn_ast::ADMITS; }
+    if at_name(&p, b"forbids") { test = syn_ast::FORBIDS; }
+    if k == P_EQ_EQ { test = syn_ast::EQUALS; }
+    if k == P_NE { test = syn_ast::DIFFERS; }
+    if test == 9 { return Some(0); }
+    let at = here(&p);
+    advance(&mut p);
+    let value = closed_spec(&mut p, 0, false)?;
+    Some(syn_ast::node2(&mut p.tree, syn_ast::EXAMPLE_OUTCOME, at, test, value))
+}
+
+fn example_item(p: &mut Parser, h: Head) -> Option<usize> uses alloc {
+    expect(&mut p, KW_EXAMPLE)?;
+    let callee = path(&mut p)?;
+    expect(&mut p, P_LPAREN)?;
+    let top = p.stack.len();
+    let mut more = true;
+    while more && kind(&p) != P_RPAREN {
+        let arg = example_arg(&mut p)?;
+        hold(&mut p, arg);
+        more = eat(&mut p, P_COMMA);
+    }
+    expect(&mut p, P_RPAREN)?;
+    let list = gather(&mut p, top);
+    let outcome = example_outcome(&mut p)?;
+    expect(&mut p, P_SEMI)?;
+    let n = open_item(&mut p, syn_ast::EXAMPLE_ITEM, h, 0, 0);
+    rest(&mut p, callee);
+    rest(&mut p, list);
+    rest(&mut p, outcome);
+    Some(n)
+}
+
+// ---- Names -----------------------------------------------------------------
+
+// One IDENT `std::m` over the words `std` and `m`.
+fn std_module(p: &mut Parser, first: usize, second: usize) -> usize uses alloc {
+    let at = diag::cover(syn_ast::span(&p.tree, first), syn_ast::span(&p.tree, second));
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text, b"std::");
+    let name = text_of(&p.tree, syn_ast::name(&p.tree, second));
+    put(&mut text, &name);
+    let id = syn_ast::intern(&mut p.tree, &text);
+    syn_ast::node1(&mut p.tree, syn_ast::IDENT, at, id)
+}
+
+fn use_item(p: &mut Parser, h: Head) -> Option<usize> uses alloc {
+    expect(&mut p, KW_USE)?;
+    let mut module = ident(&mut p, b"a module name")?;
+    expect(&mut p, P_COLON_COLON)?;
+    if syn_ast::named(&p.tree, module, b"std") && kind(&p) == NAME && kind_at(&p, 1) == P_COLON_COLON {
+        let part = ident(&mut p, b"a standard library module name")?;
+        module = std_module(&mut p, module, part);
+        advance(&mut p);
+    }
+    let top = p.stack.len();
+    let open = from(&p);
+    let mut group = 0usize;
+    if eat(&mut p, P_LBRACE) {
+        let mut more = true;
+        while more {
+            let name = ident(&mut p, b"an item name in the import group")?;
+            hold(&mut p, name);
+            more = eat(&mut p, P_COMMA) && kind(&p) != P_RBRACE;
+        }
+        expect(&mut p, P_RBRACE)?;
+        let at = since(&p, open);
+        group = mark(&mut p, at);
+    } else {
+        let name = ident(&mut p, b"an item name or `{...}`")?;
+        hold(&mut p, name);
+    }
+    if kind(&p) == P_COLON_COLON { return refused_here(&mut p, syn_codes::NESTED_MODULES); }
+    expect(&mut p, P_SEMI)?;
+    let list = gather(&mut p, top);
+    let n = open_item(&mut p, syn_ast::USE_ITEM, h, 0, 0);
+    rest(&mut p, module);
+    rest(&mut p, list);
+    rest(&mut p, group);
+    Some(n)
+}
+
+// `mod m { }` is a nested module, which is skipped.
+fn mod_item(p: &mut Parser, h: Head) -> Option<usize> uses alloc {
+    expect(&mut p, KW_MOD)?;
+    let name = ident(&mut p, b"a module name")?;
+    if kind(&p) == P_LBRACE { return skip_refused(&mut p, syn_codes::NESTED_MODULES); }
+    expect(&mut p, P_SEMI)?;
+    Some(open_item(&mut p, syn_ast::MOD_ITEM, h, name, 0))
+}
+
+// A built-in type name before `::` and a name other than MIN and MAX.
+fn at_type_path(p: &Parser) -> bool {
+    let k = kind(&p);
+    let width = syn_lex::int_type(k) > 0;
+    if !width && k != KW_BOOL && k != KW_OPTION { return false; }
+    if kind_at(&p, 1) != P_COLON_COLON || kind_at(&p, 2) != NAME { return false; }
+    if !width { return true; }
+    let id = syn_lex::text(&p.lexed, p.pos + 2);
+    !syn_ast::text_is(&p.tree, id, b"MIN") && !syn_ast::text_is(&p.tree, id, b"MAX")
+}
+
+fn another_part(p: &Parser) -> bool {
+    kind(&p) == P_COLON_COLON && kind_at(&p, 1) == NAME
+}
+
+// `name` or `m::name`. The first word may be `Self` or a built-in type. The
+// only path of three words is `std::m::name`. Its qualifier stays, so that a
+// module of the package with the same name cannot stand in for the library.
+fn path(p: &mut Parser) -> Option<usize> uses alloc {
+    let k = kind(&p);
+    let lo = here(&p);
+    let mut first = 0usize;
+    if k == KW_SELF_TYPE || at_type_path(&p) {
+        advance(&mut p);
+        first = syn_ast::node1(&mut p.tree, syn_ast::IDENT, lo, k - syn_lex::KEYWORD);
+    } else {
+        first = ident(&mut p, b"a name")?;
+    }
+    if !another_part(&p) { return Some(syn_ast::node2(&mut p.tree, syn_ast::PATH, lo, 0, first)); }
+    advance(&mut p);
+    let mut name = ident(&mut p, b"a name")?;
+    if another_part(&p) {
+        if !syn_ast::named(&p.tree, first, b"std") { return refused_here(&mut p, syn_codes::NESTED_MODULES); }
+        advance(&mut p);
+        let last = ident(&mut p, b"an item name")?;
+        if another_part(&p) { return refused_here(&mut p, syn_codes::NESTED_MODULES); }
+        first = std_module(&mut p, first, name);
+        name = last;
+    }
+    let at = diag::cover(lo, syn_ast::span(&p.tree, name));
+    Some(syn_ast::node2(&mut p.tree, syn_ast::PATH, at, first, name))
+}
+
+// ---- Types -----------------------------------------------------------------
+
+fn ty(p: &mut Parser, pos: usize) -> Option<usize> uses alloc {
+    enter(&mut p)?;
+    let r = plain_type(&mut p, pos);
+    p.depth -= 1;
+    r
+}
+
+// A type of one word.
+fn simple_type(p: &mut Parser, k: usize) -> usize uses alloc {
+    let at = here(&p);
+    advance(&mut p);
+    syn_ast::node(&mut p.tree, k, at)
+}
+
+fn plain_type(p: &mut Parser, pos: usize) -> Option<usize> uses alloc {
+    let k = kind(&p);
+    if k == NAME { return named_type(&mut p, pos); }
+    if k == KW_BOOL { return Some(simple_type(&mut p, syn_ast::TY_BOOL)); }
+    let width = syn_lex::int_type(k);
+    if width > 0 {
+        let n = simple_type(&mut p, syn_ast::TY_INT);
+        syn_ast::field(&mut p.tree, width);
+        return Some(n);
+    }
+    if k == KW_INT { return Some(simple_type(&mut p, syn_ast::TY_MATH_INT)); }
+    if k == KW_NAT { return Some(simple_type(&mut p, syn_ast::TY_NAT)); }
+    if k == KW_STR { return Some(simple_type(&mut p, syn_ast::TY_STR)); }
+    if k == KW_OPTION || k == KW_SEQ { return wrapped_type(&mut p); }
+    if k == P_LPAREN { return tuple_type(&mut p); }
+    if k == P_LBRACKET { return array_type(&mut p, false); }
+    if k == P_AND { return reference_type(&mut p, pos); }
+    if k == P_AND_AND { return refused_here(&mut p, syn_codes::STORED_REFERENCES); }
+    // `*const`, `impl` and `trait` start items too. Recovery must not go on
+    // at them.
+    if k == P_STAR {
+        let at = here(&p);
+        advance(&mut p);
+        if !eat(&mut p, KW_CONST) {
+            let _ = eat(&mut p, KW_MUT);
+        }
+        return refused(&mut p, syn_codes::RAW_POINTERS, at);
+    }
+    if k == KW_FN { return fn_type(&mut p, 0); }
+    if k == KW_PARTIAL && kind_at(&p, 1) == KW_FN { return fn_type(&mut p, 1); }
+    if k == KW_IMPL || k == KW_TRAIT {
+        let at = here(&p);
+        advance(&mut p);
+        return refused(&mut p, syn_codes::TRAITS, at);
+    }
+    if k == KW_SELF_TYPE {
+        let n = simple_type(&mut p, syn_ast::TY_SELF);
+        if kind(&p) == P_COLON_COLON {
+            let at = syn_ast::span(&p.tree, n);
+            return refused(&mut p, syn_codes::ASSOCIATED_ITEMS, at);
+        }
+        return Some(n);
+    }
+    if k == KW_CHAR { return refused_here(&mut p, syn_codes::CHAR_TYPE); }
+    if k == KW_F32 || k == KW_F64 { return refused_here(&mut p, syn_codes::FLOATING_POINT); }
+    if k == KW_ISIZE { return refused_here(&mut p, syn_codes::WIDE_INTEGERS); }
+    unexpected(&mut p, b"a type")
+}
+
+fn named_type(p: &mut Parser, pos: usize) -> Option<usize> uses alloc {
+    if at_name(&p, b"dyn") && (kind_at(&p, 1) == NAME || kind_at(&p, 1) == KW_SELF_TYPE) {
+        return refused_here(&mut p, syn_codes::DYN_TRAIT);
+    }
+    let lo = from(&p);
+    let name = path(&mut p)?;
+    // After `as`, a `<` compares.
+    if pos == CAST || kind(&p) != P_LT { return Some(name); }
+    let args = generic_args(&mut p)?;
+    let at = since(&p, lo);
+    Some(syn_ast::node2(&mut p.tree, syn_ast::TY_INSTANCE, at, name, args))
+}
+
+fn wrapped_type(p: &mut Parser) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    let k = kind(&p);
+    advance(&mut p);
+    if !eat(&mut p, P_LT) {
+        if k == KW_OPTION { return unexpected(&mut p, b"`<` after `Option`"); }
+        return unexpected(&mut p, b"`<` after `Seq`");
+    }
+    let of = ty(&mut p, INNER)?;
+    type_close(&mut p)?;
+    let at = since(&p, lo);
+    Some(syn_ast::node1(&mut p.tree, if k == KW_OPTION { syn_ast::TY_OPTION } else { syn_ast::TY_SEQ }, at, of))
+}
+
+fn tuple_type(p: &mut Parser) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    advance(&mut p);
+    if eat(&mut p, P_RPAREN) {
+        let at = since(&p, lo);
+        return Some(syn_ast::node(&mut p.tree, syn_ast::TY_UNIT, at));
+    }
+    let top = p.stack.len();
+    let first = ty(&mut p, INNER)?;
+    if kind(&p) != P_COMMA {
+        let at = since(&p, lo);
+        return fatal(&mut p, syn_codes::UNEXPECTED_TOKEN, at, b"parenthesised types do not exist; a tuple type has two or more elements");
+    }
+    hold(&mut p, first);
+    while eat(&mut p, P_COMMA) && kind(&p) != P_RPAREN {
+        let t = ty(&mut p, INNER)?;
+        hold(&mut p, t);
+    }
+    expect(&mut p, P_RPAREN)?;
+    let at = since(&p, lo);
+    if p.stack.len() < top + 2 {
+        return fatal(&mut p, syn_codes::UNEXPECTED_TOKEN, at, b"a tuple type has two or more elements; one-element tuples do not exist");
+    }
+    let list = gather(&mut p, top);
+    Some(syn_ast::node1(&mut p.tree, syn_ast::TY_TUPLE, at, list))
+}
+
+// `[T; n]`, or after `&` also `[T]`. That one gives 0 and leaves its element
+// on the stack.
+fn array_type(p: &mut Parser, borrowed: bool) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    advance(&mut p);
+    let of = ty(&mut p, INNER)?;
+    if eat(&mut p, P_SEMI) {
+        let length = expr(&mut p, EXEC)?;
+        expect(&mut p, P_RBRACKET)?;
+        let at = since(&p, lo);
+        return Some(syn_ast::node2(&mut p.tree, syn_ast::TY_ARRAY, at, of, length));
+    }
+    if borrowed {
+        expect(&mut p, P_RBRACKET)?;
+        hold(&mut p, of);
+        return Some(0);
+    }
+    if kind(&p) == P_RBRACKET {
+        let at = since(&p, lo);
+        return fatal(&mut p, syn_codes::MISPLACED_REFERENCE_TYPE, at, b"a slice type is only allowed behind a reference: `&[T]` or `&mut [T]`");
+    }
+    unexpected(&mut p, b"`;` or `]`")
+}
+
+fn reference_type(p: &mut Parser, pos: usize) -> Option<usize> uses alloc {
+    let amp = here(&p);
+    advance(&mut p);
+    check_reference(&mut p, pos, amp);
+    let mutable = if eat(&mut p, KW_MUT) { 1usize } else { 0usize };
+    let mut of = if kind(&p) == P_LBRACKET { array_type(&mut p, true)? } else { ty(&mut p, INNER)? };
+    let mut k = syn_ast::TY_REF;
+    if of == 0 {
+        let last = p.stack.len() - 1;
+        of = vec_remove(&mut p.stack, last);
+        k = syn_ast::TY_SLICE;
+    }
+    let at = since(&p, amp.lo);
+    Some(syn_ast::node2(&mut p.tree, k, at, of, mutable))
+}
+
+// A reference is legal only as the whole type of a parameter of an exec
+// function, a closure, a function type or a closure trait.
+fn check_reference(p: &mut Parser, pos: usize, amp: Span) uses alloc {
+    if pos == EXEC_PARAM || pos == FN_PARAM { return; }
+    if pos == LOCAL { refuse(&mut p.diags, syn_codes::LOCAL_REFERENCES, amp); return; }
+    if pos == SPEC_PARAM || pos == SPEC_RETURN || pos == BINDER || pos == CAST {
+        report(&mut p.diags, syn_codes::MISPLACED_REFERENCE_TYPE, amp, b"reference types are only allowed as the type of an exec function parameter; a spec function or lemma that observes an array or slice takes a `Seq<T>`");
+        return;
+    }
+    refuse(&mut p.diags, syn_codes::STORED_REFERENCES, amp);
+}
+
+fn fn_type(p: &mut Parser, words: usize) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    let part = if words > 0 { eat_mark(&mut p, KW_PARTIAL) } else { 0usize };
+    expect(&mut p, KW_FN)?;
+    expect(&mut p, P_LPAREN)?;
+    let top = p.stack.len();
+    let mut more = true;
+    while more && kind(&p) != P_RPAREN {
+        let start = from(&p);
+        let mut name = 0usize;
+        if kind(&p) == NAME && kind_at(&p, 1) == P_COLON {
+            name = ident(&mut p, b"a parameter name")?;
+            advance(&mut p);
+        }
+        let t = ty(&mut p, FN_PARAM)?;
+        let at = since(&p, start);
+        let n = syn_ast::node2(&mut p.tree, syn_ast::FN_TYPE_PARAM, at, name, t);
+        hold(&mut p, n);
+        more = eat(&mut p, P_COMMA);
+    }
+    expect(&mut p, P_RPAREN)?;
+    let list = gather(&mut p, top);
+    let ret = opt_return(&mut p)?;
+    let at = since(&p, lo);
+    Some(syn_ast::node3(&mut p.tree, syn_ast::TY_FN, at, part, list, ret))
+}
+
+// ---- Blocks ----------------------------------------------------------------
+
+fn block_of(p: &mut Parser, m: usize) -> Option<usize> uses alloc {
+    if m == SPEC { return spec_block(&mut p); }
+    exec_block(&mut p, m)
+}
+
+fn exec_block(p: &mut Parser, m: usize) -> Option<usize> uses alloc {
+    enter(&mut p)?;
+    let r = exec_block_inner(&mut p, m);
+    p.depth -= 1;
+    r
+}
+
+fn exec_block_inner(p: &mut Parser, m: usize) -> Option<usize> uses alloc {
+    let lo = expect(&mut p, P_LBRACE)?;
+    let top = p.stack.len();
+    let mut tail = 0usize;
+    while tail == 0 && kind(&p) != P_RBRACE {
+        // An item attribute normally marks a recovery boundary for a missing
+        // brace.
+        let unroll = kind(&p) == P_HASH && kind_at(&p, 1) == P_LBRACKET && kind_at(&p, 2) == NAME
+            && syn_ast::text_is(&p.tree, syn_lex::text(&p.lexed, p.pos + 2), b"unroll");
+        if kind(&p) == EOF || at_item_start(&p) && !unroll { return unexpected(&mut p, b"`}`"); }
+        let start = p.pos;
+        let held = p.stack.len();
+        match statement(&mut p, m) {
+            Some(n) => {
+                if syn_ast::is_expression(syn_ast::kind(&p.tree, n)) { tail = n; } else { hold(&mut p, n); }
+            },
+            None => {
+                drop_to(&mut p, held);
+                recover_statement(&mut p, start);
+            },
+        }
+    }
+    expect(&mut p, P_RBRACE)?;
+    let list = gather(&mut p, top);
+    let at = since(&p, lo);
+    Some(syn_ast::node2(&mut p.tree, syn_ast::BLOCK, at, list, tail))
+}
+
+fn spec_block(p: &mut Parser) -> Option<usize> uses alloc {
+    enter(&mut p)?;
+    let r = spec_block_inner(&mut p);
+    p.depth -= 1;
+    r
+}
+
+fn spec_let(p: &mut Parser) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    advance(&mut p);
+    let at = here(&p);
+    if eat(&mut p, KW_MUT) { report(&mut p.diags, syn_codes::BAD_SPEC_BLOCK, at, b"specification bindings are immutable"); }
+    let name = ident(&mut p, b"a variable name")?;
+    let t = if eat(&mut p, P_COLON) { ty(&mut p, BINDER)? } else { 0usize };
+    expect(&mut p, P_EQ)?;
+    let value = expr(&mut p, SPEC)?;
+    expect(&mut p, P_SEMI)?;
+    let whole = since(&p, lo);
+    Some(syn_ast::node4(&mut p.tree, syn_ast::LET, whole, 0, name, t, value))
+}
+
+fn spec_block_inner(p: &mut Parser) -> Option<usize> uses alloc {
+    let lo = expect(&mut p, P_LBRACE)?;
+    let top = p.stack.len();
+    while kind(&p) == KW_LET {
+        let n = spec_let(&mut p)?;
+        hold(&mut p, n);
+    }
+    let k = kind(&p);
+    if k == P_RBRACE {
+        return stop(&mut p, syn_codes::BAD_SPEC_BLOCK, b"a specification block ends with an expression (its value)");
+    }
+    if k == KW_GHOST || k == KW_WHILE || k == KW_RETURN || k == KW_ASSERT || k == KW_ASSUME || k == KW_PROOF
+        || k == KW_LOOP || k == KW_FOR || k == KW_BREAK || k == KW_CONTINUE {
+        return stop_word(&mut p, syn_codes::BAD_SPEC_BLOCK, b"", b" is not allowed in a specification block, which holds only `let` bindings and a final expression");
+    }
+    let tail = expr(&mut p, SPEC)?;
+    if kind(&p) == P_SEMI {
+        return stop(&mut p, syn_codes::BAD_SPEC_BLOCK, b"a specification block ends with its value, without `;`");
+    }
+    if assign_op(kind(&p)) < NOT_ASSIGN {
+        return stop(&mut p, syn_codes::BAD_SPEC_BLOCK, b"assignment is not allowed in a specification");
+    }
+    expect(&mut p, P_RBRACE)?;
+    let list = gather(&mut p, top);
+    let at = since(&p, lo);
+    Some(syn_ast::node2(&mut p.tree, syn_ast::BLOCK, at, list, tail))
+}
+
+fn opens(k: usize) -> bool {
+    k == P_LBRACE || k == P_LPAREN || k == P_LBRACKET
+}
+
+fn closes(k: usize) -> bool {
+    k == P_RBRACE || k == P_RPAREN || k == P_RBRACKET
+}
+
+// Skip the rest of a statement: past the next `;` at its own depth, past the
+// block that closes it, or up to the `}` of the enclosing block. Makes
+// progress unless it is at `}` or the end of the file.
+fn recover_statement(p: &mut Parser, start: usize) {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < p.pos {
+        let k = syn_lex::kind(&p.lexed, i);
+        if opens(k) { depth += 1; }
+        if closes(k) && depth > 0 { depth -= 1; }
+        i += 1;
+    }
+    let begin = p.pos;
+    let mut skipping = true;
+    while skipping {
+        let k = kind(&p);
+        if k == EOF || k == P_RBRACE && depth == 0 || depth == 0 && !opens(k) && !closes(k) && at_item_start(&p) {
+            skipping = false;
+        } else {
+            advance(&mut p);
+            if opens(k) { depth += 1; }
+            if closes(k) && depth > 0 { depth -= 1; }
+            if k == P_SEMI && depth == 0 { skipping = false; }
+            if k == P_RBRACE && depth == 0 && kind(&p) != KW_ELSE {
+                // A statement that ends in a block, and perhaps its `;`.
+                let _ = eat(&mut p, P_SEMI);
+                skipping = false;
+            }
+        }
+    }
+    if p.pos == begin && p.pos == start && kind(&p) != EOF && kind(&p) != P_RBRACE && !at_item_start(&p) {
+        advance(&mut p);
+    }
+}
+
+// ---- Statements ------------------------------------------------------------
+
+// Gives an expression node for the tail of a block.
+fn statement(p: &mut Parser, m: usize) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    let k = kind(&p);
+    if k == KW_LET { return let_statement(&mut p, m); }
+    if k == KW_GHOST { return ghost_let(&mut p); }
+    if k == KW_WHILE || k == KW_LOOP || k == KW_FOR { return loop_statement(&mut p, m, lo, 0, 0); }
+    if k == LABEL && kind_at(&p, 1) == P_COLON {
+        let label = label_definition(&mut p);
+        let after = kind(&p);
+        if after == KW_WHILE || after == KW_LOOP || after == KW_FOR { return loop_statement(&mut p, m, lo, label, 0); }
+        // Refused. The statement after the label is parsed on its own.
+        let at = syn_ast::span(&p.tree, label);
+        refuse(&mut p.diags, syn_codes::NON_LOOP_LABELS, at);
+        return statement(&mut p, m);
+    }
+    if k == P_HASH { return unrolled(&mut p, m); }
+    if k == KW_BREAK || k == KW_CONTINUE { return jump(&mut p); }
+    if k == KW_RETURN { return return_statement(&mut p, m); }
+    if k == KW_ASSERT { return assert_statement(&mut p); }
+    if k == KW_ASSUME { return assume_statement(&mut p); }
+    if k == KW_PROOF {
+        advance(&mut p);
+        let steps = proof_block(&mut p)?;
+        let at = since(&p, lo);
+        return Some(syn_ast::node1(&mut p.tree, syn_ast::PROOF_STATEMENT, at, steps));
+    }
+    if k == P_SEMI {
+        return stop(&mut p, syn_codes::UNEXPECTED_TOKEN, b"expected a statement, found `;` (empty statements do not exist)");
+    }
+    expression_statement(&mut p, m)
+}
+
+// `'a:`, whose two tokens are next.
+fn label_definition(p: &mut Parser) -> usize uses alloc {
+    let label = string(&mut p, syn_ast::LABEL);
+    advance(&mut p);
+    label
+}
+
+fn unrolled(p: &mut Parser, m: usize) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    let attr = attribute(&mut p)?;
+    let label = if kind(&p) == LABEL && kind_at(&p, 1) == P_COLON { label_definition(&mut p) } else { 0usize };
+    let name = get(&p.tree, attr, syn_ast::ATTR_NAME);
+    if !syn_ast::named(&p.tree, name, b"unroll") || get(&p.tree, attr, syn_ast::ATTR_ARGS) != 0 || kind(&p) != KW_WHILE {
+        let at = syn_ast::span(&p.tree, attr);
+        return fatal(&mut p, syn_codes::BAD_ATTRIBUTE, at, b"expected one `#[unroll]` immediately before `while`");
+    }
+    loop_statement(&mut p, m, lo, label, 1)
+}
+
+fn jump(p: &mut Parser) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    let k = if kind(&p) == KW_BREAK { syn_ast::BREAK } else { syn_ast::CONTINUE };
+    advance(&mut p);
+    let label = if kind(&p) == LABEL { string(&mut p, syn_ast::LABEL) } else { 0usize };
+    semi(&mut p)?;
+    let at = since(&p, lo);
+    Some(syn_ast::node1(&mut p.tree, k, at, label))
+}
+
+fn return_statement(p: &mut Parser, m: usize) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    advance(&mut p);
+    let value = if kind(&p) == P_SEMI || kind(&p) == P_RBRACE { 0usize } else { expr(&mut p, m)? };
+    semi(&mut p)?;
+    let at = since(&p, lo);
+    Some(syn_ast::node1(&mut p.tree, syn_ast::RETURN, at, value))
+}
+
+// The operator of a compound assignment, 0 for `=`, or NOT_ASSIGN.
+fn assign_op(k: usize) -> usize {
+    if k == P_EQ { return 0; }
+    if k == P_PLUS_ASSIGN { return syn_ast::OP_ADD; }
+    if k == P_MINUS_ASSIGN { return syn_ast::OP_SUB; }
+    if k == P_STAR_ASSIGN { return syn_ast::OP_MUL; }
+    if k == P_SLASH_ASSIGN { return syn_ast::OP_DIV; }
+    if k == P_PERCENT_ASSIGN { return syn_ast::OP_REM; }
+    if k == P_AND_ASSIGN { return syn_ast::OP_BIT_AND; }
+    if k == P_OR_ASSIGN { return syn_ast::OP_BIT_OR; }
+    if k == P_CARET_ASSIGN { return syn_ast::OP_BIT_XOR; }
+    if k == P_SHL_ASSIGN { return syn_ast::OP_SHL; }
+    if k == P_SHR_ASSIGN { return syn_ast::OP_SHR; }
+    NOT_ASSIGN
+}
+
+fn is_block_like(k: usize) -> bool {
+    k == syn_ast::IF || k == syn_ast::MATCH || k == syn_ast::BLOCK
+}
+
+fn expression_statement(p: &mut Parser, m: usize) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    let e = expr(&mut p, m)?;
+    let op = assign_op(kind(&p));
+    if op < NOT_ASSIGN {
+        let at = here(&p);
+        advance(&mut p);
+        check_assigned(&mut p, e);
+        if kind(&p) == P_AND {
+            let amp = here(&p);
+            refuse(&mut p.diags, syn_codes::LOCAL_REFERENCES, amp);
+        }
+        let value = expr(&mut p, m)?;
+        semi(&mut p)?;
+        let whole = since(&p, lo);
+        return Some(syn_ast::node4(&mut p.tree, syn_ast::ASSIGN, whole, op, syn_ast::pack(at.lo, at.hi), e, value));
+    }
+    let ended = eat(&mut p, P_SEMI);
+    if !ended {
+        if kind(&p) == P_RBRACE { return Some(e); }
+        // `if`, `match` and a block may omit the `;`.
+        if !is_block_like(syn_ast::kind(&p.tree, e)) { semi(&mut p)?; }
+    }
+    let at = since(&p, lo);
+    Some(syn_ast::node2(&mut p.tree, syn_ast::EXPR_STATEMENT, at, e, if ended { 1usize } else { 0usize }))
+}
+
+fn has_line_end(s: &Source, lo: usize, hi: usize) -> bool {
+    let mut i = lo;
+    while i < hi {
+        if s.bytes[i] == 10 { return true; }
+        i += 1;
+    }
+    false
+}
+
+// A missing `;` at the end of a line is reported, and the parse goes on as if
+// it were there.
+fn semi(p: &mut Parser) -> Option<usize> uses alloc {
+    if eat(&mut p, P_SEMI) { return Some(0); }
+    let end = p.last_hi;
+    if kind(&p) != ERROR && has_line_end(&p.src, end, from(&p)) {
+        let at = diag::span(p.file, end, end);
+        report(&mut p.diags, syn_codes::MISSING_SEMICOLON, at, b"expected `;` after this statement");
+        return Some(0);
+    }
+    unexpected(&mut p, b"`;`")
+}
+
+// A path or `self` followed by selections and `*`.
+fn is_place(a: &Ast, e: usize) -> bool {
+    let k = syn_ast::kind(&a, e);
+    if k == syn_ast::PATH || k == syn_ast::SELF_VALUE { return true; }
+    if k == syn_ast::FIELD || k == syn_ast::INDEX || k == syn_ast::TUPLE_FIELD || k == syn_ast::DEREF {
+        return is_place(&a, get(&a, e, syn_ast::BASE));
+    }
+    if k != syn_ast::PAREN { return false; }
+    let inner = get(&a, e, syn_ast::OPERAND);
+    syn_ast::kind(&a, inner) == syn_ast::DEREF && is_place(&a, inner)
+}
+
+fn check_assigned(p: &mut Parser, e: usize) uses alloc {
+    if is_place(&p.tree, e) { return; }
+    let at = syn_ast::span(&p.tree, e);
+    let product = syn_ast::kind(&p.tree, e) == syn_ast::BINARY && get(&p.tree, e, syn_ast::BINARY_OP) == syn_ast::OP_MUL;
+    // `if c { } *p = v;`: the `if` goes on through the infix `*`.
+    if product && is_block_like(syn_ast::kind(&p.tree, get(&p.tree, e, syn_ast::BINARY_LEFT))) {
+        report(&mut p.diags, syn_codes::NOT_A_PLACE, at, b"the left operand of an assignment must be a place; the `if`, `match` or block before this `*` continues as a multiplication (ch. 01 \xC2\xA72.3): end that statement with `;` to assign through `*`");
+    } else {
+        report(&mut p.diags, syn_codes::NOT_A_PLACE, at, b"the left operand of an assignment must be a place: a variable followed by field selections and indexing");
+    }
+}
+
+// A borrowed place may end in one subslice.
+fn check_borrowed(p: &mut Parser, e: usize) uses alloc {
+    let k = syn_ast::kind(&p.tree, e);
+    if k == syn_ast::CALL {
+        let callee = get(&p.tree, e, syn_ast::CALL_CALLEE);
+        let name = get(&p.tree, callee, syn_ast::PATH_NAME);
+        if get(&p.tree, callee, syn_ast::PATH_PREFIX) == 0 && syn_ast::named(&p.tree, name, b"scratch_bytes") { return; }
+    }
+    let base = if k == syn_ast::SUBSLICE { get(&p.tree, e, syn_ast::BASE) } else { e };
+    if !is_place(&p.tree, base) {
+        let at = syn_ast::span(&p.tree, e);
+        report(&mut p.diags, syn_codes::NOT_A_PLACE, at, b"the operand of a borrow must be a place: a variable followed by field selections, tuple fields, indexing, `*` and at most one final subslice");
+    }
+}
+
+fn binding_name(p: &mut Parser) -> Option<usize> uses alloc {
+    if kind(&p) == P_LPAREN {
+        return stop(&mut p, syn_codes::BAD_PATTERN, b"this binding is one name; destructuring is only for executable `let`");
+    }
+    ident(&mut p, b"a variable name")
+}
+
+fn ends_name(k: usize) -> bool {
+    k == P_COLON || k == P_EQ || k == P_SEMI
+}
+
+fn let_statement(p: &mut Parser, m: usize) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    advance(&mut p);
+    let start = from(&p);
+    let plain = kind(&p) == NAME && ends_name(kind_at(&p, 1))
+        || kind(&p) == KW_MUT && kind_at(&p, 1) == NAME && ends_name(kind_at(&p, 2));
+    let mut mutable = 0usize;
+    let mut name = 0usize;
+    let mut whole = 0usize;
+    if plain {
+        mutable = eat_mark(&mut p, KW_MUT);
+        name = ident(&mut p, b"a variable name")?;
+    } else {
+        whole = pattern(&mut p, IN_LET)?;
+    }
+    let bound = since(&p, start);
+    let t = if eat(&mut p, P_COLON) { ty(&mut p, LOCAL)? } else { 0usize };
+    let_equals(&mut p)?;
+    if kind(&p) == P_AND || kind(&p) == P_AND_AND { return refused_here(&mut p, syn_codes::LOCAL_REFERENCES); }
+    let value = expr(&mut p, m)?;
+    let other = if eat(&mut p, KW_ELSE) { exec_block(&mut p, m)? } else { 0usize };
+    semi(&mut p)?;
+    let at = since(&p, lo);
+    if plain && other == 0 { return Some(syn_ast::node4(&mut p.tree, syn_ast::LET, at, mutable, name, t, value)); }
+    if plain { whole = syn_ast::node2(&mut p.tree, syn_ast::PAT_BINDING, bound, mutable, name); }
+    Some(syn_ast::node4(&mut p.tree, syn_ast::LET_PATTERN, at, whole, other, t, value))
+}
+
+fn let_equals(p: &mut Parser) -> Option<usize> uses alloc {
+    if kind(&p) == P_SEMI {
+        return stop(&mut p, syn_codes::LET_WITHOUT_INIT, b"a `let` binding needs an initializer: `let x = e;`");
+    }
+    expect(&mut p, P_EQ)
+}
+
+// The rest of `ghost let` or of a proof step `let`, from `mut` on.
+fn immutable_let(p: &mut Parser, k: usize, lo: usize, pos: usize, message: &[u8]) -> Option<usize> uses alloc {
+    let at = here(&p);
+    if eat(&mut p, KW_MUT) { report(&mut p.diags, syn_codes::IMMUTABLE_GHOST, at, &message); }
+    let name = binding_name(&mut p)?;
+    let t = if eat(&mut p, P_COLON) { ty(&mut p, pos)? } else { 0usize };
+    let_equals(&mut p)?;
+    let value = closed_spec(&mut p, 0, false)?;
+    semi(&mut p)?;
+    let whole = since(&p, lo);
+    Some(syn_ast::node4(&mut p.tree, k, whole, 0, name, t, value))
+}
+
+fn ghost_let(p: &mut Parser) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    advance(&mut p);
+    if !eat(&mut p, KW_LET) { return unexpected(&mut p, b"`let` after `ghost`"); }
+    immutable_let(&mut p, syn_ast::GHOST_LET, lo, LOCAL, b"ghost variables are immutable")
+}
+
+// `let Pattern =` of `if let` and `while let`, if it is next.
+fn let_condition(p: &mut Parser) -> Option<usize> uses alloc {
+    if !eat(&mut p, KW_LET) { return Some(0); }
+    let n = pattern(&mut p, IN_ARM)?;
+    expect(&mut p, P_EQ)?;
+    Some(n)
+}
+
+fn loop_clauses(p: &mut Parser) -> Option<usize> uses alloc {
+    let before = p.allow_result;
+    p.allow_result = false;
+    let r = clauses(&mut p, OF_LOOP);
+    p.allow_result = before;
+    let list = r?;
+    if kind(&p) != P_LBRACE { return unexpected(&mut p, b"`invariant`, `decreases` or the `{` of the loop body"); }
+    Some(list)
+}
+
+fn loop_statement(p: &mut Parser, m: usize, lo: usize, label: usize, unroll: usize) -> Option<usize> uses alloc {
+    let k = kind(&p);
+    advance(&mut p);
+    let mut first = 0usize;
+    let mut second = 0usize;
+    if k == KW_WHILE {
+        second = let_condition(&mut p)?;
+        first = condition(&mut p, m)?;
+    }
+    if k == KW_FOR {
+        first = for_pattern(&mut p)?;
+        expect(&mut p, KW_IN)?;
+        second = for_iter(&mut p, m)?;
+    }
+    let list = loop_clauses(&mut p)?;
+    let body = exec_block(&mut p, m)?;
+    let at = since(&p, lo);
+    if k == KW_LOOP { return Some(syn_ast::node3(&mut p.tree, syn_ast::LOOP, at, label, list, body)); }
+    if k == KW_FOR { return Some(syn_ast::node5(&mut p.tree, syn_ast::FOR, at, label, list, body, first, second)); }
+    Some(syn_ast::node6(&mut p.tree, syn_ast::WHILE, at, label, list, body, first, second, unroll))
+}
+
+fn for_pattern(p: &mut Parser) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    if kind(&p) == KW_UNDERSCORE { return Some(simple_type(&mut p, syn_ast::PAT_WILDCARD)); }
+    if !eat(&mut p, P_LPAREN) { return ident(&mut p, b"a loop variable, `(\xE2\x80\xA6)` or `_`"); }
+    let top = p.stack.len();
+    let mut more = true;
+    while more {
+        let name = ident(&mut p, b"a loop variable")?;
+        hold(&mut p, name);
+        more = eat(&mut p, P_COMMA);
+    }
+    expect(&mut p, P_RPAREN)?;
+    let list = gather(&mut p, top);
+    let at = since(&p, lo);
+    Some(syn_ast::node1(&mut p.tree, syn_ast::FOR_NAMES, at, list))
+}
+
+fn for_iter(p: &mut Parser, m: usize) -> Option<usize> uses alloc {
+    if kind(&p) == P_LBRACE {
+        return stop(&mut p, syn_codes::BLOCK_CONDITION, b"a block used as the sequence of a `for` loop must be parenthesised");
+    }
+    if kind(&p) == P_AND_AND { return refused_here(&mut p, syn_codes::STORED_REFERENCES); }
+    let lo = from(&p);
+    if eat(&mut p, P_AND) {
+        let mutable = if eat(&mut p, KW_MUT) { 1usize } else { 0usize };
+        let place = borrowed(&mut p, m | NO_STRUCT)?;
+        check_borrowed(&mut p, place);
+        let at = since(&p, lo);
+        return Some(syn_ast::node2(&mut p.tree, syn_ast::BORROW_ITER, at, place, mutable));
+    }
+    let first = expr(&mut p, m | NO_STRUCT)?;
+    let k = kind(&p);
+    if k != P_DOT_DOT && k != P_DOT_DOT_EQ { return Some(first); }
+    advance(&mut p);
+    let last = expr(&mut p, m | NO_STRUCT)?;
+    let at = since(&p, lo);
+    Some(syn_ast::node3(&mut p.tree, syn_ast::RANGE_ITER, at, first, last, if k == P_DOT_DOT_EQ { 1usize } else { 0usize }))
+}
+
+// The operand of a borrow, where a final subslice is legal: a suffix of an
+// expression exactly one level down.
+fn borrowed(p: &mut Parser, ctx: usize) -> Option<usize> uses alloc {
+    let before = p.place_depth;
+    p.place_depth = p.depth + 1;
+    let r = expr(&mut p, ctx);
+    p.place_depth = before;
+    r
+}
+
+fn condition(p: &mut Parser, m: usize) -> Option<usize> uses alloc {
+    if kind(&p) == P_LBRACE {
+        return stop(&mut p, syn_codes::BLOCK_CONDITION, b"a block used as a condition must be parenthesised");
+    }
+    expr(&mut p, m | NO_STRUCT)
+}
+
+fn assert_statement(p: &mut Parser) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    advance(&mut p);
+    let e = closed_spec(&mut p, 0, false)?;
+    let how = if eat(&mut p, KW_BY) { hint(&mut p)? } else { 0usize };
+    semi(&mut p)?;
+    let at = since(&p, lo);
+    Some(syn_ast::node2(&mut p.tree, syn_ast::ASSERT, at, e, how))
+}
+
+fn assume_statement(p: &mut Parser) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    advance(&mut p);
+    let e = closed_spec(&mut p, 0, false)?;
+    semi(&mut p)?;
+    let at = since(&p, lo);
+    Some(syn_ast::node1(&mut p.tree, syn_ast::ASSUME, at, e))
+}
+
+fn unfold(p: &mut Parser) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    advance(&mut p);
+    expect(&mut p, P_LPAREN)?;
+    let top = p.stack.len();
+    let mut more = true;
+    while more {
+        let name = path(&mut p)?;
+        hold(&mut p, name);
+        more = eat(&mut p, P_COMMA);
+    }
+    expect(&mut p, P_RPAREN)?;
+    let list = gather(&mut p, top);
+    let at = since(&p, lo);
+    Some(syn_ast::node1(&mut p.tree, syn_ast::HINT_UNFOLD, at, list))
+}
+
+fn hint(p: &mut Parser) -> Option<usize> uses alloc {
+    if kind(&p) == P_LBRACE { return proof_block(&mut p); }
+    if at_name(&p, b"auto") { return Some(simple_type(&mut p, syn_ast::HINT_AUTO)); }
+    if at_name(&p, b"arith") { return Some(simple_type(&mut p, syn_ast::HINT_ARITH)); }
+    if at_name(&p, b"bits") { return Some(simple_type(&mut p, syn_ast::HINT_BITS)); }
+    if at_name(&p, b"compute") { return Some(simple_type(&mut p, syn_ast::HINT_COMPUTE)); }
+    if at_name(&p, b"unfold") { return unfold(&mut p); }
+    let at = here(&p);
+    if kind(&p) == NAME {
+        let name = text_of(&p.tree, word(&p));
+        report3(&mut p.diags, syn_codes::UNKNOWN_HINT, at, b"unknown hint `", &name, b"`; expected `auto`, `arith`, `bits`, `compute`, `unfold(\xE2\x80\xA6)` or a proof block");
+        return None;
+    }
+    fatal(&mut p, syn_codes::UNKNOWN_HINT, at, b"expected a hint after `by`: `auto`, `arith`, `bits`, `compute`, `unfold(\xE2\x80\xA6)` or a proof block")
+}
+
+// ---- Proof blocks ----------------------------------------------------------
+
+fn proof_block(p: &mut Parser) -> Option<usize> uses alloc {
+    enter(&mut p)?;
+    let r = proof_block_inner(&mut p);
+    p.depth -= 1;
+    r
+}
+
+fn proof_block_inner(p: &mut Parser) -> Option<usize> uses alloc {
+    let lo = expect(&mut p, P_LBRACE)?;
+    let result_before = p.allow_result;
+    let self_before = p.allow_self;
+    p.allow_result = false;
+    p.allow_self = false;
+    let r = proof_steps(&mut p);
+    p.allow_result = result_before;
+    p.allow_self = self_before;
+    let list = r?;
+    expect(&mut p, P_RBRACE)?;
+    let at = since(&p, lo);
+    Some(syn_ast::node1(&mut p.tree, syn_ast::PROOF_BLOCK, at, list))
+}
+
+fn proof_steps(p: &mut Parser) -> Option<usize> uses alloc {
+    let top = p.stack.len();
+    while kind(&p) != P_RBRACE {
+        if kind(&p) == EOF || at_item_start(&p) { return unexpected(&mut p, b"`}`"); }
+        let start = p.pos;
+        let held = p.stack.len();
+        match proof_step(&mut p) {
+            Some(n) => { hold(&mut p, n); },
+            None => {
+                drop_to(&mut p, held);
+                recover_statement(&mut p, start);
+            },
+        }
+    }
+    Some(gather(&mut p, top))
+}
+
+fn proof_call(p: &mut Parser) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    let callee = path(&mut p)?;
+    if !eat(&mut p, P_LPAREN) {
+        return unexpected(&mut p, b"`(`: a proof step that starts with a name is a lemma or axiom call");
+    }
+    let top = p.stack.len();
+    let mut more = true;
+    while more && kind(&p) != P_RPAREN {
+        if kind(&p) == P_AND {
+            return stop(&mut p, syn_codes::MISPLACED_BORROW, b"lemma arguments are specification values and are never borrowed");
+        }
+        let arg = closed_spec(&mut p, 0, false)?;
+        hold(&mut p, arg);
+        more = eat(&mut p, P_COMMA);
+    }
+    expect(&mut p, P_RPAREN)?;
+    semi(&mut p)?;
+    let list = gather(&mut p, top);
+    let at = since(&p, lo);
+    Some(syn_ast::node2(&mut p.tree, syn_ast::PROOF_CALL, at, callee, list))
+}
+
+fn proof_step(p: &mut Parser) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    let k = kind(&p);
+    if k == KW_ASSERT { return assert_statement(&mut p); }
+    if k == KW_ASSUME { return assume_statement(&mut p); }
+    if k == KW_LET {
+        advance(&mut p);
+        return immutable_let(&mut p, syn_ast::PROOF_LET, lo, BINDER, b"proof bindings are immutable");
+    }
+    if k == KW_IF { return proof_if(&mut p); }
+    if k == KW_MATCH { return proof_match(&mut p); }
+    if k == NAME || k == KW_SELF_TYPE { return proof_call(&mut p); }
+    if k == KW_GHOST {
+        return stop(&mut p, syn_codes::UNEXPECTED_TOKEN, b"inside a proof block every binding is ghost; write `let`");
+    }
+    unexpected(&mut p, b"a proof step (`assert`, `assume`, `let`, a lemma call, `if` or `match`)")
+}
+
+fn proof_if(p: &mut Parser) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    advance(&mut p);
+    if kind(&p) == P_LBRACE {
+        return stop(&mut p, syn_codes::BLOCK_CONDITION, b"a block used as a condition must be parenthesised");
+    }
+    let test = closed_spec(&mut p, NO_STRUCT, false)?;
+    let then = proof_block(&mut p)?;
+    let mut other = 0usize;
+    if eat(&mut p, KW_ELSE) {
+        if kind(&p) == KW_IF {
+            enter(&mut p)?;
+            let r = proof_if(&mut p);
+            p.depth -= 1;
+            other = r?;
+        } else if kind(&p) == P_LBRACE {
+            other = proof_block(&mut p)?;
+        } else {
+            return unexpected(&mut p, b"`if` or `{` after `else`");
+        }
+    }
+    let at = since(&p, lo);
+    Some(syn_ast::node3(&mut p.tree, syn_ast::PROOF_IF, at, test, then, other))
+}
+
+fn proof_arm(p: &mut Parser) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    let shape = pattern(&mut p, IN_ARM)?;
+    expect(&mut p, P_FAT_ARROW)?;
+    if kind(&p) != P_LBRACE { return unexpected(&mut p, b"`{`: the body of a proof `match` arm is a proof block"); }
+    let body = proof_block(&mut p)?;
+    let at = since(&p, lo);
+    let comma = if eat(&mut p, P_COMMA) { 1usize } else { 0usize };
+    Some(syn_ast::node3(&mut p.tree, syn_ast::PROOF_ARM, at, shape, body, comma))
+}
+
+fn proof_match(p: &mut Parser) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    advance(&mut p);
+    if kind(&p) == P_LBRACE {
+        return stop(&mut p, syn_codes::BLOCK_CONDITION, b"a block used as a scrutinee must be parenthesised");
+    }
+    let value = closed_spec(&mut p, NO_STRUCT, false)?;
+    expect(&mut p, P_LBRACE)?;
+    let top = p.stack.len();
+    while kind(&p) != P_RBRACE {
+        let arm = proof_arm(&mut p)?;
+        hold(&mut p, arm);
+    }
+    expect(&mut p, P_RBRACE)?;
+    let list = gather(&mut p, top);
+    let at = since(&p, lo);
+    Some(syn_ast::node2(&mut p.tree, syn_ast::PROOF_MATCH, at, value, list))
+}
+
+// ---- Expressions -----------------------------------------------------------
+
+fn expr(p: &mut Parser, ctx: usize) -> Option<usize> uses alloc {
+    enter(&mut p)?;
+    let r = climb(&mut p, ctx, 2);
+    p.depth -= 1;
+    r
+}
+
+// The binary operator at the current token, or 0. A `|` is none where it
+// closes a binder list.
+fn binary_op(p: &Parser, ctx: usize) -> usize {
+    let k = kind(&p);
+    if k < P_IFF { return 0; }
+    if k == P_PLUS { return syn_ast::OP_ADD; }
+    if k == P_MINUS { return syn_ast::OP_SUB; }
+    if k == P_STAR { return syn_ast::OP_MUL; }
+    if k == P_EQ_EQ { return syn_ast::OP_EQ; }
+    if k == P_NE { return syn_ast::OP_NE; }
+    if k == P_LT { return syn_ast::OP_LT; }
+    if k == P_LE { return syn_ast::OP_LE; }
+    if k == P_GT { return syn_ast::OP_GT; }
+    if k == P_GE { return syn_ast::OP_GE; }
+    if k == P_AND_AND { return syn_ast::OP_AND; }
+    if k == P_OR_OR { return syn_ast::OP_OR; }
+    if k == P_IMPLIES { return syn_ast::OP_IMPLIES; }
+    if k == P_IFF { return syn_ast::OP_IFF; }
+    if k == P_OR { return if ctx & NO_BAR != 0 { 0usize } else { syn_ast::OP_BIT_OR }; }
+    if k == P_CARET { return syn_ast::OP_BIT_XOR; }
+    if k == P_AND { return syn_ast::OP_BIT_AND; }
+    if k == P_SHL { return syn_ast::OP_SHL; }
+    if k == P_SHR { return syn_ast::OP_SHR; }
+    if k == P_SHL_WRAP { return syn_ast::OP_SHL_WRAP; }
+    if k == P_PLUS_WRAP { return syn_ast::OP_ADD_WRAP; }
+    if k == P_MINUS_WRAP { return syn_ast::OP_SUB_WRAP; }
+    if k == P_SLASH { return syn_ast::OP_DIV; }
+    if k == P_PERCENT { return syn_ast::OP_REM; }
+    if k == P_STAR_WRAP { return syn_ast::OP_MUL_WRAP; }
+    0
+}
+
+fn binary(p: &mut Parser, op: usize, at: Span, left: usize, right: usize, lo: usize) -> usize uses alloc {
+    let whole = since(&p, lo);
+    syn_ast::node4(&mut p.tree, syn_ast::BINARY, whole, left, right, op, syn_ast::pack(at.lo, at.hi))
+}
+
+// Precedence climbing over the binary levels from `min` up (kotowari/01, 2.1).
+// `==>` groups to the right, `<==>` takes one operator, a run of comparisons
+// is one chain, and the rest group to the left. Each operator of a chain
+// counts as a level, since the tree gets deeper with it.
+fn climb(p: &mut Parser, ctx: usize, min: usize) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    let mut left = cast(&mut p, ctx)?;
+    let mut length = 0usize;
+    let mut op = binary_op(&p, ctx);
+    while op > 0 && syn_ast::op_level(op) >= min {
+        length += 1;
+        if p.depth + length > MAX_NESTING { return too_deep(&mut p); }
+        if syn_ast::is_comparison(op) {
+            left = comparisons(&mut p, ctx, left, lo)?;
+        } else {
+            let at = here(&p);
+            advance(&mut p);
+            check_operator(&mut p, ctx, op, at)?;
+            let right = operand(&mut p, ctx, op)?;
+            if op == syn_ast::OP_IFF && kind(&p) == P_IFF {
+                return stop(&mut p, syn_codes::IFF_CHAIN, b"`<==>` is not associative; parenthesise one side");
+            }
+            left = binary(&mut p, op, at, left, right, lo);
+        }
+        op = binary_op(&p, ctx);
+    }
+    Some(left)
+}
+
+fn operand(p: &mut Parser, ctx: usize, op: usize) -> Option<usize> uses alloc {
+    if op != syn_ast::OP_IMPLIES { return climb(&mut p, ctx, syn_ast::op_level(op) + 1); }
+    enter(&mut p)?;
+    let r = climb(&mut p, ctx, syn_ast::op_level(op));
+    p.depth -= 1;
+    r
+}
+
+fn check_operator(p: &mut Parser, ctx: usize, op: usize, at: Span) -> Option<usize> uses alloc {
+    if op <= syn_ast::OP_IMPLIES { only_in_spec(&mut p, ctx, at, b"`<==>` and `==>`"); }
+    let wraps = op == syn_ast::OP_ADD_WRAP || op == syn_ast::OP_SUB_WRAP || op == syn_ast::OP_MUL_WRAP || op == syn_ast::OP_SHL_WRAP;
+    if wraps && kind(&p) == P_EQ && from(&p) == at.hi {
+        let mut spelling: Vec<u8> = vec_new();
+        put(&mut spelling, &p.src.bytes[at.lo..at.hi]);
+        let mut message: Vec<u8> = vec_new();
+        put(&mut message, b"`");
+        put(&mut message, &spelling);
+        put(&mut message, b"=` does not exist; write `x = x ");
+        put(&mut message, &spelling);
+        put(&mut message, b" y`");
+        let place = diag::span(p.file, at.lo, at.hi + 1);
+        return fatal(&mut p, syn_codes::WRAPPING_COMPOUND_ASSIGN, place, &message);
+    }
+    Some(0)
+}
+
+// One comparison is a binary node. Two or more are a chain in specifications
+// and an error in executable code.
+fn comparisons(p: &mut Parser, ctx: usize, first: usize, lo: usize) -> Option<usize> uses alloc {
+    let op = binary_op(&p, ctx);
+    let at = here(&p);
+    advance(&mut p);
+    let right = climb(&mut p, ctx, 7)?;
+    let mut again = binary_op(&p, ctx);
+    if !syn_ast::is_comparison(again) { return Some(binary(&mut p, op, at, first, right, lo)); }
+    if mode(ctx) == EXEC {
+        // Reported once the whole chain has been read.
+        p.chain_at = here(&p);
+    }
+    let second = p.chain_at;
+    let top = p.stack.len();
+    let whole = since(&p, at.lo);
+    let link = syn_ast::node3(&mut p.tree, syn_ast::CHAIN_LINK, whole, right, op, syn_ast::pack(at.lo, at.hi));
+    hold(&mut p, link);
+    while syn_ast::is_comparison(again) {
+        let place = here(&p);
+        advance(&mut p);
+        let next = climb(&mut p, ctx, 7)?;
+        let span = since(&p, place.lo);
+        let n = syn_ast::node3(&mut p.tree, syn_ast::CHAIN_LINK, span, next, again, syn_ast::pack(place.lo, place.hi));
+        hold(&mut p, n);
+        again = binary_op(&p, ctx);
+    }
+    if mode(ctx) == EXEC {
+        report(&mut p.diags, syn_codes::EXEC_COMPARISON_CHAIN, second, b"more than one comparison operator in an executable expression; comparison chains exist only in specifications (parenthesise to compare a Boolean result)");
+    }
+    let list = gather(&mut p, top);
+    let all = since(&p, lo);
+    Some(syn_ast::node2(&mut p.tree, syn_ast::CHAIN, all, first, list))
+}
+
+// `as T` and `as% T`.
+fn cast(p: &mut Parser, ctx: usize) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    let mut e = unary(&mut p, ctx)?;
+    let mut length = 0usize;
+    while kind(&p) == KW_AS || kind(&p) == P_AS_WRAP {
+        length += 1;
+        if p.depth + length > MAX_NESTING { return too_deep(&mut p); }
+        let wrap = if kind(&p) == P_AS_WRAP { 1usize } else { 0usize };
+        let at = here(&p);
+        advance(&mut p);
+        let t = ty(&mut p, CAST)?;
+        let whole = since(&p, lo);
+        e = syn_ast::node4(&mut p.tree, syn_ast::CAST, whole, e, t, wrap, syn_ast::pack(at.lo, at.hi));
+    }
+    Some(e)
+}
+
+fn unary(p: &mut Parser, ctx: usize) -> Option<usize> uses alloc {
+    let k = kind(&p);
+    if k == P_AND || k == P_AND_AND {
+        return stop(&mut p, syn_codes::MISPLACED_BORROW, b"a borrow `&\xE2\x80\xA6` is only allowed as an argument of an executable call or as the sequence of a `for` loop");
+    }
+    if k != P_MINUS && k != P_BANG && k != P_STAR { return postfix(&mut p, ctx); }
+    let at = here(&p);
+    advance(&mut p);
+    enter(&mut p)?;
+    let r = unary(&mut p, ctx);
+    p.depth -= 1;
+    let e = r?;
+    let whole = since(&p, at.lo);
+    if k == P_STAR { return Some(syn_ast::node1(&mut p.tree, syn_ast::DEREF, whole, e)); }
+    Some(syn_ast::node3(&mut p.tree, syn_ast::UNARY, whole, e, if k == P_BANG { 1usize } else { 0usize }, syn_ast::pack(at.lo, at.hi)))
+}
+
+fn postfix(p: &mut Parser, ctx: usize) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    let mut e = primary(&mut p, ctx)?;
+    let mut length = 0usize;
+    let mut k = kind(&p);
+    while k == P_DOT || k == P_LBRACKET || k == P_QUESTION || k == P_AT {
+        length += 1;
+        if p.depth + length > MAX_NESTING { return too_deep(&mut p); }
+        if k == P_DOT { e = dot_suffix(&mut p, ctx, e, lo)?; }
+        else if k == P_LBRACKET { e = index_suffix(&mut p, ctx, e, lo)?; }
+        else {
+            let at = here(&p);
+            advance(&mut p);
+            if k == P_AT { only_in_spec(&mut p, ctx, at, b"views `e@`"); }
+            else if mode(ctx) == SPEC { report(&mut p.diags, syn_codes::EXEC_ONLY_IN_SPEC, at, b"`?` is not a specification expression"); }
+            let whole = since(&p, lo);
+            e = syn_ast::node1(&mut p.tree, if k == P_AT { syn_ast::VIEW } else { syn_ast::TRY }, whole, e);
+        }
+        k = kind(&p);
+    }
+    Some(e)
+}
+
+// `e[i]`, or `e[lo..hi]` as the last selection of a borrowed place.
+fn index_suffix(p: &mut Parser, ctx: usize, base: usize, lo: usize) -> Option<usize> uses alloc {
+    let at_place = p.place_depth == p.depth;
+    advance(&mut p);
+    let first = if kind(&p) == P_DOT_DOT { 0usize } else { expr(&mut p, mode(ctx))? };
+    if !eat(&mut p, P_DOT_DOT) {
+        expect(&mut p, P_RBRACKET)?;
+        let at = since(&p, lo);
+        return Some(syn_ast::node2(&mut p.tree, syn_ast::INDEX, at, base, first));
+    }
+    let last = if kind(&p) == P_RBRACKET { 0usize } else { expr(&mut p, mode(ctx))? };
+    expect(&mut p, P_RBRACKET)?;
+    let at = since(&p, lo);
+    if !at_place {
+        report(&mut p.diags, syn_codes::MISPLACED_BORROW, at, b"a subslice `e[lo..hi]` is only allowed as the borrowed place of `&a[lo..hi]` or `&mut a[lo..hi]`");
+    }
+    Some(syn_ast::node3(&mut p.tree, syn_ast::SUBSLICE, at, base, first, last))
+}
+
+const NO_INDEX: usize = 4294967296;
+
+// The value of a plain decimal spelling below 2^32, or NO_INDEX.
+fn plain_index(s: &Source, lo: usize, hi: usize) -> usize {
+    if hi - lo > 10 || hi - lo > 1 && s.bytes[lo] == 48 { return NO_INDEX; }
+    let mut value = 0usize;
+    let mut i = lo;
+    while i < hi {
+        let c = s.bytes[i];
+        if c < 48 || c > 57 { return NO_INDEX; }
+        value = value * 10 + (c as usize - 48);
+        i += 1;
+    }
+    if value < NO_INDEX { value } else { NO_INDEX }
+}
+
+fn tuple_field(p: &mut Parser, base: usize, lo: usize) -> Option<usize> uses alloc {
+    let at = here(&p);
+    let index = plain_index(&p.src, at.lo, at.hi);
+    if index == NO_INDEX {
+        return stop(&mut p, syn_codes::UNEXPECTED_TOKEN, b"a tuple field is a decimal index without leading zeros, `_` or suffix: `t.0`");
+    }
+    advance(&mut p);
+    let whole = since(&p, lo);
+    Some(syn_ast::node3(&mut p.tree, syn_ast::TUPLE_FIELD, whole, base, index, syn_ast::pack(at.lo, at.hi)))
+}
+
+// The number of arguments of a built-in operation, or 9 for a method. `len` is
+// always built in. The sequence operations are methods in executable code.
+fn operation(p: &Parser, ctx: usize, id: usize) -> usize {
+    if syn_ast::text_is(&p.tree, id, b"len") { return 0; }
+    if mode(ctx) == EXEC { return 9; }
+    if syn_ast::text_is(&p.tree, id, b"push") || syn_ast::text_is(&p.tree, id, b"concat") { return 1; }
+    if syn_ast::text_is(&p.tree, id, b"update") || syn_ast::text_is(&p.tree, id, b"subrange") { return 2; }
+    9
+}
+
+fn dot_suffix(p: &mut Parser, ctx: usize, base: usize, lo: usize) -> Option<usize> uses alloc {
+    advance(&mut p);
+    if kind(&p) == NUMBER { return tuple_field(&mut p, base, lo); }
+    if kind(&p) != NAME { return unexpected(&mut p, b"a field name, a tuple index or a method name"); }
+    let id = word(&p);
+    let at = here(&p);
+    if at_name(&p, b"await") {
+        advance(&mut p);
+        return refused(&mut p, syn_codes::ASYNC_AWAIT, at);
+    }
+    let arity = operation(&p, ctx, id);
+    let name = ident(&mut p, b"a field name")?;
+    let generics = call_generics(&mut p)?;
+    if kind(&p) != P_LPAREN {
+        let whole = since(&p, lo);
+        return Some(syn_ast::node2(&mut p.tree, syn_ast::FIELD, whole, base, name));
+    }
+    if generics > 0 || arity == 9 {
+        let list = call_args(&mut p, ctx)?;
+        let whole = since(&p, lo);
+        return Some(syn_ast::node4(&mut p.tree, syn_ast::METHOD_CALL, whole, base, name, generics, list));
+    }
+    let top = p.stack.len();
+    let text = text_of(&p.tree, id);
+    operation_args(&mut p, ctx, &text, arity, at.lo)?;
+    let first = if arity > 0 { p.stack[top] } else { 0usize };
+    let second = if arity > 1 { p.stack[top + 1] } else { 0usize };
+    drop_to(&mut p, top);
+    let whole = since(&p, lo);
+    if arity == 0 { return Some(syn_ast::node1(&mut p.tree, syn_ast::LEN, whole, base)); }
+    if arity == 1 {
+        let k = if syn_ast::text_is(&p.tree, id, b"push") { syn_ast::SEQ_PUSH } else { syn_ast::SEQ_CONCAT };
+        return Some(syn_ast::node2(&mut p.tree, k, whole, base, first));
+    }
+    let k = if syn_ast::text_is(&p.tree, id, b"update") { syn_ast::SEQ_UPDATE } else { syn_ast::SEQ_SUBRANGE };
+    Some(syn_ast::node3(&mut p.tree, k, whole, base, first, second))
+}
+
+// `::<T>` before the `(` of a call, if it is next.
+fn call_generics(p: &mut Parser) -> Option<usize> uses alloc {
+    if kind(&p) != P_COLON_COLON || kind_at(&p, 1) != P_LT { return Some(0); }
+    advance(&mut p);
+    let args = generic_args(&mut p)?;
+    if kind(&p) != P_LPAREN { return unexpected(&mut p, b"`(`: type arguments `::<\xE2\x80\xA6>` are written on a call"); }
+    Some(args)
+}
+
+// The arguments of a built-in operation, on the stack: exactly `arity` and no
+// trailing comma.
+fn operation_args(p: &mut Parser, ctx: usize, name: &[u8], arity: usize, lo: usize) -> Option<usize> uses alloc {
+    expect(&mut p, P_LPAREN)?;
+    let top = p.stack.len();
+    let mut more = kind(&p) != P_RPAREN;
+    while more {
+        let e = expr(&mut p, mode(ctx))?;
+        hold(&mut p, e);
+        more = eat(&mut p, P_COMMA);
+    }
+    expect(&mut p, P_RPAREN)?;
+    let n = p.stack.len() - top;
+    if n == arity { return Some(0); }
+    let mut message: Vec<u8> = vec_new();
+    put(&mut message, b"`");
+    put(&mut message, &name);
+    put(&mut message, b"` takes ");
+    put_number(&mut message, arity);
+    if arity == 1 { put(&mut message, b" argument, found "); } else { put(&mut message, b" arguments, found "); }
+    put_number(&mut message, n);
+    let at = since(&p, lo);
+    fatal(&mut p, syn_codes::BUILTIN_ARITY, at, &message)
+}
+
+fn put_number(out: &mut Vec<u8>, value: usize) uses alloc {
+    let mut unit = 1usize;
+    while value / unit > 9 { unit *= 10; }
+    while unit > 0 {
+        let room = vec_try_reserve(&mut out, 1);
+        assert room;
+        vec_push(&mut out, (48 + value / unit % 10) as u8);
+        unit /= 10;
+    }
+}
+
+fn primary(p: &mut Parser, ctx: usize) -> Option<usize> uses alloc {
+    let k = kind(&p);
+    if k == NAME || k == KW_SELF_TYPE || at_type_path(&p) { return path_expression(&mut p, ctx); }
+    if k == NUMBER { return Some(integer(&mut p)); }
+    if (k == P_OR || k == P_OR_OR || k == KW_MOVE) && ctx & NO_BAR == 0 { return closure(&mut p, ctx); }
+    if k == P_LPAREN { return parenthesised(&mut p, ctx); }
+    if k == P_LBRACKET { return array(&mut p, ctx); }
+    if k == P_LBRACE { return block_of(&mut p, mode(ctx)); }
+    if k == KW_IF { return if_expression(&mut p, ctx); }
+    if k == KW_MATCH { return match_expression(&mut p, ctx); }
+    if k == KW_FORALL || k == KW_EXISTS { return quantifier(&mut p, ctx); }
+    if k == KW_SOME {
+        let lo = from(&p);
+        advance(&mut p);
+        expect(&mut p, P_LPAREN)?;
+        let e = expr(&mut p, mode(ctx))?;
+        expect(&mut p, P_RPAREN)?;
+        let at = since(&p, lo);
+        return Some(syn_ast::node1(&mut p.tree, syn_ast::SOME, at, e));
+    }
+    if k == KW_OLD { return old_value(&mut p, ctx); }
+    atom(&mut p, ctx)
+}
+
+fn integer(p: &mut Parser) -> usize uses alloc {
+    let at = here(&p);
+    let value = word(&p);
+    let radix = syn_lex::radix(&p.lexed, p.pos);
+    let suffix = syn_lex::suffix(&p.lexed, p.pos);
+    advance(&mut p);
+    syn_ast::node3(&mut p.tree, syn_ast::INT, at, value, radix, suffix)
+}
+
+fn parenthesised(p: &mut Parser, ctx: usize) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    advance(&mut p);
+    if eat(&mut p, P_RPAREN) {
+        let at = since(&p, lo);
+        return Some(syn_ast::node(&mut p.tree, syn_ast::UNIT, at));
+    }
+    let first = expr(&mut p, mode(ctx))?;
+    if eat(&mut p, P_RPAREN) {
+        let at = since(&p, lo);
+        return Some(syn_ast::node1(&mut p.tree, syn_ast::PAREN, at, first));
+    }
+    if kind(&p) != P_COMMA { return expect(&mut p, P_RPAREN); }
+    let top = p.stack.len();
+    hold(&mut p, first);
+    while eat(&mut p, P_COMMA) && kind(&p) != P_RPAREN {
+        let e = expr(&mut p, mode(ctx))?;
+        hold(&mut p, e);
+    }
+    expect(&mut p, P_RPAREN)?;
+    let at = since(&p, lo);
+    if p.stack.len() < top + 2 {
+        return fatal(&mut p, syn_codes::UNEXPECTED_TOKEN, at, b"a tuple has two or more elements; one-element tuples do not exist");
+    }
+    let list = gather(&mut p, top);
+    Some(syn_ast::node1(&mut p.tree, syn_ast::TUPLE, at, list))
+}
+
+fn array(p: &mut Parser, ctx: usize) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    advance(&mut p);
+    let top = p.stack.len();
+    let mut more = kind(&p) != P_RBRACKET;
+    while more {
+        let e = expr(&mut p, mode(ctx))?;
+        if p.stack.len() == top && eat(&mut p, P_SEMI) {
+            let n = expr(&mut p, mode(ctx))?;
+            expect(&mut p, P_RBRACKET)?;
+            let at = since(&p, lo);
+            return Some(syn_ast::node2(&mut p.tree, syn_ast::REPEAT, at, e, n));
+        }
+        hold(&mut p, e);
+        more = eat(&mut p, P_COMMA) && kind(&p) != P_RBRACKET;
+    }
+    expect(&mut p, P_RBRACKET)?;
+    let list = gather(&mut p, top);
+    let at = since(&p, lo);
+    Some(syn_ast::node1(&mut p.tree, syn_ast::ARRAY, at, list))
+}
+
+fn old_value(p: &mut Parser, ctx: usize) -> Option<usize> uses alloc {
+    let at = here(&p);
+    advance(&mut p);
+    only_in_spec(&mut p, ctx, at, b"`old` and `result`");
+    expect(&mut p, P_LPAREN)?;
+    let before = p.in_old;
+    p.in_old = true;
+    let r = expr(&mut p, SPEC);
+    p.in_old = before;
+    let e = r?;
+    expect(&mut p, P_RPAREN)?;
+    let whole = since(&p, at.lo);
+    Some(syn_ast::node1(&mut p.tree, syn_ast::OLD, whole, e))
+}
+
+// The body of a closure is executable. A closure is no specification.
+fn closure(p: &mut Parser, ctx: usize) -> Option<usize> uses alloc {
+    let start = here(&p);
+    let moved = eat_mark(&mut p, KW_MOVE);
+    if mode(ctx) == SPEC { report(&mut p.diags, syn_codes::EXEC_ONLY_IN_SPEC, start, b"closures do not exist in specifications"); }
+    let top = p.stack.len();
+    if !eat(&mut p, P_OR_OR) {
+        expect(&mut p, P_OR)?;
+        let mut more = kind(&p) != P_OR;
+        while more {
+            let lo = from(&p);
+            let name = ident(&mut p, b"a closure parameter name")?;
+            let t = if eat(&mut p, P_COLON) { ty(&mut p, FN_PARAM)? } else { 0usize };
+            let at = since(&p, lo);
+            let n = syn_ast::node2(&mut p.tree, syn_ast::CLOSURE_PARAM, at, name, t);
+            hold(&mut p, n);
+            more = eat(&mut p, P_COMMA);
+        }
+        expect(&mut p, P_OR)?;
+    }
+    let list = gather(&mut p, top);
+    let result_before = p.allow_result;
+    let old_before = p.in_old;
+    let self_before = p.allow_self;
+    let r = closure_rest(&mut p, ctx, start.lo, moved, list);
+    p.allow_result = result_before;
+    p.in_old = old_before;
+    p.allow_self = self_before;
+    r
+}
+
+fn closure_rest(p: &mut Parser, ctx: usize, lo: usize, moved: usize, list: usize) -> Option<usize> uses alloc {
+    p.in_old = false;
+    p.allow_self = false;
+    let mut ret = 0usize;
+    let mut conditions = 0usize;
+    let mut body = 0usize;
+    if eat(&mut p, P_ARROW) {
+        ret = ty(&mut p, RETURN)?;
+        conditions = clauses(&mut p, OF_CLOSURE)?;
+        if kind(&p) != P_LBRACE { return unexpected(&mut p, b"a clause or the `{` of the closure body"); }
+        p.allow_result = false;
+        body = exec_block(&mut p, EXEC)?;
+    } else {
+        p.allow_result = false;
+        body = expr(&mut p, ctx & (NO_STRUCT | NO_BAR))?;
+    }
+    let at = since(&p, lo);
+    Some(syn_ast::node5(&mut p.tree, syn_ast::CLOSURE, at, moved, list, ret, conditions, body))
+}
+
+// ---- Atoms -----------------------------------------------------------------
+
+// A primary of one token.
+fn leaf(p: &mut Parser, k: usize) -> Option<usize> uses alloc {
+    Some(simple_type(&mut p, k))
+}
+
+fn truth(p: &mut Parser, k: usize) -> usize uses alloc {
+    let value = if kind(&p) == KW_TRUE { 1usize } else { 0usize };
+    let at = here(&p);
+    advance(&mut p);
+    syn_ast::node1(&mut p.tree, k, at, value)
+}
+
+fn int_bound(p: &mut Parser) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    let k = kind(&p);
+    advance(&mut p);
+    if !eat(&mut p, P_COLON_COLON) {
+        let mut what: Vec<u8> = vec_new();
+        put(&mut what, b"`::MIN` or `::MAX` after ");
+        quoted(&mut what, &p.tree, k);
+        put(&mut what, b" (a type is not an expression)");
+        return unexpected(&mut p, &what);
+    }
+    let max = at_name(&p, b"MAX");
+    if !max && !at_name(&p, b"MIN") { return unexpected(&mut p, b"`MIN` or `MAX`"); }
+    advance(&mut p);
+    let at = since(&p, lo);
+    Some(syn_ast::node2(&mut p.tree, syn_ast::INT_BOUND, at, syn_lex::int_type(k), if max { 1usize } else { 0usize }))
+}
+
+fn empty_seq(p: &mut Parser, ctx: usize) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    advance(&mut p);
+    expect(&mut p, P_COLON_COLON)?;
+    let name = from(&p);
+    if !at_name(&p, b"empty") { return unexpected(&mut p, b"`empty` (the only associated operation of `Seq`)"); }
+    advance(&mut p);
+    let at = since(&p, lo);
+    only_in_spec(&mut p, ctx, at, b"`Seq::empty()` and other sequence operations");
+    operation_args(&mut p, ctx, b"Seq::empty", 0, name)?;
+    let whole = since(&p, lo);
+    Some(syn_ast::node(&mut p.tree, syn_ast::SEQ_EMPTY, whole))
+}
+
+fn result_value(p: &mut Parser, ctx: usize) -> Option<usize> uses alloc {
+    let at = here(&p);
+    if mode(ctx) == EXEC {
+        only_in_spec(&mut p, ctx, at, b"`old` and `result`");
+    } else if !p.allow_result {
+        report(&mut p.diags, syn_codes::MISPLACED_RESULT, at, b"`result` exists only in `ensures` clauses of exec functions");
+    } else if p.in_old {
+        report(&mut p.diags, syn_codes::MISPLACED_RESULT, at, b"`result` cannot occur inside `old(\xE2\x80\xA6)`");
+    }
+    leaf(&mut p, syn_ast::RESULT)
+}
+
+fn atom(p: &mut Parser, ctx: usize) -> Option<usize> uses alloc {
+    let k = kind(&p);
+    if k == KW_TRUE || k == KW_FALSE { return Some(truth(&mut p, syn_ast::BOOL)); }
+    if k == BYTES { return Some(string(&mut p, syn_ast::BYTE_STR)); }
+    if k == TEXT {
+        // Legal only as a whole argument or initializer.
+        let at = here(&p);
+        refuse(&mut p.diags, syn_codes::STRING_VALUES, at);
+        return Some(string(&mut p, syn_ast::STR));
+    }
+    if k == KW_NONE { return leaf(&mut p, syn_ast::NONE); }
+    if k == KW_RESULT { return result_value(&mut p, ctx); }
+    if k == KW_SELF_VALUE {
+        if !p.allow_self && !p.receiver {
+            let at = here(&p);
+            report(&mut p.diags, syn_codes::MISPLACED_SELF, at, b"`self` exists only in the `where` predicate of a refinement type and in a function, spec function or lemma with a receiver");
+        }
+        return leaf(&mut p, syn_ast::SELF_VALUE);
+    }
+    if k == KW_UNREACHABLE {
+        if mode(ctx) == SPEC {
+            let at = here(&p);
+            report(&mut p.diags, syn_codes::EXEC_ONLY_IN_SPEC, at, b"`unreachable` does not exist in specifications");
+        }
+        return leaf(&mut p, syn_ast::UNREACHABLE);
+    }
+    if syn_lex::int_type(k) > 0 { return int_bound(&mut p); }
+    if k == KW_SEQ { return empty_seq(&mut p, ctx); }
+    if k == KW_OPTION || k == KW_BOOL || k == KW_INT || k == KW_NAT {
+        return stop_word(&mut p, syn_codes::UNEXPECTED_TOKEN, b"expected an expression, found the type ", b"; write `Some(\xE2\x80\xA6)` or `None` for options");
+    }
+    if k == KW_RETURN || k == KW_WHILE || k == KW_LOOP || k == KW_FOR || k == KW_BREAK || k == KW_CONTINUE {
+        return stop_word(&mut p, syn_codes::UNEXPECTED_TOKEN, b"", b" is a statement, not an expression");
+    }
+    if k == KW_UNDERSCORE { return stop(&mut p, syn_codes::UNEXPECTED_TOKEN, b"`_` is not an expression"); }
+    unexpected(&mut p, b"an expression")
+}
+
+// ---- Calls and literals of data --------------------------------------------
+
+fn path_expression(p: &mut Parser, ctx: usize) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    let next = kind_at(&p, 1);
+    if next == P_BANG && (kind_at(&p, 2) == P_LPAREN || kind_at(&p, 2) == P_LBRACKET || kind_at(&p, 2) == P_LBRACE) {
+        return refused_here(&mut p, syn_codes::MACROS);
+    }
+    if at_name(&p, b"async") && (next == P_LBRACE || next == P_OR || next == P_OR_OR || next == KW_MOVE) {
+        return refused_here(&mut p, syn_codes::ASYNC_AWAIT);
+    }
+    let name = path(&mut p)?;
+    let generics = call_generics(&mut p)?;
+    if kind(&p) == P_LPAREN {
+        let list = call_args(&mut p, ctx)?;
+        let at = since(&p, lo);
+        return Some(syn_ast::node3(&mut p.tree, syn_ast::CALL, at, name, generics, list));
+    }
+    if kind(&p) == P_LBRACE && ctx & NO_STRUCT == 0 { return struct_literal(&mut p, ctx, name, lo); }
+    Some(name)
+}
+
+// Arguments of executable calls are neutral: they may hold syntax of
+// specifications, since only the front end knows the kind of each parameter.
+fn call_args(p: &mut Parser, ctx: usize) -> Option<usize> uses alloc {
+    expect(&mut p, P_LPAREN)?;
+    let m = if mode(ctx) == SPEC { SPEC } else { NEUTRAL };
+    let top = p.stack.len();
+    let mut more = true;
+    while more && kind(&p) != P_RPAREN {
+        let a = argument(&mut p, m)?;
+        hold(&mut p, a);
+        more = eat(&mut p, P_COMMA);
+    }
+    expect(&mut p, P_RPAREN)?;
+    Some(gather(&mut p, top))
+}
+
+fn argument(p: &mut Parser, m: usize) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    let k = kind(&p);
+    let mut borrow = syn_ast::BORROW_NONE;
+    let mut e = 0usize;
+    if k == TEXT && (kind_at(&p, 1) == P_COMMA || kind_at(&p, 1) == P_RPAREN) {
+        e = string(&mut p, syn_ast::STR);
+    } else if k == P_AND_AND {
+        return refused_here(&mut p, syn_codes::STORED_REFERENCES);
+    } else if k == P_AND {
+        let amp = here(&p);
+        advance(&mut p);
+        if m == SPEC { report(&mut p.diags, syn_codes::MISPLACED_BORROW, amp, b"borrows do not exist in specifications; pass the value"); }
+        borrow = if eat(&mut p, KW_MUT) { syn_ast::BORROW_MUT } else { syn_ast::BORROW_SHARED };
+        e = borrowed(&mut p, m)?;
+        check_borrowed(&mut p, e);
+    } else {
+        e = expr(&mut p, m)?;
+    }
+    let at = since(&p, lo);
+    Some(syn_ast::node2(&mut p.tree, syn_ast::ARG, at, e, borrow))
+}
+
+fn struct_literal(p: &mut Parser, ctx: usize, name: usize, lo: usize) -> Option<usize> uses alloc {
+    advance(&mut p);
+    let top = p.stack.len();
+    let mut base = 0usize;
+    let mut more = true;
+    while more && kind(&p) != P_RBRACE {
+        if eat(&mut p, P_DOT_DOT) {
+            base = expr(&mut p, mode(ctx))?;
+            more = false;
+        } else {
+            let start = from(&p);
+            let field = ident(&mut p, b"a field name")?;
+            if !eat(&mut p, P_COLON) { return unexpected(&mut p, b"`:`; struct literal fields are written `name: value`"); }
+            let value = expr(&mut p, mode(ctx))?;
+            let at = since(&p, start);
+            let n = syn_ast::node2(&mut p.tree, syn_ast::FIELD_INIT, at, field, value);
+            hold(&mut p, n);
+            more = eat(&mut p, P_COMMA);
+        }
+    }
+    expect(&mut p, P_RBRACE)?;
+    let list = gather(&mut p, top);
+    let whole = since(&p, lo);
+    Some(syn_ast::node3(&mut p.tree, syn_ast::STRUCT_LIT, whole, name, list, base))
+}
+
+// ---- Choice ----------------------------------------------------------------
+
+fn if_expression(p: &mut Parser, ctx: usize) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    advance(&mut p);
+    let shape = let_condition(&mut p)?;
+    let test = condition(&mut p, mode(ctx))?;
+    let then = block_of(&mut p, mode(ctx))?;
+    let mut other = 0usize;
+    if eat(&mut p, KW_ELSE) {
+        if kind(&p) == KW_IF {
+            enter(&mut p)?;
+            let r = if_expression(&mut p, ctx);
+            p.depth -= 1;
+            other = r?;
+        } else if kind(&p) == P_LBRACE {
+            other = block_of(&mut p, mode(ctx))?;
+        } else {
+            return unexpected(&mut p, b"`if` or `{` after `else`");
+        }
+    }
+    let at = since(&p, lo);
+    Some(syn_ast::node4(&mut p.tree, syn_ast::IF, at, test, then, other, shape))
+}
+
+fn match_arm(p: &mut Parser, m: usize) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    let shape = pattern(&mut p, IN_ARM)?;
+    expect(&mut p, P_FAT_ARROW)?;
+    let block = kind(&p) == P_LBRACE;
+    let mut body = 0usize;
+    if block {
+        body = block_of(&mut p, m)?;
+    } else {
+        if kind(&p) == KW_RETURN {
+            return stop(&mut p, syn_codes::ARM_NEEDS_BLOCK, b"a `return` arm body needs a block: `=> { return \xE2\x80\xA6; }`");
+        }
+        body = expr(&mut p, m)?;
+        if assign_op(kind(&p)) < NOT_ASSIGN {
+            return stop(&mut p, syn_codes::ARM_NEEDS_BLOCK, b"an assignment arm body needs a block: `=> { x = e; }`");
+        }
+    }
+    let at = since(&p, lo);
+    let comma = eat(&mut p, P_COMMA);
+    if !comma && !block && kind(&p) != P_RBRACE {
+        let end = diag::span(p.file, at.hi, at.hi);
+        report(&mut p.diags, syn_codes::MISSING_ARM_COMMA, end, b"expected `,` after a match arm whose body is not a block");
+    }
+    Some(syn_ast::node3(&mut p.tree, syn_ast::ARM, at, shape, body, if comma { 1usize } else { 0usize }))
+}
+
+fn match_expression(p: &mut Parser, ctx: usize) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    advance(&mut p);
+    let value = condition(&mut p, mode(ctx))?;
+    expect(&mut p, P_LBRACE)?;
+    let top = p.stack.len();
+    while kind(&p) != P_RBRACE {
+        let arm = match_arm(&mut p, mode(ctx))?;
+        hold(&mut p, arm);
+    }
+    expect(&mut p, P_RBRACE)?;
+    let list = gather(&mut p, top);
+    let at = since(&p, lo);
+    Some(syn_ast::node2(&mut p.tree, syn_ast::MATCH, at, value, list))
+}
+
+// ---- Patterns --------------------------------------------------------------
+
+// A pattern at the top of an arm or `let`, or inside another one. A bare name
+// binds except at the top of an arm.
+fn pattern(p: &mut Parser, pos: usize) -> Option<usize> uses alloc {
+    enter(&mut p)?;
+    let r = alternatives(&mut p, pos);
+    p.depth -= 1;
+    r
+}
+
+fn alternatives(p: &mut Parser, pos: usize) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    let first = one_pattern(&mut p, pos)?;
+    if kind(&p) != P_OR { return Some(first); }
+    let top = p.stack.len();
+    hold(&mut p, first);
+    while eat(&mut p, P_OR) {
+        let n = one_pattern(&mut p, pos)?;
+        hold(&mut p, n);
+    }
+    let list = gather(&mut p, top);
+    let at = since(&p, lo);
+    Some(syn_ast::node1(&mut p.tree, syn_ast::PAT_OR, at, list))
+}
+
+fn one_pattern(p: &mut Parser, pos: usize) -> Option<usize> uses alloc {
+    let n = pattern_body(&mut p, pos)?;
+    if kind(&p) == P_DOT_DOT {
+        return stop(&mut p, syn_codes::BAD_PATTERN, b"range patterns are inclusive: write `lo..=hi` with integer literals");
+    }
+    Some(n)
+}
+
+fn pattern_body(p: &mut Parser, pos: usize) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    let k = kind(&p);
+    if k == KW_UNDERSCORE { return leaf(&mut p, syn_ast::PAT_WILDCARD); }
+    if k == KW_MUT {
+        let mutable = eat_mark(&mut p, KW_MUT);
+        let name = ident(&mut p, b"a variable name after `mut`")?;
+        let at = since(&p, lo);
+        if pos == IN_ARM {
+            return fatal(&mut p, syn_codes::BAD_PATTERN, at, b"a binding is not a whole match pattern; bind inside one: `Some(mut x)`, `E::V(mut x)`");
+        }
+        return Some(syn_ast::node2(&mut p.tree, syn_ast::PAT_BINDING, at, mutable, name));
+    }
+    if k == KW_SOME { return some_pattern(&mut p); }
+    if k == KW_NONE { return leaf(&mut p, syn_ast::PAT_NONE); }
+    if k == KW_TRUE || k == KW_FALSE { return Some(truth(&mut p, syn_ast::PAT_BOOL)); }
+    if k == P_MINUS || k == NUMBER {
+        let first = range_bound(&mut p)?;
+        if !eat(&mut p, P_DOT_DOT_EQ) { return Some(first); }
+        let last = range_bound(&mut p)?;
+        let at = since(&p, lo);
+        return Some(syn_ast::node2(&mut p.tree, syn_ast::PAT_RANGE, at, first, last));
+    }
+    if k == NAME || k == KW_SELF_TYPE { return named_pattern(&mut p, pos); }
+    if k == P_LPAREN {
+        let list = sub_patterns(&mut p)?;
+        let at = since(&p, lo);
+        if syn_ast::len(&p.tree, list) < 2 {
+            return fatal(&mut p, syn_codes::BAD_PATTERN, at, b"a tuple pattern has two or more elements");
+        }
+        return Some(syn_ast::node1(&mut p.tree, syn_ast::PAT_TUPLE, at, list));
+    }
+    unexpected(&mut p, b"a pattern")
+}
+
+fn some_pattern(p: &mut Parser) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    advance(&mut p);
+    expect(&mut p, P_LPAREN)?;
+    let whole = kind_at(&p, 1) == P_RPAREN;
+    let payload = if whole && kind(&p) == NAME { ident(&mut p, b"a variable name")? } else { pattern(&mut p, IN_PATTERN)? };
+    expect(&mut p, P_RPAREN)?;
+    let at = since(&p, lo);
+    Some(syn_ast::node1(&mut p.tree, syn_ast::PAT_SOME, at, payload))
+}
+
+fn named_pattern(p: &mut Parser, pos: usize) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    let whole = path(&mut p)?;
+    if kind(&p) == P_LPAREN {
+        let list = sub_patterns(&mut p)?;
+        let at = since(&p, lo);
+        return Some(syn_ast::node2(&mut p.tree, syn_ast::PAT_TUPLE_STRUCT, at, whole, list));
+    }
+    if kind(&p) == P_LBRACE { return field_patterns(&mut p, whole, lo); }
+    let prefix = get(&p.tree, whole, syn_ast::PATH_PREFIX);
+    let name = get(&p.tree, whole, syn_ast::PATH_NAME);
+    let at = since(&p, lo);
+    if prefix > 0 { return Some(syn_ast::node2(&mut p.tree, syn_ast::PAT_VARIANT, at, prefix, name)); }
+    if pos != IN_ARM && !syn_ast::named(&p.tree, name, b"Self") {
+        return Some(syn_ast::node2(&mut p.tree, syn_ast::PAT_BINDING, at, 0, name));
+    }
+    fatal(&mut p, syn_codes::BAD_PATTERN, at, b"a bare name is not a whole match pattern; use `_`, `Some(name)`, `Enum::Variant` or bind inside a pattern")
+}
+
+// An integer with its sign.
+fn range_bound(p: &mut Parser) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    let negative = eat(&mut p, P_MINUS);
+    if kind(&p) != NUMBER {
+        if negative { return unexpected(&mut p, b"an integer literal after `-` in a pattern"); }
+        return unexpected(&mut p, b"an integer literal");
+    }
+    let literal = integer(&mut p);
+    let at = since(&p, lo);
+    Some(syn_ast::node2(&mut p.tree, syn_ast::PAT_INT, at, literal, if negative { 1usize } else { 0usize }))
+}
+
+fn sub_patterns(p: &mut Parser) -> Option<usize> uses alloc {
+    expect(&mut p, P_LPAREN)?;
+    let top = p.stack.len();
+    let mut more = true;
+    while more && kind(&p) != P_RPAREN {
+        let n = pattern(&mut p, IN_PATTERN)?;
+        hold(&mut p, n);
+        more = eat(&mut p, P_COMMA);
+    }
+    expect(&mut p, P_RPAREN)?;
+    Some(gather(&mut p, top))
+}
+
+fn field_patterns(p: &mut Parser, whole: usize, lo: usize) -> Option<usize> uses alloc {
+    advance(&mut p);
+    let top = p.stack.len();
+    let mut open = 0usize;
+    let mut more = true;
+    while more && kind(&p) != P_RBRACE {
+        if eat(&mut p, P_DOT_DOT) {
+            open = 1;
+            let _ = eat(&mut p, P_COMMA);
+            more = false;
+        } else {
+            let start = from(&p);
+            let name = ident(&mut p, b"a field name")?;
+            let inner = if eat(&mut p, P_COLON) { pattern(&mut p, IN_PATTERN)? } else { 0usize };
+            let at = since(&p, start);
+            let n = syn_ast::node2(&mut p.tree, syn_ast::FIELD_PATTERN, at, name, inner);
+            hold(&mut p, n);
+            more = eat(&mut p, P_COMMA);
+        }
+    }
+    expect(&mut p, P_RBRACE)?;
+    let list = gather(&mut p, top);
+    let at = since(&p, lo);
+    Some(syn_ast::node3(&mut p.tree, syn_ast::PAT_STRUCT, at, whole, list, open))
+}
+
+// ---- Quantifiers -----------------------------------------------------------
+
+fn binder(p: &mut Parser, ctx: usize) -> Option<usize> uses alloc {
+    let lo = from(&p);
+    let name = ident(&mut p, b"a binder name")?;
+    if eat(&mut p, P_COLON) {
+        let t = ty(&mut p, BINDER)?;
+        let at = since(&p, lo);
+        return Some(syn_ast::node2(&mut p.tree, syn_ast::TYPED_BINDER, at, name, t));
+    }
+    if !eat(&mut p, KW_IN) { return unexpected(&mut p, b"`:` or `in` after the binder name"); }
+    // The upper end goes on to the first `,` or single `|` at its depth.
+    let first = expr(&mut p, SPEC | ctx & NO_STRUCT)?;
+    expect(&mut p, P_DOT_DOT)?;
+    let last = expr(&mut p, SPEC | NO_BAR | ctx & NO_STRUCT)?;
+    let at = since(&p, lo);
+    Some(syn_ast::node3(&mut p.tree, syn_ast::RANGE_BINDER, at, name, first, last))
+}
+
+// The binders up to the closing `|`. `seen` is that of `syn_check::enter`. An
+// inner list may use the same names, so each list puts back what it changed.
+fn binders(p: &mut Parser, ctx: usize) -> Option<usize> uses alloc {
+    p.serial += 1;
+    let serial = p.serial;
+    let mut undo: Vec<usize> = vec_new();
+    let top = p.stack.len();
+    let mut good = true;
+    let mut more = true;
+    while more {
+        match binder(&mut p, ctx) {
+            Some(n) => {
+                hold(&mut p, n);
+                enter_binder(&mut p, n, serial, &mut undo);
+                more = eat(&mut p, P_COMMA);
+            },
+            None => {
+                good = false;
+                more = false;
+            },
+        }
+    }
+    let mut i = undo.len();
+    while i > 0 {
+        i -= 2;
+        p.seen[undo[i]] = undo[i + 1];
+    }
+    if !good { return None; }
+    expect(&mut p, P_OR)?;
+    Some(gather(&mut p, top))
+}
+
+fn enter_binder(p: &mut Parser, n: usize, serial: usize, undo: &mut Vec<usize>) uses alloc {
+    let name = get(&p.tree, n, syn_ast::BINDER_NAME);
+    let id = syn_ast::name(&p.tree, name);
+    let before = if id < p.seen.len() { p.seen[id] } else { 0usize };
+    if syn_check::enter(&mut p.seen, id, serial) {
+        let room = vec_try_reserve(&mut undo, 2);
+        assert room;
+        vec_push(&mut undo, id);
+        vec_push(&mut undo, before);
+    } else {
+        let at = syn_ast::span(&p.tree, name);
+        let text = text_of(&p.tree, id);
+        report3(&mut p.diags, syn_codes::DUPLICATE_BINDER, at, b"`", &text, b"` is bound twice in one binder list");
+    }
+}
+
+fn quantifier(p: &mut Parser, ctx: usize) -> Option<usize> uses alloc {
+    let at = here(&p);
+    let exists_one = if kind(&p) == KW_EXISTS { 1usize } else { 0usize };
+    advance(&mut p);
+    only_in_spec(&mut p, ctx, at, b"quantifiers");
+    if kind(&p) == P_OR_OR {
+        return stop(&mut p, syn_codes::UNEXPECTED_TOKEN, b"a quantifier needs at least one binder: `forall |x: T| \xE2\x80\xA6`");
+    }
+    expect(&mut p, P_OR)?;
+    let list = binders(&mut p, ctx)?;
+    let body = expr(&mut p, SPEC | ctx & (NO_STRUCT | NO_BAR))?;
+    let whole = since(&p, at.lo);
+    Some(syn_ast::node3(&mut p.tree, syn_ast::QUANT, whole, exists_one, list, body))
+}
+
+// ---- Files -----------------------------------------------------------------
+
+pub fn parser() -> Parser uses alloc {
+    let tree = syn_ast::ast();
+    let lexed = syn_lex::tokens();
+    let diags = diag::diagnostics();
+    let src = source(b"");
+    let none = Head { lo: 0, doc: 0, attrs: 0, shown: 0 };
+    let start = diag::span(0, 0, 0);
+    let p = Parser {
+        tree: tree, diags: diags, lexed: lexed, src: src,
+        file: 0, role: 0, pos: 0, last_hi: 0, depth: 0, place_depth: 0,
+        allow_result: false, in_old: false, allow_self: false, receiver: false,
+        stack: vec_new(), splits: vec_new(), seen: vec_new(), serial: 0, head: none, chain_at: start,
+    };
+    p
+}
+
+fn reset(p: &mut Parser, file: usize, role: usize) uses alloc {
+    p.diags = diag::diagnostics();
+    drop_to(&mut p, 0);
+    let mut n = p.splits.len();
+    while n > 0 {
+        n -= 1;
+        let _ = vec_remove(&mut p.splits, n);
+    }
+    p.file = file;
+    p.role = role;
+    p.pos = 0;
+    p.last_hi = 0;
+    p.depth = 0;
+    p.place_depth = 0;
+    p.allow_result = false;
+    p.in_old = false;
+    p.allow_self = false;
+    p.receiver = false;
+}
+
+// Parse one well-formed UTF-8 text into `p.tree` and give its FILE. The
+// diagnostics of this file alone are in `p.diags`, in their order of report:
+// by position, then code. `role` is a ROLE_... or ANY_ROLE.
+pub fn parse(p: &mut Parser, text: &[u8], file: usize, role: usize) -> usize uses alloc {
+    reset(&mut p, file, role);
+    p.src = source(&text);
+    p.lexed = syn_lex::lex(&mut p.tree, &mut p.diags, &text, file);
+    items(&mut p);
+    let list = gather(&mut p, 0);
+    diag::sort(&mut p.diags);
+    if p.splits.len() > 0 { syn_lex::insert(&mut p.lexed, &p.splits); }
+    syn_ast::node2(&mut p.tree, syn_ast::FILE, diag::span(file, 0, text.len()), if role < ANY_ROLE { role } else { syn_ast::ROLE_IMPL }, list)
+}

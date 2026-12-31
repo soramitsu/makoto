@@ -1,0 +1,123 @@
+// Turn a tile with marked edges into a plain polyhex. Every hexagon of the
+// tile becomes a block of cells whose centres repeat under a coarser copy
+// of the grid. The cells on the border between two blocks go to one side or
+// the other, and the mark decides which.
+//
+//   SMALL   4 cells a block. A bump keeps the one border cell.
+//   MEDIUM 16 cells a block, with the same single border cell.
+//   LARGE  25 cells a block and two border cells per edge. A bump keeps
+//          both, and a left or right edge keeps one of them.
+//   FLOWER  7 cells a block. A bump adds a cell of the neighbour's block, a
+//          dent gives one up and a flat edge does neither. The blocks have
+//          no mirror symmetry, so this fits tiles that may only rotate.
+//
+// Marked copies that fit give plain copies that fit. The plain shape may
+// also fit in other ways, so nothing else follows from the marked tile.
+pub const SMALL: usize = 0;
+pub const MEDIUM: usize = 1;
+pub const LARGE: usize = 2;
+pub const FLOWER: usize = 3;
+pub const SCALES: usize = 4;
+
+pub fn fits(scale: usize, family: usize) -> bool {
+    if scale == FLOWER { family == edges::TURNS }
+    else if scale == LARGE { true }
+    else { family == edges::PAIRS }
+}
+
+// (q,r) after k sixth turns.
+fn spin(q: i64, r: i64, k: usize, second: bool) -> i64 {
+    let mut x = q;
+    let mut y = r;
+    for i in 0usize..k {
+        let z = x+y;
+        x = 0-y;
+        y = z;
+    }
+    if second { y } else { x }
+}
+
+fn add(out: &mut Vec<usize>, q: i64, r: i64) uses alloc {
+    let x = (q+256) as usize;
+    let y = (r+256) as usize;
+    for i in 0usize..out.len()/2 { if out[2*i] == x && out[2*i+1] == y { return; } }
+    assert vec_try_reserve(&mut out, 2);
+    vec_push(&mut out, x);
+    vec_push(&mut out, y);
+}
+
+// The step between neighbouring block centres in direction 0.
+fn span(scale: usize, second: bool) -> i64 {
+    if scale == FLOWER { if second { 1 } else { 2 } }
+    else if second { 0 }
+    else if scale == SMALL { 2 } else if scale == MEDIUM { 4 } else { 5 }
+}
+
+// Centre of the block for hexagon (q,r).
+pub fn centre(scale: usize, q: i64, r: i64, second: bool) -> i64 {
+    let aq = span(scale, false);
+    let ar = span(scale, true);
+    q*spin(aq, ar, 0, second) + r*spin(aq, ar, 1, second)
+}
+
+// The cells one block keeps, given its six marks.
+fn block(out: &mut Vec<usize>, scale: usize, q: i64, r: i64, marks: &[usize], at: usize) uses alloc {
+    add(&mut out, q, r);
+    for k in 0usize..6 {
+        let m = marks[at+k];
+        if scale == MEDIUM || scale == LARGE {
+            add(&mut out, q+spin(1, 0, k, false), r+spin(1, 0, k, true));
+            add(&mut out, q+spin(1, 1, k, false), r+spin(1, 1, k, true));
+        }
+        if scale == LARGE { add(&mut out, q+spin(2, 0, k, false), r+spin(2, 0, k, true)); }
+        if scale == SMALL && (m == marked::INNER || m == marked::BUMP) {
+            add(&mut out, q+spin(1, 0, k, false), r+spin(1, 0, k, true));
+        }
+        if scale == MEDIUM && (m == marked::INNER || m == marked::BUMP) {
+            add(&mut out, q+spin(2, 0, k, false), r+spin(2, 0, k, true));
+        }
+        if scale == LARGE && m != marked::DENT && m != marked::RIGHT {
+            add(&mut out, q+spin(2, 1, k, false), r+spin(2, 1, k, true));
+        }
+        if scale == LARGE && m != marked::DENT && m != marked::LEFT {
+            add(&mut out, q+spin(3, 0-1, k, false), r+spin(3, 0-1, k, true));
+        }
+        if scale == FLOWER && m != marked::DENT {
+            add(&mut out, q+spin(1, 0, k, false), r+spin(1, 0, k, true));
+        }
+        if scale == FLOWER && m == marked::BUMP {
+            add(&mut out, q+spin(1, 1, k, false), r+spin(1, 1, k, true));
+        }
+    }
+}
+
+// Plain cells of a tile, or of one tile in a list from marked::listed.
+pub fn cells(tile: &[usize], from: usize, n: usize, scale: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in from..from+n {
+        // Keep the centre small. The common shift is the same for all tiles.
+        let q = tile[8*i] as i64;
+        let r = tile[8*i+1] as i64;
+        let mut marks = [0usize; 6];
+        for k in 0usize..6 { marks[k] = tile[8*i+2+k]; }
+        block(&mut out, scale, centre(scale, q, r, false), centre(scale, q, r, true), &marks, 0);
+    }
+    out
+}
+
+pub fn plain(tile: &[usize], scale: usize) -> Vec<usize> uses alloc {
+    let raw = cells(&tile, 0, tile.len()/8, scale);
+    wide::normal(&raw)
+}
+
+// A whole marked patch as plain tiles. Only a control uses this, and the
+// checker replays the plain cells on their own.
+pub fn patch(list: &[usize], n: usize, scale: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for t in 0usize..list.len()/(8*n) {
+        let one = cells(&list, t*n, n, scale);
+        assert vec_try_reserve(&mut out, one.len());
+        for i in 0usize..one.len() { vec_push(&mut out, one[i]); }
+    }
+    out
+}

@@ -148,12 +148,13 @@ from Makoto's integer error budget. It needs no general solver.
    already tries long intervals with polynomial formulas. This proposal
    targets the ordinary scalar path with constant leaves.
 
-### Comparison with the greedy Rust fitter
+### Comparison with the greedy fitter
 
-The [reproduction example](../crates/makoto-learn/examples/tree_budget.rs)
-calls `makoto_learn::search` with `Auto`, `Latency` and a byte output.
-The tree columns inspect the feasible scalar trees returned by the fitter
-after identical subtrees collapse. The pruning control keeps the first two levels of each feasible
+The [Makoto survey](../selfhost/learn/trees/survey.mkt) compares
+[greedy trees](../selfhost/learn/trees/greedy.mkt) with
+[error-bounded trees](../selfhost/learn/trees/bounded.mkt) for byte outputs.
+The tree columns count feasible trees after identical subtrees collapse.
+The pruning control keeps the first two levels of each feasible
 tree and asks if a constant can replace each deeper subtree within budget.
 The updated experiment measures the actual error-bounded trial and checks
 its depth against an independent partition search or a known construction.
@@ -173,18 +174,24 @@ This argues for trying the inexpensive one-coordinate change first.
 
 **Pruning closed none of the 11,166 missed shallow fits** in the middle
 row. Across all 65,536 tables, the segmented candidate beat the leading
-automatic candidate on [static cost](../crates/makoto-learn/src/emit.rs)
+automatic candidate on [static cost](../selfhost/learn/trees/cost.mkt)
 14,676 times. Only **3,465** of those wins also kept both maximum and total
 absolute error at or below the baseline. The corresponding counts were 6
 and 6 for bands, 0 and 0 for XOR. All candidates compared met the requested
 budget on the supplied rows.
 
+From the repository root, use a [bootstrapped seed](../selfhost/README.md#start-without-rust).
+The check prints the full CSV after comparing it against the published results.
+
 ```sh
-cargo run --release --locked --offline -p makoto-learn --example tree_budget
+sh selfhost/learn/trees/check.sh target/selfhost/makoto-seed
 ```
 
-The baseline here excludes both error-bounded and boosted trials from the
-ranked candidates.
+The [automatic baseline](../selfhost/learn/trees/ranking.mkt) ranks
+constant, affine, greedy tree and rectified network fits by cost, then
+held-out total error, maximum error and total error. A tie on all four
+leaves the reported counters unchanged. The baseline excludes both
+error-bounded and boosted trials.
 The cost estimates the longest path. See the [CLI comparison](learn-ordered-trees.md#trees)
 for independent builds, source sizes, checked contracts and paired native
 timings. Reaching a search cap leaves feasibility unknown.

@@ -35,9 +35,6 @@ fn graph_filter_keeps_messages_from_silent_senders() {
         );
         assert_eq!(model.predict_flat(&pair(4, 9)).unwrap(), [4]);
         assert!(model.predict_flat(&pair(0, 4)).unwrap().is_empty());
-        let mut big = pair(210, 42);
-        big.edges.push([0, 1]);
-        assert_eq!(model.predict(&big).unwrap(), [vec![0], vec![255]]);
     }
 }
 
@@ -75,10 +72,6 @@ fn graph_expansion_repeats_multichannel_rows_in_vertex_order() {
     assert_eq!(
         model.predict_flat(&heldout).unwrap(),
         [33, 1, 33, 1, 33, 1, 4, 2]
-    );
-    assert_eq!(
-        model.predict(&heldout).unwrap(),
-        [vec![33, 1], vec![33, 1], vec![33, 1], vec![4, 2]]
     );
 }
 
@@ -190,27 +183,6 @@ fn tree_expansion_uses_a_signed_gate_and_preserves_the_payload() {
 }
 
 #[test]
-fn all_empty_observations_learn_zero_copies_at_declared_width() {
-    let mut model = fit_graph(&[pair(1, 2)], &[vec![]], 1, 0, 1, 1, 8)
-        .unwrap()
-        .remove(0);
-    assert_eq!(model.gate.below, 0);
-    assert_eq!(model.gate.above, 0);
-    assert_eq!(model.network.readout.len(), 8);
-    assert!(model.predict(&pair(3, 255)).unwrap().is_empty());
-    model.gate.feature = 1;
-    assert!(model.predict(&pair(3, 255)).is_none());
-    let nodes = [node(17, None, None)];
-    let mut tree = fit_tree(&nodes, &[0], &[vec![]], 1, 8).unwrap();
-    assert_eq!(tree.network.output_bias.len(), 8);
-    assert!(tree.predict(&nodes).unwrap().is_empty());
-    assert!(tree.predict(&[node(17, Some(0), None)]).is_none());
-    assert!(tree.predict(&[node(i64::MAX, None, None)]).is_none());
-    tree.gate.below = 5;
-    assert!(tree.predict(&nodes).is_none());
-}
-
-#[test]
 fn bad_shapes_and_impossible_lengths_fail_closed() {
     let graphs = [pair(2, 2)];
     assert!(fit_graph(&graphs, &[vec![vec![2]]], 1, 0, 1, 1, 1).is_err());
@@ -266,97 +238,4 @@ fn split_intersection_matches_brute_force_with_ties() {
             }
         }
     }
-}
-
-#[test]
-fn optimized_projection_agrees_with_dense_propagation() {
-    use hidden_graph::{Layer, MultiNetwork, Scope};
-    let eye = |n: usize, m: usize| {
-        (0..n)
-            .map(|i| (0..m).map(|j| i32::from(i == j)).collect::<Vec<_>>())
-            .collect::<Vec<_>>()
-    };
-    for width in 1..=4 {
-        for fields in [1, 3, 6] {
-            let graph = Graph {
-                nodes: vec![
-                    vec![153; fields],
-                    vec![3; fields],
-                    vec![91; fields],
-                    vec![4; fields],
-                ],
-                edges: vec![[0, 0], [0, 1], [0, 1], [2, 1], [2, 2]],
-                edge_features: vec![vec![9]; 5],
-                root: 0,
-            };
-            let mut model = GraphModel {
-                gate: Gate {
-                    feature: 0,
-                    threshold: 5,
-                    below: 1,
-                    above: 2,
-                },
-                network: MultiNetwork {
-                    node_weights: eye(width, fields),
-                    edge_weights: vec![vec![0]; width],
-                    layers: vec![Layer {
-                        own: vec![vec![0; width]; width],
-                        incoming: eye(width, width),
-                        bias: vec![0; width],
-                    }],
-                    readout: eye(width, width),
-                    bias: vec![0; width],
-                },
-            };
-            let check = |model: &GraphModel| {
-                let all = model.network.predict(&graph, Scope::Nodes).unwrap();
-                let expected = [
-                    all[0].clone(),
-                    all[0].clone(),
-                    all[1].clone(),
-                    all[2].clone(),
-                    all[2].clone(),
-                    all[3].clone(),
-                ];
-                assert_eq!(model.predict(&graph).unwrap(), expected);
-            };
-            check(&model);
-            // Extra channels in a rectangular readout must remain zero.
-            model.network.readout = eye(8, width);
-            model.network.bias = vec![0; 8];
-            check(&model);
-            model.network.readout = eye(1, width);
-            model.network.bias = vec![-5];
-            check(&model);
-            // A single changed coefficient invalidates the direct sum.
-            let base = model.clone();
-            for change in [0, 1, 2, 3, 4] {
-                let mut m = base.clone();
-                match change {
-                    0 => m.network.layers[0].own[0][0] = 1,
-                    1 => m.network.layers[0].bias[0] = 7,
-                    2 => m.network.layers[0].incoming[0][0] = 0,
-                    3 => m.network.node_weights[0][0] = 2,
-                    _ => m.network.edge_weights[0][0] = -1,
-                }
-                check(&m);
-            }
-        }
-    }
-}
-
-#[test]
-fn silent_graph_still_checks_shape_edges_and_coefficients() {
-    let graph = pair(1, 2);
-    let mut model = fit_graph(std::slice::from_ref(&graph), &[vec![]], 1, 0, 1, 1, 1)
-        .unwrap()
-        .remove(0);
-    let mut invalid = graph.clone();
-    invalid.nodes[0].clear();
-    assert!(model.predict(&invalid).is_none());
-    let mut invalid = graph.clone();
-    invalid.edges.push([2, 0]);
-    assert!(model.predict(&invalid).is_none());
-    model.network.readout[0][0] = 3;
-    assert!(model.predict(&graph).is_none());
 }

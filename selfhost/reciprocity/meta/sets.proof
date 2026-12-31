@@ -1,0 +1,240 @@
+; An elementary set signature. VTheory is an explicit premise, never an
+; axiom of the metachecker. Replacement and separation quantify over
+; functions and predicates in the ambient higher-order logic.
+(sort V)
+(const mem (-> V V Prop))
+(const VEmpty V)
+(const VTwo (-> V V V))
+(const VUnion (-> V V))
+(const VPower (-> V V))
+(const VImage (-> V (-> V V) V))
+(const VSep (-> V (-> V Prop) V))
+(def VEq (-> V V Prop)
+  (fn x V y V (Pi P (-> V Prop) (-> (P x) (P y)))))
+(thm VRefl (Pi x V (VEq x x))
+  (fn x V P (-> V Prop) h (P x) h))
+(thm VSym (Pi x V y V (-> (VEq x y) (VEq y x)))
+  (fn x V y V e (VEq x y) (e (fn z V (VEq z x)) (VRefl x))))
+(thm VTrans (Pi x V y V z V (-> (VEq x y) (VEq y z) (VEq x z)))
+  (fn x V y V z V e (VEq x y) d (VEq y z) (d (VEq x) e)))
+(thm VCong (Pi f (-> V V) x V y V (-> (VEq x y) (VEq (f x) (f y))))
+  (fn f (-> V V) x V y V e (VEq x y)
+    (e (fn z V (VEq (f x) (f z))) (VRefl (f x)))))
+(thm VMove (Pi x V y V A V (-> (VEq x y) (mem x A) (mem y A)))
+  (fn x V y V A V e (VEq x y) (e (fn z V (mem z A)))))
+(thm VCast (Pi A V B V x V (-> (VEq A B) (mem x A) (mem x B)))
+  (fn A V B V x V e (VEq A B) (e (mem x))))
+(def VIncl (-> V V Prop)
+  (fn A V B V (Pi x V (-> (mem x A) (mem x B)))))
+(def VExtAx Prop (Pi A V B V (-> (VIncl A B) (VIncl B A) (VEq A B))))
+(def VEmptyAx Prop (Pi x V (Not (mem x VEmpty))))
+(def VTwoAx Prop
+  (Pi x V y V z V (Iff (mem z (VTwo x y)) (Or (VEq z x) (VEq z y)))))
+(def VInUnion (-> V V Prop)
+  (fn A V z V (Pi p Prop (-> (Pi x V (-> (mem x A) (mem z x) p)) p))))
+(def VUnionAx Prop (Pi A V z V (Iff (mem z (VUnion A)) (VInUnion A z))))
+(def VPowerAx Prop (Pi A V B V (Iff (mem B (VPower A)) (VIncl B A))))
+(def VInImage (-> V (-> V V) V Prop)
+  (fn A V f (-> V V) z V
+    (Pi p Prop (-> (Pi x V (-> (mem x A) (VEq z (f x)) p)) p))))
+(def VImageAx Prop (Pi A V f (-> V V) z V (Iff (mem z (VImage A f)) (VInImage A f z))))
+(def VSepAx Prop
+  (Pi A V P (-> V Prop) z V (Iff (mem z (VSep A P)) (And (mem z A) (P z)))))
+(def VTheory Prop
+  (Pi p Prop (-> (-> VExtAx VEmptyAx VTwoAx VUnionAx VPowerAx VImageAx VSepAx p) p)))
+(thm VExt (-> VTheory VExtAx)
+  (fn t VTheory (t VExtAx
+    (fn a VExtAx b VEmptyAx c VTwoAx d VUnionAx e VPowerAx f VImageAx g VSepAx a))))
+(thm VVoid (-> VTheory VEmptyAx)
+  (fn t VTheory (t VEmptyAx
+    (fn a VExtAx b VEmptyAx c VTwoAx d VUnionAx e VPowerAx f VImageAx g VSepAx b))))
+(thm VTwoSpec (-> VTheory VTwoAx)
+  (fn t VTheory (t VTwoAx
+    (fn a VExtAx b VEmptyAx c VTwoAx d VUnionAx e VPowerAx f VImageAx g VSepAx c))))
+(thm VUnionSpec (-> VTheory VUnionAx)
+  (fn t VTheory (t VUnionAx
+    (fn a VExtAx b VEmptyAx c VTwoAx d VUnionAx e VPowerAx f VImageAx g VSepAx d))))
+(thm VPowerSpec (-> VTheory VPowerAx)
+  (fn t VTheory (t VPowerAx
+    (fn a VExtAx b VEmptyAx c VTwoAx d VUnionAx e VPowerAx f VImageAx g VSepAx e))))
+(thm VImageSpec (-> VTheory VImageAx)
+  (fn t VTheory (t VImageAx
+    (fn a VExtAx b VEmptyAx c VTwoAx d VUnionAx e VPowerAx f VImageAx g VSepAx f))))
+(thm VSepSpec (-> VTheory VSepAx)
+  (fn t VTheory (t VSepAx
+    (fn a VExtAx b VEmptyAx c VTwoAx d VUnionAx e VPowerAx f VImageAx g VSepAx g))))
+(thm VTwoL (-> VTheory (Pi x V y V (mem x (VTwo x y))))
+  (fn t VTheory x V y V
+    (mpr (mem x (VTwo x y)) (Or (VEq x x) (VEq x y)) (VTwoSpec t x y x)
+      (inl (VEq x x) (VEq x y) (VRefl x)))))
+(thm VTwoR (-> VTheory (Pi x V y V (mem y (VTwo x y))))
+  (fn t VTheory x V y V
+    (mpr (mem y (VTwo x y)) (Or (VEq y x) (VEq y y)) (VTwoSpec t x y y)
+      (inr (VEq y x) (VEq y y) (VRefl y)))))
+(thm VTwoCases
+  (-> VTheory (Pi x V y V z V (-> (mem z (VTwo x y)) (Or (VEq z x) (VEq z y)))))
+  (fn t VTheory x V y V z V
+    (mp (mem z (VTwo x y)) (Or (VEq z x) (VEq z y)) (VTwoSpec t x y z))))
+(thm VUnionIn
+  (-> VTheory (Pi A V x V z V (-> (mem x A) (mem z x) (mem z (VUnion A)))))
+  (fn t VTheory A V x V z V h (mem x A) k (mem z x)
+    (mpr (mem z (VUnion A)) (VInUnion A z) (VUnionSpec t A z)
+      (fn p Prop use (Pi a V (-> (mem a A) (mem z a) p)) (use x h k)))))
+(thm VUnionOut
+  (-> VTheory (Pi A V z V (-> (mem z (VUnion A)) (VInUnion A z))))
+  (fn t VTheory A V z V (mp (mem z (VUnion A)) (VInUnion A z) (VUnionSpec t A z))))
+(thm VPowerIn
+  (-> VTheory (Pi A V B V (-> (VIncl B A) (mem B (VPower A)))))
+  (fn t VTheory A V B V (mpr (mem B (VPower A)) (VIncl B A) (VPowerSpec t A B))))
+(thm VPowerOut
+  (-> VTheory (Pi A V B V (-> (mem B (VPower A)) (VIncl B A))))
+  (fn t VTheory A V B V (mp (mem B (VPower A)) (VIncl B A) (VPowerSpec t A B))))
+(thm VImageIn
+  (-> VTheory (Pi A V f (-> V V) x V (-> (mem x A) (mem (f x) (VImage A f)))))
+  (fn t VTheory A V f (-> V V) x V h (mem x A)
+    (mpr (mem (f x) (VImage A f)) (VInImage A f (f x)) (VImageSpec t A f (f x))
+      (fn p Prop use (Pi a V (-> (mem a A) (VEq (f x) (f a)) p))
+        (use x h (VRefl (f x)))))))
+(thm VImageOut
+  (-> VTheory (Pi A V f (-> V V) z V (-> (mem z (VImage A f)) (VInImage A f z))))
+  (fn t VTheory A V f (-> V V) z V
+    (mp (mem z (VImage A f)) (VInImage A f z) (VImageSpec t A f z))))
+(thm VSepIn
+  (-> VTheory (Pi A V P (-> V Prop) z V (-> (mem z A) (P z) (mem z (VSep A P)))))
+  (fn t VTheory A V P (-> V Prop) z V h (mem z A) k (P z)
+    (mpr (mem z (VSep A P)) (And (mem z A) (P z)) (VSepSpec t A P z)
+      (pair (mem z A) (P z) h k))))
+(thm VSepBound
+  (-> VTheory (Pi A V P (-> V Prop) (VIncl (VSep A P) A)))
+  (fn t VTheory A V P (-> V Prop) z V h (mem z (VSep A P))
+    (left (mem z A) (P z)
+      (mp (mem z (VSep A P)) (And (mem z A) (P z)) (VSepSpec t A P z) h))))
+(thm VSepOut
+  (-> VTheory (Pi A V P (-> V Prop) z V (-> (mem z (VSep A P)) (P z))))
+  (fn t VTheory A V P (-> V Prop) z V h (mem z (VSep A P))
+    (right (mem z A) (P z)
+      (mp (mem z (VSep A P)) (And (mem z A) (P z)) (VSepSpec t A P z) h))))
+
+; Kuratowski pairs, including the diagonal x=y.
+(def VOne (-> V V) (fn x V (VTwo x x)))
+(def VPair (-> V V V) (fn x V y V (VTwo (VOne x) (VTwo x y))))
+(thm VOneIn (-> VTheory (Pi x V (mem x (VOne x))))
+  (fn t VTheory x V (VTwoL t x x)))
+(thm VOneOut (-> VTheory (Pi x V y V (-> (mem y (VOne x)) (VEq y x))))
+  (fn t VTheory x V y V h (mem y (VOne x))
+    (VTwoCases t x x y h (VEq y x) (fn e (VEq y x) e) (fn e (VEq y x) e))))
+(thm VPairAll
+  (-> VTheory (Pi x V y V s V (-> (mem s (VPair x y)) (mem x s))))
+  (fn t VTheory x V y V s V h (mem s (VPair x y))
+    (VTwoCases t (VOne x) (VTwo x y) s h (mem x s)
+      (fn e (VEq s (VOne x)) (VSym s (VOne x) e (mem x) (VOneIn t x)))
+      (fn e (VEq s (VTwo x y)) (VSym s (VTwo x y) e (mem x) (VTwoL t x y))))))
+(thm VPairSome
+  (-> VTheory (Pi x V y V s V z V
+    (-> (mem s (VPair x y)) (mem z s) (Or (VEq z x) (VEq z y)))))
+  (fn t VTheory x V y V s V z V h (mem s (VPair x y)) k (mem z s)
+    (VTwoCases t (VOne x) (VTwo x y) s h (Or (VEq z x) (VEq z y))
+      (fn e (VEq s (VOne x))
+        (inl (VEq z x) (VEq z y) (VOneOut t x z (e (mem z) k))))
+      (fn e (VEq s (VTwo x y))
+        (VTwoCases t x y z (e (mem z) k))))))
+(thm VPairFirst
+  (-> VTheory (Pi x V y V u V v V (-> (VEq (VPair x y) (VPair u v)) (VEq x u))))
+  (fn t VTheory x V y V u V v V e (VEq (VPair x y) (VPair u v))
+    (VOneOut t u x
+      (VPairAll t x y (VOne u)
+        (VSym (VPair x y) (VPair u v) e (mem (VOne u)) (VTwoL t (VOne u) (VTwo u v)))))))
+(thm VPairEither
+  (-> VTheory (Pi x V y V u V v V
+    (-> (VEq (VPair x y) (VPair u v)) (Or (VEq y u) (VEq y v)))))
+  (fn t VTheory x V y V u V v V e (VEq (VPair x y) (VPair u v))
+    (VPairSome t u v (VTwo x y) y
+      (e (mem (VTwo x y)) (VTwoR t (VOne x) (VTwo x y))) (VTwoR t x y))))
+(thm VPairLast
+  (-> VTheory (Pi x V y V u V v V (-> (VEq (VPair x y) (VPair u v)) (VEq y v))))
+  (fn t VTheory x V y V u V v V e (VEq (VPair x y) (VPair u v))
+    (VPairEither t x y u v e (VEq y v)
+      (fn yu (VEq y u)
+        (VPairEither t u v x y (VSym (VPair x y) (VPair u v) e) (VEq y v)
+          (fn vx (VEq v x)
+            (VTrans y u v yu (VSym v u (VTrans v x u vx (VPairFirst t x y u v e)))))
+          (fn vy (VEq v y) (VSym v y vy))))
+      (fn yv (VEq y v) yv))))
+
+; Explicit Grothendieck universe conditions. No requirement that the
+; ambient sort V is itself small or that there is a largest universe.
+(def VTransitive (-> V Prop)
+  (fn U V (Pi A V (-> (mem A U) (VIncl A U)))))
+(def VHasTwo (-> V Prop)
+  (fn U V (Pi x V y V (-> (mem x U) (mem y U) (mem (VTwo x y) U)))))
+(def VHasUnion (-> V Prop)
+  (fn U V (Pi A V (-> (mem A U) (mem (VUnion A) U)))))
+(def VHasPower (-> V Prop)
+  (fn U V (Pi A V (-> (mem A U) (mem (VPower A) U)))))
+(def VOver (-> V (-> V V) V Prop)
+  (fn A V F (-> V V) U V (Pi x V (-> (mem x A) (mem (F x) U)))))
+(def VHasImage (-> V Prop)
+  (fn U V (Pi A V F (-> V V) (-> (mem A U) (VOver A F U) (mem (VImage A F) U)))))
+(def VUniverse (-> V Prop)
+  (fn U V (Pi p Prop (-> (-> (mem VEmpty U) (VTransitive U) (VHasTwo U)
+    (VHasUnion U) (VHasPower U) (VHasImage U) p) p))))
+(thm VUE (Pi U V (-> (VUniverse U) (mem VEmpty U)))
+  (fn U V u (VUniverse U) (u (mem VEmpty U) (fn a (mem VEmpty U) b (VTransitive U)
+    c (VHasTwo U) d (VHasUnion U) e (VHasPower U) f (VHasImage U) a))))
+(thm VUT (Pi U V (-> (VUniverse U) (VTransitive U)))
+  (fn U V u (VUniverse U) (u (VTransitive U) (fn a (mem VEmpty U) b (VTransitive U)
+    c (VHasTwo U) d (VHasUnion U) e (VHasPower U) f (VHasImage U) b))))
+(thm VU2 (Pi U V (-> (VUniverse U) (VHasTwo U)))
+  (fn U V u (VUniverse U) (u (VHasTwo U) (fn a (mem VEmpty U) b (VTransitive U)
+    c (VHasTwo U) d (VHasUnion U) e (VHasPower U) f (VHasImage U) c))))
+(thm VUU (Pi U V (-> (VUniverse U) (VHasUnion U)))
+  (fn U V u (VUniverse U) (u (VHasUnion U) (fn a (mem VEmpty U) b (VTransitive U)
+    c (VHasTwo U) d (VHasUnion U) e (VHasPower U) f (VHasImage U) d))))
+(thm VUP (Pi U V (-> (VUniverse U) (VHasPower U)))
+  (fn U V u (VUniverse U) (u (VHasPower U) (fn a (mem VEmpty U) b (VTransitive U)
+    c (VHasTwo U) d (VHasUnion U) e (VHasPower U) f (VHasImage U) e))))
+(thm VUI (Pi U V (-> (VUniverse U) (VHasImage U)))
+  (fn U V u (VUniverse U) (u (VHasImage U) (fn a (mem VEmpty U) b (VTransitive U)
+    c (VHasTwo U) d (VHasUnion U) e (VHasPower U) f (VHasImage U) f))))
+(thm VUPair (Pi U V (-> (VUniverse U) (Pi x V y V (-> (mem x U) (mem y U) (mem (VPair x y) U)))))
+  (fn U V u (VUniverse U) x V y V hx (mem x U) hy (mem y U)
+    (VU2 U u (VOne x) (VTwo x y) (VU2 U u x x hx hx) (VU2 U u x y hx hy))))
+(thm VUSep
+  (-> VTheory (Pi U V (-> (VUniverse U)
+    (Pi A V P (-> V Prop) (-> (mem A U) (mem (VSep A P) U))))))
+  (fn t VTheory U V u (VUniverse U) A V P (-> V Prop) ha (mem A U)
+    (VUT U u (VPower A) (VUP U u A ha) (VSep A P)
+      (VPowerIn t A (VSep A P) (VSepBound t A P)))))
+
+; A proposition is a subset of the singleton containing the empty set.
+(def VProp V (VPower (VOne VEmpty)))
+(thm VSmallProp (Pi U V (-> (VUniverse U) (mem VProp U)))
+  (fn U V u (VUniverse U)
+    (VUP U u (VOne VEmpty) (VU2 U u VEmpty VEmpty (VUE U u) (VUE U u)))))
+(thm VFalseProp (-> VTheory (mem VEmpty VProp))
+  (fn t VTheory (VPowerIn t (VOne VEmpty) VEmpty
+    (fn x V hx (mem x VEmpty) (VVoid t x hx (mem x (VOne VEmpty)))))))
+(thm VProofEmpty
+  (-> VTheory (Pi P V x V (-> (mem P VProp) (mem x P) (VEq x VEmpty))))
+  (fn t VTheory P V x V hp (mem P VProp) hx (mem x P)
+    (VOneOut t VEmpty x (VPowerOut t (VOne VEmpty) P hp x hx))))
+(thm VIrrel
+  (-> VTheory (Pi P V x V y V (-> (mem P VProp) (mem x P) (mem y P) (VEq x y))))
+  (fn t VTheory P V x V y V hp (mem P VProp) hx (mem x P) hy (mem y P)
+    (VTrans x VEmpty y (VProofEmpty t P x hp hx) (VSym y VEmpty (VProofEmpty t P y hp hy)))))
+; An inhabited proposition contains VEmpty. This gives propositional
+; extensionality from ordinary set extensionality.
+(thm VPropext
+  (-> VTheory (Pi P V Q V (-> (mem P VProp) (mem Q VProp)
+    (Iff (mem VEmpty P) (mem VEmpty Q)) (VEq P Q))))
+  (fn t VTheory P V Q V hp (mem P VProp) hq (mem Q VProp)
+      h (Iff (mem VEmpty P) (mem VEmpty Q))
+    (VExt t P Q
+      (fn x V hx (mem x P)
+        (let e (VProofEmpty t P x hp hx)
+          (VMove VEmpty x Q (VSym x VEmpty e)
+            (mp (mem VEmpty P) (mem VEmpty Q) h (VMove x VEmpty P e hx)))))
+      (fn y V hy (mem y Q)
+        (let e (VProofEmpty t Q y hq hy)
+          (VMove VEmpty y P (VSym y VEmpty e)
+            (mpr (mem VEmpty P) (mem VEmpty Q) h (VMove y VEmpty Q e hy))))))))

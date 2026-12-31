@@ -1,0 +1,164 @@
+// Workload numbers in the shared sequence report.
+pub const EQUALITY: usize = 12;
+pub const FULL_INDEX: usize = 13;
+pub const POSITION: usize = 14;
+pub const PARITY: usize = 15;
+pub const THRESHOLDS: usize = 16;
+pub const BOTH: usize = 17;
+
+fn graph(input: &mut Vec<u64>, x: u8) uses alloc {
+    let record = [1u64,1,0,0,x as u64,0,0];
+    assert vec_try_reserve(&mut input,record.len());
+    for i in 0usize..record.len() { vec_push(&mut input,record[i]); }
+}
+
+fn tree(input: &mut Vec<u64>, depth: usize, a: u8, b: u8) uses alloc {
+    assert depth > 0 && depth <= 262144 && vec_try_reserve(&mut input,4*depth);
+    for i in 0usize..depth {
+        let mut left = u64::MAX;
+        let mut right = u64::MAX;
+        if i != 0 {
+            let child = (input.len()/4-1) as u64;
+            if i%2 == 0 { left = child; } else { right = child; }
+        }
+        vec_push(&mut input,if i == 0 { a as u64 } else { 0u64 });
+        vec_push(&mut input,if i == 0 { b as u64 } else { 0u64 });
+        vec_push(&mut input,left);
+        vec_push(&mut input,right);
+    }
+}
+
+// A countdown that starts below both stopping values stays at zero
+// after exhausting the input. Only the cap can end such a sequence.
+fn countdown(total: usize, cap: usize, labels: &mut Vec<u8>) -> usize uses alloc {
+    let mut n = cap;
+    if total >= 7 && total-7 < n { n = total-7; }
+    else if total >= 3 && total-3 < n { n = total-3; }
+    assert vec_try_reserve(&mut labels,n);
+    for i in 0usize..n {
+        vec_push(&mut labels,if i < total { (total-i) as u8 } else { 0u8 });
+    }
+    n
+}
+
+fn transfer(a: usize, b: usize, cap: usize, labels: &mut Vec<u8>) -> usize uses alloc {
+    if a <= 2 || b >= 9 { return 0; }
+    let mut n = a-2;
+    if n > 9-b { n = 9-b; }
+    if n > cap { n = cap; }
+    assert vec_try_reserve(&mut labels,2*n);
+    for i in 0usize..n {
+        vec_push(&mut labels,(a-i) as u8);
+        vec_push(&mut labels,(b+i) as u8);
+    }
+    n
+}
+
+// Independent formulas generate every expected byte before measurement.
+pub fn append(kind: usize, depth: usize, a: u8, b: u8, cap: usize, input: &mut Vec<u64>,
+              labels: &mut Vec<u8>) -> usize uses alloc {
+    if kind == THRESHOLDS || kind == BOTH {
+        tree(&mut input,depth,a,b);
+        return transfer(a as usize,b as usize,cap,&mut labels);
+    }
+    graph(&mut input,a);
+    if kind == EQUALITY { return countdown(a as usize,cap,&mut labels); }
+    if kind == POSITION {
+        assert a == 255 && vec_try_reserve(&mut labels,255);
+        for i in 0usize..255 { vec_push(&mut labels,(255-i) as u8); }
+        return 255;
+    }
+    assert kind == FULL_INDEX && vec_try_reserve(&mut labels,cap);
+    for i in 0usize..cap { vec_push(&mut labels,a); }
+    cap
+}
+
+pub fn training(kind: usize, inputs: &mut Vec<u64>, labels: &mut Vec<u8>,
+                roots: &mut [usize], lengths: &mut [usize], limits: &mut [usize]) -> usize uses alloc {
+    if kind == EQUALITY {
+        let x = [0u8,1,2,3,4,5,6,7,8,9,10,11,12,12,12,12,0,255,254];
+        let extra = [0usize,1,2,257,257,255];
+        for i in 0usize..19 {
+            limits[i] = if i < 13 { 16usize } else { extra[i-13] };
+            lengths[i] = append(kind,1,x[i],0,limits[i],&mut inputs,&mut labels);
+        }
+        return 19;
+    }
+    if kind == FULL_INDEX {
+        let x = [0u8,7,18];
+        let counts = [0usize,257,1025];
+        for i in 0usize..3 {
+            lengths[i] = append(kind,1,x[i],0,counts[i],&mut inputs,&mut labels);
+        }
+        return 3;
+    }
+    let a = [0u8,1,2,3,4,6,7,9,10,16,30,3,2,2,4,20,255,255,14,14,14,15,9,255,20,51];
+    let b = [0u8,0,0,0,0,1,4,4,0,0,6,8,8,9,9,10,8,9,2,2,2,4,3,7,255,6];
+    let extra = [0usize,1,2,12,8,257,255,1025];
+    for i in 0usize..26 {
+        roots[i] = i;
+        limits[i] = if i < 18 { 16usize } else { extra[i-18] };
+        lengths[i] = append(kind,1,a[i],b[i],limits[i],&mut inputs,&mut labels);
+    }
+    26
+}
+
+fn odd_ones(value: usize) -> bool {
+    let mut odd = false;
+    let mut x = value;
+    while x > 0 {
+        if x%2 == 1 { odd = !odd; }
+        x = x/2;
+    }
+    odd
+}
+
+// Records are one row byte, an optional context byte, the low index
+// byte, then the stop flag. The mask is an untimed control for parity.
+pub fn table(kind: usize, mask: bool, data: &mut Vec<u8>) uses alloc {
+    if kind == POSITION {
+        assert vec_try_reserve(&mut data,4096);
+        for i in 0usize..512 {
+            for row in 0usize..2 {
+                vec_push(&mut data,row as u8);
+                vec_push(&mut data,0u8);
+                vec_push(&mut data,(i%256) as u8);
+                vec_push(&mut data,if row == 0 && (i&128) != 0 { 1u8 } else { 0u8 });
+            }
+        }
+    } else {
+        assert kind == PARITY && vec_try_reserve(&mut data,768);
+        for i in 0usize..256 {
+            let stop = if mask { (i&32) != 0 } else { odd_ones(i) };
+            vec_push(&mut data,0u8);
+            vec_push(&mut data,i as u8);
+            vec_push(&mut data,if stop { 1u8 } else { 0u8 });
+        }
+    }
+}
+
+#[test]
+fn capped_and_natural_endings() uses alloc {
+    let mut labels: Vec<u8> = vec_new();
+    assert countdown(2,4,&mut labels) == 4;
+    assert countdown(7,1024,&mut labels) == 0;
+    assert countdown(6,8192,&mut labels) == 3;
+    assert countdown(10,usize::MAX,&mut labels) == 3;
+    assert transfer(3,0,12,&mut labels) == 1;
+    assert transfer(14,2,0,&mut labels) == 0;
+    assert transfer(255,7,257,&mut labels) == 2;
+    assert transfer(255,9,1,&mut labels) == 0;
+    let expected = [2u8,1,0,0,6,5,4,10,9,8,3,0,255,7,254,8];
+    assert labels.len() == expected.len();
+    for i in 0usize..labels.len() { assert labels[i] == expected[i]; }
+}
+
+#[test]
+fn wrapped_positions_and_parity() uses alloc {
+    let mut data: Vec<u8> = vec_new();
+    table(POSITION,false,&mut data);
+    assert data.len() == 4096;
+    for i in 0usize..2048 { assert data[i] == data[i+2048]; }
+    assert data[8*127+3] == 0 && data[8*128+3] == 1 && data[8*128+7] == 0;
+    assert !odd_ones(0) && odd_ones(128) && odd_ones(7) && !odd_ones(255);
+}

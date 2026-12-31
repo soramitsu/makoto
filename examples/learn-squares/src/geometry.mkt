@@ -1,0 +1,278 @@
+// Millionths of a unit. Enlarge both kinds of square before checking:
+// a unit square at pi/4 fits inside |x|+|y| <= 707109 micro-units,
+// with more than 2 micro-units to spare for rounding the angle.
+pub const H: u64 = 500001;
+pub const W: u64 = 1000002;
+pub const D: u64 = 707109;
+pub const SCALE: u64 = 1000000;
+
+#[derive(Copy)]
+pub struct Strip {
+    pub a: u64,
+    pub b: u64,
+    pub c: u64,
+    pub d: u64,
+    pub top: u64,
+    pub first: u64,
+    pub lines: u64,
+    pub side: u64,
+}
+
+fn side_min(u: u64, v: u64) -> u64 { if u < v { u } else { v } }
+
+// Two triangles of axis-aligned squares bracket a strip of diamonds.
+// Each line of centers x+y=u advances by D in x and -D in y.
+fn rows(p: Strip) -> u64 {
+    if p.a == 0 || p.b == 0 || (p.a-1)*W > p.side || (p.b-1)*W > p.side || p.first < p.a*W+D || p.lines == 0 { return 0; }
+    if p.first + (2*p.lines-1)*D + p.b*W > 2*p.side { return 0; }
+    let mut total = (p.a*(p.a-1)+p.b*(p.b-1))/2;
+    for i in 0u64..p.lines {
+        let u = p.first+2*D*i;
+        let length = side_min(u,2*p.side-u);
+        if length >= 2*D { total += length/D-1; }
+    }
+    total
+}
+
+// In coordinates u=x+y, v=x-y two diamonds are disjoint if either
+// coordinate differs by at least 2D. Pack the alternative direction.
+// Distinct columns have independent choices of starting u.
+fn columns(p: Strip, offset: u64, out: &mut [u64], start: usize) -> usize {
+    let mut at = start;
+    for sign in 0usize..2 {
+        let mut v = if sign == 0 { offset } else { 2*D-offset };
+        while v+2*D <= p.side {
+            let mut u = p.a*W+D;
+            let mut tail = p.b*W+D;
+            if v+2*D > u { u = v+2*D; }
+            if v+2*D > tail { tail = v+2*D; }
+            // Both x and y must be integer millionths.
+            u += (u-v)%2;
+            if u+tail <= 2*p.side {
+                let count = 1+(2*p.side-tail-u)/(2*D);
+                if out.len() == 0 { at += count as usize; }
+                else {
+                    for i in 0u64..count {
+                        if 3*at == out.len() { return at; }
+                        let x = (u+v)/2+i*D;
+                        let y = (u-v)/2+i*D;
+                        if sign == 0 { place(x,y,D,&mut out,at); }
+                        else { place(y,x,D,&mut out,at); }
+                        at += 1;
+                    }
+                }
+            }
+            v += 2*D;
+        }
+    }
+    at
+}
+
+// Four corners. The lower right and upper left triangles impose
+// -height + d*W + D <= x-y <= side - c*W - D on diamond centers.
+// At a fixed u=x+y, use x-y=2x-u and round inwards exactly.
+fn center(p: Strip, out: &mut [u64], start: usize) -> usize {
+    let mut at = start;
+    let height = p.side-p.top*W;
+    for i in 0u64..p.lines {
+        let u = p.first+2*D*i;
+        let mut lo = if u <= height { D } else { u-height+D };
+        let mut hi = side_min(p.side,u)-D;
+        if p.d > 1 && u+p.d*W+D > height {
+            let left = (u+p.d*W+D-height+1)/2;
+            if lo < left { lo = left; }
+        }
+        if u+p.side < p.c*W+D { continue; }
+        hi = side_min(hi,(u+p.side-p.c*W-D)/2);
+        if hi < lo { continue; }
+        let count = 1+(hi-lo)/D;
+        if out.len() == 0 { at += count as usize; }
+        else {
+            for j in 0u64..count {
+                if 3*at == out.len() { return at; }
+                let x = lo+j*D;
+                place(x,u-x,D,&mut out,at);
+                at += 1;
+            }
+        }
+    }
+    at
+}
+
+pub fn capacity(p: Strip) -> u64 {
+    if p.a == 0 || p.b == 0 { return 0; }
+    let first = ((p.a*(p.a-1)+p.b*(p.b-1))/2) as usize;
+    let mut scratch = [0u64;1];
+    if p.c > 0 {
+        if p.d == 0 || p.lines == 0 || p.first < p.a*W+D || p.top*W >= p.side { return 0; }
+        let height = p.side-p.top*W;
+        if (p.a+p.c-2)*W > p.side || (p.b+p.d-2)*W > p.side ||
+            (p.a+p.d-2)*W > height || (p.b+p.c-2)*W > height ||
+            (p.c+p.d)*W > p.side+height ||
+            p.first+(2*p.lines-1)*D+p.b*W > p.side+height { return 0; }
+        let extra = ((p.c*(p.c-1)+p.d*(p.d-1))/2+p.top*(p.side/W)) as usize;
+        return center(p,&mut scratch[0..0],first+extra) as u64;
+    }
+    let mut total = rows(p);
+    if total == 0 || p.d != 0 || p.top != 0 { return 0; }
+    for j in 0u64..2 {
+        let alt = columns(p,j*D,&mut scratch[0..0],first) as u64;
+        if alt > total { total = alt; }
+    }
+    total
+}
+
+fn place(x: u64, y: u64, r: u64, out: &mut [u64], at: usize) {
+    out[3*at] = x;
+    out[3*at+1] = y;
+    out[3*at+2] = r;
+}
+
+pub fn construct(p: Strip, out: &mut [u64]) {
+    assert out.len() % 3 == 0 && out.len()/3 <= capacity(p) as usize;
+    let mut at = 0usize;
+    let height = p.side-p.top*W;
+    for row in 0u64..p.top {
+        for i in 0u64..p.side/W {
+            if 3*at == out.len() { return; }
+            place(i*W+H,height+row*W+H,H,&mut out,at);
+            at += 1;
+        }
+    }
+    for t in 0usize..4 {
+        let span = if t == 0 { p.a } else if t == 1 { p.b } else if t == 2 { p.c } else { p.d };
+        for i in 0u64..span {
+            for j in 0u64..span-i-1 {
+                if 3*at == out.len() { return; }
+                let x = i*W+H;
+                let y = j*W+H;
+                let xx = if t == 1 || t == 2 { p.side-x } else { x };
+                let yy = if t == 1 || t == 3 { height-y } else { y };
+                place(xx,yy,H,&mut out,at);
+                at += 1;
+            }
+        }
+    }
+    if p.c > 0 {
+        let end = center(p,&mut out,at);
+        assert 3*end == out.len();
+        return;
+    }
+    if out.len()/3 > rows(p) as usize {
+        for j in 0u64..2 {
+            let end = columns(p,j*D,&mut out,at);
+            if 3*end == out.len() { return; }
+        }
+        assert false;
+    }
+    for i in 0u64..p.lines {
+        let u = p.first+2*D*i;
+        let mut x = if u <= p.side { D } else { u-p.side+D };
+        while x+D <= p.side && x+D <= u {
+            if 3*at == out.len() { return; }
+            place(x,u-x,D,&mut out,at);
+            at += 1;
+            x += D;
+        }
+    }
+    assert 3*at == out.len();
+}
+
+// An earlier packing for m*m+r fits inside a packing for k*k+r.
+// Each new row and column needs 2m+1 cells and one unit of slack.
+pub fn grow(p: Strip, m: usize, k: usize, out: &mut [u64]) -> u64 {
+    assert m >= 2 && m <= k && k <= 31;
+    let mut at = out.len()/3-(k*k-m*m);
+    let mut side = p.side;
+    if p.lines == 0 {
+        // The four corners leave a central diamond for n=5.
+        assert m == 2 && at == 5 && side == 2*W+D+1;
+        place(H,H,H,&mut out,0);
+        place(side-H,H,H,&mut out,1);
+        place(H,side-H,H,&mut out,2);
+        place(side-H,side-H,H,&mut out,3);
+        place(side/2,side/2,D,&mut out,4);
+    } else {
+        construct(p,&mut out[0..3*at]);
+    }
+    for j in m..k {
+        assert side >= (j as u64)*W;
+        for i in 0usize..j {
+            place(side+H,(i as u64)*W+H,H,&mut out,at);
+            place((i as u64)*W+H,side+H,H,&mut out,at+1);
+            at += 2;
+        }
+        place(side+H,side+H,H,&mut out,at);
+        at += 1;
+        side += W;
+    }
+    assert at*3 == out.len();
+    side
+}
+
+fn gap(a: u64, b: u64) -> u64 { if a >= b { a-b } else { b-a } }
+
+// Independent separating-axis test on the actual output triples.
+// No knowledge of line positions, symmetry, order or the generating recipe.
+pub fn valid(cells: &[u64], n: usize, side: u64) -> bool {
+    if n == 0 || n > 1000 || cells.len() != 3*n || side > 32*SCALE { return false; }
+    for i in 0usize..n {
+        let code = cells[3*i+2];
+        if code != H && code != D { return angle::check(&cells,side); }
+    }
+    for i in 0usize..n {
+        let x = cells[3*i];
+        let y = cells[3*i+1];
+        let r = cells[3*i+2];
+        if r != H && r != D { return false; }
+        if x < r || y < r || x > side || y > side || x+r > side || y+r > side { return false; }
+        for j in 0usize..i {
+            let s = cells[3*j+2];
+            let dx = gap(x,cells[3*j]);
+            if dx >= r+s { continue; }
+            let dy = gap(y,cells[3*j+1]);
+            if dy >= r+s { continue; }
+            if r == H && s == H { return false; }
+            let bound = if r == D && s == D { 2*D } else { 2*H+D };
+            if dx+dy < bound { return false; }
+        }
+    }
+    true
+}
+
+#[test]
+fn packing_controls() {
+    assert H == angle::UPRIGHT && D == angle::DIAMOND;
+    assert 2*D*D > SCALE*SCALE;
+    let mut good = [H,H,H,H+W,H,H];
+    assert valid(&good,2,2*W);
+    assert !valid(&good,1,2*W) && !valid(&good,2,2*W-1);
+    good[3] -= 1;
+    assert !valid(&good,2,2*W);
+    let mut rotated = [D,D,D,2*D,2*D,D];
+    assert valid(&rotated,2,3*D);
+    rotated[3] -= 1;
+    assert !valid(&rotated,2,3*D);
+    let mut mixed = [H,H,H,W+D/2,W+D-D/2,D];
+    assert valid(&mixed,2,3*W);
+    mixed[3] -= 1;
+    assert !valid(&mixed,2,3*W);
+    let bad = [H,H,1u64];
+    assert !valid(&bad,1,2*W);
+}
+
+pub fn empty() -> Strip {
+    Strip { a: 1, b: 1, c: 0, d: 0, top: 0, first: 0, lines: 0, side: 0 }
+}
+
+// A candidate fixes both corner triangles and the strip width. Measure
+// the tightest container first, then where one row can gain another cell.
+pub fn plan(k: u64, a: u64, b: u64, t: u64, variant: usize) -> Strip {
+    let mut first = a*W+D;
+    if variant%2 == 1 { first = ((first+D-1)/D)*D; }
+    let mut twice = first+(2*t-1)*D+b*W;
+    if variant >= 2 { twice = first+((twice-first)/D+(variant/2) as u64)*D; }
+    let side = (twice+1)/2;
+    if side >= (k+1)*SCALE || side <= k*SCALE { return empty(); }
+    Strip { a: a, b: b, c: 0, d: 0, top: 0, first: first, lines: t, side: side }
+}

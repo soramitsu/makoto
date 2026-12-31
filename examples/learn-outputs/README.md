@@ -61,7 +61,7 @@ reference outputs. The launcher requires a POSIX shell, Clang and `jq`.
 ```sh
 "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/outputs.json"
-cargo run --locked --release -p makoto-learn --example structured_outputs
+sh selfhost/learn/hidden-check.sh target/selfhost/makoto-seed
 ```
 
 The [driver](benchmark.sh) fits all three models, runs native tests,
@@ -72,3 +72,7 @@ records 16 timing pairs per workload. Compare `small-graph-gather` or
 `direct-output-scatter` with the standard candidate under `attempts`
 to separate the effect of the optimization from the comparison with
 the original teacher.
+
+The [self-hosted benchmark](../../selfhost/learn/structured_outputs.mkt)
+fits three readouts on 32 rings and checks the root and every vertex of
+a held-out ring with 4,096 vertices.

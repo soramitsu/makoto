@@ -1,0 +1,576 @@
+; jointread.mkt generates MjMode, MjGate, MjEmit, MjSeal, MjRemember,
+; MjCount and MjFinish from declaration and append. A proposition
+; denotes the true outcome of a flag, or positivity of the counter.
+; The section selector at index k is applied to all three flags.
+(type MjSlot (-> Prop Prop Prop Prop))
+(def MjLibrary MjSlot (fn a Prop b Prop c Prop a))
+(def MjProof MjSlot (fn a Prop b Prop c Prop b))
+(def MjRequest MjSlot (fn a Prop b Prop c Prop c))
+(thm MjFirst (Not (MjMode MjLibrary)) (fn x False x))
+(thm MjSecond (Not (MjMode MjProof)) (fn x False x))
+(thm MjThird (MjMode MjRequest) (fn x False x))
+(thm MjBefore
+  (Pi k MjSlot d Prop sealed Prop check Prop seen Prop theorem Prop
+    (-> (Not (MjMode k)) (MjGate d sealed check (MjMode k) seen theorem)
+      (And (Not check) (And (Not seen) (Or sealed d)))))
+  (fn k MjSlot d Prop sealed Prop check Prop seen Prop theorem Prop
+      early (Not (MjMode k)) gate (MjGate d sealed check (MjMode k) seen theorem)
+    (let P (And (Not check) (And (Not seen) (Or sealed d)))
+      (gate P (fn route (Iff check (MjMode k))
+          rest (And (Or check (Or sealed d)) (And (Iff seen check) (-> check theorem)))
+        (let ordinary (fn c check (early (mp check (MjMode k) route c)))
+          (rest P (fn tag (Or check (Or sealed d)) info (And (Iff seen check) (-> check theorem))
+            (pair (Not check) (And (Not seen) (Or sealed d)) ordinary
+              (pair (Not seen) (Or sealed d)
+                (fn present seen (ordinary (mp seen check (left (Iff seen check) (-> check theorem) info) present)))
+                (tag (Or sealed d) (fn c check (ordinary c (Or sealed d))) (fn body (Or sealed d) body))))))))))))
+(thm MjRequired
+  (Pi d Prop sealed Prop check Prop seen Prop theorem Prop
+    (-> (MjGate d sealed check (MjMode MjRequest) seen theorem)
+      (And check (And seen theorem))))
+  (fn d Prop sealed Prop check Prop seen Prop theorem Prop
+      gate (MjGate d sealed check (MjMode MjRequest) seen theorem)
+    (let P (And check (And seen theorem))
+      (gate P (fn route (Iff check (MjMode MjRequest))
+          rest (And (Or check (Or sealed d)) (And (Iff seen check) (-> check theorem)))
+        (let c (mpr check (MjMode MjRequest) route MjThird)
+          (right (Or check (Or sealed d)) (And (Iff seen check) (-> check theorem)) rest P
+            (fn old (Iff seen check) proof (-> check theorem)
+              (pair check (And seen theorem) c
+                (pair seen theorem (mpr seen check old c) (proof c)))))))))))
+(thm MjNotRegistered
+  (Pi sealed Prop check Prop (-> check (And (MjSeal sealed check) (Not (MjRemember check)))))
+  (fn sealed Prop check Prop c check
+    (pair (MjSeal sealed check) (Not (MjRemember check))
+      (inr sealed check c) (fn add (MjRemember check) (add c)))))
+; A graph-to-term map gives the interpretation of raw graph addresses
+; for one declaration. The successful replay equations relate the two
+; emitted fields to the handles at the actual entry to check. Their order
+; is independently fixed here by graph::define's signature (ty,body).
+(type MjMap (-> MsWord KT))
+; The imported declarations and appended source rows are replayed
+; through terms.mkt. Use only its actual-first equality guard here.
+(thm MjArchive
+  (Pi T KsTable read MsDecode x MsWord a MsWord w MsState t MsState
+    (-> (MmCheck MsArchive (KsLookup T) KNil read x a w t) (MmRun (KsLookup T) KNil read x a w t)))
+  (fn T KsTable read MsDecode x MsWord a MsWord w MsState t MsState
+    (inr (MmCheck MsSmall (KsLookup T) KNil read x a w t) (MmCheck MsArchive (KsLookup T) KNil read x a w t))))
+(type MjPost (-> KT KT KsTable Prop))
+(def MjExecute (-> KsTable Prop KT KT KsTable Prop)
+  (fn T KsTable sealed Prop ty KT body KT U KsTable
+    (Pi R MjPost (-> (Pi read MsDecode x MsWord a MsWord w MsState t MsState
+          (-> (Not sealed) (MmCheck MsArchive (KsLookup T) KNil read x a w t)
+              (R (read w a) (read w x) (KsInsert T (read w x) (read w a)))))
+        (Pi read MsDecode x MsWord a MsWord s MsState w MsState t MsState b KT i UvCut
+          (-> sealed (MmSort i (KsLookup T) read a s w b) (UvSame i UvZero)
+              (MmCheck MsArchive (KsLookup T) KNil read x a w t)
+              (R (read w a) (read w x) (KsInsert T (KsLiteral VEmpty) (read w a)))))
+        (R ty body U)))))
+(def MjRecord (-> KsTable Prop MjMap MsWord MsWord KsTable Prop)
+  (fn T KsTable sealed Prop map MjMap ty MsWord value MsWord U KsTable
+    (Pi p Prop (-> (Pi annotation MsWord body MsWord
+      (-> (MjEmit ty value annotation body)
+          (MjExecute T sealed (map annotation) (map body) U) p)) p))))
+(thm MjExact
+  (Pi T KsTable sealed Prop map MjMap ty MsWord value MsWord U KsTable
+    (-> (MjRecord T sealed map ty value U) (MjExecute T sealed (map ty) (map value) U)))
+  (fn T KsTable sealed Prop map MjMap ty MsWord value MsWord U KsTable
+      row (MjRecord T sealed map ty value U)
+    (let P (MjExecute T sealed (map ty) (map value) U)
+      (row P (fn a MsWord x MsWord emit (MjEmit ty value a x) run (MjExecute T sealed (map a) (map x) U)
+        (emit P (fn eqA (McWordEq ty a) eqX (McWordEq value x)
+          (McBack value x eqX (fn u MsWord (MjExecute T sealed (map ty) (map u) U))
+            (McBack ty a eqA (fn v MsWord (MjExecute T sealed (map v) (map x) U)) run)))))))))
+
+(def MjProofOf (-> KsTable KT Prop)
+  (fn T KsTable ty KT (KsLookup T (KsLiteral VEmpty) ty)))
+(def MjFacts (-> KsTable KsTable Prop KT KsTable Prop)
+  (fn base KsTable T KsTable sealed Prop ty KT U KsTable (Pi p Prop
+    (-> (-> (MmSequence base U) (MmExtends (KsLookup T) (KsLookup U))
+        (-> sealed (MjProofOf U ty)) p) p))))
+(thm MjNext
+  (Pi base KsTable T KsTable sealed Prop ty KT body KT U KsTable
+    (-> (MmSequence base T) (MjExecute T sealed ty body U) (MjFacts base T sealed ty U)))
+  (fn base KsTable T KsTable sealed Prop ty KT body KT U KsTable
+      prefix (MmSequence base T) run (MjExecute T sealed ty body U)
+    (run (fn a KT x KT Vt KsTable (MjFacts base T sealed a Vt))
+      (fn read MsDecode x MsWord a MsWord w MsState t MsState plain (Not sealed)
+          checked (MmCheck MsArchive (KsLookup T) KNil read x a w t)
+        (let Vt (KsInsert T (read w x) (read w a))
+          (fn p Prop k (-> (MmSequence base Vt) (MmExtends (KsLookup T) (KsLookup Vt))
+                (-> sealed (MjProofOf Vt (read w a))) p)
+            (k (fn P MrPred init (P base) def (MmDef P) thm (MmSealLevel P)
+                  (def T read x a w t (prefix P init def thm) (MjArchive T read x a w t checked)))
+               (KsPrevious T (read w x) (read w a))
+               (fn yes sealed (plain yes (MjProofOf Vt (read w a))))))))
+      (fn read MsDecode x MsWord a MsWord s MsState w MsState t MsState b KT i UvCut
+          yes sealed sort (MmSort i (KsLookup T) read a s w b) bottom (UvSame i UvZero)
+          checked (MmCheck MsArchive (KsLookup T) KNil read x a w t)
+        (let Vt (KsInsert T (KsLiteral VEmpty) (read w a))
+          (fn p Prop k (-> (MmSequence base Vt) (MmExtends (KsLookup T) (KsLookup Vt))
+                (-> sealed (MjProofOf Vt (read w a))) p)
+            (k (fn P MrPred init (P base) def (MmDef P) thm (MmSealLevel P)
+                  (thm T read x a s w t b i (prefix P init def thm) sort bottom (MjArchive T read x a w t checked)))
+               (KsPrevious T (KsLiteral VEmpty) (read w a))
+               (fn valid sealed (KsLatest T (KsLiteral VEmpty) (read w a))))))))))
+; Each source entry records spelling, graph name id, whether the word
+; was thm, whether the stored graph tag is 5, and the declared type.
+; Name equality here is equality of spellings. The source stack starts
+; empty, independently of the previously imported archive symbols.
+(type MjNames (-> MsWord MsWord Prop Prop KT Prop))
+(def MjEmpty MjNames (fn n MsWord j MsWord source Prop stored Prop ty KT False))
+(def MjPush (-> MjNames MsWord MsWord Prop Prop KT MjNames)
+  (fn E MjNames name MsWord id MsWord thm Prop tag Prop a KT
+      n MsWord j MsWord source Prop stored Prop ty KT
+    (Pi P MjNames (-> (Pi m MsWord i MsWord d Prop b Prop t KT
+      (-> (E m i d b t) (P m i d b t))) (P name id thm tag a) (P n j source stored ty)))))
+(def MjSeen (-> MjNames MsWord Prop)
+  (fn E MjNames n MsWord (Pi p Prop (-> (Pi j MsWord src Prop tag Prop ty KT
+    (-> (E n j src tag ty) p)) p))))
+(def MjAuthentic (-> MjNames Prop)
+  (fn E MjNames (Pi n MsWord j MsWord src Prop tag Prop ty KT
+    (-> (E n j src tag ty) tag src))))
+(thm MjExtend
+  (Pi E MjNames name MsWord id MsWord sealed Prop check Prop ty KT
+    (-> (MjAuthentic E) (Not check) (MjAuthentic (MjPush E name id sealed (MjSeal sealed check) ty))))
+  (fn E MjNames name MsWord id MsWord sealed Prop check Prop ty KT
+      old (MjAuthentic E) no (Not check)
+      n MsWord j MsWord src Prop tag Prop t KT row (MjPush E name id sealed (MjSeal sealed check) ty n j src tag t)
+    (row (fn m MsWord i MsWord d Prop b Prop a KT (-> b d)) old
+      (fn flag (MjSeal sealed check)
+        (flag sealed (fn h sealed h) (fn c check (no c sealed)))))))
+(thm MjNew
+  (Pi E MjNames name MsWord id MsWord src Prop tag Prop ty KT
+    (MjPush E name id src tag ty name id src tag ty))
+  (fn E MjNames name MsWord id MsWord src Prop tag Prop ty KT
+      P MjNames keep (Pi m MsWord i MsWord d Prop b Prop t KT (-> (E m i d b t) (P m i d b t)))
+      here (P name id src tag ty) here))
+(thm MjPresent
+  (Pi E MjNames name MsWord id MsWord src Prop tag Prop ty KT
+    (-> (E name id src tag ty) (MjSeen E name)))
+  (fn E MjNames name MsWord id MsWord src Prop tag Prop ty KT row (E name id src tag ty)
+      p Prop k (Pi j MsWord d Prop b Prop a KT (-> (E name j d b a) p))
+    (k id src tag ty row)))
+
+; The name search begins at used and decrements before each probe.
+; Empty returns the sentinel (found is false). The newest equal row
+; stops the search, even in a stack containing shadowed local names.
+(type MjSearch (-> MjNames MsWord MsWord Prop Prop KT Prop Prop))
+(def MjMiss (-> MjSearch Prop)
+  (fn R MjSearch (Pi n MsWord j MsWord a Prop b Prop t KT
+    (R MjEmpty n j a b t False))))
+(def MjTop (-> MjSearch Prop)
+  (fn R MjSearch (Pi E MjNames n MsWord j MsWord a Prop b Prop t KT
+    (R (MjPush E n j a b t) n j a b t (-> False False)))))
+(def MjSkip (-> MjSearch Prop)
+  (fn R MjSearch (Pi E MjNames name MsWord id MsWord source Prop stored Prop ty KT
+      n MsWord j MsWord a Prop b Prop t KT found Prop
+    (-> (Not (McWordEq name n)) (R E n j a b t found)
+        (R (MjPush E name id source stored ty) n j a b t found)))))
+(def MjProbe MjSearch
+  (fn E MjNames n MsWord j MsWord a Prop b Prop t KT found Prop
+    (Pi R MjSearch (-> (MjMiss R) (MjTop R) (MjSkip R) (R E n j a b t found)))))
+(def MjLocated MjSearch
+  (fn E MjNames n MsWord j MsWord a Prop b Prop t KT found Prop
+    (And (Iff found (MjSeen E n)) (-> found (E n j a b t)))))
+(thm MjAbsent
+  (MjMiss MjLocated)
+  (fn n MsWord j MsWord a Prop b Prop t KT
+    (pair (Iff False (MjSeen MjEmpty n)) (-> False (MjEmpty n j a b t))
+      (pair (-> False (MjSeen MjEmpty n)) (Not (MjSeen MjEmpty n))
+        (fn f False (f (MjSeen MjEmpty n)))
+        (fn seen (MjSeen MjEmpty n)
+          (seen False (fn i MsWord s Prop k Prop u KT empty False empty))))
+      (fn f False f))))
+(thm MjNearest
+  (MjTop MjLocated)
+  (fn E MjNames n MsWord j MsWord a Prop b Prop t KT
+    (let F (MjPush E n j a b t) (let yes (-> False False)
+      (pair (Iff yes (MjSeen F n)) (-> yes (F n j a b t))
+        (pair (-> yes (MjSeen F n)) (-> (MjSeen F n) yes)
+          (fn ok yes (MjPresent F n j a b t (MjNew E n j a b t)))
+          (fn hit (MjSeen F n) f False f))
+        (fn ok yes (MjNew E n j a b t)))))))
+(thm MjEarlier
+  (MjSkip MjLocated)
+  (fn E MjNames name MsWord id MsWord source Prop stored Prop ty KT
+      n MsWord j MsWord a Prop b Prop t KT found Prop
+      different (Not (McWordEq name n)) previous (MjLocated E n j a b t found)
+    (let F (MjPush E name id source stored ty)
+      (previous (MjLocated F n j a b t found)
+        (fn known (Iff found (MjSeen E n)) result (-> found (E n j a b t))
+          (let kept (fn yes found P MjNames
+              old (Pi m MsWord i MsWord s Prop k Prop u KT (-> (E m i s k u) (P m i s k u)))
+              latest (P name id source stored ty)
+            (old n j a b t (result yes)))
+            (pair (Iff found (MjSeen F n)) (-> found (F n j a b t))
+              (pair (-> found (MjSeen F n)) (-> (MjSeen F n) found)
+                (fn yes found (MjPresent F n j a b t (kept yes)))
+                (fn seen (MjSeen F n)
+                  (mpr found (MjSeen E n) known
+                    (seen (MjSeen E n) (fn i MsWord s Prop k Prop u KT row (F n i s k u)
+                      (row (fn m MsWord h MsWord d Prop f Prop v KT (-> (McWordEq m n) (MjSeen E n)))
+                        (fn m MsWord h MsWord d Prop f Prop v KT hit (E m h d f v) eq (McWordEq m n)
+                          (eq (MjSeen E) (MjPresent E m h d f v hit)))
+                        (fn eq (McWordEq name n) (different eq (MjSeen E n)))
+                        (fn P (-> MsWord Prop) x (P n) x)))))))
+              kept)))))))
+(thm MjLookup
+  (Pi E MjNames n MsWord j MsWord a Prop b Prop t KT found Prop
+    (-> (MjProbe E n j a b t found) (MjLocated E n j a b t found)))
+  (fn E MjNames n MsWord j MsWord a Prop b Prop t KT found Prop run (MjProbe E n j a b t found)
+    (run MjLocated MjAbsent MjNearest MjEarlier)))
+
+(thm MjUnused
+  (Pi E MjNames n MsWord j MsWord a Prop b Prop t KT found Prop
+    (-> (MjProbe E n j a b t found) (Not found) (Not (MjSeen E n))))
+  (fn E MjNames n MsWord j MsWord a Prop b Prop t KT found Prop run (MjProbe E n j a b t found)
+      empty (Not found) seen (MjSeen E n)
+    (empty (mpr found (MjSeen E n)
+      (left (Iff found (MjSeen E n)) (-> found (E n j a b t))
+        (MjLookup E n j a b t found run)) seen))))
+(thm MjUsed
+  (Pi E MjNames n MsWord j MsWord a Prop b Prop t KT found Prop
+    (-> (MjProbe E n j a b t found) found (E n j a b t)))
+  (fn E MjNames n MsWord j MsWord a Prop b Prop t KT found Prop run (MjProbe E n j a b t found)
+    (right (Iff found (MjSeen E n)) (-> found (E n j a b t))
+      (MjLookup E n j a b t found run))))
+
+
+
+; Fresh spellings imply uniqueness of the graph id even if identifiers
+; have collided in an allocation bucket.
+(def MjUnique (-> MjNames Prop)
+  (fn E MjNames (Pi n MsWord i MsWord a Prop b Prop t KT
+      m MsWord j MsWord c Prop d Prop u KT
+    (-> (E n i a b t) (E m j c d u) (McWordEq n m) (McWordEq i j)))))
+(thm MjDistinct
+  (Pi E MjNames name MsWord id MsWord src Prop tag Prop ty KT
+    (-> (MjUnique E) (Not (MjSeen E name)) (MjUnique (MjPush E name id src tag ty))))
+  (fn E MjNames name MsWord id MsWord src Prop tag Prop ty KT unique (MjUnique E) fresh (Not (MjSeen E name))
+      n MsWord i MsWord a Prop b Prop t KT m MsWord j MsWord c Prop d Prop u KT
+      left (MjPush E name id src tag ty n i a b t) right (MjPush E name id src tag ty m j c d u)
+    (let row (fn v MsWord k MsWord x Prop y Prop z KT v2 MsWord k2 MsWord x2 Prop y2 Prop z2 KT
+      (-> (McWordEq v v2) (McWordEq k k2)))
+    (let clash (fn v MsWord k MsWord x Prop y Prop z KT old (E v k x y z) eq (McWordEq v name)
+      (fresh (eq (MjSeen E) (MjPresent E v k x y z old))))
+      (left (fn v MsWord k MsWord x Prop y Prop z KT (row v k x y z m j c d u))
+        (fn v MsWord k MsWord x Prop y Prop z KT old (E v k x y z)
+          (right (row v k x y z)
+            (fn v2 MsWord k2 MsWord x2 Prop y2 Prop z2 KT prev (E v2 k2 x2 y2 z2)
+              (unique v k x y z v2 k2 x2 y2 z2 old prev))
+            (fn eq (McWordEq v name) (clash v k x y z old eq (McWordEq k id)))))
+        (right (row name id src tag ty)
+          (fn v MsWord k MsWord x Prop y Prop z KT old (E v k x y z) eq (McWordEq name v)
+            (clash v k x y z old (McBack name v eq) (McWordEq id k)))
+          (fn eq (McWordEq name name) p (-> MsWord Prop) h (p id) h)))))))
+; Induct separately over the two source segments. Keep the source
+; name table apart from the semantic table, which includes the archive.
+(type MjState (-> MjNames KsTable Prop Prop))
+(def MjAppend (-> MjSlot MjState Prop)
+  (fn k MjSlot P MjState (Pi E MjNames T KsTable count Prop name MsWord id MsWord
+      d Prop sealed Prop check Prop oldTag Prop oldId MsWord oldSrc Prop oldTy KT found Prop
+      map MjMap ty MsWord value MsWord U KsTable
+    (-> (P E T count) (MjProbe E name oldId oldSrc oldTag oldTy found)
+        (MjGate d sealed check (MjMode k) found oldTag)
+        (MjRecord T (MjSeal sealed check) map ty value U)
+        (P (MjPush E name id sealed (MjSeal sealed check) (map ty)) U (MjCount count check))))))
+(def MjSection (-> MjSlot MjNames KsTable Prop MjState)
+  (fn k MjSlot E MjNames T KsTable count Prop F MjNames U KsTable after Prop
+    (Pi P MjState (-> (P E T count) (MjAppend k P) (P F U after)))))
+(def MjReady (-> KsTable MjState)
+  (fn base KsTable E MjNames T KsTable count Prop (Pi p Prop
+    (-> (-> (MmSequence base T) (MjAuthentic E) (MjUnique E) (Not count) p) p))))
+(thm MjInit
+  (Pi base KsTable T KsTable (-> (MmSequence base T) (MjReady base MjEmpty T False)))
+  (fn base KsTable T KsTable imported (MmSequence base T) p Prop
+      k (-> (MmSequence base T) (MjAuthentic MjEmpty) (MjUnique MjEmpty) (Not False) p)
+    (k imported
+      (fn n MsWord i MsWord a Prop b Prop t KT h False (h (-> b a)))
+      (fn n MsWord i MsWord a Prop b Prop t KT m MsWord j MsWord c Prop d Prop u KT
+          h False r False eq (McWordEq n m) (h (McWordEq i j)))
+      (fn f False f))))
+(thm MjGrow
+  (Pi base KsTable k MjSlot (-> (Not (MjMode k)) (MjAppend k (MjReady base))))
+  (fn base KsTable k MjSlot early (Not (MjMode k))
+      E MjNames T KsTable count Prop name MsWord id MsWord
+      d Prop sealed Prop check Prop oldTag Prop oldId MsWord oldSrc Prop oldTy KT found Prop
+      map MjMap ty MsWord value MsWord U KsTable
+      prev (MjReady base E T count) probe (MjProbe E name oldId oldSrc oldTag oldTy found)
+      gate (MjGate d sealed check (MjMode k) found oldTag)
+      run (MjRecord T (MjSeal sealed check) map ty value U)
+    (let flag (MjSeal sealed check) (let F (MjPush E name id sealed flag (map ty))
+      (fn p Prop finish (-> (MmSequence base U) (MjAuthentic F) (MjUnique F) (Not (MjCount count check)) p)
+        (prev p (fn prefix (MmSequence base T) auth (MjAuthentic E) unique (MjUnique E) zero (Not count)
+          (MjBefore k d sealed check found oldTag early gate p
+            (fn ordinary (Not check) rest (And (Not found) (Or sealed d))
+              (MjNext base T flag (map ty) (map value) U prefix (MjExact T flag map ty value U run) p
+                (fn seq (MmSequence base U) more (MmExtends (KsLookup T) (KsLookup U))
+                    valid (-> flag (MjProofOf U (map ty)))
+                  (finish seq
+                    (MjExtend E name id sealed check (map ty) auth ordinary)
+                    (MjDistinct E name id sealed flag (map ty) unique
+                      (MjUnused E name oldId oldSrc oldTag oldTy found probe
+                        (left (Not found) (Or sealed d) rest)))
+                    (fn h (MjCount count check) (h False zero ordinary))))))))))))))
+
+; In the final segment lookup returns the selected stack row when the
+; spelling is present. Requiring tag 5 entails an earlier thm. A second
+; occurrence of the same goal never adds a name to this table.
+(def MjOrigin (-> MjNames MsWord MsWord Prop)
+  (fn E MjNames name MsWord id MsWord (Pi p Prop
+    (-> (Pi src Prop tag Prop ty KT (-> (E name id src tag ty) src tag p)) p))))
+(thm MjOriginal
+  (Pi E MjNames name MsWord id MsWord src Prop tag Prop ty KT found Prop d Prop sealed Prop check Prop
+    (-> (MjAuthentic E) (MjProbe E name id src tag ty found)
+        (MjGate d sealed check (MjMode MjRequest) found tag)
+        (And check (MjOrigin E name id))))
+  (fn E MjNames name MsWord id MsWord src Prop tag Prop ty KT found Prop d Prop sealed Prop check Prop
+      auth (MjAuthentic E) find (MjProbe E name id src tag ty found)
+      gate (MjGate d sealed check (MjMode MjRequest) found tag)
+    (let R (MjOrigin E name id)
+      (MjRequired d sealed check found tag gate (And check R)
+        (fn c check old (And found tag)
+          (pair check R c
+            (fn p Prop k (Pi a Prop b Prop t KT (-> (E name id a b t) a b p))
+              (old p (fn seen found proof tag
+                (let hit (MjUsed E name id src tag ty found find seen)
+                  (k src tag ty hit (auth name id src tag ty hit proof) proof)))))))))))
+(type MjQueries (-> MsWord MsWord KT Prop))
+(def MjNone MjQueries (fn name MsWord id MsWord ty KT False))
+(def MjAlso (-> MjQueries MsWord MsWord KT MjQueries)
+  (fn before MjQueries name MsWord id MsWord requested KT n MsWord j MsWord a KT
+    (Pi P MjQueries (-> (Pi m MsWord i MsWord t KT (-> (before m i t) (P m i t)))
+      (P name id requested) (P n j a)))))
+(def MjNonempty (-> MjQueries Prop)
+  (fn Q MjQueries (Pi p Prop (-> (Pi name MsWord id MsWord ty KT (-> (Q name id ty) p)) p))))
+(thm MjOne
+  (Pi before MjQueries name MsWord id MsWord requested KT
+    (MjNonempty (MjAlso before name id requested)))
+  (fn before MjQueries name MsWord id MsWord requested KT p Prop
+      k (Pi m MsWord j MsWord a KT (-> (MjAlso before name id requested m j a) p))
+    (k name id requested
+      (fn P MjQueries prev (Pi m MsWord i MsWord t KT (-> (before m i t) (P m i t)))
+        last (P name id requested) last))))
+; The graph map is local to the translation of a row. globals maps the
+; selected graph name to the term denoted by the emitted CST(name,0).
+; The independent body link is necessary even when a conclusion was
+; itself sealed. Preserve a replay of that exact term at the new type.
+(def MjDirect (-> KsTable KT KT Prop)
+  (fn base KsTable body KT ty KT (Pi p Prop
+    (-> (Pi T KsTable U KsTable sealed Prop
+          (-> (MmSequence base T) sealed (MjExecute T sealed ty body U) p)) p))))
+(def MjAnswer (-> KsTable MjNames MjMap KsTable MjQueries)
+  (fn base KsTable E MjNames globals MjMap T KsTable n MsWord j MsWord ty KT
+    (And (MjOrigin E n j) (And (MjDirect base (globals j) ty) (MjProofOf T ty)))))
+(def MjAll (-> MjQueries MjQueries Prop)
+  (fn Q MjQueries P MjQueries (Pi n MsWord j MsWord a KT (-> (Q n j a) (P n j a)))))
+(thm MjOldAnswer
+  (Pi base KsTable E MjNames globals MjMap T KsTable U KsTable
+    (-> (MmExtends (KsLookup T) (KsLookup U))
+        (MjAll (MjAnswer base E globals T) (MjAnswer base E globals U))))
+  (fn base KsTable E MjNames globals MjMap T KsTable U KsTable
+      more (MmExtends (KsLookup T) (KsLookup U)) n MsWord j MsWord a KT prev (MjAnswer base E globals T n j a)
+    (let A (MjOrigin E n j) (let B (MjDirect base (globals j) a)
+      (prev (MjAnswer base E globals U n j a)
+        (fn origin A rest (And B (MjProofOf T a))
+          (pair A (And B (MjProofOf U a)) origin
+            (rest (And B (MjProofOf U a))
+              (fn direct B typed (MjProofOf T a)
+                (pair B (MjProofOf U a) direct (more (KsLiteral VEmpty) a typed)))))))))))
+(type MjResults (-> KsTable Prop MjQueries Prop))
+(def MjGoalStep (-> MjNames MjMap MjResults Prop)
+  (fn E MjNames globals MjMap P MjResults
+    (Pi T KsTable count Prop Q MjQueries name MsWord id MsWord src Prop tag Prop old KT found Prop
+        d Prop sealed Prop check Prop map MjMap ty MsWord value MsWord U KsTable
+      (-> (P T count Q) (MjProbe E name id src tag old found)
+          (MjGate d sealed check (MjMode MjRequest) found tag)
+          (McSame (map value) (globals id))
+          (MjRecord T (MjSeal sealed check) map ty value U)
+          (P U (MjCount count check) (MjAlso Q name id (map ty)))))))
+(def MjGoals (-> MjNames MjMap KsTable Prop MjResults)
+  (fn E MjNames globals MjMap T KsTable count Prop U KsTable after Prop Q MjQueries
+    (Pi P MjResults (-> (P T count MjNone) (MjGoalStep E globals P) (P U after Q)))))
+(def MjCorrect (-> KsTable MjNames MjMap MjResults)
+  (fn base KsTable E MjNames globals MjMap T KsTable count Prop Q MjQueries
+    (Pi p Prop (-> (-> (MmSequence base T) (-> count (MjNonempty Q))
+        (MjAll Q (MjAnswer base E globals T)) p) p))))
+(thm MjStart
+  (Pi base KsTable E MjNames globals MjMap T KsTable count Prop
+    (-> (MmSequence base T) (Not count) (MjCorrect base E globals T count MjNone)))
+  (fn base KsTable E MjNames globals MjMap T KsTable count Prop seq (MmSequence base T) no (Not count)
+      p Prop finish (-> (MmSequence base T) (-> count (MjNonempty MjNone))
+        (MjAll MjNone (MjAnswer base E globals T)) p)
+    (finish seq (fn c count (no c (MjNonempty MjNone)))
+      (fn n MsWord j MsWord a KT absurd False (absurd (MjAnswer base E globals T n j a))))))
+
+(thm MjAddGoal
+  (Pi base KsTable E MjNames globals MjMap
+    (-> (MjAuthentic E) (MjGoalStep E globals (MjCorrect base E globals))))
+  (fn base KsTable E MjNames globals MjMap auth (MjAuthentic E)
+      T KsTable count Prop Q MjQueries name MsWord id MsWord src Prop tag Prop old KT found Prop
+      d Prop sealed Prop check Prop map MjMap ty MsWord value MsWord U KsTable
+      prior (MjCorrect base E globals T count Q) find (MjProbe E name id src tag old found)
+      gate (MjGate d sealed check (MjMode MjRequest) found tag)
+      cst (McSame (map value) (globals id))
+      row (MjRecord T (MjSeal sealed check) map ty value U)
+    (let flag (MjSeal sealed check) (let A (map ty) (let B (globals id)
+    (let next (MjAlso Q name id A) (let answer (MjAnswer base E globals U)
+    (let run (cst (fn x KT (MjExecute T flag A x U)) (MjExact T flag map ty value U row))
+      (fn p Prop finish (-> (MmSequence base U) (-> (MjCount count check) (MjNonempty next))
+            (MjAll next answer) p)
+        (prior p (fn seq (MmSequence base T) nz (-> count (MjNonempty Q))
+            every (MjAll Q (MjAnswer base E globals T))
+          (MjOriginal E name id src tag old found d sealed check auth find gate p
+            (fn yes check origin (MjOrigin E name id)
+              (let thm (left flag (Not (MjRemember check)) (MjNotRegistered sealed check yes))
+                (MjNext base T flag A B U seq run p
+                  (fn prefix (MmSequence base U) more (MmExtends (KsLookup T) (KsLookup U))
+                      entry (-> flag (MjProofOf U A))
+                    (let direct (fn z Prop k (Pi S KsTable Vt KsTable f Prop
+                        (-> (MmSequence base S) f (MjExecute S f A B Vt) z))
+                       (k T U flag seq thm run))
+                      (finish prefix
+                        (fn positive (MjCount count check) (MjOne Q name id A))
+                        (fn n MsWord j MsWord a KT asked (next n j a)
+                          (asked answer
+                            (fn m MsWord i MsWord t KT earlier (Q m i t)
+                              (MjOldAnswer base E globals T U more m i t (every m i t earlier)))
+                            (pair (MjOrigin E name id) (And (MjDirect base B A) (MjProofOf U A))
+                              origin (pair (MjDirect base B A) (MjProofOf U A)
+                                direct (entry thm)))))))))))))))))))))))
+; The three sections are sequenced with the original environment and
+; counter threading through both source segments. Only the last segment
+; supplies requested conclusions. The archive is replayed first.
+(def MjRun (-> KsTable MjNames MjMap KsTable MjQueries Prop)
+  (fn base KsTable E MjNames globals MjMap T KsTable Q MjQueries
+    (Pi p Prop (-> (Pi imported KsTable F MjNames first KsTable a Prop second KsTable b Prop c Prop
+      (-> (MmSequence base imported)
+          (MjSection MjLibrary MjEmpty imported False F first a)
+          (MjSection MjProof F first a E second b)
+          (MjGoals E globals second b T c Q) (MjFinish c) p)) p))))
+(def MjVerified (-> KsTable MjNames MjMap KsTable MjQueries Prop)
+  (fn base KsTable E MjNames globals MjMap T KsTable Q MjQueries
+    (Pi p Prop (-> (-> (MjUnique E) (MmSequence base T) (MjNonempty Q)
+      (MjAll Q (MjAnswer base E globals T)) p) p))))
+(thm MjReplay
+  (Pi base KsTable E MjNames globals MjMap T KsTable Q MjQueries
+    (-> (MjRun base E globals T Q) (MjVerified base E globals T Q)))
+  (fn base KsTable E MjNames globals MjMap T KsTable Q MjQueries run (MjRun base E globals T Q)
+      p Prop k (-> (MjUnique E) (MmSequence base T) (MjNonempty Q)
+                     (MjAll Q (MjAnswer base E globals T)) p)
+    (run p (fn imported KsTable F MjNames first KsTable a Prop second KsTable b Prop c Prop
+        archive (MmSequence base imported)
+        one (MjSection MjLibrary MjEmpty imported False F first a)
+        two (MjSection MjProof F first a E second b)
+        goals (MjGoals E globals second b T c Q) done (MjFinish c)
+      (let initial (one (MjReady base) (MjInit base imported archive) (MjGrow base MjLibrary MjFirst))
+        (two (MjReady base) initial (MjGrow base MjProof MjSecond) p
+          (fn prefix (MmSequence base second) auth (MjAuthentic E) unique (MjUnique E) empty (Not b)
+            (goals (MjCorrect base E globals) (MjStart base E globals second b prefix empty)
+              (MjAddGoal base E globals auth) p
+              (fn seq (MmSequence base T) nonempty (-> c (MjNonempty Q))
+                  all (MjAll Q (MjAnswer base E globals T))
+                (k unique seq (nonempty done) all))))))))))
+
+; Eliminate an exact execution to a positive check derivation. In
+; particular, a query must have checked the referenced term itself
+; at the requested type before publishing its anonymous sealed row.
+(thm MjCall
+  (Pi T KsTable sealed Prop ty KT body KT U KsTable
+    (-> (MjExecute T sealed ty body U) (MrRun (KsLookup T) KNil body ty)))
+  (fn T KsTable sealed Prop ty KT body KT U KsTable run (MjExecute T sealed ty body U)
+    (run (fn a KT x KT result KsTable (MrRun (KsLookup T) KNil x a))
+      (fn read MsDecode x MsWord a MsWord w MsState t MsState plain (Not sealed)
+          checked (MmCheck MsArchive (KsLookup T) KNil read x a w t)
+        (MmAccept (KsLookup T) KNil read x a w t (MjArchive T read x a w t checked)))
+      (fn read MsDecode x MsWord a MsWord s MsState w MsState t MsState b KT i UvCut
+          yes sealed sort (MmSort i (KsLookup T) read a s w b) bottom (UvSame i UvZero)
+          checked (MmCheck MsArchive (KsLookup T) KNil read x a w t)
+        (MmAccept (KsLookup T) KNil read x a w t (MjArchive T read x a w t checked))))))
+(def MjPrior (-> KsTable KT KT Prop)
+  (fn base KsTable x KT a KT (Pi p Prop (-> (Pi T KsTable
+    (-> (MmSequence base T) (MrRun (KsLookup T) KNil x a) p)) p))))
+(thm MjChecked
+  (Pi base KsTable body KT ty KT (-> (MjDirect base body ty) (MjPrior base body ty)))
+  (fn base KsTable body KT ty KT direct (MjDirect base body ty)
+      p Prop k (Pi T KsTable (-> (MmSequence base T) (MrRun (KsLookup T) KNil body ty) p))
+    (direct p (fn T KsTable U KsTable sealed Prop seq (MmSequence base T) yes sealed
+        run (MjExecute T sealed ty body U) (k T seq (MjCall T sealed ty body U run))))))
+(thm MjProvenance
+  (Pi base KsTable E MjNames globals MjMap T KsTable Q MjQueries
+    (-> (MjRun base E globals T Q)
+      (Pi name MsWord id MsWord ty KT (-> (Q name id ty)
+        (And (MjOrigin E name id) (MjPrior base (globals id) ty))))))
+  (fn base KsTable E MjNames globals MjMap T KsTable Q MjQueries run (MjRun base E globals T Q)
+      name MsWord id MsWord ty KT query (Q name id ty)
+    (let A (MjOrigin E name id) (let B (MjPrior base (globals id) ty)
+      (MjReplay base E globals T Q run (And A B)
+        (fn one (MjUnique E) seq (MmSequence base T) some (MjNonempty Q)
+            all (MjAll Q (MjAnswer base E globals T))
+          (all name id ty query (And A B)
+            (fn source A result (And (MjDirect base (globals id) ty) (MjProofOf T ty))
+              (pair A B source (MjChecked base (globals id) ty
+                (left (MjDirect base (globals id) ty) (MjProofOf T ty) result)))))))))))
+(thm MjNonvacuous
+  (Pi base KsTable E MjNames globals MjMap T KsTable Q MjQueries
+    (-> (MjRun base E globals T Q) (And (MjUnique E) (MjNonempty Q))))
+  (fn base KsTable E MjNames globals MjMap T KsTable Q MjQueries run (MjRun base E globals T Q)
+    (MjReplay base E globals T Q run (And (MjUnique E) (MjNonempty Q))
+      (fn one (MjUnique E) seq (MmSequence base T) some (MjNonempty Q)
+          all (MjAll Q (MjAnswer base E globals T))
+        (pair (MjUnique E) (MjNonempty Q) one some)))))
+; The two semantic claims use different tables. The body was checked
+; using only earlier entries. The sealed proof can be retrieved from
+; the final table after an arbitrary number of subsequent queries.
+(thm MjPrefix
+  (-> VTheory BiInj BiSep BiKeys (Pi h KH base KsTable
+    (-> (KHierarchy h) (MrValid h base) (Pi x KT a KT
+      (-> (MjPrior base x a) (KsMember h x a))))))
+  (fn th VTheory inj BiInj sep BiSep keys BiKeys h KH base KsTable
+      rank (KHierarchy h) init (MrValid h base) x KT a KT step (MjPrior base x a)
+    (step (KsMember h x a)
+      (fn T KsTable seq (MmSequence base T) run (MrRun (KsLookup T) KNil x a)
+        (run (MrT h) (MrE h) (MrE h) (MrT h)
+          (MrInvariant th inj sep keys h (KsLookup T) rank
+            (KsConstants h T (MmPublish th inj sep keys h rank base T init seq))))))))
+(def MjValid (-> KH MjMap MjQueries)
+  (fn h KH globals MjMap name MsWord id MsWord ty KT
+    (And (KsMember h (globals id) ty) (KsMember h (KsLiteral VEmpty) ty))))
+(thm MjMeaning
+  (-> VTheory BiInj BiSep BiKeys (Pi h KH base KsTable
+    (-> (KHierarchy h) (MrValid h base) (Pi E MjNames globals MjMap T KsTable Q MjQueries
+      (-> (MjRun base E globals T Q) (MjAll Q (MjValid h globals)))))))
+  (fn th VTheory inj BiInj sep BiSep keys BiKeys h KH base KsTable rank (KHierarchy h) init (MrValid h base)
+      E MjNames globals MjMap T KsTable Q MjQueries run (MjRun base E globals T Q)
+      name MsWord id MsWord ty KT query (Q name id ty)
+    (let P (MjValid h globals name id ty)
+      (MjReplay base E globals T Q run P
+        (fn one (MjUnique E) seq (MmSequence base T) some (MjNonempty Q)
+            all (MjAll Q (MjAnswer base E globals T))
+          (all name id ty query P
+            (fn source (MjOrigin E name id) result (And (MjDirect base (globals id) ty) (MjProofOf T ty))
+              (result P (fn direct (MjDirect base (globals id) ty) latest (MjProofOf T ty)
+                (pair (KsMember h (globals id) ty) (KsMember h (KsLiteral VEmpty) ty)
+                  (MjPrefix th inj sep keys h base rank init (globals id) ty
+                    (MjChecked base (globals id) ty direct))
+                  (latest (KsMember h) (MmPublish th inj sep keys h rank base T init seq))))))))))))
+(thm MjJoint
+  (-> VTheory VInfinity VChoice BiInj BiSep BiKeys (Pi h KH
+    (-> (KHierarchy h) (mem VInfinite (KsType h)) (Pi E MjNames globals MjMap T KsTable Q MjQueries
+      (-> (MjRun (MbJoint (KsType h)) E globals T Q) (MjAll Q (MjValid h globals)))))))
+  (fn th VTheory inf VInfinity choice VChoice inj BiInj sep BiSep keys BiKeys h KH
+      rank (KHierarchy h) large (mem VInfinite (KsType h))
+    (MjMeaning th inj sep keys h (MbJoint (KsType h)) rank (MbJointValid th inf choice h rank large))))
+(thm MjNoFalse
+  (-> VTheory VInfinity VChoice BiInj BiSep BiKeys (Pi h KH
+    (-> (KHierarchy h) (mem VInfinite (KsType h)) (Pi E MjNames globals MjMap T KsTable Q MjQueries
+      (-> (MjRun (MbJoint (KsType h)) E globals T Q)
+        (Pi name MsWord id MsWord (Not (Q name id KAbsurd))))))))
+  (fn th VTheory inf VInfinity choice VChoice inj BiInj sep BiSep keys BiKeys h KH
+      rank (KHierarchy h) large (mem VInfinite (KsType h)) E MjNames globals MjMap T KsTable Q MjQueries
+      run (MjRun (MbJoint (KsType h)) E globals T Q) name MsWord id MsWord query (Q name id KAbsurd)
+    (KAbsurdEmpty th (KDen h) (KStack h) h rank (KBuildModel th h) VEmpty VEmpty
+      (right (KsMember h (globals id) KAbsurd) (KsMember h (KsLiteral VEmpty) KAbsurd)
+        (MjJoint th inf choice inj sep keys h rank large E globals T Q run name id KAbsurd query)
+        VEmpty (VRefl VEmpty)))))

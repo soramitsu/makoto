@@ -1,6 +1,7 @@
 // Look for a more complex coordinate that could invalidate a simple fit.
 // This only chooses measurements. It cannot settle a cutoff or stop the
 // search on the basis of a sampled vote.
+use rings::Area;
 use rings::COUNT;
 use rings::Data;
 use rings::HIGH;
@@ -40,8 +41,8 @@ pub struct Audit {
     pub candidates: Vec<usize>,
 }
 
-pub fn start(side: usize) -> Audit uses alloc {
-    let candidates = rings::indices(rings::axes(side));
+pub fn start(area: Area) -> Audit uses alloc {
+    let candidates = rings::indices(rings::axes(area));
     Audit { cuts: 0, rounds: 0, live: 0, candidates: candidates }
 }
 
@@ -81,12 +82,12 @@ fn radius(row: usize, z: u64) -> u64 {
 
 // For k independent uniform radii sorted into order, the chance of hitting
 // all k gaps is k! times this product of relative widths.
-fn volume(pow: &[u64], side: usize, bank: &[u64], base: usize) -> u64 {
+fn volume(pow: &[u64], area: Area, bank: &[u64], base: usize) -> u64 {
     let row = bank[base + rings::ROW] as usize;
     let h = bank[base + rings::CENTER_X] as usize;
     let k = bank[base + rings::CENTER_Y] as usize;
-    let x = if h > side - 1 - h { 0usize } else { side - 1 };
-    let y = if k > side - 1 - k { 0usize } else { side - 1 };
+    let x = if h > area.width - 1 - h { 0usize } else { area.width - 1 };
+    let y = if k > area.height - 1 - k { 0usize } else { area.height - 1 };
     let bound = radius(row, rings::score(&pow, row, h, k, x, y));
     let mut out = real::f(1);
     for i in 0usize..bank[base + COUNT] as usize {
@@ -98,14 +99,14 @@ fn volume(pow: &[u64], side: usize, bank: &[u64], base: usize) -> u64 {
 
 // Refresh the candidates and return their running total weight. While the
 // minimum stays fixed, no coordinate above the limit can come back.
-fn alternatives(audit: &mut Audit, pow: &[u64], side: usize, points: &[u64], m: usize, scratch: &mut [u64]) -> Vec<u64> uses alloc {
+fn alternatives(audit: &mut Audit, pow: &[u64], area: Area, points: &[u64], m: usize, scratch: &mut [u64]) -> Vec<u64> uses alloc {
     let limit = if m + 2 < MAX_CUTS { m + 2 } else { MAX_CUTS };
     let fresh = audit.rounds == 0;
-    let count = if fresh { rings::axes(side) } else { audit.live };
+    let count = if fresh { rings::axes(area) } else { audit.live };
     let mut live = 0usize;
     for i in 0usize..count {
         let axis = if fresh { i } else { audit.candidates[i] };
-        let n = rings::cost(&pow, side, axis, &points, limit, &mut scratch);
+        let n = rings::cost(&pow, area, axis, &points, limit, &mut scratch);
         if n != NONE && n > m {
             audit.candidates[live] = axis;
             live += 1;
@@ -117,8 +118,8 @@ fn alternatives(audit: &mut Audit, pow: &[u64], side: usize, points: &[u64], m: 
     let mut profile = [0u64; 23];
     for i in 0usize..live {
         let axis = audit.candidates[i];
-        rings::describe(&pow, side, axis, &points, &mut scratch, &mut profile, 0);
-        let mut weight = volume(&pow, side, &profile, 0);
+        rings::describe(&pow, area, axis, &points, &mut scratch, &mut profile, 0);
+        let mut weight = volume(&pow, area, &profile, 0);
         if profile[COUNT] as usize != m + 1 { weight = real::mul(weight, real::f(m + 2)); }
         total = real::add(total, weight);
         out[i] = total;
@@ -128,7 +129,7 @@ fn alternatives(audit: &mut Audit, pow: &[u64], side: usize, points: &[u64], m: 
 
 // Ask where the alternatives most strongly dispute a settled prediction.
 // The answer can then invalidate every current fit.
-fn challenge(audit: &Audit, pow: &[u64], side: usize, data: &Data, seen: &[u64], current: &[u64], weights: &[u64], scratch: &mut [u64]) -> Check uses alloc {
+fn challenge(audit: &Audit, pow: &[u64], area: Area, data: &Data, seen: &[u64], current: &[u64], weights: &[u64], scratch: &mut [u64]) -> Check uses alloc {
     let total = weights[audit.live - 1];
     let mut bank = rings::numbers(STRATA * STRIDE);
     for j in 0usize..STRATA {
@@ -142,22 +143,22 @@ fn challenge(audit: &Audit, pow: &[u64], side: usize, data: &Data, seen: &[u64],
         }
         if lo == audit.live { lo = audit.live - 1; }
         let axis = audit.candidates[lo];
-        rings::describe(&pow, side, axis, &data.points, &mut scratch, &mut bank, j * STRIDE);
+        rings::describe(&pow, area, axis, &data.points, &mut scratch, &mut bank, j * STRIDE);
     }
-    let area = side * side;
-    let draws = if area < SAMPLE { area } else { SAMPLE };
+    let count = rings::size(area);
+    let draws = if count < SAMPLE { count } else { SAMPLE };
     let mut state = 71u64;
     let mut best = 0u64;
     let mut out = nothing();
     for j in 0usize..draws {
         let mut i = j;
-        if area > SAMPLE {
+        if count > SAMPLE {
             state = state *% 6364136223846793005 +% 1;
-            i = ((state >> 32) as usize) % area;
+            i = ((state >> 32) as usize) % count;
         }
         if seen[i] == 0 {
-            let x = rings::pool_x(side, i);
-            let y = rings::pool_y(side, i);
+            let x = rings::pool_x(area, i);
+            let y = rings::pool_y(area, i);
             let mut own = [0u64; 7];
             votes::vote(&pow, &current, 0, x, y, &mut own);
             let mut class = NONE;
@@ -179,7 +180,7 @@ fn challenge(audit: &Audit, pow: &[u64], side: usize, data: &Data, seen: &[u64],
 // Two more cutoffs on the same coordinate could hide between measured
 // radii of a disk. In a gap from l to h they straddle r on a region of area
 // (r-l)*(h-r). Weight by r to favor larger rings.
-fn interior(pow: &[u64], side: usize, data: &Data, seen: &[u64], current: &[u64]) -> Check uses alloc {
+fn interior(pow: &[u64], area: Area, data: &Data, seen: &[u64], current: &[u64]) -> Check uses alloc {
     let row = current[rings::ROW] as usize;
     let outer = current[LOW];
     let mut inside = rings::numbers(data.points.len());
@@ -207,17 +208,17 @@ fn interior(pow: &[u64], side: usize, data: &Data, seen: &[u64], current: &[u64]
     }
     let mut best = 0u64;
     let mut out = nothing();
-    for i in 0usize..side * side {
+    for i in 0usize..rings::size(area) {
         if seen[i] == 0 {
-            let z = rings::place(&pow, &current, 0, rings::pool_x(side, i), rings::pool_y(side, i));
+            let z = rings::place(&pow, &current, 0, rings::pool_x(area, i), rings::pool_y(area, i));
             if z < outer {
                 let mut j = 0usize;
                 while j < count && inside[j] <= z { j += 1; }
                 if j > 0 && j < count && wide[j] != 0 {
                     let r = radius(row, z);
-                    let area = real::mul(real::mul(r, real::sub(radii[j], r)), real::sub(r, radii[j - 1]));
-                    if real::gt(area, best) {
-                        best = area;
+                    let room = real::mul(real::mul(r, real::sub(radii[j], r)), real::sub(r, radii[j - 1]));
+                    if real::gt(room, best) {
+                        best = room;
                         out = Check { index: i, kind: INTERIOR, predicted: data.values[current[rings::FIRST] as usize], alternatives: 0 };
                     }
                 }
@@ -230,31 +231,31 @@ fn interior(pow: &[u64], side: usize, data: &Data, seen: &[u64], current: &[u64]
 // Spend at most one challenge on the first unique coordinate and one more
 // at agreement. A disk gets a final check even at low odds, as a thin patch
 // of a band can have a convincing fit with one cutoff.
-pub fn choose(audit: &mut Audit, pow: &[u64], side: usize, data: &Data, seen: &[u64], axis: usize, m: usize, early: bool, scratch: &mut [u64]) -> Check uses alloc {
+pub fn choose(audit: &mut Audit, pow: &[u64], area: Area, data: &Data, seen: &[u64], axis: usize, m: usize, early: bool, scratch: &mut [u64]) -> Check uses alloc {
     if m != audit.cuts {
         audit.cuts = m;
         audit.rounds = 0;
         audit.live = 0;
     }
     let mut current = rings::numbers(STRIDE);
-    rings::describe(&pow, side, axis, &data.points, &mut scratch, &mut current, 0);
+    rings::describe(&pow, area, axis, &data.points, &mut scratch, &mut current, 0);
     let round = if early { 1usize } else { 2 };
     if audit.rounds < round && m < MAX_CUTS {
-        let weights = alternatives(&mut audit, &pow, side, &data.points, m, &mut scratch);
+        let weights = alternatives(&mut audit, &pow, area, &data.points, m, &mut scratch);
         audit.rounds = round;
         if audit.live > 0 && real::gt(weights[audit.live - 1], 0) {
             let odds = real::mul(weights[audit.live - 1], real::f(m + 1));
-            if (!early && m == 1) || !real::lt(odds, volume(&pow, side, &current, 0)) {
-                let check = challenge(&audit, &pow, side, &data, &seen, &current, &weights, &mut scratch);
+            if (!early && m == 1) || !real::lt(odds, volume(&pow, area, &current, 0)) {
+                let check = challenge(&audit, &pow, area, &data, &seen, &current, &weights, &mut scratch);
                 if check.index != NONE { return check; }
             }
         }
     }
-    let center = rings::pool_index(side, rings::x_of(side, axis), rings::y_of(side, axis));
+    let center = rings::pool_index(area, rings::x_of(area, axis), rings::y_of(area, axis));
     if seen[center] == 0 {
         return Check { index: center, kind: CENTER, predicted: data.values[current[rings::FIRST] as usize], alternatives: 0 };
     }
-    if !early && m == 1 { return interior(&pow, side, &data, &seen, &current); }
+    if !early && m == 1 { return interior(&pow, area, &data, &seen, &current); }
     nothing()
 }
 

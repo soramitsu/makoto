@@ -1,0 +1,124 @@
+// An angle code is one million plus the integer number of microradians.
+// All proposed angles are in the first octant. The padded edge vectors
+// use even components so all centers are integral millionths.
+pub const OFFSET: u64 = 1000000;
+pub const TOP: u64 = 1785398;
+
+#[derive(Copy)]
+pub struct Frame { pub c: u64, pub s: u64, pub radius: u64, pub cosine: u64, pub sine: u64 }
+
+fn series(a: u64, odd: bool) -> u64 {
+    let mut term = if odd { a*1000000 } else { 1000000000000u64 };
+    let mut total = term;
+    for j in 1u64..11 {
+        let k = if odd { 2*j+1 } else { 2*j };
+        term = (((term as u128)*(a as u128)*(a as u128))/((k as u128)*((k-1) as u128)*1000000000000)) as u64;
+        if j%2 == 1 { total -= term; } else { total += term; }
+    }
+    total
+}
+
+pub fn frame(code: u64) -> Frame {
+    assert code > OFFSET && code <= TOP;
+    let c = series(code-OFFSET,false);
+    let s = series(code-OFFSET,true);
+    Frame { c: 2*((c*500004+500000000000)/1000000000000),
+        s: 2*((s*500004+500000000000)/1000000000000), radius: (c+s+25)/2, cosine: c, sine: s }
+}
+
+// Independently test actual microradian angles. The test never uses
+// the planner's rounded edge vectors. Allow one extra micro-unit on
+// each half side and bound the error of every projection.
+fn abs(a: i128) -> i128 { if a < 0 { -a } else { a } }
+
+pub const UPRIGHT: u64 = 500001;
+pub const DIAMOND: u64 = 707109;
+
+const UNIT: i128 = 1000000000000;
+
+fn separates(dx: i128, dy: i128, c: i128, s: i128, limit: i128) -> bool {
+    let guard = limit+12*(abs(dx)+abs(dy));
+    abs(c*dx+s*dy) >= guard || abs(c*dy-s*dx) >= guard
+}
+
+pub fn check(cells: &[u64], side: u64) -> bool {
+    if cells.len() == 0 || cells.len() > 3000 || cells.len()%3 != 0 || side > 32*OFFSET { return false; }
+    let mut radii = [0u64;1000];
+    let mut cosine = [0u64;1000];
+    let mut sine = [0u64;1000];
+    let h = UPRIGHT as i128;
+    for i in 0usize..cells.len()/3 {
+        let x = cells[3*i];
+        let y = cells[3*i+1];
+        let a = cells[3*i+2];
+        if a == UPRIGHT {
+            radii[i] = UPRIGHT;
+            cosine[i] = UNIT as u64;
+        } else if a == DIAMOND {
+            radii[i] = DIAMOND;
+            cosine[i] = 707106781187;
+            sine[i] = 707106781187;
+        } else {
+            if a <= OFFSET || a > TOP { return false; }
+            let f = frame(a);
+            cosine[i] = f.cosine;
+            sine[i] = f.sine;
+            radii[i] = ((h*((f.cosine+f.sine) as i128+24)+UNIT-1)/UNIT) as u64;
+        }
+        let r = radii[i];
+        if x < r || y < r || x > side || y > side || x+r > side || y+r > side { return false; }
+        for j in 0usize..i {
+            let b = cells[3*j+2];
+            let dx = (x as i128)-(cells[3*j] as i128);
+            if abs(dx) >= (r+radii[j]) as i128 { continue; }
+            let dy = (y as i128)-(cells[3*j+1] as i128);
+            if abs(dy) >= (r+radii[j]) as i128 { continue; }
+            if a == UPRIGHT && b == UPRIGHT { return false; }
+            let c = cosine[i] as i128;
+            let s = sine[i] as i128;
+            let p = cosine[j] as i128;
+            let q = sine[j] as i128;
+            // Support in either square's edge frame uses the same
+            // |cos(difference)| + |sin(difference)|. A product has
+            // error < 25 at this scale, with four products total.
+            let weight = if a == b { UNIT } else {
+                (abs(c*p+s*q)+abs(c*q-s*p))/UNIT+101
+            };
+            let limit = h*(UNIT+weight);
+            if !separates(dx,dy,c,s,limit) && !separates(dx,dy,p,q,limit) { return false; }
+        }
+    }
+    true
+}
+
+#[test]
+fn angle_controls() {
+    let f = frame(TOP);
+    assert f.cosine > 707106896710 && f.cosine < 707106896741;
+    assert f.sine > 707106665630 && f.sine < 707106665666;
+    let h = 500001u64;
+    let mut cells = [1000000u64,1000000u64,TOP,1000000+f.c,1000000+f.s,TOP];
+    assert check(&cells,3000000);
+    cells[3] -= 16;
+    assert !check(&cells,3000000);
+    cells[3] += 16;
+    cells[5] += 1;
+    assert !check(&cells,3000000);
+    cells[5] = h;
+    assert !check(&cells,3000000);
+    cells[3] = 2300000;
+    assert check(&cells,3000000);
+    assert !check(&cells,2799999);
+}
+
+#[test]
+fn mixed_codes() {
+    let mut cells = [900000u64,900000u64,DIAMOND,1700000u64,1700000u64,1600000u64];
+    assert check(&cells,3000000);
+    cells[4] = 1200000;
+    assert !check(&cells,3000000);
+    cells[4] = 1700000;
+    cells[2] = 1700000;
+    assert check(&cells,3000000);
+    assert !check(&cells[0..5],3000000);
+}

@@ -1,0 +1,150 @@
+; Subtractive Euclid, preserving natural witnesses m*x = d + n*y.
+; A positive first operand permits a fixed orientation throughout.
+(def BzUse (-> Nat Nat Prop Prop)
+  (fn x Nat y Nat Q Prop
+    (Pi d Nat m Nat n Nat
+      (-> (Divides d x) (Divides d y) (E (mul m x) (add d (mul n y))) Q))))
+(def Bz (-> Nat Nat Prop)
+  (fn x Nat y Nat (Pi Q Prop (-> (BzUse x y Q) Q))))
+
+(thm BzSelf (Pi x Nat (Divides x x))
+  (fn x Nat (witness Nat (fn i Nat (E (mul i x) x)) 1 (oneTimes x))))
+(thm BzZero (Pi x Nat (Divides x 0))
+  (fn x Nat (witness Nat (fn i Nat (E (mul i x) 0)) 0 (timesLeft x))))
+(thm BzBase (Pi x Nat y Nat (-> (Divides x y) (Bz x y)))
+  (fn x Nat y Nat h (Divides x y) Q Prop use (BzUse x y Q)
+    (use x 1 0 (BzSelf x) h
+      (T (mul 1 x) x (add x (mul 0 y)) (oneTimes x)
+        (C (add x) 0 (mul 0 y) (S (mul 0 y) 0 (timesLeft y)))))))
+(thm BzSum (Pi d Nat x Nat y Nat
+    (-> (Divides d x) (Divides d y) (Divides d (add x y))))
+  (fn d Nat x Nat y Nat h (Divides d x) g (Divides d y)
+    (let goal (Divides d (add x y))
+      (h goal (fn i Nat u (E (mul i d) x)
+        (g goal (fn j Nat v (E (mul j d) y)
+          (witness Nat (fn k Nat (E (mul k d) (add x y))) (add i j)
+            (T (mul (add i j) d) (add (mul i d) (mul j d)) (add x y)
+              (addTimes i j d) (plusZip (mul i d) (mul j d) x y u v))))))))))
+
+; Transport a = d+b by adding c to both sides and collecting products.
+(thm BzCarry (Pi d Nat a Nat b Nat c Nat u Nat v Nat
+    (-> (E a (add d b)) (E u (add a c)) (E v (add b c)) (E u (add d v))))
+  (fn d Nat a Nat b Nat c Nat u Nat v Nat
+      h (E a (add d b)) f (E u (add a c)) g (E v (add b c))
+    (T u (add a c) (add d v) f
+      (T (add a c) (add (add d b) c) (add d v)
+        (C (fn i Nat (add i c)) a (add d b) h)
+        (T (add (add d b) c) (add d (add b c)) (add d v)
+          (plusAssoc d b c) (C (add d) (add b c) v (S v (add b c) g)))))))
+
+; (k,y) -> (k+y,y), keeping m and replacing n by n+m.
+(thm BzLeft (Pi k Nat y Nat (-> (Bz k y) (Bz (add k y) y)))
+  (fn k Nat y Nat ih (Bz k y) Q Prop use (BzUse (add k y) y Q)
+    (ih Q (fn d Nat m Nat n Nat hk (Divides d k) hy (Divides d y)
+        h (E (mul m k) (add d (mul n y)))
+      (use d m (add n m) (BzSum d k y hk hy) hy
+        (BzCarry d (mul m k) (mul n y) (mul m y)
+          (mul m (add k y)) (mul (add n m) y)
+          h (timesAdd m k y) (addTimes n m y)))))))
+
+; (x,k) -> (x,k+x), replacing m by m+n and keeping n.
+(thm BzRight (Pi x Nat k Nat (-> (Bz x k) (Bz x (add k x))))
+  (fn x Nat k Nat ih (Bz x k) Q Prop use (BzUse x (add k x) Q)
+    (ih Q (fn d Nat m Nat n Nat hx (Divides d x) hk (Divides d k)
+        h (E (mul m x) (add d (mul n k)))
+      (use d (add m n) n hx (BzSum d k x hk hx)
+        (BzCarry d (mul m x) (mul n k) (mul n x)
+          (mul (add m n) x) (mul n (add k x))
+          h (addTimes m n x) (timesAdd n k x)))))))
+
+; The extra summand z makes ordinary natural induction strong enough.
+; After dropping succ j from the sum, move j into the padding.
+(def BzBound (-> Nat Prop)
+  (fn bound Nat (Pi a Nat y Nat z Nat
+    (-> (E (add (add (succ a) y) z) bound) (Bz (succ a) y)))))
+(def BzAt (-> Nat Nat Nat Prop)
+  (fn b Nat x Nat y Nat (Pi z Nat
+    (-> (E (add (add x y) z) (succ b)) (Bz x y)))))
+(thm BzEmpty (BzBound 0)
+  (fn a Nat y Nat z Nat h (E (add (add (succ a) y) z) 0)
+    (absurd (Bz (succ a) y)
+      (posNotZero (add a (add y z))
+        (T (succ (add a (add y z))) (add (succ a) (add y z)) 0
+          (S (add (succ a) (add y z)) (succ (add a (add y z))) (plusSucc a (add y z)))
+          (T (add (succ a) (add y z)) (add (add (succ a) y) z) 0
+            (S (add (add (succ a) y) z) (add (succ a) (add y z)) (plusAssoc (succ a) y z)) h))))))
+(thm BzDrop (Pi b Nat ih (BzBound b) a Nat y Nat j Nat z Nat
+    (-> (E (add (add (add (succ a) y) (succ j)) z) (succ b)) (Bz (succ a) y)))
+  (fn b Nat ih (BzBound b) a Nat y Nat j Nat z Nat
+      h (E (add (add (add (succ a) y) (succ j)) z) (succ b))
+    (let u (add (succ a) y)
+      (ih a y (add z j)
+        (T (add u (add z j)) (add (add u z) j) b
+          (S (add (add u z) j) (add u (add z j)) (plusAssoc u z j))
+          (injectSucc (add (add u z) j) b
+            (T (add (add u z) (succ j)) (add (add u (succ j)) z) (succ b)
+              (plusSwap u z (succ j)) h)))))))
+
+; Equality of the operands is the zero-difference case. The other
+; branch drops the positive second operand before applying BzLeft.
+(thm BzStepLeft (Pi b Nat ih (BzBound b) j Nat k Nat
+    (BzAt b (add k (succ j)) (succ j)))
+  (fn b Nat ih (BzBound b) j Nat
+    (let y (succ j)
+      (cases (fn k Nat (BzAt b (add k y) y))
+        ((S (add 0 y) y (plusLeft y)) (fn t Nat (BzAt b t y))
+          (fn z Nat h (E (add (add y y) z) (succ b)) (BzBase y y (BzSelf y))))
+        (fn k Nat z Nat h (E (add (add (add (succ k) y) y) z) (succ b))
+          (BzLeft (succ k) y (BzDrop b ih k y j z h)))))))
+(thm BzStepRight (Pi b Nat ih (BzBound b) a Nat k Nat
+    (BzAt b (succ a) (add k (succ a))))
+  (fn b Nat ih (BzBound b) a Nat k Nat z Nat
+      h (E (add (add (succ a) (add k (succ a))) z) (succ b))
+    (let x (succ a)
+      (BzRight x k
+        (BzDrop b ih a k a z
+          (T (add (add (add x k) x) z) (add (add x (add k x)) z) (succ b)
+            (C (fn i Nat (add i z)) (add (add x k) x) (add x (add k x))
+              (plusAssoc x k x)) h))))))
+(thm BzStep (Pi b Nat (-> (BzBound b) (BzBound (succ b))))
+  (fn b Nat ih (BzBound b) a Nat
+    (cases (BzAt b (succ a))
+      (fn z Nat h (E (add (succ a) z) (succ b)) (BzBase (succ a) 0 (BzZero (succ a))))
+      (fn j Nat
+        (diffCases a j (BzAt b (succ a) (succ j))
+          (fn k Nat e (E a (add k j))
+            ((S a (add k j) e) (fn v Nat (BzAt b (succ v) (succ j)))
+              (BzStepLeft b ih j k)))
+          (fn k Nat e (E j (add k a))
+            ((S j (add k a) e) (fn v Nat (BzAt b (succ a) (succ v)))
+              (BzStepRight b ih a k))))))))
+(thm BzPositive (Pi a Nat y Nat (Bz (succ a) y))
+  (fn a Nat y Nat
+    (ind BzBound BzEmpty BzStep (add (succ a) y) a y 0 (R (add (succ a) y)))))
+
+; For a prime modulus, d divides p and d cannot be p. Thus d = 1.
+(thm BzToUnit (Pi p Nat x Nat m Nat n Nat
+    (-> (E (mul m x) (add 1 (mul n p))) (UnitMod p x)))
+  (fn p Nat x Nat m Nat n Nat h (E (mul m x) (add 1 (mul n p)))
+    (let t (mul n p)
+      (witness Nat (fn i Nat (Exists Nat (fn j Nat (E (mul i x) (succ (mul j p)))))) m
+        (witness Nat (fn j Nat (E (mul m x) (succ (mul j p)))) n
+          (T (mul m x) (add 1 t) (succ t) h
+            (T (add 1 t) (succ (add 0 t)) (succ t)
+              (plusSucc 0 t) (C succ (add 0 t) t (plusLeft t)))))))))
+(thm BzPrime (Pi p Nat x Nat
+    (-> (Bz x p) (Prime p) (Not (Divides p x)) (UnitMod p x)))
+  (fn p Nat x Nat bez (Bz x p) hp (Prime p) hn (Not (Divides p x))
+    (let goal (UnitMod p x)
+      (bez goal
+        (fn d Nat m Nat n Nat dx (Divides d x) dp (Divides d p)
+            h (E (mul m x) (add d (mul n p)))
+          (primeFactor p d hp dp goal
+            (fn e (E d 1)
+              (BzToUnit p x m n (e (fn i Nat (E (mul m x) (add i (mul n p)))) h)))
+            (fn e (E d p) (absurd goal (hn (e (fn i Nat (Divides i x)) dx))))))))))
+(thm primeUnit (Pi p Nat x Nat (-> (Prime p) (Not (Divides p x)) (UnitMod p x)))
+  (fn p Nat
+    (cases (fn x Nat (-> (Prime p) (Not (Divides p x)) (UnitMod p x)))
+      (fn h (Prime p) g (Not (Divides p 0)) (absurd (UnitMod p 0) (g (BzZero p))))
+      (fn a Nat (BzPrime p (succ a) (BzPositive a p))))))

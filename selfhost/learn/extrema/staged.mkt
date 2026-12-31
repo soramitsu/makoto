@@ -3,7 +3,6 @@
 // that shrinks by four until adjacent rows are compared.
 use cohort::Cohort;
 
-const ORDER: u64 = 4294967295;
 const PILOTS: [usize; 5] = [6, 4, 2, 1, 7];
 const STARTS: [usize; 7] = [0, 10, 20, 40, 80, 160, 320];
 pub const SHARES: usize = 5;
@@ -55,87 +54,14 @@ fn zeros(n: usize) -> Vec<u64> uses alloc {
     out
 }
 
-fn unread(seen: &[usize], time: usize) -> bool {
-    let slot = draws::locate(&seen, time);
-    seen[slot] == 0
-}
-
-// The stage ends when this many calls are left. Every remaining stage gets
-// an equal share.
-fn boundary(stride: usize, left: usize) -> usize {
-    let mut stages = 1usize;
-    let mut rest = stride;
-    while rest > 1 {
-        rest = rest / 4;
-        stages += 1;
-    }
-    left - left / stages
-}
-
-// Fill trace with distinct times and return the first best one. Ranks stand
-// in for measurements. Better readings go first, then earlier ones, and each
-// tries its left neighbor before its right.
+// Fill trace with distinct times and return the first best one. The pilot
+// draws a share of them uniformly. The rest refine around the best readings.
 pub fn probe(minimum: bool, row: &[u64], eighths: usize, first: usize, seed: u64, trace: &mut [usize]) -> usize uses alloc {
-    let len = row.len();
     let cap = trace.len();
-    assert cap > 0 && cap <= len && (cap as u64) < ORDER && (len as u64) < ORDER;
     let pilot = (cap * eighths + 7) / 8;
-    let room = if pilot < cap { cap } else { 0 };
-    let mut order = draws::new(len, pilot, seed);
-    let mut seen = draws::table(room);
-    let mut heap = zeros(room);
-    let mut live = 0usize;
-    // Readings without an unread neighbor at this stride wait for the next.
-    let mut parked = zeros(room);
-    let mut waiting = 0usize;
-    let mut step = first;
-    let mut edge = boundary(first, cap - pilot);
-    let mut best = 0usize;
-    let mut top = 0u64;
-    for i in 0usize..cap {
-        let mut time = len;
-        if i < pilot { time = draws::next(&mut order); }
-        while time == len {
-            if step > 1 && (cap - i <= edge || live == 0) {
-                step = if step < 8 { 1 } else { step / 4 };
-                edge = boundary(step, cap - i);
-                for j in 0usize..waiting {
-                    let key = parked[j];
-                    heap::raise(&mut heap, live, key);
-                    live += 1;
-                }
-                waiting = 0;
-            } else {
-                assert live > 0;
-                let key = heap[0];
-                let near = trace[(ORDER - (key & ORDER)) as usize];
-                if near >= step && unread(&seen, near - step) { time = near - step; }
-                else if step < len - near && unread(&seen, near + step) { time = near + step; }
-                else {
-                    live -= 1;
-                    heap::drop_root(&mut heap, live);
-                    if step > 1 {
-                        parked[waiting] = key;
-                        waiting += 1;
-                    }
-                }
-            }
-        }
-        trace[i] = time;
-        let score = if minimum { len as u64 + 1 - row[time] } else { row[time] };
-        if score > top {
-            top = score;
-            best = time;
-        }
-        if room > 0 {
-            let slot = draws::locate(&seen, time);
-            assert seen[slot] == 0;
-            seen[slot] = time + 1;
-            heap::raise(&mut heap, live, (score << 32) | (ORDER - i as u64));
-            live += 1;
-        }
-    }
-    best
+    let mut order = draws::new(row.len(), pilot, seed);
+    for i in 0usize..pilot { trace[i] = draws::next(&mut order); }
+    walk::refine(minimum, &row, pilot, first, &mut trace)
 }
 
 // The mean gap over recordings from..to, as a share of each recording's

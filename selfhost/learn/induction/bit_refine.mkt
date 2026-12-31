@@ -1,0 +1,432 @@
+// Follow a visible change with staggered probes. Every pass retains a
+// sorted prefix for bracket checks. Replies join the next pass only
+// after sorting, including those that did not change the bit.
+use bit_state::Search;
+use program::Step;
+use queries::Cache;
+use cuts::Cuts;
+
+#[derive(Copy)]
+struct Fraction { num: u64, den: u64 }
+
+fn part(n: u64, d: u64) -> Fraction { Fraction { num: n, den: d } }
+
+// Zero numerator skips the cell. The caller reflects odd cells before
+// division so a nonintegral cut is always rounded toward the lower word.
+fn stagger(i: usize, p: u64) -> Fraction {
+    let lane = if i%8 < 4 { i%8 } else { 7-i%8 };
+    let center = i%16 >= 6 && i%16 <= 9;
+    if lane == 0 {
+        if p == 6 && center { return part(11,64); }
+        if p == 12 && center { return part(5,18); }
+        if p == 19 && !center { return part(1,2); }
+        if p == 4 { return part(2,3); }
+        if p == 24 { return part(7,12); }
+        if p == 36 { return part(7,8); }
+    } else if lane == 1 {
+        if p == 6 && center { return part(1,3); }
+        if p == 12 { return part(1,16); }
+        if p == 19 { return part(31,64); }
+        if p == 36 { return part(5,6); }
+        if p == 1 { return part(63,64); }
+        if p == 23 { return part(0,1); }
+    } else if lane == 2 {
+        if p == 1 { return part(9,16); }
+        if p == 8 { return part(1,4); }
+        if p == 24 { return part(29,48); }
+        if p == 28 { return part(3,4); }
+        if p == 23 || p == 12 { return part(0,1); }
+        if p == 36 {
+            if i%32 == 5 || i%32 == 26 { return part(25,64); }
+            if i%32 == 13 || i%32 == 18 { return part(15,16); }
+            return part(0,1);
+        }
+    } else {
+        if p == 8 { return part(6,25); }
+        if p == 19 { return part(11,24); }
+        if p == 23 { return part(205,256); }
+    }
+    if p == 1 { return part(1,128); }
+    if p == 25 || p == 23 { return part(p,32); }
+    part(p,40)
+}
+
+fn position(step: u64, i: usize, p: u64) -> u64 {
+    let f = stagger(i,p);
+    if f.num == 0 { return 0; }
+    let num = if i%2 == 0 { f.num } else { f.den-f.num };
+    // 205 times a 2^57-wide cell can overflow a word.
+    (i as u64)*step+(((step as u128)*(num as u128)/(f.den as u128)) as u64)
+}
+
+// A split strictly between endpoints is always positive. Zero means
+// the target third straddles a change or its bracket leaves this cell.
+fn split_third(d: &Cuts, sorted: usize, start: u64, step: u64, high: bool) -> u64 {
+    let offset = if high { step-step/3 } else { step/3 };
+    let j = cuts::bracket(&d,sorted,start+offset);
+    if j == 0 { return 0; }
+    let lo = cuts::x(&d,j-1);
+    let hi = cuts::x(&d,j);
+    if lo < start || hi-start > step { return 0; }
+    let shift = ((hi-lo)*3+4)/8;
+    let x = if high { hi-shift } else { lo+shift };
+    if lo < x && x < hi { x } else { 0 }
+}
+
+fn changed(d: &mut Cuts, sorted: usize, x: u64, bit: bool) -> bool uses alloc {
+    let j = cuts::bracket(&d,sorted,x);
+    cuts::push(&mut d,x,bit);
+    j != 0 && cuts::bit(&d,j) != bit
+}
+
+pub fn inner(s: &mut Search, c: &mut Cache, code: &[Step], d: &mut Cuts) -> bool uses alloc {
+    let step = 1u64 << ((s.w-7) as u32);
+    let parts = [24u64,8,6,16,25,23,1,4,12,19,28,36];
+    let offsets = [0usize,1,2,3,4,6,7,12];
+    for pass in 0usize..7 {
+        let sorted = d.n;
+        let mut exposed = false;
+        for i in 0usize..128 {
+            for j in offsets[pass]..offsets[pass+1] {
+                let x = position(step,i,parts[j]);
+                if x == 0 { continue; }
+                let reply = bit_state::sample(&mut s,&mut c,&code,x,false);
+                if reply == 3 { return false; }
+                if reply != 0 && changed(&mut d,sorted,x,reply == 2) {
+                    exposed = true;
+                    break;
+                }
+            }
+            if exposed { break; }
+        }
+        cuts::sort(&mut d);
+        if cuts::transitions(&d) != 1 { return true; }
+    }
+    let sorted = d.n;
+    for i in 0usize..128 {
+        if i%8 != 3 && i%8 != 4 { continue; }
+        let x = split_third(&d,sorted,(i as u64)*step,step,i%2 == 1);
+        if x == 0 { continue; }
+        let reply = bit_state::sample(&mut s,&mut c,&code,x,false);
+        if reply == 3 { return false; }
+        if reply != 0 && changed(&mut d,sorted,x,reply == 2) { break; }
+    }
+    cuts::sort(&mut d);
+    true
+}
+
+// Largest span first, then largest lower endpoint. A gap longer than
+// one eighth of a root cell can occupy the heap. Its intervals stay
+// disjoint after each split, so 128 cells can hold fewer than 1024 gaps.
+#[derive(Copy)]
+struct Gap { span: u64, lo: u64, bit: bool }
+
+fn higher(a: Gap, b: Gap) -> bool {
+    if a.span != b.span { return a.span > b.span; }
+    if a.lo != b.lo { return a.lo > b.lo; }
+    a.bit && !b.bit
+}
+
+fn queue(heap: &mut [Gap], n: &mut usize, step: u64, lo: u64, span: u64, bit: bool) {
+    let lane = lo/step%8;
+    let threshold = if lane == 1 || lane == 6 { step*5/32 }
+                    else if lane == 3 || lane == 4 { step*9/64 } else { step/8 };
+    if span <= threshold { return; }
+    let item = Gap { span: span, lo: lo, bit: bit };
+    let mut at = n;
+    n += 1;
+    while at != 0 {
+        let parent = (at-1)/2;
+        if !higher(item,heap[parent]) { break; }
+        heap[at] = heap[parent];
+        at = parent;
+    }
+    heap[at] = item;
+}
+
+fn pop(heap: &mut [Gap], n: &mut usize) -> Gap {
+    let top = heap[0];
+    n -= 1;
+    let last = heap[n];
+    let mut at = 0usize;
+    while 2*at+1 < n {
+        let mut next = 2*at+1;
+        if next+1 < n && higher(heap[next+1],heap[next]) { next += 1; }
+        if !higher(heap[next],last) { break; }
+        heap[at] = heap[next];
+        at = next;
+    }
+    heap[at] = last;
+    top
+}
+
+fn split_gap(step: u64, gap: Gap) -> u64 {
+    let lane = gap.lo/step%16;
+    let cell = if lane < 8 { lane } else { 15-lane };
+    let span = gap.span;
+    let shift = if cell == 2 && span > step*5/32 { span/2-span/16 }
+                else if cell == 3 { span/3 }
+                else if cell == 4 { span/4 } else { span/2 };
+    if lane < 8 { gap.lo+shift } else { gap.lo+span-shift }
+}
+
+fn gaps(s: &mut Search, c: &mut Cache, code: &[Step], d: &mut Cuts,
+        step: u64, budget: usize) -> bool uses alloc {
+    let empty = Gap { span: 0, lo: 0, bit: false };
+    let mut heap = [empty;1024];
+    let mut n = 0usize;
+    for i in 1usize..d.n {
+        let bit = cuts::bit(&d,i);
+        if cuts::bit(&d,i-1) == bit {
+            let lo = cuts::x(&d,i-1);
+            queue(&mut heap,&mut n,step,lo,cuts::x(&d,i)-lo,bit);
+        }
+    }
+    let mut left = budget;
+    while n > 0 && left > 0 {
+        let gap = pop(&mut heap,&mut n);
+        let middle = split_gap(step,gap);
+        let probes = [middle,middle-1,middle+1];
+        for i in 0usize..3 {
+            if left == 0 { break; }
+            left -= 1;
+            let x = probes[i];
+            let reply = bit_state::sample(&mut s,&mut c,&code,x,true);
+            if reply == 3 { return false; }
+            if reply == 0 { continue; }
+            cuts::push(&mut d,x,reply == 2);
+            if (reply == 2) != gap.bit {
+                cuts::sort(&mut d);
+                return true;
+            }
+            let first = x-gap.lo;
+            queue(&mut heap,&mut n,step,gap.lo,first,gap.bit);
+            queue(&mut heap,&mut n,step,x,gap.span-first,gap.bit);
+            break;
+        }
+    }
+    cuts::sort(&mut d);
+    true
+}
+
+// Stagger landmarks in 512ths of a cell. Mirror each set of eight
+// cells. The first eight lists are ordinary, the last eight optional.
+fn subdivide(s: &mut Search, c: &mut Cache, code: &[Step], d: &mut Cuts) -> bool uses alloc {
+    let step = 1u64 << ((s.w-7) as u32);
+    let max = u64::MAX >> ((64-s.w) as u32);
+    let parts = [64u64,352,168,430,96,48,
+                 64,448,205,24,
+                 72,192,410,348,112,476,224,16,46,52,
+                 102,416,160,307,32,478,232,
+                 410,96,352,205,480,
+                 448,320,102,176,400,36,288,496,
+                 448,64,307,180,24,
+                 358,82,416,464,
+                 456,488,24, 336,224,304, 92,240,488, 196,24,284,
+                 32,304,228, 160,420,24, 288,224, 56,24];
+    let offsets = [0usize,6,10,20,27,32,40,45,49,52,55,58,61,64,67,69,71];
+    let mut left = if s.extra < 512 { s.extra } else { 512usize };
+    for pass in 0usize..2 {
+        let sorted = d.n;
+        for i in 0usize..128 {
+            let lane = i%16;
+            let list = pass*8+if lane < 8 { lane } else { 15-lane };
+            for j in offsets[list]..offsets[list+1] {
+                let p = if lane < 8 { parts[j] } else { 512-parts[j] };
+                let x = (i as u64)*step+p*(step/512);
+                if x < 64 || x > max-64 { continue; }
+                if pass == 1 {
+                    if left == 0 { cuts::sort(&mut d); return true; }
+                    left -= 1;
+                }
+                let reply = bit_state::sample(&mut s,&mut c,&code,x,pass == 1);
+                if reply == 3 { return false; }
+                if reply != 0 && changed(&mut d,sorted,x,reply == 2) {
+                    cuts::sort(&mut d);
+                    return true;
+                }
+            }
+        }
+        cuts::sort(&mut d);
+        if cuts::transitions(&d) != 2 { return true; }
+    }
+    gaps(&mut s,&mut c,&code,&mut d,step,left)
+}
+
+// Passes over 2048 fine cells. Specify one side of each mirrored pair
+// of sweeps. Each four- or eight-cell pattern repeats over the domain.
+fn pattern(step: u64, depth: usize, pass: usize, lane: usize) -> Fraction {
+    let j = lane%4;
+    if depth == 12 {
+        if pass == 0 { return part(if lane%2 == 0 { 1 } else { 7 },8); }
+        if pass == 6 { return part(if lane%2 == 0 { 7 } else { 1 },8); }
+        if pass == 3 { return part(1,2); }
+        if pass == 1 { return part(if j == 0 { 3 } else { 4 },16); }
+        if step > 32 {
+            let inner = [42u64,48,48,48,48,48,48,35];
+            return part(inner[lane],128);
+        }
+        return part(3,8);
+    }
+    if pass == 0 { return part(1,2); }
+    if pass == 13 { return part(if lane%2 == 0 { 2 } else { 5 },7); }
+    if depth == 8 {
+        let inner = [47u64,50,47,50,20,50,47,50];
+        if pass == 1 { return part(if j == 1 { 36 } else { 31 },128); }
+        if pass == 3 { return part(if j == 3 { 7 } else { 24 },224); }
+        if pass == 4 { return part(inner[lane],128); }
+        if pass == 7 { return part(if j == 2 { 1 } else { 2 },32); }
+        if pass == 9 { return part(if j == 1 { 31 } else { 56 },128); }
+        return part(if j == 0 || j == 3 { 25 } else { 22 },128);
+    }
+    if pass == 1 { return part(1,4); }
+    if depth == 9 {
+        let near = [5u64,4,3,3];
+        if pass == 3 { return part(3,20); }
+        if pass == 4 { return part(if j == 1 { 43 } else { 48 },128); }
+        if pass == 7 { return part(near[j],64); }
+        if pass == 9 { return part(if j == 2 { 77 } else { 75 },175); }
+        if j != 2 { return part(12,64); }
+        return part(if step == 32 { 30 } else { 31 },64);
+    }
+    if pass == 3 { return part(1,8); }
+    if depth == 10 {
+        let inner = [50u64,45,48,45];
+        if pass == 4 { return part(inner[j],120); }
+        if pass == 7 { return part(if lane < 4 { 2 } else { 1 },48); }
+        if pass == 9 { return part(7,16); }
+        return part(if j == 3 { 9 } else { 10 },48);
+    }
+    if pass == 4 { return part(3,8); }
+    if pass == 7 { return part(if lane%2 == 0 { 1 } else { 2 },24); }
+    if pass == 9 { return part(3,7); }
+    part(5,24)
+}
+
+fn offset(step: u64, depth: usize, pass: usize, lane: usize) -> u64 {
+    let mirror = pass == 2 || pass == 5 || (pass == 6 && depth != 12)
+                 || pass == 8 || pass == 10 || pass == 12;
+    let source = if pass == 6 { 3usize } else if mirror { pass-1 } else { pass };
+    let f = if mirror { pattern(step,depth,source,7-lane) }
+            else { pattern(step,depth,pass,lane) };
+    let num = if mirror { f.den-f.num } else { f.num };
+    (step*num+f.den/2)/f.den
+}
+
+pub fn reveal(s: &mut Search, c: &mut Cache, code: &[Step], d: &mut Cuts,
+              edge: u64, depth: usize, single: bool) -> bool uses alloc {
+    if !single && depth == 7 { return subdivide(&mut s,&mut c,&code,&mut d); }
+    let max = u64::MAX >> ((64-s.w) as u32);
+    let step = 1u64 << ((s.w-11) as u32);
+    let mut left = s.extra;
+    let mut sorted = d.n;
+    let passes = if single { 1usize } else if depth == 8 { 15usize }
+                 else if depth == 12 { 7usize } else { 14usize };
+    for pass in 0usize..passes {
+        // At the first retry both final passes split gaps near thirds
+        // using the same sorted prefix, including all earlier offsets.
+        let thirds = depth == 8 && pass >= 13;
+        let high = pass == 14;
+        if thirds && !high {
+            cuts::sort(&mut d);
+            sorted = d.n;
+        }
+        let mut offsets = [0u64;8];
+        for lane in 0usize..8 {
+            if single { offsets[lane] = step/2; }
+            else if thirds {
+                let third = (step*21+32)/64;
+                offsets[lane] = if high { step-third } else { third };
+            } else { offsets[lane] = offset(step,depth,pass,lane); }
+        }
+        for i in 0usize..2048 {
+            if left == 0 { cuts::sort(&mut d); return true; }
+            let start = (i as u64)*step;
+            let mut x = start+offsets[i%8];
+            if thirds && (i%4 == 1 || i%4 == 2) {
+                x = split_third(&d,sorted,start,step,high);
+                if x == 0 { continue; }
+            }
+            if x < edge || x > max-edge { continue; }
+            let j = cuts::bracket(&d,sorted,x);
+            if j == 0 { continue; }
+            let end = cuts::bit(&d,j);
+            left -= 1;
+            let reply = bit_state::sample(&mut s,&mut c,&code,x,true);
+            if reply == 3 { return false; }
+            if reply == 0 { continue; }
+            cuts::push(&mut d,x,reply == 2);
+            if (reply == 2) != end { cuts::sort(&mut d); return true; }
+        }
+    }
+    cuts::sort(&mut d);
+    true
+}
+
+#[test]
+fn reflected_offsets_and_bounded_thirds() uses alloc {
+    let step = 1u64 << 57;
+    assert position(step,4,23) == 4*step+205*(step/256);
+    assert position(step,3,23) == 3*step+51*(step/256);
+    assert position(step,2,36) == 0 && position(step,5,36) == 5*step+39*(step/64);
+    assert offset(1024,8,1,1) == 288 && offset(1024,8,2,6) == 736;
+    assert offset(1024,9,11,2) == 496 && offset(1024,9,12,5) == 528;
+    assert offset(1024,10,9,2) == 448 && offset(1024,11,7,3) == 85;
+    assert offset(1024,12,0,1) == 896 && offset(1024,12,6,1) == 128;
+    let mut d = cuts::new();
+    cuts::push(&mut d,200,false);
+    cuts::push(&mut d,240,false);
+    assert split_third(&d,2,192,64,false) == 215;
+    assert split_third(&d,2,192,64,true) == 225;
+    assert split_third(&d,2,201,64,false) == 0;
+}
+
+#[test]
+fn widest_gaps_break_ties_by_larger_start() {
+    let empty = Gap { span: 0, lo: 0, bit: false };
+    let mut heap = [empty;4];
+    let mut n = 0usize;
+    queue(&mut heap,&mut n,1024,1024,160,true);
+    assert n == 0;
+    queue(&mut heap,&mut n,1024,0,192,true);
+    queue(&mut heap,&mut n,1024,2048,192,false);
+    queue(&mut heap,&mut n,1024,12288,288,true);
+    let a = pop(&mut heap,&mut n);
+    let b = pop(&mut heap,&mut n);
+    let c = pop(&mut heap,&mut n);
+    assert n == 0 && a.lo == 12288 && b.lo == 2048 && c.lo == 0;
+    assert split_gap(1024,a) == 12480 && split_gap(1024,b) == 2132;
+}
+
+#[test]
+fn cached_label_costs_an_attempt_and_opposite_bit_stops_all_passes() uses alloc {
+    let p = pairs::fixture(0);
+    let mut c = queries::checked(p,queries::CONSTANT,1600);
+    for i in 0usize..64 { assert queries::get(&mut c,i as u64,0) == i; }
+    let code = [Step { op: program::FIELD, width: 32, a: 0, b: 0, c: 0 },
+                Step { op: program::FIELD, width: 32, a: 1, b: 0, c: 0 },
+                Step { op: program::XOR, width: 32, a: 0, b: 1, c: 0 }];
+    let mut s = bit_state::start(32,4608,false);
+    let half = 1u64 << 20;
+    let max = 0xffffffffu64;
+    assert queries::get(&mut c,half,max/7) == 64;
+    let mut d = cuts::new();
+    cuts::push(&mut d,0,true);
+    cuts::push(&mut d,max,true);
+    assert reveal(&mut s,&mut c,&code,&mut d,64,8,false);
+    assert c.attempts == 2 && c.bits == 1 && s.left == 4096 && s.extra == 512;
+    assert cuts::transitions(&d) == 2 && cuts::x(&d,1) == 3*half;
+
+    // The coarse pass charges 784 regular probes, then allows up to
+    // 352 extra landmarks and 160 splits of actual remaining gaps.
+    cuts::clear(&mut d);
+    cuts::push(&mut d,0,false);
+    cuts::push(&mut d,1,true);
+    cuts::push(&mut d,2,false);
+    cuts::push(&mut d,max,false);
+    assert reveal(&mut s,&mut c,&code,&mut d,64,7,false);
+    assert s.left == 4096-784 && s.extra == 512 && c.attempts == 2+784+512;
+    assert cuts::transitions(&d) == 2;
+    s.left = 0;
+    assert !inner(&mut s,&mut c,&code,&mut d);
+}

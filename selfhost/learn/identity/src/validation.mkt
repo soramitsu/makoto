@@ -1,0 +1,67 @@
+// Attach interpreter counts only to complete, successful panels. The
+// teacher and emitted target are each called once per validation row.
+// A training refit and any extra memory queries do not enter these totals.
+use std::json::field;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::byte_writer::put;
+use std::byte_writer::number;
+
+pub fn document(arg: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let path = std::file_args::path_argument(arg)?;
+    let raw = match std::file_snapshot::read(&path,67108864) {
+        Ok(data) => data,
+        Err(_) => { return None; },
+    };
+    std::json_object::checked(&raw)
+}
+
+fn panel(d: &[u8], key: &[u8]) -> Option<u64> {
+    let p = field(&d,0,&key);
+    let n = unsigned(&d,field(&d,p,b"inputs"))?;
+    if unsigned(&d,field(&d,p,b"exact")) != Some(n) { return None; }
+    Some(n)
+}
+
+fn observations(d: &[u8]) -> Option<u64> {
+    let n = panel(&d,b"training")?;
+    if n < 2 || n > 65536 || panel(&d,b"random_holdout") != Some(4096u64)
+        || panel(&d,b"boundary_holdout") != Some(512u64) { return None; }
+    let total = n+4608;
+    if unsigned(&d,field(&d,0,b"inputs")) != Some(total)
+        || unsigned(&d,field(&d,0,b"exact")) != Some(total)
+        || !is_value(&d,field(&d,0,b"max_error"),b"0")
+        || !is_value(&d,field(&d,0,b"total_error"),b"0")
+        || !is_value(&d,field(&d,0,b"sampling"),b"\"generated\"")
+        || !is_value(&d,field(&d,0,b"exhaustive"),b"false")
+        || field(&d,0,b"teacher_steps") != d.len()
+        || field(&d,0,b"candidate_steps") != d.len() { return None; }
+    Some(total)
+}
+
+fn projection(arg: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let doc = document(arg)?;
+    let mut tables = graph::tables(&doc)?;
+    graph::model(&doc,0,true,&mut tables)
+}
+
+pub fn fields() -> Option<Vec<u8>> uses alloc,env,fs {
+    let validation = document(4)?;
+    let n = observations(&validation)?;
+    let teacher = projection(2)?;
+    let candidate = projection(3)?;
+    let hash = graph::digest(&teacher)?;
+    let cost = steps::count(&teacher)?;
+    let emitted = steps::count(&candidate)?;
+    let mut out = std::byte_writer::writer();
+    put(&mut out,b"\"teacher_model\":\"sha256:");
+    put(&mut out,&hash);
+    put(&mut out,b"\",\"validation\":{\"teacher_steps\":");
+    number(&mut out,n*cost);
+    put(&mut out,b",\"candidate_steps\":");
+    number(&mut out,n*emitted);
+    put(&mut out,b",");
+    // Preserve the original 64-bit panel seeds and every input digest.
+    put(&mut out,&validation[1..validation.len()]);
+    std::byte_writer::finish(out)
+}

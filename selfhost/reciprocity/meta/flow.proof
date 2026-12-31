@@ -1,0 +1,64 @@
+; Successful executions of fallible Makoto calls. The entry and exit
+; state are explicit. No totality or determinism is assumed. None has
+; no successful transition and ? composes two transitions in order.
+(sort MsState)
+(sort MsWord)
+(type MsAct (-> MsState MsState Prop))
+(type MsInfer (-> MsWord MsState MsWord MsState Prop))
+(type MsEqual (-> MsWord MsWord MsState Prop MsState Prop))
+(type MsProgram (-> MsInfer MsEqual MsWord MsWord MsAct))
+(def MsReturn MsAct
+  (fn s MsState t MsState (Pi p (-> MsState Prop) (-> (p s) (p t)))))
+(def MsFail MsAct (fn s MsState t MsState False))
+(def MsBind (-> (-> MsState MsWord MsState Prop) (-> MsWord MsAct) MsAct)
+  (fn f (-> MsState MsWord MsState Prop) k (-> MsWord MsAct) s MsState t MsState
+    (Pi q Prop (-> (Pi x MsWord r MsState (-> (f s x r) (k x r t) q)) q))))
+(def MsTest (-> (-> MsState Prop MsState Prop) (-> Prop MsAct) MsAct)
+  (fn f (-> MsState Prop MsState Prop) k (-> Prop MsAct) s MsState t MsState
+    (Pi q Prop (-> (Pi b Prop r MsState (-> (f s b r) (k b r t) q)) q))))
+(def MsIf (-> Prop MsAct MsAct MsAct)
+  (fn b Prop yes MsAct no MsAct s MsState t MsState
+    (Or (And b (yes s t)) (And (Not b) (no s t)))))
+(thm MsGuard
+  (Pi b Prop s MsState t MsState (-> (MsIf b MsReturn MsFail s t) b))
+  (fn b Prop s MsState t MsState q (MsIf b MsReturn MsFail s t)
+    (q b (left b (MsReturn s t)) (fn f (And (Not b) False) (right (Not b) False f b)))))
+
+; Only the initial handles and the returned type must be stable.
+; New allocations during inference are permitted. A context-independent
+; invariant can instantiate these two local call contracts.
+(type MsDecode (-> MsState MsWord KT))
+(def MsUnchanged (-> MsDecode MsWord MsState MsState Prop)
+  (fn read MsDecode x MsWord s MsState u MsState
+    (Pi p (-> KT Prop) (-> (p (read u x)) (p (read s x))))))
+(def MsInfers (-> KSig KG MsDecode MsInfer MsWord MsWord MsState Prop)
+  (fn D KSig g KG read MsDecode infer MsInfer x MsWord a MsWord s MsState
+    (Pi v MsWord u MsState (-> (infer x s v u)
+      (And (KHas D g (read s x) (read u v)) (MsUnchanged read a s u))))))
+(def MsCompares (-> KSig KG MsDecode MsEqual Prop)
+  (fn D KSig g KG read MsDecode equal MsEqual
+    (Pi x MsWord y MsWord s MsState b Prop t MsState
+      (-> (equal x y s b t) b (KEqual D g (read s x) (read s y))))))
+(def MsRefines (-> MsProgram Prop)
+  (fn program MsProgram (Pi D KSig g KG read MsDecode infer MsInfer equal MsEqual
+      x MsWord a MsWord s MsState t MsState
+    (-> (MsInfers D g read infer x a s) (MsCompares D g read equal)
+        (program infer equal x a s t) (KHas D g (read s x) (read s a))))))
+; Derive conversion and symmetry of the least simultaneous closures.
+(thm MsConvert (Pi D KSig (KConv (KHas D) (KEqual D)))
+  (fn D KSig g KG x KT a KT b KT d (KHas D g x a) c (KEqual D g a b)
+    R KRel E KRel rules (KRules D R E)
+    (rules (R g x b)
+      (fn use (KUse D R) var (KLookup R) up (KShift R) s (KAscend R) p (KForm R) l (KIntro R)
+        ap (KElim R) z (KLocal R) conv (KConv R E) refl (KRefl E) sym (KSym E) trans (KTrans E)
+        level (KLevelEq E) pc (KCong KPi E) lc (KCong KLam E) ac (KApplyCong E) beta (KBeta R E)
+        zeta (KZeta E) eta (KEta R E) irr (KIrrel R E)
+        (conv g x a b (d R E rules) (c R E rules))))))
+(thm MsSym (Pi D KSig (KSym (KEqual D)))
+  (fn D KSig g KG x KT y KT c (KEqual D g x y) R KRel E KRel rules (KRules D R E)
+    (rules (E g y x)
+      (fn use (KUse D R) var (KLookup R) up (KShift R) s (KAscend R) p (KForm R) l (KIntro R)
+        ap (KElim R) z (KLocal R) conv (KConv R E) refl (KRefl E) sym (KSym E) trans (KTrans E)
+        level (KLevelEq E) pc (KCong KPi E) lc (KCong KLam E) ac (KApplyCong E) beta (KBeta R E)
+        zeta (KZeta E) eta (KEta R E) irr (KIrrel R E)
+        (sym g x y (c R E rules))))))

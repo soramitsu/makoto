@@ -1,0 +1,152 @@
+mod real;
+mod point;
+mod history;
+mod pool;
+mod circulant;
+mod direct;
+mod flip;
+mod study;
+mod attach;
+mod pairs;
+mod diverse;
+
+// Restricted graph6 reader for n=42. Exactly 861 adjacency bits, then
+// three zero padding bits. Records in this file end with LF.
+fn decode(bytes: &[u8], g: &mut [u64]) -> bool {
+    if bytes.len() != 146 || bytes[0] != 105 || bytes[145] != 10 || g.len() < 42 { return false; }
+    for i in 1usize..145 {
+        if bytes[i] < 63 || bytes[i] > 126 { return false; }
+    }
+    if (bytes[144]-63)%8 != 0 { return false; }
+    for i in 0usize..g.len() { g[i] = 0; }
+    let mut at = 0usize;
+    for j in 1usize..42 {
+        for i in 0usize..j {
+            let v = (bytes[1+at/6]-63) as u64;
+            if v & (1u64 << ((5-at%6) as u32)) != 0 {
+                g[i] = g[i] | (1u64 << (j as u32));
+                g[j] = g[j] | (1u64 << (i as u32));
+            }
+            at += 1;
+        }
+    }
+    at == 861 && direct::valid(42,&g)
+}
+
+fn comma(n: u64) uses io { print_str(","); print_uint(n); }
+
+fn audit(data: &[u8]) -> bool uses io, alloc {
+    if data.len() != 328*146 { return false; }
+    let mut all = diverse::store(42);
+    let mut ends = diverse::store(43);
+    let mut g = [0u64;64];
+    let mut next = [0u64;64];
+    for i in 0usize..328 {
+        if !decode(&data[i*146..i*146+146],&mut g) || direct::total(42,&g) != Some(0u64) { return false; }
+        let p = diverse::keep(&mut all,&g,i);
+        if !p.fresh { return false; }
+    }
+    // Identify the starting classes of --diverse by an actual
+    // relabelling (possibly with a colour exchange), not key equality.
+    attach::candidate(0,&mut next);
+    let mut roots = 0usize;
+    for v in 0usize..43 {
+        direct::without(43,&next,v,&mut g);
+        if direct::total(42,&g) != Some(0u64) { continue; }
+        let root = diverse::keep(&mut all,&g,0);
+        if root.fresh { return false; }
+        print_str("# root deletion="); print_uint(v as u64);
+        print_str(" row="); print_uint((root.at+1) as u64); println();
+        roots += 1;
+    }
+    assert roots > 0;
+    let mut seen = [false;328];
+    let mut group = 0usize;
+    let mut sums = [0u64;3];
+    print_str("component,row,key,zero,one,two,distinct_two\n");
+    for i in 0usize..328 {
+        if seen[i] { continue; }
+        group += 1;
+        let mut part = diverse::store(42);
+        let seed = diverse::keep(&mut part,&all.rows[i*42..i*42+42],0);
+        assert seed.fresh;
+        let mut j = 0usize;
+        while j < part.keys.len() {
+            for k in 0usize..42 { g[k] = part.rows[j*42+k]; }
+            let p = diverse::keep(&mut all,&g,i);
+            if p.fresh {
+                print_str("new class outside file");
+                for k in 0usize..42 { comma(g[k]); }
+                println(); return false;
+            }
+            assert !seen[p.at];
+            seen[p.at] = true;
+            let ext = diverse::extensions(42,&g);
+            let check = attach::solve(42,&g);
+            assert ext.zero == check.zero && ext.one == check.one;
+            if ext.zero+ext.one > 0 {
+                diverse::grow(42,&g,check.best,&mut next);
+                let target = if ext.zero > 0 { 0u64 } else { 1u64 };
+                assert direct::total(43,&next) == Some(target);
+                print_str("candidate");
+                for k in 0usize..43 { comma(next[k]); }
+                println();
+            }
+            for k in 0usize..ext.two.len() {
+                diverse::grow(42,&g,ext.two[k],&mut next);
+                assert direct::total(43,&next) == Some(2u64);
+                let endpoint = diverse::keep(&mut ends,&next,i);
+                assert endpoint.at < ends.keys.len();
+            }
+            sums[0] += ext.zero; sums[1] += ext.one; sums[2] += ext.two.len() as u64;
+            print_uint(group as u64); comma((p.at+1) as u64); comma(part.keys[j]);
+            comma(ext.zero); comma(ext.one); comma(ext.two.len() as u64); comma(ends.keys.len() as u64); println();
+            diverse::expand(&mut part,j);
+            j += 1;
+        }
+        print_str("# component="); print_uint(group as u64);
+        print_str(" size="); print_uint(j as u64); println();
+    }
+    for i in 0usize..328 { assert seen[i]; }
+    print_str("# total=328 zero="); print_uint(sums[0]);
+    print_str(" one="); print_uint(sums[1]); print_str(" two="); print_uint(sums[2]);
+    print_str(" classes_with_two="); print_uint(ends.keys.len() as u64); println();
+    true
+}
+
+fn load(path: &[u8]) -> Result<bool,i64> uses alloc, fs, io {
+    let data = std::fs::read(&path,47888)?;
+    Ok(audit(&data))
+}
+
+fn main() -> u8 uses io, fs, alloc, env {
+    let mut path = [0u8;4096];
+    let n = os_arg(1,&mut path);
+    let mut rest = [0u8;1];
+    if n > 0 && os_arg(2,&mut rest) == -2 {
+        match load(&path[0..n as usize]) {
+            Ok(data) => { if data { return 0; } },
+            Err(e) => {}
+        }
+    }
+    eprint_bytes(b"expected the 328-record graph6 file or found an unlisted class\n");
+    1
+}
+
+#[test]
+fn format_controls() {
+    let mut record = [63u8;146];
+    record[0] = 105; record[145] = 10;
+    record[1] = 63+32+8; record[144] = 63+8;
+    let mut g = [0u64;64];
+    assert decode(&record,&mut g);
+    assert g[0] == 2 && g[1] == 5 && g[2] == 2 && g[41] == 1u64 << 40;
+    assert !decode(&record[0..145],&mut g);
+    record[144] += 1;
+    assert !decode(&record,&mut g);
+    record[144] -= 1; record[77] = 62;
+    assert !decode(&record,&mut g);
+    record[77] = 63; record[0] = 104;
+    assert !decode(&record,&mut g);
+}
+

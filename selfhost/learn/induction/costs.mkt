@@ -1,0 +1,154 @@
+// Typed operator frequencies. Counts start at zero and are smoothed
+// once, when the table is frozen for a new search. Both arrays use
+// the same layout: 24 operators, five source widths, five result widths.
+use program::Step;
+
+pub const WORDS: usize = 600;
+
+pub fn slot(width: usize) -> usize {
+    match width {
+        1 => 0,
+        8 => 1,
+        16 => 2,
+        32 => 3,
+        64 => 4,
+        _ => 5,
+    }
+}
+
+fn key(op: usize, from: usize, to: usize) -> usize {
+    let a = slot(from);
+    let b = slot(to);
+    if op < program::NOT || op > program::IF || a >= 5 || b >= 5 { return WORDS; }
+    25*(op-program::NOT)+5*a+b
+}
+
+// The search has already removed dead instructions. Count each retained
+// node once even when it supplies multiple arguments. For a conditional
+// the input type is the arm type, independent of its boolean guard.
+pub fn record(code: &[Step], counts: &mut [usize]) -> bool {
+    if counts.len() != WORDS || !program::valid(&code) { return false; }
+    let mut added = [0usize;600];
+    for i in 0usize..code.len() {
+        let s = code[i];
+        if s.op == program::FIELD || s.op == program::LITERAL { continue; }
+        let from = if s.op == program::IF { s.width } else { code[s.a].width };
+        let at = key(s.op,from,s.width);
+        added[at] += 1;
+    }
+    // Leave room for the pseudocount. On failure retain the whole
+    // previous corpus, without adding a partial program.
+    for i in 0usize..WORDS {
+        if counts[i] >= usize::MAX-added[i] { return false; }
+    }
+    for i in 0usize..WORDS { counts[i] += added[i]; }
+    true
+}
+
+pub fn finish(counts: &[usize], table: &mut [usize]) -> bool {
+    if counts.len() != WORDS || table.len() != WORDS { return false; }
+    let mut largest = 0usize;
+    for i in 0usize..WORDS {
+        if counts[i] > largest { largest = counts[i]; }
+    }
+    if largest == 0 || largest == usize::MAX { return false; }
+    for i in 0usize..WORDS {
+        // ceil((largest+1)/(count+1))-1 = floor(largest/(count+1)).
+        // Its bit length is the rounded-up logarithm of the smoothed
+        // ratio. Cap the surcharge at three even for unseen operators.
+        let ratio = largest/(counts[i]+1);
+        table[i] = if ratio == 0 { 1usize } else if ratio == 1 { 2usize }
+                   else if ratio <= 3 { 3usize } else { 4usize };
+    }
+    true
+}
+
+pub fn valid(table: &[usize]) -> bool {
+    if table.len() == 0 { return true; }
+    if table.len() != WORDS { return false; }
+    for i in 0usize..WORDS {
+        if table[i] == 0 || table[i] > 4 { return false; }
+    }
+    true
+}
+
+// A zero return identifies an invalid lookup. An empty table means
+// syntax-size ordering, with unit cost for every production.
+pub fn get(table: &[usize], op: usize, from: usize, to: usize) -> usize {
+    if table.len() == 0 || op == program::FIELD || op == program::LITERAL { return 1; }
+    let at = key(op,from,to);
+    if table.len() != WORDS || at == WORDS { return 0; }
+    table[at]
+}
+
+#[test]
+fn smoothed_frequencies_and_unit_order() {
+    let first = Step { op: program::FIELD, width: 8, a: 0, b: 0, c: 0 };
+    let mut code = [first;3];
+    code[1] = Step { op: program::FIELD, width: 8, a: 1, b: 0, c: 0 };
+    let mut counts = [0usize;600];
+    let mut table = [0usize;600];
+    assert valid(&table[0..0]) && get(&table[0..0],program::DIV,8,8) == 1;
+    assert record(&code[0..2],&mut counts) && !finish(&counts,&mut table);
+    let ops = [program::ADD_WRAP,program::SUB_WRAP,program::MUL_WRAP,program::AND];
+    let repetitions = [7usize,3,1,0];
+    for i in 0usize..4 {
+        code[2] = Step { op: ops[i], width: 8, a: 0, b: 1, c: 0 };
+        for n in 0usize..repetitions[i] { assert record(&code,&mut counts); }
+    }
+    assert finish(&counts,&mut table) && valid(&table);
+    for i in 0usize..4 { assert get(&table,ops[i],8,8) == i+1; }
+    assert get(&table,program::ADD,8,8) == 4 && get(&table,program::ADD_WRAP,16,16) == 4;
+    assert get(&table,program::LITERAL,8,8) == 1 && get(&table,program::FIELD,8,8) == 1;
+    // One more observation crosses the exact factor-of-two boundary.
+    code[2] = Step { op: ops[0], width: 8, a: 0, b: 1, c: 0 };
+    assert record(&code,&mut counts) && finish(&counts,&mut table);
+    assert get(&table,ops[1],8,8) == 3 && get(&table,ops[2],8,8) == 4;
+}
+
+#[test]
+fn shared_operands_and_typed_keys() {
+    let first = Step { op: program::FIELD, width: 8, a: 0, b: 0, c: 0 };
+    let mut code = [first;6];
+    code[1] = Step { op: program::CAST, width: 16, a: 0, b: 0, c: 0 };
+    code[2] = Step { op: program::NOT, width: 16, a: 1, b: 0, c: 0 };
+    code[3] = Step { op: program::LT, width: 1, a: 1, b: 2, c: 0 };
+    code[4] = Step { op: program::NOT, width: 1, a: 3, b: 0, c: 0 };
+    code[5] = Step { op: program::IF, width: 16, a: 4, b: 1, c: 2 };
+    let mut counts = [0usize;600];
+    let mut table = [0usize;600];
+    assert record(&code,&mut counts) && finish(&counts,&mut table);
+    assert get(&table,program::CAST,8,16) == 1 && get(&table,program::CAST,16,8) == 2;
+    assert get(&table,program::WRAP,8,16) == 2 && get(&table,program::NOT,1,1) == 1;
+    assert get(&table,program::LT,16,1) == 1 && get(&table,program::LT,8,1) == 2;
+    assert get(&table,program::IF,16,16) == 1 && get(&table,program::IF,1,16) == 2;
+    let mut total = 0usize;
+    for i in 0usize..WORDS { total += counts[i]; }
+    assert total == 5;
+}
+
+#[test]
+fn malformed_counts_and_overflow_are_atomic() {
+    let field = Step { op: program::FIELD, width: 8, a: 0, b: 0, c: 0 };
+    let mut code = [field;3];
+    code[1] = Step { op: program::NOT, width: 8, a: 0, b: 0, c: 0 };
+    code[2] = Step { op: program::ADD, width: 8, a: 0, b: 2, c: 0 };
+    let mut counts = [0usize;600];
+    let mut table = [1usize;600];
+    let unary = key(program::NOT,8,8);
+    let binary = key(program::ADD,8,8);
+    assert !record(&code,&mut counts) && counts[unary] == 0;
+    code[2] = Step { op: program::ADD, width: 8, a: 0, b: 1, c: 0 };
+    assert !record(&code,&mut counts[0..599]);
+    counts[binary] = usize::MAX-1;
+    assert !record(&code,&mut counts) && counts[unary] == 0 && counts[binary] == usize::MAX-1;
+    assert finish(&counts,&mut table);
+    assert table[unary] == 4 && table[binary] == 1;
+    counts[binary] = usize::MAX;
+    assert !finish(&counts,&mut table) && table[unary] == 4 && table[binary] == 1;
+    assert !valid(&table[0..599]) && get(&table,26,8,8) == 0;
+    table[0] = 0;
+    assert !valid(&table);
+    table[0] = 5;
+    assert !valid(&table);
+}

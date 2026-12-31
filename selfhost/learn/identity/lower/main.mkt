@@ -1,0 +1,137 @@
+// Convert one supported reader closure on a checked, locked source
+// stream into the executable Core fields needed by the model encoder.
+// No source validation or proof admission takes place here.
+mod items;
+mod layouts;
+mod modules;
+mod symbols;
+mod tokens;
+mod number;
+mod emit;
+mod lex;
+use items::Scope;
+use items::Reader;
+use lex::at;
+use lex::next;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+const LIMIT: usize = 16777216;
+
+fn declaration(s: &[u8], m: &Scope, f: &Reader, types: &mut Vec<usize>,
+               defs: &mut Writer, out: &mut Writer) -> Option<()> uses alloc {
+    let mut formal = writer();
+    let end = layouts::annotation(&s,&m,f.ann,32,&mut types,&mut defs,&mut formal)?;
+    if end != next(&s,f.ann) { return None; }
+    let ty = finish(formal)?;
+    put(&mut out,b"{\"test\":false,\"partial\":false,\"effects\":[],\"intrinsic\":null,\"params\":[{\"local\":0,\"mode\":");
+    if f.borrow { put(&mut out,b"\"Ref\""); } else { put(&mut out,b"\"Value\""); }
+    put(&mut out,b"}],\"locals\":[{\"ghost\":false,\"ty\":");
+    put(&mut out,&ty);
+    put(&mut out,b"},{\"ghost\":false,\"ty\":");
+    if !layouts::scalar(&s,f.output,&mut out) { return None; }
+    put(&mut out,b"}],\"ret\":");
+    if !layouts::scalar(&s,f.output,&mut out) { return None; }
+    put(&mut out,b",\"body\":[{\"kind\":");
+    Some(())
+}
+
+// A forwarding call may lend the whole record or one of its subrecords.
+// Resolve it against the same declaration selected by the compiler.
+fn forward(s: &[u8], m: &Scope, f: &Reader, first: usize, id: usize,
+           out: &mut Writer) -> Option<Reader> uses alloc {
+    let open = next(&s,first);
+    let close = tokens::closing(&s,open);
+    let amp = next(&s,open);
+    if !at(&s,amp,b"&") || next(&s,close) != f.close { return None; }
+    let empty = [0u64;1];
+    let g = items::reader(&s,&m,&s[first..lex::end(&s,first)])?;
+    if !g.borrow || !lex::same_token(&s,f.output,g.output)
+        || symbols::find_fn(&empty[0..0],&s,first) != g.id { return None; }
+    put(&mut out,b"{\"Call\":{\"args\":[{\"Shared\":");
+    let target = layouts::place(&s,&m,&f,next(&s,amp),close,&mut out)?;
+    if !lex::same_token(&s,target,g.ann) { return None; }
+    put(&mut out,b"}],\"callee\":{\"Fn\":");
+    number(&mut out,id as u64);
+    put(&mut out,b"},\"dst\":1,\"ghost_args\":[]}}");
+    Some(g)
+}
+
+fn lower(s: &[u8], owner: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !lex::valid_source(&s) { return None; }
+    let m = items::scope(&s,&owner)?;
+    let mut f = items::reader(&s,&m,&name)?;
+    let mut types: Vec<usize> = vec_new();
+    let mut defs = writer();
+    let mut out = writer();
+    let mut seen = [0usize;64];
+    let mut complete = false;
+    put(&mut out,b"{\"fns\":[");
+    for i in 0usize..64 {
+        for j in 0usize..i { if seen[j] == f.id { return None; } }
+        seen[i] = f.id;
+        if i != 0 { put(&mut out,b","); }
+        declaration(&s,&m,&f,&mut types,&mut defs,&mut out)?;
+        let first = next(&s,f.open);
+        if !lex::ident(&s,first) { return None; }
+        let call = at(&s,next(&s,first),b"(");
+        if call {
+            let g = forward(&s,&m,&f,first,i+1,&mut out)?;
+            f = g;
+        } else {
+            if !at(&s,next(&s,first),b".") { return None; }
+            put(&mut out,b"{\"Let\":{\"dst\":1,\"rv\":{\"Load\":");
+            let selected = layouts::place(&s,&m,&f,first,f.close,&mut out)?;
+            if !lex::same_token(&s,selected,f.output) { return None; }
+            put(&mut out,b"}}}");
+        }
+        put(&mut out,b"},{\"kind\":{\"Return\":{\"value\":{\"Copy\":1}}}}]}");
+        if !call { complete = true; break; }
+    }
+    if !complete { return None; }
+    let records = finish(defs)?;
+    put(&mut out,b"],\"types\":[");
+    put(&mut out,&records);
+    put(&mut out,b"],\"consts\":[]}");
+    let size = std::byte_writer::length(&out)?;
+    if size > LIMIT { return None; }
+    finish(out)
+}
+
+fn input() -> Option<Vec<u8>> uses alloc, io {
+    let mut bytes: Vec<u8> = vec_new();
+    for i in 0usize..LIMIT+1 {
+        match read_byte() {
+            None => { return Some(bytes); },
+            Some(b) => {
+                if i == LIMIT || !vec_try_reserve(&mut bytes,1) { return None; }
+                vec_push(&mut bytes,b);
+            },
+        }
+    }
+    None
+}
+
+fn name(s: &[u8]) -> bool { lex::ident(&s,0) && lex::end(&s,0) == s.len() }
+
+fn main() -> u8 uses env, io, alloc {
+    let mut owner = [0u8;512];
+    let mut entry = [0u8;512];
+    let mut extra = [0u8;1];
+    let a = os_arg(1,&mut owner);
+    let b = os_arg(2,&mut entry);
+    if a <= 0 || b <= 0 || a > owner.len() as i64 || b > entry.len() as i64
+        || os_arg(3,&mut extra) != -2 || !name(&owner[0..a as usize]) || !name(&entry[0..b as usize]) {
+        eprint_bytes(b"usage: lower MODULE ENTRY\n");
+        return 2;
+    }
+    let data = match input() { Some(v) => v, None => { return 1; }, };
+    let answer = lower(&data,&owner[0..a as usize],&entry[0..b as usize]);
+    match answer {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"unsupported or ambiguous record reader\n"); 1 },
+    }
+}

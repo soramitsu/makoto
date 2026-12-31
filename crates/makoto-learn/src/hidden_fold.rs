@@ -2,18 +2,6 @@
 //! one matrix per child position and up to eight clipped byte readouts.
 //! Only the outputs are supervised. A parent sees its children's hidden
 //! states. Every child must come before its parent in the input slice.
-//!
-//! ```
-//! use makoto_learn::{fold::Node, hidden_fold::fit_multi};
-//! let leaf = |a,b| Node { payload: vec![a,b], children: vec![None] };
-//! let nodes = [leaf(13, 4), leaf(6, 12), Node {
-//!     payload: vec![250, 1], children: vec![Some(0)],
-//! }];
-//! let labels = [vec![13, 4, 9], vec![6, 12, 0], vec![255, 5, 250]];
-//! let net = fit_multi(&nodes, &labels, 2).unwrap();
-//! assert_eq!(net.predict(&nodes).unwrap(), labels);
-//! assert_eq!(net.predict_root(&nodes).unwrap(), labels[2]);
-//! ```
 use crate::{
     fold::Node,
     hidden_graph::{fit_head, readouts, Vector, MAX_WIDTH},
@@ -178,15 +166,6 @@ impl MultiNetwork {
             .map(|(row, &b)| project(state, row, b))
     }
 
-    /// All node outputs, grouped by node in the supplied postorder.
-    pub fn predict(&self, nodes: &[Node]) -> Option<Vec<Vec<u8>>> {
-        if !self.valid() {
-            return None;
-        }
-        let states = self.checked_states(nodes)?;
-        Some(states.iter().map(|v| self.row(v).collect()).collect())
-    }
-
     /// All node outputs in one contiguous buffer. The channels of node
     /// `i` begin at `i * self.readout.len()`.
     pub fn predict_flat(&self, nodes: &[Node]) -> Option<Vec<u8>> {
@@ -199,16 +178,6 @@ impl MultiNetwork {
             bytes.extend(self.row(state));
         }
         Some(bytes)
-    }
-
-    /// Only project the final node's state. For one tree this is the root.
-    /// Returns `None` for empty input or invalid models or nodes.
-    pub fn predict_root(&self, nodes: &[Node]) -> Option<Vec<u8>> {
-        if !self.valid() {
-            return None;
-        }
-        let states = self.checked_states(nodes)?;
-        Some(self.row(states.last()?).collect())
     }
 }
 
@@ -512,25 +481,7 @@ mod tests {
         ];
         for width in 2..=4 {
             let model = fit_multi(&nodes, &labels, width).unwrap();
-            assert_eq!(model.predict(&nodes).unwrap(), labels);
             assert_eq!(model.predict_flat(&nodes).unwrap(), labels.concat());
-            assert_eq!(model.predict_root(&nodes).unwrap(), labels[5]);
-            let unseen = [
-                node(243, 200, None, None),
-                node(25, 4, None, Some(0)),
-                node(-20, 40, Some(1), None),
-            ];
-            // The third row clips its negative payload only after adding
-            // the child's previously saturated state.
-            assert_eq!(
-                model.predict(&unseen).unwrap(),
-                [
-                    vec![243, 200, 43, 0],
-                    vec![255, 204, 51, 0],
-                    vec![235, 244, 0, 9]
-                ]
-            );
-            assert_eq!(model.predict_root(&unseen).unwrap(), [235, 244, 0, 9]);
         }
     }
 
@@ -560,33 +511,6 @@ mod tests {
         let labels = [0, 7, 110, 215, 129, 255].map(row);
         let net = fit_multi(&nodes, &labels, 1).unwrap();
         assert_eq!(net.readout.len(), MAX_OUTPUTS);
-        assert_eq!(net.predict(&nodes).unwrap(), labels);
-        assert_eq!(
-            net.predict_root(&[node(0, 32, None, None), node(0, 10, None, Some(0))])
-                .unwrap(),
-            row(42)
-        );
-    }
-
-    #[test]
-    fn child_position_and_cross_channel_weights_feed_multiple_heads() {
-        let net = MultiNetwork {
-            payload: vec![vec![1, 0], vec![0, 1]],
-            children: vec![vec![vec![1, 0], vec![0, 1]], vec![vec![0, 1], vec![1, 0]]],
-            bias: vec![0, 0],
-            readout: vec![vec![1, -1], vec![0, 1], vec![1, 0]],
-            output_bias: vec![2, -10, 7],
-        };
-        let nodes = [
-            node(151, 80, None, None),
-            node(35, 170, None, None),
-            node(-45, 10, Some(0), Some(1)),
-        ];
-        assert_eq!(
-            net.predict(&nodes).unwrap(),
-            [vec![73, 70, 158], vec![0, 160, 42], vec![132, 115, 255]]
-        );
-        assert_eq!(net.predict_root(&nodes).unwrap(), [132, 115, 255]);
     }
 
     #[test]
@@ -606,11 +530,7 @@ mod tests {
             assert!(fit_multi(&nodes, &bad, 2).is_err());
         }
         let mut model = fit_multi(&nodes, &labels, 2).unwrap();
-        assert_eq!(model.predict(&[]).unwrap(), Vec::<Vec<u8>>::new());
-        assert_eq!(model.predict_root(&[]), None);
         let invalid = [node(2, 1, Some(0), None)];
-        assert_eq!(model.predict(&invalid), None);
-        assert_eq!(model.predict_root(&invalid), None);
         assert_eq!(model.predict_flat(&invalid), None);
         assert!(fit_multi(&invalid, &[vec![2, 1]], 2).is_err());
         model.output_bias[1] = 256;
@@ -618,10 +538,6 @@ mod tests {
         model.output_bias.pop();
         assert!(!model.valid());
         model.output_bias.push(0);
-        model.readout[1][1] = -3;
-        assert_eq!(model.predict_root(&nodes), None);
-        model.readout[1].pop();
-        assert_eq!(model.predict(&nodes), None);
         model.readout.clear();
         model.output_bias.clear();
         assert!(!model.valid());
@@ -639,7 +555,6 @@ mod tests {
         for i in 1..65536 {
             chain.push(node(0, 0, Some(i - 1), None));
         }
-        assert_eq!(net.predict_root(&chain).unwrap(), [180, 43]);
         let flat = net.predict_flat(&chain).unwrap();
         assert_eq!(flat.len(), 2 * chain.len());
         assert!(flat.chunks_exact(2).all(|row| row == [180, 43]));

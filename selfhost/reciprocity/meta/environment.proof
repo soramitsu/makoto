@@ -1,0 +1,99 @@
+; A table lists requirements on a binary relation. An entry may be
+; retrieved only if it follows for *every* relation satisfying them.
+(type KsTable (-> KSig Prop))
+(def KsLookup (-> KsTable KSig)
+  (fn T KsTable x KT a KT (Pi R KSig (-> (T R) (R x a)))))
+(def KsInsert (-> KsTable KT KT KsTable)
+  (fn T KsTable x KT a KT R KSig (And (T R) (R x a))))
+(thm KsPrevious
+  (Pi T KsTable x KT a KT y KT b KT
+    (-> (KsLookup T y b) (KsLookup (KsInsert T x a) y b)))
+  (fn T KsTable x KT a KT y KT b KT prev (KsLookup T y b)
+    R KSig v (KsInsert T x a R) (prev R (left (T R) (R x a) v))))
+(thm KsLatest
+  (Pi T KsTable x KT a KT (KsLookup (KsInsert T x a) x a))
+  (fn T KsTable x KT a KT R KSig v (KsInsert T x a R) (right (T R) (R x a) v)))
+(def KsMember (-> KH KSig) (fn h KH (KIn (KDen h) (KStack h) KNil)))
+(thm KsConstants (Pi h KH T KsTable
+    (-> (T (KsMember h)) (KConstants (KDen h) (KStack h) (KsLookup T))))
+  (fn h KH T KsTable prev (T (KsMember h)) x KT a KT found (KsLookup T x a)
+    (found (KsMember h) prev)))
+
+; Primitive interpretations and sealed proofs are constant terms.
+(def KsLiteral (-> V KT)
+  (fn x V s KSortOp v KV w KUnary i KBinary p KBinary l KBinary a KBinary z KBinary r V x))
+(thm KsLiteralIn
+  (Pi h KH x V a V (-> (mem x a) (KsMember h (KsLiteral x) (KsLiteral a))))
+  (fn h KH x V a V m (mem x a) r V ok (KStack h KNil r) m))
+(def KsRun (-> KSig KT KT Prop)
+  (fn D KSig x KT a KT (Or (MeAccept MsSmall D KNil x a) (MeAccept MsArchive D KNil x a))))
+(thm KsRunType (Pi D KSig x KT a KT (-> (KsRun D x a) (KHas D KNil x a)))
+  (fn D KSig x KT a KT run (KsRun D x a)
+    (run (KHas D KNil x a) (MeSmall D KNil x a) (MeArchive D KNil x a))))
+; Case split between transparent entries (or an opaque definition
+; interpreted by its witness) and a sealed theorem. For a sealed theorem
+; the original type must itself have been checked at sort zero.
+(def KsPublish (-> KSig KT KT Prop)
+  (fn D KSig x KT a KT (Or (KsRun D x a)
+    (Pi q Prop (-> (Pi witness KT
+      (-> (KsRun D witness a) (KHas D KNil a (KSort UvZero))
+          (Pi p (-> KT Prop) (-> (p (KsLiteral VEmpty)) (p x))) q)) q)))))
+(def KsStep (-> (-> KsTable Prop) Prop)
+  (fn P (-> KsTable Prop) (Pi T KsTable x KT a KT
+    (-> (P T) (KsPublish (KsLookup T) x a) (P (KsInsert T x a))))))
+(def KsReach (-> KsTable KsTable Prop)
+  (fn base KsTable final KsTable
+    (Pi P (-> KsTable Prop) (-> (P base) (KsStep P) (P final)))))
+(thm KsSealed
+  (-> VTheory (Pi h KH (-> (KHierarchy h) (Pi x KT a KT
+    (-> (KsMember h x a) (KsMember h a (KSort UvZero)) (KsMember h (KsLiteral VEmpty) a))))))
+  (fn t VTheory h KH rank (KHierarchy h) x KT a KT m (KsMember h x a)
+    ty (KsMember h a (KSort UvZero)) r V ok (KStack h KNil r)
+    (let A (KDen h a r) (let X (KDen h x r)
+      (rank (mem VEmpty A)
+        (fn z (KHZero h) n (KHNext h) e (KHExt h) s (KHSmall h) b (KHLarge h)
+          (VMove X VEmpty A
+            (VProofEmpty t A X (VCast (h UvZero) VProp A z (ty r ok)) (m r ok))
+            (m r ok))))))))
+(thm KsPreserve
+  (-> VTheory (Pi h KH (-> (KHierarchy h) (KsStep (fn T KsTable (T (KsMember h)))))))
+  (fn t VTheory h KH rank (KHierarchy h) T KsTable x KT a KT prev (T (KsMember h))
+      valid (KsPublish (KsLookup T) x a)
+    (let D (KsLookup T) (let R (KsMember h)
+    (let sound (KTypingSound t (KDen h) (KStack h) h D rank (KBuildModel t h)
+                  (KsConstants h T prev) KNil)
+      (pair (T R) (R x a) prev
+        (valid (R x a)
+          (fn run (KsRun D x a) (sound x a (KsRunType D x a run)))
+          (fn sealed (Pi q Prop (-> (Pi w KT
+                (-> (KsRun D w a) (KHas D KNil a (KSort UvZero))
+                    (Pi p (-> KT Prop) (-> (p (KsLiteral VEmpty)) (p x))) q)) q))
+            (sealed (R x a)
+              (fn w KT run (KsRun D w a) ty (KHas D KNil a (KSort UvZero))
+                  id (Pi p (-> KT Prop) (-> (p (KsLiteral VEmpty)) (p x)))
+                (id (fn v KT (R v a))
+                  (KsSealed t h rank w a (sound w a (KsRunType D w a run))
+                    (sound a (KSort UvZero) ty)))))))))))))
+(thm KsChain
+  (-> VTheory (Pi h KH base KsTable T KsTable
+    (-> (KHierarchy h) (base (KsMember h)) (KsReach base T)
+        (KConstants (KDen h) (KStack h) (KsLookup T)))))
+  (fn t VTheory h KH base KsTable T KsTable rank (KHierarchy h)
+    init (base (KsMember h)) seq (KsReach base T)
+    (KsConstants h T (seq (fn E KsTable (E (KsMember h))) init (KsPreserve t h rank)))))
+(thm KsResult
+  (-> VTheory (Pi h KH base KsTable T KsTable
+    (-> (KHierarchy h) (base (KsMember h)) (KsReach base T)
+      (Pi x KT a KT (-> (KsRun (KsLookup T) x a) (KsMember h x a))))))
+  (fn t VTheory h KH base KsTable T KsTable rank (KHierarchy h)
+      init (base (KsMember h)) seq (KsReach base T) x KT a KT run (KsRun (KsLookup T) x a)
+    (KTypingSound t (KDen h) (KStack h) h (KsLookup T) rank (KBuildModel t h)
+      (KsChain t h base T rank init seq) KNil x a (KsRunType (KsLookup T) x a run))))
+(thm KsNoFalse
+  (-> VTheory (Pi h KH base KsTable T KsTable
+    (-> (KHierarchy h) (base (KsMember h)) (KsReach base T)
+      (Pi x KT (Not (KsRun (KsLookup T) x KAbsurd))))))
+  (fn t VTheory h KH base KsTable T KsTable rank (KHierarchy h)
+    init (base (KsMember h)) seq (KsReach base T) x KT run (KsRun (KsLookup T) x KAbsurd)
+    (KAbsurdEmpty t (KDen h) (KStack h) h rank (KBuildModel t h) VEmpty (KDen h x VEmpty)
+      (KsResult t h base T rank init seq x KAbsurd run VEmpty (VRefl VEmpty)))))

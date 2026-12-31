@@ -1,0 +1,395 @@
+// Modulo p the constant term of the regular-six equation vanishes
+// for a regular five. Use its homogeneous form, even at bad primes.
+// s is the coefficient vector for the first three anchors.
+pub fn multiply(s: &mut [usize], a: usize, b: usize) {
+    let mut i = 5usize;
+    while i > 0 {
+        s[i] = (s[i]*b+s[i-1]*a)%251;
+        i = i-1;
+    }
+    s[0] = s[0]*b%251;
+}
+
+pub fn test_five(s: &[usize]) -> bool {
+    let u = s[1]+251-s[5];
+    u*u%251 == 4*s[0]*(s[0]+s[2]+s[4])%251
+}
+
+// Make two predictions before reading any exact pair labels. Priority
+// within a tier follows the same shuffle as the ordinary benchmark.
+pub fn rank(three: &[BigInt], vals: &[BigInt], rng: &[u64], order: &mut [usize], score: &mut [usize]) -> usize {
+    let n = vals.len()/2;
+    assert n <= 15;
+    let mut s = [0usize;6];
+    s[0] = 1;
+    for i in 0usize..3 {
+        let x = sixths::get(&three,i);
+        multiply(&mut s,arrivals::small(x.n,251),arrivals::small(x.d,251));
+    }
+    let mut square = [false;251];
+    for i in 0usize..251 { square[i*i%251] = true; }
+    let mut num = [0usize;15];
+    let mut den = [0usize;15];
+    let mut count = 0usize;
+    for i in 0usize..n {
+        let x = sixths::get(&vals,i);
+        num[i] = arrivals::small(x.n,251);
+        den[i] = arrivals::small(x.d,251);
+        let mut four = s;
+        multiply(&mut four,num[i],den[i]);
+        for j in 0usize..i {
+            let mut five = four;
+            multiply(&mut five,num[j],den[j]);
+            let id = i*n+j;
+            let d = den[i]*den[j]%251;
+            let good = square[(d+num[i]*num[j])*d%251];
+            if good { score[id] = 1; }
+            if test_five(&five) { score[id] += 2; }
+            order[count] = id;
+            count += 1;
+        }
+    }
+    let mut copy = [rng[0]];
+    let mut left = count;
+    while left > 1 {
+        let k = (history::word(&mut copy)%(left as u64)) as usize;
+        left = left-1;
+        let v = order[left]; order[left] = order[k]; order[k] = v;
+    }
+    count
+}
+
+// A pair of fourths with an edge gives five compatible entries. Three
+// fourths with all three edges give six. The full search below also
+// tests the join across trials, independently of this experiment.
+fn features(vals: &[BigInt], entries: &[usize], n: usize, m: usize, rows: &mut [usize]) {
+    let a = entries[m]/256;
+    let b = entries[m]/16%16;
+    let c = entries[m]%16;
+    assert a < n && b < a && c < b;
+    let mut bits = [0usize;3];
+    let mut neg = 0usize;
+    let indices = [a,b,c];
+    for h in 0usize..3 {
+        let x = sixths::get(&vals,indices[h]);
+        bits[h] = fifths::bits(triangles::height(x)) as usize;
+        if x.n < 0 { neg += 1; }
+        let mut j = h;
+        while j > 0 && bits[j-1] > bits[j] {
+            let k = bits[j]; bits[j] = bits[j-1]; bits[j-1] = k;
+            j = j-1;
+        }
+    }
+    for j in 0usize..3 { rows[j] = bits[j]; }
+    rows[3] = neg;
+}
+
+fn account(hits: &[usize], out: &mut [usize]) {
+    let mut wedge = 0usize;
+    let mut full = 0usize;
+    for i in 0usize..3 {
+        out[0] += hits[i];
+        if hits[i] >= 2 { wedge += 1; }
+        if hits[i] == 3 { full += 1; }
+    }
+    out[1] += wedge;
+    if wedge > 0 { out[2] += 1; }
+    out[3] += full;
+    if full > 0 { out[4] += 1; }
+}
+
+fn guided(vals: &[BigInt], items: &[usize], order: &[usize], tiers: &[usize], exact: &[usize], out: &mut [usize]) uses alloc {
+    let mut got = [0usize;3];
+    let mut used = 0usize;
+    // Share the deterministic combined ranking, only changing tie breaks.
+    for k in 0usize..16 {
+        let mut ids = [0usize;455];
+        let mut size = 0usize;
+        for t in 0usize..order.len() {
+            let i = order[t];
+            if tiers[i]+k == 15 { ids[size] = i; size += 1; }
+        }
+        if size == 0 { continue; }
+        let mut rows: Vec<u128> = vec_new();
+        let mut costs: Vec<u128> = vec_new();
+        assert vec_try_reserve(&mut costs,3) && vec_try_reserve(&mut rows,4*size);
+        let mut group = [0usize;4];
+        for t in 0usize..size {
+            features(&vals,&items,vals.len()/2,ids[t],&mut group);
+            for p in 0usize..4 { vec_push(&mut rows,group[p] as u128); }
+        }
+        let mut learner = pool::new(&rows,4);
+        let mut best = 0usize;
+        let mut high = 0u128;
+        for j in 0usize..size {
+            match pool::next(&mut learner,&rows,&costs,best,high) {
+                Some(p) => {
+                    let value = exact[ids[p]];
+                    got[used] = value;
+                    used += 1;
+                    let loss = (3-value) as u128;
+                    vec_push(&mut costs,loss);
+                    if loss > high { high = loss; }
+                    if loss < costs[best] { best = j; }
+                }
+                None => { assert false; }
+            }
+            if used == 3 { account(&got,&mut out); return; }
+        }
+    }
+    assert false;
+}
+
+pub fn probe(three: &[BigInt], vals: &[BigInt], rng: &mut [u64], total: &mut [usize]) uses alloc {
+    let n = vals.len()/2;
+    if n < 4 { return; }
+    assert n <= 15;
+    let mut pairs = [0usize;225];
+    let mut scratch = [0usize;105];
+    let computed = rank(&three,&vals,&rng,&mut scratch,&mut pairs);
+    assert computed == n*(n-1)/2;
+    let mut order = [0usize;455];
+    let mut items = [0usize;455];
+    let mut tiers = [0usize;455];
+    let mut h: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut h,455);
+    let mut m = 0usize;
+    for i in 2usize..n {
+        let a = triangles::height(sixths::get(&vals,i));
+        for j in 1usize..i {
+            let b = a+triangles::height(sixths::get(&vals,j));
+            for k in 0usize..j {
+                let x = pairs[i*n+j]; let y = pairs[i*n+k]; let z = pairs[j*n+k];
+                let regular = x/2+y/2+z/2;
+                let square = x%2+y%2+z%2;
+                order[m] = m;
+                items[m] = i*256+j*16+k;
+                tiers[m] = 4*square+regular;
+                vec_push(&mut h,b+triangles::height(sixths::get(&vals,k)));
+                m += 1;
+            }
+        }
+    }
+    let mut left = m;
+    while left > 1 {
+        let k = (history::word(&mut rng)%(left as u64)) as usize;
+        left = left-1;
+        let v = order[left]; order[left] = order[k]; order[k] = v;
+    }
+    let mut labels = [0usize;225];
+    for i in 0usize..n {
+        for j in 0usize..i {
+            if sixths::edge(sixths::get(&vals,i),sixths::get(&vals,j)) {
+                labels[i*n+j] = 1;
+                assert pairs[i*n+j]%2 == 1;
+            }
+        }
+    }
+    let mut exact = [0usize;455];
+    let mut best = 0usize;
+    for t in 0usize..m {
+        let i = items[t]/256;
+        let j = items[t]/16%16;
+        let k = items[t]%16;
+        exact[t] = labels[i*n+j]+labels[i*n+k]+labels[j*n+k];
+        if exact[t] > best { best = exact[t]; }
+        if exact[t] >= 2 { total[2] += 1; }
+        if exact[t] == 3 { total[4] += 1; }
+    }
+    total[0] += 1;
+    total[1] += m;
+    if best >= 2 { total[3] += 1; }
+    if best == 3 { total[5] += 1; }
+    for strategy in 0usize..4 {
+        let mut used = [false;455];
+        let mut got = [0usize;3];
+        for turn in 0usize..3 {
+            let mut top = m;
+            for p in 0usize..m {
+                let j = order[p];
+                if used[j] { continue; }
+                if top == m || (strategy == 1 && h[j] < h[top]) ||
+                    (strategy == 2 && tiers[j]%4 > tiers[top]%4) ||
+                    (strategy == 3 && tiers[j] > tiers[top]) { top = j; }
+            }
+            assert top < m;
+            got[turn] = exact[top]; used[top] = true;
+        }
+        account(&got,&mut total[(6+5*strategy)..(11+5*strategy)]);
+    }
+    guided(&vals,&items,&order[0..m],&tiers,&exact,&mut total[26..31]);
+}
+
+// Verify all additions in the smaller check box by a second enumeration.
+// The two procedures share pair arithmetic and projective strip traversal.
+fn seventh(six: &[BigInt], data: &mut [usize], counts: &mut [usize]) uses alloc, io {
+    assert sixths::audit(&six[0..10],sixths::get(&six,5)) == 15;
+    let mut main: Vec<BigInt> = vec_new();
+    let mut check: Vec<BigInt> = vec_new();
+    powers::bounded(&six,1000000000,&mut data,&mut main,&mut counts[1..5]);
+    projective::search(&six,10000000,&mut data,&mut check,&mut counts[5..9]);
+    counts[0] += 1;
+    print_str("six,"); print_uint(counts[0] as u64);
+    for j in 0usize..6 { print_str(","); sixths::show(sixths::get(&six,j)); }
+    println();
+    for i in 0usize..check.len()/2 { assert arrivals::same(&main,sixths::get(&check,i)); }
+    for i in 0usize..main.len()/2 {
+        let x = sixths::get(&main,i);
+        if triangles::height(x) <= 10000000 { assert arrivals::same(&check,x); }
+        assert sixths::audit(&six,x) == 21;
+        print_str("set,0,"); print_uint(counts[0] as u64); print_str(",21");
+        for j in 0usize..6 { print_str(","); sixths::show(sixths::get(&six,j)); }
+        print_str(","); sixths::show(x); print_str(",0"); println();
+    }
+}
+
+fn sixes(pool: &[BigInt], bits: &[u64], words: usize, ids: &mut [usize], depth: usize, list: &[usize], data: &mut [usize], counts: &mut [usize]) uses alloc, io {
+    if depth == 6 {
+        let mut row: Vec<BigInt> = vec_new();
+        for i in 0usize..6 { arrivals::insert(&mut row,pooled::value(&pool,ids[i])); }
+        assert row.len() == 12;
+        seventh(&row,&mut data,&mut counts);
+        return;
+    }
+    if list.len() < 6-depth { return; }
+    for i in 0usize..list.len() {
+        ids[depth] = list[i];
+        let mut next: Vec<usize> = vec_new();
+        assert vec_try_reserve(&mut next,list.len()-i);
+        for j in (i+1)..list.len() {
+            if pooled::edge(&bits,words,list[i],list[j]) { vec_push(&mut next,list[j]); }
+        }
+        sixes(&pool,&bits,words,&mut ids,depth+1,&next,&mut data,&mut counts);
+    }
+}
+
+fn neighbors(pool: &[BigInt], bits: &[u64], words: usize, i: usize, list: &mut Vec<usize>) uses alloc {
+    for k in (i/64)..words {
+        if bits[(i/2)*words+k] == 0 { continue; }
+        for j in (64*k)..(64*k+64) {
+            if j > i && j < pool.len() && pooled::edge(&bits,words,i,j) {
+                assert vec_try_reserve(&mut list,1);
+                vec_push(&mut list,j);
+            }
+        }
+    }
+}
+
+fn summarize(pool: &[BigInt], bits: &[u64], words: usize, data: &mut [usize], joined: &mut [usize]) uses alloc, io {
+    pooled::scan(&pool,&bits,words,&mut joined,true);
+    print_str("# join,oriented_fives,oriented_sixes,t20,t21,known20"); println();
+    print_str("join,"); triangles::show(&joined);
+    print_str("# six,id,a,b,c,d,e,f"); println();
+    let mut counts = [0usize;9];
+    let mut ids = [0usize;6];
+    for i in 0usize..pool.len() {
+        ids[0] = i;
+        let mut list: Vec<usize> = vec_new();
+        neighbors(&pool,&bits,words,i,&mut list);
+        sixes(&pool,&bits,words,&mut ids,1,&list,&mut data,&mut counts);
+    }
+    assert counts[0] == joined[1];
+    print_str("# seventh,signed_sixes,classes,probes,primitive,direct,other_classes,other_probes,other_primitive,other_direct"); println();
+    print_str("seventh,"); triangles::show(&counts);
+}
+
+pub fn finish(pool: &mut Vec<BigInt>, data: &mut [usize], totals: &[usize]) uses alloc, io {
+    print_str("# possible,pools,triples,wedge,wedge_pools,triangle,triangle_pools"); println();
+    print_str("possible,"); triangles::show(&totals[0..6]);
+    print_str("# ranking,policy,edges,wedge,wedge_pools,triangle,triangle_pools"); println();
+    for i in 0usize..5 {
+        print_str("ranking,");
+        if i == 0 { print_str("shuffle,"); }
+        if i == 1 { print_str("height,"); }
+        if i == 2 { print_str("regular,"); }
+        if i == 3 { print_str("combined,"); }
+        if i == 4 { print_str("guided,"); }
+        triangles::show(&totals[(6+5*i)..(11+5*i)]);
+    }
+    let words = (pool.len()+63)/64;
+    let mut bits: Vec<u64> = vec_new();
+    let mut info = [0usize;4];
+    pooled::build(&pool,words,&mut bits,&mut info);
+    print_str("# pooled,signed,pair_orbits,passes,edges"); println();
+    print_str("pooled,"); triangles::show(&info);
+    let mut extra: Vec<BigInt> = vec_new();
+    let mut stats = [0usize;13];
+    print_str("# sixth,index,a,b,c,d,e,value"); println();
+    // All five-cliques, once per simultaneous sign orbit.
+    for h in 0usize..pool.len()/2 {
+        let mut ids = [0usize;5];
+        ids[0] = 2*h;
+        let mut list: Vec<usize> = vec_new();
+        neighbors(&pool,&bits,words,2*h,&mut list);
+        frontier::walk(&pool,&bits,words,&mut ids,1,&list,&mut data,&mut extra,&mut stats);
+    }
+    stats[12] = extra.len()/2;
+    print_str("# fives,count,p6,small,other,p6_hits,other_hits,classes,probes,primitive,direct,direct_extra,successful,new_abs"); println();
+    print_str("fives,"); triangles::show(&stats);
+    let mut joined = [0usize;5];
+    if extra.len() == 0 {
+        summarize(&pool,&bits,words,&mut data,&mut joined);
+        assert joined[0] == 2*stats[0];
+    } else {
+        let mut check = [0usize;5];
+        pooled::search(&pool,&bits,words,&mut check);
+        assert check[0] == 2*stats[0];
+        pooled::include(&mut pool,&extra);
+        let width = (pool.len()+63)/64;
+        let mut added: Vec<u64> = vec_new();
+        let mut counts = [0usize;4];
+        pooled::build(&pool,width,&mut added,&mut counts);
+        print_str("augmented,"); triangles::show(&counts);
+        summarize(&pool,&added,width,&mut data,&mut joined);
+    }
+}
+
+#[test]
+fn two_triangles_and_two_open_paths() uses alloc {
+    let mut row: Vec<BigInt> = vec_new();
+    triangles::reference(24,&mut row);
+    let mut rng = [42u64];
+    let mut stats = [0usize;32];
+    probe(&row[0..6],&row[6..14],&mut rng,&mut stats);
+    assert stats[0] == 1 && stats[1] == 4 && stats[2] == 4;
+    assert stats[3] == 1 && stats[4] == 2 && stats[5] == 1;
+    for i in 0usize..5 {
+        let k = 6+5*i;
+        assert stats[k] >= 7 && stats[k] <= 8;
+        assert stats[k+1] == 3 && stats[k+2] == 1 && stats[k+4] == 1;
+    }
+    probe(&row[0..6],&row[6..12],&mut rng,&mut stats);
+    assert stats[0] == 1;
+    let mut zero = [0usize;5];
+    let failed = [0usize,1,1];
+    account(&failed,&mut zero);
+    assert zero[0] == 2 && zero[1] == 0 && zero[2] == 0 && zero[3] == 0 && zero[4] == 0;
+}
+
+#[test]
+fn sixes_against_known_witness() uses alloc, io {
+    let mut row: Vec<BigInt> = vec_new();
+    triangles::reference(24,&mut row);
+    let mut pool: Vec<BigInt> = vec_new();
+    pooled::include(&mut pool,&row);
+    let mut bits: Vec<u64> = vec_new();
+    let mut info = [0usize;4];
+    pooled::build(&pool,1,&mut bits,&mut info);
+    let mut data = [0usize;45100];
+    let mut counts = [0usize;9];
+    let mut ids = [0usize;6];
+    for h in 0usize..pool.len() {
+        let mut list: Vec<usize> = vec_new();
+        neighbors(&pool,&bits,1,h,&mut list);
+        ids[0] = h;
+        sixes(&pool,&bits,1,&mut ids,1,&list,&mut data,&mut counts);
+    }
+    let mut joined = [0usize;5];
+    pooled::search(&pool,&bits,1,&mut joined);
+    assert counts[0] == joined[1] && counts[0] >= 4 && counts[4] == 0 && counts[8] == 0;
+    let mut hits: Vec<BigInt> = vec_new();
+    let mut trials = [0usize;4];
+    powers::bounded(&row[0..10],2000000,&mut data,&mut hits,&mut trials);
+    assert arrivals::same(&hits,sixths::get(&row,5)) && arrivals::same(&hits,sixths::get(&row,6));
+    assert !sixths::edge(sixths::get(&row,5),sixths::get(&row,6));
+}

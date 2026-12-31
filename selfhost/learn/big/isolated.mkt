@@ -1,0 +1,128 @@
+
+// Appended inside score only when the locked library supplies a guide.
+// One synchronous request is in flight. A trap closes the local stream
+// before the failing prediction can be returned. The next request can
+// start a new worker. Objectives always run in the original process.
+fn childstart(channel: &mut [u64]) -> i64 uses net { -1 }
+fn childwait(pid: i64) -> i64 uses net { -1 }
+fn childexit(code: i64) -> i64 uses net { -1 }
+fn childreset() -> i64 uses net { -1 }
+
+const MAX_MESSAGE: usize = 16777216;
+
+// Frame decimal JSON with an eight-byte length. In particular a BigInt
+// can contain a pointer into the sending process's private arena.
+fn send_bytes(h: i64, data: &[u8]) -> bool uses net {
+    let mut sent = 0usize;
+    while sent < data.len() {
+        let n = os_send(h,&data,sent,data.len()-sent,u64::MAX);
+        if n <= 0 || n as usize > data.len()-sent { return false; }
+        sent += n as usize;
+    }
+    true
+}
+
+fn send_message(h: i64, data: &[u8]) -> bool uses net {
+    if data.len() == 0 || data.len() > MAX_MESSAGE { return false; }
+    let mut header = [0u8;8];
+    if !std::little_endian::store64(&mut header,0,data.len() as u64) { return false; }
+    if !send_bytes(h,&header) { return false; }
+    send_bytes(h,&data)
+}
+
+fn receive(h: i64) -> Option<Vec<u8>> uses alloc, net {
+    let mut header = [0u8;8];
+    let mut got = 0usize;
+    while got < 8 {
+        let n = os_recv(h,&mut header,got,8-got,u64::MAX);
+        if n <= 0 || n as usize > 8-got { return None; }
+        got += n as usize;
+    }
+    let size = std::little_endian::load64(&header,0);
+    if size == 0 || size > MAX_MESSAGE as u64 { return None; }
+    let mut bytes: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut bytes,size as usize) { return None; }
+    let mut buf = [0u8;4096];
+    while bytes.len() < size as usize {
+        let left = (size as usize)-bytes.len();
+        let width = if left < 4096 { left } else { 4096usize };
+        let n = os_recv(h,&mut buf,0,width,u64::MAX);
+        if n <= 0 || n as usize > width || !std::bytes::append(&mut bytes,&buf[0..n as usize]) {
+            return None;
+        }
+    }
+    Some(bytes)
+}
+
+fn answer(h: i64, guide: &Source) -> Option<bool> uses alloc, net {
+    let data = receive(h)?;
+    let doc = std::json_object::checked(&data)?;
+    let args = std::json_value::array_offsets(&doc,0)?;
+    let mut x: Vec<BigInt> = vec_new();
+    if args.len() == 0 || args.len() > 256 || !vec_try_reserve(&mut x,args.len()) { return None; }
+    for i in 0usize..args.len() {
+        let digits = std::json_value::string(&doc,args[i])?;
+        let v = saved::decimal(&digits)?;
+        vec_push(&mut x,v);
+    }
+    let y = evaluate(&guide,&x)?;
+    let mut out = std::byte_writer::writer();
+    recorder::decimal(&mut out,y)?;
+    let value = std::byte_writer::finish(out)?;
+    Some(send_message(h,&value))
+}
+
+pub fn disconnect(s: &mut Source) uses net {
+    if s.channel > 0 {
+        let closed = os_net_close(s.channel);
+        s.channel = 0;
+    }
+    if s.child > 0 {
+        let reaped = childwait(s.child);
+        s.child = 0;
+    }
+}
+
+fn connect(s: &mut Source, guide: &Source) -> bool uses alloc, net {
+    let mut channel = [0u64;1];
+    let pid = childstart(&mut channel);
+    if pid < 0 { return false; }
+    let h = channel[0] as i64;
+    if pid == 0 {
+        while h > 0 {
+            if answer(h,&guide) != Some(true) { break; }
+            // Only bytes cross the channel. No BigInt allocated by
+            // answer is live after the reply has been sent.
+            if childreset() != 0 { break; }
+        }
+        let exited = childexit(0);
+        assert false;
+    }
+    s.child = pid;
+    s.channel = h;
+    if h <= 0 { disconnect(&mut s); return false; }
+    true
+}
+
+fn request(h: i64, x: &[BigInt]) -> Option<BigInt> uses alloc, net {
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,b"[");
+    for i in 0usize..x.len() {
+        if i > 0 { std::byte_writer::put(&mut out,b","); }
+        recorder::decimal(&mut out,x[i])?;
+    }
+    std::byte_writer::put(&mut out,b"]");
+    let row = std::byte_writer::finish(out)?;
+    if !send_message(h,&row) { return None; }
+    let value = receive(h)?;
+    let n = value.len();
+    if n < 3 || value[0] != 34 || value[n-1] != 34 { return None; }
+    saved::decimal(&value[1..n-1])
+}
+
+fn prediction(s: &mut Source, guide: &Source, x: &[BigInt]) -> Option<BigInt> uses alloc, net {
+    if s.child == 0 && !connect(&mut s,&guide) { return None; }
+    let value = request(s.channel,&x);
+    if value == None { disconnect(&mut s); }
+    value
+}

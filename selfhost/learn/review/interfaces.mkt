@@ -1,0 +1,162 @@
+// Interface identities cover the exact specification bytes and the
+// interfaces referenced from that specification, in module name order.
+use graph::Graph;
+use std::byte_pool::entry;
+use std::byte_pool::locate;
+use std::byte_pool::ordered;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::makoto_digest::v1;
+
+pub struct Interfaces {
+    pub json: Vec<u8>,
+    pub available: bool,
+}
+
+fn dependencies(g: &Graph, i: usize, names: &[u8], targets: &mut Vec<usize>) -> Option<()> uses alloc {
+    let mut set = std::byte_pool::pool();
+    let mut at = 0usize;
+    while at < names.len() {
+        let stop = std::bytes::find(&names,b" ",at);
+        let key = std::byte_pool::intern(&mut set,&names[at..stop])?;
+        at = stop+1;
+    }
+    let order = ordered(&set)?;
+    if !vec_try_reserve(&mut targets,order.len()) { return None; }
+    for k in 0usize..order.len() {
+        let name = entry(&set,order[k])?;
+        let id = locate(&g.modules,&name)?;
+        if id == i { continue; }
+        let unit = g.units[id];
+        if unit.api == unit.api_end { return None; }
+        vec_push(&mut targets,id);
+    }
+    Some(())
+}
+
+fn reference(out: &mut Writer, name: &[u8], hash: &[u8], edge: bool) uses alloc {
+    if edge { put(&mut out,b"{\"interface\":\""); }
+    else { put(&mut out,b"{\"digest\":\""); }
+    put(&mut out,&hash);
+    put(&mut out,b"\",\"module\":\"");
+    put(&mut out,&name);
+    put(&mut out,b"\"}");
+}
+
+fn compute(g: &Graph, api: &[u8], targets: &[usize], hashes: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let source = v1(b"source",&api)?;
+    let mut out = writer();
+    put(&mut out,b"{\"edition\":\"2027\",\"spec\":\"");
+    put(&mut out,&source);
+    put(&mut out,b"\",\"uses\":[");
+    for i in 0usize..targets.len() {
+        if i != 0 { put(&mut out,b","); }
+        let id = targets[i];
+        let name = entry(&g.modules,id)?;
+        reference(&mut out,&name,&hashes[id*71..id*71+71],true);
+    }
+    put(&mut out,b"]}");
+    let data = finish(out)?;
+    v1(b"interface",&data)
+}
+
+// Explicit cursors let shared dependencies finish once, regardless of
+// declaration order. The active set distinguishes a cycle from a join.
+fn traverse(g: &Graph, log: &[u8], offsets: &[usize], targets: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let n = g.units.len();
+    let mut states: Vec<u8> = vec_new();
+    let mut stack: Vec<usize> = vec_new();
+    let mut cursor: Vec<usize> = vec_new();
+    let mut hashes = std::bytes::repeat(0,71*n)?;
+    if !vec_try_reserve(&mut states,n) || !vec_try_reserve(&mut stack,n)
+        || !vec_try_reserve(&mut cursor,n) { return None; }
+    for i in 0usize..n {
+        vec_push(&mut states,0);
+        vec_push(&mut stack,0);
+        vec_push(&mut cursor,offsets[i]);
+    }
+    let order = ordered(&g.modules)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut first = true;
+    for k in 0usize..order.len() {
+        let root = order[k];
+        let module = g.units[root];
+        if module.api == module.api_end { continue; }
+        let mut height = 0usize;
+        if states[root] == 0 {
+            states[root] = 1;
+            stack[0] = root;
+            height = 1;
+        }
+        while height > 0 {
+            let id = stack[height-1];
+            let at = cursor[id];
+            if at < offsets[id+1] {
+                cursor[id] = at+1;
+                let child = targets[at];
+                if states[child] == 1 { return None; }
+                if states[child] == 0 {
+                    if height == n { return None; }
+                    states[child] = 1;
+                    stack[height] = child;
+                    height += 1;
+                }
+            } else {
+                let unit = g.units[id];
+                let pin = compute(&g,&log[unit.api..unit.api_end],&targets[offsets[id]..at],&hashes)?;
+                if pin.len() != 71 { return None; }
+                for j in 0usize..71 { hashes[71*id+j] = pin[j]; }
+                states[id] = 2;
+                height -= 1;
+            }
+        }
+        if !first { put(&mut out,b","); }
+        first = false;
+        let name = entry(&g.modules,root)?;
+        reference(&mut out,&name,&hashes[71*root..71*root+71],false);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// A proof import can introduce names into a contract. Derives can
+// silently add a carried library. Only accept ordinary proof items.
+fn plain_proof(s: &[u8]) -> bool {
+    if !lex::valid_source(&s) { return false; }
+    let mut p = lex::skip(&s,0);
+    while p < s.len() {
+        if lex::at(&s,p,b"use") || lex::at(&s,p,b"#") { return false; }
+        if tokens::opener(&s,p) {
+            p = tokens::closing(&s,p);
+            if p >= s.len() { return false; }
+        }
+        p = lex::next(&s,p);
+    }
+    true
+}
+
+pub fn collect(g: &Graph, log: &[u8]) -> Option<Interfaces> uses alloc {
+    let mut offsets: Vec<usize> = vec_new();
+    let mut targets: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut offsets,g.units.len()+1) { return None; }
+    vec_push(&mut offsets,0);
+    let mut count = 0usize;
+    let mut sealed = true;
+    for i in 0usize..g.units.len() {
+        let unit = g.units[i];
+        if unit.lemmas < unit.lemmas_end && !plain_proof(&log[unit.lemmas..unit.lemmas_end]) { return None; }
+        let facts = declarations::inspect_linked(&log[unit.body..unit.body_end],
+            &log[unit.api..unit.api_end],&g.modules)?;
+        sealed = sealed && facts.sealed;
+        count += facts.count;
+        dependencies(&g,i,&facts.edges,&mut targets)?;
+        vec_push(&mut offsets,targets.len());
+    }
+    let json = traverse(&g,&log,&offsets,&targets)?;
+    let complete = sealed && count > 0 && json.len() > 2;
+    let items = Interfaces { json: json, available: complete };
+    Some(items)
+}

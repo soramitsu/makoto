@@ -1,0 +1,284 @@
+// Adaptive two-word studies with optional probe vocabularies. The teacher is behind
+// the cache. Only the guided and feedback arms can ask for comparisons.
+use program::Step;
+use queries::Cache;
+use search::Stats;
+
+pub const OFF: usize = 0;
+pub const BOUNDARY: usize = 1;
+pub const AUTO: usize = 2;
+pub const GUIDED: usize = 3;
+pub const OPAQUE: usize = 4;
+pub const DOUBLE: usize = 5;
+pub const UNRELATED: usize = 6;
+pub const VALUES: usize = 7;
+pub const VALUES_DOUBLE: usize = 8;
+pub const FEEDBACK: usize = 9;
+pub const CONSTANT: usize = 10;
+pub const ANY_EQUAL: usize = 11;
+pub const FIRST_LESS: usize = 12;
+pub const BIT: usize = 13;
+
+pub fn limit(mode: usize) -> usize {
+    if mode == DOUBLE || mode == VALUES_DOUBLE { 131072 } else { 65536 }
+}
+
+pub fn access(mode: usize) -> usize {
+    if mode == OFF { return queries::OFF; }
+    if mode == GUIDED { return queries::GUIDED; }
+    if mode == FEEDBACK { return queries::ORDERED; }
+    if mode == CONSTANT { return queries::CONSTANT; }
+    if mode == ANY_EQUAL { return queries::ANY_EQUAL; }
+    if mode == FIRST_LESS { return queries::FIRST_LESS; }
+    if mode == BIT { return queries::PARITY; }
+    queries::LABELS
+}
+
+pub struct Trial {
+    pub stats: Stats,
+    pub interventions: usize,
+    pub found: usize,
+    pub refits: usize,
+    pub corrections: usize,
+    pub checked: usize,
+    pub grid: usize,
+    pub guidance: usize,
+    pub guided: usize,
+    pub guided_found: usize,
+    pub opaque: usize,
+    pub opaque_found: usize,
+    pub ranges: usize,
+    pub shifts: usize,
+    pub values: usize,
+    pub value_queries: usize,
+    pub value_found: usize,
+    pub feedback: usize,
+    pub feedback_found: usize,
+}
+
+pub fn start() -> Trial {
+    Trial { stats: search::zero(), interventions: 0, found: 0, refits: 0, corrections: 0, checked: 0,
+            grid: 0, guidance: 0, guided: 0, guided_found: 0, opaque: 0,
+            opaque_found: 0, ranges: 0, shifts: 0, values: 0,
+            value_queries: 0, value_found: 0, feedback: 0, feedback_found: 0 }
+}
+
+pub fn vocabulary(mode: usize) -> bool {
+    mode == UNRELATED || mode == VALUES || mode == VALUES_DOUBLE
+}
+
+fn valid_roster(values: &[u64], w: usize) -> bool {
+    if values.len() != 64 || values[0] == 0 || values[63] > probes::mask(w) { return false; }
+    for i in 1usize..64 {
+        if values[i-1] >= values[i] { return false; }
+    }
+    true
+}
+
+// The first five distinct hits bound point search. Coverage counts all
+// new wrong rows, including any discovered in the context checks.
+fn errors(c: &Cache, code: &[Step], from: usize) -> usize uses alloc {
+    let mut n = 0usize;
+    for i in from..queries::size(&c) {
+        if queries::wrong(&code,queries::row(&c,i)) { n += 1; }
+    }
+    n
+}
+
+// A complete 64-by-64 product fits the 4,096 proposal cap only without
+// a separate zero. Guided probes have at most 32 distinct operands.
+fn combinations(c: &mut Cache, code: &[Step], values: &[u64], t: &mut Trial) -> bool uses alloc {
+    let mut axis = [0u64;64];
+    let mut n = 0usize;
+    if values.len() == 0 {
+        let mut operands = [0u64;32];
+        t.guidance = queries::guidance(&c,&mut operands);
+        if t.guidance == 0 { return false; }
+        for i in 0usize..t.guidance {
+            if operands[i] != 0 { axis[n] = operands[i]; n += 1; }
+        }
+        n += 1;
+    } else {
+        for i in 0usize..values.len() { axis[i] = values[i]; }
+        n = values.len();
+    }
+    let before = queries::size(&c);
+    let allowance = queries::remaining(&c);
+    let attempts = if n*n < allowance { n*n } else { allowance };
+    for i in 0usize..attempts {
+        let wrong = queries::visit(&mut c,&code,axis[i/n],axis[i%n],0);
+    }
+    let w = queries::width(&c);
+    let ok = opaque::neighbors(&mut c,w,&code,allowance-attempts);
+    let used = queries::size(&c)-before;
+    let found = errors(&c,&code,before);
+    if values.len() == 0 {
+        t.guided = used;
+        t.guided_found = found;
+    } else {
+        t.value_queries = used;
+        t.value_found = found;
+    }
+    ok
+}
+
+// Use just the first training context for the cheap prefix. A late
+// ordinary hit may restart the bit search once. Every proposal, even a
+// cache hit, consumes part of the original 4,096 ordinary attempts.
+fn staged(c: &mut Cache, code: &[Step], w: usize, rows: &[u64], t: &mut Trial) uses alloc {
+    probes::boundary(&mut c,&code,w,&rows[0..2],96);
+    probes::related(&mut c,&code,w,&rows[0..2],1024);
+    let deferred = c.count == 0;
+    if !deferred {
+        probes::boundary(&mut c,&code,w,&rows,4096);
+        probes::related(&mut c,&code,w,&rows,1024);
+    }
+    let mut allowance = queries::remaining(&c);
+    for attempt in 0usize..2 {
+        if c.count > 4 { break; }
+        let before = queries::size(&c);
+        let prior = c.count;
+        let start = c.attempts;
+        bit::probe(&mut c,&code,w,allowance,prior > 0);
+        t.feedback += queries::size(&c)-before;
+        t.feedback_found += errors(&c,&code,before);
+        if attempt != 0 || !deferred || (t.feedback_found == 4 && c.count <= 4) { break; }
+        let earlier = c.wrong_visits;
+        probes::boundary(&mut c,&code,w,&rows,4096);
+        probes::related(&mut c,&code,w,&rows,1024);
+        let used = c.attempts-start;
+        if earlier == c.wrong_visits || c.count > 2 || used >= 4096 { break; }
+        allowance = queries::remaining(&c);
+        if allowance > 4096-used { allowance = 4096-used; }
+        if allowance == 0 { break; }
+    }
+    assert t.feedback == c.bits;
+}
+
+fn publish(candidate: &[Step], out: &mut Vec<Step>) -> usize uses alloc {
+    if !vec_try_reserve(&mut out,candidate.len()) { return bank::SPACE; }
+    for i in 0usize..candidate.len() { vec_push(&mut out,candidate[i]); }
+    bank::FOUND
+}
+
+// A bit search with three new hits can try all distances even if no
+// ordinary shift probe suggested one. Refits use observed distances only.
+fn try_shift(c: &Cache, code: &mut Vec<Step>, mode: usize, hits: usize) -> bool uses alloc {
+    if c.distinct > 0 {
+        return guards::shifted(&c,&mut code,&c.distances[0..c.distinct]);
+    }
+    if mode < CONSTANT || hits < 3 { return false; }
+    let mut all = [0usize;63];
+    let n = queries::width(&c)-1;
+    for i in 0usize..n { all[i] = i+1; }
+    guards::shifted(&c,&mut code,&all[0..n])
+}
+
+// An interval can be discovered even when five hits rule out a point
+// repair. Its context and bisection queries use the same allowance.
+fn explore_repairs(c: &mut Cache, code: &mut Vec<Step>, rows: &[u64],
+                   t: &mut Trial) -> bool uses alloc {
+    let before = queries::size(&c);
+    let prefix = code.len();
+    let w = queries::width(&c);
+    if c.count == 0 {
+        let left = queries::remaining(&c);
+        explore::explore(&mut c,&code,w,&rows,left);
+    }
+    let mut isolated = false;
+    if c.count > 0 {
+        let decision = guards::range(&mut c,&mut code,&rows);
+        if decision == 2 { t.ranges = 1; }
+        else if decision == 0 {
+            let left = queries::remaining(&c);
+            isolated = opaque::neighbors(&mut c,w,&code,left);
+        }
+    }
+    t.opaque = queries::size(&c)-before;
+    t.opaque_found = errors(&c,&code[0..prefix],before);
+    isolated
+}
+
+// Keep the original fit private until it has passed all checks. In
+// particular a failed refit must not publish the earlier expression.
+pub fn fit(c: &mut Cache, mode: usize, rows: &[u64], table: &[usize], values: &[u64],
+           t: &mut Trial, out: &mut Vec<Step>) -> usize uses alloc {
+    if mode > BIT || out.len() != 0 || queries::remaining(&c) != 64+limit(mode)
+        || !queries::permits(&c,access(mode)) { return bank::INVALID; }
+    let w = queries::width(&c);
+    if vocabulary(mode) {
+        if !valid_roster(&values,w) { return bank::INVALID; }
+    } else if values.len() != 0 { return bank::INVALID; }
+    let mut candidate: Vec<Step> = vec_new();
+    if !opaque::initial(&mut c,w,&rows,&table,&mut t.stats,&mut candidate) {
+        return bank::INVALID;
+    }
+    t.interventions = c.calls;
+    if mode == OFF { return publish(&candidate,&mut out); }
+    let prefix = candidate.len();
+    t.values = values.len();
+    if mode >= CONSTANT {
+        staged(&mut c,&candidate,w,&rows,&mut t);
+    } else {
+        probes::boundary(&mut c,&candidate,w,&rows,4096);
+        if mode != BOUNDARY { probes::related(&mut c,&candidate,w,&rows,1024); }
+    }
+    let mut points = false;
+    if c.count <= 4 && (mode == GUIDED || values.len() != 0) {
+        points = combinations(&mut c,&candidate,&values,&mut t);
+    }
+    if mode == FEEDBACK && c.count <= 4 {
+        let before = queries::size(&c);
+        let left = queries::remaining(&c);
+        feedback::probe(&mut c,&candidate,w,left);
+        t.feedback = queries::size(&c)-before;
+        t.feedback_found = errors(&c,&candidate,before);
+    }
+    if mode >= OPAQUE && !points {
+        points = explore_repairs(&mut c,&mut candidate,&rows,&mut t);
+    }
+    if mode != BOUNDARY && c.count == 0 {
+        let left = queries::remaining(&c);
+        t.grid = probes::compact_grid(&mut c,&candidate,left);
+        points = opaque::interior(&c,t.grid);
+    }
+    t.checked = queries::size(&c);
+    t.stats.queries = t.checked-64;
+    t.found = errors(&c,&candidate[0..prefix],64);
+    if t.found == 0 || t.ranges == 1 { return publish(&candidate,&mut out); }
+    if mode >= OPAQUE && t.found >= 3 && try_shift(&c,&mut candidate,mode,t.feedback_found) {
+        t.shifts = 1;
+        return publish(&candidate,&mut out);
+    }
+    // Context checks can discover more disagreements. A point patch
+    // is valid only if every miss got a neighborhood.
+    if points && c.count == t.found && t.found <= 4 {
+        if !opaque::repair(&c,w,&mut candidate) { return bank::INVALID; }
+        t.corrections = t.found;
+        return publish(&candidate,&mut out);
+    }
+    t.refits = 1;
+    refit::seeded(&c,w,&table,&c.distances[0..c.distinct],&mut t.stats,&mut out)
+}
+
+#[test]
+fn only_assisted_modes_accept_a_full_sorted_roster() uses alloc {
+    let mut values = [0u64;64];
+    for i in 0usize..64 { values[i] = (i+1) as u64; }
+    assert valid_roster(&values,32) && !valid_roster(&values[0..63],32);
+    values[63] = u64::MAX;
+    assert !valid_roster(&values,32) && valid_roster(&values,64);
+    values[62] = 62;
+    assert !valid_roster(&values,64);
+    values[62] = 63;
+    let mut c = queries::checked(pairs::fixture(16),queries::LABELS,65600);
+    let mut t = start();
+    let rows = [0u64;128];
+    let mut code: Vec<Step> = vec_new();
+    let table = [1usize;600];
+    assert fit(&mut c,OPAQUE,&rows,&table,&values,&mut t,&mut code) == bank::INVALID;
+    values[0] = 0;
+    assert !valid_roster(&values,64);
+    assert fit(&mut c,VALUES,&rows,&table,&values,&mut t,&mut code) == bank::INVALID;
+    assert queries::size(&c) == 0 && code.len() == 0;
+}

@@ -1,0 +1,156 @@
+// Right-hand strip automaton for Rule 30 with center 0,1,0,1,...
+// The low bit of a strip word is the right neighbor. Each step
+// of the machine consumes one symbol at even time, then evolves
+// twice. The exterior bit is free at both ticks.
+struct Machine {
+    width: usize, sets: Vec<usize>, start: Vec<usize>, edges: Vec<usize>,
+    slots: Vec<usize>, chain: Vec<usize>
+}
+
+fn two(x: usize, size: usize, pair: usize) -> usize {
+    let a = x | ((pair&1)*size);
+    let b = (((a << 1) ^ (a | (a >> 1))) & (size-1)) | ((pair >> 1)*size);
+    (((b << 1)|1) ^ (b | (b >> 1))) & (size-1)
+}
+
+// State zero is empty. State one contains every strip word.
+// Sets need not have a canonical order. Membership marks and
+// cardinality decide equality. The sum only selects a bucket.
+fn step(m: &mut Machine, id: usize, symbol: usize, seen: &mut [usize], buf: &mut [usize]) -> usize uses alloc {
+    assert id < 1000000000;
+    let marker = 2*id+symbol+1;
+    let mut count = 0usize;
+    let mut h = 0u64;
+    let first = m.start[id];
+    let last = m.start[id+1];
+    for i in first..last {
+        let s = m.sets[i];
+        if s%2 != symbol { continue; }
+        for pair in 0usize..4 {
+            let x = two(s,seen.len(),pair);
+            if seen[x] == marker { continue; }
+            seen[x] = marker;
+            buf[count] = x;
+            count += 1;
+            let t = ((x as u64)+1)*%11400714819323198485u64;
+            h = h +% (t ^ (t >> 29));
+        }
+    }
+    if count == 0 { return 0; }
+    let slot = ((h ^ (h >> 37) ^ (h >> 19)) & 524287) as usize;
+    let mut p = m.slots[slot];
+    while p != 0 {
+        let mut equal = m.start[p+1]-m.start[p] == count;
+        if equal {
+            let a = m.start[p];
+            let b = m.start[p+1];
+            for i in a..b {
+                if seen[m.sets[i]] != marker { equal = false;break; }
+            }
+            if equal { return p; }
+        }
+        p = m.chain[p];
+    }
+    let n = m.chain.len();
+    assert vec_try_reserve(&mut m.chain,1) && vec_try_reserve(&mut m.start,1) && vec_try_reserve(&mut m.sets,count);
+    vec_push(&mut m.chain,m.slots[slot]);
+    m.slots[slot] = n;
+    for i in 0usize..count { vec_push(&mut m.sets,buf[i]); }
+    vec_push(&mut m.start,m.sets.len());
+    n
+}
+
+fn build(w: usize) -> Machine uses alloc {
+    assert w >= 3 && w <= 26;
+    let size = 1usize << (w as u32);
+    let mut m = Machine { width:w, sets:vec_new(), start:vec_new(), edges:vec_new(), slots:vec_new(), chain:vec_new() };
+    let mut seen: Vec<usize> = vec_new();
+    let mut buf: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut m.slots,524288) && vec_try_reserve(&mut m.chain,2) && vec_try_reserve(&mut m.sets,size);
+    assert vec_try_reserve(&mut seen,size) && vec_try_reserve(&mut buf,size) && vec_try_reserve(&mut m.start,3);
+    for i in 0usize..524288 { vec_push(&mut m.slots,0usize); }
+    let mut h = 0u64;
+    for i in 0usize..size {
+        vec_push(&mut seen,0usize);vec_push(&mut buf,0usize);vec_push(&mut m.sets,i);
+        let t = ((i as u64)+1)*%11400714819323198485u64;
+        h = h +% (t ^ (t >> 29));
+    }
+    m.slots[((h ^ (h >> 37) ^ (h >> 19)) & 524287) as usize] = 1;
+    vec_push(&mut m.chain,0usize);vec_push(&mut m.chain,0usize);
+    vec_push(&mut m.start,0usize);vec_push(&mut m.start,0usize);vec_push(&mut m.start,size);
+    let mut id = 0usize;
+    while id < m.chain.len() {
+        assert vec_try_reserve(&mut m.edges,2);
+        for j in 0usize..2 {
+            let k = step(&mut m,id,j,&mut seen,&mut buf);
+            vec_push(&mut m.edges,k);
+        }
+        id += 1;
+    }
+    m
+}
+// Monotone search for integer weights. Failure to converge supplies
+// no bound. The reader checks the inequality without rerunning this loop.
+fn weights(m: &Machine, p: u64, base: u64) -> Vec<u64> uses alloc {
+    let n = m.chain.len();
+    let mut a: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut a,n);
+    vec_push(&mut a,0u64);
+    for i in 1usize..n { vec_push(&mut a,base); }
+    let mut done = false;
+    for k in 0usize..5000 {
+        let mut i = n;
+        let mut changed = false;
+        while i > 1 {
+            i = i-1;
+            let v = a[m.edges[2*i]]+a[m.edges[2*i+1]];
+            if v > 10000000000000 { return vec_new(); }
+            let bound = (1000*v+p-1)/p;
+            if bound > a[i] { a[i] = bound; changed = true; }
+        }
+        if !changed { done = true; break; }
+    }
+    if !done { return vec_new(); }
+    a
+}
+
+fn emit(w: usize, p: u64) uses io,alloc {
+    let m = build(w);
+    let n = m.chain.len();
+    let a = weights(&m,p,10000);
+    assert a.len() == n;
+    print_uint(w as u64); print_str(","); print_uint(n as u64);
+    print_str(","); print_uint(p); print_str(",10000"); println();
+    for i in 0usize..n {
+        print_uint(i as u64); print_str(","); print_uint(m.edges[2*i] as u64);
+        print_str(","); print_uint(m.edges[2*i+1] as u64);
+        print_str(","); print_uint(a[i]); println();
+    }
+}
+
+fn main() -> u8 uses env,io,alloc {
+    let mut flag = [0u8;8];
+    let mut extra = [0u8;8];
+    let len = os_arg(1,&mut flag);
+    if len == -2 { emit(24,1100); return 0; }
+    if len != 2 || os_arg(2,&mut extra) != -2 { return 2; }
+    if flag[0] == 48 && flag[1] == 54 { emit(6,1400); return 0; }
+    if flag[0] == 50 && flag[1] == 54 { emit(26,1093); return 0; }
+    2
+}
+
+#[test]
+fn small() uses alloc {
+    let m = build(6);
+    assert m.edges[0] == 0 && m.edges[1] == 0;
+    assert m.edges[2] != 0 && m.edges[3] != 0;
+    assert m.edges[2*m.edges[3]+1] == 0;
+    let a = weights(&m,1400,10000);
+    assert a.len() == m.chain.len();
+    let fail = weights(&m,1000,10000);
+    assert fail.len() == 0;
+    for i in 1usize..a.len() {
+        assert a[i] >= 10000;
+        assert 10*(a[m.edges[2*i]]+a[m.edges[2*i+1]]) <= 14*a[i];
+    }
+}

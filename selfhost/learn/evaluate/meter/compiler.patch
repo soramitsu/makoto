@@ -1,0 +1,530 @@
+--- a/main.mkt
++++ b/main.mkt
+@@ -1,2 +1,4 @@
++mod decide;
++mod meter;
+ mod compiler;
+ mod statements;
+--- a/compiler.mkt
++++ b/compiler.mkt
+@@ -396,5 +396,12 @@
+
+ fn assertions(catalog: &[u64], s: &[u8], owner: usize, first: usize, post: bool) -> usize uses io {
++    return clauses(&catalog,&s,owner,first,post,false);
++}
++
++// A specification function's requires is a domain guard in the current
++// expression. Only executable clauses start fresh evaluation contexts.
++fn clauses(catalog: &[u64], s: &[u8], owner: usize, first: usize, post: bool, guard: bool) -> usize uses io {
+     let mut p: usize = first;
++    let mut ordinal = 0usize;
+     while p < s.len() && ((post && at(&s, p, b"ensures")) || (!post && at(&s, p, b"requires")))
+         decreases s.len() - p
+@@ -402,8 +409,21 @@
+         let cond: usize = next(&s, p);
+         let stop: usize = condition_end(&s, cond, post);
++        ordinal += 1;
++        if !guard {
++            if post { meter::begin(0); } else { meter::begin(ordinal); }
++        }
+         if stop <= p || stop >= s.len() || !predicate(&catalog, &s, owner, cond, stop) { return s.len(); }
+-        print_str("check(");
+-        temp(cond, stop);
+-        print_str(");\n");
++        if guard {
++            print_str("learn_defined(");
++            temp(cond,stop);
++            print_str(");\n");
++        } else {
++            print_str("learn_contract(");
++            temp(cond, stop);
++            print_str(",");
++            if post { print_uint(ordinal as u64); } else { print_str("0"); }
++            print_str(");\n");
++            decide::end_clause();
++        }
+         p = stop;
+     }
+@@ -2338,4 +2358,5 @@
+         let cond: usize = next(&s, p);
+         let yes: usize = boundary(&s, cond, limit);
++        print_str("learn_spec_tick(1);\n");
+         if !at(&s, yes, b"{") || !predicate(&catalog, &s, name, cond, yes) { return false; }
+         let done: usize = closing(&s, yes);
+@@ -2402,7 +2423,7 @@
+     print_str("static _Thread_local m_usize depth;\n");
+     print_str("static _Thread_local m_z previous;\n");
+-    print_str("m_z parent=previous, measure=Z(");
++    print_str("learn_measure saved={learn_chain,&depth,&previous,previous};\nm_z measure=Z(");
+     temp(key, open);
+-    print_str(");\ncheck(depth<1024 && (!depth || (!previous.neg && zcmp(measure,previous)<0)));depth++;previous=measure;\n");
++    print_str(");\ncheck(depth<1024 && (!depth || (!previous.neg && zcmp(measure,previous)<0)));depth++;previous=measure;learn_chain=&saved;\n");
+     return p;
+ }
+@@ -2476,7 +2497,9 @@
+                 // the postcondition and restoration of the caller's measure.
+                 if is_lemma { print_str("zstore *lemma_base=zhead;\n"); }
++                else { print_str("learn_spec_push();\n"); }
+                 let clause_end: usize = model_measure(&catalog, &s, name, open);
+                 if clause_end > open { return prior; }
+-                let post: usize = assertions(&catalog, &s, name, clauses_start_in(&catalog, &s, name), false);
++                if !is_lemma { print_str("learn_measuring=0;\n"); }
++                let post: usize = clauses(&catalog, &s, name, clauses_start_in(&catalog, &s, name), false, !is_lemma);
+                 if is_lemma {
+                     if !at(&s, post, b"ensures") || !model_body(&catalog, &s, name, first, stop, true) { return prior; }
+@@ -2485,9 +2508,10 @@
+                     emit_return(&catalog, &s, name, false);
+                     print_str("model_result;\n");
+-                    if post != clause_end || !prefix_body(&catalog, &s, name, first, stop, clause_end) { return prior; }
+-                }
+-                if clause_end < open { print_str("depth--;previous=parent;\n"); }
++                    // Preserve each logical specification frame for the depth limit.
++                    if post != clause_end || !model_body(&catalog, &s, name, first, stop, false) { return prior; }
++                }
++                if clause_end < open { print_str("learn_unwind();\n"); }
+                 if is_lemma { print_str("zrestore(lemma_base);\n"); }
+-                else { print_str("return model_result;\n"); }
++                else { print_str("learn_spec_pop();\nreturn model_result;\n"); }
+                 print_str("}\n");
+             }
+@@ -3721,8 +3745,10 @@
+             } else {
+                 print_str(" {\n");
++                print_str("learn_body();\n");
+                 preserve(&catalog, &s, name, start, true);
+                 let status: usize = block(&catalog, &s, name, start, close, 128);
+                 if status == 0 { return 0; }
+                 if status != 2 && ty != 1 { return rejected(&s, name); }
++                if status != 2 { meter::charge(1); }
+                 print_str("}\n");
+                 if wrapped && !checked_call(&catalog, &s, name, owner, test, root || inline || checked) { return rejected(&s, name); }
+@@ -4843,6 +4869,8 @@
+     let count = build_catalog(&s, &mut index);
+     if count == 0 || count > 16384 || !magnitude_names(&s, true) { return false; }
++    meter::support(true);
+     if translate(&index[0..count], &s, true, false) != 1 { return false; }
+     if translate(&index[0..count], &s, false, false) != 1 { return false; }
++    meter::support(false);
+     return magnitude_names(&s, false);
+ }
+@@ -5154,4 +5182,5 @@
+     let net = needs_net(&s, false);
+     runtime(net, legacy, net && needs_net(&s, true));
++    meter::runtime();
+     if needs_builtin(&s, b"os_bls_sign") { bls_runtime(); }
+     let cells = needs_cells(&s);
+--- a/expr.mkt
++++ b/expr.mkt
+@@ -611,8 +611,4 @@
+         print_str(" = ");
+     } else if t != 1 { define(t, start, limit); }
+-    if model < name && name < s.len() && fold_edge(&catalog, &s, model) == name {
+-        print_str("model_result;\n");
+-        return;
+-    }
+     let signed_remove = slots == 18 && at(&s, name, b"vec_remove");
+     if signed_remove { print_str("bits64("); }
+@@ -1940,4 +1936,11 @@
+ pub fn expr(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit: usize, want: usize, fuel: usize) -> usize {
+     return type_expression(&catalog, &s, owner, first, limit, want, fuel, s.len());
++}
++
++// Keep the checked reader's ordinary assertion typing. The second
++// out-of-stream sentinel requests specification ticks only here.
++pub fn assertion_value(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit: usize) -> usize uses io {
++    let assertion = s.len() + 1usize;
++    return type_expression(&catalog, &s, owner, first, limit, 2, 128, assertion);
+ }
+
+@@ -1948,4 +1951,5 @@
+     let kind: usize = type_expression(&catalog, &s, owner, first, limit, 0, 128, 0);
+     if !numeric(kind) && kind != 29 && kind != 80 && kind != 81 { return 0; }
++    meter::lift(spec_kind(&s,0,first,limit,kind));
+     return kind;
+ }
+@@ -6689,5 +6693,5 @@
+     // Retain the one-name restriction for contracts and owned payloads.
+     if next(&s, key) != brace {
+-        if binder != s.len() || key < body_start_in(&catalog, &s, owner) { return s.len(); }
++        if binder < s.len() || key < body_start_in(&catalog, &s, owner) { return s.len(); }
+         if !numeric(payload) && payload != 2 && payload != 18 && payload != 28 && payload != 52 { return s.len(); }
+         let mut open = next(&s, key);
+@@ -10959,6 +10963,23 @@
+ }
+
++// Ranged binders use native indices in the runner and mathematical
++// integers in the checked specification. A reference needs no Lift.
++fn spec_kind(s: &[u8], binder: usize, first: usize, limit: usize, kind: usize) -> usize {
++    let mut lo = first;
++    let mut hi = limit;
++    while lo < hi && at(&s,lo,b"(") {
++        let close = closing(&s,lo);
++        if close >= hi || next(&s,close) != hi { break; }
++        lo = next(&s,lo);
++        hi = close;
++    }
++    if binder > 0 && binder < s.len() && at(&s,next(&s,binder),b"in")
++        && next(&s,lo) == hi && bound_name(&s,binder,lo) { return 29; }
++    return meter::kind(&s,lo,hi,kind);
++}
++
+ fn type_expression(catalog: &[u64], s: &[u8], owner: usize, first: usize, limit: usize, want: usize, fuel: usize, binder: usize) -> usize {
+     if first >= limit || limit > s.len() || fuel == 0 { return 0; }
++    if binder >= s.len() { meter::expression(&s,first,limit); }
+     let direct = direct_operand(&catalog, &s, owner, first, limit, want, binder);
+     if direct != 1 { return direct; }
+@@ -10974,7 +10995,9 @@
+         let index_type: usize = type_expression(&catalog, &s, owner, first, limit, 0, depth, binder);
+         if !integral(index_type) || index_type == 39 { return 0; }
++        meter::lift(spec_kind(&s,binder,first,limit,index_type));
+         finish_index(&s, first, limit, index_type);
+         return 6;
+     }
++    if binder != s.len() { meter::node(&s,first,limit); }
+     if at(&s, first, b"let") {
+         let pure: bool = binder < s.len();
+@@ -11114,8 +11137,10 @@
+         print_str("){\n");
+         let yes: usize = next(&s, brace);
++        if binder >= s.len() { meter::binding(&s,yes,done); }
+         if type_expression(&catalog, &s, owner, yes, done, target, depth, binder) != target { return 0; }
+         if branch_width(&catalog, &s, owner, yes, target) != width { return 0; }
+         deliver(first, limit, yes, done, target);
+         print_str("}else{\n");
++        if binder >= s.len() { meter::binding(&s,no,last); }
+         if type_expression(&catalog, &s, owner, no, last, target, depth, binder) != target { return 0; }
+         if branch_width(&catalog, &s, owner, no, target) != width { return 0; }
+@@ -11138,6 +11163,12 @@
+         let existential: bool = at(&s, first, b"exists");
+         if existential { print_str("0;\n"); } else { print_str("1;\n"); }
++        let ranged = !at(&s,next(&s,head),b":");
++        let recover = ranged && !decide::simple(&s,head,limit);
++        if recover { print_str("{m_bool learn_pending=0;\n"); }
+         if at(&s, next(&s, head), b":") {
+             if binder != 0 || !ident(&s, head) || !available_index(&catalog, &s, owner, first, head, limit) { return 0; }
++            // A typed binder has no range in Core, even when the
++            // native reader can infer a finite guard.
++            print_str("if(learn_spec)learn_unknown();\n");
+             if existential {
+                 let hi = existential_start(&s, head, limit);
+@@ -11151,4 +11182,5 @@
+             } else { body = guarded_integer(&s, head, limit); }
+             if body >= limit { return 0; }
++            print_str("learn_spec_tick(1);\n");
+             count = 1;
+             bound = limit;
+@@ -11184,8 +11216,13 @@
+             variable(&s, bound);
+             print_str(") {\n");
++            print_str("zstore *learn_scope=zhead;\nlearn_spec_tick(1);\n");
++            if recover { decide::save(); }
+             count = count + 1;
+             if at(&s, close, b"|") {
+                 let tail: usize = next(&s, close);
+                 if same_token(&s, first, tail) && at(&s, next(&s, tail), b"|") {
++                    // Flattened nested quantifiers still visit a new
++                    // Quantifier node at every preceding binding.
++                    print_str("learn_spec_tick(1);\n");
+                     bound = next(&s, next(&s, tail));
+                 } else {
+@@ -11201,5 +11238,7 @@
+         print_str(";\n");
+         if existential && at(&s, next(&s, head), b":") {
+-            print_str("zrestore(iteration);\n}\n}\n");
++            print_str("zrestore(iteration);\nif(");
++            temp(first,limit);
++            print_str(")break;\n}\n}\n");
+             return unify(2, want);
+         }
+@@ -11207,7 +11246,14 @@
+             decreases count
+         {
++            if recover { decide::end_iteration(); }
++            else if ranged { print_str("zrestore(learn_scope);\n"); }
++            print_str("if(");
++            if !existential { print_str("!"); }
++            temp(first,limit);
++            print_str(")break;\n");
+             print_str("}\n");
+             count = count - 1;
+         }
++        if recover { decide::quantified(first,limit,existential); }
+         return unify(2, want);
+     }
+@@ -11223,10 +11269,18 @@
+             if (!numeric(target) && target != 60 && target != 61 && target != 18 && target != 28 && target != 52 && target != 80 && target != 81 && !(target == 29 && binder < s.len())) || next(&s, rhs) != limit { return 0; }
+             let base: usize = type_expression(&catalog, &s, owner, first, op, 0, depth, binder);
++            if binder != s.len() {
++                meter::lift(spec_kind(&s,binder,first,op,base));
++                if target != 29 { print_str("learn_spec_tick(1);\n"); }
++            }
+             return cast_value(&s, first, op, limit, target, base, want);
+         }
+         if rank == 2 {
+             if binder >= s.len() { return 0; }
++            let eager = !decide::simple(&s,first,op);
++            if eager { decide::eager(first,limit); }
+             if type_expression(&catalog, &s, owner, first, op, 2, depth, binder) != 2 { return 0; }
++            if eager { decide::second(first,limit); }
+             if type_expression(&catalog, &s, owner, rhs, limit, 2, depth, binder) != 2 { return 0; }
++            if eager { decide::require_left(first,limit); }
+             define(2, first, limit);
+             temp(first, op);
+@@ -11238,4 +11292,12 @@
+         if rank == 3 || rank == 4 || rank == 5 {
+             if rank == 3 && binder >= s.len() { return 0; }
++            if binder != s.len() && !decide::simple(&s,first,op) {
++                decide::left(first,limit);
++                if type_expression(&catalog, &s, owner, first, op, 2, depth, binder) == 0 { return 0; }
++                decide::right(first,op,limit,rank);
++                if type_expression(&catalog, &s, owner, rhs, limit, 2, depth, binder) == 0 { return 0; }
++                decide::logical(first,rhs,limit,rank);
++                return unify(2,want);
++            }
+             if type_expression(&catalog, &s, owner, first, op, 2, depth, binder) == 0 { return 0; }
+             define(2, first, limit);
+@@ -11271,4 +11333,13 @@
+                 if p != first {
+                     if !comparison_pair(&s, previous, last_type, ty) { return 0; }
++                    // One Let per operand, then an And for every
++                    // nonfinal link and two Bound reads per comparison.
++                    print_str("learn_spec_tick(1);\nif(");
++                    temp(first,limit);
++                    print_str("){\n");
++                    if cut == limit { print_str("learn_spec_tick(3);\n"); }
++                    else { print_str("learn_spec_tick(4);\n"); }
++                    meter::operands(&s,previous,spec_kind(&s,binder,prior,previous,last_type),spec_kind(&s,binder,p,cut,ty));
++                    print_str("}\n");
+                     temp(first, limit);
+                     print_str(" &= ");
+@@ -11538,7 +11609,12 @@
+         // shift or bitwise expression retains the original word type.
+         if binder < s.len() && (rank == 11 || rank == 12) && !wrapping(&s, op) {
++            let eager = !decide::simple(&s,first,op);
++            if eager { decide::eager(first,limit); }
+             let x: usize = type_expression(&catalog, &s, owner, first, op, 0, depth, binder);
++            if eager { decide::second(first,limit); }
+             let y: usize = type_expression(&catalog, &s, owner, rhs, limit, 0, depth, binder);
+             if !integral(x) || !integral(y) { return 0; }
++            meter::operands(&s,op,spec_kind(&s,binder,first,op,x),spec_kind(&s,binder,rhs,limit,y));
++            if eager { decide::require_left(first,limit); }
+             lifted_arithmetic(&s, first, op, rhs, limit, x, y);
+             return unify(29, want);
+@@ -11561,4 +11637,6 @@
+         let mut mark = op;
+         if rank == 6 && binder >= s.len() { mark = guard_question(&s, first, op); }
++        let eager = binder != s.len() && rank == 6 && !decide::simple(&s,first,op);
++        if eager { decide::eager(first,limit); }
+         let mut left: usize = type_expression(&catalog, &s, owner, first, mark, expected, depth, binder);
+         if mark < op {
+@@ -11580,4 +11658,5 @@
+             if right_end < limit { hint = 0; }
+         }
++        if eager { decide::second(first,limit); }
+         let mut right = type_expression(&catalog, &s, owner, rhs, right_end, hint, depth, binder);
+         if right_end < limit {
+@@ -11588,4 +11667,8 @@
+         }
+         if right == 0 { return 0; }
++        if binder != s.len() && rank == 6 && integral(left) && integral(right) {
++            meter::operands(&s,op,spec_kind(&s,binder,first,op,left),spec_kind(&s,binder,rhs,limit,right));
++        }
++        if eager { decide::require_left(first,limit); }
+         if binder < s.len() && rank == 6 && integral(left) {
+             if !integral(right) { return 0; }
+@@ -12908,5 +12991,8 @@
+         }
+         if arg != close || parameter(&catalog, &s, callee, decl, count) != 0 { return 0; }
++        let counted = decl < s.len() && binder >= s.len();
++        if counted { print_str("learn_push();\n"); }
+         call_site(&catalog, &s, first, callee, next(&s, call_open), close, limit, output, model, decl, slots);
++        if counted { print_str("learn_pop();\n"); }
+         if decl < s.len() && binder >= s.len() && has_alloc(&catalog, &s, owner) {
+             // The argument temporary is the owner through the entire
+--- a/statements.mkt
++++ b/statements.mkt
+@@ -3197,11 +3197,13 @@
+
+ fn check_expr(catalog: &[u64], s: &[u8], owner: usize, first: usize, stop: usize) -> bool uses io {
++    meter::begin(0);
+     let snapshot_check = ident(&s, first) && (at(&s, next(&s, first), b"[") || at(&s, next(&s, first), b".")) && local_type(&catalog, &s, owner, first) == 34;
+     if snapshot_check || proof_assertion(&catalog, &s, owner, first, stop) {
+         if !predicate(&catalog, &s, owner, first, stop) { return false; }
+-    } else if expr(&catalog, &s, owner, first, stop, 2, 128) == 0 { return false; }
+-    print_str("check(");
++    } else if expr::assertion_value(&catalog, &s, owner, first, stop) == 0 { return false; }
++    print_str("learn_assert(");
+     temp(first, stop);
+     print_str(");\n");
++    decide::end_clause();
+     return true;
+ }
+@@ -3875,5 +3877,7 @@
+     let stop: usize = boundary(&s, cond, limit);
+     if stop > limit { return s.len(); }
++    print_str("learn_branch();\n");
+     print_str("{ m_bool entered = 0; m_z previous = {0};\nfor (;;) {\n");
++    meter::charge(1);
+     let mut clause: usize = stop;
+     while clause < limit && at(&s, clause, b"invariant")
+@@ -3884,12 +3888,15 @@
+         clause = loop_boundary(&s, start, limit, false);
+         if clause <= previous || clause > limit { return s.len(); }
++        meter::begin(0);
+         if !predicate(&catalog, &s, owner, start, clause) { return s.len(); }
+         print_str("check(");
+         temp(start, clause);
+         print_str(");\n");
++        decide::end_clause();
+     }
+     if at(&s, clause, b"decreases") {
+         let measure: usize = next(&s, clause);
+         clause = loop_boundary(&s, measure, limit, false);
++        print_str("learn_spec_begin(0);\n");
+         let kind: usize = loop_measure(&catalog, &s, owner, measure, clause);
+         if kind == 0 { return s.len(); }
+@@ -3897,5 +3904,5 @@
+         temp(measure, clause);
+         print_str(");\ncheck(!entered || (!previous.neg && zcmp(current_measure,previous)<0));\n");
+-        print_str("entered = 1;\nprevious = current_measure;\n");
++        print_str("learn_spec_end();\nentered = 1;\nprevious = current_measure;\n");
+     }
+     if expr(&catalog, &s, owner, cond, stop, 2, 128) == 0 { return s.len(); }
+@@ -3923,4 +3930,9 @@
+     if expr(&catalog, &s, owner, low, dots, scalar, 128) != scalar
+         || expr(&catalog, &s, owner, high, stop, scalar, 128) != scalar { return s.len(); }
++    print_str("learn_branch();\nlearn_tick(3);\nif(");
++    temp(low,dots);
++    print_str(">");
++    temp(high,stop);
++    print_str(" && learn_phase)exit(103);\n");
+     print_str("for(");
+     emit_type(scalar);
+@@ -3932,4 +3944,5 @@
+     print_str("++){\n");
+     let mut clause: usize = stop;
++    meter::charge(2);
+     while clause < limit && at(&s, clause, b"invariant")
+         decreases limit - clause
+@@ -3937,8 +3950,10 @@
+         let start: usize = next(&s, clause);
+         let end: usize = loop_boundary(&s, start, limit, false);
++        meter::begin(0);
+         if end <= clause || end >= limit || !predicate(&catalog, &s, owner, start, end) { return s.len(); }
+         print_str("check(");
+         temp(start, end);
+         print_str(");\n");
++        decide::end_clause();
+         clause = end;
+     }
+@@ -3949,4 +3964,5 @@
+     temp(high, stop);
+     print_str(")break;\n");
++    if at(&s,index,b"_") { meter::charge(2); } else { meter::charge(3); }
+     return clause;
+ }
+@@ -4075,8 +4091,10 @@
+ fn proved_assertion(catalog: &[u64], s: &[u8], owner: usize, first: usize, finish: usize) -> usize uses io {
+     let mut p = assertion_end(&s, first, finish);
++    meter::begin(0);
+     if p >= finish || !predicate(&catalog, &s, owner, first, p) { return s.len(); }
+     print_str("check(");
+     temp(first, p);
+     print_str(");\n");
++    decide::end_clause();
+     if at(&s, p, b"by") {
+         let hint: usize = next(&s, p);
+@@ -6774,4 +6792,6 @@
+                 let cond: usize = next(&s, p);
+                 let brace: usize = boundary(&s, cond, limit);
++                print_str("learn_branch();\n");
++                if chain > 0 && (returning || receiver < s.len() || tail_conditional(&s,p,limit)) { meter::charge(1); }
+                 if !at(&s, brace, b"{") || expr(&catalog, &s, owner, cond, brace, 2, 128) == 0 { return rejected(&s, p); }
+                 print_str("if (");
+@@ -6819,4 +6839,5 @@
+         } else if special_statement(&s, p) {
+             if ends_control(&s, p) { status = 2; }
++            meter::charge(1);
+             p = control_statement(&catalog, &s, owner, open, p, limit);
+             if p == 0 { return 0; }
+@@ -6831,4 +6852,5 @@
+             p = next(&s, finish);
+         } else if at(&s, p, b"match") || match_initializer(&catalog, &s, p) < s.len() {
++            print_str("learn_branch();\n");
+             let dest: usize = match_initializer(&catalog, &s, p);
+             let expected: usize = match_target(&catalog, &s, owner, p, dest);
+@@ -6920,7 +6942,9 @@
+                     arm = end;
+                 } else if inherited && !at(&s, begin, b"return") {
++                    meter::binding(&s,begin,end);
+                     taken = finish_value(&catalog, &s, owner, begin, end, target);
+                     arm = end;
+                 } else if dest < s.len() && !at(&s, begin, b"return") {
++                    meter::binding(&s,begin,end);
+                     if !store_arm(&catalog, &s, owner, p, dest, item, begin, end, expected) { return rejected(&s, begin); }
+                     taken = 1;
+@@ -6938,4 +6962,5 @@
+                     arm = end;
+                 } else {
++                    meter::statement(&s,begin,end,tail && !at(&s,begin,b"return"),true);
+                     taken = simple(&catalog, &s, owner, begin, end, tail && !at(&s, begin, b"return"));
+                     arm = end;
+@@ -6950,4 +6975,5 @@
+             print_str("}\n");
+             if all { status = 2; }
++            if dest < s.len() { meter::charge(1); }
+             if dest != p && dest < s.len() {
+                 emit_type(expected);
+@@ -6967,4 +6993,5 @@
+             let equal: usize = branch_initializer(&catalog, &s, owner, p, stop);
+             let assignment: usize = branch_assignment(&catalog, &s, owner, p, stop);
++            if assignment < s.len() || equal < s.len() { meter::charge(1); }
+             if assignment < s.len() {
+                 if statements(&catalog, &s, owner, assignment, stop, depth, p, false) != 2 { return rejected(&s, p); }
+@@ -6989,9 +7016,17 @@
+                 status = 1;
+             } else if target < s.len() && stop == limit && !at(&s, p, b"return") {
++                meter::binding(&s,p,stop);
+                 status = finish_value(&catalog, &s, owner, p, stop, target);
+             } else if discard_value && stop == limit {
+                 if expr(&catalog, &s, owner, p, stop, 1, 128) != 1 { return rejected(&s, p); }
+                 status = 1;
+-            } else { status = simple(&catalog, &s, owner, p, stop, stop == limit); }
++            } else {
++                let bridge = meter::bridge(&s,owner,p);
++                if bridge { print_str("learn_start();\n"); }
++                meter::statement(&s,p,stop,stop == limit,open != body_start_in(&catalog,&s,owner));
++                status = simple(&catalog, &s, owner, p, stop, stop == limit);
++                if at(&s,p,b"assert") { print_str("learn_ghost=0;\n"); }
++                if bridge { print_str("learn_finish();\n"); }
++            }
+             if status == 0 { return rejected(&s, p); }
+             p = stop;
+--- a/emit.mkt
++++ b/emit.mkt
+@@ -454,5 +454,8 @@
+     print_str("#define WORDS(s) ((m_words){(s).data,(s).len})\n");
+     print_str("#define LIT(s) ((m_slice){(const m_u8 *)(s),sizeof(s)-1})\n");
+-    print_str("static void check(m_bool b){if(!b){fputs(\"Makoto runtime check failed\\n\",stderr);exit(101);}}\n");
++    print_str("static unsigned learn_spec,learn_domain;\n");
++    print_str("static void check(m_bool b){if(!b){if(learn_spec||learn_domain)exit(103);fputs(\"Makoto runtime check failed\\n\",stderr);exit(101);}}\n");
++    print_str("static void learn_fault(void);\n");
++    print_str("static void learn_defined(m_bool b){if(!b&&learn_spec)learn_fault();check(b);}\n");
+     // Reinterpret low bits without an out-of-range signed C cast.
+     print_str("static m_i64 bits64(m_u64 u){return u<=INT64_MAX?(m_i64)u:-1-(m_i64)(UINT64_MAX-u);}\n");
+@@ -467,6 +470,6 @@
+     print_str("static m_u64 remu(m_u64 a,m_u64 b,m_u64 max){check(a<=max && b && b<=max);return a%b;}\n");
+     print_str("static m_slice range(m_slice s,m_usize a,m_usize b){check(a<=b && b<=s.len);return (m_slice){s.data+a,b-a};}\n");
+-    print_str("static m_u8 get(m_slice s,m_usize i){check(i<s.len);return s.data[i];}\n");
+-    print_str("static m_u64 word(m_words s,m_usize i){check(i<s.len);return s.data[i];}\n");
++    print_str("static m_u8 get(m_slice s,m_usize i){learn_defined(i<s.len);return s.data[i];}\n");
++    print_str("static m_u64 word(m_words s,m_usize i){learn_defined(i<s.len);return s.data[i];}\n");
+     print_str("static m_bool equal(m_words a,m_words b){if(a.len!=b.len)return 0;for(m_usize i=0;i<a.len;i++)if(a.data[i]!=b.data[i])return 0;return 1;}\n");
+     print_str("static m_slice view(m_vec v){if(!v.len)return LIT(\"\");return (m_slice){v.data,v.len};}\n");
+@@ -1816,5 +1819,5 @@
+     print_str("static m_z znonnegative(m_z a){check(!a.neg);return a;}\n");
+     print_str("static m_z zdiv(m_z a,m_z b,m_bool rem){\n");
+-    print_str("check(b.big||b.mag);\n");
++    print_str("learn_defined(b.big||b.mag);\n");
+     print_str("if(!a.big&&!b.big){m_u128 r=a.mag%b.mag;\n");
+     print_str("if(rem)return qint(a.neg&&r?b.mag-r:r);\n");

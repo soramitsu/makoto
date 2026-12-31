@@ -1,0 +1,662 @@
+// For every multiplier v and residue r, index all corrections +d and
+// -d with that residue. d is any dictionary value and can exceed v.
+// Each signed choice stores its predecessor as one plus a 2*slot+sign
+// code. Lay out the buckets for all moduli consecutively.
+pub struct Index {
+    head: [u8;65535],
+    offset: [usize;48],
+    next: [u8;4608],
+    pair: [u64;8192],
+    index: [u8;4096],
+    values: [u64;48],
+    keys: [u8;48],
+    count: usize,
+    width: usize,
+    bound: u64,
+    terminal: [u64;65535],
+    borrowing: bool,
+    sparse: bool,
+    fast: bool,
+    pub buckets: usize,
+    reciprocal: [u64;48],
+    skip: usize,
+}
+
+fn hash(x: u64) -> usize { ((x *% 11400714819323198485u64) >> 51) as usize }
+
+// The top bytes encode (lhs, rhs, op). At most 4*48*49/2 entries.
+fn remember(t: &mut Index, v: u64, a: usize, b: usize, op: u64) {
+    let mut p = hash(v);
+    while t.pair[p] != 0 {
+        if t.pair[p] & 4294967295 == v { return; }
+        p = (p+1)%8192;
+    }
+    t.pair[p] = v | ((a as u64) << 32) | ((b as u64) << 40) | (op << 48);
+}
+
+fn recipe(t: &Index, x: u64) -> u64 {
+    if x >= 16777216 { return 0; }
+    let mut p = hash(x);
+    while t.pair[p] != 0 {
+        if t.pair[p] & 4294967295 == x { return t.pair[p]; }
+        p = (p+1)%8192;
+    }
+    0
+}
+
+pub fn index(bank: &[u64], mask: u64) -> Index {
+    assert bank.len() == 48;
+    let mut t = Index { head: [0u8;65535], offset: [0usize;48], next: [0u8;4608], pair: [0u64;8192],
+        index: [0u8;4096], values: [0u64;48], keys: [0u8;48], count: 0,
+        width: 8, bound: 0, terminal: [0u64;65535], borrowing: false, sparse: false,
+        fast: false, buckets: 4, reciprocal: [0u64;48], skip: 0 };
+    let mut used = 0usize;
+    for i in 0usize..48 {
+        let x = bank[i];
+        if x == 0 || x >= 4096 || (mask & (1u64 << (i as u32))) == 0 ||
+                used+(x as usize) > 65535 { continue; }
+        t.offset[i] = used;
+        used += x as usize;
+        t.values[i] = x;
+        t.index[x as usize] = (i+1) as u8;
+        t.keys[t.count] = i as u8;
+        t.count += 1;
+    }
+    for i in 0usize..48 {
+        let x = t.values[i];
+        if x == 0 { continue; }
+        for j in 0usize..48 {
+            let y = t.values[j];
+            if y == 0 { continue; }
+            if x >= y {
+                remember(&mut t,x+y,i,j,43);
+                if x > y { remember(&mut t,x-y,i,j,45); }
+                remember(&mut t,x*y,i,j,42);
+                if x%y == 0 { remember(&mut t,x/y,i,j,47); }
+            }
+            if x < 2 || (x < 64 && y >= x) { continue; }
+            let rem = y%x;
+            for sign in 0usize..2 {
+                let r = if sign == 0 { rem } else { (x-rem)%x };
+                let key = t.offset[i]+(r as usize);
+                let id = 2*j+sign;
+                t.next[96*i+id] = t.head[key];
+                t.head[key] = (id+1) as u8;
+            }
+        }
+    }
+    t
+}
+
+// Supplement the one-step table with every small two-step expression
+// whose last step adds or subtracts a pinned register. The low 32 bits
+// encode the second instruction instead of the value (now the index).
+pub fn extend(t: &mut Index, limit: u64, early: bool) {
+    if t.width != 8 {
+        for k in 0usize..65535 { t.terminal[k] = 0; }
+    }
+    t.bound = limit;
+    t.sparse = false;
+    t.width = if early { 14usize } else { 22usize };
+    for i in 0usize..8192 {
+        let p = t.pair[i];
+        let x = p&4294967295;
+        if p == 0 || x > limit || x >= 32768+4096 { continue; }
+        for j in 0usize..t.count {
+            let key = t.keys[j] as usize;
+            let y = t.values[key];
+            let link = ((p >> 32) << 32) | (1u64 << 31) | (key as u64);
+            if x+y < 32768 { t.terminal[(x+y) as usize] = link | (43u64 << 8); }
+            if x > y && x-y < 32768 { t.terminal[(x-y) as usize] = link | (45u64 << 8); }
+            if y > x { t.terminal[(y-x) as usize] = link | (1u64 << 8); }
+        }
+    }
+}
+
+const WIDTH: usize = 32;
+
+// The upper half of terminal is idle until the later borrowing phase.
+// Cache signed endings of two-step prefixes here. Each entry stores its
+// full 24-bit value and five bytes for the two operations. Prefer smaller
+// residuals on collision. A miss reverts to the ordinary search.
+fn sparse_key(x: u64) -> usize {
+    32768+(((x *% 11400714819323198485u64) >> 48) as usize)%32767
+}
+
+fn cache(t: &mut Index, x: u64, header: u64, op: u64) {
+    if x < 32768 || x >= 16777216 || x > t.bound { return; }
+    let i = sparse_key(x);
+    if t.terminal[i] == 0 || (t.terminal[i]&16777215) > x {
+        t.terminal[i] = x | (header << 24) | (op << 32);
+    }
+}
+
+pub fn widen(t: &mut Index) {
+    assert !t.borrowing && t.bound > 0;
+    t.sparse = true;
+    if t.width == 22 { t.width = WIDTH; }
+    for i in 0usize..8192 {
+        let p = t.pair[i];
+        let x = p&4294967295;
+        if x > t.bound || x < 28672 { continue; }
+        for j in 0usize..t.count {
+            let reg = t.keys[j] as usize;
+            let v = t.values[reg];
+            let word = ((p >> 32) << 16) | (reg as u64);
+            cache(&mut t,x+v,word,43);
+            cache(&mut t,x-v,word,45);
+        }
+    }
+}
+
+fn prefix(t: &Index, x: u64) -> u64 {
+    if x < 32768 { return t.terminal[x as usize]; }
+    if !t.sparse || x >= 16777216 { return 0; }
+    let p = t.terminal[sparse_key(x)];
+    if (p&16777215) != x { return 0; }
+    ((p >> 40) << 32) | (1u64 << 31) | ((p >> 24)&65535)
+}
+
+struct Beam {
+    residual: [u64;1056],
+    link: [u64;1056],
+    count: [u8;33],
+    end: usize,
+    first: usize,
+    init: u64,
+    final_step: u64,
+    // Optional same-cost completions for a shared prefix.
+    target: usize,
+    choices: [u64;48],
+    found: usize,
+}
+
+// After the ordinary path search the terminal table can instead hold
+// intermediate results of other chains and one arithmetic step from
+// each such result. A collision can lose a proposal but never equates
+// different integers. Preserve the key, donor, length, op and register.
+fn borrowed_key(x: u64) -> usize {
+    if x < 16384 { return x as usize; }
+    16384+(((x *% 11400714819323198485u64) >> 48) as usize)%49151
+}
+
+fn put(t: &mut Index, x: u64, owner: u64, op: u64, rhs: usize) {
+    if x == 0 || x >= 2147483648 || x > t.bound { return; }
+    let key = borrowed_key(x);
+    let prior = t.terminal[key];
+    if prior != 0 && op != 255 && ((prior >> 48)&255) == 255 { return; }
+    t.terminal[key] = x | owner | (op << 48) | ((rhs as u64) << 40);
+}
+
+pub fn reset(t: &mut Index) {
+    t.borrowing = true;
+    t.width = 16;
+    for i in 0usize..65535 { t.terminal[i] = 0; }
+}
+
+pub fn broad(t: &mut Index) { t.width = 32; }
+
+pub fn lend(t: &mut Index, i: usize, path: &[u8]) {
+    lend_as(&mut t,i,&path,0)
+}
+
+pub fn lend_as(t: &mut Index, i: usize, path: &[u8], variant: usize) {
+    lend_from(&mut t,i,&path,variant,0);
+}
+
+// Evaluate the prefix ending at the exact write that a borrower
+// starts from. The initial tree only permits one level of borrowing.
+pub fn anchor(t: &Index, path: &[u8]) -> u64 {
+    let mut x = t.values[path[0] as usize];
+    for j in 0usize..path.len()/2 {
+        let op = path[2*j+1];
+        let y = t.values[path[2*j+2] as usize];
+        if op == 0 { x = y-x; }
+        else if op == 42 { x = x*y; }
+        else if op == 43 { x = x+y; }
+        else if op == 45 { x = x-y; }
+        else { x = x/y; }
+    }
+    x
+}
+
+pub fn lend_from(t: &mut Index, i: usize, path: &[u8], variant: usize, source: u64) {
+    assert t.borrowing && i < 128 && path.len() <= 65;
+    let mut x = if source == 0 { t.values[path[0] as usize] } else { source };
+    for j in 0usize..path.len()/2 {
+        let op = path[2*j+1];
+        let y = t.values[path[2*j+2] as usize];
+        if op == 0 { x = y-x; }
+        else if op == 42 { x = x*y; }
+        else if op == 43 { x = x+y; }
+        else if op == 45 { x = x-y; }
+        else { x = x/y; }
+        if x >= 2147483648 { continue; }
+        // A nonzero variant has at most 15 writes. Its packed tag
+        // lies above 65, the largest byte length of a standard path.
+        let tag = if variant == 0 { 2*j+3 } else { 66+(variant-1)*15+j };
+        assert tag < 256;
+        let owner = (((i+48) as u64) << 32) | ((tag as u64) << 56);
+        put(&mut t,x,owner,255,0);
+        for k in 0usize..t.count {
+            let r = t.keys[k] as usize;
+            let v = t.values[r];
+            put(&mut t,x+v,owner,43,r);
+            if x > v { put(&mut t,x-v,owner,45,r); }
+            else if v > x { put(&mut t,v-x,owner,0,r); }
+            if x%v == 0 { put(&mut t,x/v,owner,47,r); }
+        }
+    }
+}
+
+fn complete(b: &mut Beam, cost: usize, first: usize, init: u64, link: u64) {
+    if b.target == 0 {
+        if cost >= b.end { return; }
+        b.end = cost;
+        b.first = first;
+        b.init = init;
+        b.final_step = link;
+    } else if cost == b.target && b.found < 12 {
+        let i = b.found*4;
+        b.choices[i] = first as u64;
+        b.choices[i+1] = init;
+        b.choices[i+2] = link;
+        b.found += 1;
+    }
+}
+
+// A link packs the parent index, multiplier slot and signed correction.
+// The winning tail is kept separately, so a node awaiting expansion can
+// move inside its own layer without invalidating the parent's index.
+fn offer(t: &Index, b: &mut Beam, x: u64, d: usize, link: u64) {
+    if d >= b.end { return; }
+    if t.borrowing {
+        if x < 2147483648 {
+            let word = t.terminal[borrowed_key(x)];
+            let donor = ((word >> 32)&255) as usize;
+            if (word&4294967295) == x && donor != t.skip+48 {
+                let op = (word >> 48)&255;
+                let cost = if op == 255 { d } else { d+1 };
+                if cost < b.end {
+                    b.end = cost;
+                    b.first = donor | (((word >> 56) as usize) << 8);
+                    b.init = if op == 255 { 0u64 } else { ((word >> 32)&16777215) << 32 };
+                    b.final_step = link;
+                }
+                return;
+            }
+        }
+    } else if x < 4096 && t.index[x as usize] != 0 {
+        complete(&mut b,d,(t.index[x as usize]-1) as usize,0,link);
+        return;
+    }
+    if d+1 >= b.end { return; }
+    let p = if t.borrowing { 0u64 } else { recipe(&t,x) };
+    if p != 0 {
+        complete(&mut b,d+1,((p >> 32)&255) as usize,p,link);
+        return;
+    }
+    let ending = if t.borrowing { 0u64 } else { prefix(&t,x) };
+    if ending != 0 {
+        if d+2 < b.end {
+            complete(&mut b,d+2,((ending >> 32)&255) as usize,ending,link);
+        }
+        return;
+    }
+    let lo = WIDTH*d;
+    let n = b.count[d] as usize;
+    if n == t.width && b.residual[lo+n-1] <= x { return; }
+    let mut i = lo;
+    while i < lo+n && b.residual[i] < x { i += 1; }
+    if i < lo+n && b.residual[i] == x { return; }
+    let mut last = lo+n;
+    if n == t.width { last -= 1; } else { b.count[d] += 1; }
+    while last > i {
+        b.residual[last] = b.residual[last-1];
+        b.link[last] = b.link[last-1];
+        last -= 1;
+    }
+    b.residual[i] = x;
+    b.link[i] = link;
+}
+
+// For 2 <= m <= 4095 and x <= 10^18, the high word of
+// x * ceil(2^64/m) overestimates floor(x/m) by at most one.
+// When m divides x, it is exact. The signed residual lists only
+// produce divisible values, so those expansions need no correction.
+pub fn accelerate(t: &mut Index) {
+    for j in 0usize..t.count {
+        let key = t.keys[j] as usize;
+        let m = t.values[key];
+        if m > 1 { t.reciprocal[key] = 18446744073709551615u64/m+1; }
+    }
+    t.fast = true;
+}
+
+fn high(x: u64, recip: u64) -> u64 {
+    (((x as u128)*(recip as u128)) >> 64) as u64
+}
+
+fn rapid(t: &Index, b: &mut Beam, x: u64, parent: usize, depth: usize, limit: u64) {
+    for j in 0usize..t.count {
+        let v = t.keys[j] as usize;
+        let m = t.values[v];
+        if m < 2 { continue; }
+        let recip = t.reciprocal[v];
+        let link = (parent as u64) | ((v as u64) << 16);
+        let q = high(x,recip);
+        let product = q*m;
+        if product == x { offer(&t,&mut b,q,depth+1,link); }
+        if depth+2 >= b.end { continue; }
+        let r = if product > x { x+m-product } else { x-product };
+        let mut head = t.head[t.offset[v]+(r as usize)];
+        while head != 0 {
+            let code = (head-1) as usize;
+            let c = t.values[code/2];
+            let below = code%2 == 0;
+            if (below && x > c) || (!below && x+c <= limit) {
+                let y = if below { x-c } else { x+c };
+                offer(&t,&mut b,high(y,recip),depth+2,link | ((head as u64) << 24));
+            }
+            head = t.next[96*v+code];
+        }
+    }
+}
+
+fn expand(t: &Index, b: &mut Beam, x: u64, parent: usize, depth: usize, limit: u64) {
+    if t.fast { rapid(&t,&mut b,x,parent,depth,limit); return; }
+    for j in 0usize..t.count {
+        let v = t.keys[j] as usize;
+        let m = t.values[v];
+        if m < 2 { continue; }
+        let link = (parent as u64) | ((v as u64) << 16);
+        let r = x%m;
+        if r == 0 { offer(&t,&mut b,x/m,depth+1,link); }
+        if depth+2 >= b.end { continue; }
+        let mut head = t.head[t.offset[v]+(r as usize)];
+        while head != 0 {
+            let code = (head-1) as usize;
+            let c = t.values[code/2];
+            let below = code%2 == 0;
+            if (below && x > c) || (!below && x+c <= limit) {
+                let y = if below { x-c } else { x+c };
+                offer(&t,&mut b,y/m,depth+2,link | ((head as u64) << 24));
+            }
+            head = t.next[96*v+code];
+        }
+    }
+}
+
+pub fn plan(t: &Index, x: u64, limit: u64, path: &mut [u8]) -> Option<usize> {
+    if t.borrowing || x == 0 || x > limit || limit > 1000000000000000000 || path.len() < 65 { return None; }
+    if t.width != 8 && t.bound != limit { return None; }
+    let mut b = Beam { residual: [0u64;1056], link: [0u64;1056], count: [0u8;33],
+        end: 33, first: 0, init: 0, final_step: 0, target: 0, found: 0, choices: [0u64;48] };
+    offer(&t,&mut b,x,0,0);
+    let answer = finish(&t,&mut b,0,limit,&mut path)?;
+    Some(answer[0])
+}
+
+pub fn borrow(t: &mut Index, i: usize, x: u64, bound: usize, path: &mut [u8])
+        -> Option<[usize;3]> {
+    if !t.borrowing || i >= 128 || bound > 33 || x == 0 || x > t.bound ||
+       path.len() < 65 { return None; }
+    t.skip = i;
+    let mut b = Beam { residual: [0u64;1056], link: [0u64;1056], count: [0u8;33],
+        end: bound, first: 0, init: 0, final_step: 0, target: 0, found: 0, choices: [0u64;48] };
+    offer(&t,&mut b,x,0,0);
+    let a = finish(&t,&mut b,0,t.bound,&mut path)?;
+    Some([a[0],(b.first&255)-48,b.first >> 8])
+}
+
+// All pair links in one distance bucket share one beam. Give
+// every possible source an unpruned first expansion so an unusually
+// divisible but distant difference can compete with nearby ones.
+// Source tags occupy parent numbers beyond the normal beam storage.
+const SOURCE: usize = 2048;
+pub fn junction(t: &Index, goals: &[u64], i: usize, limit: u64, bucket: usize,
+                path: &mut [u8]) -> Option<[usize;2]> {
+    if t.borrowing || goals.len() > 128 || i >= goals.len() || t.bound != limit ||
+       path.len() < 65 || limit > 1000000000000000000 { return None; }
+    let mut b = Beam { residual: [0u64;1056], link: [0u64;1056], count: [0u8;33],
+        end: 33, first: 0, init: 0, final_step: 0, target: 0, found: 0, choices: [0u64;48] };
+    let a = goals[i];
+    for j in i+1..goals.len() {
+        if (j-i-1)%t.buckets != bucket { continue; }
+        let v = goals[j];
+        for kind in 0usize..2 {
+            let x = if kind == 1 { a+v } else if a > v { a-v } else { v-a };
+            if kind == 0 && i+1 == j { continue; }
+            if x == 0 || x > limit { continue; }
+            let tag = SOURCE+2*j+kind;
+            if x < 16777216 {
+                offer(&t,&mut b,x,0,(1u64 << 32) | (tag as u64));
+            }
+            if b.end > 1 { expand(&t,&mut b,x,tag,0,limit); }
+        }
+    }
+    finish(&t,&mut b,1,limit,&mut path)
+}
+
+fn finish(t: &Index, b: &mut Beam, first: usize, limit: u64, path: &mut [u8])
+        -> Option<[usize;2]> {
+    for d in first..32 {
+        if d+1 >= b.end { break; }
+        for j in 0usize..(b.count[d] as usize) {
+            let i = WIDTH*d+j;
+            let x = b.residual[i];
+            expand(&t,&mut b,x,i+1,d,limit);
+        }
+    }
+    if b.end == 33 || (t.borrowing && b.first == 0) { return None; }
+    trace(&b,&mut path)
+}
+
+fn trace(b: &Beam, path: &mut [u8]) -> Option<[usize;2]> {
+    path[0] = (b.first&255) as u8;
+    let mut n = 1usize;
+    if b.init != 0 {
+        path[1] = (b.init >> 48) as u8;
+        path[2] = ((b.init >> 40)&255) as u8;
+        n = 3;
+        if (b.init & (1u64 << 31)) != 0 {
+            let op = (b.init >> 8)&255;
+            if op == 1 || op == 43 || op == 45 {
+                path[3] = if op == 1 { 0u8 } else { op as u8 };
+                path[4] = (b.init&255) as u8;
+                n = 5;
+            }
+        }
+    }
+    let mut link = b.final_step;
+    let mut id = 0usize;
+    while link != 0 {
+        let parent = (link&65535) as usize;
+        if link >> 32 != 0 { id = parent-SOURCE; break; }
+        path[n] = 42;
+        path[n+1] = ((link >> 16)&255) as u8;
+        n += 2;
+        if link >> 24 != 0 {
+            let digit = ((link >> 24)-1) as u8;
+            path[n] = if digit%2 == 0 { 43u8 } else { 45u8 };
+            path[n+1] = digit/2;
+            n += 2;
+        }
+        if parent >= SOURCE { id = parent-SOURCE; break; }
+        link = b.link[parent-1];
+    }
+    assert n == 2*b.end+1;
+    Some([n,id])
+}
+
+// Keep a menu of equal-length paths. A slower path would make
+// the nominal saving of another chain depend on an uncharged cost.
+pub fn variants(t: &Index, x: u64, cost: usize, out: &mut [u8]) -> usize {
+    if t.borrowing || x == 0 || x > t.bound || cost == 0 || cost > 15 || out.len() < 372 {
+        return 0;
+    }
+    let mut b = Beam { residual: [0u64;1056], link: [0u64;1056], count: [0u8;33],
+        end: cost+1, first: 0, init: 0, final_step: 0, target: cost,
+        found: 0, choices: [0u64;48] };
+    offer(&t,&mut b,x,0,0);
+    for d in 0usize..cost {
+        for j in 0usize..(b.count[d] as usize) {
+            if b.found == 12 { break; }
+            let i = WIDTH*d+j;
+            let v = b.residual[i];
+            expand(&t,&mut b,v,i+1,d,t.bound);
+        }
+    }
+    b.end = cost;
+    for k in 0usize..b.found {
+        b.first = b.choices[4*k] as usize;
+        b.init = b.choices[4*k+1];
+        b.final_step = b.choices[4*k+2];
+        match trace(&b,&mut out[31*k..31*k+31]) {
+            Some(_) => {},
+            None => { return 0; }
+        }
+    }
+    b.found
+}
+
+#[test]
+fn check_reciprocals_and_path_identity() {
+    let limit = 1000000000000000000u64;
+    let mut rng = [314697189u64];
+    for i in 2usize..4096 {
+        let m = i as u64;
+        let inv = 18446744073709551615u64/m+1;
+        let v = limit/m*m;
+        let xs = [1u64,m-1,m,m+1,v-1,v,limit,history::word(&mut rng)%limit+1];
+        for j in 0usize..xs.len() {
+            let x = xs[j];
+            let q = high(x,inv);
+            assert q == x/m || q == x/m+1;
+            if x%m == 0 { assert q == x/m; }
+            let r = if q*m > x { x+m-q*m } else { x-q*m };
+            assert r == x%m;
+        }
+    }
+    let mut bank = [0u64;48];
+    for i in 0usize..45 { bank[i] = if i < 6 { (i+1) as u64 } else { 100+history::word(&mut rng)%2200 }; }
+    let mut t = index(&bank,(1u64 << 45)-1);
+    extend(&mut t,limit,false);
+    widen(&mut t);
+    let mut a = [0u8;65];
+    let mut b = [0u8;65];
+    for j in 0usize..128 {
+        let x = history::word(&mut rng)%limit+1;
+        t.fast = false;
+        let n = plan(&t,x,limit,&mut a);
+        accelerate(&mut t);
+        assert plan(&t,x,limit,&mut b) == n;
+        match n {
+            None => { assert false; },
+            Some(length) => { for i in 0usize..length { assert a[i] == b[i]; } }
+        }
+    }
+}
+
+#[test]
+fn sparse_endings_are_exact_and_bounded() {
+    let mut bank = [0u64;48];
+    bank[0] = 257; bank[1] = 193; bank[2] = 17;
+    let mut t = index(&bank,7);
+    extend(&mut t,49618,false);
+    assert prefix(&t,49618) == 0;
+    widen(&mut t);
+    let mut path = [0u8;65];
+    assert prefix(&t,49618) != 0 && prefix(&t,49584) != 0;
+    assert plan(&t,49618,49618,&mut path) == Some(5usize);
+    assert path[1] == 42 && path[3] == 43 && path[4] == 2;
+    assert plan(&t,49584,49618,&mut path) == Some(5usize);
+    assert path[3] == 45 && path[4] == 2;
+    extend(&mut t,49584,true);
+    widen(&mut t);
+    assert prefix(&t,49618) == 0 && prefix(&t,49584) == 0;
+    assert plan(&t,49618,49584,&mut path) == None;
+}
+
+#[test]
+fn imported_prefix_respects_owner_and_strict_cost() {
+    let mut bank = [0u64;48];
+    bank[0] = 3; bank[1] = 7; bank[2] = 11;
+    let mut t = index(&bank,7);
+    extend(&mut t,231,false);
+    let recipe = [0u8,42,1,42,2];
+    let mut path = [0u8;65];
+    assert borrow(&mut t,1,18,2,&mut path) == None;
+    reset(&mut t);
+    lend(&mut t,0,&recipe);
+    assert borrow(&mut t,0,18,2,&mut path) == None;
+    assert borrow(&mut t,1,18,1,&mut path) == None;
+    assert borrow(&mut t,1,18,2,&mut path) == Some([3usize,0,3]);
+    assert path[0] == 48 && path[1] == 45 && path[2] == 0;
+    assert borrow(&mut t,1,231,1,&mut path) == Some([1usize,0,5]);
+    assert borrow(&mut t,1,232,2,&mut path) == None;
+    assert borrow(&mut t,1,18,2,&mut path[0..10]) == None;
+    assert plan(&t,18,231,&mut path) == None;
+}
+
+#[test]
+fn signed_corrections_larger_than_the_multiplier() {
+    let mut bank = [0u64;48];
+    bank[0] = 5; bank[1] = 97; bank[2] = 202;
+    let t = index(&bank,7);
+    let mut path = [0u8;65];
+    assert plan(&t,687,687,&mut path) == Some(5usize);
+    assert path[0] == 0 && path[1] == 42 && path[2] == 1 && path[3] == 43 && path[4] == 2;
+    assert plan(&t,283,485,&mut path) == Some(5usize);
+    assert path[0] == 0 && path[1] == 42 && path[2] == 1 && path[3] == 45 && path[4] == 2;
+    assert plan(&t,283,484,&mut path) != Some(5usize);
+    assert plan(&t,0,999,&mut path) == None;
+    assert plan(&t,687,686,&mut path) == None;
+    assert plan(&t,687,687,&mut path[0..64]) == None;
+    bank[0] = 84; bank[1] = 7;
+    let t2 = index(&bank,3);
+    assert plan(&t2,12,84,&mut path) == Some(3usize);
+    assert path[0] == 0 && path[1] == 47 && path[2] == 1;
+}
+
+#[test]
+fn bounded_two_step_prefix() {
+    let mut bank = [0u64;48];
+    bank[0] = 17; bank[1] = 29; bank[2] = 41;
+    let mut path = [0u8;65];
+    // 17 * 29 - 41 = 452 requires the intermediate 493.
+    let mut t = index(&bank,7);
+    extend(&mut t,493,false);
+    assert plan(&t,452,493,&mut path) == Some(5usize);
+    assert path[1] == 42 && path[3] == 45 && path[4] == 2;
+    assert plan(&t,452,452,&mut path) == None;
+    extend(&mut t,452,true);
+    assert plan(&t,452,452,&mut path) != Some(5usize);
+}
+
+#[test]
+fn exact_partner_and_sum_limit() {
+    let mut bank = [0u64;48];
+    bank[0] = 5; bank[1] = 9;
+    let mut t = index(&bank,3);
+    let mut path = [0u8;65];
+    let two = [22u64,23];
+    extend(&mut t,45,true);
+    match junction(&t,&two,0,45,0,&mut path) {
+        None => { assert false; },
+        Some(pair) => {
+            assert pair[0] == 3 && pair[1] == 3;
+            assert path[1] == 42;
+        }
+    }
+    extend(&mut t,44,true);
+    assert junction(&t,&two,0,44,0,&mut path) == None;
+    let three = [1000u64,1012,1045];
+    extend(&mut t,1045,true);
+    match junction(&t,&three,0,1045,1,&mut path) {
+        None => { assert false; },
+        Some(pair) => { assert pair[0] == 3 && pair[1] == 4; }
+    }
+    assert junction(&t,&three,3,1045,1,&mut path) == None;
+    assert junction(&t,&three,0,1045,1,&mut path[0..64]) == None;
+}

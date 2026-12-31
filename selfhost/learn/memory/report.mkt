@@ -1,0 +1,193 @@
+// Compact model parameters. Keep keys in lexical order. Signed response
+// offsets are strings so consumers need not round them through JSON numbers.
+use model::Model;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer128;
+
+fn blocks(out: &mut Writer, m: &Model) -> Option<()> uses alloc {
+    for i in 0usize..m.blocks.len() {
+        if i != 0 { put(&mut out, b","); }
+        let b = m.blocks[i];
+        if b.kind == model::FLAT {
+            put(&mut out, b"{\"flat\":true}");
+        } else if b.kind == model::TABLE {
+            if b.length == 0 || b.start > m.entries.len() || b.length > m.entries.len()-b.start {
+                return None;
+            }
+            put(&mut out, b"{\"entries\":[");
+            for j in 0usize..b.length {
+                if j != 0 { put(&mut out, b","); }
+                put(&mut out, b"\"");
+                integer128(&mut out, m.entries[b.start+j].value);
+                put(&mut out, b"\"");
+            }
+            put(&mut out, b"]}");
+        } else if b.kind == model::SPLIT {
+            if b.axis >= m.axes.len() || b.cut == 0 || b.low >= i || b.high >= i
+                || b.cut > model::limit(m.axes[b.axis].width) { return None; }
+            put(&mut out, b"{\"axis\":");
+            number(&mut out, b.axis as u64);
+            put(&mut out, b",\"cut\":");
+            number(&mut out, b.cut);
+            put(&mut out, b",\"delta\":\"");
+            integer128(&mut out, b.delta);
+            put(&mut out, b"\",\"high\":");
+            number(&mut out, b.high as u64);
+            put(&mut out, b",\"low\":");
+            number(&mut out, b.low as u64);
+            put(&mut out, b"}");
+        } else { return None; }
+    }
+    Some(())
+}
+
+// One UTF-8 display path per scalar coordinate, including inactive ones.
+// The active column set is sorted independently of the memory's axis order.
+pub fn parameters(m: &Model, samples: usize, widths: &[usize], names: &[u8],
+                  offsets: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let n = widths.len();
+    if n == 0 || offsets.len() != n+1 || offsets[0] != 0 || offsets[n] != names.len()
+        || m.output == 0 || m.output > 64 || m.root >= m.blocks.len()
+        || m.queries > usize::MAX-samples { return None; }
+    let mut bits = 0usize;
+    let mut active: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut active, n) { return None; }
+    for j in 0usize..n {
+        let start = offsets[j]; let end = offsets[j+1];
+        if start >= end || end > names.len() || !std::utf8::valid(&names[start..end])
+            || widths[j] == 0 || widths[j] > 64 || widths[j] > (u32::MAX as usize)-bits {
+            return None;
+        }
+        bits += widths[j];
+        vec_push(&mut active, 0u8);
+    }
+    for i in 0usize..m.axes.len() {
+        let a = m.axes[i];
+        if a.column >= n || a.width != widths[a.column] || active[a.column] != 0 { return None; }
+        active[a.column] = 1;
+    }
+
+    let mut out = std::byte_writer::writer();
+    put(&mut out, b"{\"active_columns\":[");
+    let mut first = true;
+    for j in 0usize..n {
+        if active[j] == 0 { continue; }
+        if !first { put(&mut out, b","); }
+        first = false;
+        number(&mut out, j as u64);
+    }
+    put(&mut out, b"],\"active_features\":[");
+    first = true;
+    for j in 0usize..n {
+        if active[j] == 0 { continue; }
+        if !first { put(&mut out, b","); }
+        first = false;
+        let name = std::json_string::encode(&names[offsets[j]..offsets[j+1]])?;
+        put(&mut out, &name);
+    }
+    put(&mut out, b"],\"additional_queries\":");
+    number(&mut out, m.queries as u64);
+    put(&mut out, b",\"architecture\":\"learned\",\"family\":\"memory\",\"input_bits\":");
+    number(&mut out, bits as u64);
+    put(&mut out, b",\"max_error\":0,\"memory\":{\"axes\":[");
+    for i in 0usize..m.axes.len() {
+        if i != 0 { put(&mut out, b","); }
+        let a = m.axes[i];
+        put(&mut out, b"{\"column\":");
+        number(&mut out, a.column as u64);
+        put(&mut out, b",\"width\":");
+        number(&mut out, a.width as u64);
+        put(&mut out, b"}");
+    }
+    put(&mut out, b"],\"base\":\"");
+    integer128(&mut out, m.base);
+    put(&mut out, b"\",\"blocks\":[");
+    blocks(&mut out, &m)?;
+    put(&mut out, b"],\"reused\":");
+    number(&mut out, m.reused as u64);
+    put(&mut out, b",\"root\":");
+    number(&mut out, m.root as u64);
+    put(&mut out, b"},\"observations\":");
+    number(&mut out, (samples+m.queries) as u64);
+    put(&mut out, b",\"output_bits\":");
+    number(&mut out, m.output as u64);
+    put(&mut out, b",\"scalar_coordinates\":");
+    number(&mut out, n as u64);
+    put(&mut out, b",\"training_rows\":");
+    number(&mut out, samples as u64);
+    put(&mut out, b"}");
+    std::byte_writer::finish(out)
+}
+
+fn fixture(length: usize) -> Model uses alloc {
+    let mut axes: Vec<model::Axis> = vec_new();
+    let mut blocks: Vec<model::Block> = vec_new();
+    let mut entries: Vec<model::Offset> = vec_new();
+    assert vec_try_reserve(&mut axes, 2) && vec_try_reserve(&mut blocks, 3)
+        && vec_try_reserve(&mut entries, 2);
+    vec_push(&mut axes, model::Axis { column: 2, width: 64 });
+    vec_push(&mut axes, model::Axis { column: 0, width: 1 });
+    vec_push(&mut blocks, model::flat());
+    let mut leaf = model::flat();
+    leaf.kind = model::TABLE;
+    leaf.length = length;
+    vec_push(&mut blocks, leaf);
+    let mut cut = model::flat();
+    cut.kind = model::SPLIT;
+    cut.cut = u64::MAX;
+    cut.high = 1;
+    cut.delta = -(u64::MAX as i128);
+    vec_push(&mut blocks, cut);
+    vec_push(&mut entries, model::Offset { value: 0 });
+    vec_push(&mut entries, model::Offset { value: u64::MAX as i128 });
+    let m = Model { axes: axes, blocks: blocks, entries: entries, output: 64,
+        root: 2, base: u64::MAX as i128, queries: 13, reused: 4 };
+    m
+}
+
+#[test]
+fn parameters_keep_exact_offsets_and_quote_features() uses alloc {
+    let m = fixture(2);
+    let widths = [1usize, 8, 64];
+    let offsets = [0usize, 4, 5, 6];
+    let text = parameters(&m, 7, &widths, b"a\"\n\\bx", &offsets);
+    match text {
+        None => { assert false; },
+        Some(data) => {
+            let mut expected = std::byte_writer::writer();
+            put(&mut expected, b"{\"active_columns\":[0,2],\"active_features\":[\"a\\\"\\n\\\\\",\"x\"],");
+            put(&mut expected, b"\"additional_queries\":13,\"architecture\":\"learned\",\"family\":\"memory\",");
+            put(&mut expected, b"\"input_bits\":73,\"max_error\":0,\"memory\":{\"axes\":[");
+            put(&mut expected, b"{\"column\":2,\"width\":64},{\"column\":0,\"width\":1}],");
+            put(&mut expected, b"\"base\":\"18446744073709551615\",\"blocks\":[{\"flat\":true},");
+            put(&mut expected, b"{\"entries\":[\"0\",\"18446744073709551615\"]},");
+            put(&mut expected, b"{\"axis\":0,\"cut\":18446744073709551615,");
+            put(&mut expected, b"\"delta\":\"-18446744073709551615\",\"high\":1,\"low\":0}],");
+            put(&mut expected, b"\"reused\":4,\"root\":2},\"observations\":20,\"output_bits\":64,");
+            put(&mut expected, b"\"scalar_coordinates\":3,\"training_rows\":7}");
+            let reference = std::byte_writer::finish(expected);
+            match reference {
+                Some(bytes) => { assert std::bytes::equal(&data, &bytes); },
+                None => { assert false; },
+            }
+        },
+    }
+}
+
+#[test]
+fn invalid_report_inputs_are_refused() uses alloc {
+    for i in 0usize..5 {
+        let m = fixture(if i == 0 { 3usize } else { 2usize });
+        let samples = if i == 1 { usize::MAX } else { 7usize };
+        let mut widths = [1usize, 8, 64];
+        let mut names = [97u8, 98, 99];
+        let mut offsets = [0usize, 1, 2, 3];
+        if i == 2 { widths[0] = 8; }
+        if i == 3 { names[1] = 255; }
+        if i == 4 { offsets[1] = 4; }
+        let text = parameters(&m, samples, &widths, &names, &offsets);
+        match text { Some(_) => { assert false; }, None => {}, }
+    }
+}

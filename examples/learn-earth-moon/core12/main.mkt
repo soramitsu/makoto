@@ -1,0 +1,148 @@
+// Order twelve after deleting a nonedge in the prescribed eight-set.
+// Graph masks encode nonedges in the original graph. Five singleton
+// colors (the hubs) are implicit. Bit seven names one representative hub.
+fn bit(i:usize)->usize { 1usize << (i as u32) }
+fn count(mask:usize)->usize {
+    let mut n=mask;
+    let mut total=0usize;
+    while n!=0 {n=n&(n-1);total+=1;}
+    total
+}
+fn clique(g:&[usize],s:usize)->bool {
+    for i in 0usize..7 {
+        if (bit(i)&s)!=0 && (g[i]&s)!=(s^bit(i)){return false;}
+    }
+    true
+}
+fn independent(g:&[usize],s:usize)->bool {
+    for i in 0usize..7 {
+        if (bit(i)&s)!=0 && (g[i]&s)!=0{return false;}
+    }
+    true
+}
+// Minimum number of complement cliques partitioning each induced subset.
+fn critical(g:&[usize])->bool {
+    let mut costs=[0usize;128];
+    for s in 1usize..128 {
+        let first=s^(s&(s-1));
+        let mut group=s;
+        costs[s]=8;
+        while group!=0 {
+            if (group&first)!=0 && clique(&g,group) && costs[s^group]+1<costs[s] {
+                costs[s]=costs[s^group]+1;
+            }
+            group=(group-1)&s;
+        }
+    }
+    if costs[127]!=4{return false;}
+    for i in 0usize..7 {if costs[127^bit(i)]!=3{return false;}}
+    true
+}
+// Every legal coloring with a class missed by q must separate the
+// two specified J vertices, and p must see the colors of both.
+fn forced(g:&[usize],left:usize,parts:usize,miss:usize,p:usize,pair:usize,available:bool,bad:bool)->bool {
+    if left==0 {return parts!=0 || !available || !bad;}
+    if parts==0 || count(left)<parts {return true;}
+    let first=left^(left&(left-1));
+    let mut group=left;
+    while group!=0 {
+        if (group&first)!=0 && clique(&g,group) {
+            let has=available || (group&miss)==group;
+            let hit=group&pair;
+            let fail=bad || count(hit)>1 || (hit!=0 && (group&p)==0);
+            if !forced(&g,left^group,parts-1,miss,p,pair,has,fail) {return false;}
+        }
+        group=(group-1)&left;
+    }
+    true
+}
+fn cases(g:&[usize],e:usize,c:&mut [usize]) {
+    for n in 2usize..4 {
+        // |P| >= 3 and |P|+|Q| <= e+3 where e counts complement edges.
+        if 15usize-n>e+3 {continue;}
+        let miss=bit(n)-1;
+        let inside=127usize^miss;
+        let mut sub=inside;
+        let mut valid=true;
+        while sub!=0 {
+            if count(sub)==3 && independent(&g,sub){valid=false;break;}
+            sub=(sub-1)&inside;
+        }
+        if !valid {continue;}
+        c[3]+=1;
+        let q=inside|128;
+        let mut extra=q;
+        while true {
+            let p=miss|extra;
+            if count(p)>=3 && count(p)+12-n<=e+3 {
+                let mut pair=q;
+                while pair!=0 {
+                    if count(pair)==2 {
+                        c[4]+=1;
+                        // Every other hub is a singleton missed by p.
+                        if forced(&g,127,4,miss,p,pair,false,(pair&128)!=0 && (p&128)==0){
+                            c[5]+=1;
+                        }
+                    }
+                    pair=(pair-1)&q;
+                }
+            }
+            if extra==0 {break;}
+            extra=(extra-1)&q;
+        }
+    }
+}
+fn search(g:&mut [usize],i:usize,j:usize,remaining:usize,e:usize,c:&mut [usize]){
+    if e>10 || e+remaining<9 {return;}
+    if remaining==0 {
+        for a in 0usize..7 {
+            if count(g[a])<2 {return;}
+        }
+        c[0]+=1;
+        if !critical(&g){return;}
+        c[e-8]+=1;
+        cases(&g,e,&mut c);
+        return;
+    }
+    let mut a=i;
+    let mut b=j+1;
+    if b==7 {a+=1;b=a+1;}
+    search(&mut g,a,b,remaining-1,e,&mut c);
+    if count(g[i])<3 && count(g[j])<3 {
+        g[i]=g[i]|bit(j);
+        g[j]=g[j]|bit(i);
+        search(&mut g,a,b,remaining-1,e+1,&mut c);
+        g[i]=g[i]^bit(j);
+        g[j]=g[j]^bit(i);
+    }
+}
+fn main()->u8 uses io {
+    let mut g=[0usize;7];
+    let mut c=[0usize;6];
+    search(&mut g,0,1,21,0,&mut c);
+    for i in 0usize..6 {
+        if i!=0 {print_str(" ");}
+        print_uint(c[i] as u64);
+    }
+    println();
+    assert c[1]>0 && c[2]>0 && c[4]>0 && c[5]==0;
+    0
+}
+#[test]
+fn controls(){
+    let mut g=[0usize;7];
+    for i in 0usize..7 {g[i]=bit((i+1)%7)|bit((i+6)%7);}
+    assert critical(&g);
+    assert clique(&g,3) && !clique(&g,5);
+    assert independent(&g,21) && !independent(&g,7);
+    // Two independent vertices in the cycle necessarily have different
+    // colors. Omitting either from p can leave its color available.
+    assert forced(&g,127,4,127,5,5,false,false);
+    assert !forced(&g,127,4,127,1,5,false,false);
+    assert !forced(&g,127,4,127,127,3,false,false);
+    assert forced(&g,127,4,0,1,5,false,false);
+    assert !forced(&g,127,4,1,127,132,false,true);
+    g[0]=bit(1);
+    g[6]=bit(5);
+    assert !critical(&g);
+}

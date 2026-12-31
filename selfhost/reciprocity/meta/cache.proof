@@ -1,0 +1,836 @@
+; One arena generation. A key retains the whole tag and payload, never
+; its bucket. The three edge projections select term children and use the
+; zero row for unused positions (including numeral and index fields).
+; In particular McBuild may ignore a position, or all three for a leaf.
+; The zero row is reserved. An empty generation has no other live rows.
+; The row view includes auxiliary rows whose decoder can be constant.
+(sort McKey)
+(const McZero MsWord)
+(const McLive (-> MsState MsWord Prop))
+(const McRow (-> MsState MsWord McKey))
+(const McL (-> McKey MsWord))
+(const McR (-> McKey MsWord))
+(const McB (-> McKey MsWord))
+(const McBuild (-> McKey KT KT KT KT))
+(def McWordEq (-> MsWord MsWord Prop)
+  (fn x MsWord y MsWord (Pi p (-> MsWord Prop) (-> (p x) (p y)))))
+(def McSame (-> KT KT Prop)
+  (fn x KT y KT (Pi p (-> KT Prop) (-> (p x) (p y)))))
+(thm McReverse (Pi x KT y KT (-> (McSame x y) (McSame y x)))
+  (fn x KT y KT e (McSame x y) p (-> KT Prop) a (p y)
+    (e (fn z KT (-> (p z) (p x))) (fn b (p x) b) a)))
+(def McView (-> MsDecode MsState McKey KT)
+  (fn read MsDecode s MsState k McKey
+    (McBuild k (read s (McL k)) (read s (McR k)) (read s (McB k)))))
+(def McDecode (-> MsDecode MsState Prop)
+  (fn read MsDecode s MsState
+    (And (McSame (read s McZero) KTop)
+      (Pi x MsWord (-> (McLive s x) (McSame (read s x) (McView read s (McRow s x))))))))
+(thm McUnfold
+  (Pi read MsDecode s MsState x MsWord
+    (-> (McDecode read s) (McLive s x) (McSame (read s x) (McView read s (McRow s x)))))
+  (fn read MsDecode s MsState x MsWord d (McDecode read s)
+    (right (McSame (read s McZero) KTop)
+      (Pi y MsWord (-> (McLive s y) (McSame (read s y) (McView read s (McRow s y))))) d x)))
+(def McPrefix (-> MsState MsState Prop)
+  (fn s MsState t MsState (Pi x MsWord (-> (McLive s x)
+    (And (McLive t x) (Pi p (-> McKey Prop) (-> (p (McRow t x)) (p (McRow s x)))))))))
+(thm McKeep (Pi s MsState t MsState (-> (McPrefix s t)
+    (Pi x MsWord (-> (McLive s x) (McLive t x)))))
+  (fn s MsState t MsState p (McPrefix s t) x MsWord l (McLive s x)
+    (left (McLive t x) (Pi f (-> McKey Prop) (-> (f (McRow t x)) (f (McRow s x)))) (p x l))))
+(thm McKeyKeep (Pi s MsState t MsState (-> (McPrefix s t)
+    (Pi x MsWord (-> (McLive s x) (Pi p (-> McKey Prop) (-> (p (McRow t x)) (p (McRow s x))))))))
+  (fn s MsState t MsState p (McPrefix s t) x MsWord l (McLive s x)
+    (right (McLive t x) (Pi f (-> McKey Prop) (-> (f (McRow t x)) (f (McRow s x)))) (p x l))))
+(thm McPrefixes
+  (Pi s MsState t MsState u MsState (-> (McPrefix s t) (McPrefix t u) (McPrefix s u)))
+  (fn s MsState t MsState u MsState a (McPrefix s t) b (McPrefix t u)
+      x MsWord l (McLive s x)
+    (let m (McKeep s t a x l)
+      (pair (McLive u x) (Pi p (-> McKey Prop) (-> (p (McRow u x)) (p (McRow s x))))
+        (McKeep t u b x m)
+        (fn p (-> McKey Prop) h (p (McRow u x))
+          (McKeyKeep s t a x l p (McKeyKeep t u b x m p h)))))))
+(def McOlder (-> MsState McKey Prop)
+  (fn s MsState k McKey (And (McLive s (McL k)) (And (McLive s (McR k)) (McLive s (McB k))))))
+(def McExtend (-> MsState MsState Prop)
+  (fn s MsState t MsState (And (McPrefix s t)
+    (Pi x MsWord (-> (McLive t x) (Or (McLive s x) (McOlder s (McRow t x))))))))
+(thm McOld (Pi s MsState t MsState (-> (McExtend s t) (McPrefix s t)))
+  (fn s MsState t MsState (left (McPrefix s t)
+    (Pi x MsWord (-> (McLive t x) (Or (McLive s x) (McOlder s (McRow t x))))))))
+; Allocation returns the next unused index. Interning a matching old
+; key and writing metadata or memo fields are the no-allocation case.
+(def McFresh (-> MsState MsState MsWord Prop)
+  (fn s MsState t MsState a MsWord (Pi goal Prop
+    (-> (-> (McPrefix s t) (Not (McLive s a)) (McLive t a) (McOlder s (McRow t a))
+         (Pi x MsWord (-> (McLive t x) (Or (McLive s x) (McWordEq a x)))) goal) goal))))
+(thm McAllocate (Pi s MsState t MsState a MsWord (-> (McFresh s t a) (McExtend s t)))
+  (fn s MsState t MsState a MsWord alloc (McFresh s t a)
+    (alloc (McExtend s t) (fn prefix (McPrefix s t) unused (Not (McLive s a)) new (McLive t a)
+      older (McOlder s (McRow t a)) domain (Pi x MsWord (-> (McLive t x) (Or (McLive s x) (McWordEq a x))))
+      (pair (McPrefix s t) (Pi x MsWord (-> (McLive t x) (Or (McLive s x) (McOlder s (McRow t x)))))
+        prefix (fn x MsWord live (McLive t x)
+          (let A (McLive s x) (let B (McOlder s (McRow t x))
+            (domain x live (Or A B) (inl A B)
+              (fn eq (McWordEq a x) (inr A B (eq (fn y MsWord (McOlder s (McRow t y))) older))))))))))))
+(thm McInPlace
+  (Pi s MsState t MsState (-> (McPrefix s t) (Pi x MsWord (-> (McLive t x) (McLive s x)))
+    (McExtend s t)))
+  (fn s MsState t MsState p (McPrefix s t) same (Pi x MsWord (-> (McLive t x) (McLive s x)))
+    (pair (McPrefix s t) (Pi x MsWord (-> (McLive t x) (Or (McLive s x) (McOlder s (McRow t x)))))
+      p (fn x MsWord l (McLive t x) (inl (McLive s x) (McOlder s (McRow t x)) (same x l))))))
+
+; Stability is proved, never required of each allocation. In the induction
+; invariant the target can be *any* later arena retaining the raw prefix.
+(def McStable (-> MsDecode MsState Prop)
+  (fn read MsDecode s MsState (Pi t MsState (-> (McPrefix s t) (McDecode read t)
+    (Pi x MsWord (-> (McLive s x) (MsUnchanged read x s t)))))))
+(thm McInitial
+  (Pi read MsDecode s MsState
+    (-> (McDecode read s) (Pi x MsWord (-> (McLive s x) (McWordEq McZero x))) (McStable read s)))
+  (fn read MsDecode s MsState d (McDecode read s) only (Pi x MsWord (-> (McLive s x) (McWordEq McZero x)))
+      t MsState pref (McPrefix s t) e (McDecode read t) x MsWord l (McLive s x)
+    (let zero (fn r MsState h (McDecode read r)
+      (left (McSame (read r McZero) KTop)
+        (Pi i MsWord (-> (McLive r i) (McSame (read r i) (McView read r (McRow r i))))) h))
+      (only x l (fn i MsWord (MsUnchanged read i s t))
+        (fn p (-> KT Prop) a (p (read t McZero))
+          (McReverse (read s McZero) KTop (zero s d) p (zero t e p a)))))))
+(thm McViewPreserved
+  (Pi read MsDecode s MsState t MsState u MsState k McKey
+    (-> (McStable read s) (McPrefix s t) (McPrefix s u) (McDecode read t) (McDecode read u)
+        (McOlder s k) (McSame (McView read u k) (McView read t k))))
+  (fn read MsDecode s MsState t MsState u MsState k McKey
+      stable (McStable read s) a (McPrefix s t) b (McPrefix s u) d (McDecode read t) e (McDecode read u)
+      old (McOlder s k) p (-> KT Prop) v (p (McView read u k))
+    (let move (fn x MsWord l (McLive s x) f (-> KT Prop) y (f (read u x))
+      (McReverse (read t x) (read s x) (stable t a d x l) f (stable u b e x l f y)))
+      (old (p (McView read t k))
+        (fn l (McLive s (McL k)) rb (And (McLive s (McR k)) (McLive s (McB k)))
+          (rb (p (McView read t k)) (fn r (McLive s (McR k)) q (McLive s (McB k))
+            (move (McB k) q (fn z KT (p (McBuild k (read t (McL k)) (read t (McR k)) z)))
+              (move (McR k) r (fn z KT (p (McBuild k (read t (McL k)) z (read u (McB k)))))
+                (move (McL k) l (fn z KT (p (McBuild k z (read u (McR k)) (read u (McB k))))) v))))))))))
+(thm McPreserve
+  (Pi read MsDecode s MsState t MsState
+    (-> (McStable read s) (McExtend s t) (McDecode read t) (McStable read t)))
+  (fn read MsDecode s MsState t MsState stable (McStable read s) add (McExtend s t) d (McDecode read t)
+      u MsState keep (McPrefix t u) e (McDecode read u) x MsWord live (McLive t x)
+    (let a (McOld s t add) (let b (McPrefixes s t u a keep)
+      (right (McPrefix s t)
+        (Pi i MsWord (-> (McLive t i) (Or (McLive s i) (McOlder s (McRow t i))))) add x live
+        (MsUnchanged read x t u)
+        (fn l (McLive s x) p (-> KT Prop) v (p (read u x))
+          (McReverse (read t x) (read s x) (stable t a d x l) p (stable u b e x l p v)))
+        (fn old (McOlder s (McRow t x)) p (-> KT Prop) v (p (read u x))
+          (McReverse (read t x) (McView read t (McRow t x)) (McUnfold read t x d live) p
+            (McViewPreserved read s t u (McRow t x) stable a b d e old p
+              (McKeyKeep t u keep x live (fn k McKey (p (McView read u k)))
+                (McUnfold read u x e (McKeep t u keep x live) p v))))))))))
+
+; Cache observations. Offsets here are logical fields. McTypeAt is +6
+; in kernel and +7 in terms. McHeadAt is +5 and +6, respectively. Only
+; syntax rows expose these fields. The archive's IMPORT, OPEN and CLOSE
+; rows also use +6, but cannot produce a head or a typing observation.
+; Similarly +9 (light) and +10 (known_type) are NOT typing derivations.
+; The small checker need not have any EQUIV rows.
+(const McSyntax (-> McKey Prop))
+(const McTypeAt (-> MsState MsWord MsWord))
+(const McHeadAt (-> MsState MsWord MsWord))
+(def McPointer (-> (-> MsState MsWord MsWord) MsState MsWord MsWord Prop)
+  (fn field (-> MsState MsWord MsWord) s MsState x MsWord y MsWord
+    (Pi q Prop (-> (-> (McLive s x) (McSyntax (McRow s x))
+       (McWordEq (field s x) y) (Not (McWordEq y McZero)) q) q))))
+; EQUIV stores the ordered pair x,y in the full key, and +6 holds
+; 0 empty, 1 successful, 2 failed or 3 pending. Only status 1 is usable.
+(const McEquiv (-> McKey Prop))
+(const McFirst (-> McKey MsWord))
+(const McSecond (-> McKey MsWord))
+(type McFlag (-> Prop Prop Prop Prop Prop))
+(def McEmpty McFlag (fn a Prop b Prop c Prop d Prop a))
+(def McYes McFlag (fn a Prop b Prop c Prop d Prop b))
+(def McNo McFlag (fn a Prop b Prop c Prop d Prop c))
+(def McPending McFlag (fn a Prop b Prop c Prop d Prop d))
+(const McStateOf (-> MsState MsWord McFlag))
+(def McWon (-> McFlag Prop) (fn f McFlag (f False (-> False False) False False)))
+(thm McStates
+  (And (McWon McYes) (And (Not (McWon McPending)) (And (Not (McWon McNo)) (Not (McWon McEmpty)))))
+  (let n (fn x False x)
+    (pair (McWon McYes) (And (Not (McWon McPending)) (And (Not (McWon McNo)) (Not (McWon McEmpty))))
+      n (pair (Not (McWon McPending)) (And (Not (McWon McNo)) (Not (McWon McEmpty)))
+        n (pair (Not (McWon McNo)) (Not (McWon McEmpty)) n n)))))
+(def McMatch (-> MsState MsWord MsWord MsWord Prop)
+  (fn s MsState cell MsWord x MsWord y MsWord
+    (Pi q Prop (-> (-> (McLive s cell) (McEquiv (McRow s cell))
+      (McWordEq (McFirst (McRow s cell)) x) (McWordEq (McSecond (McRow s cell)) y) q) q))))
+(type McTag (-> Prop Prop Prop Prop))
+(def McI McTag (fn i Prop w Prop c Prop i))
+(def McW McTag (fn i Prop w Prop c Prop w))
+(def McC McTag (fn i Prop w Prop c Prop c))
+(type McRel (-> McTag MsWord MsWord Prop))
+(def McHit (-> MsState McRel)
+  (fn s MsState k McTag x MsWord y MsWord
+    (Pi P McRel (-> (Pi a MsWord b MsWord (-> (McPointer McTypeAt s a b) (P McI a b)))
+       (Pi a MsWord b MsWord (-> (McPointer McHeadAt s a b) (P McW a b)))
+       (Pi cell MsWord a MsWord b MsWord
+         (-> (McMatch s cell a b) (McWon (McStateOf s cell)) (P McC a b))) (P k x y)))))
+(thm McTypeLookup
+  (Pi s MsState x MsWord y MsWord (-> (McPointer McTypeAt s x y) (McHit s McI x y)))
+  (fn s MsState x MsWord y MsWord ptr (McPointer McTypeAt s x y)
+      P McRel i (Pi a MsWord b MsWord (-> (McPointer McTypeAt s a b) (P McI a b)))
+      w (Pi a MsWord b MsWord (-> (McPointer McHeadAt s a b) (P McW a b)))
+      c (Pi cell MsWord a MsWord b MsWord
+         (-> (McMatch s cell a b) (McWon (McStateOf s cell)) (P McC a b)))
+    (i x y ptr)))
+(thm McHeadLookup
+  (Pi s MsState x MsWord y MsWord (-> (McPointer McHeadAt s x y) (McHit s McW x y)))
+  (fn s MsState x MsWord y MsWord ptr (McPointer McHeadAt s x y)
+      P McRel i (Pi a MsWord b MsWord (-> (McPointer McTypeAt s a b) (P McI a b)))
+      w (Pi a MsWord b MsWord (-> (McPointer McHeadAt s a b) (P McW a b)))
+      c (Pi cell MsWord a MsWord b MsWord
+         (-> (McMatch s cell a b) (McWon (McStateOf s cell)) (P McC a b)))
+    (w x y ptr)))
+(thm McCompareLookup
+  (Pi s MsState j MsWord x MsWord y MsWord
+    (-> (McMatch s j x y) (McWon (McStateOf s j)) (McHit s McC x y)))
+  (fn s MsState j MsWord x MsWord y MsWord key (McMatch s j x y) ok (McWon (McStateOf s j))
+      P McRel i (Pi a MsWord b MsWord (-> (McPointer McTypeAt s a b) (P McI a b)))
+      w (Pi a MsWord b MsWord (-> (McPointer McHeadAt s a b) (P McW a b)))
+      c (Pi cell MsWord a MsWord b MsWord
+         (-> (McMatch s cell a b) (McWon (McStateOf s cell)) (P McC a b)))
+    (c j x y key ok)))
+
+; An open evaluator derivation may consult earlier entries. This is
+; deliberately weaker than a closed MeInfer / MeHead / MeEqual tree.
+; In particular even an incorrect table enables a one-step hit.
+(def McEval (-> KG MsDecode MsState KRel KRel KRel McRel)
+  (fn g KG read MsDecode s MsState I KRel W KRel C KRel k McTag x MsWord y MsWord
+    (k (I g (read s x) (read s y)) (W g (read s x) (read s y)) (C g (read s x) (read s y)))))
+(def McAll (-> MsState McRel Prop)
+  (fn s MsState P McRel (Pi k McTag x MsWord y MsWord (-> (McHit s k x y) (P k x y)))))
+; The same induction also applies to extended evaluators with a
+; separate check relation. MxBasis describes the allowed triples of
+; inference, reduction and comparison relations. It imposes no syntax.
+(type MxBasis (-> KRel KRel KRel Prop))
+(def MxOpen (-> MxBasis KG MsDecode MsState McRel)
+  (fn D MxBasis g KG read MsDecode s MsState k McTag x MsWord y MsWord
+    (Pi I KRel W KRel C KRel (-> (D I W C)
+      (McAll s (McEval g read s I W C)) (McEval g read s I W C k x y)))))
+(thm MxUse
+  (Pi D MxBasis g KG read MsDecode s MsState k McTag x MsWord y MsWord
+    (-> (McHit s k x y) (MxOpen D g read s k x y)))
+  (fn D MxBasis g KG read MsDecode s MsState k McTag x MsWord y MsWord hit (McHit s k x y)
+      I KRel W KRel C KRel r (D I W C) leaf (McAll s (McEval g read s I W C))
+    (leaf k x y hit)))
+(def MxComplete (-> MxBasis KG MsDecode MsState McRel)
+  (fn D MxBasis g KG read MsDecode s MsState k McTag x MsWord y MsWord
+    (And (And (McLive s x) (McLive s y)) (MxOpen D g read s k x y))))
+; A single arbitrary update may evict entries and write in any order,
+; provided that each new positive answer comes from the BEFORE state.
+; This forbids circular justification even for a batch of writes.
+(def McWrites (-> MsState MsState McRel Prop)
+  (fn s MsState t MsState add McRel (Pi p Prop
+    (-> (-> (Pi x MsWord y MsWord (-> (McPointer McTypeAt t x y)
+                (Or (McPointer McTypeAt s x y) (add McI x y))))
+            (Pi x MsWord y MsWord (-> (McPointer McHeadAt t x y)
+                (Or (McPointer McHeadAt s x y) (add McW x y))))
+            (Pi j MsWord x MsWord y MsWord (-> (McMatch t j x y) (McWon (McStateOf t j))
+                (Or (And (McMatch s j x y) (McWon (McStateOf s j))) (add McC x y)))) p) p))))
+(thm McUpdate
+  (Pi s MsState t MsState add McRel P McRel
+    (-> (McWrites s t add) (McAll s P)
+        (Pi k McTag x MsWord y MsWord (-> (add k x y) (P k x y))) (McAll t P)))
+  (fn s MsState t MsState add McRel P McRel delta (McWrites s t add) old (McAll s P)
+      new (Pi k McTag x MsWord y MsWord (-> (add k x y) (P k x y)))
+      k McTag x MsWord y MsWord hit (McHit t k x y)
+    (delta (P k x y)
+      (fn i (Pi a MsWord b MsWord (-> (McPointer McTypeAt t a b)
+              (Or (McPointer McTypeAt s a b) (add McI a b))))
+          w (Pi a MsWord b MsWord (-> (McPointer McHeadAt t a b)
+              (Or (McPointer McHeadAt s a b) (add McW a b))))
+          c (Pi j MsWord a MsWord b MsWord (-> (McMatch t j a b) (McWon (McStateOf t j))
+              (Or (And (McMatch s j a b) (McWon (McStateOf s j))) (add McC a b))))
+        (hit P
+          (fn a MsWord b MsWord ptr (McPointer McTypeAt t a b)
+            (i a b ptr (P McI a b)
+              (fn p (McPointer McTypeAt s a b) (old McI a b (McTypeLookup s a b p))) (new McI a b)))
+          (fn a MsWord b MsWord ptr (McPointer McHeadAt t a b)
+            (w a b ptr (P McW a b)
+              (fn p (McPointer McHeadAt s a b) (old McW a b (McHeadLookup s a b p))) (new McW a b)))
+          (fn j MsWord a MsWord b MsWord key (McMatch t j a b) yes (McWon (McStateOf t j))
+            (c j a b key yes (P McC a b)
+              (fn both (And (McMatch s j a b) (McWon (McStateOf s j)))
+                (old McC a b (both (McHit s McC a b) (McCompareLookup s j a b))))
+              (new McC a b))))))))
+(def MxStep (-> MxBasis KG MsDecode MsAct)
+  (fn D MxBasis g KG read MsDecode s MsState t MsState (Pi p Prop
+    (-> (-> (McExtend s t) (McDecode read t)
+            (McWrites s t (MxComplete D g read s)) p) p))))
+(def MxClosed (-> MxBasis KG MsDecode MsState McRel)
+  (fn D MxBasis g KG read MsDecode s MsState k McTag x MsWord y MsWord
+    (Pi I KRel W KRel C KRel (-> (D I W C) (McEval g read s I W C k x y)))))
+(def MxSound (-> MxBasis KG MsDecode MsState McRel)
+  (fn D MxBasis g KG read MsDecode s MsState k McTag x MsWord y MsWord
+    (And (And (McLive s x) (McLive s y)) (MxClosed D g read s k x y))))
+(thm MxDischarge
+  (Pi D MxBasis g KG read MsDecode s MsState k McTag x MsWord y MsWord
+    (-> (McAll s (MxSound D g read s)) (MxOpen D g read s k x y) (MxClosed D g read s k x y)))
+  (fn D MxBasis g KG read MsDecode s MsState k McTag x MsWord y MsWord
+      good (McAll s (MxSound D g read s)) tree (MxOpen D g read s k x y)
+      I KRel W KRel C KRel rules (D I W C)
+    (tree I W C rules (fn h McTag a MsWord b MsWord leaf (McHit s h a b)
+      (right (And (McLive s a) (McLive s b)) (MxClosed D g read s h a b)
+        (good h a b leaf) I W C rules)))))
+
+(thm MxLift
+  (Pi D MxBasis g KG read MsDecode s MsState t MsState k McTag x MsWord y MsWord
+    (-> (McPrefix s t) (McStable read s) (McDecode read t)
+        (MxSound D g read s k x y) (MxSound D g read t k x y)))
+  (fn D MxBasis g KG read MsDecode s MsState t MsState k McTag x MsWord y MsWord
+      p (McPrefix s t) stable (McStable read s) dec (McDecode read t) prev (MxSound D g read s k x y)
+    (let target (MxSound D g read t k x y)
+      (prev target (fn live (And (McLive s x) (McLive s y)) tree (MxClosed D g read s k x y)
+        (live target (fn a (McLive s x) b (McLive s y)
+          (pair (And (McLive t x) (McLive t y)) (MxClosed D g read t k x y)
+            (pair (McLive t x) (McLive t y) (McKeep s t p x a) (McKeep s t p y b))
+            (fn I KRel W KRel C KRel rules (D I W C)
+              (let rel (fn u KT v KT (k (I g u v) (W g u v) (C g u v)))
+                (McReverse (read t y) (read s y) (stable t p dec y b) (rel (read t x))
+                  (McReverse (read t x) (read s x) (stable t p dec x a)
+                    (fn u KT (rel u (read s y))) (tree I W C rules)))))))))))))
+(thm MxInsert
+  (Pi D MxBasis g KG read MsDecode s MsState t MsState
+    (-> (McStable read s) (McAll s (MxSound D g read s)) (MxStep D g read s t)
+        (McAll t (MxSound D g read t))))
+  (fn D MxBasis g KG read MsDecode s MsState t MsState stable (McStable read s)
+      good (McAll s (MxSound D g read s)) step (MxStep D g read s t)
+    (step (McAll t (MxSound D g read t))
+      (fn grow (McExtend s t) dec (McDecode read t) delta (McWrites s t (MxComplete D g read s))
+        (let after (McUpdate s t (MxComplete D g read s) (MxSound D g read s) delta good
+          (fn k McTag x MsWord y MsWord done (MxComplete D g read s k x y)
+            (done (MxSound D g read s k x y)
+              (fn live (And (McLive s x) (McLive s y)) tree (MxOpen D g read s k x y)
+                (pair (And (McLive s x) (McLive s y)) (MxClosed D g read s k x y)
+                  live (MxDischarge D g read s k x y good tree))))))
+          (fn k McTag x MsWord y MsWord hit (McHit t k x y)
+            (MxLift D g read s t k x y (McOld s t grow) stable dec (after k x y hit))))))))
+; Least reflexive transitive closure, with no fixed length bound. A reset
+; begins another generation, never an edge extending the previous one.
+(type McInv (-> MsState Prop))
+(def MxInductive (-> MxBasis KG MsDecode McInv Prop)
+  (fn D MxBasis g KG read MsDecode P McInv
+    (Pi s MsState t MsState (-> (P s) (MxStep D g read s t) (P t)))))
+(def MxPath (-> MxBasis KG MsDecode MsAct)
+  (fn D MxBasis g KG read MsDecode s MsState t MsState
+    (Pi P McInv (-> (P s) (MxInductive D g read P) (P t)))))
+(def McInit (-> MsDecode McInv)
+  (fn read MsDecode s MsState (Pi p Prop
+    (-> (-> (McDecode read s) (Pi x MsWord (-> (McLive s x) (McWordEq McZero x)))
+        (McAll s (fn k McTag x MsWord y MsWord False)) p) p))))
+(def MxReach (-> MxBasis KG MsDecode McInv)
+  (fn D MxBasis g KG read MsDecode t MsState (Pi P McInv
+    (-> (Pi s MsState (-> (McInit read s) (P s))) (MxInductive D g read P) (P t)))))
+(def MxSafe (-> MxBasis KG MsDecode McInv)
+  (fn D MxBasis g KG read MsDecode s MsState (Pi p Prop
+    (-> (-> (McDecode read s) (McStable read s) (McAll s (MxSound D g read s)) p) p))))
+(thm MxInvariant
+  (Pi D MxBasis g KG read MsDecode (MxInductive D g read (MxSafe D g read)))
+  (fn D MxBasis g KG read MsDecode s MsState t MsState before (MxSafe D g read s) step (MxStep D g read s t)
+      p Prop k (-> (McDecode read t) (McStable read t) (McAll t (MxSound D g read t)) p)
+    (before p (fn d (McDecode read s) stable (McStable read s) good (McAll s (MxSound D g read s))
+      (step p (fn grow (McExtend s t) e (McDecode read t) delta (McWrites s t (MxComplete D g read s))
+        (k e (McPreserve read s t stable grow e) (MxInsert D g read s t stable good step))))))))
+(thm MxCoherent
+  (Pi D MxBasis g KG read MsDecode t MsState (-> (MxReach D g read t) (MxSafe D g read t)))
+  (fn D MxBasis g KG read MsDecode t MsState run (MxReach D g read t)
+    (run (MxSafe D g read)
+      (fn s MsState start (McInit read s)
+          p Prop k (-> (McDecode read s) (McStable read s) (McAll s (MxSound D g read s)) p)
+        (start p (fn dec (McDecode read s) base (Pi x MsWord (-> (McLive s x) (McWordEq McZero x)))
+            empty (McAll s (fn tag McTag x MsWord y MsWord False))
+          (k dec (McInitial read s dec base)
+            (fn tag McTag x MsWord y MsWord hit (McHit s tag x y)
+              (empty tag x y hit (MxSound D g read s tag x y)))))))
+      (MxInvariant D g read))))
+(thm MxReachAfter
+  (Pi D MxBasis g KG read MsDecode s MsState t MsState
+    (-> (MxReach D g read s) (MxPath D g read s t) (MxReach D g read t)))
+  (fn D MxBasis g KG read MsDecode s MsState t MsState start (MxReach D g read s) run (MxPath D g read s t)
+      P McInv init (Pi r MsState (-> (McInit read r) (P r))) step (MxInductive D g read P)
+    (run P (start P init step) step)))
+(thm MxPrefixPath
+  (Pi D MxBasis g KG read MsDecode s MsState t MsState (-> (MxPath D g read s t) (McPrefix s t)))
+  (fn D MxBasis g KG read MsDecode s MsState t MsState run (MxPath D g read s t)
+    (run (McPrefix s)
+      (fn x MsWord l (McLive s x)
+        (pair (McLive s x) (Pi p (-> McKey Prop) (-> (p (McRow s x)) (p (McRow s x))))
+          l (fn p (-> McKey Prop) a (p (McRow s x)) a)))
+      (fn u MsState v MsState a (McPrefix s u) step (MxStep D g read u v)
+        (step (McPrefix s v) (fn grow (McExtend u v) d (McDecode read v)
+          delta (McWrites u v (MxComplete D g read u))
+          (McPrefixes s u v a (McOld u v grow))))))))
+(thm MxUnchanged
+  (Pi D MxBasis g KG read MsDecode s MsState t MsState
+    (-> (MxReach D g read s) (MxPath D g read s t)
+        (Pi x MsWord (-> (McLive s x) (MsUnchanged read x s t)))))
+  (fn D MxBasis g KG read MsDecode s MsState t MsState start (MxReach D g read s) run (MxPath D g read s t)
+      x MsWord l (McLive s x)
+    (let target (MsUnchanged read x s t)
+      (MxCoherent D g read s start target
+        (fn d (McDecode read s) stable (McStable read s) good (McAll s (MxSound D g read s))
+          (MxCoherent D g read t (MxReachAfter D g read s t start run) target
+            (fn e (McDecode read t) tail (McStable read t) end (McAll t (MxSound D g read t))
+              (stable t (MxPrefixPath D g read s t run) e x l))))))))
+
+; Consequences for each of the three lookups. The EQUIV result is
+; directional. A consumer of the reversed comparison needs symmetry.
+(thm MxEliminate
+  (Pi D MxBasis g KG read MsDecode s MsState k McTag x MsWord y MsWord
+    (-> (MxReach D g read s) (MxOpen D g read s k x y) (MxClosed D g read s k x y)))
+  (fn D MxBasis g KG read MsDecode s MsState k McTag x MsWord y MsWord
+      run (MxReach D g read s) tree (MxOpen D g read s k x y)
+    (MxCoherent D g read s run (MxClosed D g read s k x y)
+      (fn d (McDecode read s) stable (McStable read s) good (McAll s (MxSound D g read s))
+        (MxDischarge D g read s k x y good tree)))))
+
+; The shared evaluator is the first instance of the induction.
+(def McOpen (-> KSig KG MsDecode MsState McRel) (fn D KSig (MxOpen (MeRules D))))
+(def McComplete (-> KSig KG MsDecode MsState McRel) (fn D KSig (MxComplete (MeRules D))))
+(def McStep (-> KSig KG MsDecode MsAct) (fn D KSig (MxStep (MeRules D))))
+(def McClosed (-> KSig KG MsDecode MsState McRel) (fn D KSig (MxClosed (MeRules D))))
+(def McSound (-> KSig KG MsDecode MsState McRel) (fn D KSig (MxSound (MeRules D))))
+(def McInductive (-> KSig KG MsDecode McInv Prop) (fn D KSig (MxInductive (MeRules D))))
+(def McPath (-> KSig KG MsDecode MsAct) (fn D KSig (MxPath (MeRules D))))
+(def McReach (-> KSig KG MsDecode McInv) (fn D KSig (MxReach (MeRules D))))
+(def McSafe (-> KSig KG MsDecode McInv) (fn D KSig (MxSafe (MeRules D))))
+(thm McUse
+  (Pi D KSig g KG read MsDecode s MsState k McTag x MsWord y MsWord
+    (-> (McHit s k x y) (McOpen D g read s k x y)))
+  (fn D KSig (MxUse (MeRules D))))
+(thm McDischarge
+  (Pi D KSig g KG read MsDecode s MsState k McTag x MsWord y MsWord
+    (-> (McAll s (McSound D g read s)) (McOpen D g read s k x y) (McClosed D g read s k x y)))
+  (fn D KSig (MxDischarge (MeRules D))))
+(thm McLift
+  (Pi D KSig g KG read MsDecode s MsState t MsState k McTag x MsWord y MsWord
+    (-> (McPrefix s t) (McStable read s) (McDecode read t)
+        (McSound D g read s k x y) (McSound D g read t k x y)))
+  (fn D KSig (MxLift (MeRules D))))
+(thm McInsert
+  (Pi D KSig g KG read MsDecode s MsState t MsState
+    (-> (McStable read s) (McAll s (McSound D g read s)) (McStep D g read s t)
+        (McAll t (McSound D g read t))))
+  (fn D KSig (MxInsert (MeRules D))))
+(thm McInvariant
+  (Pi D KSig g KG read MsDecode (McInductive D g read (McSafe D g read)))
+  (fn D KSig (MxInvariant (MeRules D))))
+(thm McCoherent
+  (Pi D KSig g KG read MsDecode t MsState (-> (McReach D g read t) (McSafe D g read t)))
+  (fn D KSig (MxCoherent (MeRules D))))
+(thm McReachAfter
+  (Pi D KSig g KG read MsDecode s MsState t MsState
+    (-> (McReach D g read s) (McPath D g read s t) (McReach D g read t)))
+  (fn D KSig (MxReachAfter (MeRules D))))
+(thm McPrefixPath
+  (Pi D KSig g KG read MsDecode s MsState t MsState (-> (McPath D g read s t) (McPrefix s t)))
+  (fn D KSig (MxPrefixPath (MeRules D))))
+(thm McUnchanged
+  (Pi D KSig g KG read MsDecode s MsState t MsState
+    (-> (McReach D g read s) (McPath D g read s t)
+        (Pi x MsWord (-> (McLive s x) (MsUnchanged read x s t)))))
+  (fn D KSig (MxUnchanged (MeRules D))))
+(thm McEliminate
+  (Pi D KSig g KG read MsDecode s MsState k McTag x MsWord y MsWord
+    (-> (McReach D g read s) (McOpen D g read s k x y) (McClosed D g read s k x y)))
+  (fn D KSig (MxEliminate (MeRules D))))
+(thm McTypeHit
+  (Pi D KSig g KG read MsDecode s MsState x MsWord y MsWord
+    (-> (McReach D g read s) (McPointer McTypeAt s x y) (MeInfer D g (read s x) (read s y))))
+  (fn D KSig g KG read MsDecode s MsState x MsWord y MsWord run (McReach D g read s)
+      ptr (McPointer McTypeAt s x y)
+    (McEliminate D g read s McI x y run (McUse D g read s McI x y (McTypeLookup s x y ptr)))))
+(thm McHeadHit
+  (Pi D KSig g KG read MsDecode s MsState x MsWord y MsWord
+    (-> (McReach D g read s) (McPointer McHeadAt s x y) (MeHead D g (read s x) (read s y))))
+  (fn D KSig g KG read MsDecode s MsState x MsWord y MsWord run (McReach D g read s)
+      ptr (McPointer McHeadAt s x y)
+    (McEliminate D g read s McW x y run (McUse D g read s McW x y (McHeadLookup s x y ptr)))))
+(thm McEqualHit
+  (Pi D KSig g KG read MsDecode s MsState j MsWord x MsWord y MsWord
+    (-> (McReach D g read s) (McMatch s j x y) (McWon (McStateOf s j))
+        (MeEqual D g (read s x) (read s y))))
+  (fn D KSig g KG read MsDecode s MsState j MsWord x MsWord y MsWord run (McReach D g read s)
+      key (McMatch s j x y) ok (McWon (McStateOf s j))
+    (McEliminate D g read s McC x y run (McUse D g read s McC x y (McCompareLookup s j x y key ok)))))
+(thm McReversed
+  (Pi D KSig g KG read MsDecode s MsState j MsWord x MsWord y MsWord
+    (-> (McReach D g read s) (McMatch s j x y) (McWon (McStateOf s j))
+        (KEqual D g (read s y) (read s x))))
+  (fn D KSig g KG read MsDecode s MsState j MsWord x MsWord y MsWord run (McReach D g read s)
+      key (McMatch s j x y) ok (McWon (McStateOf s j))
+    (MsSym D g (read s x) (read s y)
+      (MeComparison D g (read s x) (read s y) (McEqualHit D g read s j x y run key ok)))))
+; Successful calls may allocate arbitrarily and consult the resulting
+; cache. Equality may fail for any reason. Only the true branch needs a
+; tree. The miss case must supply an open computation with the indicated
+; operands, not a certificate stating the checker returned true.
+(def MxInfer (-> MxBasis KG MsDecode MsInfer)
+  (fn D MxBasis g KG read MsDecode x MsWord s MsState y MsWord t MsState (Pi p Prop
+    (-> (-> (McLive s x) (MxPath D g read s t) (McLive t y) (MxOpen D g read t McI x y) p) p))))
+(def MxCompare (-> MxBasis KG MsDecode MsEqual)
+  (fn D MxBasis g KG read MsDecode x MsWord y MsWord s MsState b Prop t MsState (Pi p Prop
+    (-> (-> (MxReach D g read s) (McLive s x) (McLive s y) (MxPath D g read s t)
+            (-> b (MxOpen D g read t McC x y)) p) p))))
+(def McInfer (-> KSig KG MsDecode MsInfer) (fn D KSig (MxInfer (MeRules D))))
+(def McCompare (-> KSig KG MsDecode MsEqual) (fn D KSig (MxCompare (MeRules D))))
+(def McFirstCall (-> KSig KG MsDecode MsWord MsWord MsState Prop)
+  (fn D KSig g KG read MsDecode x MsWord a MsWord s MsState
+    (Pi v MsWord u MsState (-> (McInfer D g read x s v u)
+      (And (MeInfer D g (read s x) (read u v)) (MsUnchanged read a s u))))))
+(def McSecondCall (-> KSig KG MsDecode Prop)
+  (fn D KSig g KG read MsDecode
+    (Pi y MsWord z MsWord u MsState b Prop t MsState
+      (-> (McCompare D g read y z u b t) b (MeEqual D g (read u y) (read u z))))))
+(thm McCalls
+  (Pi D KSig g KG read MsDecode x MsWord a MsWord s MsState
+    (-> (McReach D g read s) (McLive s a)
+        (MeCalls D g read (McInfer D g read) (McCompare D g read) x a s)))
+  (fn D KSig g KG read MsDecode x MsWord a MsWord s MsState start (McReach D g read s) live (McLive s a)
+    (pair (McFirstCall D g read x a s) (McSecondCall D g read)
+      (fn v MsWord u MsState call (McInfer D g read x s v u)
+        (let P (MeInfer D g (read s x) (read u v)) (let Q (MsUnchanged read a s u)
+          (call (And P Q)
+            (fn lx (McLive s x) path (McPath D g read s u) lv (McLive u v)
+                tree (McOpen D g read u McI x v)
+              (let stable (McUnchanged D g read s u start path)
+                (pair P Q
+                  (stable x lx (fn z KT (MeInfer D g z (read u v)))
+                    (McEliminate D g read u McI x v (McReachAfter D g read s u start path) tree))
+                  (stable a live))))))))
+      (fn y MsWord z MsWord u MsState b Prop t MsState call (McCompare D g read y z u b t) yes b
+        (call (MeEqual D g (read u y) (read u z))
+          (fn before (McReach D g read u) ly (McLive u y) lz (McLive u z) path (McPath D g read u t)
+              tree (-> b (McOpen D g read t McC y z))
+            (let stable (McUnchanged D g read u t before path)
+              (stable z lz (MeEqual D g (read u y))
+                (stable y ly (fn w KT (MeEqual D g w (read t z)))
+                  (McEliminate D g read t McC y z (McReachAfter D g read u t before path) (tree yes)))))))))))
+(def MxRun (-> MsProgram MxBasis KG MsDecode MsWord MsWord MsAct)
+  (fn program MsProgram D MxBasis g KG read MsDecode x MsWord a MsWord s MsState t MsState
+    (Pi p Prop (-> (-> (MxReach D g read s) (McLive s a)
+        (program (MxInfer D g read) (MxCompare D g read) x a s t) p) p))))
+(def McRun (-> MsProgram KSig KG MsDecode MsWord MsWord MsAct)
+  (fn program MsProgram D KSig (MxRun program (MeRules D))))
+(thm McAccept
+  (Pi program MsProgram D KSig g KG read MsDecode x MsWord a MsWord s MsState t MsState
+    (-> (McRun program D g read x a s t) (MeAccept program D g (read s x) (read s a))))
+  (fn program MsProgram D KSig g KG read MsDecode x MsWord a MsWord s MsState t MsState
+      run (McRun program D g read x a s t) p Prop
+      finish (Pi r MsDecode i MsInfer c MsEqual y MsWord z MsWord u MsState v MsState
+        (-> (MeCalls D g r i c y z u) (program i c y z u v)
+            (Pi f (-> KT KT Prop) (-> (f (r u y) (r u z)) (f (read s x) (read s a)))) p))
+    (run p (fn start (McReach D g read s) live (McLive s a)
+        result (program (McInfer D g read) (McCompare D g read) x a s t)
+      (finish read (McInfer D g read) (McCompare D g read) x a s t
+        (McCalls D g read x a s start live) result
+        (fn f (-> KT KT Prop) h (f (read s x) (read s a)) h))))))
+(thm McSmall
+  (Pi D KSig g KG read MsDecode x MsWord a MsWord s MsState t MsState
+    (-> (McRun MsSmall D g read x a s t) (KHas D g (read s x) (read s a))))
+  (fn D KSig g KG read MsDecode x MsWord a MsWord s MsState t MsState
+      run (McRun MsSmall D g read x a s t)
+    (MeSmall D g (read s x) (read s a) (McAccept MsSmall D g read x a s t run))))
+(thm McArchive
+  (Pi D KSig g KG read MsDecode x MsWord a MsWord s MsState t MsState
+    (-> (McRun MsArchive D g read x a s t) (KHas D g (read s x) (read s a))))
+  (fn D KSig g KG read MsDecode x MsWord a MsWord s MsState t MsState
+      run (McRun MsArchive D g read x a s t)
+    (MeArchive D g (read s x) (read s a) (McAccept MsArchive D g read x a s t run))))
+
+; Lower the write condition to equations on individual pointer and
+; status fields. The allowed changes of an old pointer are retention,
+; clearing, or writing one of the announced results. Clearing and
+; pending/failed marks need no computation tree. Newly allocated rows
+; never inherit a value from a previous generation of the same index.
+(thm McBack
+  (Pi x MsWord y MsWord (-> (McWordEq x y) (McWordEq y x)))
+  (fn x MsWord y MsWord e (McWordEq x y) p (-> MsWord Prop) a (p y)
+    (e (fn z MsWord (-> (p z) (p x))) (fn b (p x) b) a)))
+(def McFlagEq (-> McFlag McFlag Prop)
+  (fn x McFlag y McFlag (Pi p (-> McFlag Prop) (-> (p x) (p y)))))
+(def McNonproof (-> McFlag Prop)
+  (fn st McFlag (Pi p (-> McFlag Prop) (-> (p McEmpty) (p McNo) (p McPending) (p st)))))
+(thm McCannotWin (Pi st McFlag (-> (McNonproof st) (Not (McWon st))))
+  (fn st McFlag e (McNonproof st) (let n (fn a False a) (e (fn x McFlag (Not (McWon x))) n n n))))
+(type McField (-> MsState MsWord MsWord))
+(type McAnswers (-> MsWord MsWord Prop))
+(def McSet (-> MsState MsState McField McAnswers Prop)
+  (fn s MsState t MsState field McField put McAnswers (Pi x MsWord (-> (McLive t x)
+    (Or (And (McLive s x) (McWordEq (field t x) (field s x)))
+        (Or (McWordEq (field t x) McZero) (put x (field t x))))))))
+(def McMark (-> MsState MsState McAnswers Prop)
+  (fn s MsState t MsState put McAnswers (Pi j MsWord (-> (McLive t j)
+    (Or (And (McLive s j) (McFlagEq (McStateOf t j) (McStateOf s j)))
+        (Or (McNonproof (McStateOf t j)) (put (McFirst (McRow t j)) (McSecond (McRow t j)))))))))
+(thm McSetPointer
+  (Pi s MsState t MsState field McField put McAnswers
+    (-> (McPrefix s t) (McSet s t field put)
+      (Pi x MsWord y MsWord (-> (McPointer field t x y) (Or (McPointer field s x y) (put x y))))))
+  (fn s MsState t MsState field McField put McAnswers prefix (McPrefix s t) change (McSet s t field put)
+      x MsWord y MsWord hit (McPointer field t x y)
+    (let L (McPointer field s x y) (let R (put x y)
+      (hit (Or L R)
+        (fn live (McLive t x) syn (McSyntax (McRow t x)) addr (McWordEq (field t x) y)
+            nz (Not (McWordEq y McZero))
+          (change x live (Or L R)
+            (fn old (And (McLive s x) (McWordEq (field t x) (field s x)))
+              (old (Or L R) (fn l (McLive s x) eq (McWordEq (field t x) (field s x))
+                (inl L R (fn p Prop k (-> (McLive s x) (McSyntax (McRow s x))
+                    (McWordEq (field s x) y) (Not (McWordEq y McZero)) p)
+                  (k l (McKeyKeep s t prefix x l McSyntax syn)
+                     (eq (fn v MsWord (McWordEq v y)) addr) nz))))))
+            (fn new (Or (McWordEq (field t x) McZero) (put x (field t x)))
+              (new (Or L R)
+                (fn zero (McWordEq (field t x) McZero)
+                  (nz (addr (fn i MsWord (McWordEq i McZero)) zero) (Or L R)))
+                (fn z (put x (field t x)) (inr L R (addr (put x) z))))))))))))
+(thm McSetFlag
+  (Pi s MsState t MsState put McAnswers
+    (-> (McPrefix s t) (McMark s t put)
+      (Pi j MsWord x MsWord y MsWord (-> (McMatch t j x y) (McWon (McStateOf t j))
+        (Or (And (McMatch s j x y) (McWon (McStateOf s j))) (put x y))))))
+  (fn s MsState t MsState put McAnswers prefix (McPrefix s t) change (McMark s t put)
+      j MsWord x MsWord y MsWord hit (McMatch t j x y) yes (McWon (McStateOf t j))
+    (let L (And (McMatch s j x y) (McWon (McStateOf s j))) (let R (put x y)
+      (hit (Or L R)
+        (fn live (McLive t j) eq (McEquiv (McRow t j)) a (McWordEq (McFirst (McRow t j)) x)
+            b (McWordEq (McSecond (McRow t j)) y)
+          (change j live (Or L R)
+            (fn old (And (McLive s j) (McFlagEq (McStateOf t j) (McStateOf s j)))
+              (old (Or L R)
+                (fn l (McLive s j) saved (McFlagEq (McStateOf t j) (McStateOf s j))
+                  (let move (McKeyKeep s t prefix j l)
+                    (inl L R (pair (McMatch s j x y) (McWon (McStateOf s j))
+                      (fn p Prop k (-> (McLive s j) (McEquiv (McRow s j))
+                            (McWordEq (McFirst (McRow s j)) x) (McWordEq (McSecond (McRow s j)) y) p)
+                        (k l (move McEquiv eq) (move (fn v McKey (McWordEq (McFirst v) x)) a)
+                            (move (fn v McKey (McWordEq (McSecond v) y)) b)))
+                      (saved McWon yes)))))))
+            (fn new (Or (McNonproof (McStateOf t j))
+                          (put (McFirst (McRow t j)) (McSecond (McRow t j))))
+              (new (Or L R)
+                (fn other (McNonproof (McStateOf t j)) (McCannotWin (McStateOf t j) other yes (Or L R)))
+                (fn ready (put (McFirst (McRow t j)) (McSecond (McRow t j)))
+                  (inr L R (b (put x) (a (fn z MsWord (put z (McSecond (McRow t j)))) ready)))))))))))))
+
+(def McEdit (-> MsState MsState McRel Prop)
+  (fn s MsState t MsState put McRel (Pi p Prop (-> (-> (McExtend s t)
+    (McSet s t McTypeAt (put McI)) (McSet s t McHeadAt (put McW)) (McMark s t (put McC)) p) p))))
+(thm MxPerform
+  (Pi D MxBasis g KG read MsDecode s MsState t MsState put McRel
+    (-> (McDecode read t) (McEdit s t put)
+        (Pi k McTag x MsWord y MsWord (-> (put k x y) (MxComplete D g read s k x y)))
+        (MxStep D g read s t)))
+  (fn D MxBasis g KG read MsDecode s MsState t MsState put McRel dec (McDecode read t)
+      edit (McEdit s t put) made (Pi k McTag x MsWord y MsWord (-> (put k x y) (MxComplete D g read s k x y)))
+      p Prop finish (-> (McExtend s t) (McDecode read t) (McWrites s t (MxComplete D g read s)) p)
+    (edit p (fn grow (McExtend s t) i (McSet s t McTypeAt (put McI)) w (McSet s t McHeadAt (put McW))
+        c (McMark s t (put McC))
+      (let P (MxComplete D g read s) (let pref (McOld s t grow)
+        (let lift (fn k McTag x MsWord y MsWord z Prop h (Or z (put k x y))
+          (h (Or z (P k x y)) (inl z (P k x y))
+            (fn r (put k x y) (inr z (P k x y) (made k x y r)))))
+          (finish grow dec
+            (fn q Prop accept (-> (Pi x MsWord y MsWord (-> (McPointer McTypeAt t x y)
+                  (Or (McPointer McTypeAt s x y) (P McI x y))))
+                (Pi x MsWord y MsWord (-> (McPointer McHeadAt t x y)
+                  (Or (McPointer McHeadAt s x y) (P McW x y))))
+                (Pi j MsWord x MsWord y MsWord (-> (McMatch t j x y) (McWon (McStateOf t j))
+                  (Or (And (McMatch s j x y) (McWon (McStateOf s j))) (P McC x y)))) q)
+              (accept
+                (fn x MsWord y MsWord h (McPointer McTypeAt t x y)
+                  (lift McI x y (McPointer McTypeAt s x y)
+                    (McSetPointer s t McTypeAt (put McI) pref i x y h)))
+                (fn x MsWord y MsWord h (McPointer McHeadAt t x y)
+                  (lift McW x y (McPointer McHeadAt s x y)
+                    (McSetPointer s t McHeadAt (put McW) pref w x y h)))
+                (fn j MsWord x MsWord y MsWord h (McMatch t j x y) yes (McWon (McStateOf t j))
+                  (lift McC x y (And (McMatch s j x y) (McWon (McStateOf s j)))
+                    (McSetFlag s t (put McC) pref c j x y h yes)))))))))))))
+(def McOne (-> McTag MsWord MsWord McRel)
+  (fn k McTag x MsWord y MsWord j McTag a MsWord b MsWord
+    (Pi P McRel (-> (P k x y) (P j a b)))))
+(def McNone McRel (fn k McTag x MsWord y MsWord False))
+(thm MxStore
+  (Pi D MxBasis g KG read MsDecode s MsState t MsState k McTag x MsWord y MsWord
+    (-> (McDecode read t) (McEdit s t (McOne k x y))
+      (McLive s x) (McLive s y) (MxOpen D g read s k x y) (MxStep D g read s t)))
+  (fn D MxBasis g KG read MsDecode s MsState t MsState k McTag x MsWord y MsWord dec (McDecode read t)
+      edit (McEdit s t (McOne k x y)) l (McLive s x) r (McLive s y) body (MxOpen D g read s k x y)
+    (MxPerform D g read s t (McOne k x y) dec edit
+      (fn j McTag a MsWord b MsWord eq (McOne k x y j a b)
+        (eq (MxComplete D g read s)
+          (pair (And (McLive s x) (McLive s y)) (MxOpen D g read s k x y)
+            (pair (McLive s x) (McLive s y) l r) body))))))
+(thm MxClear
+  (Pi D MxBasis g KG read MsDecode s MsState t MsState
+    (-> (McDecode read t) (McEdit s t McNone) (MxStep D g read s t)))
+  (fn D MxBasis g KG read MsDecode s MsState t MsState dec (McDecode read t) edit (McEdit s t McNone)
+    (MxPerform D g read s t McNone dec edit
+      (fn k McTag x MsWord y MsWord never False (never (MxComplete D g read s k x y))))))
+(thm McPerform
+  (Pi D KSig g KG read MsDecode s MsState t MsState put McRel
+    (-> (McDecode read t) (McEdit s t put)
+        (Pi k McTag x MsWord y MsWord (-> (put k x y) (McComplete D g read s k x y)))
+        (McStep D g read s t)))
+  (fn D KSig (MxPerform (MeRules D))))
+(thm McStore
+  (Pi D KSig g KG read MsDecode s MsState t MsState k McTag x MsWord y MsWord
+    (-> (McDecode read t) (McEdit s t (McOne k x y))
+      (McLive s x) (McLive s y) (McOpen D g read s k x y) (McStep D g read s t)))
+  (fn D KSig (MxStore (MeRules D))))
+(thm McClear
+  (Pi D KSig g KG read MsDecode s MsState t MsState
+    (-> (McDecode read t) (McEdit s t McNone) (McStep D g read s t)))
+  (fn D KSig (MxClear (MeRules D))))
+
+; Fresh rows have zeroed result fields even in reused storage. The raw
+; observation functions expose the EQUIV flag only at EQUIV keys, and
+; project a nonproof (e.g. empty) on all other row kinds.
+(def McBlank (-> MsState MsWord Prop)
+  (fn t MsState x MsWord (Pi p Prop
+    (-> (-> (McWordEq (McTypeAt t x) McZero) (McWordEq (McHeadAt t x) McZero)
+            (McNonproof (McStateOf t x)) p) p))))
+(def McRetain (-> MsState MsState MsWord Prop)
+  (fn s MsState t MsState x MsWord (Pi p Prop
+    (-> (-> (McWordEq (McTypeAt t x) (McTypeAt s x)) (McWordEq (McHeadAt t x) (McHeadAt s x))
+            (McFlagEq (McStateOf t x) (McStateOf s x)) p) p))))
+(thm McNewRow
+  (Pi s MsState t MsState a MsWord
+    (-> (McFresh s t a) (McBlank t a) (Pi x MsWord (-> (McLive s x) (McRetain s t x)))
+      (McEdit s t McNone)))
+  (fn s MsState t MsState a MsWord alloc (McFresh s t a) zero (McBlank t a)
+      same (Pi x MsWord (-> (McLive s x) (McRetain s t x)))
+      p Prop finish (-> (McExtend s t) (McSet s t McTypeAt (McNone McI))
+        (McSet s t McHeadAt (McNone McW)) (McMark s t (McNone McC)) p)
+    (alloc p (fn pref (McPrefix s t) fresh (Not (McLive s a)) live (McLive t a) older (McOlder s (McRow t a))
+        domain (Pi x MsWord (-> (McLive t x) (Or (McLive s x) (McWordEq a x))))
+      (let split (fn x MsWord h (McLive t x) A Prop B Prop
+          retain (-> (McRetain s t x) A) blank (-> (McBlank t x) B)
+        (let L (And (McLive s x) A) (let R (Or B False)
+          (domain x h (Or L R)
+            (fn old (McLive s x) (inl L R (pair (McLive s x) A old (retain (same x old)))))
+            (fn new (McWordEq a x) (inr L R (inl B False (blank (new (McBlank t) zero)))))))))
+        (finish (McAllocate s t a alloc)
+          (fn x MsWord h (McLive t x)
+            (let A (McWordEq (McTypeAt t x) (McTypeAt s x)) (let B (McWordEq (McTypeAt t x) McZero)
+              (split x h A B
+                (fn keep (McRetain s t x) (keep A (fn i A w (McWordEq (McHeadAt t x) (McHeadAt s x))
+                  c (McFlagEq (McStateOf t x) (McStateOf s x)) i)))
+                (fn reset (McBlank t x) (reset B (fn i B w (McWordEq (McHeadAt t x) McZero)
+                  c (McNonproof (McStateOf t x)) i)))))))
+          (fn x MsWord h (McLive t x)
+            (let A (McWordEq (McHeadAt t x) (McHeadAt s x)) (let B (McWordEq (McHeadAt t x) McZero)
+              (split x h A B
+                (fn keep (McRetain s t x) (keep A (fn i (McWordEq (McTypeAt t x) (McTypeAt s x))
+                  w A c (McFlagEq (McStateOf t x) (McStateOf s x)) w)))
+                (fn reset (McBlank t x) (reset B (fn i (McWordEq (McTypeAt t x) McZero)
+                  w B c (McNonproof (McStateOf t x)) w)))))))
+          (fn x MsWord h (McLive t x)
+            (let A (McFlagEq (McStateOf t x) (McStateOf s x)) (let B (McNonproof (McStateOf t x))
+              (split x h A B
+                (fn keep (McRetain s t x) (keep A (fn i (McWordEq (McTypeAt t x) (McTypeAt s x))
+                  w (McWordEq (McHeadAt t x) (McHeadAt s x)) c A c)))
+                (fn reset (McBlank t x) (reset B (fn i (McWordEq (McTypeAt t x) McZero)
+                  w (McWordEq (McHeadAt t x) McZero) c B c)))))))))))))
+(thm McReset
+  (Pi read MsDecode s MsState
+    (-> (McDecode read s) (Pi x MsWord (-> (McLive s x) (McWordEq McZero x))) (McBlank s McZero)
+      (McInit read s)))
+  (fn read MsDecode s MsState dec (McDecode read s) base (Pi x MsWord (-> (McLive s x) (McWordEq McZero x)))
+      zero (McBlank s McZero) p Prop done (-> (McDecode read s)
+        (Pi x MsWord (-> (McLive s x) (McWordEq McZero x))) (McAll s McNone) p)
+    (let blank (fn x MsWord l (McLive s x) (base x l (McBlank s) zero))
+      (done dec base (fn k McTag x MsWord y MsWord hit (McHit s k x y)
+        (hit McNone
+          (fn a MsWord b MsWord ptr (McPointer McTypeAt s a b)
+            (ptr False (fn live (McLive s a) syn (McSyntax (McRow s a))
+                e (McWordEq (McTypeAt s a) b) nz (Not (McWordEq b McZero))
+              (blank a live False (fn i (McWordEq (McTypeAt s a) McZero)
+                  w (McWordEq (McHeadAt s a) McZero) c (McNonproof (McStateOf s a))
+                (nz (e (fn v MsWord (McWordEq v McZero)) i)))))))
+          (fn a MsWord b MsWord ptr (McPointer McHeadAt s a b)
+            (ptr False (fn live (McLive s a) syn (McSyntax (McRow s a))
+                e (McWordEq (McHeadAt s a) b) nz (Not (McWordEq b McZero))
+              (blank a live False (fn i (McWordEq (McTypeAt s a) McZero)
+                  w (McWordEq (McHeadAt s a) McZero) c (McNonproof (McStateOf s a))
+                (nz (e (fn v MsWord (McWordEq v McZero)) w)))))))
+          (fn j MsWord a MsWord b MsWord key (McMatch s j a b) yes (McWon (McStateOf s j))
+            (key False (fn live (McLive s j) eq (McEquiv (McRow s j))
+                x1 (McWordEq (McFirst (McRow s j)) a) x2 (McWordEq (McSecond (McRow s j)) b)
+              (blank j live False (fn i (McWordEq (McTypeAt s j) McZero)
+                  w (McWordEq (McHeadAt s j) McZero) c (McNonproof (McStateOf s j))
+                (McCannotWin (McStateOf s j) c yes))))))))))))
+
+; A comparison hit is unambiguous even with arbitrary hash collisions.
+; Both positions agree as raw words before any use of symmetry.
+(thm McOrderedKey
+  (Pi s MsState j MsWord x MsWord y MsWord a MsWord b MsWord
+    (-> (McMatch s j x y) (McMatch s j a b) (And (McWordEq x a) (McWordEq y b))))
+  (fn s MsState j MsWord x MsWord y MsWord a MsWord b MsWord
+      one (McMatch s j x y) two (McMatch s j a b)
+    (let P (And (McWordEq x a) (McWordEq y b))
+      (one P (fn live (McLive s j) key (McEquiv (McRow s j))
+          u (McWordEq (McFirst (McRow s j)) x) v (McWordEq (McSecond (McRow s j)) y)
+        (two P (fn l (McLive s j) eq (McEquiv (McRow s j))
+            left (McWordEq (McFirst (McRow s j)) a) right (McWordEq (McSecond (McRow s j)) b)
+          (pair (McWordEq x a) (McWordEq y b)
+            (left (McWordEq x) (McBack (McFirst (McRow s j)) x u))
+            (right (McWordEq y) (McBack (McSecond (McRow s j)) y v))))))))))
+(thm McStay (Pi D KSig g KG read MsDecode s MsState (McPath D g read s s))
+  (fn D KSig g KG read MsDecode s MsState P McInv h (P s) f (McInductive D g read P) h))
+(thm McHitLive
+  (Pi D KSig g KG read MsDecode s MsState k McTag x MsWord y MsWord
+    (-> (McReach D g read s) (McHit s k x y) (And (McLive s x) (McLive s y))))
+  (fn D KSig g KG read MsDecode s MsState k McTag x MsWord y MsWord
+      start (McReach D g read s) hit (McHit s k x y)
+    (let P (And (McLive s x) (McLive s y))
+      (McCoherent D g read s start P
+        (fn d (McDecode read s) stable (McStable read s) cache (McAll s (McSound D g read s))
+          (left P (McClosed D g read s k x y) (cache k x y hit)))))))
+(thm McCachedInfer
+  (Pi D KSig g KG read MsDecode s MsState x MsWord y MsWord
+    (-> (McReach D g read s) (McPointer McTypeAt s x y) (McInfer D g read x s y s)))
+  (fn D KSig g KG read MsDecode s MsState x MsWord y MsWord
+      start (McReach D g read s) ptr (McPointer McTypeAt s x y)
+      p Prop finish (-> (McLive s x) (McPath D g read s s) (McLive s y) (McOpen D g read s McI x y) p)
+    (let hit (McTypeLookup s x y ptr)
+      (McHitLive D g read s McI x y start hit p (fn a (McLive s x) b (McLive s y)
+        (finish a (McStay D g read s) b (McUse D g read s McI x y hit)))))))
+(thm McCachedCompare
+  (Pi D KSig g KG read MsDecode s MsState j MsWord x MsWord y MsWord
+    (-> (McReach D g read s) (McMatch s j x y) (McWon (McStateOf s j))
+        (McCompare D g read x y s (-> False False) s)))
+  (fn D KSig g KG read MsDecode s MsState j MsWord x MsWord y MsWord
+      start (McReach D g read s) key (McMatch s j x y) yes (McWon (McStateOf s j))
+      p Prop finish (-> (McReach D g read s) (McLive s x) (McLive s y) (McPath D g read s s)
+        (-> (-> False False) (McOpen D g read s McC x y)) p)
+    (let hit (McCompareLookup s j x y key yes)
+      (McHitLive D g read s McC x y start hit p (fn a (McLive s x) b (McLive s y)
+        (finish start a b (McStay D g read s)
+          (fn truth (-> False False) (McUse D g read s McC x y hit))))))))
+(thm McValid
+  (-> VTheory (Pi h KH D KSig g KG read MsDecode x MsWord a MsWord s MsState t MsState r V
+    (-> (KHierarchy h) (KConstants (KDen h) (KStack h) D)
+        (Or (McRun MsSmall D g read x a s t) (McRun MsArchive D g read x a s t))
+        (KStack h g r) (mem (KDen h (read s x) r) (KDen h (read s a) r)))))
+  (fn sets VTheory h KH D KSig g KG read MsDecode x MsWord a MsWord s MsState t MsState r V
+      rank (KHierarchy h) base (KConstants (KDen h) (KStack h) D)
+      result (Or (McRun MsSmall D g read x a s t) (McRun MsArchive D g read x a s t))
+      fit (KStack h g r)
+    (KTypingSound sets (KDen h) (KStack h) h D rank (KBuildModel sets h) base
+      g (read s x) (read s a)
+      (result (KHas D g (read s x) (read s a))
+        (McSmall D g read x a s t) (McArchive D g read x a s t)) r fit)))

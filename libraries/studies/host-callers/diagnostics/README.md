@@ -976,22 +976,36 @@ held checks per export with contracts enabled throughout.
 
 ## BLAKE3 stream checks
 
+Regenerate the 48 [retained outputs](blake3_vectors.txt) from the
+repository root with a [bootstrapped seed](../../../../selfhost/README.md#start-without-rust).
+The independent [Makoto reference](blake3_reference.mkt) processes whole
+levels of the tree. It imports no code from the streaming library under
+test. The [runner](blake3-reference.sh) checks the module tests and
+compares every byte with the outputs recorded from BLAKE3 1.8.7 before
+printing the vectors. Set `SANITIZE=1` to run both binaries with address
+and undefined-behavior sanitizers.
+
+```sh
+study=libraries/studies/host-callers/diagnostics
+sh "$study/blake3-reference.sh" target/selfhost/makoto-seed > reference.txt
+```
+
 Run the [BLAKE3 probe](blake3.py) from the pinned Git revision or supply
 a client or peer export as a positional argument. The probe copies the
 complete patched library into a Makoto 0.2 consumer and checks the tree
-digest before executing it.
+digest before executing it. This separate probe still uses the Rust
+interpreter driver.
 
 ```sh
 study=libraries/studies/host-callers/diagnostics
 python3 -B "$study/blake3.py" --controls --kamotsu target/release/kamotsu
-python3 -B "$study/blake3.py" "$work/iroha" --deps "$DEPS"
+python3 -B "$study/blake3.py" "$work/iroha" --seed target/selfhost/makoto-seed
 ```
 
-The first command uses [retained outputs](blake3_vectors.txt) from the
-[Rust reference](blake3_reference.rs) with BLAKE3 1.8.7. The second
-regenerates them from the compiled Rust library in `$DEPS`. Alternatively,
-use `--vectors DIR` with a saved `reference.txt`. Both alternatives must
-match the bundled bytes exactly. The probe also checks the bundled SHA-256.
+The first probe uses the bundled vectors. The second regenerates them
+with the seed. Use `--vectors DIR` to read a saved `reference.txt` instead.
+Both alternatives must match the bundled bytes exactly. The probe also
+checks the bundled SHA-256.
 
 The [driver](blake3.rs) matched 48 digest prefixes and 480 extended
 outputs for unkeyed streams and key derivation with empty and UTF-8

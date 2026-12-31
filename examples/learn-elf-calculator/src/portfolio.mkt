@@ -1,0 +1,298 @@
+// Frozen before search development. The first five rows are independent
+// high targets, followed by clusters, noisy multiples and a mixed row.
+// Each interval is disjoint, with the largest input below the final goal.
+pub fn fresh(k: usize, starts: &mut [u64], goals: &mut [u64]) -> [usize;2] {
+    let seeds = [11015977u64,12591247,13905013,14377991,15000233,16381109,17371309,18592343];
+    let count = [40usize,48,56,64,80,60,72,54];
+    let bank = [1usize,5,9,16,48,8,4,12];
+    let mut rng = [seeds[k]];
+    let width = 800000000000000000u64/(count[k] as u64);
+    for i in 0usize..bank[k] {
+        starts[i] = 1+history::word(&mut rng)%(if k == 4 { 10000000000u64 } else { 401u64 });
+    }
+    for i in 0usize..count[k] {
+        let v = history::word(&mut rng);
+        let j = i as u64;
+        let x = 100000000000000000+j*width+v%width;
+        goals[i] = x;
+        if k == 5 { goals[i] = (j/10+1)*149002817411887111 + (j%10)*1000000001 + v%1000000001; }
+        if k == 6 { goals[i] = (x/1325873791)*1325873791 + j%7; }
+        if k == 7 && i%3 == 1 { goals[i] = (x/70391073)*70391073; }
+        if k == 7 && i%3 == 2 { goals[i] = (x/65537)*65537 + 311; }
+    }
+    [bank[k],count[k]]
+}
+
+pub fn numbers(items: &[u64]) uses io {
+    print_str("\"[");
+    for i in 0usize..items.len() {
+        if i > 0 { print_str(","); }
+        print_uint(items[i]);
+    }
+    print_str("]\"");
+}
+
+// Generate authorized synthetic example rows for independent CSV replay.
+pub fn inputs() uses io {
+    let mut bank = [0u64;48];
+    let mut goals = [0u64;80];
+    print_str("id,starting_values,targets,value_limit,registers\n");
+    for k in 0usize..8 {
+        let n = fresh(k,&mut bank,&mut goals);
+        print_str("example_000"); print_uint((k+1) as u64); print_str(",");
+        numbers(&bank[0..n[0]]); print_str(",");
+        numbers(&goals[0..n[1]]); print_str(",");
+        print_uint(goals[n[1]-1]); print_str(",48\n");
+    }
+}
+
+const MS: i64 = 20;
+// Supplement the predeclared 20 ms with a longer diagnostic because
+// some machines complete no full probes in the initial time window.
+const LONG_MS: i64 = 80;
+
+fn gcd(a: u64, b: u64) -> u64 {
+    let mut x = a;
+    let mut y = b;
+    while y != 0 {
+        let r = x%y;
+        x = y;
+        y = r;
+    }
+    x
+}
+
+// If several targets lie on c + f*q, f divides their differences.
+// Propose candidates from strided triples so several progressions can
+// interleave. Score by support including corrections available as digits.
+pub fn factors(goals: &[u64]) -> [u64;2] {
+    let mut best = [0u64;2];
+    let mut support = 3usize;
+    let n = if goals.len() < 48 { goals.len() } else { 48usize };
+    for step in 1usize..9 {
+        for i in 2*step..n {
+            let x = goals[i];
+            let y = goals[i-step];
+            let z = goals[i-2*step];
+            let f = gcd(x-y,y-z);
+            if f < 4096 { continue; }
+            let c = x%f;
+            if f == best[0] && c == best[1] { continue; }
+            let mut hits = 0usize;
+            for j in 0usize..goals.len() {
+                if goals[j] < f { continue; }
+                let r = goals[j]%f;
+                if r == c || r <= 8 || f-r <= 8 { hits += 1; }
+            }
+            if hits > support || (hits == support && support > 3 && f > best[0]) {
+                support = hits; best = [f,c];
+            }
+        }
+    }
+    best
+}
+
+pub fn probe_cost(start: &[u64], goals: &[u64], limit: u64, probe: usize, best: usize,
+              hints: &[u64], code: &mut [u8]) -> Option<usize> {
+    match chain::indexed(&start,&goals,limit,probe,&hints,&mut code) {
+        None => Some(4097usize),
+        Some(size) => {
+            let cost = replay::score(&start,&goals,limit,&code[0..size])?;
+            if cost <= best+best/8+4 { return rewrite::shorten(&start,&goals,limit,&mut code[0..size]); }
+            Some(cost)
+        }
+    }
+}
+
+// File mode runs the deterministic eight-probe path with no time cutoff.
+// Fall back to the ordinary rewriter on small rows and small value limits.
+pub fn solve(start: &[u64], goals: &[u64], limit: u64, out: &mut [u8])
+        -> Option<usize> uses alloc {
+    if goals.len() < 16 || limit < 4096 {
+        let fallback = search::file(&start,&goals,limit,&mut out)?;
+        return Some(fallback.best);
+    }
+    let prior = search::dictionary(&start,&goals,limit,&mut out)?;
+    if prior.best == prior.lower { return Some(prior.best); }
+    let mut best = rewrite::shorten(&start,&goals,limit,&mut out[0..4*prior.best])?;
+    let mut code = [0u8;16384];
+    let hints = factors(&goals);
+    for p in 0usize..8 {
+        let cost = probe_cost(&start,&goals,limit,p,best,&hints,&mut code)?;
+        if cost < best {
+            best = cost;
+            for i in 0usize..4*cost { out[i] = code[i]; }
+        }
+    }
+    Some(best)
+}
+
+pub fn arm(start: &[u64], goals: &[u64], limit: u64, original: &[u8], indexed: bool)
+        -> Option<[usize;6]> uses alloc, time {
+    let mut code = [0u8;16384];
+    let mut out = [0u8;16384];
+    let mut best = original.len()/4;
+    for i in 0usize..original.len() { code[i] = original[i]; out[i] = original[i]; }
+    let mut timed = best;
+    let mut count = 0usize;
+    let mut later = best;
+    let mut completed = 0usize;
+    let mut elapsed = 0i64;
+    let begin = os_steady_ms();
+    let hints = if indexed { [0u64;3] } else { reuse::helpers(&goals) };
+    let factors = if indexed { factors(&goals) } else { [0u64;2] };
+    for p in 0usize..9 {
+        let cost = if p == 0 || !indexed {
+            reuse::close(&start,&goals,limit,best,true,p,&hints,&mut code)?
+        } else { probe_cost(&start,&goals,limit,p-1,best,&factors,&mut code)? };
+        if cost < best {
+            best = cost;
+            for i in 0usize..4*cost { out[i] = code[i]; }
+        }
+        elapsed = os_steady_ms()-begin;
+        if begin < 0 || elapsed < 0 { return None; }
+        if elapsed < MS { timed = best; count = p; }
+        if elapsed < LONG_MS { later = best; completed = p; }
+    }
+    if combinations::round_trip(&start,&goals,limit,&out[0..4*best]) != Some(best) { return None; }
+    Some([best,timed,count,elapsed as usize,later,completed])
+}
+
+fn show(row: &[usize]) uses io {
+    for i in 0usize..row.len() { print_str(","); print_uint(row[i] as u64); }
+    println();
+}
+
+fn report() -> Option<()> uses alloc, time, io {
+    let mut bank = [0u64;48];
+    let mut goals = [0u64;80];
+    let mut code = [0u8;16384];
+    let primes = [2u64,3,5,7,11,13];
+    print_str("case,dictionary,reuse,indexed,probes_each,common_ms,reuse_ms,indexed_ms\n");
+    for group in 0usize..2 {
+        let mut totals = [0usize;7];
+        let mut timing = [0usize;30];
+        let repeats = if group == 0 { 1usize } else { 3usize };
+        for k in 0usize..8 {
+            let mut n = [0usize;2];
+            if group == 1 { n = fresh(k,&mut bank,&mut goals); print_str("held_"); }
+            else if k < 4 {
+                for i in 0usize..6 { bank[i] = primes[i]; }
+                n = [6usize,irregular::fill(k+4,&mut goals)];
+                print_str("irregular_");
+            } else {
+                n = combinations::fresh(k-2,&mut bank,&mut goals);
+                print_str("prior_");
+            }
+            let limit = goals[n[1]-1];
+            let begin = os_steady_ms();
+            let prior = search::dictionary(&bank[0..n[0]],&goals[0..n[1]],limit,&mut code)?;
+            let end = os_steady_ms();
+            if begin < 0 || end < begin || prior.best == prior.lower { return None; }
+            let mut row = [prior.best,0,0,prior.probes+8,(end-begin) as usize,0,0];
+            for r in 0usize..repeats {
+                for j in 0usize..2 {
+                    let side = (k+j+r)%2;
+                    let a = arm(&bank[0..n[0]],&goals[0..n[1]],limit,&code[0..4*prior.best],side == 1)?;
+                    if r == 0 { row[1+side] = a[0]; row[5+side] = a[3]; }
+                    else if row[1+side] != a[0] { return None; }
+                    timing[10*r+side] += a[1];
+                    timing[10*r+2+side] += a[2];
+                    timing[10*r+4+side] += a[4];
+                    timing[10*r+6+side] += a[5];
+                    timing[10*r+8+side] += a[3];
+                }
+            }
+            print_uint(if group == 1 { k as u64 } else if k < 4 { (k+4) as u64 } else { (k-2) as u64 });
+            show(&row);
+            for j in 0usize..7 { totals[j] += row[j]; }
+        }
+        print_str("total_"); print_uint(group as u64); show(&totals);
+        if group == 1 {
+            print_str("trial,reuse_20ms,indexed_20ms,reuse_count_20ms,indexed_count_20ms,reuse_80ms,indexed_80ms,reuse_count_80ms,indexed_count_80ms,reuse_ms,indexed_ms\n");
+            for r in 0usize..repeats {
+                print_uint(r as u64); show(&timing[10*r..10*r+10]);
+            }
+        }
+    }
+    Some(())
+}
+
+pub fn run() -> bool uses io, alloc, time {
+    match report() { Some(_) => true, None => false }
+}
+
+#[test]
+fn common_shift_and_terminal_bounds() uses alloc {
+    let mut goals = [0u64;24];
+    let stride = 91381270001u64;
+    for i in 0usize..24 { goals[i] = (120001+(i as u64))*stride+311; }
+    let shared = factors(&goals);
+    assert shared[0] == stride && shared[1] == 311;
+    let bank = [1u64,3,11,13];
+    let mut code = [0u8;16384];
+    let limit = goals[23];
+    assert chain::indexed(&bank,&goals,limit,8,&shared,&mut code) == None;
+    assert chain::indexed(&bank,&goals,limit,0,&shared[0..1],&mut code) == None;
+    assert chain::indexed(&bank,&goals,limit-1,0,&shared,&mut code) == None;
+    assert chain::indexed(&bank,&goals,limit,0,&shared,&mut code[0..8192]) == None;
+    let invalid = [limit+1,0u64];
+    assert chain::indexed(&bank,&goals,limit,0,&invalid,&mut code) == None;
+    for p in 0usize..8 {
+        match chain::indexed(&bank,&goals,limit,p,&shared,&mut code) {
+            None => { assert false; },
+            Some(n) => {
+                assert combinations::round_trip(&bank,&goals,limit,&code[0..n]) == Some(n/4);
+                assert replay::score(&bank,&goals,limit,&code[0..n-4]) == None;
+                code[n-1] = 48;
+                assert replay::score(&bank,&goals,limit,&code[0..n]) == None;
+            }
+        }
+    }
+}
+
+#[test]
+fn varied_full_banks_and_large_limits() {
+    let mut bank = [0u64;48];
+    let mut goals = [0u64;80];
+    let mut code = [0u8;16384];
+    for k in 0usize..8 {
+        let n = fresh(k,&mut bank,&mut goals);
+        let limit = goals[n[1]-1];
+        assert replay::valid(&bank[0..n[0]],&goals[0..n[1]],limit);
+        let hints = factors(&goals[0..n[1]]);
+        for p in 0usize..8 {
+            match chain::indexed(&bank[0..n[0]],&goals[0..n[1]],limit,p,&hints,&mut code) {
+                None => { assert false; },
+                Some(bytes) => {
+                    assert replay::score(&bank[0..n[0]],&goals[0..n[1]],limit,&code[0..bytes]) == Some(bytes/4);
+                    code[bytes-2] = 48;
+                    assert replay::score(&bank[0..n[0]],&goals[0..n[1]],limit,&code[0..bytes]) == None;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn file_strategy_costs_and_refusals() uses alloc {
+    let mut bank = [0u64;48];
+    let mut goals = [0u64;80];
+    let mut code = [0u8;16384];
+    let expected = [458usize,541,611,699,860,443,530,550];
+    for i in 0usize..8 {
+        let n = fresh(i,&mut bank,&mut goals);
+        let limit = goals[n[1]-1];
+        let answer = solve(&bank[0..n[0]],&goals[0..n[1]],limit,&mut code);
+        assert answer == Some(expected[i]);
+        let len = 4*expected[i];
+        assert combinations::round_trip(&bank[0..n[0]],&goals[0..n[1]],limit,&code[0..len]) == answer;
+        assert replay::score(&bank[0..n[0]],&goals[0..n[1]],limit,&code[0..len-4]) == None;
+        code[len-4] = 0;
+        assert replay::score(&bank[0..n[0]],&goals[0..n[1]],limit,&code[0..len]) == None;
+    }
+    let tiny = [3u64];
+    let toy = [1u64,2,5,8];
+    assert solve(&tiny,&toy,9,&mut code) == Some(4usize);
+    assert solve(&tiny,&toy,7,&mut code) == None;
+}

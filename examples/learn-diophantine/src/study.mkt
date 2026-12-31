@@ -1,0 +1,278 @@
+const BUDGET: usize = 32;
+const SMALL: usize = 6;
+const WIDE: usize = 48;
+const HEIGHT: usize = 128;
+
+fn offer(seed: &[u64], values: &mut Vec<u64>, a: fraction::Q) uses alloc {
+    if a.n == 0 || fraction::contains(&seed,a) || fraction::contains(&values,a) { return; }
+    vec_push(&mut values,(a.n as i64) as% u64);
+    vec_push(&mut values,a.d as u64);
+}
+
+// At most 20*2 regular proposals and 15*2*SMALL^2 slope proposals.
+fn candidates(seed: &[u64], rng: &mut [u64], regulars: &mut Vec<u64>) -> Vec<u64> uses alloc {
+    let mut values: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut regulars,80);
+    assert vec_try_reserve(&mut values,2*(40+30*SMALL*SMALL));
+    for i in 0usize..6 {
+        let a = fraction::read(&seed,i);
+        for j in (i+1)..6 {
+            let b = fraction::read(&seed,j);
+            for k in (j+1)..6 {
+                let c = fraction::read(&seed,k);
+                offer(&seed,&mut regulars,extensions::regular(a,b,c,false));
+                offer(&seed,&mut regulars,extensions::regular(a,b,c,true));
+            }
+            for r in 1usize..(SMALL+1) {
+                for s in 1usize..(SMALL+1) {
+                    if fraction::gcd(r as i128,s as i128) != 1 { continue; }
+                    offer(&seed,&mut values,extensions::slope(a,b,r as i128,s as i128));
+                    offer(&seed,&mut values,extensions::slope(a,b,-(r as i128),s as i128));
+                }
+            }
+        }
+    }
+    for i in 0usize..regulars.len()/2 {
+        offer(&seed,&mut values,fraction::read(&regulars,i));
+    }
+    // Common shuffled pool. The baseline simply follows this order.
+    let mut n = values.len()/2;
+    while n > 1 {
+        let i = (history::word(&mut rng)%(n as u64)) as usize;
+        n -= 1;
+        let temp = fraction::read(&values,i);
+        let last = fraction::read(&values,n);
+        fraction::write(&mut values,i,last);
+        fraction::write(&mut values,n,temp);
+    }
+    values
+}
+
+fn bits(n: i128) -> u128 {
+    let mut v = fraction::abs(n);
+    let mut count = 0u128;
+    while v > 0 { count += 1; v /= 2; }
+    count
+}
+
+// Independent arithmetic for the six seed vertices and each reported winner.
+fn confirm(seed: &[u64], x: fraction::Q, edges: usize) {
+    let mut tuple = [0u64;14];
+    for j in 0usize..12 { tuple[j] = seed[j]; }
+    fraction::write(&mut tuple,6,x);
+    assert fraction::replay(&tuple) == 15+(edges as i64);
+}
+
+fn measured(seed: &[u64], values: &[u64], regulars: &[u64], adaptive: bool) -> usize uses alloc {
+    let mut rows: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut rows,4*(values.len()/2));
+    for i in 0usize..values.len()/2 {
+        let a = fraction::read(&values,i);
+        vec_push(&mut rows,bits(a.n));
+        vec_push(&mut rows,bits(a.d));
+        vec_push(&mut rows,if a.n < 0 { 1u128 } else { 0u128 });
+        vec_push(&mut rows,if fraction::contains(&regulars,a) { 1u128 } else { 0u128 });
+    }
+    let mut p = pool::new(&rows,4);
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut costs,BUDGET);
+    let mut best = 0usize;
+    let mut high = 0u128;
+    let mut winner = 0usize;
+    for i in 0usize..BUDGET {
+        if i == values.len()/2 { break; }
+        let mut row = i;
+        if adaptive {
+            match pool::next(&mut p,&rows,&costs,best,high) {
+                Some(id) => { row = id; }
+                None => { assert false; }
+            }
+        }
+        let cost = 6-(extensions::degree(&seed,fraction::read(&values,row)) as u128);
+        vec_push(&mut costs,cost);
+        if cost < costs[best] { best = i; }
+        if i == best { winner = row; }
+        if cost > high { high = cost; }
+    }
+    let edges = extensions::degree(&seed,fraction::read(&values,winner));
+    assert (edges as u128)+costs[best] == 6;
+    confirm(&seed,fraction::read(&values,winner),edges);
+    edges
+}
+
+struct Sweep {
+    checked: usize,
+    best: usize,
+    winner: fraction::Q,
+}
+
+fn visit(seed: &[u64], tally: &mut Sweep, x: fraction::Q) {
+    if x.n == 0 || fraction::contains(&seed,x) { return; }
+    let degree = extensions::degree(&seed,x);
+    tally.checked += 1;
+    if tally.checked == 1 || degree > tally.best {
+        tally.best = degree;
+        tally.winner = x;
+    }
+}
+
+// A construction-aware control. Preserve the shuffle within each group.
+fn regular_first(seed: &[u64], values: &[u64], regulars: &[u64]) -> usize {
+    let mut tally = Sweep { checked: 0, best: 0, winner: fraction::zero() };
+    for phase in 0usize..2 {
+        for i in 0usize..values.len()/2 {
+            if tally.checked == BUDGET { break; }
+            let x = fraction::read(&values,i);
+            if fraction::contains(&regulars,x) == (phase == 0) {
+                visit(&seed,&mut tally,x);
+            }
+        }
+    }
+    assert tally.checked == BUDGET || tally.checked == values.len()/2;
+    confirm(&seed,tally.winner,tally.best);
+    tally.best
+}
+
+// Check every signed reduced seventh of height <= HEIGHT, independently
+// of regularity and slope parametrizations.
+fn bounded(seed: &[u64]) -> Sweep {
+    let mut tally = Sweep { checked: 0, best: 0, winner: fraction::zero() };
+    for r in 1usize..(HEIGHT+1) {
+        for s in 1usize..(HEIGHT+1) {
+            if fraction::gcd(r as i128,s as i128) != 1 { continue; }
+            visit(&seed,&mut tally,fraction::Q { n: r as i128, d: s as i128 });
+            visit(&seed,&mut tally,fraction::Q { n: -(r as i128), d: s as i128 });
+        }
+    }
+    confirm(&seed,tally.winner,tally.best);
+    tally
+}
+
+fn sweep(seed: &[u64], values: &[u64]) -> Sweep {
+    let mut tally = Sweep { checked: 0, best: 0, winner: fraction::zero() };
+    for i in 0usize..values.len()/2 { visit(&seed,&mut tally,fraction::read(&values,i)); }
+    for i in 0usize..6 {
+        let a = fraction::read(&seed,i);
+        for j in (i+1)..6 {
+            let b = fraction::read(&seed,j);
+            if fraction::height(a)*fraction::height(b) > (1i128 << 45) { continue; }
+            for r in 1usize..(WIDE+1) {
+                for s in 1usize..(WIDE+1) {
+                    if r <= SMALL && s <= SMALL { continue; }
+                    if fraction::gcd(r as i128,s as i128) != 1 { continue; }
+                    visit(&seed,&mut tally,extensions::slope(a,b,r as i128,s as i128));
+                    visit(&seed,&mut tally,extensions::slope(a,b,-(r as i128),s as i128));
+                }
+            }
+        }
+    }
+    tally
+}
+
+fn print_number(n: usize) uses io { print_str(","); print_uint(n as u64); }
+
+pub struct Totals {
+    seeds: usize,
+    constructed: usize,
+    direct: usize,
+    learned_hits: usize,
+    random_hits: usize,
+    regular_hits: usize,
+    sweep_hits: usize,
+    solved: usize,
+    learn_over_random: usize,
+    random_over_learn: usize,
+    learn_over_regular: usize,
+    regular_over_learn: usize,
+}
+
+pub fn empty() -> Totals {
+    Totals { seeds: 0, constructed: 0, direct: 0,
+             learned_hits: 0, random_hits: 0, regular_hits: 0, sweep_hits: 0, solved: 0,
+             learn_over_random: 0, random_over_learn: 0, learn_over_regular: 0, regular_over_learn: 0 }
+}
+
+pub fn report(t: &Totals) uses io {
+    print_str("# sextuples,constructed,direct,learn20+,random20+,regular20+,sweep20+,solved");
+    print_str(",learn_over_random,random_over_learn,learn_over_regular,regular_over_learn");
+    println();
+    print_str("# ");
+    print_uint(t.seeds as u64);
+    print_number(t.constructed);
+    print_number(t.direct);
+    print_number(t.learned_hits);
+    print_number(t.random_hits);
+    print_number(t.regular_hits);
+    print_number(t.sweep_hits);
+    print_number(t.solved);
+    print_number(t.learn_over_random);
+    print_number(t.random_over_learn);
+    print_number(t.learn_over_regular);
+    print_number(t.regular_over_learn);
+    println();
+}
+
+pub fn run(seed: &[u64], parameter: fraction::Q, olive: bool, summary: &mut Totals) uses alloc, io {
+    assert seed.len() == 12 && fraction::replay(&seed) == 15;
+    let mut rng = [42u64];
+    let mut regulars: Vec<u64> = vec_new();
+    let values = candidates(&seed,&mut rng,&mut regulars);
+    assert values.len() != 0;
+    let learned = measured(&seed,&values,&regulars,true);
+    let random = measured(&seed,&values,&regulars,false);
+    let regular = regular_first(&seed,&values,&regulars);
+    let mut all = sweep(&seed,&values);
+    assert all.best >= learned && all.best >= random && all.best >= regular;
+    confirm(&seed,all.winner,all.best);
+    let direct = bounded(&seed);
+    if direct.best > all.best {
+        all.winner = direct.winner;
+        all.best = direct.best;
+    }
+    if olive { print_str("olive,"); } else { print_str("piezas,"); }
+    fraction::show(parameter);
+    print_number(values.len()/2);
+    print_number(learned+15);
+    print_number(random+15);
+    print_number(regular+15);
+    print_number(all.checked);
+    print_number(direct.checked);
+    print_number(direct.best+15);
+    print_number(all.best+15);
+    for j in 0usize..6 { print_str(","); fraction::show(fraction::read(&seed,j)); }
+    print_str(",");
+    fraction::show(all.winner);
+    print_str(",");
+    for j in 0usize..6 {
+        if !fraction::edge(fraction::read(&seed,j),all.winner) { print_uint((j+1) as u64); }
+    }
+    println();
+    summary.seeds += 1;
+    summary.constructed += all.checked;
+    summary.direct += direct.checked;
+    if learned >= 5 { summary.learned_hits += 1; }
+    if random >= 5 { summary.random_hits += 1; }
+    if regular >= 5 { summary.regular_hits += 1; }
+    if all.best >= 5 { summary.sweep_hits += 1; }
+    if all.best == 6 { summary.solved += 1; }
+    if learned > random { summary.learn_over_random += 1; }
+    if learned < random { summary.random_over_learn += 1; }
+    if learned > regular { summary.learn_over_regular += 1; }
+    if learned < regular { summary.regular_over_learn += 1; }
+}
+
+#[test]
+fn independent_gibbs_sextuple() uses alloc {
+    // First Gibbs almost-septuple from Dujella §5.2, withheld from runs.
+    let seed = [243u64,560,1147,5040,1100,63,7820,567,95,112,38269,6480];
+    assert fraction::replay(&seed) == 15;
+    assert extensions::degree(&seed,fraction::reduced(196,45)) == 5;
+    let mut rng = [42u64];
+    let mut regulars: Vec<u64> = vec_new();
+    let values = candidates(&seed,&mut rng,&mut regulars);
+    let all = sweep(&seed,&values);
+    assert all.best == 5 && all.winner.n == 196 && all.winner.d == 45;
+    confirm(&seed,all.winner,5);
+    assert measured(&seed,&values,&regulars,true) == 5;
+    assert all.best >= measured(&seed,&values,&regulars,false);
+}

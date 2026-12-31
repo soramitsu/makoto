@@ -1,16 +1,30 @@
 #!/bin/sh
-# Bind the five fail-closed hooks only when the generated ABI matches.
+# Bind checkpoint operations and optional child process calls by exact ABI.
 set -eu
-[ "$#" -eq 2 ] || { echo "usage: $0 INPUT.c OUTPUT.c" >&2; exit 2; }
+if [ "$#" -ne 2 ] && { [ "$#" -ne 3 ] || [ "$3" != --guide ]; }; then
+    echo "usage: $0 INPUT.c OUTPUT.c [--guide]" >&2
+    exit 2
+fi
 export LC_ALL=C
 set -C
-awk '
+awk -v mode="${3:-}" '
     BEGIN {
+        required = "status create link replace remove"
         sig["status"] = "(m_i64 v_dir, m_slice v_name, m_bytes v_data) {"
         sig["create"] = "(m_i64 v_dir, m_slice v_name, m_u64 v_mode) {"
         sig["link"] = sig["replace"] = "(m_i64 v_dir, m_slice v_stage, m_slice v_name) {"
         sig["remove"] = "(m_i64 v_dir, m_slice v_name) {"
+        if (mode == "--guide") {
+            required = required " childstart childwait childexit childreset"
+            sig["childstart"] = "(m_mut v_channel) {"
+            sig["childwait"] = "(m_i64 v_pid) {"
+            sig["childexit"] = "(m_i64 v_code) {"
+            sig["childreset"] = "(void) {"
+        }
     }
+    # Wide records can put the generated entry point on a pthread.
+    # Only fork from the ordinary single-threaded root.
+    /^int main\(int argc, char \*\*argv\)/ && /;int code = 0; *$/ { direct++ }
     /^m_i64 f_[0-9]+_[a-z]+\(/ {
         symbol = $2
         sub(/\(.*/, "", symbol)
@@ -24,14 +38,19 @@ awk '
     }
     { print }
     END {
-        count = split("status create link replace remove", names, " ")
+        if (mode == "--guide" && direct != 1) {
+            print "locked guides require the single-threaded Makoto entry point" > "/dev/stderr"
+            exit 1
+        }
+        count = split(required, names, " ")
         for (i = 1; i <= count; i++) {
             name = names[i]
             if (hooks[name] != 1) {
-                print "unexpected checkpoint ABI for " name > "/dev/stderr"
+                print "unexpected POSIX ABI for " name > "/dev/stderr"
                 exit 1
             }
-            print "#define CHECKPOINT_" toupper(name) " " binding[name]
+            prefix = name ~ /^child/ ? "GUIDE_" : "CHECKPOINT_"
+            print "#define " prefix toupper(name) " " binding[name]
         }
         print "#include <posix.h>"
     }

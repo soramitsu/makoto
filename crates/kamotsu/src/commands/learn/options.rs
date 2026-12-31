@@ -51,12 +51,6 @@ pub(super) enum OutputLength {
     Generalize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BandPrior {
-    Subunit([u8; 2]),
-    Clipped,
-}
-
 #[derive(Debug, PartialEq)]
 pub(super) enum Task {
     Approx {
@@ -71,7 +65,6 @@ pub(super) enum Task {
         objective: Objective,
         sampling: Sampling,
         probes: Option<usize>,
-        band_prior: Option<BandPrior>,
     },
     Lookup(PathBuf),
 }
@@ -86,7 +79,6 @@ pub(super) enum Sampling {
 #[derive(Debug)]
 pub(super) enum Source {
     Teacher(QName),
-    Examples(PathBuf),
 }
 
 #[derive(Debug)]
@@ -220,7 +212,6 @@ impl Minimize {
 impl Options {
     pub fn parse(args: &[String]) -> Result<Self, String> {
         let mut item = None;
-        let mut examples = None;
         let mut target = None;
         let mut keys = None;
         let mut limit = None;
@@ -230,8 +221,6 @@ impl Options {
         let mut hidden = None;
         let mut sampling = None;
         let mut probes = None;
-        let mut band_prior = None;
-        let mut shift = None;
         let mut out = None;
         let mut optimize = None;
         let mut native = None;
@@ -273,7 +262,6 @@ impl Options {
                 .ok_or_else(|| format!("expected a value after `{flag}`"))?;
             match flag {
                 "--item" if item.is_none() => item = Some(qualified(value)?),
-                "--examples" if examples.is_none() => examples = Some(PathBuf::from(value)),
                 "--as" if target.is_none() => target = Some(qualified(value)?),
                 "--out" if out.is_none() => out = Some(value.into()),
                 "--probe-values" if probe_values.is_none() => probe_values = Some(value.into()),
@@ -340,29 +328,13 @@ impl Options {
                 "--inputs" if sampling.is_none() => {
                     sampling = Some(Sampling::Provided(value.into()))
                 }
-                "--probe-prior" if band_prior.is_none() => {
-                    band_prior = Some(match value {
-                        "subunit" => BandPrior::Subunit([0, 0]),
-                        "clipped" => BandPrior::Clipped,
-                        _ => return Err("--probe-prior takes subunit or clipped".into()),
-                    });
-                }
-                "--probe-shift" if shift.is_none() => {
-                    let reason = "--probe-shift takes two comma-separated offsets in 0..=255";
-                    let (x, y) = value.split_once(',').ok_or(reason)?;
-                    shift = Some([
-                        x.parse::<u8>().map_err(|_| reason)?,
-                        y.parse::<u8>().map_err(|_| reason)?,
-                    ]);
-                }
                 "--probes" if probes.is_none() => {
-                    use makoto_learn::radial::MAX_CLIPPED_PROBES as MAX_PROBES;
                     probes = Some(
                         value
                             .parse::<usize>()
                             .ok()
-                            .filter(|n| (2..=MAX_PROBES).contains(n))
-                            .ok_or_else(|| format!("--probes takes 2..={MAX_PROBES}"))?,
+                            .filter(|n| (2..).contains(n))
+                            .ok_or("--probes takes 2..")?,
                     );
                 }
                 "--hops" if hops.is_none() => {
@@ -409,11 +381,11 @@ impl Options {
                         continue;
                     }
                     architecture = Some(
-                        [Auto, Constant, Affine, Tree, ErrorTree, Boosted, Relu, Deep, Scale, Geometry, Conic, Radial]
+                        [Auto, Constant, Affine, Tree, ErrorTree, Boosted, Relu, Deep, Scale]
                             .into_iter()
                             .find(|a| a.name() == value)
                             .ok_or(
-                                "--architecture takes auto, constant, affine, tree, error-tree, boosted, relu, deep, scale, geometry, conic, radial, bit-tree, gnn or fold",
+                                "--architecture takes auto, constant, affine, tree, error-tree, boosted, relu, deep, scale, bit-tree, gnn or fold",
                             )?,
                     );
                 }
@@ -478,7 +450,6 @@ impl Options {
         }
         if warm_start {
             if item.is_none()
-                || examples.is_some()
                 || keys.is_some()
                 || policy.is_some()
                 || structure != Structure::Auto
@@ -486,7 +457,6 @@ impl Options {
                 || hops.is_some()
                 || hidden.is_some()
                 || stop_predicate.is_some()
-                || band_prior.is_some()
                 || equivalence.is_some()
                 || optimize.is_some_and(|o| o != Objective::Latency)
             {
@@ -500,52 +470,16 @@ impl Options {
             limit.get_or_insert(u32::MAX);
             sampling.get_or_insert(Sampling::Generated(256));
         }
-        if let Some(offset) = shift {
-            let Some(BandPrior::Subunit(ref mut position)) = band_prior else {
-                return Err("--probe-shift requires --probe-prior subunit".into());
-            };
-            *position = offset;
-        }
-        if band_prior.is_some() && (probes.is_none() || architecture != Some(Architecture::Radial))
-        {
-            return Err("--probe-prior requires --architecture radial and --probes N".into());
-        }
-        let maximum = match band_prior {
-            None => makoto_learn::geometry::MAX_PROBES,
-            Some(BandPrior::Subunit(_)) => makoto_learn::radial::MAX_BAND_PROBES,
-            Some(BandPrior::Clipped) => makoto_learn::radial::MAX_CLIPPED_PROBES,
-        };
+        let maximum = makoto_learn::geometry::MAX_PROBES;
         if probes.is_some_and(|n| n > maximum) {
             return Err(format!("--probes takes 2..={maximum} for this sampler"));
         }
         let implicit_target = target.is_none();
-        let (source, target) = match (item, examples) {
-            (Some(name), None) => {
+        let (source, target) = match item {
+            Some(name) => {
                 let target = target
                     .unwrap_or_else(|| QName::new(&name.module, format!("{}_learned", name.name)));
                 (Source::Teacher(name), target)
-            }
-            (None, Some(path)) => {
-                if keys.is_some()
-                    || sampling.is_some()
-                    || probes.is_some()
-                    || equivalence.is_some()
-                    || policy.is_some()
-                    || structure != Structure::Auto
-                    || output_length.is_some()
-                    || stop_predicate.is_some()
-                    || hops.is_some()
-                    || hidden.is_some()
-                    || native == Some(true)
-                {
-                    return Err("--examples uses static numeric fitting without teacher queries, sampling, structured modes or equivalence checks".into());
-                }
-                native = Some(false);
-                limit.get_or_insert(0);
-                (
-                    Source::Examples(path),
-                    target.unwrap_or_else(|| QName::new("model", "predict")),
-                )
             }
             _ => {
                 return Err(
@@ -642,7 +576,6 @@ impl Options {
                 objective,
                 sampling: sampling.unwrap_or(Sampling::Exhaustive),
                 probes,
-                band_prior,
             }
         };
         Ok(Self {
@@ -921,15 +854,6 @@ mod tests {
             "--max-error 1 --samples 64 --inputs file",
             "--max-error 1 --probes 1",
             "--max-error 1 --probes 257",
-            "--max-error 1 --probe-prior subunit --probes 100",
-            "--max-error 1 --architecture radial --probes 8 --probe-prior clipped --probe-shift 1,2",
-            "--max-error 1 --architecture radial --probes 16385 --probe-prior clipped",
-            "--max-error 1 --architecture radial --probes 8 --probe-prior bad",
-            "--max-error 1 --architecture radial --probes 8 --probe-prior clipped --probe-prior subunit",
-            "--max-error 1 --architecture radial --probe-prior subunit",
-            "--max-error 1 --architecture radial --probes 8 --probe-shift 1,2",
-            "--max-error 1 --architecture radial --probes 4097 --probe-prior subunit",
-            "--max-error 1 --architecture radial --probes 8 --probe-prior subunit --probe-shift 256,1",
             "--max-error 1 --probes 8 --probes 8",
             "--max-error 1 --probes 8 --architecture gnn",
             "--max-error 1 --probes 8 --architecture fold",
@@ -949,31 +873,6 @@ mod tests {
         for bad in ["../m::x", "m::f::x", "m::", "m::7", "m::a.b", "x"] {
             assert!(parse(&format!("--item {bad} --as m::x --max-error 1")).is_err());
         }
-        let wide = parse(&format!(
-            "{prefix} --max-error 0 --architecture radial --probe-prior clipped --probes 16384"
-        ))
-        .unwrap();
-        assert!(matches!(
-            wide.task,
-            Task::Approx {
-                probes: Some(16384),
-                band_prior: Some(BandPrior::Clipped),
-                ..
-            }
-        ));
-        let request = parse(&format!(
-            "{prefix} --max-error 0 --probes 4096 --probe-shift 32,1 \
-             --architecture radial --probe-prior subunit"
-        ))
-        .unwrap();
-        assert!(matches!(
-            request.task,
-            Task::Approx {
-                probes: Some(4096),
-                band_prior: Some(BandPrior::Subunit([32, 1])),
-                ..
-            }
-        ));
         let p = parse(&format!(
             "{prefix} --max-error 0 --out result --optimize latency"
         ))
@@ -992,7 +891,6 @@ mod tests {
                 objective: Objective::Latency,
                 sampling: Sampling::Exhaustive,
                 probes: None,
-                band_prior: None,
             }
         );
         assert_eq!(p.out.unwrap(), PathBuf::from("result"));

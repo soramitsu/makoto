@@ -48,32 +48,7 @@ rows 17 quakes-max quakes-min > "$tmp/quakes.rows"
 rows 16 cross-max cross-min > "$tmp/cross.rows"
 rows 16 strides-max strides-min > "$tmp/strides.rows"
 
-# Input lines hold a method, a column, an ID, a gap in percent of range and
-# an exact rate. Average within each ID first, then give every ID one vote.
-cat > "$tmp/average.awk" <<'END'
-{
-    key=$1 " " $2 " " $3
-    if (!(key in rows)) {
-        group[key]=$1 " " $2
-        ids[$1 " " $2]++
-        if (!($1 in seen)) { seen[$1]=1; name[++methods]=$1 }
-    }
-    rows[key]++; gap[key]+=$4; exact[key]+=$5
-}
-END {
-    for (key in rows) { gaps[group[key]]+=gap[key]/rows[key]; hits[group[key]]+=exact[key]/rows[key] }
-    count=split(columns, column, " ")
-    for (i=1; i<=methods; i++) {
-        line=name[i]
-        for (c=1; c<=count; c++) {
-            key=name[i] " " column[c]
-            line=line sprintf(" %.4f/%.2f", gaps[key]/ids[key], hits[key]/ids[key])
-        }
-        print line
-    }
-}
-END
-average() { awk -v columns="$1" -f "$tmp/average.awk"; }
+average() { awk -v columns="$1" -f "$here/average.awk"; }
 
 # Every table below rounds to the figures in docs/learn-extrema-*.md.
 awk -F, '$2 != "array" { print $9, $1 $3, $4, $13, $14 }' "$tmp/transfer.rows" |

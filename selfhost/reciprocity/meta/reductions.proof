@@ -1,0 +1,282 @@
+; RdPaths, RdBody, RdNatural and RdSuccessor come from reductions.mkt.
+; F and C below describe successful spine lookups by arity and primitive
+; number. H contains the recursive head calls that have returned.
+(def RdZero V VEmpty)
+(def RdTwo V (VNext (VNext RdZero)))
+(def RdThree V (VNext RdTwo))
+(def RdFour V (VNext RdThree))
+(def RdFive V (VNext RdFour))
+(def RdEight V (VNext (VNext (VNext RdFive))))
+(def RdNine V (VNext RdEight))
+(def RdTen V (VNext RdNine))
+(def RdEleven V (VNext RdTen))
+(def RdSound (-> VNRel Prop) (fn H VNRel (Pi x V y V (-> (H x y) (VEq x y)))))
+
+; The constructor and eliminator have independently typed parameters.
+; No injectivity of parameterized types is assumed. Indeed, the trace of
+; an empty pair domain does not determine either of its parameters.
+(def RdMade (-> V VPDomain VPFields V V V Prop)
+  (fn U V D VPDomain R VPFields v V x V y V
+    (Pi G Prop (-> (Pi C V E V
+      (-> (mem C U) (mem E (D C)) (mem x C) (mem y (R C E x))
+          (VEq v (VApply4 (VPMake U D R) C E x y)) G)) G))))
+(thm RdUnpack
+  (-> VTheory (Pi U V D VPDomain R VPFields v V x V y V
+    (-> (RdMade U D R v x y) (VEq v (VPair x y)))))
+  (fn t VTheory U V D VPDomain R VPFields v V x V y V made (RdMade U D R v x y)
+    (made (VEq v (VPair x y)) (fn C V E V hc (mem C U) he (mem E (D C)) hx (mem x C)
+        hy (mem y (R C E x)) eq (VEq v (VApply4 (VPMake U D R) C E x y))
+      (VTrans v (VApply4 (VPMake U D R) C E x y) (VPair x y) eq
+        (VPMakeEq t U D R C E x y hc he hx hy))))))
+(thm RdTransfer
+  (-> VTheory (Pi U V D VPDomain R VPFields A V B V v V x V y V
+    (-> (mem A U) (mem B (D A)) (mem v (VPSpace U D R A B))
+        (VEq v (VPair x y)) (And (mem x A) (mem y (R A B x))))))
+  (fn t VTheory U V D VPDomain R VPFields A V B V v V x V y V
+      ha (mem A U) hb (mem B (D A)) hv (mem v (VPSpace U D R A B)) e (VEq v (VPair x y))
+    (let T (fn i V j V (And (mem i A) (mem j (R A B i))))
+      (VPOut t U D R A B v ha hb hv (T x y)
+        (fn i V j V hi (mem i A) hj (mem j (R A B i)) q (VEq v (VPair i j))
+          (let same (VTrans (VPair i j) v (VPair x y) (VSym v (VPair i j) q) e)
+            (VPairLast t i j x y same (T x)
+              (VPairFirst t i j x y same (fn a V (T a j))
+                (pair (mem i A) (mem j (R A B i)) hi hj)))))))))
+(def RdSelector (-> V VPDomain VPFields V V V Prop)
+  (fn U V D VPDomain R VPFields op V f V v V
+    (Pi G Prop (-> (Pi A V B V
+      (-> (mem A U) (mem B (D A)) (mem v (VPSpace U D R A B))
+          (VEq f (VApply2 op A B)) G)) G))))
+(def RdEliminator (-> V VPDomain VPFields V V V Prop)
+  (fn U V D VPDomain R VPFields f V v V step V
+    (Pi G Prop (-> (Pi A V B V Q V
+      (-> (mem A U) (mem B (D A)) (mem v (VPSpace U D R A B))
+          (mem Q (VPred (VPSpace U D R A B))) (mem step (VPStep U D R A B Q))
+          (VEq f (VApply4 VEmpty A B Q step)) G)) G))))
+(thm RdSelect
+  (-> VTheory (Pi U V D VPDomain R VPFields proj (-> V V) f V v V
+    (-> (RdSelector U D R (VFn2 U D (fn a V b V (VLam (VPSpace U D R a b) proj))) f v)
+        (VEq (VApp f v) (proj v)))))
+  (fn t VTheory U V D VPDomain R VPFields proj (-> V V) f V v V
+    (let op (VFn2 U D (fn a V b V (VLam (VPSpace U D R a b) proj)))
+      (fn sel (RdSelector U D R op f v)
+        (sel (VEq (VApp f v) (proj v))
+          (fn A V B V ha (mem A U) hb (mem B (D A)) hv (mem v (VPSpace U D R A B))
+              eq (VEq f (VApply2 op A B))
+            (VSym f (VApply2 op A B) eq (fn g V (VEq (VApp g v) (proj v)))
+              (VPSelEq t U D R A B v proj ha hb hv))))))))
+(thm RdFirst
+  (-> VTheory (Pi U V D VPDomain R VPFields f V v V x V y V
+    (-> (RdSelector U D R (VPFirst U D R) f v) (RdMade U D R v x y)
+        (VEq (VApp f v) x))))
+  (fn t VTheory U V D VPDomain R VPFields f V v V x V y V
+      sel (RdSelector U D R (VPFirst U D R) f v) made (RdMade U D R v x y)
+    (VTrans (VApp f v) (VCar v) x (RdSelect t U D R VCar f v sel)
+      (VTrans (VCar v) (VCar (VPair x y)) x
+        (VCong VCar v (VPair x y) (RdUnpack t U D R v x y made)) (VCarPair t x y)))))
+(thm RdLast
+  (-> VTheory (Pi U V D VPDomain R VPFields f V v V x V y V
+    (-> (RdSelector U D R (VPLast U D R) f v) (RdMade U D R v x y)
+        (VEq (VApp f v) y))))
+  (fn t VTheory U V D VPDomain R VPFields f V v V x V y V
+      sel (RdSelector U D R (VPLast U D R) f v) made (RdMade U D R v x y)
+    (VTrans (VApp f v) (VCdr v) y (RdSelect t U D R VCdr f v sel)
+      (VTrans (VCdr v) (VCdr (VPair x y)) y
+        (VCong VCdr v (VPair x y) (RdUnpack t U D R v x y made)) (VCdrPair t x y)))))
+(thm RdCase
+  (-> VTheory (Pi U V D VPDomain R VPFields f V v V step V x V y V
+    (-> (RdEliminator U D R f v step) (RdMade U D R v x y)
+        (VEq (VApp f v) (VApply2 step x y)))))
+  (fn t VTheory U V D VPDomain R VPFields f V v V step V x V y V
+      elim (RdEliminator U D R f v step) made (RdMade U D R v x y)
+    (let G (VEq (VApp f v) (VApply2 step x y))
+      (elim G (fn A V B V Q V ha (mem A U) hb (mem B (D A)) hv (mem v (VPSpace U D R A B))
+          hq (mem Q (VPred (VPSpace U D R A B))) hs (mem step (VPStep U D R A B Q))
+          eq (VEq f (VApply4 VEmpty A B Q step))
+        (let e (RdUnpack t U D R v x y made)
+          (RdTransfer t U D R A B v x y ha hb hv e G
+            (fn hx (mem x A) hy (mem y (R A B x))
+              (let w (VApply4 (VPMake U D R) A B x y)
+                (let g (VApply4 VEmpty A B Q step)
+                  (VTrans (VApp f v) (VApp g w) (VApply2 step x y)
+                    (VAppCong f g v w eq
+                      (VTrans v (VPair x y) w e
+                        (VSym w (VPair x y) (VPMakeEq t U D R A B x y ha hb hx hy))))
+                    (VPCaseIota t U D R A B Q step x y ha hb hq hs hx hy))))))))))))
+
+; Each successful lookup provides the typed interpretation of that
+; spine. These data are indexed independently for each family.
+(def RdGroup (-> V VPDomain VPFields VNRel VNRel V V V V V V V V V Prop)
+  (fn U V D VPDomain R VPFields F VNRel C VNRel f V v V x V y V step V
+      pack V fst V snd V cases V
+    (Pi G Prop (-> (->
+        (-> (C RdFour pack) (RdMade U D R v x y))
+        (-> (F RdTwo fst) (RdSelector U D R (VPFirst U D R) f v))
+        (-> (F RdTwo snd) (RdSelector U D R (VPLast U D R) f v))
+        (-> (F RdFour cases) (RdEliminator U D R f v step)) G) G))))
+(def RdSpines (-> V VNRel VNRel V V V V V Prop)
+  (fn U V F VNRel C VNRel f V v V x V y V step V
+    (And (RdGroup U VPred VSubR F C f v x y step RdTwo RdThree RdFour RdFive)
+         (RdGroup U (VProdD U) VProdR F C f v x y step RdEight RdNine RdTen RdEleven))))
+(def RdRows (-> VNRel VNRel VNRel V V V V V V V V V V Prop)
+  (fn F VNRel C VNRel H VNRel f V v V x V y V step V out V pack V fst V snd V cases V
+    (let G (VEq (VApp f v) out)
+      (Pi T Prop (-> (->
+        (-> (F RdTwo fst) (C RdFour pack) (H x out) G)
+        (-> (F RdTwo snd) (C RdFour pack) (H y out) G)
+        (-> (F RdFour cases) (C RdFour pack) (H (VApply2 step x y) out) G)
+        T) T)))))
+(thm RdGroupSound
+  (-> VTheory (Pi U V D VPDomain R VPFields F VNRel C VNRel H VNRel
+      f V v V x V y V step V out V pack V fst V snd V cases V
+    (-> (RdSound H) (RdGroup U D R F C f v x y step pack fst snd cases)
+        (RdRows F C H f v x y step out pack fst snd cases))))
+  (fn t VTheory U V D VPDomain R VPFields F VNRel C VNRel H VNRel
+      f V v V x V y V step V out V pack V fst V snd V cases V
+      rec (RdSound H) typed (RdGroup U D R F C f v x y step pack fst snd cases)
+    (let G (VEq (VApp f v) out)
+      (typed (RdRows F C H f v x y step out pack fst snd cases)
+        (fn mk (-> (C RdFour pack) (RdMade U D R v x y))
+            a (-> (F RdTwo fst) (RdSelector U D R (VPFirst U D R) f v))
+            b (-> (F RdTwo snd) (RdSelector U D R (VPLast U D R) f v))
+            c (-> (F RdFour cases) (RdEliminator U D R f v step))
+            T Prop k (->
+              (-> (F RdTwo fst) (C RdFour pack) (H x out) G)
+              (-> (F RdTwo snd) (C RdFour pack) (H y out) G)
+              (-> (F RdFour cases) (C RdFour pack) (H (VApply2 step x y) out) G)
+              T)
+          (k (fn op (F RdTwo fst) ctor (C RdFour pack) h (H x out)
+               (VTrans (VApp f v) x out (RdFirst t U D R f v x y (a op) (mk ctor)) (rec x out h)))
+             (fn op (F RdTwo snd) ctor (C RdFour pack) h (H y out)
+               (VTrans (VApp f v) y out (RdLast t U D R f v x y (b op) (mk ctor)) (rec y out h)))
+             (fn op (F RdFour cases) ctor (C RdFour pack) h (H (VApply2 step x y) out)
+               (VTrans (VApp f v) (VApply2 step x y) out
+                 (RdCase t U D R f v step x y (c op) (mk ctor)) (rec (VApply2 step x y) out h)))))))))
+(thm RdPairDispatch
+  (-> VTheory (Pi U V F VNRel C VNRel H VNRel f V v V x V y V step V out V
+    (-> (RdSound H) (RdSpines U F C f v x y step) (RdPaths F C H x y step out)
+        (VEq (VApp f v) out))))
+  (fn t VTheory U V F VNRel C VNRel H VNRel f V v V x V y V step V out V
+      rec (RdSound H) typed (RdSpines U F C f v x y step) run (RdPaths F C H x y step out)
+    (let G (VEq (VApp f v) out)
+      (typed G
+        (fn sub (RdGroup U VPred VSubR F C f v x y step RdTwo RdThree RdFour RdFive)
+            prod (RdGroup U (VProdD U) VProdR F C f v x y step RdEight RdNine RdTen RdEleven)
+          (RdGroupSound t U VPred VSubR F C H f v x y step out RdTwo RdThree RdFour RdFive rec sub G
+            (fn val (-> (F RdTwo RdThree) (C RdFour RdTwo) (H x out) G)
+                sat (-> (F RdTwo RdFour) (C RdFour RdTwo) (H y out) G)
+                ind (-> (F RdFour RdFive) (C RdFour RdTwo) (H (VApply2 step x y) out) G)
+              (RdGroupSound t U (VProdD U) VProdR F C H f v x y step out
+                RdEight RdNine RdTen RdEleven rec prod G (run G val sat ind)))))))))
+(thm RdPairHead
+  (-> VTheory (Pi U V F VNRel C VNRel H VNRel a V b V f V v V x V y V step V out V
+    (-> (RdSound H) (H a f) (H b v) (RdSpines U F C f v x y step) (RdPaths F C H x y step out)
+        (VEq (VApp a b) out))))
+  (fn t VTheory U V F VNRel C VNRel H VNRel a V b V f V v V x V y V step V out V
+      rec (RdSound H) l (H a f) r (H b v) typed (RdSpines U F C f v x y step)
+      run (RdPaths F C H x y step out)
+    (VTrans (VApp a b) (VApp f v) out (VAppCong a f b v (rec a f l) (rec b v r))
+      (RdPairDispatch t U F C H f v x y step out rec typed run))))
+
+; For natural recursion a literal predecessor denotes ordinal union.
+; Nonzero is essential. The argument of a syntactic successor is used
+; directly even when it is neutral.
+(thm RdPositive
+  (-> VTheory VInfinity (Pi v V (-> (mem v VNat) (Not (VEq v VEmpty))
+    (And (mem (VUnion v) VNat) (VEq v (VNext (VUnion v)))))))
+  (fn t VTheory inf VInfinity
+    (let Q (fn v V p V (And (mem p VNat) (VEq v (VNext p))))
+      (VNInduct t inf (fn v V (-> (Not (VEq v VEmpty)) (Q v (VUnion v))))
+        (fn nz (Not (VEq VEmpty VEmpty)) (nz (VRefl VEmpty) (Q VEmpty (VUnion VEmpty))))
+        (fn n V hn (mem n VNat) ih (-> (Not (VEq n VEmpty)) (Q n (VUnion n)))
+            nz (Not (VEq (VNext n) VEmpty))
+          (VSym (VUnion (VNext n)) n (VNPredecessor t inf n hn) (Q (VNext n))
+            (pair (mem n VNat) (VEq (VNext n) (VNext n)) hn (VRefl (VNext n)))))))))
+(def RdRec (-> V V V V V) (fn U V P V z V s V (VApply3 (VNRec U) P z s)))
+(thm RdRecDispatch
+  (-> VTheory VInfinity (Pi U V P V z V s V H VNRel v V out V
+    (-> (mem P (VArr VNat U)) (mem z (VApp P VEmpty)) (mem s (VNStep P))
+        (RdSound H) (RdNatural H (RdRec U P z s) P z s v out)
+        (VEq (VApp (RdRec U P z s) v) out))))
+  (fn t VTheory inf VInfinity U V P V z V s V H VNRel v V out V
+      hp (mem P (VArr VNat U)) hz (mem z (VApp P VEmpty)) hs (mem s (VNStep P))
+      rec (RdSound H) run (RdNatural H (RdRec U P z s) P z s v out)
+    (let f (RdRec U P z s) (let G (VEq (VApp f v) out)
+      (run G
+        (fn eq (VEq v VEmpty) h (H z out)
+          (VSym v VEmpty eq (fn i V (VEq (VApp f i) out))
+            (VTrans (VApp f VEmpty) z out (VNRecZero t inf U P z s hp hz hs) (rec z out h))))
+        (fn hv (mem v VNat) nz (Not (VEq v VEmpty)) h (H (RdBody f P z s v (VUnion v)) out)
+          (let p (VUnion v)
+            (RdPositive t inf v hv nz G (fn hn (mem p VNat) e (VEq v (VNext p))
+              (VSym v (VNext p) e (fn i V (VEq (VApp f i) out))
+                (VTrans (VApp f (VNext p)) (VApply2 s p (VApp f p)) out
+                  (VNRecNext t inf U P z s p hp hz hs hn)
+                  (rec (VApply2 s p (VApp f p)) out h)))))))
+        (fn p V hn (mem p VNat) eq (VEq v (VApp VSucc p)) h (H (RdBody f P z s v p) out)
+          (VSym v (VApp VSucc p) eq (fn i V (VEq (VApp f i) out))
+            (VTrans (VApp f (VApp VSucc p)) (VApply2 s p (VApp f p)) out
+              (VNRecSucc t inf U P z s p hp hz hs hn)
+              (rec (VApply2 s p (VApp f p)) out h)))))))))
+(thm RdRecHead
+  (-> VTheory VInfinity (Pi U V P V z V s V H VNRel a V b V v V out V
+    (-> (mem P (VArr VNat U)) (mem z (VApp P VEmpty)) (mem s (VNStep P))
+        (RdSound H) (H a (RdRec U P z s)) (H b v) (RdNatural H (RdRec U P z s) P z s v out)
+        (VEq (VApp a b) out))))
+  (fn t VTheory inf VInfinity U V P V z V s V H VNRel a V b V v V out V
+      hp (mem P (VArr VNat U)) hz (mem z (VApp P VEmpty)) hs (mem s (VNStep P))
+      rec (RdSound H) l (H a (RdRec U P z s)) r (H b v) run (RdNatural H (RdRec U P z s) P z s v out)
+    (let f (RdRec U P z s)
+      (VTrans (VApp a b) (VApp f v) out (VAppCong a f b v (rec a f l) (rec b v r))
+        (RdRecDispatch t inf U P z s H v out hp hz hs rec run)))))
+(thm RdSucc
+  (-> VTheory (Pi H VNRel a V b V n V out V
+    (-> (RdSound H) (H a VSucc) (H b n) (mem n VNat) (RdSuccessor n out) (VEq (VApp a b) out))))
+  (fn t VTheory H VNRel a V b V n V out V rec (RdSound H) l (H a VSucc) r (H b n)
+      hn (mem n VNat) run (RdSuccessor n out)
+    (let G (VEq (VApp VSucc n) out)
+      (VTrans (VApp a b) (VApp VSucc n) out (VAppCong a VSucc b n (rec a VSucc l) (rec b n r))
+        (run G (fn e (VEq (VNext n) out) (VTrans (VApp VSucc n) (VNext n) out (VNSuccBeta t n hn) e))
+          (fn e G e))))))
+
+; Compose the rules by induction over successful calls. Reflexivity
+; covers an unchanged head. A rebuilt application can retain a neutral
+; argument. For beta the argument is typed, and the reader of syntax
+; must still establish the denotation of the opened body. The relation
+; contains no assumption that a pending or cached call has succeeded.
+(def RdRefl (-> VNRel Prop) (fn H VNRel (Pi a V (H a a))))
+(def RdRebuild (-> VNRel Prop)
+  (fn H VNRel (Pi a V b V f V (-> (H a f) (H (VApp a b) (VApp f b))))))
+(def RdBeta (-> VNRel Prop)
+  (fn H VNRel (Pi a V x V A V body (-> V V) out V
+    (-> (H a (VLam A body)) (mem x A) (H (body x) out) (H (VApp a x) out)))))
+(def RdPairRule (-> VNRel Prop)
+  (fn H VNRel (Pi U V F VNRel C VNRel a V b V f V v V x V y V step V out V
+    (-> (H a f) (H b v) (RdSpines U F C f v x y step) (RdPaths F C H x y step out)
+        (H (VApp a b) out)))))
+(def RdRecRule (-> VNRel Prop)
+  (fn H VNRel (Pi U V P V z V s V a V b V v V out V
+    (-> (mem P (VArr VNat U)) (mem z (VApp P VEmpty)) (mem s (VNStep P))
+        (H a (RdRec U P z s)) (H b v) (RdNatural H (RdRec U P z s) P z s v out)
+        (H (VApp a b) out)))))
+(def RdSuccRule (-> VNRel Prop)
+  (fn H VNRel (Pi a V b V n V out V
+    (-> (H a VSucc) (H b n) (mem n VNat) (RdSuccessor n out) (H (VApp a b) out)))))
+(def RdTrace VNRel
+  (fn a V b V (Pi H VNRel
+    (-> (RdRefl H) (RdRebuild H) (RdBeta H) (RdPairRule H) (RdRecRule H) (RdSuccRule H) (H a b)))))
+(thm RdTraceSound
+  (-> VTheory VInfinity (Pi a V b V (-> (RdTrace a b) (VEq a b))))
+  (fn t VTheory inf VInfinity a V b V run (RdTrace a b)
+    (let id (fn x V y V e (VEq x y) e)
+      (run VEq VRefl
+        (fn x V y V f V e (VEq x f) (VAppCong x f y y e (VRefl y)))
+        (fn x V y V A V body (-> V V) out V fx (VEq x (VLam A body))
+            hy (mem y A) r (VEq (body y) out)
+          (VSym x (VLam A body) fx (fn i V (VEq (VApp i y) out))
+            (VTrans (VApp (VLam A body) y) (body y) out (VBeta t A body y hy) r)))
+        (fn U V F VNRel C VNRel x V y V f V v V p V q V step V out V
+          (RdPairHead t U F C VEq x y f v p q step out id))
+        (fn U V P V z V s V x V y V v V out V
+            hp (mem P (VArr VNat U)) hz (mem z (VApp P VEmpty)) hs (mem s (VNStep P))
+          (RdRecHead t inf U P z s VEq x y v out hp hz hs id))
+        (fn x V y V n V out V (RdSucc t VEq x y n out id))))))

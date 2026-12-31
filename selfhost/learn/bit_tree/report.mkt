@@ -1,0 +1,73 @@
+// Preserve bit significance, child order and the target's projection
+// names. Input labels are for display only and never enter training.
+use forest::Forest;
+use data::Layout;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+
+fn branch(out: &mut Writer, f: &Forest, node: usize) uses alloc
+    decreases node
+{
+    if node == 0 { put(&mut out,b"false"); return; }
+    if node == 1 { put(&mut out,b"true"); return; }
+    let test = f.tests[node];
+    put(&mut out,b"{\"bit\":");
+    number(&mut out,(test%64) as u64);
+    put(&mut out,b",\"column\":");
+    number(&mut out,(test/64) as u64);
+    put(&mut out,b",\"high\":");
+    branch(&mut out,&f,f.high[node]);
+    put(&mut out,b",\"low\":");
+    branch(&mut out,&f,f.low[node]);
+    put(&mut out,b"}");
+}
+
+pub fn parameters(f: &Forest, samples: usize, l: &Layout) -> Option<Vec<u8>> uses alloc {
+    if !forest::valid(&f) || f.roots.len() != l.output || !data::valid(&l,samples)
+        || forest::shape(&l.widths,l.output,samples) != 0 { return None; }
+    let bits = forest::active(&f);
+    let n = l.widths.len();
+    if l.names[0] != 0 || l.names[n] != l.display.len() { return None; }
+    let mut total = 0usize;
+    for j in 0usize..n {
+        total += l.widths[j];
+        if l.names[j] >= l.names[j+1] { return None; }
+    }
+    let mut out = std::byte_writer::writer();
+    put(&mut out,b"{\"active_columns\":[");
+    for i in 0usize..bits.len() {
+        let col = bits[i]/64;
+        if col >= n || bits[i]%64 >= l.widths[col] { return None; }
+        if i > 0 && bits[i-1]/64 == col { continue; }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,col as u64);
+    }
+    put(&mut out,b"],\"active_features\":[");
+    for i in 0usize..bits.len() {
+        let col = bits[i]/64;
+        if i > 0 && bits[i-1]/64 == col { continue; }
+        if i > 0 { put(&mut out,b","); }
+        let name = std::json_string::encode(&l.display[l.names[col]..l.names[col+1]])?;
+        put(&mut out,&name);
+    }
+    put(&mut out,b"],\"architecture\":\"bit-tree\",\"family\":\"bit-tree\",\"input_bits\":");
+    number(&mut out,total as u64);
+    put(&mut out,b",\"max_error\":0,\"observations\":");
+    number(&mut out,samples as u64);
+    put(&mut out,b",\"output_bits\":");
+    number(&mut out,l.output as u64);
+    put(&mut out,b",\"scalar_coordinates\":");
+    number(&mut out,n as u64);
+    put(&mut out,b",\"training_rows\":");
+    number(&mut out,samples as u64);
+    put(&mut out,b",\"trees\":[");
+    for i in 0usize..f.roots.len() {
+        if i > 0 { put(&mut out,b","); }
+        branch(&mut out,&f,f.roots[i]);
+    }
+    put(&mut out,b"],\"used_bits\":");
+    number(&mut out,bits.len() as u64);
+    put(&mut out,b"}");
+    std::byte_writer::finish(out)
+}

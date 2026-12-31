@@ -1,0 +1,199 @@
+// Incremental centered QR for up to nine byte inputs and eight hidden
+// columns. The leading words hold n, rank and input width, followed by
+// seventeen records of [original slot, coefficient, 17 entries of R].
+// The residual and pairs of (Q column, raw integers) use only n rows.
+const START: usize = 326;
+const SMALL: u64 = 0x3d719799812dea11; // 1e-12
+
+pub fn words(n: usize) -> usize { START + 35*n }
+pub fn count(state: &[u64]) -> usize { state[1] as usize }
+pub fn residual(state: &[u64]) -> usize { START }
+pub fn q(state: &[u64], col: usize) -> usize { START+(2*col+1)*(state[0] as usize) }
+pub fn raw(state: &[u64], col: usize) -> usize { START+(2*col+2)*(state[0] as usize) }
+pub fn slot(state: &[u64], col: usize) -> usize { state[3+19*col] as usize }
+
+fn valid(state: &[u64]) -> bool {
+    state.len() >= START && state[0] > 0 && state[0] <= 4096 && state[2] > 0 && state[2] <= 9
+        && state[1] <= state[2]+8 && state.len() >= words(state[0] as usize)
+}
+
+fn dot(state: &[u64], a: usize, b: usize, n: usize) -> u64 {
+    let mut total = 0u64;
+    for i in 0usize..n { total = real::add(total,real::mul(state[a+i],state[b+i])); }
+    total
+}
+
+fn subtract(state: &mut [u64], a: usize, b: usize, n: usize, factor: u64) {
+    for i in 0usize..n {
+        state[a+i] = real::sub(state[a+i],real::mul(factor,state[b+i]));
+    }
+}
+
+// Constant or dependent columns leave the rank and residual unchanged.
+// Reuse the free column's storage on the next proposal.
+fn append(state: &mut [u64], index: usize) -> bool {
+    let n = state[0] as usize;
+    let rank = count(&state);
+    let start = q(&state,rank);
+    let values = start+n;
+    let mut total = 0u64;
+    for i in 0usize..n {
+        let value = std::binary64::from_u64(state[values+i]);
+        state[start+i] = value;
+        total = real::add(total,value);
+    }
+    let mean = real::div(total,real::f(n));
+    for i in 0usize..n { state[start+i] = real::sub(state[start+i],mean); }
+    let scale = dot(&state,start,start,n);
+    if real::abs(scale) == 0 { return false; }
+    let r = 5+19*rank;
+    for j in 0usize..rank { state[r+j] = 0; }
+    // Reorthogonalize in the original column order.
+    for pass in 0usize..2 {
+        for j in 0usize..rank {
+            let col = q(&state,j);
+            let value = dot(&state,start,col,n);
+            state[r+j] = real::add(state[r+j],value);
+            subtract(&mut state,start,col,n,value);
+        }
+    }
+    let norm = real::sqrt(dot(&state,start,start,n));
+    if real::le(norm,real::mul(real::sqrt(scale),SMALL)) { return false; }
+    state[r+rank] = norm;
+    for i in 0usize..n { state[start+i] = real::div(state[start+i],norm); }
+    let weight = dot(&state,start,START,n);
+    subtract(&mut state,START,start,n,weight);
+    state[r-2] = index as u64;
+    state[r-1] = weight;
+    state[1] += 1;
+    true
+}
+
+pub fn init(x: &[u8], y: &[u8], width: usize, state: &mut [u64]) -> bool {
+    start(&x,&y,width,0,&mut state)
+}
+
+// Signed targets are encoded as y + 128. Subtract the offset before
+// dividing the sum by n to preserve rounding in the centered residual.
+pub fn start(x: &[u8], y: &[u8], width: usize, offset: u8, state: &mut [u64]) -> bool {
+    let n = y.len();
+    if width == 0 || width > 9 || n == 0 || n > 4096 || x.len() != n*width
+        || (offset != 0 && offset != 128) || state.len() < words(n) { return false; }
+    state[0] = n as u64;
+    state[1] = 0;
+    state[2] = width as u64;
+    let mut total = 0usize;
+    for i in 0usize..n { total += y[i] as usize; }
+    let origin = offset as u128;
+    let mean = real::div(real::delta(total as u128,origin*(n as u128)),real::f(n));
+    for i in 0usize..n {
+        state[START+i] = real::sub(real::delta(y[i] as u128,origin),mean);
+    }
+    for j in 0usize..width {
+        let at = raw(&state,count(&state));
+        for i in 0usize..n { state[at+i] = x[i*width+j] as u64; }
+        let independent = append(&mut state,j);
+    }
+    true
+}
+
+pub fn add(state: &mut [u64], values: &[u64], index: usize) -> bool {
+    if !valid(&state) || values.len() != state[0] as usize || index >= (state[2] as usize)+8
+        || count(&state) >= 17 { return false; }
+    for j in 0usize..count(&state) { if slot(&state,j) == index { return false; } }
+    let at = raw(&state,count(&state));
+    for i in 0usize..values.len() {
+        if values[i] > i64::MAX as u64 { return false; }
+        state[at+i] = values[i];
+    }
+    append(&mut state,index)
+}
+
+// Solve Rw = rhs, reusing the same triangular matrix for the ordinary
+// readout and for the correction to signed integer division.
+pub fn backsolve(state: &[u64], rhs: &mut [u64]) -> bool {
+    if !valid(&state) || rhs.len() < count(&state) { return false; }
+    let mut j = count(&state);
+    while j > 0 {
+        j -= 1;
+        let r = 5+19*j;
+        if real::abs(state[r+j]) == 0 { return false; }
+        let weight = real::div(rhs[j],state[r+j]);
+        rhs[j] = weight;
+        for i in 0usize..j {
+            rhs[i] = real::sub(rhs[i],real::mul(weight,state[r+i]));
+        }
+    }
+    true
+}
+
+pub fn solve(state: &[u64], coefficients: &mut [u64]) -> bool {
+    if !valid(&state) || coefficients.len() < count(&state) { return false; }
+    for j in 0usize..count(&state) { coefficients[j] = state[4+19*j]; }
+    backsolve(&state,&mut coefficients)
+}
+
+#[test]
+fn centered_incremental_solution() {
+    // Two identical axes and one constant give a single column. The
+    // added rectified feature explains the change in slope at x=1.
+    let x = [0u8,0,7, 1,1,7, 2,2,7, 3,3,7];
+    let y = [3u8,5,10,15];
+    let mut state = [0u64;466];
+    assert words(4) == state.len() && init(&x,&y,3,&mut state);
+    assert count(&state) == 1 && slot(&state,0) == 0;
+    let repeated = [0u64,1,2,3];
+    let hidden = [0u64,0,1,2];
+    let before = residual(&state);
+    let initial = dot(&state,before,before,4);
+    assert !add(&mut state,&repeated,3) && count(&state) == 1;
+    assert dot(&state,before,before,4) == initial;
+    assert add(&mut state,&hidden,3) && count(&state) == 2;
+    assert slot(&state,1) == 3;
+    let a = q(&state,0);
+    let b = q(&state,1);
+    for j in 0usize..4 {
+        assert state[raw(&state,0)+j] == repeated[j];
+        assert state[raw(&state,1)+j] == hidden[j];
+    }
+    assert real::abs(dot(&state,a,b,4)) < SMALL;
+    assert real::abs(real::sub(dot(&state,a,a,4),real::f(1))) < SMALL;
+    assert real::abs(real::sub(dot(&state,b,b,4),real::f(1))) < SMALL;
+    assert real::abs(dot(&state,before,before,4)) < real::mul(SMALL,SMALL);
+    let mut weights = [0u64;2];
+    assert solve(&state,&mut weights);
+    assert real::abs(real::sub(weights[0],real::f(2))) < SMALL;
+    assert real::abs(real::sub(weights[1],real::f(3))) < SMALL;
+}
+
+#[test]
+fn signed_target_centering() {
+    let x = [4u8;3];
+    let y = [129u8,128,126];
+    let mut state = [0u64;431];
+    assert !start(&x,&y,1,127,&mut state);
+    assert start(&x,&y,1,128,&mut state) && count(&state) == 0;
+    // Subtract the mean of [1,0,-2] before any columns are fitted.
+    let mean = real::neg(real::frac(1,3));
+    assert state[START] == real::sub(real::f(1),mean);
+    assert state[START+1] == real::frac(1,3);
+    assert state[START+2] == real::sub(real::neg(real::f(2)),mean);
+}
+
+#[test]
+fn rejects_invalid_shapes_and_preserves_slots() {
+    let x = [1u8,2];
+    let mut state = [0u64;396];
+    assert !init(&x,&x,0,&mut state);
+    assert !init(&x,&x,2,&mut state);
+    assert !init(&x,&x,1,&mut state[0..395]);
+    assert !init(&x[0..0],&x[0..0],1,&mut state);
+    assert init(&x,&x,1,&mut state);
+    let column = [10u64,20];
+    assert !add(&mut state,&column,0);
+    assert !add(&mut state,&column,9);
+    assert !add(&mut state,&column[0..1],1);
+    let negative = [u64::MAX,0];
+    assert !add(&mut state,&negative,1);
+    assert count(&state) == 1 && slot(&state,0) == 0;
+}

@@ -1,0 +1,221 @@
+// The outside world of an interpreted run (kotowari/05-toolchain.md section
+// 11.3): the argument vector, the environment, and the sequences that
+// answer clock and random calls. `fs` and `net` are refused.
+//
+//   {"env": {"NAME": "value"}, "args": ["prog", "a"], "steady_ms": [0, 5],
+//    "unix_ms": [1700000000000], "random_hex": "00ff"}
+//
+// Every key is optional. A call that finds its sequence exhausted makes the
+// run inconclusive.
+use std::json::Member;
+
+pub struct World {
+    // All bytes of names, values and arguments.
+    pub bytes: Vec<u8>,
+    // Start and end of each argument in `bytes`.
+    pub args: Vec<u64>,
+    // Start of the name, end of the name, end of the value, by name.
+    pub env: Vec<u64>,
+    pub steady: Vec<u64>,
+    pub unix: Vec<u64>,
+    pub random: Vec<u8>,
+    pub steady_next: usize,
+    pub unix_next: usize,
+    pub random_next: usize,
+}
+
+pub fn world() -> World {
+    World { bytes: vec_new(), args: vec_new(), env: vec_new(), steady: vec_new(), unix: vec_new(), random: vec_new(),
+        steady_next: 0, unix_next: 0, random_next: 0 }
+}
+
+pub fn rewind(w: &mut World) {
+    w.steady_next = 0;
+    w.unix_next = 0;
+    w.random_next = 0;
+}
+
+fn put(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    let ok = vec_try_reserve(&mut out,text.len());
+    assert ok;
+    vec_extend_from_slice(&mut out,&text);
+}
+
+fn add(out: &mut Vec<u64>, x: u64) uses alloc {
+    let ok = vec_try_reserve(&mut out,1);
+    assert ok;
+    vec_push(&mut out,x);
+}
+
+pub fn add_argument(w: &mut World, text: &[u8]) uses alloc {
+    let start = w.bytes.len() as u64;
+    put(&mut w.bytes,&text);
+    let end = w.bytes.len() as u64;
+    add(&mut w.args,start);
+    add(&mut w.args,end);
+}
+
+// Insert an environment variable in the order of the names.
+pub fn add_variable(w: &mut World, name: &[u8], text: &[u8]) uses alloc {
+    let n = w.env.len()/3;
+    let mut at = 0usize;
+    while at < n && std::byte_index::compare(&w.bytes[(w.env[3*at] as usize)..(w.env[3*at+1] as usize)],&name) < 0 { at += 1; }
+    let start = w.bytes.len() as u64;
+    put(&mut w.bytes,&name);
+    let middle = w.bytes.len() as u64;
+    put(&mut w.bytes,&text);
+    let end = w.bytes.len() as u64;
+    let same = at < n && std::byte_index::compare(&w.bytes[(w.env[3*at] as usize)..(w.env[3*at+1] as usize)],&name) == 0;
+    if !same {
+        for i in 0usize..3 { add(&mut w.env,0); }
+        let mut k = 3*n;
+        while k > 3*at { k -= 1; let x = w.env[k]; w.env[k+3] = x; }
+    }
+    w.env[3*at] = start;
+    w.env[3*at+1] = middle;
+    w.env[3*at+2] = end;
+}
+
+// The row of a variable, or the number of rows.
+pub fn variable(w: &World, name: &[u8]) -> usize {
+    let n = w.env.len()/3;
+    let mut low = 0usize;
+    let mut high = n;
+    while low < high {
+        let mid = low+(high-low)/2;
+        let c = std::byte_index::compare(&w.bytes[(w.env[3*mid] as usize)..(w.env[3*mid+1] as usize)],&name);
+        if c == 0 { return mid; }
+        if c < 0 { low = mid+1; } else { high = mid; }
+    }
+    n
+}
+
+fn digit(c: u8) -> u8 {
+    if c >= 48 && c <= 57 { return c-48; }
+    if c >= 97 && c <= 102 { return c-87; }
+    if c >= 65 && c <= 70 { return c-55; }
+    16
+}
+
+fn indexed(message: &mut Vec<u8>, key: &[u8], k: usize, what: &[u8]) uses alloc {
+    put(&mut message,b"`");
+    put(&mut message,&key);
+    put(&mut message,b"[");
+    int_heap::put_word(&mut message,k as u64);
+    put(&mut message,b"]` is not ");
+    put(&mut message,&what);
+}
+
+fn numbers(doc: &[u8], at: usize, key: &[u8], signed: bool, out: &mut Vec<u64>, message: &mut Vec<u8>) -> bool uses alloc {
+    let rows = match std::json_value::array_offsets(&doc,at) {
+        Some(r) => r,
+        None => { put(&mut message,b"`"); put(&mut message,&key); put(&mut message,b"` is not an array"); return false; },
+    };
+    for i in 0usize..rows.len() {
+        let mut good = false;
+        match std::json_value::signed(&doc,rows[i]) {
+            Some(n) => { if signed || n >= 0 { good = true; add(&mut out,n as% u64); } },
+            None => {},
+        }
+        if !good {
+            if signed { indexed(&mut message,&key,i,b"an i64"); } else { indexed(&mut message,&key,i,b"a non-negative i64"); }
+            return false;
+        }
+    }
+    true
+}
+
+fn read_env(w: &mut World, doc: &[u8], at: usize, message: &mut Vec<u8>) -> bool uses alloc {
+    let rows = match std::json_value::member_offsets(&doc,at) {
+        Some(r) => r,
+        None => { put(&mut message,b"`env` is not an object"); return false; },
+    };
+    for i in 0usize..rows.len() {
+        let m = rows[i];
+        let name = match std::json_value::string(&doc,m.key) { Some(s) => s, None => { return false; }, };
+        match std::json_value::string(&doc,m.value) {
+            Some(s) => { add_variable(&mut w,&name,&s); },
+            None => {
+                put(&mut message,b"`env.");
+                put(&mut message,&name);
+                put(&mut message,b"` is not a string");
+                return false;
+            },
+        }
+    }
+    true
+}
+
+fn read_args(w: &mut World, doc: &[u8], at: usize, message: &mut Vec<u8>) -> bool uses alloc {
+    let rows = match std::json_value::array_offsets(&doc,at) {
+        Some(r) => r,
+        None => { put(&mut message,b"`args` is not an array"); return false; },
+    };
+    for i in 0usize..rows.len() {
+        match std::json_value::string(&doc,rows[i]) {
+            Some(s) => { add_argument(&mut w,&s); },
+            None => { indexed(&mut message,b"args",i,b"a string"); return false; },
+        }
+    }
+    true
+}
+
+fn read_random(w: &mut World, doc: &[u8], at: usize, message: &mut Vec<u8>) -> bool uses alloc {
+    let text = match std::json_value::string(&doc,at) {
+        Some(s) => s,
+        None => { put(&mut message,b"`random_hex` is not a string"); return false; },
+    };
+    let mut good = text.len()%2 == 0;
+    let mut i = 0usize;
+    while good && i < text.len() {
+        let a = digit(text[i]);
+        let b = digit(text[i+1]);
+        if a == 16 || b == 16 { good = false; } else { put(&mut w.random,&[a*16+b]); }
+        i += 2;
+    }
+    if !good { put(&mut message,b"`random_hex` is not an even-length hex string"); }
+    good
+}
+
+// Parse a world file. The message names the first bad key in the order of
+// the names.
+pub fn parse(text: &[u8], message: &mut Vec<u8>) -> Option<World> uses alloc {
+    let doc = match std::json_object::checked(&text) {
+        Some(d) => d,
+        None => { put(&mut message,b"the world file is not JSON"); return None; },
+    };
+    let rows = match std::json_value::member_offsets(&doc,0) {
+        Some(r) => r,
+        None => { put(&mut message,b"the world file is not a JSON object"); return None; },
+    };
+    let mut w = world();
+    let mut done: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() { put(&mut done,b"0"); }
+    for round in 0usize..rows.len() {
+        // The least name not read yet.
+        let mut best = rows.len();
+        let mut name: Vec<u8> = vec_new();
+        for i in 0usize..rows.len() {
+            if done[i] != 48 { continue; }
+            let m = rows[i];
+            let other = match std::json_value::string(&doc,m.key) { Some(s) => s, None => { return None; }, };
+            if best == rows.len() || std::byte_index::compare(&other,&name) < 0 { best = i; name = other; }
+        }
+        done[best] = 49;
+        let m = rows[best];
+        let at = m.value;
+        let mut good = false;
+        if std::byte_index::compare(&name,b"env") == 0 { good = read_env(&mut w,&doc,at,&mut message); }
+        else if std::byte_index::compare(&name,b"args") == 0 { good = read_args(&mut w,&doc,at,&mut message); }
+        else if std::byte_index::compare(&name,b"steady_ms") == 0 { good = numbers(&doc,at,b"steady_ms",false,&mut w.steady,&mut message); }
+        else if std::byte_index::compare(&name,b"unix_ms") == 0 { good = numbers(&doc,at,b"unix_ms",true,&mut w.unix,&mut message); }
+        else if std::byte_index::compare(&name,b"random_hex") == 0 { good = read_random(&mut w,&doc,at,&mut message); }
+        else {
+            put(&mut message,b"unknown world key `");
+            put(&mut message,&name);
+            put(&mut message,b"`");
+        }
+        if !good { return None; }
+    }
+    Some(w)
+}

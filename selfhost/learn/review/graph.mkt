@@ -1,0 +1,141 @@
+// Read the resolver's NUL-delimited source log. These offsets refer to
+// the actual locked bytes, before linking, import rewriting or synthetic
+// main. A parent always precedes its dependencies in this log.
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::find;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use manifest::manifest_end;
+
+#[derive(Copy)]
+pub struct Span { pub start: usize, pub stop: usize }
+
+#[derive(Copy)]
+pub struct Unit {
+    pub body: usize, pub body_end: usize,
+    pub api: usize, pub api_end: usize,
+    pub lemmas: usize, pub lemmas_end: usize,
+}
+
+#[derive(Copy)]
+pub struct Package {
+    pub start: usize, pub stop: usize,
+    pub units: usize, pub units_end: usize,
+    pub imports: usize, pub imports_end: usize,
+}
+
+#[derive(Copy)]
+pub struct Edge {
+    pub index: usize,
+    pub path: usize, pub path_end: usize,
+}
+
+pub struct Graph {
+    pub names: Pool,
+    pub modules: Pool,
+    pub packages: Vec<Package>,
+    pub units: Vec<Unit>,
+    pub edges: Vec<Edge>,
+}
+
+fn record(log: &[u8], start: usize) -> Option<Span> {
+    if start >= log.len() { return None; }
+    let stop = find(&log,b"\0",start);
+    if stop >= log.len() { return None; }
+    Some(Span { start: start, stop: stop })
+}
+
+fn add_units(log: &[u8], text: Span, units: &mut Vec<Unit>, names: &mut Pool, lower: &mut Pool) -> Option<usize> uses alloc {
+    let mut at = text.stop+1;
+    let begin = units.len();
+    for i in 0usize..128 {
+        let start = manifest::manifest_module(&log[text.start..text.stop],i);
+        if start == text.stop-text.start { break; }
+        let end = manifest_end(&log[text.start..text.stop],start);
+        let name = record(&log,at)?;
+        if end <= start || !equal(&log[name.start..name.stop],&log[text.start+start..text.start+end]) { return None; }
+        let normalized = std::bytes::ascii_lowercase(&log[name.start..name.stop])?;
+        if equal(&normalized,b"main") || intern(&mut lower,&normalized)? != units.len() { return None; }
+        if intern(&mut names,&log[name.start..name.stop])? != units.len() { return None; }
+        let body = record(&log,name.stop+1)?;
+        let api = record(&log,body.stop+1)?;
+        at = api.stop+1;
+        let mut lemmas = Span { start: at, stop: at };
+        if starts_with(&log[at..log.len()],b"#proof\0") {
+            let part = record(&log,at+7)?; lemmas = part;
+            at = lemmas.stop+1;
+        }
+        if !vec_try_reserve(&mut units,1) { return None; }
+        vec_push(&mut units,Unit {
+            body: body.start, body_end: body.stop, api: api.start, api_end: api.stop,
+            lemmas: lemmas.start, lemmas_end: lemmas.stop,
+        });
+    }
+    if begin == units.len() { return None; }
+    Some(at)
+}
+
+fn resolve_edges(log: &[u8], names: &Pool, packages: &mut Vec<Package>, edges: &mut Vec<Edge>) -> Option<()> uses alloc {
+    for i in 0usize..packages.len() {
+        let pkg = packages[i];
+        let s = pkg;
+        let n = manifest::manifest_dep_count(&log[s.start..s.stop]);
+        if n > 128 || !vec_try_reserve(&mut edges,n) { return None; }
+        let first = edges.len();
+        for j in 0usize..n {
+            let key = manifest::manifest_dep(&log[s.start..s.stop],j);
+            let end = manifest_end(&log[s.start..s.stop],key);
+            let pos = manifest::manifest_path(&log[s.start..s.stop],j);
+            let last = manifest_end(&log[s.start..s.stop],pos);
+            if key >= end || pos >= last { return None; }
+            let dep = locate(&names,&log[s.start+key..s.start+end])?;
+            if dep <= i { return None; }
+            let path = Span { start: s.start+pos, stop: s.start+last };
+            vec_push(&mut edges,Edge { index: dep, path: path.start, path_end: path.stop });
+        }
+        packages[i] = Package { start: s.start, stop: s.stop, units: pkg.units,
+            units_end: pkg.units_end, imports: first, imports_end: edges.len() };
+    }
+    Some(())
+}
+
+pub fn parse(log: &[u8]) -> Option<Graph> uses alloc {
+    let header = record(&log,0)?;
+    if !equal(&log[0..header.stop],b"makoto.seed.sources.v1") { return None; }
+    let mut names = pool();
+    let mut modules = pool();
+    let mut packages: Vec<Package> = vec_new();
+    let mut units: Vec<Unit> = vec_new();
+    let mut edges: Vec<Edge> = vec_new();
+    let mut lower = pool();
+    let mut at = header.stop+1;
+    while at < log.len() {
+        // A carried standard-library frame is not a user manifest.
+        // Its separate package policy is not present in the seed log.
+        let m = record(&log,at)?;
+        let start = manifest::manifest_name(&log[m.start..m.stop]);
+        let end = manifest_end(&log[m.start..m.stop],start);
+        if start >= end || packages.len() >= 1024 { return None; }
+        if intern(&mut names,&log[m.start+start..m.start+end])? != packages.len() { return None; }
+        let first = units.len();
+        let next = add_units(&log,m,&mut units,&mut modules,&mut lower)?;
+        at = next;
+        if !vec_try_reserve(&mut packages,1) { return None; }
+        vec_push(&mut packages,Package { start: m.start, stop: m.stop,
+            units: first, units_end: units.len(), imports: 0, imports_end: 0 });
+    }
+    if packages.len() == 0 { return None; }
+    let root = packages[0];
+    if manifest::manifest_02(&log[root.start..root.stop]) {
+        match locate(&names,b"std") {
+            Some(_) => { return None; },
+            None => {},
+        }
+    }
+    resolve_edges(&log,&names,&mut packages,&mut edges)?;
+    let assembled = Graph { names: names, modules: modules, packages: packages, units: units, edges: edges };
+    Some(assembled)
+}

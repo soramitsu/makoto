@@ -1,0 +1,217 @@
+// Learn preferred regions for a known number of calls. The gain is the
+// expected improvement in the best count over uniform draws, on the omitted
+// recording where it is smallest. Uniform sampling has gain zero.
+use chance::ONE;
+
+const UNIFORM: usize = 9;
+
+pub struct Plan { feature: usize, mask: Vec<u64>, pub eighths: usize, pub gain: u64 }
+
+pub fn uniform(p: &Plan) -> bool { p.feature == UNIFORM }
+
+pub fn show(p: &Plan) uses io {
+    if uniform(&p) { print_str("counts uniform"); }
+    else {
+        print_str("counts ");
+        region::show(p.feature);
+        print_str(", preferred ");
+        print_uint(p.eighths as u64);
+        print_str("/8");
+    }
+}
+
+fn zeros(n: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, n);
+    for i in 0usize..n { vec_push(&mut out, 0u64); }
+    out
+}
+
+fn both(a: u128, b: u128) -> u128 { if a == ONE { b } else { a * b / ONE } }
+
+// The expected best score is the sum over positive thresholds of the chance
+// of reaching each. Counts are indexed by score. `inside` are the readings
+// in preferred bins and `all` includes them.
+fn gain(inside: &[usize], all: &[usize], budget: usize, eighths: usize) -> u64 {
+    let mut n = 0usize;
+    let mut total = 0usize;
+    for s in 0usize..257 {
+        n += inside[s];
+        total += all[s];
+    }
+    let cap = if budget < total { budget } else { total };
+    let calls = region::allocation(cap, n, total - n, eighths);
+    let mut better = 0u128;
+    let mut worse = 0u128;
+    let mut a = 0usize;
+    let mut both_groups = 0usize;
+    let mut plain = ONE;
+    let mut mixed = ONE;
+    for down in 0usize..256 {
+        let s = 256 - down;
+        if all[s] > 0 {
+            a += inside[s];
+            both_groups += all[s];
+            plain = chance::miss(total, both_groups, cap);
+            let first = chance::miss(n, a, calls);
+            let second = chance::miss(total - n, both_groups - a, cap - calls);
+            mixed = both(first, second);
+        }
+        better += plain;
+        worse += mixed;
+    }
+    real::div(real::delta(better, worse), real::mag(ONE))
+}
+
+// Leave each listed recording out of the choice of bins in turn. Pick the
+// feature and share, 3/8 or 1/2 of the calls, with the largest gain on the
+// worst omitted recording. Rounding ties keep the earlier choice.
+pub fn fit(minimum: bool, codes: &[u64], starts: &[usize], rows: &[usize], budget: usize) -> Plan uses alloc {
+    assert budget > 0 && rows.len() >= 2;
+    let excess = region::excesses(minimum, &codes, &starts, &rows);
+    let mut mask = zeros(region::MOST);
+    let mut best = UNIFORM;
+    let mut share = 0usize;
+    let mut most = 0u64;
+    let slack = real::frac(1, 1000000000000);
+    for f in 0usize..region::FEATURES {
+        let mut worst = [0u64; 2];
+        for r in 0usize..rows.len() {
+            region::prefer(&excess, f, r, &mut mask);
+            let base = starts[rows[r]];
+            let len = starts[rows[r] + 1] - base;
+            let mut inside = [0usize; 257];
+            let mut all = [0usize; 257];
+            for t in 0usize..len {
+                let code = codes[base + t] as usize;
+                let s = if minimum { 256 - code } else { code };
+                all[s] += 1;
+                if mask[region::bin(f, t, len)] != 0 { inside[s] += 1; }
+            }
+            for j in 0usize..2 {
+                let g = gain(&inside, &all, budget, 3 + j);
+                worst[j] = if r == 0 { g } else { real::min(worst[j], g) };
+            }
+        }
+        for j in 0usize..2 {
+            if real::gt(worst[j], real::add(most, slack)) {
+                most = worst[j];
+                best = f;
+                share = 3 + j;
+            }
+        }
+    }
+    if best != UNIFORM { region::prefer(&excess, best, rows.len(), &mut mask); }
+    Plan { feature: best, mask: mask, eighths: share, gain: most }
+}
+
+// Fill trace with the distinct times of one search.
+pub fn probe(p: &Plan, len: usize, seed: u64, trace: &mut [usize]) uses alloc {
+    let cap = trace.len();
+    if uniform(&p) {
+        let mut order = draws::new(len, cap, seed);
+        for i in 0usize..cap { trace[i] = draws::next(&mut order); }
+        return;
+    }
+    region::split(p.feature, &p.mask, len, cap, p.eighths, seed, &mut trace);
+}
+
+fn near(a: u64, b: u64) -> bool { real::lt(real::abs(real::sub(a, b)), real::frac(1, 1000000000000)) }
+
+#[test]
+fn gains_match_every_pair_of_draws() {
+    // Two draws take one from each group under both allocations.
+    let left = [0usize, 7, 7];
+    let right = [1usize, 4, 9, 12];
+    let joined = [0usize, 7, 7, 1, 4, 9, 12];
+    let mut inside = [0usize; 257];
+    let mut all = [0usize; 257];
+    let mut paired = 0usize;
+    let mut uniform = 0usize;
+    for i in 0usize..3 {
+        inside[left[i]] += 1;
+        for j in 0usize..4 { paired += if left[i] > right[j] { left[i] } else { right[j] }; }
+    }
+    for i in 0usize..7 {
+        all[joined[i]] += 1;
+        for j in 0usize..i { uniform += if joined[i] > joined[j] { joined[i] } else { joined[j] }; }
+    }
+    let expected = real::sub(real::frac(paired, 12), real::frac(uniform, 21));
+    for eighths in 3usize..5 { assert near(gain(&inside, &all, 2, eighths), expected); }
+}
+
+// One reading in sixteen is extreme, at the same phase.
+fn periodic(len: usize, extreme: u64, out: &mut [u64]) {
+    for t in 0usize..len { out[t] = if t % 16 == 7 { extreme } else { 128 }; }
+}
+
+fn missed(n: usize, hits: usize, draws: usize) -> u64 {
+    let mut p = real::f(1);
+    for i in 0usize..draws { p = real::mul(p, real::frac(n - hits - i, n - i)); }
+    p
+}
+
+fn expected(n: usize) -> u64 {
+    real::mul(real::f(72), real::sub(missed(n, n / 16, 8), missed(n / 4, n / 16, 4)))
+}
+
+fn blank(n: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut out, n);
+    for i in 0usize..n { vec_push(&mut out, 0usize); }
+    out
+}
+
+#[test]
+fn a_shared_phase_gets_half_the_calls() uses alloc {
+    let starts = [0usize, 1024, 3072];
+    let rows = [0usize, 1];
+    let worst = real::min(expected(1024), expected(2048));
+    for side in 0usize..2 {
+        let mut codes = zeros(3072);
+        let extreme = if side == 0 { 200u64 } else { 56 };
+        periodic(1024, extreme, &mut codes[0usize..1024]);
+        periodic(2048, extreme, &mut codes[1024usize..3072]);
+        // Four calls to the preferred quarter beat three.
+        let plan = fit(side == 1, &codes, &starts, &rows, 8);
+        assert !uniform(&plan) && plan.eighths == 4 && near(plan.gain, worst);
+        let mut trace = blank(8);
+        probe(&plan, 4096, 42, &mut trace);
+        let mut inside = 0usize;
+        for i in 0usize..8 {
+            for j in 0usize..i { assert trace[i] != trace[j]; }
+            if plan.mask[region::bin(plan.feature, trace[i], 4096)] != 0 { inside += 1; }
+        }
+        assert inside == 4;
+        // Reading everything leaves nothing to gain.
+        let whole = fit_two(side == 1, &codes, 1024);
+        assert uniform(&whole);
+        // A shorter recording is read completely.
+        let mut few = blank(5);
+        probe(&plan, 5, 11, &mut few);
+        for i in 0usize..5 { for j in 0usize..i { assert few[i] != few[j] && few[i] < 5; } }
+    }
+}
+
+fn fit_two(minimum: bool, codes: &[u64], budget: usize) -> Plan uses alloc {
+    let starts = [0usize, 1024, 2048];
+    let rows = [0usize, 1];
+    let mut twice = zeros(2048);
+    for i in 0usize..2048 { twice[i] = codes[i % 1024]; }
+    fit(minimum, &twice, &starts, &rows, budget)
+}
+
+#[test]
+fn a_flat_recording_keeps_uniform_draws() uses alloc {
+    let starts = [0usize, 1024, 2048, 3072];
+    let rows = [0usize, 1, 2];
+    let mut codes = zeros(3072);
+    periodic(2048, 200, &mut codes[0usize..2048]);
+    for i in 2048usize..3072 { codes[i] = 128; }
+    let plan = fit(false, &codes, &starts, &rows, 8);
+    assert uniform(&plan) && plan.gain == 0;
+    let mut trace = blank(8);
+    probe(&plan, 101, 99, &mut trace);
+    let mut order = draws::new(101, 8, 99);
+    for i in 0usize..8 { assert trace[i] == draws::next(&mut order); }
+}

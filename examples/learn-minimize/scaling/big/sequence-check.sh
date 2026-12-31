@@ -110,7 +110,7 @@ refuse 2 --inputs "$inputs" --at-most 4294967296
 
 # Validate the entire pool even with a single probe. Elements are JSON
 # integers in 0..255, including in rows beyond the first measurement.
-for bad in '{}' '[]' '[[0]]' '[[0],1]' '[[0],[-1]]' '[[0],[256]]' '[[0],["1"]]' \
+for bad in '{}' '[]' '[[0]]' '[[0],1]' '[[0],[-1]]' '[[0],[-0]]' '[[0],[256]]' '[[0],["1"]]' \
     '[[0],[true]]' '[[0],[null]]' '[[0],[1.0]]' '[[0],[1e0]]' '[[0],[[1]]]'; do
     printf '%s\n' "$bad" > "$inputs"
     refuse 1 --inputs "$inputs" --probes 1
@@ -139,9 +139,8 @@ expect '"value":"3141632"' out
 sed 's/]$/,[0]]/' "$inputs" > "$tmp/too-many"
 refuse 1 --inputs "$tmp/too-many" --probes 1
 
-# Keep the candidate JSON valid at the 16 MiB snapshot limit and beyond.
-dd if=/dev/zero bs=1048576 count=16 2>/dev/null | LC_ALL=C tr '\000' ' ' > "$inputs"
-printf '[[0],[1]]' | dd of="$inputs" conv=notrunc 2>/dev/null
+# Pad valid JSON to exactly 16 MiB and write it in 1 MiB blocks.
+printf '%-16777216s' '[[0],[1]]' | dd ibs=65536 obs=1048576 of="$inputs" 2>/dev/null
 [ "$(wc -c < "$inputs")" -eq 16777216 ]
 run
 expect '"best":{"input":null,"value":"2","index":0}' out

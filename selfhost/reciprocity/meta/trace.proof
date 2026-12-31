@@ -1,0 +1,211 @@
+; Trace semantics for the dependent function space. A trace records
+; (x,y) exactly when x belongs to the domain and y belongs to the
+; function value at x. The representation works for empty fibers.
+(def VRow (-> (-> V V) V V)
+  (fn f (-> V V) x V (VImage (f x) (VPair x))))
+(def VLam (-> V (-> V V) V)
+  (fn A V f (-> V V) (VUnion (VImage A (VRow f)))))
+(def VApp (-> V V V)
+  (fn g V x V (VSep (VUnion (VUnion g)) (fn y V (mem (VPair x y) g)))))
+(def VSection (-> V (-> V V) (-> V V) Prop)
+  (fn A V F (-> V V) f (-> V V) (Pi x V (-> (mem x A) (mem (f x) (F x))))))
+(def VAt (-> V (-> V V) V Prop)
+  (fn A V f (-> V V) z V
+    (Pi p Prop (-> (Pi x V y V (-> (mem x A) (mem y (f x)) (VEq z (VPair x y)) p)) p))))
+; Every trace of a section is included in VBound, so a power set and
+; separation suffice. Sectionhood alone would permit spurious pairs.
+(def VBound (-> V (-> V V) V)
+  (fn A V F (-> V V) (VLam A (fn x V (VUnion (F x))))))
+(def VWell (-> V (-> V V) V Prop)
+  (fn A V F (-> V V) g V (VSection A F (VApp g))))
+(def VProd (-> V (-> V V) V)
+  (fn A V F (-> V V) (VSep (VPower (VBound A F)) (VWell A F))))
+(def VAgree (-> V (-> V V) (-> V V) Prop)
+  (fn A V f (-> V V) g (-> V V) (Pi x V (-> (mem x A) (VEq (f x) (g x))))))
+
+(thm VLamIn
+  (-> VTheory (Pi A V f (-> V V) x V y V
+    (-> (mem x A) (mem y (f x)) (mem (VPair x y) (VLam A f)))))
+  (fn t VTheory A V f (-> V V) x V y V hx (mem x A) hy (mem y (f x))
+    (VUnionIn t (VImage A (VRow f)) (VRow f x) (VPair x y)
+      (VImageIn t A (VRow f) x hx) (VImageIn t (f x) (VPair x) y hy))))
+(thm VLamOut
+  (-> VTheory (Pi A V f (-> V V) z V (-> (mem z (VLam A f)) (VAt A f z))))
+  (fn t VTheory A V f (-> V V) z V hz (mem z (VLam A f))
+    p Prop k (Pi x V y V (-> (mem x A) (mem y (f x)) (VEq z (VPair x y)) p))
+    (VUnionOut t (VImage A (VRow f)) z hz p
+      (fn s V hs (mem s (VImage A (VRow f))) h (mem z s)
+        (VImageOut t A (VRow f) s hs p
+          (fn x V hx (mem x A) e (VEq s (VRow f x))
+            (VImageOut t (f x) (VPair x) z (e (mem z) h) p
+              (fn y V hy (mem y (f x)) d (VEq z (VPair x y)) (k x y hx hy d)))))))))
+(thm VAppIn
+  (-> VTheory (Pi g V x V y V (-> (mem (VPair x y) g) (mem y (VApp g x)))))
+  (fn t VTheory g V x V y V h (mem (VPair x y) g)
+    (VSepIn t (VUnion (VUnion g)) (fn b V (mem (VPair x b) g)) y
+      (VUnionIn t (VUnion g) (VTwo x y) y
+        (VUnionIn t g (VPair x y) (VTwo x y) h (VTwoR t (VOne x) (VTwo x y)))
+        (VTwoR t x y)) h)))
+(thm VAppOut
+  (-> VTheory (Pi g V x V y V (-> (mem y (VApp g x)) (mem (VPair x y) g))))
+  (fn t VTheory g V x V y V
+    (VSepOut t (VUnion (VUnion g)) (fn b V (mem (VPair x b) g)) y)))
+(thm VBeta
+  (-> VTheory (Pi A V f (-> V V) x V
+    (-> (mem x A) (VEq (VApp (VLam A f) x) (f x)))))
+  (fn t VTheory A V f (-> V V) x V hx (mem x A)
+    (VExt t (VApp (VLam A f) x) (f x)
+      (fn y V hy (mem y (VApp (VLam A f) x))
+        (VLamOut t A f (VPair x y) (VAppOut t (VLam A f) x y hy) (mem y (f x))
+          (fn u V v V hu (mem u A) hv (mem v (f u)) e (VEq (VPair x y) (VPair u v))
+            (VSym x u (VPairFirst t x y u v e) (fn a V (mem y (f a)))
+              (VMove v y (f u) (VSym y v (VPairLast t x y u v e)) hv)))))
+      (fn y V hy (mem y (f x))
+        (VAppIn t (VLam A f) x y (VLamIn t A f x y hx hy))))))
+(thm VBounded
+  (-> VTheory (Pi A V F (-> V V) g V (-> (mem g (VProd A F)) (VIncl g (VBound A F)))))
+  (fn t VTheory A V F (-> V V) g V hg (mem g (VProd A F))
+    (VPowerOut t (VBound A F) g
+      (VSepBound t (VPower (VBound A F)) (VWell A F) g hg))))
+(thm VElim
+  (-> VTheory (Pi A V F (-> V V) g V x V
+    (-> (mem g (VProd A F)) (mem x A) (mem (VApp g x) (F x)))))
+  (fn t VTheory A V F (-> V V) g V x V hg (mem g (VProd A F)) hx (mem x A)
+    (VSepOut t (VPower (VBound A F)) (VWell A F) g hg x hx)))
+(thm VIntro
+  (-> VTheory (Pi A V F (-> V V) f (-> V V)
+    (-> (VSection A F f) (mem (VLam A f) (VProd A F)))))
+  (fn t VTheory A V F (-> V V) f (-> V V) h (VSection A F f)
+    (VSepIn t (VPower (VBound A F)) (VWell A F) (VLam A f)
+      (VPowerIn t (VBound A F) (VLam A f)
+        (fn z V hz (mem z (VLam A f))
+          (VLamOut t A f z hz (mem z (VBound A F))
+            (fn x V y V hx (mem x A) hy (mem y (f x)) e (VEq z (VPair x y))
+              (VMove (VPair x y) z (VBound A F) (VSym z (VPair x y) e)
+                (VLamIn t A (fn a V (VUnion (F a))) x y hx
+                  (VUnionIn t (F x) (f x) y (h x hx) hy)))))))
+      (fn x V hx (mem x A)
+        (VMove (f x) (VApp (VLam A f) x) (F x)
+          (VSym (VApp (VLam A f) x) (f x) (VBeta t A f x hx)) (h x hx))))))
+(thm VEta
+  (-> VTheory (Pi A V F (-> V V) g V
+    (-> (mem g (VProd A F)) (VEq (VLam A (fn x V (VApp g x))) g))))
+  (fn t VTheory A V F (-> V V) g V hg (mem g (VProd A F))
+    (let f (fn x V (VApp g x))
+      (VExt t (VLam A f) g
+        (fn z V hz (mem z (VLam A f))
+          (VLamOut t A f z hz (mem z g)
+            (fn x V y V hx (mem x A) hy (mem y (VApp g x)) e (VEq z (VPair x y))
+              (VMove (VPair x y) z g (VSym z (VPair x y) e) (VAppOut t g x y hy)))))
+        (fn z V hz (mem z g)
+          (VLamOut t A (fn x V (VUnion (F x))) z (VBounded t A F g hg z hz)
+            (mem z (VLam A f))
+            (fn x V y V hx (mem x A) hy (mem y (VUnion (F x))) e (VEq z (VPair x y))
+              (VMove (VPair x y) z (VLam A f) (VSym z (VPair x y) e)
+                (VLamIn t A f x y hx (VAppIn t g x y (VMove z (VPair x y) g e hz)))))))))))
+
+; Equality is needed only on the actual domain, including when it is empty.
+(thm VLamIncl
+  (-> VTheory (Pi A V f (-> V V) g (-> V V)
+    (-> (VAgree A f g) (VIncl (VLam A f) (VLam A g)))))
+  (fn t VTheory A V f (-> V V) g (-> V V) h (VAgree A f g)
+      z V hz (mem z (VLam A f))
+    (VLamOut t A f z hz (mem z (VLam A g))
+      (fn x V y V hx (mem x A) hy (mem y (f x)) e (VEq z (VPair x y))
+        (VMove (VPair x y) z (VLam A g) (VSym z (VPair x y) e)
+          (VLamIn t A g x y hx (h x hx (mem y) hy)))))))
+(thm VLamCong
+  (-> VTheory (Pi A V B V f (-> V V) g (-> V V)
+    (-> (VEq A B) (VAgree A f g) (VEq (VLam A f) (VLam B g)))))
+  (fn t VTheory A V B V f (-> V V) g (-> V V) e (VEq A B) h (VAgree A f g)
+    (e (fn D V (VEq (VLam A f) (VLam D g)))
+      (VExt t (VLam A f) (VLam A g) (VLamIncl t A f g h)
+        (VLamIncl t A g f (fn x V hx (mem x A) (VSym (f x) (g x) (h x hx))))))))
+(thm VProdIncl
+  (-> VTheory (Pi A V F (-> V V) G (-> V V)
+    (-> (VAgree A F G) (VIncl (VProd A F) (VProd A G)))))
+  (fn t VTheory A V F (-> V V) G (-> V V) h (VAgree A F G)
+      g V hg (mem g (VProd A F))
+    (VMove (VLam A (fn x V (VApp g x))) g (VProd A G) (VEta t A F g hg)
+      (VIntro t A G (fn x V (VApp g x))
+        (fn x V hx (mem x A)
+          (h x hx (mem (VApp g x)) (VElim t A F g x hg hx)))))))
+(thm VProdCong
+  (-> VTheory (Pi A V B V F (-> V V) G (-> V V)
+    (-> (VEq A B) (VAgree A F G) (VEq (VProd A F) (VProd B G)))))
+  (fn t VTheory A V B V F (-> V V) G (-> V V) e (VEq A B) h (VAgree A F G)
+    (e (fn D V (VEq (VProd A F) (VProd D G)))
+      (VExt t (VProd A F) (VProd A G) (VProdIncl t A F G h)
+        (VProdIncl t A G F (fn x V hx (mem x A) (VSym (F x) (G x) (h x hx))))))))
+(thm VAppCong
+  (Pi f V g V x V y V (-> (VEq f g) (VEq x y) (VEq (VApp f x) (VApp g y))))
+  (fn f V g V x V y V e (VEq f g) d (VEq x y)
+    (e (fn z V (VEq (VApp f x) (VApp z y))) (VCong (VApp f) x y d))))
+
+; A trace with proof values has no members. Consequently the product
+; lives in VProp without requiring the domain to inhabit a small universe.
+(thm VZeroTrace
+  (-> VTheory (Pi A V f (-> V V)
+    (-> (VAgree A f (fn x V VEmpty)) (VEq (VLam A f) VEmpty))))
+  (fn t VTheory A V f (-> V V) h (VAgree A f (fn x V VEmpty))
+    (VExt t (VLam A f) VEmpty
+      (fn z V hz (mem z (VLam A f))
+        (VLamOut t A f z hz (mem z VEmpty)
+          (fn x V y V hx (mem x A) hy (mem y (f x)) e (VEq z (VPair x y))
+            (VVoid t y (h x hx (mem y) hy) (mem z VEmpty)))))
+      (fn z V hz (mem z VEmpty) (VVoid t z hz (mem z (VLam A f)))))))
+(thm VImpred
+  (-> VTheory (Pi A V F (-> V V) (-> (VOver A F VProp) (mem (VProd A F) VProp))))
+  (fn t VTheory A V F (-> V V) h (VOver A F VProp)
+    (VPowerIn t (VOne VEmpty) (VProd A F)
+      (fn g V hg (mem g (VProd A F))
+        (let f (fn x V (VApp g x))
+          (VMove VEmpty g (VOne VEmpty)
+            (VTrans VEmpty (VLam A f) g
+              (VSym (VLam A f) VEmpty
+                (VZeroTrace t A f
+                  (fn x V hx (mem x A)
+                    (VProofEmpty t (F x) (f x) (h x hx) (VElim t A F g x hg hx)))))
+              (VEta t A F g hg))
+            (VOneIn t VEmpty)))))))
+; VEmpty is the canonical proof of a true proposition. This equivalence
+; interprets both universal introduction and elimination in Prop.
+(thm VForall
+  (-> VTheory (Pi A V F (-> V V)
+    (Iff (mem VEmpty (VProd A F)) (Pi x V (-> (mem x A) (mem VEmpty (F x)))))))
+  (fn t VTheory A V F (-> V V)
+    (let p (mem VEmpty (VProd A F))
+    (let q (Pi x V (-> (mem x A) (mem VEmpty (F x))))
+      (pair (-> p q) (-> q p)
+        (fn h p x V hx (mem x A)
+          (VMove (VApp VEmpty x) VEmpty (F x)
+            (VExt t (VApp VEmpty x) VEmpty
+              (fn y V hy (mem y (VApp VEmpty x))
+                (VVoid t (VPair x y) (VAppOut t VEmpty x y hy) (mem y VEmpty)))
+              (fn y V hy (mem y VEmpty) (VVoid t y hy (mem y (VApp VEmpty x)))))
+            (VElim t A F VEmpty x h hx)))
+        (fn h q
+          (let f (fn x V VEmpty)
+            (VMove (VLam A f) VEmpty (VProd A F)
+              (VZeroTrace t A f (fn x V hx (mem x A) (VRefl VEmpty)))
+              (VIntro t A F f h)))))))))
+
+; If A and each value of f on A belong to U, build the output of
+; each bounded image inside U. No closure rule for products is assumed.
+(thm VULam (Pi U V A V f (-> V V)
+    (-> (VUniverse U) (mem A U) (VOver A f U) (mem (VLam A f) U)))
+  (fn U V A V f (-> V V) u (VUniverse U) ha (mem A U) h (VOver A f U)
+    (VUU U u (VImage A (VRow f))
+      (VUI U u A (VRow f) ha
+        (fn x V hx (mem x A)
+          (VUI U u (f x) (VPair x) (h x hx)
+            (fn y V hy (mem y (f x))
+              (VUPair U u x y (VUT U u A ha x hx) (VUT U u (f x) (h x hx) y hy)))))))))
+(thm VClosed
+  (-> VTheory (Pi U V A V F (-> V V)
+    (-> (VUniverse U) (mem A U) (VOver A F U) (mem (VProd A F) U))))
+  (fn t VTheory U V A V F (-> V V) u (VUniverse U) ha (mem A U) h (VOver A F U)
+    (VUSep t U u (VPower (VBound A F)) (VWell A F)
+      (VUP U u (VBound A F)
+        (VULam U A (fn x V (VUnion (F x))) u ha
+          (fn x V hx (mem x A) (VUU U u (F x) (h x hx))))))))

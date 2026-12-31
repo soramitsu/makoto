@@ -1,0 +1,371 @@
+// A target has an edge to the dictionary costing its direct chain.
+// An edge between two targets costs a chain for their sum or absolute
+// difference, plus one final operation. All these costs are symmetric.
+// A parent of ROOT means the target is made directly.
+pub const ROOT: usize = 128;
+
+pub struct Plan {
+    pub parent: [usize;128],
+    pub op: [u8;128],
+    pub paths: [u8;8320],
+    pub sizes: [usize;128],
+    pub order: [usize;128],
+    pub children: [usize;128],
+}
+
+fn replace(s: &mut Plan, i: usize, parent: usize, op: u8, path: &[u8]) {
+    s.parent[i] = parent;
+    s.op[i] = op;
+    s.sizes[i] = path.len();
+    let p = 65*i;
+    for j in 0usize..path.len() { s.paths[p+j] = path[j]; }
+}
+
+fn weight(s: &Plan, i: usize) -> usize {
+    if s.parent[i] == ROOT { s.sizes[i]/2 } else { s.sizes[i]/2+1 }
+}
+
+// Each subtree needs one slot for its root and two when an edge
+// is formed (parent and accumulator). Process its largest child last,
+// so the parent's register is reusable before descending that edge.
+// If a second child needs all three slots, use its direct recipe as
+// a separate root. No target depends on an unallocated register.
+fn schedule(s: &mut Plan, direct: &[u8], sizes: &[usize], n: usize) {
+    let mut rank = [1usize;128];
+    let mut last = [128usize;128];
+    for j in 0usize..n {
+        let i = s.order[n-1-j];
+        let mut max = 0usize;
+        for c in 0usize..n {
+            if s.parent[c] == i && rank[c] > max { max = rank[c]; last[i] = c; }
+        }
+        if max == 0 { continue; }
+        rank[i] = if max > 2 { max } else { 2usize };
+        for c in 0usize..n {
+            if s.parent[c] != i { continue; }
+            if c != last[i] {
+                if rank[c] >= 3 {
+                    let p = 130*c;
+                    replace(&mut s,c,ROOT,0,&direct[p..p+sizes[2*c]]);
+                    continue;
+                }
+                if rank[c]+1 > rank[i] { rank[i] = rank[c]+1; }
+            }
+            s.children[i] += 1;
+        }
+    }
+    let mut stack = [0usize;128];
+    let mut count = 0usize;
+    for i in 0usize..n {
+        if s.parent[i] != ROOT { continue; }
+        stack[0] = i;
+        let mut top = 1usize;
+        while top != 0 {
+            top -= 1;
+            let x = stack[top];
+            s.order[count] = x;
+            count += 1;
+            if last[x] == ROOT { continue; }
+            stack[top] = last[x];
+            top += 1;
+            for c in 0usize..n {
+                if s.parent[c] != x || c == last[x] { continue; }
+                stack[top] = c;
+                top += 1;
+            }
+        }
+    }
+    assert count == n;
+}
+
+// Prim's algorithm with one additional vertex for the dictionary.
+// The run planner has already measured direct and adjacent costs
+// with its full beam. Check each other unordered pair at most once.
+pub fn build(t: &residue::Index, goals: &[u64], limit: u64, direct: &[u8],
+             sizes: &[usize]) -> Plan {
+    limited(&t,&goals,limit,&direct,&sizes,4)
+}
+
+pub fn limited(t: &residue::Index, goals: &[u64], limit: u64, direct: &[u8],
+               sizes: &[usize], buckets: usize) -> Plan {
+    let n = goals.len();
+    assert n <= ROOT && direct.len() >= n*130 && sizes.len() >= n*2 && buckets <= 4;
+    let mut s = Plan { parent: [128usize;128], op: [0u8;128], paths: [0u8;8320],
+        sizes: [0usize;128], order: [0usize;128], children: [0usize;128] };
+    let mut seen = [false;128];
+    let mut extra = [0u8;33280];
+    let mut length = [0usize;512];
+    let mut source = [0usize;512];
+    for i in 0usize..n {
+        let p = 130*i;
+        replace(&mut s,i,ROOT,0,&direct[p..p+sizes[2*i]]);
+        for h in 0usize..buckets {
+            let q = 4*i+h;
+            match residue::junction(&t,&goals,i,limit,h,&mut extra[65*q..65*q+65]) {
+                None => {},
+                Some(pair) => { length[q] = pair[0]; source[q] = pair[1]; }
+            }
+        }
+    }
+    for r in 0usize..n {
+        let mut picked = ROOT;
+        let mut best = 99usize;
+        for i in 0usize..n {
+            if seen[i] { continue; }
+            let cost = weight(&s,i);
+            if cost < best { best = cost; picked = i; }
+        }
+        assert picked != ROOT;
+        s.order[r] = picked;
+        seen[picked] = true;
+        let a = goals[picked];
+        for j in 0usize..n {
+            if seen[j] { continue; }
+            let b = goals[j];
+            let op = if b > a { 43u8 } else { 45u8 };
+            let mut cost = weight(&s,j);
+            if j+1 == picked || picked+1 == j {
+                let upper = if b > a { j } else { picked };
+                let p = 130*upper+65;
+                let size = sizes[2*upper+1];
+                if size/2+1 < cost {
+                    replace(&mut s,j,picked,op,&direct[p..p+size]);
+                    cost = size/2+1;
+                }
+            }
+            for h in 0usize..buckets {
+                let q = if picked < j { 4*picked+h } else { 4*j+h };
+                let other = if picked < j { j } else { picked };
+                let size = length[q];
+                if size == 0 || source[q]/2 != other || size/2+1 >= cost { continue; }
+                let action = if source[q]%2 == 0 { op } else { 0u8 };
+                replace(&mut s,j,picked,action,&extra[65*q..65*q+size]);
+                cost = size/2+1;
+            }
+        }
+    }
+    schedule(&mut s,&direct,&sizes,n);
+    s
+}
+
+// For each leaf, seek a cheaper path starting in a chain that can
+// spare one register. Retain the original recipe of every lender.
+pub struct Grafts {
+    pub donor: [usize;128],
+    pub length: [usize;128],
+    pub fan: [usize;128],
+}
+
+pub fn attach(t: &mut residue::Index, goals: &[u64], s: &mut Plan) -> Grafts {
+    splice(&mut t,&goals,&mut s,0)
+}
+
+// A lender may switch to a different path of the same length. Once
+// chosen, that route must supply all of the lender's clients.
+pub fn splice(t: &mut residue::Index, goals: &[u64], s: &mut Plan, style: usize) -> Grafts {
+    let mut g = Grafts { donor: [128usize;128], length: [0usize;128], fan: [0usize;128] };
+    let n = goals.len();
+    let mut variants = [0u8;47616];
+    let mut counts = [0usize;128];
+    let mut selected = [0usize;128];
+    if style == 2 {
+        for i in 0usize..n {
+            let mut x = goals[i];
+            if s.parent[i] != ROOT {
+                let y = goals[s.parent[i]];
+                x = if s.op[i] == 0 { x+y } else if x > y { x-y } else { y-x };
+            }
+            counts[i] = residue::variants(&t,x,s.sizes[i]/2,&mut variants[372*i..372*i+372]);
+        }
+    }
+    residue::reset(&mut t);
+    if style > 0 { residue::broad(&mut t); }
+    let mut remaining = s.children;
+    let mut live = 0usize;
+    for j in 0usize..n {
+        let i = s.order[j];
+        if live < 2 {
+            for v in 0usize..counts[i] {
+                let k = 372*i+31*v;
+                residue::lend_as(&mut t,i,&variants[k..k+s.sizes[i]],v+1);
+            }
+            residue::lend(&mut t,i,&s.paths[65*i..65*i+s.sizes[i]]);
+        }
+        let p = s.parent[i];
+        if p != ROOT {
+            remaining[p] -= 1;
+            if remaining[p] == 0 { live -= 1; }
+        }
+        if remaining[i] > 0 { live += 1; }
+    }
+    let mut offers = [0u8;8320];
+    let mut cost = [0usize;128];
+    let mut owner = [128usize;128];
+    let mut at = [0usize;128];
+    for i in 0usize..n {
+        if s.children[i] != 0 { continue; }
+        let p = 65*i;
+        match residue::borrow(&mut t,i,goals[i],weight(&s,i),&mut offers[p..p+65]) {
+            None => {},
+            Some(a) => { cost[i] = a[0]; owner[i] = a[1]; at[i] = a[2]; }
+        }
+    }
+    for priority in 0usize..33 {
+        for i in 0usize..n {
+            let parent = owner[i];
+            if parent == ROOT || g.fan[i] != 0 || g.donor[parent] != ROOT ||
+               g.donor[i] != ROOT || weight(&s,i)-cost[i]/2 != 33-priority { continue; }
+            let v = if at[i] < 66 { 0usize } else { 1+(at[i]-66)/15 };
+            if g.fan[parent] != 0 && selected[parent] != v { continue; }
+            selected[parent] = v;
+            if v > 0 {
+                let k = 372*parent+31*(v-1);
+                for j in 0usize..s.sizes[parent] { s.paths[65*parent+j] = variants[k+j]; }
+                at[i] = 3+2*((at[i]-66)%15);
+            }
+            g.donor[i] = parent;
+            g.length[i] = at[i];
+            g.fan[parent] += 1;
+            if s.parent[i] != ROOT { s.children[s.parent[i]] -= 1; }
+            let p = 65*i;
+            replace(&mut s,i,ROOT,0,&offers[p..p+cost[i]]);
+        }
+    }
+    g
+}
+
+#[test]
+fn branch_pressure_forces_a_second_root() {
+    let mut s = Plan { parent: [128usize;128], op: [0u8;128], paths: [0u8;8320],
+        sizes: [0usize;128], order: [0usize;128], children: [0usize;128] };
+    let paths = [0u8;1950];
+    let sizes = [1usize;30];
+    for i in 1usize..15 {
+        s.parent[i] = (i-1)/2;
+        s.order[i] = i;
+    }
+    schedule(&mut s,&paths,&sizes,15);
+    let mut seen = [false;15];
+    let mut roots = 0usize;
+    let mut live = 0usize;
+    for j in 0usize..15 {
+        let i = s.order[j];
+        assert !seen[i] && live < 3;
+        seen[i] = true;
+        let p = s.parent[i];
+        if p == ROOT { roots += 1; }
+        else {
+            assert seen[p] && s.children[p] > 0;
+            s.children[p] -= 1;
+            if s.children[p] == 0 { live -= 1; }
+        }
+        if s.children[i] > 0 { live += 1; }
+    }
+    assert roots == 2 && live == 0;
+}
+
+// Pressure for two kinds of dependencies. A loan runs while the parent
+// accumulator is still live. A target child first builds its gap, then
+// consumes the parent in its final arithmetic operation. Its descendants
+// may reclaim the parent register if this is the last target child.
+// A leaf queue both rejects cycles and evaluates pressure bottom-up.
+pub fn fits(n: usize, s: &Plan, g: &Grafts, last: &mut [usize]) -> bool {
+    let mut pending = [0usize;128];
+    let mut before = [1usize;128];
+    let mut after = [1usize;128];
+    let mut queue = [0usize;128];
+    for i in 0usize..n {
+        last[i] = ROOT;
+        if g.donor[i] != ROOT {
+            if s.parent[i] != ROOT { return false; }
+            pending[g.donor[i]] += 1;
+        } else if s.parent[i] != ROOT { pending[s.parent[i]] += 1; }
+    }
+    let mut count = 0usize;
+    for i in 0usize..n {
+        if pending[i] == 0 { queue[count] = i; count += 1; }
+    }
+    let mut pos = 0usize;
+    while pos < count {
+        let i = queue[pos];
+        pos += 1;
+        let need = if before[i] > after[i] { before[i] } else { after[i] };
+        if need > 3 { return false; }
+        let mut p = g.donor[i];
+        if p != ROOT {
+            if need+1 > before[p] { before[p] = need+1; }
+        } else {
+            p = s.parent[i];
+            if p == ROOT { continue; }
+            if before[i]+1 > after[p] { after[p] = before[i]+1; }
+            let mut earlier = i;
+            if last[p] == ROOT || after[i] > after[last[p]] {
+                earlier = last[p];
+                last[p] = i;
+            }
+            if earlier != ROOT && after[earlier]+1 > after[p] { after[p] = after[earlier]+1; }
+            if after[last[p]] > after[p] { after[p] = after[last[p]]; }
+        }
+        pending[p] -= 1;
+        if pending[p] == 0 { queue[count] = p; count += 1; }
+    }
+    count == n
+}
+
+// Re-index the prefixes actually retained by Splice. A borrower can
+// itself lend. The control performs the same searches, admitting only
+// leaf recipients and direct lenders. Neither arm pays for a candidate
+// by breaking an already used prefix.
+pub fn revise(t: &mut residue::Index, goals: &[u64], s: &mut Plan, g: &mut Grafts,
+              relay: bool, last: &mut [usize]) -> bool {
+    let n = goals.len();
+    residue::reset(&mut t);
+    residue::broad(&mut t);
+    for i in 0usize..n {
+        let p = g.donor[i];
+        let mut source = 0u64;
+        if p != ROOT {
+            source = residue::anchor(&t,&s.paths[65*p..65*p+g.length[i]]);
+        }
+        residue::lend_from(&mut t,i,&s.paths[65*i..65*i+s.sizes[i]],0,source);
+    }
+    let mut offers = [0u8;8320];
+    let mut cost = [0usize;128];
+    let mut owner = [128usize;128];
+    let mut at = [0usize;128];
+    let mut changed = [false;128];
+    let mut accepted = false;
+    for i in 0usize..n {
+        if g.fan[i] != 0 { continue; }
+        match residue::borrow(&mut t,i,goals[i],weight(&s,i),&mut offers[65*i..65*i+65]) {
+            None => {},
+            Some(a) => { cost[i] = a[0]; owner[i] = a[1]; at[i] = a[2]; }
+        }
+    }
+    for priority in 0usize..33 {
+        for i in 0usize..n {
+            let p = owner[i];
+            if p == ROOT || changed[p] || changed[i] || g.fan[i] != 0 ||
+               weight(&s,i)-cost[i]/2 != 33-priority { continue; }
+            if !relay && (s.children[i] != 0 || g.donor[p] != ROOT) { continue; }
+            if cost[i] == 1 && s.children[i] != 0 { continue; }
+            let prior = s.parent[i];
+            let loan = g.donor[i];
+            s.parent[i] = ROOT;
+            g.donor[i] = p;
+            if !fits(n,&s,&g,&mut last) {
+                g.donor[i] = loan;
+                s.parent[i] = prior;
+                continue;
+            }
+            if prior != ROOT { s.children[prior] -= 1; }
+            if loan != ROOT { g.fan[loan] -= 1; }
+            g.fan[p] += 1;
+            g.length[i] = at[i];
+            replace(&mut s,i,ROOT,0,&offers[65*i..65*i+cost[i]]);
+            changed[i] = true;
+            accepted = true;
+        }
+    }
+    accepted && fits(n,&s,&g,&mut last)
+}

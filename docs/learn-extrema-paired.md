@@ -111,7 +111,7 @@ same coarse-to-fine refinement. No position is read twice.
 | 256 | 64 + 0 | 48 + 16 | 32 + 32 | 192 |
 | 512 | 128 + 0 | 96 + 32 | 64 + 64 | 384 |
 
-The [sampler](../crates/makoto-learn/src/extrema/series/multiscale/pilot/sampling.rs)
+The [sampler](../selfhost/learn/extrema/prefix.mkt)
 takes anchors without replacement from the same seeded permutation as
 the uniform control. It assigns partners to successive anchors at lags
 of **1, 8, 64, 512, 2, 16, 128, 1,024, 4, 32, 256 and 2,048** retained
@@ -119,7 +119,7 @@ rows, repeating as needed. This interleaves short and long distances
 even when only four partners fit. The preferred side alternates with
 anchor and seed. At an edge or collision it tries the other side and
 then other anchors before halving the distance. Locations depend only on
-length, seed and budget. Only the anchors count toward `uniform_calls`.
+length, seed and budget. Only the anchors count as uniform reads.
 
 ### Estimating the length
 
@@ -168,7 +168,7 @@ same for both training splits.
 
 ### Check with known correlation lengths
 
-The [synthetic example](../crates/makoto-learn/examples/extrema_pilot_lengths.rs)
+The [synthetic example](../selfhost/learn/extrema/lengths.mkt)
 uses 256 simulated Gaussian AR(1) traces of 8,192 rows per true length.
 Each design sees the same simulated signals and search seeds. Entries
 are the percentage of estimates within a factor of two of the true
@@ -190,7 +190,7 @@ light curves, EEG traces and earthquake records need not follow it.
 
 ## Training and evaluation
 
-The [benchmark](../crates/makoto-learn/benches/extrema_pilot.rs)
+The [benchmark](../selfhost/learn/extrema/pilot.mkt)
 reuses the [held-out groups](learn-extrema-cross-domain.md#experimental-design)
 and [source extracts and credits](learn-extrema-cross-domain.md#sources-and-attribution).
 Kepler stars and PhysioNet EEG participants use four folds each. For
@@ -218,27 +218,27 @@ of independent subjects or events.
 
 ## Reproduce the comparison
 
-Run from the repository root with the checked-in extracts.
+Run from the repository root with a [bootstrapped seed](../selfhost/README.md#start-without-rust)
+and the checked-in extracts. Each decision file must be new.
 
 ```sh
 set -e
 mkdir -p target/extrema
-cargo test --locked --offline -p makoto-learn --lib extrema::series::multiscale::pilot
+work=$(mktemp -d)
+for program in pilot lengths
+do
+    sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/$program" "$program"
+done
 for design in uniform sparse paired
 do
-    case "$design" in
-        uniform) flag=--uniform-lags ;;
-        sparse) flag=--sparse-pairs ;;
-        paired) flag=--paired ;;
-    esac
-    MAKOTO_PILOT_DECISIONS="$PWD/target/extrema/$design-decisions.csv" \
-        cargo bench --locked --offline -p makoto-learn --bench extrema_pilot -- "$flag" \
+    "$work/pilot" crates/makoto-learn/examples/extrema/data "$design" \
+        --decisions "target/extrema/$design-decisions.csv" \
         > "target/extrema/$design.csv"
-    cargo run --release --locked --offline -p makoto-learn --example extrema_pilot_lengths -- "$flag" \
-        > "target/extrema/$design-lengths.csv"
+    "$work/lengths" "$design" > "target/extrema/$design-lengths.csv"
 done
 python3 -B crates/makoto-learn/examples/extrema/paired.py target/extrema \
     > target/extrema/paired-summary.csv
+sh selfhost/learn/extrema/pilot-check.sh target/selfhost/makoto-seed
 ```
 
 The [report](../crates/makoto-learn/examples/extrema/paired.py) checks

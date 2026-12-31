@@ -1,0 +1,283 @@
+// Registry version requirements: Cargo's range syntax, matched against the
+// stable three-component versions of Makoto packages
+// (kotowari/05-toolchain.md section 2.4).
+//
+// Interface
+//   range() -> Range                 an empty range, which admits everything
+//   parse(text, range) -> problem    empty when the text is a requirement
+//   matches(range, version)
+//   floor(range) -> Option<Version>  the inclusive declared endpoint
+//   put_version(out, version)
+
+use cert_names::Version;
+use cert_text::fill;
+use cert_text::is_digit;
+
+const EXACT: u64 = 0;
+const GREATER: u64 = 1;
+const GREATER_EQ: u64 = 2;
+const LESS: u64 = 3;
+const LESS_EQ: u64 = 4;
+const TILDE: u64 = 5;
+const CARET: u64 = 6;
+const WILDCARD: u64 = 7;
+
+// One comparator. ABSENT marks an omitted component. PRE is 1 when the
+// comparator names a pre-release, whose text never matters for a stable
+// version: every pre-release orders before its release.
+const ROW: usize = 5;
+const MAJOR: usize = 1;
+const MINOR: usize = 2;
+const PATCH: usize = 3;
+const PRE: usize = 4;
+const ABSENT: u64 = 18446744073709551615;
+const MOST: usize = 32;
+// Every component above u32 is beyond all versions alike.
+const BEYOND: u64 = 4294967296;
+
+pub struct Range { cells: Vec<u64> }
+
+struct Scan { at: usize, part: usize, value: u64, problem: Vec<u8> }
+
+pub fn range() -> Range uses alloc { Range { cells: vec_new() } }
+
+const PARTS: [u8; 100] = b"major version number\nminor version number\npatch version number\npre-release identifier\nbuild metadata";
+
+// Refuse with a template over the part being read and the next character.
+fn stop(s: &[u8], c: &mut Scan, template: &[u8], swapped: bool) -> bool uses alloc {
+    let part = cert_text::line(&PARTS,c.part);
+    let mut shown: Vec<u8> = vec_new();
+    if c.at < s.len() { cert_text::put_debug_char(&mut shown,cert_text::scalar(&s,c.at)); }
+    if swapped {
+        let words = fill(&template,&shown,&part,b"");
+        let before = mem_replace(&mut c.problem,words);
+        return false;
+    }
+    let words = fill(&template,&part,&shown,b"");
+    let before = mem_replace(&mut c.problem,words);
+    false
+}
+
+fn spaces(s: &[u8], c: &mut Scan) { while c.at < s.len() && s[c.at] == 32 { c.at += 1; } }
+
+fn is_wildcard(s: &[u8], at: usize) -> bool { at < s.len() && (s[at] == 42 || s[at] == 120 || s[at] == 88) }
+
+fn numeral(s: &[u8], c: &mut Scan) -> bool uses alloc {
+    let start = c.at;
+    c.value = 0;
+    while c.at < s.len() && is_digit(s[c.at]) {
+        if c.value == 0 && c.at > start { return stop(&s,&mut c,b"invalid leading zero in {}",false); }
+        let digit = (s[c.at]-48) as u64;
+        if c.value > 1844674407370955161 || (c.value == 1844674407370955161 && digit > 5) {
+            return stop(&s,&mut c,b"value of {} exceeds u64::MAX",false);
+        }
+        c.value = c.value*10+digit;
+        c.at += 1;
+    }
+    if c.at > start {
+        if c.value > BEYOND { c.value = BEYOND; }
+        return true;
+    }
+    if c.at < s.len() { return stop(&s,&mut c,b"unexpected character {} while parsing {}",true); }
+    stop(&s,&mut c,b"unexpected end of input while parsing {}",false)
+}
+
+// Dot-separated identifiers. They must not be empty.
+fn identifiers(s: &[u8], c: &mut Scan) -> bool uses alloc {
+    let mut start = c.at;
+    let mut digits = true;
+    while true {
+        let b = if c.at < s.len() { s[c.at] } else { 0u8 };
+        if is_digit(b) || cert_text::is_letter(b) || b == 45 {
+            if !is_digit(b) { digits = false; }
+            c.at += 1;
+            continue;
+        }
+        if c.at == start { return stop(&s,&mut c,b"empty identifier segment in {}",false); }
+        if c.part == 3 && digits && c.at-start > 1 && s[start] == 48 {
+            return stop(&s,&mut c,b"invalid leading zero in {}",false);
+        }
+        if b != 46 { return true; }
+        c.at += 1;
+        start = c.at;
+        digits = true;
+    }
+    true
+}
+
+fn push(r: &mut Range, op: u64, major: u64, minor: u64, patch: u64, pre: u64) uses alloc {
+    let room = vec_try_reserve(&mut r.cells,ROW);
+    assert room;
+    vec_push(&mut r.cells,op);
+    vec_push(&mut r.cells,major);
+    vec_push(&mut r.cells,minor);
+    vec_push(&mut r.cells,patch);
+    vec_push(&mut r.cells,pre);
+}
+
+fn comparator(s: &[u8], c: &mut Scan, r: &mut Range) -> bool uses alloc {
+    let mut op = CARET;
+    let first = if c.at < s.len() { s[c.at] } else { 0u8 };
+    let equal = c.at+1 < s.len() && s[c.at+1] == 61;
+    let mut plain = false;
+    if first == 61 { op = EXACT; c.at += 1; }
+    else if first == 62 { op = if equal { GREATER_EQ } else { GREATER }; c.at += if equal { 2usize } else { 1usize }; }
+    else if first == 60 { op = if equal { LESS_EQ } else { LESS }; c.at += if equal { 2usize } else { 1usize }; }
+    else if first == 126 { op = TILDE; c.at += 1; }
+    else if first == 94 { c.at += 1; }
+    else { plain = true; }
+    spaces(&s,&mut c);
+    c.part = 0;
+    if !numeral(&s,&mut c) { return false; }
+    let major = c.value;
+    let mut minor = ABSENT;
+    let mut patch = ABSENT;
+    let mut wild = false;
+    if c.at < s.len() && s[c.at] == 46 {
+        c.at += 1;
+        c.part = 1;
+        if is_wildcard(&s,c.at) { c.at += 1; wild = true; if plain { op = WILDCARD; } }
+        else { if !numeral(&s,&mut c) { return false; } minor = c.value; }
+        if c.at < s.len() && s[c.at] == 46 {
+            c.at += 1;
+            c.part = 2;
+            if is_wildcard(&s,c.at) { c.at += 1; if plain { op = WILDCARD; } }
+            else if wild { return stop(&s,&mut c,b"unexpected character after wildcard in version req",false); }
+            else { if !numeral(&s,&mut c) { return false; } patch = c.value; }
+        }
+    }
+    let mut pre = 0u64;
+    if patch != ABSENT && c.at < s.len() && s[c.at] == 45 {
+        c.at += 1;
+        c.part = 3;
+        if !identifiers(&s,&mut c) { return false; }
+        pre = 1;
+    }
+    if patch != ABSENT && c.at < s.len() && s[c.at] == 43 {
+        c.at += 1;
+        c.part = 4;
+        if !identifiers(&s,&mut c) { return false; }
+    }
+    spaces(&s,&mut c);
+    push(&mut r,op,major,minor,patch,pre);
+    true
+}
+
+fn comparators(s: &[u8], c: &mut Scan, r: &mut Range) -> bool uses alloc {
+    let mut count = 0usize;
+    while true {
+        let start = c.at;
+        if !comparator(&s,&mut c,&mut r) {
+            if is_wildcard(&s,start) {
+                c.at = start+1;
+                spaces(&s,&mut c);
+                if c.at == s.len() || s[c.at] == 44 {
+                    let words = fill(b"wildcard req ({}) must be the only comparator in the version req",&s[start..start+1],b"",b"");
+                    let before = mem_replace(&mut c.problem,words);
+                }
+            }
+            return false;
+        }
+        if c.at == s.len() { return true; }
+        if s[c.at] != 44 { return stop(&s,&mut c,b"expected comma after {}, found {}",false); }
+        c.at += 1;
+        spaces(&s,&mut c);
+        count += 1;
+        if count == MOST { return stop(&s,&mut c,b"excessive number of version comparators",false); }
+    }
+    true
+}
+
+/// Fill an empty range. The result says what is wrong with the text.
+pub fn parse(s: &[u8], r: &mut Range) -> Vec<u8> uses alloc {
+    let mut c = Scan { at: 0, part: 0, value: 0, problem: vec_new() };
+    spaces(&s,&mut c);
+    if is_wildcard(&s,c.at) {
+        let mark = c.at;
+        c.at += 1;
+        spaces(&s,&mut c);
+        if c.at == s.len() { return vec_new(); }
+        if s[c.at] == 44 {
+            return fill(b"wildcard req ({}) must be the only comparator in the version req",&s[mark..mark+1],b"",b"");
+        }
+        return cert_text::copy(b"unexpected character after wildcard in version req");
+    }
+    comparators(&s,&mut c,&mut r);
+    let problem: Vec<u8> = mem_replace(&mut c.problem,vec_new());
+    problem
+}
+
+// 0, 1 or 2 as a stable version orders before, with or after a comparator.
+// An omitted component covers every value.
+fn order(r: &Range, k: usize, v: Version) -> usize {
+    if v.major as u64 != r.cells[k+MAJOR] { if v.major as u64 > r.cells[k+MAJOR] { return 2; } return 0; }
+    if r.cells[k+MINOR] == ABSENT { return 1; }
+    if v.minor as u64 != r.cells[k+MINOR] { if v.minor as u64 > r.cells[k+MINOR] { return 2; } return 0; }
+    if r.cells[k+PATCH] == ABSENT { return 1; }
+    if v.patch as u64 != r.cells[k+PATCH] { if v.patch as u64 > r.cells[k+PATCH] { return 2; } return 0; }
+    // A release orders after its own pre-releases.
+    if r.cells[k+PRE] == 1 { 2 } else { 1 }
+}
+
+fn admits(r: &Range, k: usize, v: Version) -> bool {
+    let op = r.cells[k];
+    let side = order(&r,k,v);
+    if op == EXACT || op == WILDCARD { return side == 1; }
+    if op == GREATER { return side == 2; }
+    if op == GREATER_EQ { return side >= 1; }
+    if op == LESS { return side == 0; }
+    if op == LESS_EQ { return side <= 1; }
+    if v.major as u64 != r.cells[k+MAJOR] || side == 0 { return false; }
+    let minor = r.cells[k+MINOR];
+    if minor == ABSENT { return true; }
+    if op == TILDE { return v.minor as u64 == minor; }
+    if v.major > 0 { return true; }
+    // Below 1.0.0 the first nonzero component is the compatible one.
+    if v.minor as u64 != minor { return false; }
+    r.cells[k+PATCH] == ABSENT || minor > 0 || v.patch as u64 == r.cells[k+PATCH]
+}
+
+pub fn matches(r: &Range, v: Version) -> bool {
+    for i in 0usize..r.cells.len()/ROW { if !admits(&r,i*ROW,v) { return false; } }
+    true
+}
+
+fn filled(r: &Range, k: usize, c: usize) -> u64 { if r.cells[k+c] == ABSENT { 0 } else { r.cells[k+c] } }
+
+/// The greatest endpoint that a comparator includes, when the whole range
+/// admits it. Nothing is invented for a strict bound or a pre-release.
+pub fn floor(r: &Range) -> Option<Version> {
+    let mut best = Version { major: 0, minor: 0, patch: 0 };
+    let mut found = false;
+    let mut fits = true;
+    let mut a = 0u64;
+    let mut b = 0u64;
+    let mut c = 0u64;
+    for i in 0usize..r.cells.len()/ROW {
+        let k = i*ROW;
+        let op = r.cells[k];
+        if r.cells[k+PRE] == 1 || op == GREATER || op == LESS || op == LESS_EQ { continue; }
+        let x = filled(&r,k,MAJOR);
+        let y = filled(&r,k,MINOR);
+        let z = filled(&r,k,PATCH);
+        if found && (x < a || (x == a && (y < b || (y == b && z <= c)))) { continue; }
+        found = true;
+        a = x;
+        b = y;
+        c = z;
+    }
+    if !found || a > 4294967295 || b > 4294967295 || c > 4294967295 { return None; }
+    best.major = a as u32;
+    best.minor = b as u32;
+    best.patch = c as u32;
+    if !matches(&r,best) { return None; }
+    Some(best)
+}
+
+pub fn put_version(out: &mut Vec<u8>, v: Version) uses alloc {
+    cert_text::number(&mut out,v.major as u64);
+    cert_text::byte(&mut out,46);
+    cert_text::number(&mut out,v.minor as u64);
+    cert_text::byte(&mut out,46);
+    cert_text::number(&mut out,v.patch as u64);
+}

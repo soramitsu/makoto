@@ -1,0 +1,151 @@
+// Learn a linked function as a small tree over sums and differences of its
+// inputs. The linker adds `plane_input`, which holds the input box and calls
+// the function.
+//
+//   learn PROBES   ask where cuts disagree, at most 256 calls
+//   learn all      call the function on every input
+//
+// The first line gives the fitted tree for the linker's `write`. The rest is
+// the matching part of the JSON report.
+mod report;
+mod heap;
+mod real;
+mod forms;
+mod cuts;
+mod views;
+mod tree;
+mod family;
+use forms::Form;
+use forms::NONE;
+use tree::Node;
+
+const MOST_PROBES: usize = 256;
+
+// A whole number from two to the largest probe limit, `all` as zero, or
+// NONE.
+fn budget() -> usize uses env {
+    let mut arg = [0u8; 4];
+    let mut extra = [0u8; 1];
+    let n = os_arg(1, &mut arg);
+    if n <= 0 || n > 3 || os_arg(2, &mut extra) != -2 { return NONE; }
+    if n == 3 && arg[0] == 97 && arg[1] == 108 && arg[2] == 108 { return 0; }
+    let mut out = 0usize;
+    for i in 0usize..n as usize {
+        if arg[i] < 48 || arg[i] > 57 { return NONE; }
+        out = out * 10 + ((arg[i] - 48) as usize);
+    }
+    if arg[0] == 48 || out < 2 || out > MOST_PROBES { return NONE; }
+    out
+}
+
+// Every input of the box, with the first feature changing fastest.
+fn pool(features: usize, rows: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, rows * features);
+    for i in 0usize..rows {
+        let mut rest = i;
+        for j in 0usize..features {
+            let size = plane_input::size(j);
+            vec_push(&mut out, report::encoded(plane_input::lowest(j) + ((rest % size) as i64)));
+            rest = rest / size;
+        }
+    }
+    out
+}
+
+fn ask(pool: &[u64], features: usize, row: usize) -> u64 {
+    let mut p = [0i64; 16];
+    for j in 0usize..features { p[j] = report::output(pool[row * features + j]); }
+    let mut q = [0i64; 1];
+    plane_input::teacher(&p[0..features], &mut q);
+    report::encoded(q[0])
+}
+
+fn learned(pool: &[u64], features: usize, order: &[usize], outputs: &[u64]) -> bool uses alloc, io {
+    let mut x: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut x, order.len() * features);
+    for k in 0usize..order.len() {
+        for j in 0usize..features { vec_push(&mut x, pool[order[k] * features + j]); }
+    }
+    let mut forms: Vec<Form> = vec_new();
+    let mut nodes: Vec<Node> = vec_new();
+    if !tree::fit(&x, features, &outputs, &mut forms, &mut nodes) {
+        report::fail(b"no tree of depth eight over sums and differences gives the outputs seen so far");
+        return false;
+    }
+    family::write(features, &forms, &nodes);
+    true
+}
+
+fn policy(name: &[u8], limit: usize, used: usize, stop: &[u8], rows: usize) uses io {
+    print_str(",\"probes\":{\"policy\":\"");
+    print_bytes(&name);
+    print_str("\",\"budget\":");
+    print_uint(limit as u64);
+    print_str(",\"used\":");
+    print_uint(used as u64);
+    print_str(",\"stop\":\"");
+    print_bytes(&stop);
+    print_str("\",\"pool_size\":");
+    print_uint(rows as u64);
+}
+
+fn everything(pool: &[u64], features: usize, rows: usize) -> u8 uses alloc, io {
+    let mut order: Vec<usize> = vec_new();
+    let mut outputs: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut order, rows) && vec_try_reserve(&mut outputs, rows);
+    for i in 0usize..rows {
+        let answer = ask(&pool, features, i);
+        vec_push(&mut order, i);
+        vec_push(&mut outputs, answer);
+    }
+    if !learned(&pool, features, &order, &outputs) { return 1; }
+    policy(b"all", rows, rows, b"complete", rows);
+    print_str("}\n");
+    0
+}
+
+fn main() -> u8 uses alloc, env, io {
+    let features = plane_input::FEATURES;
+    let mut rows = 1usize;
+    for j in 0usize..features { rows = rows * plane_input::size(j); }
+    let limit = budget();
+    if limit == NONE {
+        report::fail(b"--probes needs a whole number from 2 to 256, or all");
+        return 2;
+    }
+    if limit > rows {
+        report::fail(b"--probes exceeds the number of different inputs");
+        return 2;
+    }
+    let x = pool(features, rows);
+    if limit == 0 { return everything(&x, features, rows); }
+    let mut s = cuts::start(&x, features, limit);
+    while s.stop == cuts::ASKING {
+        let answer = ask(&x, features, s.next);
+        cuts::tell(&mut s, &x, answer);
+    }
+    if s.stop == cuts::INTERPOLATION {
+        let mut v = views::resume(&x, features, limit, &s.order, &s.outputs);
+        while v.next != NONE {
+            let answer = ask(&x, features, v.next);
+            views::tell(&mut v, answer);
+        }
+        if !learned(&x, features, &v.order, &v.outputs) { return 1; }
+        policy(b"projected-cuts-v1", limit, v.order.len(), b"interpolation", rows);
+        print_str(",\"indices\":");
+        report::list(&v.order);
+    } else {
+        if !learned(&x, features, &s.order, &s.outputs) { return 1; }
+        if s.stop == cuts::AGREEMENT { policy(b"projected-cuts-v1", limit, s.order.len(), b"agreement", rows); }
+        else { policy(b"projected-cuts-v1", limit, s.order.len(), b"budget", rows); }
+        print_str(",\"indices\":");
+        report::list(&s.order);
+    }
+    print_str(",\"remaining\":");
+    report::list(&s.remaining);
+    print_str(",\"refinements\":");
+    print_uint(s.refinements as u64);
+    print_str("}\n");
+    0
+}

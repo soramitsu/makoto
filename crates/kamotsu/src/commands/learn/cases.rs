@@ -84,9 +84,7 @@ modules = ["{module}"]
     let report: Value =
         serde_json::from_slice(&fs::read(dest.join("learn.json")).unwrap()).unwrap();
     assert_eq!(report["selection"], "static");
-    let Source::Teacher(name) = &options.source else {
-        unreachable!()
-    };
+    let Source::Teacher(name) = &options.source;
     assert_eq!(report["item"], name.to_string());
     assert_eq!(report["as"], options.target.to_string());
     let winner = report["selected_attempt"].as_u64().unwrap() as usize;

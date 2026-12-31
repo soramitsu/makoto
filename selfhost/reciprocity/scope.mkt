@@ -1,0 +1,535 @@
+// Scope pass over canonical 3.1.0 proof exports. Recompute free universe
+// parameters and loose term binders for every node of the shared DAG.
+// This pass does not type terms, establish positivity, validate reduction
+// rules, enforce the axiom boundary or bind the intended statement.
+mod universe;
+mod levelread;
+
+use levelread::Cursor;
+use levelread::Mapping;
+use levelread::Scope;
+use levelread::take;
+use levelread::number;
+
+#[derive(Copy)]
+struct Use {
+    lo: u64,
+    hi: u64,
+    // Least number of surrounding term binders required.
+    depth: usize,
+}
+
+fn base() -> Use {
+    Use { lo: 0, hi: 0, depth: 0 }
+}
+
+fn join(a: &Use, b: &Use) -> Use {
+    let depth = if a.depth > b.depth { a.depth } else { b.depth };
+    Use { lo: a.lo | b.lo, hi: a.hi | b.hi, depth: depth }
+}
+
+fn close(body: &Use, ty: &Use) -> Use {
+    let mut bound = Use { lo: body.lo, hi: body.hi, depth: body.depth };
+    if bound.depth > 0 { bound.depth -= 1; }
+    join(&bound,&ty)
+}
+
+fn boolean(s: &[u8], p: &mut Cursor) -> bool {
+    take(&s,&mut p,b"true") || take(&s,&mut p,b"false")
+}
+
+// Ignore the payload of names and literal strings. No expression
+// references may be inferred from text occurring inside a string.
+fn string(s: &[u8], p: &mut Cursor) -> bool {
+    if !take(&s,&mut p,b"\"") { return false; }
+    while p.at < s.len() {
+        let c = s[p.at];
+        p.at += 1;
+        if c == 34 { return true; }
+        if c < 32 { return false; }
+        if c == 92 {
+            if p.at >= s.len() { return false; }
+            let escaped = s[p.at];
+            p.at += 1;
+            if escaped == 117 {
+                for j in 0usize..4 {
+                    if p.at >= s.len() { return false; }
+                    let h = s[p.at];
+                    if !(h >= 48 && h <= 57) && !(h >= 65 && h <= 70)
+                        && !(h >= 97 && h <= 102) { return false; }
+                    p.at += 1;
+                }
+            } else if escaped != 34 && escaped != 47 && escaped != 92 && escaped != 98
+                && escaped != 102 && escaped != 110 && escaped != 114 && escaped != 116 { return false; }
+        }
+    }
+    false
+}
+
+fn name(s: &[u8], p: &mut Cursor, next: usize) -> Option<()> {
+    let id = number(&s,&mut p)?;
+    if id != next { return None; }
+    if take(&s,&mut p,b",\"num\":{\"i\":") {
+        let suffix = number(&s,&mut p)?;
+        if !take(&s,&mut p,b",\"pre\":") { return None; }
+        let parent = number(&s,&mut p)?;
+        if parent >= id { return None; }
+    } else {
+        if !take(&s,&mut p,b",\"str\":{\"pre\":") { return None; }
+        let parent = number(&s,&mut p)?;
+        if parent >= id || !take(&s,&mut p,b",\"str\":") || !string(&s,&mut p) { return None; }
+    }
+    if !take(&s,&mut p,b"}}") { return None; }
+    Some(())
+}
+
+// Each nonzero name slot starts unused. A constant occurrence records
+// arity+1. A declaration reconciles it and sets the bit 64. Constructors
+// and recursors can occur inside the inductive block before it is emitted.
+fn arity(names: &mut [u8], id: usize, n: usize, declared: bool) -> bool {
+    if id == 0 || id >= names.len() || n > 31 { return false; }
+    let code = (n as u8)+1;
+    let prior = names[id];
+    if prior != 0 && (prior & 63) != code { return false; }
+    if declared {
+        if prior >= 64 { return false; }
+        names[id] = code+64;
+    } else if prior == 0 { names[id] = code; }
+    true
+}
+
+fn term(s: &[u8], p: &mut Cursor, terms: &[Use]) -> Option<Use> {
+    let id = number(&s,&mut p)?;
+    if id >= terms.len() { return None; }
+    Some(terms[id])
+}
+
+fn level(s: &[u8], p: &mut Cursor, map: &Mapping) -> Option<Use> {
+    let raw = number(&s,&mut p)?;
+    let vars = levelread::support(&map,raw)?;
+    Some(Use { lo: vars.lo, hi: vars.hi, depth: 0 })
+}
+
+fn constant(s: &[u8], p: &mut Cursor, map: &Mapping, names: &mut [u8]) -> Option<Use> {
+    let id = number(&s,&mut p)?;
+    if !take(&s,&mut p,b",\"us\":[") { return None; }
+    let mut n = 0usize;
+    let mut needed = base();
+    if !take(&s,&mut p,b"]") {
+        while true {
+            let vars = level(&s,&mut p,&map)?;
+            needed = join(&needed,&vars);
+            n += 1;
+            if take(&s,&mut p,b"]") { break; }
+            if !take(&s,&mut p,b",") { return None; }
+        }
+    }
+    if !take(&s,&mut p,b"}") || !arity(&mut names,id,n,false) { return None; }
+    Some(needed)
+}
+
+fn binder(s: &[u8], p: &mut Cursor, terms: &[Use], count: usize, local: bool) -> Option<Use> {
+    if local {
+        if !take(&s,&mut p,b"{\"body\":") { return None; }
+    } else {
+        if !take(&s,&mut p,b"{\"binderInfo\":") || !string(&s,&mut p)
+            || !take(&s,&mut p,b",\"body\":") { return None; }
+    }
+    let body = term(&s,&mut p,&terms)?;
+    if !take(&s,&mut p,b",\"name\":") { return None; }
+    let label = number(&s,&mut p)?;
+    if label >= count { return None; }
+    if local && (!take(&s,&mut p,b",\"nondep\":") || !boolean(&s,&mut p)) { return None; }
+    if !take(&s,&mut p,b",\"type\":") { return None; }
+    let ty = term(&s,&mut p,&terms)?;
+    let mut needed = close(&body,&ty);
+    if local {
+        if !take(&s,&mut p,b",\"value\":") { return None; }
+        let value = term(&s,&mut p,&terms)?;
+        needed = join(&needed,&value);
+    }
+    if !take(&s,&mut p,b"}") { return None; }
+    Some(needed)
+}
+
+fn expression(s: &[u8], p: &mut Cursor, terms: &[Use], map: &Mapping, names: &mut [u8]) -> Option<Use> {
+    let mut needed = base();
+    if take(&s,&mut p,b"{\"ie\":") {
+        let index = number(&s,&mut p)?;
+        if index != terms.len() { return None; }
+        if take(&s,&mut p,b",\"sort\":") {
+            return level(&s,&mut p,&map);
+        }
+        if take(&s,&mut p,b",\"lam\":") {
+            return binder(&s,&mut p,&terms,names.len(),false);
+        }
+        if take(&s,&mut p,b",\"letE\":") {
+            return binder(&s,&mut p,&terms,names.len(),true);
+        }
+        if take(&s,&mut p,b",\"proj\":{\"idx\":") {
+            let idx = number(&s,&mut p)?;
+            if !take(&s,&mut p,b",\"struct\":") { return None; }
+            let target = term(&s,&mut p,&terms)?;
+            if !take(&s,&mut p,b",\"typeName\":") { return None; }
+            let ty = number(&s,&mut p)?;
+            if ty == 0 || ty >= names.len() || !take(&s,&mut p,b"}") { return None; }
+            return Some(target);
+        }
+        if take(&s,&mut p,b",\"natVal\":") || take(&s,&mut p,b",\"strVal\":") {
+            if !string(&s,&mut p) { return None; }
+            return Some(needed);
+        }
+        return None;
+    }
+    if take(&s,&mut p,b"{\"app\":{\"arg\":") {
+        let arg = term(&s,&mut p,&terms)?;
+        if !take(&s,&mut p,b",\"fn\":") { return None; }
+        let f = term(&s,&mut p,&terms)?;
+        if !take(&s,&mut p,b"}") { return None; }
+        needed = join(&arg,&f);
+    } else if take(&s,&mut p,b"{\"bvar\":") {
+        let bvar = number(&s,&mut p)?;
+        needed.depth = bvar+1;
+    } else if take(&s,&mut p,b"{\"const\":{\"name\":") {
+        let c = constant(&s,&mut p,&map,&mut names)?;
+        needed = c;
+    } else if take(&s,&mut p,b"{\"forallE\":") {
+        let pi = binder(&s,&mut p,&terms,names.len(),false)?;
+        needed = pi;
+    } else { return None; }
+    if !take(&s,&mut p,b",\"ie\":") { return None; }
+    let id = number(&s,&mut p)?;
+    if id != terms.len() { return None; }
+    Some(needed)
+}
+
+const AXIOM: u8 = 1;
+const QUOT: u8 = 2;
+const DEFINITION: u8 = 3;
+const OPAQUE: u8 = 4;
+const THEOREM: u8 = 5;
+const CTOR: u8 = 6;
+const REC: u8 = 7;
+const FAMILY: u8 = 8;
+
+fn ids(s: &[u8], p: &mut Cursor, limit: usize) -> bool {
+    if take(&s,&mut p,b"]") { return true; }
+    while true {
+        match number(&s,&mut p) {
+            None => { return false; },
+            Some(i) => { if i == 0 || i >= limit { return false; } },
+        }
+        if take(&s,&mut p,b"]") { return true; }
+        if !take(&s,&mut p,b",") { return false; }
+    }
+    false
+}
+
+fn preamble(s: &[u8], p: &mut Cursor, kind: u8, limit: usize) -> Option<()> {
+    if kind == AXIOM {
+        if !take(&s,&mut p,b"{\"isUnsafe\":false") { return None; }
+    } else if kind == QUOT {
+        if !take(&s,&mut p,b"{\"kind\":") || !string(&s,&mut p) { return None; }
+    } else if kind == CTOR {
+        if !take(&s,&mut p,b"{\"cidx\":") { return None; }
+        let idx = number(&s,&mut p)?;
+        if !take(&s,&mut p,b",\"induct\":") { return None; }
+        let family = number(&s,&mut p)?;
+        if family == 0 || family >= limit || !take(&s,&mut p,b",\"isUnsafe\":false") { return None; }
+    } else {
+        if !take(&s,&mut p,b"{\"all\":[") || !ids(&s,&mut p,limit) { return None; }
+        if kind == DEFINITION {
+            if !take(&s,&mut p,b",\"hints\":") { return None; }
+            if take(&s,&mut p,b"{\"regular\":") {
+                let weight = number(&s,&mut p)?;
+                if !take(&s,&mut p,b"}") { return None; }
+            } else if !string(&s,&mut p) { return None; }
+        }
+        if kind == FAMILY {
+            if !take(&s,&mut p,b",\"ctors\":[") || !ids(&s,&mut p,limit)
+                || !take(&s,&mut p,b",\"isRec\":") || !boolean(&s,&mut p)
+                || !take(&s,&mut p,b",\"isReflexive\":") || !boolean(&s,&mut p) { return None; }
+        }
+        if kind == OPAQUE || kind == FAMILY || kind == REC {
+            if !take(&s,&mut p,b",\"isUnsafe\":false") { return None; }
+        }
+        if kind == REC && (!take(&s,&mut p,b",\"k\":") || !boolean(&s,&mut p)) { return None; }
+    }
+    if !take(&s,&mut p,b",\"levelParams\":[") { return None; }
+    Some(())
+}
+
+fn rules(s: &[u8], p: &mut Cursor, terms: &[Use], limit: usize) -> Option<Use> {
+    if !take(&s,&mut p,b",\"rules\":[") { return None; }
+    let mut needed = base();
+    if take(&s,&mut p,b"]") { return Some(needed); }
+    while true {
+        if !take(&s,&mut p,b"{\"ctor\":") { return None; }
+        let ctor = number(&s,&mut p)?;
+        if ctor == 0 || ctor >= limit || !take(&s,&mut p,b",\"nfields\":") { return None; }
+        let fields = number(&s,&mut p)?;
+        if !take(&s,&mut p,b",\"rhs\":") { return None; }
+        let rhs = term(&s,&mut p,&terms)?;
+        needed = join(&needed,&rhs);
+        if !take(&s,&mut p,b"}") { return None; }
+        if take(&s,&mut p,b"]") { break; }
+        if !take(&s,&mut p,b",") { return None; }
+    }
+    Some(needed)
+}
+
+fn declaration(s: &[u8], p: &mut Cursor, kind: u8, terms: &[Use], map: &Mapping, names: &mut [u8]) -> Option<()> {
+    preamble(&s,&mut p,kind,names.len())?;
+    let mut params = [0usize; 31];
+    let mut n = 0usize;
+    if !take(&s,&mut p,b"]") {
+        while true {
+            let key = number(&s,&mut p)?;
+            if key == 0 || key >= names.len() || n >= params.len() { return None; }
+            params[n] = key;
+            n += 1;
+            if take(&s,&mut p,b"]") { break; }
+            if !take(&s,&mut p,b",") { return None; }
+        }
+    }
+    if !take(&s,&mut p,b",\"name\":") { return None; }
+    let name = number(&s,&mut p)?;
+    if !arity(&mut names,name,n,true) { return None; }
+    if kind == CTOR {
+        if !take(&s,&mut p,b",\"numFields\":") { return None; }
+        let fields = number(&s,&mut p)?;
+    } else if kind == FAMILY || kind == REC {
+        if !take(&s,&mut p,b",\"numIndices\":") { return None; }
+        let indices = number(&s,&mut p)?;
+        if kind == FAMILY {
+            if !take(&s,&mut p,b",\"numNested\":") { return None; }
+            let nested = number(&s,&mut p)?;
+        } else {
+            if !take(&s,&mut p,b",\"numMinors\":") { return None; }
+            let minors = number(&s,&mut p)?;
+            if !take(&s,&mut p,b",\"numMotives\":") { return None; }
+            let motives = number(&s,&mut p)?;
+        }
+    }
+    if kind == CTOR || kind == FAMILY || kind == REC {
+        if !take(&s,&mut p,b",\"numParams\":") { return None; }
+        let arity_count = number(&s,&mut p)?;
+    }
+    let mut needed = base();
+    if kind == REC {
+        let refs = rules(&s,&mut p,&terms,names.len())?;
+        needed = refs;
+    }
+    if kind == DEFINITION && !take(&s,&mut p,b",\"safety\":\"safe\"") { return None; }
+    if !take(&s,&mut p,b",\"type\":") { return None; }
+    let ty = term(&s,&mut p,&terms)?;
+    needed = join(&needed,&ty);
+    if kind == DEFINITION || kind == OPAQUE || kind == THEOREM {
+        if !take(&s,&mut p,b",\"value\":") { return None; }
+        let value = term(&s,&mut p,&terms)?;
+        needed = join(&needed,&value);
+    }
+    let vars = Scope { lo: needed.lo, hi: needed.hi };
+    if !take(&s,&mut p,b"}") || needed.depth != 0 || !levelread::allows(&map,&vars,&params[0..n]) { return None; }
+    Some(())
+}
+
+fn group(s: &[u8], p: &mut Cursor, kind: u8, terms: &[Use], map: &Mapping, names: &mut [u8]) -> Option<usize> {
+    if take(&s,&mut p,b"]") { return Some(0usize); }
+    let mut n = 0usize;
+    while true {
+        declaration(&s,&mut p,kind,&terms,&map,&mut names)?;
+        n += 1;
+        if take(&s,&mut p,b"]") { break; }
+        if !take(&s,&mut p,b",") { return None; }
+    }
+    Some(n)
+}
+
+fn record(s: &[u8], names: &mut Vec<u8>, terms: &mut Vec<Use>, map: &mut Mapping,
+          l: &mut universe::Levels) -> Option<usize> uses alloc {
+    if s.len() < 8 || s[0] != 123 || s[1] != 34 { return None; }
+    let mut p = Cursor { at: 0 };
+    if take(&s,&mut p,b"{\"in\":") {
+        name(&s,&mut p,names.len())?;
+        if p.at != s.len() || names.len() > 2000000 || !vec_try_reserve(&mut names,1) { return None; }
+        vec_push(&mut names,0u8);
+        return Some(0usize);
+    }
+    if take(&s,&mut p,b"{\"il\":") {
+        if !levelread::record(&mut map,&mut l,names.len()-1,&s) { return None; }
+        return Some(0usize);
+    }
+    let mut count = 1usize;
+    if take(&s,&mut p,b"{\"inductive\":{\"ctors\":[") {
+        let ctors = group(&s,&mut p,CTOR,&terms,&map,&mut names)?;
+        if !take(&s,&mut p,b",\"recs\":[") { return None; }
+        let recs = group(&s,&mut p,REC,&terms,&map,&mut names)?;
+        if !take(&s,&mut p,b",\"types\":[") { return None; }
+        let types = group(&s,&mut p,FAMILY,&terms,&map,&mut names)?;
+        if types == 0 || !take(&s,&mut p,b"}") { return None; }
+        count = ctors+recs+types;
+    } else {
+        let mut kind = 0u8;
+        if take(&s,&mut p,b"{\"thm\":") { kind = THEOREM; }
+        else if take(&s,&mut p,b"{\"def\":") { kind = DEFINITION; }
+        else if take(&s,&mut p,b"{\"opaque\":") { kind = OPAQUE; }
+        else if take(&s,&mut p,b"{\"axiom\":") { kind = AXIOM; }
+        else if take(&s,&mut p,b"{\"quot\":") { kind = QUOT; }
+        if kind != 0 {
+            declaration(&s,&mut p,kind,&terms,&map,&mut names)?;
+        } else {
+            let needed = expression(&s,&mut p,&terms,&map,&mut names)?;
+            if terms.len() >= 25000000 || !vec_try_reserve(&mut terms,1) { return None; }
+            vec_push(&mut terms,needed);
+            count = 0;
+        }
+    }
+    if !take(&s,&mut p,b"}") || p.at != s.len() { return None; }
+    Some(count)
+}
+
+#[derive(Copy)]
+struct Count {
+    lines: usize,
+    expressions: usize,
+    levels: usize,
+    declarations: usize,
+}
+
+fn scan(fd: i64, count: &mut Count) -> Option<()> uses fs, alloc {
+    let mut l = universe::empty();
+    let mut map = levelread::empty();
+    let mut terms: Vec<Use> = vec_new();
+    let mut names: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut names,1) { return None; }
+    vec_push(&mut names,0u8);
+    let mut block = [0u8;32768];
+    let mut line = [0u8;4096];
+    let mut used = 0usize;
+    while true {
+        let got = os_read(fd,&mut block,0,32768);
+        if got < 0 { return None; }
+        if got == 0 { break; }
+        let n = got as usize;
+        let mut pos = 0usize;
+        while pos < n {
+            let first = pos;
+            while pos < n && block[pos] != 10 { pos += 1; }
+            let width = pos-first;
+            if width > line.len()-used { return None; }
+            for i in 0usize..width { line[used+i] = block[first+i]; }
+            used += width;
+            if pos < n {
+                count.lines += 1;
+                if count.lines == 1 {
+                    let mut p = Cursor { at: 0 };
+                    if !take(&line[0..used],&mut p,b"{\"meta\":{\"exporter\":{\"name\":\"lean4export\",\"version\":\"3.1.0\"},\"format\":{\"version\":\"3.1.0\"},\"lean\":{\"githash\":\"611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9\",\"version\":\"4.36.0\"}}}")
+                        || p.at != used { return None; }
+                } else {
+                    let added = record(&line[0..used],&mut names,&mut terms,&mut map,&mut l)?;
+                    count.declarations += added;
+                }
+                used = 0;
+                pos += 1;
+            }
+        }
+    }
+    if used != 0 || count.declarations == 0 { return None; }
+    for i in 1usize..names.len() {
+        if names[i] > 0 && names[i] < 64 { return None; }
+    }
+    count.expressions = terms.len();
+    count.levels = levelread::size(&map)-1;
+    Some(())
+}
+
+fn main() -> u8 uses fs, env, io, alloc {
+    let mut path = [0u8;4096];
+    let mut extra = [0u8;1];
+    let n = os_arg(1,&mut path);
+    if n <= 0 || os_arg(2,&mut extra) != -2 {
+        eprint_bytes(b"usage: scope FILE.ndjson\n");
+        return 2;
+    }
+    let fd = os_open(&path,n as usize,0);
+    if fd < 0 { return 1; }
+    let mut count = Count { lines: 0, expressions: 0, levels: 0, declarations: 0 };
+    let ok = scan(fd,&mut count);
+    if os_close(fd) != 0 || ok == None {
+        eprint_bytes(b"Invalid export, level arity or binder scope\n");
+        return 1;
+    }
+    print_str("Scope checked for ");
+    print_uint(count.declarations as u64);
+    print_str(" declarations, ");
+    print_uint(count.expressions as u64);
+    print_str(" expressions and ");
+    print_uint(count.levels as u64);
+    print_str(" level records. Term checking required.\n");
+    0
+}
+
+// Build a shared graph once per attempt so even a failed declaration
+// cannot leave state behind for the next check. Its roots exercise scope
+// only. The graph is not offered as a derivation of a proposition.
+fn fixture(row: &[u8]) -> Option<usize> uses alloc {
+    let mut l = universe::empty();
+    let mut map = levelread::empty();
+    let mut terms: Vec<Use> = vec_new();
+    let mut names: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut names,5) { return None; }
+    for i in 0usize..5 { vec_push(&mut names,0u8); }
+    record(b"{\"il\":1,\"param\":1}",&mut names,&mut terms,&mut map,&mut l)?;
+    record(b"{\"il\":2,\"param\":2}",&mut names,&mut terms,&mut map,&mut l)?;
+    record(b"{\"il\":3,\"imax\":[2,0]}",&mut names,&mut terms,&mut map,&mut l)?;
+    record(b"{\"ie\":0,\"sort\":0}",&mut names,&mut terms,&mut map,&mut l)?;
+    record(b"{\"ie\":1,\"sort\":1}",&mut names,&mut terms,&mut map,&mut l)?;
+    record(b"{\"ie\":2,\"sort\":3}",&mut names,&mut terms,&mut map,&mut l)?;
+    record(b"{\"bvar\":0,\"ie\":3}",&mut names,&mut terms,&mut map,&mut l)?;
+    record(b"{\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":0,\"type\":0},\"ie\":4}",&mut names,&mut terms,&mut map,&mut l)?;
+    record(b"{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":3,\"name\":0,\"type\":2}}",&mut names,&mut terms,&mut map,&mut l)?;
+    record(b"{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[1],\"name\":4,\"type\":1}}",&mut names,&mut terms,&mut map,&mut l)?;
+    record(b"{\"const\":{\"name\":4,\"us\":[3]},\"ie\":6}",&mut names,&mut terms,&mut map,&mut l)?;
+    record(b"{\"ie\":7,\"letE\":{\"body\":3,\"name\":0,\"nondep\":false,\"type\":0,\"value\":3}}",&mut names,&mut terms,&mut map,&mut l)?;
+    record(b"{\"app\":{\"arg\":1,\"fn\":6},\"ie\":8}",&mut names,&mut terms,&mut map,&mut l)?;
+    record(&row,&mut names,&mut terms,&mut map,&mut l)
+}
+
+#[test]
+fn declaration_scope() uses alloc {
+    assert fixture(b"{\"thm\":{\"all\":[3],\"levelParams\":[1,2],\"name\":3,\"type\":4,\"value\":8}}") == Some(1usize);
+    assert fixture(b"{\"thm\":{\"all\":[3],\"levelParams\":[1,2],\"name\":3,\"type\":4,\"value\":5}}") == Some(1usize);
+    // A semantic zero (imax(v,0)) is still syntactically open in v.
+    assert fixture(b"{\"thm\":{\"all\":[3],\"levelParams\":[1],\"name\":3,\"type\":2,\"value\":4}}") == None;
+    assert fixture(b"{\"thm\":{\"all\":[3],\"levelParams\":[1],\"name\":3,\"type\":4,\"value\":5}}") == None;
+    assert fixture(b"{\"thm\":{\"all\":[3],\"levelParams\":[1],\"name\":3,\"type\":4,\"value\":8}}") == None;
+    assert fixture(b"{\"thm\":{\"all\":[3],\"levelParams\":[2],\"name\":3,\"type\":4,\"value\":8}}") == None;
+    assert fixture(b"{\"thm\":{\"all\":[3],\"levelParams\":[1,1],\"name\":3,\"type\":1,\"value\":4}}") == None;
+    assert fixture(b"{\"thm\":{\"all\":[3],\"levelParams\":[],\"name\":3,\"type\":4,\"value\":3}}") == None;
+    assert fixture(b"{\"thm\":{\"all\":[3],\"levelParams\":[],\"name\":3,\"type\":4,\"value\":7}}") == None;
+    assert fixture(b"{\"thm\":{\"all\":[3],\"levelParams\":[],\"name\":3,\"type\":4,\"value\":9}}") == None;
+}
+
+#[test]
+fn reference_scope() uses alloc {
+    assert fixture(b"{\"const\":{\"name\":4,\"us\":[2]},\"ie\":9}") == Some(0usize);
+    assert fixture(b"{\"const\":{\"name\":4,\"us\":[4]},\"ie\":9}") == None;
+    assert fixture(b"{\"const\":{\"name\":4,\"us\":[]},\"ie\":9}") == None;
+    assert fixture(b"{\"const\":{\"name\":4,\"us\":[2,1]},\"ie\":9}") == None;
+    assert fixture(b"{\"ie\":9,\"sort\":4}") == None;
+    assert fixture(b"{\"ie\":8,\"sort\":1}") == None;
+    assert fixture(b"{\"app\":{\"arg\":9,\"fn\":6},\"ie\":9}") == None;
+    assert fixture(b"{\"ie\":9,\"proj\":{\"idx\":0,\"struct\":10,\"typeName\":4}}") == None;
+    let mut state = [0u8; 4];
+    assert arity(&mut state,3,1,false) && !arity(&mut state,3,2,true);
+    assert arity(&mut state,3,1,true) && !arity(&mut state,3,1,true);
+}
+
+#[test]
+fn recursor_scope() uses alloc {
+    let good = b"{\"inductive\":{\"ctors\":[],\"recs\":[{\"all\":[2],\"isUnsafe\":false,\"k\":false,\"levelParams\":[2],\"name\":3,\"numIndices\":0,\"numMinors\":1,\"numMotives\":1,\"numParams\":0,\"rules\":[{\"ctor\":4,\"nfields\":0,\"rhs\":5}],\"type\":0}],\"types\":[{\"all\":[2],\"ctors\":[],\"isRec\":false,\"isReflexive\":false,\"isUnsafe\":false,\"levelParams\":[],\"name\":2,\"numIndices\":0,\"numNested\":0,\"numParams\":0,\"type\":0}]}}";
+    let bad = b"{\"inductive\":{\"ctors\":[],\"recs\":[{\"all\":[2],\"isUnsafe\":false,\"k\":false,\"levelParams\":[1],\"name\":3,\"numIndices\":0,\"numMinors\":1,\"numMotives\":1,\"numParams\":0,\"rules\":[{\"ctor\":4,\"nfields\":0,\"rhs\":5}],\"type\":0}],\"types\":[{\"all\":[2],\"ctors\":[],\"isRec\":false,\"isReflexive\":false,\"isUnsafe\":false,\"levelParams\":[],\"name\":2,\"numIndices\":0,\"numNested\":0,\"numParams\":0,\"type\":0}]}}";
+    assert fixture(&good) == Some(2usize);
+    assert fixture(&bad) == None;
+}

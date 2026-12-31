@@ -1,0 +1,933 @@
+; The symbolic level comparison in universe.mkt, over arbitrary parameters.
+; Represent a natural level n by the strict lower cut {i | i < n}.
+; Inclusion is order, union is maximum, membership of zero is positivity.
+; The index algebra needs only freeness of zero and successor. Finiteness
+; of a *level* comes from closure under successor, below. No axiom or
+; finite enumeration of assignments is involved.
+(sort UvI)
+(sort UvP)
+(const UvZ UvI)
+(const UvS (-> UvI UvI))
+(type UvCut (-> UvI Prop))
+(type UvVec (-> UvP UvCut))
+(type UvSet (-> UvP Prop))
+(type UvExpr (-> UvVec UvCut))
+(def UvEq (-> UvI UvI Prop)
+  (fn i UvI j UvI (Pi p UvCut (-> (p i) (p j)))))
+(thm UvRefl (Pi i UvI (UvEq i i))
+  (fn i UvI p UvCut h (p i) h))
+(thm UvSym (Pi i UvI j UvI (-> (UvEq i j) (UvEq j i)))
+  (fn i UvI j UvI h (UvEq i j) (h (fn k UvI (UvEq k i)) (UvRefl i))))
+(def UvFree Prop
+  (And (Pi i UvI (Not (UvEq UvZ (UvS i))))
+       (Pi i UvI j UvI (-> (UvEq (UvS i) (UvS j)) (UvEq i j)))))
+(thm UvSeparate (-> UvFree (Pi i UvI (Not (UvEq UvZ (UvS i)))))
+  (fn h UvFree
+    (left (Pi i UvI (Not (UvEq UvZ (UvS i))))
+      (Pi i UvI j UvI (-> (UvEq (UvS i) (UvS j)) (UvEq i j))) h)))
+(thm UvInject (-> UvFree (Pi i UvI j UvI (-> (UvEq (UvS i) (UvS j)) (UvEq i j))))
+  (fn h UvFree
+    (right (Pi i UvI (Not (UvEq UvZ (UvS i))))
+      (Pi i UvI j UvI (-> (UvEq (UvS i) (UvS j)) (UvEq i j))) h)))
+(def UvLe (-> UvCut UvCut Prop)
+  (fn x UvCut y UvCut (Pi i UvI (-> (x i) (y i)))))
+(def UvSame (-> UvCut UvCut Prop)
+  (fn x UvCut y UvCut (And (UvLe x y) (UvLe y x))))
+(thm UvId (Pi x UvCut (UvLe x x)) (fn x UvCut i UvI h (x i) h))
+(thm UvBoth (Pi x UvCut y UvCut (-> (UvLe x y) (UvLe y x) (UvSame x y)))
+  (fn x UvCut y UvCut (pair (UvLe x y) (UvLe y x))))
+(thm UvForward (Pi x UvCut y UvCut (-> (UvSame x y) (UvLe x y)))
+  (fn x UvCut y UvCut (left (UvLe x y) (UvLe y x))))
+(thm UvBackward (Pi x UvCut y UvCut (-> (UvSame x y) (UvLe y x)))
+  (fn x UvCut y UvCut (right (UvLe x y) (UvLe y x))))
+(thm UvChain (Pi x UvCut y UvCut z UvCut (-> (UvLe x y) (UvLe y z) (UvLe x z)))
+  (fn x UvCut y UvCut z UvCut a (UvLe x y) b (UvLe y z) i UvI h (x i) (b i (a i h))))
+(thm UvTrans (Pi x UvCut y UvCut z UvCut (-> (UvSame x y) (UvSame y z) (UvSame x z)))
+  (fn x UvCut y UvCut z UvCut a (UvSame x y) b (UvSame y z)
+    (UvBoth x z (UvChain x y z (UvForward x y a) (UvForward y z b))
+                (UvChain z y x (UvBackward y z b) (UvBackward x y a)))))
+(def UvZero UvCut (fn i UvI False))
+(def UvMax (-> UvCut UvCut UvCut)
+  (fn x UvCut y UvCut i UvI (Or (x i) (y i))))
+(def UvIMax (-> UvCut UvCut UvCut)
+  (fn x UvCut y UvCut i UvI (And (y UvZ) (UvMax x y i))))
+; On an offset encoded as d+1, advance every present offset. No
+; contribution is added to an absent (zero) column.
+(def UvNext (-> UvCut UvCut)
+  (fn x UvCut i UvI
+    (Pi r Prop (-> (-> (x i) r) (Pi d UvI (-> (x d) (UvEq (UvS d) i) r)) r))))
+(def UvSucc (-> UvCut UvCut)
+  (fn x UvCut i UvI (Or (UvEq UvZ i) (UvNext x i))))
+(thm UvStay (Pi x UvCut (UvLe x (UvNext x)))
+  (fn x UvCut i UvI h (x i) r Prop k (-> (x i) r)
+    step (Pi d UvI (-> (x d) (UvEq (UvS d) i) r)) (k h)))
+(thm UvStep (Pi x UvCut i UvI (-> (x i) (UvNext x (UvS i))))
+  (fn x UvCut i UvI h (x i) r Prop k (-> (x (UvS i)) r)
+    step (Pi d UvI (-> (x d) (UvEq (UvS d) (UvS i)) r)) (step i h (UvRefl (UvS i)))))
+(thm UvInc (Pi x UvCut (UvLe (UvNext x) (UvSucc x)))
+  (fn x UvCut i UvI (inr (UvEq UvZ i) (UvNext x i))))
+(thm UvPositive (Pi x UvCut (UvSucc x UvZ))
+  (fn x UvCut (inl (UvEq UvZ UvZ) (UvNext x UvZ) (UvRefl UvZ))))
+(thm UvSuccMono (Pi x UvCut y UvCut (-> (UvLe x y) (UvLe (UvSucc x) (UvSucc y))))
+  (fn x UvCut y UvCut l (UvLe x y) i UvI h (UvSucc x i)
+    (h (UvSucc y i)
+      (fn z (UvEq UvZ i) (z (UvSucc y) (UvPositive y)))
+      (fn n (UvNext x i)
+        (UvInc y i (n (UvNext y i)
+          (fn b (x i) (UvStay y i (l i b)))
+          (fn d UvI b (x d) e (UvEq (UvS d) i) (e (UvNext y) (UvStep y d (l d b))))))))))
+(thm UvSuccEq (Pi x UvCut y UvCut (-> (UvSame x y) (UvSame (UvSucc x) (UvSucc y))))
+  (fn x UvCut y UvCut e (UvSame x y)
+    (UvBoth (UvSucc x) (UvSucc y)
+      (UvSuccMono x y (UvForward x y e)) (UvSuccMono y x (UvBackward x y e)))))
+(thm UvMaxMono (Pi x UvCut y UvCut a UvCut b UvCut
+    (-> (UvLe x a) (UvLe y b) (UvLe (UvMax x y) (UvMax a b))))
+  (fn x UvCut y UvCut a UvCut b UvCut p (UvLe x a) q (UvLe y b) i UvI h (UvMax x y i)
+    (h (UvMax a b i) (fn u (x i) (inl (a i) (b i) (p i u)))
+                     (fn u (y i) (inr (a i) (b i) (q i u))))))
+(thm UvMaxEq (Pi x UvCut y UvCut a UvCut b UvCut
+    (-> (UvSame x a) (UvSame y b) (UvSame (UvMax x y) (UvMax a b))))
+  (fn x UvCut y UvCut a UvCut b UvCut p (UvSame x a) q (UvSame y b)
+    (UvBoth (UvMax x y) (UvMax a b)
+      (UvMaxMono x y a b (UvForward x a p) (UvForward y b q))
+      (UvMaxMono a b x y (UvBackward x a p) (UvBackward y b q)))))
+
+; UvShift t d i says i = d+n for some n in t. Both directions
+; of the recurrence for adding a successor follow by induction.
+(type UvRel (-> UvI UvI Prop))
+(def UvShift (-> UvCut UvRel)
+  (fn t UvCut d UvI i UvI
+    (Pi r UvRel (-> (UvLe t (r UvZ))
+      (Pi a UvI b UvI (-> (r a b) (r (UvS a) (UvS b)))) (r d i)))))
+(thm UvShiftBase (Pi t UvCut (UvLe t (UvShift t UvZ)))
+  (fn t UvCut i UvI h (t i) r UvRel z (UvLe t (r UvZ))
+      s (Pi a UvI b UvI (-> (r a b) (r (UvS a) (UvS b)))) (z i h)))
+(thm UvShiftRise (Pi t UvCut d UvI i UvI
+    (-> (UvShift t d i) (UvShift t (UvS d) (UvS i))))
+  (fn t UvCut d UvI i UvI h (UvShift t d i) r UvRel z (UvLe t (r UvZ))
+      s (Pi a UvI b UvI (-> (r a b) (r (UvS a) (UvS b)))) (s d i (h r z s))))
+(def UvSplit (-> UvCut UvRel)
+  (fn t UvCut d UvI i UvI
+    (Pi r UvRel (-> (UvLe t (r UvZ))
+      (Pi a UvI b UvI (-> (UvShift t a b) (r (UvS a) (UvS b)))) (r d i)))))
+(thm UvShiftSplit (Pi t UvCut d UvI i UvI (-> (UvShift t d i) (UvSplit t d i)))
+  (fn t UvCut d UvI i UvI h (UvShift t d i)
+    (h (UvSplit t)
+      (fn j UvI a (t j) r UvRel z (UvLe t (r UvZ))
+          s (Pi x UvI y UvI (-> (UvShift t x y) (r (UvS x) (UvS y)))) (z j a))
+      (fn u UvI v UvI a (UvSplit t u v) r UvRel z (UvLe t (r UvZ))
+          s (Pi x UvI y UvI (-> (UvShift t x y) (r (UvS x) (UvS y))))
+        (s u v (a (UvShift t) (UvShiftBase t) (UvShiftRise t)))))))
+(thm UvShiftZero (-> UvFree (Pi t UvCut (UvLe (UvShift t UvZ) t)))
+  (fn free UvFree t UvCut i UvI h (UvShift t UvZ i)
+    (UvShiftSplit t UvZ i h
+      (fn d UvI j UvI (-> (UvEq UvZ d) (t j)))
+      (fn j UvI b (t j) eq (UvEq UvZ UvZ) b)
+      (fn a UvI b UvI r (UvShift t a b) eq (UvEq UvZ (UvS a))
+        (UvSeparate free a eq (t (UvS b))))
+      (UvRefl UvZ))))
+(thm UvShiftLower (-> UvFree (Pi t UvCut d UvI i UvI (-> (UvShift t (UvS d) i)
+    (Pi r Prop (-> (Pi j UvI (-> (UvShift t d j) (UvEq (UvS j) i) r)) r)))))
+  (fn free UvFree t UvCut d UvI i UvI h (UvShift t (UvS d) i)
+      r Prop k (Pi j UvI (-> (UvShift t d j) (UvEq (UvS j) i) r))
+    (UvShiftSplit t (UvS d) i h
+      (fn a UvI b UvI (-> (UvEq a (UvS d)) (UvEq b i) r))
+      (fn j UvI m (t j) z (UvEq UvZ (UvS d)) e (UvEq j i) (UvSeparate free d z r))
+      (fn a UvI b UvI m (UvShift t a b) e (UvEq (UvS a) (UvS d)) f (UvEq (UvS b) i)
+        (k b (UvInject free a d e (fn n UvI (UvShift t n b)) m) f))
+      (UvRefl (UvS d)) (UvRefl i))))
+
+; Row semantics. A contribution comes from column zero (the baseline)
+; or a present offset d from one parameter and a shift of its residual.
+(def UvEval (-> UvCut UvVec UvVec UvCut)
+  (fn c UvCut o UvVec t UvVec i UvI
+    (Pi r Prop (-> (-> (c i) r)
+      (Pi p UvP d UvI (-> (o p d) (UvShift (t p) d i) r)) r))))
+(thm UvBase (Pi c UvCut o UvVec t UvVec (UvLe c (UvEval c o t)))
+  (fn c UvCut o UvVec t UvVec i UvI h (c i) r Prop b (-> (c i) r)
+      k (Pi p UvP d UvI (-> (o p d) (UvShift (t p) d i) r)) (b h)))
+(thm UvColumn (Pi c UvCut o UvVec t UvVec i UvI p UvP d UvI
+    (-> (o p d) (UvShift (t p) d i) (UvEval c o t i)))
+  (fn c UvCut o UvVec t UvVec i UvI p UvP d UvI h (o p d) s (UvShift (t p) d i)
+      r Prop b (-> (c i) r)
+      k (Pi q UvP e UvI (-> (o q e) (UvShift (t q) e i) r)) (k p d h s)))
+(def UvRowsLe (-> UvCut UvVec UvCut UvVec Prop)
+  (fn c UvCut o UvVec b UvCut a UvVec
+    (And (UvLe c b) (Pi p UvP (UvLe (o p) (a p))))))
+(thm UvComponentwise (Pi c UvCut o UvVec b UvCut a UvVec
+    (-> (UvRowsLe c o b a) (Pi t UvVec (UvLe (UvEval c o t) (UvEval b a t)))))
+  (fn c UvCut o UvVec b UvCut a UvVec h (UvRowsLe c o b a)
+      t UvVec i UvI m (UvEval c o t i)
+    (h (UvEval b a t i)
+      (fn l (UvLe c b) k (Pi p UvP (UvLe (o p) (a p)))
+        (m (UvEval b a t i)
+          (fn base (c i) (UvBase b a t i (l i base)))
+          (fn p UvP d UvI offset (o p d) s (UvShift (t p) d i)
+            (UvColumn b a t i p d (k p d offset) s)))))))
+(def UvOff UvVec (fn p UvP UvZero))
+(def UvUnit (-> UvP UvVec)
+  (fn p UvP q UvP d UvI (Pi r UvVec (-> (r p UvZ) (r q d)))))
+(def UvShiftCols (-> UvVec UvVec) (fn o UvVec p UvP (UvNext (o p))))
+(def UvMaxCols (-> UvVec UvVec UvVec)
+  (fn o UvVec a UvVec p UvP (UvMax (o p) (a p))))
+(thm UvEvalZero (Pi t UvVec (UvSame UvZero (UvEval UvZero UvOff t)))
+  (fn t UvVec (UvBoth UvZero (UvEval UvZero UvOff t)
+    (UvBase UvZero UvOff t)
+    (fn i UvI h (UvEval UvZero UvOff t i)
+      (h False (fn f False f)
+        (fn p UvP d UvI f False s (UvShift (t p) d i) f))))))
+(thm UvEvalUnit (-> UvFree (Pi p UvP t UvVec (UvSame (t p) (UvEval UvZero (UvUnit p) t))))
+  (fn free UvFree p UvP t UvVec (UvBoth (t p) (UvEval UvZero (UvUnit p) t)
+    (fn i UvI m (t p i) (UvColumn UvZero (UvUnit p) t i p UvZ
+       (fn r UvVec b (r p UvZ) b) (UvShiftBase (t p) i m)))
+    (fn i UvI m (UvEval UvZero (UvUnit p) t i)
+      (m (t p i) (fn f False (f (t p i)))
+        (fn q UvP d UvI h (UvUnit p q d)
+          (h (fn j UvP b UvI (-> (UvShift (t j) b i) (t p i)))
+             (UvShiftZero free (t p) i))))))))
+
+(thm UvEvalMax (Pi c UvCut o UvVec b UvCut a UvVec t UvVec
+    (UvSame (UvMax (UvEval c o t) (UvEval b a t))
+      (UvEval (UvMax c b) (UvMaxCols o a) t)))
+  (fn c UvCut o UvVec b UvCut a UvVec t UvVec
+    (let u (UvMax c b)
+    (let v (UvMaxCols o a)
+    (let x (UvEval c o t)
+    (let y (UvEval b a t)
+    (let z (UvEval u v t)
+      (UvBoth (UvMax x y) z
+        (fn i UvI h (UvMax x y i)
+          (h (z i)
+            (UvComponentwise c o u v
+              (pair (UvLe c u) (Pi p UvP (UvLe (o p) (v p)))
+                (fn j UvI (inl (c j) (b j))) (fn p UvP d UvI (inl (o p d) (a p d)))) t i)
+            (UvComponentwise b a u v
+              (pair (UvLe b u) (Pi p UvP (UvLe (a p) (v p)))
+                (fn j UvI (inr (c j) (b j))) (fn p UvP d UvI (inr (o p d) (a p d)))) t i)))
+        (fn i UvI h (z i)
+          (h (UvMax x y i)
+            (fn m (u i) (m (UvMax x y i)
+              (fn r (c i) (inl (x i) (y i) (UvBase c o t i r)))
+              (fn r (b i) (inr (x i) (y i) (UvBase b a t i r)))))
+            (fn p UvP d UvI m (v p d) s (UvShift (t p) d i)
+              (m (UvMax x y i)
+                (fn r (o p d) (inl (x i) (y i) (UvColumn c o t i p d r s)))
+                (fn r (a p d) (inr (x i) (y i) (UvColumn b a t i p d r s)))))))))))))))
+(thm UvEvalSucc (-> UvFree (Pi c UvCut o UvVec t UvVec
+    (UvSame (UvSucc (UvEval c o t)) (UvEval (UvSucc c) (UvShiftCols o) t))))
+  (fn free UvFree c UvCut o UvVec t UvVec
+    (let u (UvSucc c)
+    (let v (UvShiftCols o)
+    (let x (UvEval c o t)
+    (let y (UvEval u v t)
+      (UvBoth (UvSucc x) y
+        (fn i UvI h (UvSucc x i)
+          (h (y i)
+            (fn e (UvEq UvZ i) (e y (UvBase u v t UvZ (UvPositive c))))
+            (fn n (UvNext x i)
+              (n (y i)
+                (UvComponentwise c o u v
+                  (pair (UvLe c u) (Pi p UvP (UvLe (o p) (v p)))
+                    (fn j UvI a (c j) (UvInc c j (UvStay c j a)))
+                    (fn p UvP (UvStay (o p)))) t i)
+                (fn j UvI m (x j) e (UvEq (UvS j) i)
+                  (e y (m (y (UvS j))
+                    (fn a (c j) (UvBase u v t (UvS j) (UvInc c (UvS j) (UvStep c j a))))
+                    (fn p UvP d UvI a (o p d) s (UvShift (t p) d j)
+                      (UvColumn u v t (UvS j) p (UvS d)
+                        (UvStep (o p) d a) (UvShiftRise (t p) d j s))))))))))
+        (fn i UvI h (y i)
+          (h (UvSucc x i)
+            (UvSuccMono c x (UvBase c o t) i)
+            (fn p UvP d UvI m (v p d) s (UvShift (t p) d i)
+              (UvInc x i
+                (m (UvNext x i)
+                  (fn a (o p d) (UvStay x i (UvColumn c o t i p d a s)))
+                  (fn e UvI a (o p e) f (UvEq (UvS e) d)
+                    (UvShiftLower free (t p) e i
+                      (UvSym (UvS e) d f (fn k UvI (UvShift (t p) k i)) s) (UvNext x i)
+                      (fn j UvI w (UvShift (t p) e j) q (UvEq (UvS j) i)
+                        (q (UvNext x) (UvStep x j (UvColumn c o t j p e a w))))))))))))))))))
+
+; The positive variable branch stores a baseline of one and a two
+; in its own column. Its arbitrary residual t denotes the original
+; parameter minus one. The next lemmas justify splitting any finite
+; level, without an upper bound on that level.
+(def UvFinite (-> UvCut Prop)
+  (fn x UvCut (Pi p (-> UvCut Prop)
+    (-> (p UvZero) (Pi a UvCut (-> (p a) (p (UvSucc a)))) (p x)))))
+(def UvPrev (-> UvCut UvCut) (fn x UvCut i UvI (x (UvS i))))
+(def UvClosed (-> UvCut Prop) (fn x UvCut (UvLe (UvPrev x) x)))
+(thm UvDown (-> UvFree (Pi x UvCut (-> (UvClosed x) (UvLe (UvPrev (UvSucc x)) x))))
+  (fn free UvFree x UvCut closed (UvClosed x) i UvI h (UvSucc x (UvS i))
+    (h (x i)
+      (fn e (UvEq UvZ (UvS i)) (UvSeparate free i e (x i)))
+      (fn n (UvNext x (UvS i))
+        (n (x i) (closed i)
+          (fn j UvI a (x j) e (UvEq (UvS j) (UvS i)) (UvInject free j i e x a)))))))
+(thm UvCutSucc (-> UvFree (Pi x UvCut (-> (UvClosed x) (UvClosed (UvSucc x)))))
+  (fn free UvFree x UvCut h (UvClosed x) i UvI a (UvSucc x (UvS i))
+    (UvInc x i (UvStay x i (UvDown free x h i a)))))
+(thm UvCutPrev (-> UvFree (Pi x UvCut (-> (UvClosed x) (UvSame x (UvPrev (UvSucc x))))))
+  (fn free UvFree x UvCut h (UvClosed x)
+    (UvBoth x (UvPrev (UvSucc x))
+      (fn i UvI a (x i) (UvInc x (UvS i) (UvStep x i a))) (UvDown free x h))))
+(def UvBreak (-> UvCut Prop)
+  (fn x UvCut (And (-> (Not (x UvZ)) (UvSame x UvZero))
+                   (-> (x UvZ) (UvSame x (UvSucc (UvPrev x)))))))
+(thm UvSplitFinite (-> UvFree (Pi x UvCut (-> (UvFinite x) (UvBreak x))))
+  (fn free UvFree x UvCut h (UvFinite x)
+    (h (fn y UvCut (And (UvClosed y) (UvBreak y)))
+      (pair (UvClosed UvZero) (UvBreak UvZero)
+        (fn i UvI a False a)
+        (pair (-> (Not False) (UvSame UvZero UvZero))
+              (-> False (UvSame UvZero (UvSucc (UvPrev UvZero))))
+          (fn n (Not False) (UvBoth UvZero UvZero (UvId UvZero) (UvId UvZero)))
+          (fn f False (f (UvSame UvZero (UvSucc (UvPrev UvZero)))))))
+      (fn y UvCut a (And (UvClosed y) (UvBreak y))
+        (let c (left (UvClosed y) (UvBreak y) a)
+          (pair (UvClosed (UvSucc y)) (UvBreak (UvSucc y))
+            (UvCutSucc free y c)
+            (pair (-> (Not (UvSucc y UvZ)) (UvSame (UvSucc y) UvZero))
+                  (-> (UvSucc y UvZ) (UvSame (UvSucc y) (UvSucc (UvPrev (UvSucc y)))))
+              (fn n (Not (UvSucc y UvZ)) (n (UvPositive y) (UvSame (UvSucc y) UvZero)))
+              (fn p (UvSucc y UvZ) (UvSuccEq y (UvPrev (UvSucc y)) (UvCutPrev free y c)))))))
+      (UvBreak x) (fn c (UvClosed x) b (UvBreak x) b))))
+(def UvAssignment (-> UvVec Prop)
+  (fn v UvVec (Pi p UvP (UvFinite (v p)))))
+(def UvSubset (-> UvSet UvSet Prop)
+  (fn a UvSet b UvSet (Pi p UvP (-> (a p) (b p)))))
+(def UvActive (-> UvSet UvVec UvSet)
+  (fn test UvSet v UvVec p UvP (And (test p) (v p UvZ))))
+(thm UvRegionSubset (Pi test UvSet v UvVec (UvSubset (UvActive test v) test))
+  (fn test UvSet v UvVec p UvP (left (test p) (v p UvZ))))
+(def UvRest (-> UvSet UvVec UvVec)
+  (fn test UvSet v UvVec p UvP i UvI
+    (Or (And (Not (test p)) (v p i)) (And (test p) (v p (UvS i))))))
+(thm UvRestFree (Pi test UvSet v UvVec p UvP
+    (-> (Not (test p)) (UvSame (v p) (UvRest test v p))))
+  (fn test UvSet v UvVec p UvP n (Not (test p))
+    (UvBoth (v p) (UvRest test v p)
+      (fn i UvI a (v p i)
+        (inl (And (Not (test p)) (v p i)) (And (test p) (v p (UvS i)))
+          (pair (Not (test p)) (v p i) n a)))
+      (fn i UvI h (UvRest test v p i)
+        (h (v p i) (right (Not (test p)) (v p i))
+          (fn b (And (test p) (v p (UvS i))) (n (left (test p) (v p (UvS i)) b) (v p i))))))))
+(thm UvRestTest (Pi test UvSet v UvVec p UvP
+    (-> (test p) (UvSame (UvPrev (v p)) (UvRest test v p))))
+  (fn test UvSet v UvVec p UvP y (test p)
+    (UvBoth (UvPrev (v p)) (UvRest test v p)
+      (fn i UvI a (v p (UvS i))
+        (inr (And (Not (test p)) (v p i)) (And (test p) (v p (UvS i)))
+          (pair (test p) (v p (UvS i)) y a)))
+      (fn i UvI h (UvRest test v p i)
+        (h (v p (UvS i))
+          (fn b (And (Not (test p)) (v p i)) (left (Not (test p)) (v p i) b y (v p (UvS i))))
+          (right (test p) (v p (UvS i))))))))
+(thm UvRestZero (Pi test UvSet v UvVec p UvP
+    (-> UvFree (UvAssignment v) (test p) (Not (UvActive test v p)) (UvSame (v p) UvZero)))
+  (fn test UvSet v UvVec p UvP free UvFree ass (UvAssignment v)
+      y (test p) n (Not (UvActive test v p))
+    (UvSplitFinite free (v p) (ass p) (UvSame (v p) UvZero)
+      (fn f (-> (Not (v p UvZ)) (UvSame (v p) UvZero))
+          g (-> (v p UvZ) (UvSame (v p) (UvSucc (UvPrev (v p)))))
+        (f (fn a (v p UvZ) (n (pair (test p) (v p UvZ) y a))))))))
+(thm UvRestPositive (Pi test UvSet v UvVec p UvP
+    (-> UvFree (UvAssignment v) (UvActive test v p) (UvSame (v p) (UvSucc (UvRest test v p)))))
+  (fn test UvSet v UvVec p UvP free UvFree ass (UvAssignment v) a (UvActive test v p)
+    (UvSplitFinite free (v p) (ass p) (UvSame (v p) (UvSucc (UvRest test v p)))
+      (fn f (-> (Not (v p UvZ)) (UvSame (v p) UvZero))
+          g (-> (v p UvZ) (UvSame (v p) (UvSucc (UvPrev (v p)))))
+        (UvTrans (v p) (UvSucc (UvPrev (v p))) (UvSucc (UvRest test v p))
+          (g (right (test p) (v p UvZ) a))
+          (UvSuccEq (UvPrev (v p)) (UvRest test v p)
+            (UvRestTest test v p (left (test p) (v p UvZ) a))))))))
+
+; Positive masks in visit. An unconditional flag overrides every bit,
+; otherwise the mask tests whether any listed parameter is positive.
+(def UvTrue Prop (-> False False))
+(thm UvYes UvTrue (fn f False f))
+(def UvEmpty UvSet (fn p UvP False))
+(def UvSingle (-> UvP UvSet)
+  (fn p UvP q UvP (Pi r UvSet (-> (r p) (r q)))))
+(def UvUnion (-> UvSet UvSet UvSet) (fn a UvSet b UvSet p UvP (Or (a p) (b p))))
+(def UvMask (-> Prop UvSet UvSet Prop)
+  (fn a Prop b UvSet u UvSet
+    (Pi r Prop (-> (-> a r) (Pi p UvP (-> (b p) (u p) r)) r))))
+(thm UvFlag (Pi a Prop b UvSet u UvSet (-> a (UvMask a b u)))
+  (fn a Prop b UvSet u UvSet h a r Prop k (-> a r)
+    f (Pi p UvP (-> (b p) (u p) r)) (k h)))
+(thm UvBit (Pi a Prop b UvSet u UvSet p UvP (-> (b p) (u p) (UvMask a b u)))
+  (fn a Prop b UvSet u UvSet p UvP h (b p) e (u p) r Prop k (-> a r)
+    f (Pi q UvP (-> (b q) (u q) r)) (f p h e)))
+(thm UvJoinMask (Pi x Prop y Prop a Prop b UvSet c Prop d UvSet u UvSet
+    (-> (Iff x (UvMask a b u)) (Iff y (UvMask c d u))
+        (Iff (Or x y) (UvMask (Or a c) (UvUnion b d) u))))
+  (fn x Prop y Prop a Prop b UvSet c Prop d UvSet u UvSet
+      e (Iff x (UvMask a b u)) f (Iff y (UvMask c d u))
+    (let z (UvMask (Or a c) (UvUnion b d) u)
+      (pair (-> (Or x y) z) (-> z (Or x y))
+        (fn h (Or x y)
+          (h z
+            (fn m x (mp x (UvMask a b u) e m z
+              (fn k a (UvFlag (Or a c) (UvUnion b d) u (inl a c k)))
+              (fn p UvP k (b p) n (u p) (UvBit (Or a c) (UvUnion b d) u p (inl (b p) (d p) k) n))))
+            (fn m y (mp y (UvMask c d u) f m z
+              (fn k c (UvFlag (Or a c) (UvUnion b d) u (inr a c k)))
+              (fn p UvP k (d p) n (u p) (UvBit (Or a c) (UvUnion b d) u p (inr (b p) (d p) k) n))))))
+        (fn h z
+          (h (Or x y)
+            (fn m (Or a c) (m (Or x y)
+              (fn k a (inl x y (mpr x (UvMask a b u) e (UvFlag a b u k))))
+              (fn k c (inr x y (mpr y (UvMask c d u) f (UvFlag c d u k))))))
+            (fn p UvP m (UvUnion b d p) n (u p)
+              (m (Or x y)
+                (fn k (b p) (inl x y (mpr x (UvMask a b u) e (UvBit a b u p k n))))
+                (fn k (d p) (inr x y (mpr y (UvMask c d u) f (UvBit c d u p k n))))))))))))
+(def UvSign (-> UvVec UvSet) (fn v UvVec p UvP (v p UvZ)))
+(def UvTests (-> UvSet Prop UvSet Prop)
+  (fn test UvSet a Prop b UvSet (Or a (UvSubset b test))))
+(thm UvTestedMask (Pi test UvSet v UvVec a Prop b UvSet
+    (-> (UvTests test a b)
+      (Iff (UvMask a b (UvSign v)) (UvMask a b (UvActive test v)))))
+  (fn test UvSet v UvVec a Prop b UvSet guard (UvTests test a b)
+    (let s (UvSign v)
+    (let t (UvActive test v)
+      (pair (-> (UvMask a b s) (UvMask a b t)) (-> (UvMask a b t) (UvMask a b s))
+        (fn h (UvMask a b s)
+          (guard (UvMask a b t) (UvFlag a b t)
+            (fn sub (UvSubset b test)
+              (h (UvMask a b t) (UvFlag a b t)
+                (fn p UvP k (b p) m (s p) (UvBit a b t p k (pair (test p) (s p) (sub p k) m)))))))
+        (fn h (UvMask a b t)
+          (h (UvMask a b s) (UvFlag a b s)
+            (fn p UvP k (b p) m (t p) (UvBit a b s p k (right (test p) (s p) m))))))))))
+(thm UvMaskNone (Pi u UvSet (Iff False (UvMask False UvEmpty u)))
+  (fn u UvSet
+    (pair (-> False (UvMask False UvEmpty u)) (-> (UvMask False UvEmpty u) False)
+      (UvFlag False UvEmpty u)
+      (fn h (UvMask False UvEmpty u) (h False UvYes (fn p UvP f False m (u p) f))))))
+(thm UvMaskOne (Pi p UvP u UvSet (Iff (u p) (UvMask False (UvSingle p) u)))
+  (fn p UvP u UvSet
+    (pair (-> (u p) (UvMask False (UvSingle p) u)) (-> (UvMask False (UvSingle p) u) (u p))
+      (UvBit False (UvSingle p) u p (fn r UvSet k (r p) k))
+      (fn h (UvMask False (UvSingle p) u)
+        (h (u p) (fn f False (f (u p)))
+          (fn q UvP eq (UvSingle p q) (eq (fn j UvP (-> (u j) (u p))) (fn m (u p) m))))))))
+(thm UvMaskAlways (Pi u UvSet x Prop (-> x (Iff x (UvMask UvTrue UvEmpty u))))
+  (fn u UvSet x Prop h x
+    (pair (-> x (UvMask UvTrue UvEmpty u)) (-> (UvMask UvTrue UvEmpty u) x)
+      (fn a x (UvFlag UvTrue UvEmpty u UvYes)) (fn a (UvMask UvTrue UvEmpty u) h))))
+(thm UvParamOff (Pi test UvSet v UvVec p UvP
+    (-> (Not (UvActive test v p)) (Iff False (UvMask False (UvSingle p) (UvActive test v)))))
+  (fn test UvSet v UvVec p UvP n (Not (UvActive test v p))
+    (let t (UvActive test v) (let m (UvMask False (UvSingle p) t)
+      (pair (-> False m) (-> m False) (UvFlag False (UvSingle p) t)
+        (fn h m (n (mpr (t p) m (UvMaskOne p t) h))))))))
+(thm UvParamOn (Pi test UvSet v UvVec p UvP
+    (-> (UvActive test v p)
+      (Iff (UvSucc UvZero UvZ) (UvMask False (UvSingle p) (UvActive test v)))))
+  (fn test UvSet v UvVec p UvP h (UvActive test v p)
+    (let t (UvActive test v) (let m (UvMask False (UvSingle p) t)
+      (pair (-> (UvSucc UvZero UvZ) m) (-> m (UvSucc UvZero UvZ))
+        (fn a (UvSucc UvZero UvZ) (mp (t p) m (UvMaskOne p t) h))
+        (fn a m (UvPositive UvZero)))))))
+
+; The invariant of a completed row, its sign mask, and its baseline.
+; x is the interpretation under an arbitrary fixed valuation v.
+(def UvExact (-> UvSet UvVec UvCut UvCut UvVec Prop)
+  (fn test UvSet v UvVec x UvCut c UvCut o UvVec
+    (UvSame x (UvEval c o (UvRest test v)))))
+(def UvGood (-> UvSet UvVec UvCut Prop UvSet UvCut UvVec Prop)
+  (fn test UvSet v UvVec x UvCut a Prop b UvSet c UvCut o UvVec
+    (And (UvExact test v x c o)
+      (And (Iff (x UvZ) (UvMask a b (UvSign v)))
+           (Iff (c UvZ) (UvMask a b (UvActive test v)))))))
+(thm UvRow (Pi test UvSet v UvVec x UvCut a Prop b UvSet c UvCut o UvVec
+    (-> (UvExact test v x c o)
+        (Iff (x UvZ) (UvMask a b (UvSign v)))
+        (Iff (c UvZ) (UvMask a b (UvActive test v)))
+        (UvGood test v x a b c o)))
+  (fn test UvSet v UvVec x UvCut a Prop b UvSet c UvCut o UvVec
+      e (UvExact test v x c o)
+      i (Iff (x UvZ) (UvMask a b (UvSign v)))
+      j (Iff (c UvZ) (UvMask a b (UvActive test v)))
+    (let s (Iff (x UvZ) (UvMask a b (UvSign v)))
+    (let t (Iff (c UvZ) (UvMask a b (UvActive test v)))
+      (pair (UvExact test v x c o) (And s t) e (pair s t i j))))))
+(thm UvValue (Pi test UvSet v UvVec x UvCut a Prop b UvSet c UvCut o UvVec
+    (-> (UvGood test v x a b c o) (UvExact test v x c o)))
+  (fn test UvSet v UvVec x UvCut a Prop b UvSet c UvCut o UvVec
+    (left (UvExact test v x c o)
+      (And (Iff (x UvZ) (UvMask a b (UvSign v)))
+           (Iff (c UvZ) (UvMask a b (UvActive test v)))))))
+(thm UvActual (Pi test UvSet v UvVec x UvCut a Prop b UvSet c UvCut o UvVec
+    (-> (UvGood test v x a b c o) (Iff (x UvZ) (UvMask a b (UvSign v)))))
+  (fn test UvSet v UvVec x UvCut a Prop b UvSet c UvCut o UvVec h (UvGood test v x a b c o)
+    (let s (Iff (x UvZ) (UvMask a b (UvSign v)))
+    (let t (Iff (c UvZ) (UvMask a b (UvActive test v)))
+      (left s t (right (UvExact test v x c o) (And s t) h))))))
+(thm UvBaseline (Pi test UvSet v UvVec x UvCut a Prop b UvSet c UvCut o UvVec
+    (-> (UvGood test v x a b c o) (Iff (c UvZ) (UvMask a b (UvActive test v)))))
+  (fn test UvSet v UvVec x UvCut a Prop b UvSet c UvCut o UvVec h (UvGood test v x a b c o)
+    (let s (Iff (x UvZ) (UvMask a b (UvSign v)))
+    (let t (Iff (c UvZ) (UvMask a b (UvActive test v)))
+      (right s t (right (UvExact test v x c o) (And s t) h))))))
+(thm UvStable (Pi test UvSet v UvVec x UvCut a Prop b UvSet c UvCut o UvVec
+    (-> (UvGood test v x a b c o) (UvTests test a b) (Iff (x UvZ) (c UvZ))))
+  (fn test UvSet v UvVec x UvCut a Prop b UvSet c UvCut o UvVec h (UvGood test v x a b c o)
+      g (UvTests test a b)
+    (let i (UvActual test v x a b c o h) (let j (UvBaseline test v x a b c o h)
+    (let k (UvTestedMask test v a b g)
+    (let s (UvMask a b (UvSign v)) (let t (UvMask a b (UvActive test v))
+      (pair (-> (x UvZ) (c UvZ)) (-> (c UvZ) (x UvZ))
+        (fn a1 (x UvZ) (mpr (c UvZ) t j (mp s t k (mp (x UvZ) s i a1))))
+        (fn a1 (c UvZ) (mpr (x UvZ) s i (mpr s t k (mp (c UvZ) t j a1))))))))))))
+(thm UvZeroRow (Pi test UvSet v UvVec
+    (UvGood test v UvZero False UvEmpty UvZero UvOff))
+  (fn test UvSet v UvVec
+    (UvRow test v UvZero False UvEmpty UvZero UvOff
+      (UvEvalZero (UvRest test v)) (UvMaskNone (UvSign v)) (UvMaskNone (UvActive test v)))))
+(thm UvFreeRow (Pi test UvSet v UvVec p UvP
+    (-> UvFree (Not (test p)) (UvGood test v (v p) False (UvSingle p) UvZero (UvUnit p))))
+  (fn test UvSet v UvVec p UvP free UvFree n (Not (test p))
+    (let t (UvRest test v)
+      (UvRow test v (v p) False (UvSingle p) UvZero (UvUnit p)
+        (UvTrans (v p) (t p) (UvEval UvZero (UvUnit p) t)
+          (UvRestFree test v p n) (UvEvalUnit free p t))
+        (UvMaskOne p (UvSign v))
+        (UvParamOff test v p (fn h (UvActive test v p) (n (UvRegionSubset test v p h))))))))
+(thm UvNoneRow (Pi test UvSet v UvVec p UvP
+    (-> UvFree (UvAssignment v) (test p) (Not (UvActive test v p))
+        (UvGood test v (v p) False (UvSingle p) UvZero UvOff)))
+  (fn test UvSet v UvVec p UvP free UvFree ass (UvAssignment v) k (test p) n (Not (UvActive test v p))
+    (let t (UvRest test v)
+      (UvRow test v (v p) False (UvSingle p) UvZero UvOff
+        (UvTrans (v p) UvZero (UvEval UvZero UvOff t)
+          (UvRestZero test v p free ass k n) (UvEvalZero t))
+        (UvMaskOne p (UvSign v)) (UvParamOff test v p n)))))
+(thm UvSomeRow (Pi test UvSet v UvVec p UvP
+    (-> UvFree (UvAssignment v) (UvActive test v p)
+        (UvGood test v (v p) False (UvSingle p) (UvSucc UvZero) (UvShiftCols (UvUnit p)))))
+  (fn test UvSet v UvVec p UvP free UvFree ass (UvAssignment v) y (UvActive test v p)
+    (let t (UvRest test v)
+    (let z (UvEval (UvSucc UvZero) (UvShiftCols (UvUnit p)) t)
+      (UvRow test v (v p) False (UvSingle p) (UvSucc UvZero) (UvShiftCols (UvUnit p))
+        (UvTrans (v p) (UvSucc (t p)) z (UvRestPositive test v p free ass y)
+          (UvTrans (UvSucc (t p)) (UvSucc (UvEval UvZero (UvUnit p) t)) z
+            (UvSuccEq (t p) (UvEval UvZero (UvUnit p) t) (UvEvalUnit free p t))
+            (UvEvalSucc free UvZero (UvUnit p) t)))
+        (UvMaskOne p (UvSign v)) (UvParamOn test v p y))))))
+(thm UvSuccRow (Pi test UvSet v UvVec x UvCut c UvCut o UvVec
+    (-> UvFree (UvExact test v x c o)
+        (UvGood test v (UvSucc x) UvTrue UvEmpty (UvSucc c) (UvShiftCols o))))
+  (fn test UvSet v UvVec x UvCut c UvCut o UvVec free UvFree h (UvExact test v x c o)
+    (let t (UvRest test v)
+      (UvRow test v (UvSucc x) UvTrue UvEmpty (UvSucc c) (UvShiftCols o)
+        (UvTrans (UvSucc x) (UvSucc (UvEval c o t)) (UvEval (UvSucc c) (UvShiftCols o) t)
+          (UvSuccEq x (UvEval c o t) h) (UvEvalSucc free c o t))
+        (UvMaskAlways (UvSign v) (UvSucc x UvZ) (UvPositive x))
+        (UvMaskAlways (UvActive test v) (UvSucc c UvZ) (UvPositive c))))))
+(thm UvMaxValue (Pi test UvSet v UvVec x UvCut c UvCut o UvVec y UvCut d UvCut r UvVec
+    (-> (UvExact test v x c o) (UvExact test v y d r)
+        (UvExact test v (UvMax x y) (UvMax c d) (UvMaxCols o r))))
+  (fn test UvSet v UvVec x UvCut c UvCut o UvVec y UvCut d UvCut r UvVec
+      h (UvExact test v x c o) k (UvExact test v y d r)
+    (let t (UvRest test v)
+      (UvTrans (UvMax x y) (UvMax (UvEval c o t) (UvEval d r t))
+        (UvEval (UvMax c d) (UvMaxCols o r) t)
+        (UvMaxEq x y (UvEval c o t) (UvEval d r t) h k) (UvEvalMax c o d r t)))))
+(thm UvMaxRow (Pi test UvSet v UvVec x UvCut a Prop b UvSet c UvCut o UvVec
+      y UvCut m Prop n UvSet d UvCut r UvVec
+    (-> (UvGood test v x a b c o) (UvGood test v y m n d r)
+        (UvGood test v (UvMax x y) (Or a m) (UvUnion b n) (UvMax c d) (UvMaxCols o r))))
+  (fn test UvSet v UvVec x UvCut a Prop b UvSet c UvCut o UvVec
+      y UvCut m Prop n UvSet d UvCut r UvVec h (UvGood test v x a b c o) k (UvGood test v y m n d r)
+    (UvRow test v (UvMax x y) (Or a m) (UvUnion b n) (UvMax c d) (UvMaxCols o r)
+      (UvMaxValue test v x c o y d r (UvValue test v x a b c o h) (UvValue test v y m n d r k))
+      (UvJoinMask (x UvZ) (y UvZ) a b m n (UvSign v)
+        (UvActual test v x a b c o h) (UvActual test v y m n d r k))
+      (UvJoinMask (c UvZ) (d UvZ) a b m n (UvActive test v)
+        (UvBaseline test v x a b c o h) (UvBaseline test v y m n d r k)))))
+
+; The IMAX test uses only the right baseline. UvStable is what makes
+; this sound even when the residual variables can be arbitrarily high.
+(thm UvGate (Pi x UvCut y UvCut q Prop
+    (-> (Iff (y UvZ) q) (Iff (UvIMax x y UvZ) q)))
+  (fn x UvCut y UvCut q Prop h (Iff (y UvZ) q)
+    (pair (-> (UvIMax x y UvZ) q) (-> q (UvIMax x y UvZ))
+      (fn a (UvIMax x y UvZ) (mp (y UvZ) q h (left (y UvZ) (UvMax x y UvZ) a)))
+      (fn a q (let p (mpr (y UvZ) q h a)
+        (pair (y UvZ) (UvMax x y UvZ) p (inr (x UvZ) (y UvZ) p)))))))
+(thm UvIMaxZero (Pi test UvSet v UvVec x UvCut y UvCut m Prop n UvSet d UvCut r UvVec
+    (-> (UvGood test v y m n d r) (UvTests test m n) (Not (d UvZ))
+        (UvGood test v (UvIMax x y) m n UvZero UvOff)))
+  (fn test UvSet v UvVec x UvCut y UvCut m Prop n UvSet d UvCut r UvVec
+      k (UvGood test v y m n d r) g (UvTests test m n) low (Not (d UvZ))
+    (let t (UvRest test v) (let z (UvIMax x y)
+    (let a (UvMask m n (UvActive test v))
+      (UvRow test v z m n UvZero UvOff
+        (UvTrans z UvZero (UvEval UvZero UvOff t)
+          (UvBoth z UvZero
+            (fn i UvI h (z i)
+              (low (mp (y UvZ) (d UvZ) (UvStable test v y m n d r k g)
+                (left (y UvZ) (UvMax x y i) h))))
+            (fn i UvI f False (f (z i))))
+          (UvEvalZero t))
+        (UvGate x y (UvMask m n (UvSign v)) (UvActual test v y m n d r k))
+        (pair (-> False a) (-> a False)
+          (fn f False (f a))
+          (fn p a (low (mpr (d UvZ) a (UvBaseline test v y m n d r k) p))))))))))
+(thm UvIMaxHigh (Pi test UvSet v UvVec x UvCut c UvCut o UvVec y UvCut m Prop n UvSet d UvCut r UvVec
+    (-> (UvExact test v x c o) (UvGood test v y m n d r) (UvTests test m n) (d UvZ)
+        (UvGood test v (UvIMax x y) m n (UvMax c d) (UvMaxCols o r))))
+  (fn test UvSet v UvVec x UvCut c UvCut o UvVec y UvCut m Prop n UvSet d UvCut r UvVec
+      h (UvExact test v x c o) k (UvGood test v y m n d r) g (UvTests test m n) high (d UvZ)
+    (let t (UvRest test v)
+    (let a (UvMask m n (UvActive test v))
+    (let b (mpr (y UvZ) (d UvZ) (UvStable test v y m n d r k g) high)
+      (UvRow test v (UvIMax x y) m n (UvMax c d) (UvMaxCols o r)
+        (UvTrans (UvIMax x y) (UvMax x y) (UvEval (UvMax c d) (UvMaxCols o r) t)
+          (UvBoth (UvIMax x y) (UvMax x y)
+            (fn i UvI (right (y UvZ) (UvMax x y i)))
+            (fn i UvI (pair (y UvZ) (UvMax x y i) b)))
+          (UvMaxValue test v x c o y d r h (UvValue test v y m n d r k)))
+        (UvGate x y (UvMask m n (UvSign v)) (UvActual test v y m n d r k))
+        (pair (-> (UvMax c d UvZ) a) (-> a (UvMax c d UvZ))
+          (fn p (UvMax c d UvZ) (mp (d UvZ) a (UvBaseline test v y m n d r k) high))
+          (fn p a (inr (c UvZ) (d UvZ) high)))))))))
+
+; The eight clauses below are the row computation, independently
+; specified as a least relation. The parameters of a row are its
+; evaluation function, unconditional flag, positive bits, baseline
+; and columns. At MAX the bit union becomes immaterial if either
+; child is already unconditional (the implementation's ALWAYS).
+(type UvRowRel (-> UvExpr Prop UvSet UvCut UvVec Prop))
+(def UvEZero UvExpr (fn v UvVec UvZero))
+(def UvEParam (-> UvP UvExpr) (fn p UvP v UvVec (v p)))
+(def UvESucc (-> UvExpr UvExpr) (fn x UvExpr v UvVec (UvSucc (x v))))
+(def UvEMax (-> UvExpr UvExpr UvExpr)
+  (fn x UvExpr y UvExpr v UvVec (UvMax (x v) (y v))))
+(def UvEIMax (-> UvExpr UvExpr UvExpr)
+  (fn x UvExpr y UvExpr v UvVec (UvIMax (x v) (y v))))
+(def UvPlan (-> UvSet UvSet UvRowRel)
+  (fn test UvSet active UvSet e UvExpr flag Prop bits UvSet base UvCut cols UvVec
+    (Pi R UvRowRel
+      (-> (R UvEZero False UvEmpty UvZero UvOff)
+          (Pi p UvP (-> (Not (test p))
+            (R (UvEParam p) False (UvSingle p) UvZero (UvUnit p))))
+          (Pi p UvP (-> (test p) (Not (active p))
+            (R (UvEParam p) False (UvSingle p) UvZero UvOff)))
+          (Pi p UvP (-> (active p)
+            (R (UvEParam p) False (UvSingle p) (UvSucc UvZero) (UvShiftCols (UvUnit p)))))
+          (Pi x UvExpr a Prop b UvSet c UvCut o UvVec
+            (-> (R x a b c o)
+              (R (UvESucc x) UvTrue UvEmpty (UvSucc c) (UvShiftCols o))))
+          (Pi x UvExpr a Prop b UvSet c UvCut o UvVec
+              y UvExpr m Prop n UvSet d UvCut r UvVec
+            (-> (R x a b c o) (R y m n d r)
+              (R (UvEMax x y) (Or a m) (UvUnion b n) (UvMax c d) (UvMaxCols o r))))
+          (Pi x UvExpr a Prop b UvSet c UvCut o UvVec
+              y UvExpr m Prop n UvSet d UvCut r UvVec
+            (-> (R x a b c o) (R y m n d r) (UvTests test m n) (Not (d UvZ))
+              (R (UvEIMax x y) m n UvZero UvOff)))
+          (Pi x UvExpr a Prop b UvSet c UvCut o UvVec
+              y UvExpr m Prop n UvSet d UvCut r UvVec
+            (-> (R x a b c o) (R y m n d r) (UvTests test m n) (d UvZ)
+              (R (UvEIMax x y) m n (UvMax c d) (UvMaxCols o r))))
+          (R e flag bits base cols)))))
+(thm UvRegion (Pi test UvSet v UvVec e UvExpr flag Prop bits UvSet base UvCut cols UvVec
+    (-> UvFree (UvAssignment v) (UvPlan test (UvActive test v) e flag bits base cols)
+        (UvGood test v (e v) flag bits base cols)))
+  (fn test UvSet v UvVec e UvExpr flag Prop bits UvSet base UvCut cols UvVec
+      free UvFree ass (UvAssignment v) plan (UvPlan test (UvActive test v) e flag bits base cols)
+    (plan (fn x UvExpr (UvGood test v (x v)))
+      (UvZeroRow test v)
+      (fn p UvP (UvFreeRow test v p free))
+      (fn p UvP (UvNoneRow test v p free ass))
+      (fn p UvP (UvSomeRow test v p free ass))
+      (fn x UvExpr a Prop b UvSet c UvCut o UvVec h (UvGood test v (x v) a b c o)
+        (UvSuccRow test v (x v) c o free (UvValue test v (x v) a b c o h)))
+      (fn x UvExpr a Prop b UvSet c UvCut o UvVec y UvExpr m Prop n UvSet d UvCut r UvVec
+        (UvMaxRow test v (x v) a b c o (y v) m n d r))
+      (fn x UvExpr a Prop b UvSet c UvCut o UvVec y UvExpr m Prop n UvSet d UvCut r UvVec
+          h (UvGood test v (x v) a b c o)
+        (UvIMaxZero test v (x v) (y v) m n d r))
+      (fn x UvExpr a Prop b UvSet c UvCut o UvVec y UvExpr m Prop n UvSet d UvCut r UvVec
+          h (UvGood test v (x v) a b c o)
+        (UvIMaxHigh test v (x v) c o (y v) m n d r (UvValue test v (x v) a b c o h))))))
+; Compare at a region only if both rows have been computed and all
+; columns, including the baseline, passed the indicated direction.
+(def UvPass (-> UvSet UvSet UvExpr UvExpr Prop)
+  (fn test UvSet active UvSet x UvExpr y UvExpr
+    (Pi h Prop
+      (-> (Pi a Prop b UvSet c UvCut o UvVec m Prop n UvSet d UvCut r UvVec
+              (-> (UvPlan test active x a b c o) (UvPlan test active y m n d r)
+                  (UvRowsLe c o d r) h))
+           h))))
+(def UvCompare (-> UvSet UvExpr UvExpr Prop)
+  (fn test UvSet x UvExpr y UvExpr
+    (Pi active UvSet (-> (UvSubset active test) (UvPass test active x y)))))
+(thm UvPassSound (Pi test UvSet x UvExpr y UvExpr v UvVec
+    (-> UvFree (UvAssignment v) (UvPass test (UvActive test v) x y) (UvLe (x v) (y v))))
+  (fn test UvSet x UvExpr y UvExpr v UvVec free UvFree ass (UvAssignment v)
+      pass (UvPass test (UvActive test v) x y)
+    (let t (UvRest test v)
+      (pass (UvLe (x v) (y v))
+        (fn a Prop b UvSet c UvCut o UvVec m Prop n UvSet d UvCut r UvVec
+            l (UvPlan test (UvActive test v) x a b c o)
+            h (UvPlan test (UvActive test v) y m n d r)
+            le (UvRowsLe c o d r)
+          (UvChain (x v) (UvEval c o t) (y v)
+            (UvForward (x v) (UvEval c o t)
+              (UvValue test v (x v) a b c o (UvRegion test v x a b c o free ass l)))
+            (UvChain (UvEval c o t) (UvEval d r t) (y v)
+              (UvComponentwise c o d r le t)
+              (UvBackward (y v) (UvEval d r t)
+                (UvValue test v (y v) m n d r (UvRegion test v y m n d r free ass h))))))))))
+(thm UvLeqSound (Pi test UvSet x UvExpr y UvExpr
+    (-> UvFree (UvCompare test x y)
+      (Pi v UvVec (-> (UvAssignment v) (UvLe (x v) (y v))))))
+  (fn test UvSet x UvExpr y UvExpr free UvFree cmp (UvCompare test x y) v UvVec ass (UvAssignment v)
+    (UvPassSound test x y v free ass (cmp (UvActive test v) (UvRegionSubset test v)))))
+(thm UvEqualSound (Pi test UvSet x UvExpr y UvExpr
+    (-> UvFree (UvCompare test x y) (UvCompare test y x)
+      (Pi v UvVec (-> (UvAssignment v) (UvSame (x v) (y v))))))
+  (fn test UvSet x UvExpr y UvExpr free UvFree a (UvCompare test x y) b (UvCompare test y x)
+      v UvVec ass (UvAssignment v)
+    (UvBoth (x v) (y v) (UvLeqSound test x y free a v ass) (UvLeqSound test y x free b v ass))))
+
+; Exhaustion of the tested regions. Bits are ordered by significance.
+; A descending scan starts at the tested mask, checks each visited mask,
+; and stops at zero. A successor state first borrows at the least set
+; bit of the current state and then intersects with the tested mask.
+(type UvOrder (-> UvP UvP Prop))
+(type UvProperty (-> UvSet Prop))
+(def UvSameBits (-> UvSet UvSet Prop)
+  (fn a UvSet b UvSet (Pi i UvP (Iff (a i) (b i)))))
+(def UvVoid (-> UvSet Prop) (fn a UvSet (Pi i UvP (Not (a i)))))
+(def UvFiniteBits UvProperty
+  (fn a UvSet (Pi p UvProperty
+    (-> (Pi z UvSet (-> (UvVoid z) (p z)))
+        (Pi b UvSet i UvP c UvSet
+          (-> (p b) (UvSameBits c (UvUnion (UvSingle i) b)) (p c))) (p a)))))
+(def UvDecOn (-> UvSet UvSet Prop)
+  (fn a UvSet t UvSet (Pi i UvP (-> (a i) (Or (t i) (Not (t i)))))))
+(def UvGap (-> UvSet UvSet Prop)
+  (fn a UvSet t UvSet
+    (Pi r Prop (-> (Pi i UvP (-> (a i) (Not (t i)) r)) r))))
+(thm UvHasGap (Pi a UvSet t UvSet i UvP (-> (a i) (Not (t i)) (UvGap a t)))
+  (fn a UvSet t UvSet i UvP h (a i) n (Not (t i))
+      r Prop k (Pi j UvP (-> (a j) (Not (t j)) r)) (k i h n)))
+(thm UvExtend (Pi b UvSet i UvP c UvSet
+    (-> (UvSameBits c (UvUnion (UvSingle i) b)) (UvSubset b c)))
+  (fn b UvSet i UvP c UvSet e (UvSameBits c (UvUnion (UvSingle i) b)) j UvP h (b j)
+    (mpr (c j) (UvUnion (UvSingle i) b j) (e j) (inr (UvSingle i j) (b j) h))))
+(thm UvInsert (Pi b UvSet i UvP c UvSet
+    (-> (UvSameBits c (UvUnion (UvSingle i) b)) (c i)))
+  (fn b UvSet i UvP c UvSet e (UvSameBits c (UvUnion (UvSingle i) b))
+    (mpr (c i) (UvUnion (UvSingle i) b i) (e i)
+      (inl (UvSingle i i) (b i) (fn r UvSet h (r i) h)))))
+(thm UvSplitBits (Pi a UvSet t UvSet
+    (-> (UvFiniteBits a) (UvDecOn a t) (Or (UvSubset a t) (UvGap a t))))
+  (fn a UvSet t UvSet fin (UvFiniteBits a)
+    (fin (fn z UvSet (-> (UvDecOn z t) (Or (UvSubset z t) (UvGap z t))))
+      (fn z UvSet void (UvVoid z) dec (UvDecOn z t)
+        (inl (UvSubset z t) (UvGap z t) (fn j UvP h (z j) (void j h (t j)))))
+      (fn b UvSet i UvP c UvSet
+          ih (-> (UvDecOn b t) (Or (UvSubset b t) (UvGap b t)))
+          e (UvSameBits c (UvUnion (UvSingle i) b)) dec (UvDecOn c t)
+        (let ext (UvExtend b i c e) (let here (UvInsert b i c e)
+        (let r (Or (UvSubset c t) (UvGap c t))
+          (ih (fn j UvP h (b j) (dec j (ext j h))) r
+            (fn sub (UvSubset b t)
+              (dec i here r
+                (fn k (t i)
+                  (inl (UvSubset c t) (UvGap c t)
+                    (fn j UvP h (c j)
+                      (mp (c j) (UvUnion (UvSingle i) b j) (e j) h (t j)
+                        (fn eq (UvSingle i j) (eq t k)) (sub j)))))
+                (fn n (Not (t i)) (inr (UvSubset c t) (UvGap c t) (UvHasGap c t i here n)))))
+            (fn gap (UvGap b t)
+              (inr (UvSubset c t) (UvGap c t)
+                (gap (UvGap c t) (fn j UvP h (b j) (UvHasGap c t j (ext j h))))))))))))))
+(thm UvDecValue (Pi x UvCut (-> (UvFinite x) (Or (x UvZ) (Not (x UvZ)))))
+  (fn x UvCut fin (UvFinite x)
+    (fin (fn c UvCut (Or (c UvZ) (Not (c UvZ))))
+      (inr False (Not False) UvYes)
+      (fn c UvCut ih (Or (c UvZ) (Not (c UvZ)))
+        (inl (UvSucc c UvZ) (Not (UvSucc c UvZ)) (UvPositive c))))))
+(thm UvDecActive (Pi test UvSet v UvVec (-> (UvAssignment v) (UvDecOn test (UvActive test v))))
+  (fn test UvSet v UvVec ass (UvAssignment v) i UvP bit (test i)
+    (let a (UvActive test v i)
+      (UvDecValue (v i) (ass i) (Or a (Not a))
+        (fn p (v i UvZ) (inl a (Not a) (pair (test i) (v i UvZ) bit p)))
+        (fn n (Not (v i UvZ)) (inr a (Not a) (fn h a (n (right (test i) (v i UvZ) h)))))))))
+; Binary comparison without arithmetic on a bounded machine word. Each
+; bit needed by the target is present, or dominated by a higher bit
+; set in the current mask and clear in the target.
+(def UvHigher (-> UvOrder UvSet UvSet UvP Prop)
+  (fn lt UvOrder a UvSet t UvSet i UvP
+    (Pi r Prop (-> (Pi j UvP (-> (lt i j) (a j) (Not (t j)) r)) r))))
+(def UvAtLeast (-> UvOrder UvSet UvSet Prop)
+  (fn lt UvOrder a UvSet t UvSet
+    (Pi i UvP (-> (t i) (Or (a i) (UvHigher lt a t i))))))
+(thm UvStart (Pi lt UvOrder a UvSet t UvSet (-> (UvSubset t a) (UvAtLeast lt a t)))
+  (fn lt UvOrder a UvSet t UvSet sub (UvSubset t a) i UvP h (t i)
+    (inl (a i) (UvHigher lt a t i) (sub i h))))
+(thm UvReached (Pi lt UvOrder a UvSet t UvSet
+    (-> (UvAtLeast lt a t) (UvSubset a t) (UvSameBits a t)))
+  (fn lt UvOrder a UvSet t UvSet ge (UvAtLeast lt a t) sub (UvSubset a t) i UvP
+    (pair (-> (a i) (t i)) (-> (t i) (a i)) (sub i)
+      (fn h (t i)
+        (ge i h (a i) (fn m (a i) m)
+          (fn high (UvHigher lt a t i)
+            (high (a i)
+              (fn j UvP l (lt i j) m (a j) n (Not (t j)) (n (sub j m) (a i))))))))))
+
+(def UvCases (-> UvOrder Prop)
+  (fn lt UvOrder (Pi i UvP j UvP r Prop
+    (-> (-> (lt i j) r) (-> (UvSingle i j) r) (-> (lt j i) r) r))))
+(def UvTransitive (-> UvOrder Prop)
+  (fn lt UvOrder (Pi i UvP j UvP k UvP (-> (lt i j) (lt j k) (lt i k)))))
+(def UvBelow (-> UvOrder UvSet UvP UvSet Prop)
+  (fn lt UvOrder a UvSet p UvP d UvSet (Pi i UvP (-> (lt i p) (And (Not (a i)) (d i))))))
+(def UvAbove (-> UvOrder UvSet UvP UvSet Prop)
+  (fn lt UvOrder a UvSet p UvP d UvSet (Pi i UvP (-> (lt p i) (Iff (a i) (d i))))))
+(def UvIntersect (-> UvSet UvSet UvSet Prop)
+  (fn d UvSet test UvSet b UvSet (Pi i UvP (Iff (b i) (And (d i) (test i))))))
+(thm UvKeep (Pi lt UvOrder test UvSet a UvSet p UvP d UvSet b UvSet
+    (-> (UvSubset a test) (UvAbove lt a p d) (UvIntersect d test b)
+        (Pi i UvP (-> (lt p i) (a i) (b i)))))
+  (fn lt UvOrder test UvSet a UvSet p UvP d UvSet b UvSet
+      sub (UvSubset a test) up (UvAbove lt a p d) inter (UvIntersect d test b)
+      i UvP hi (lt p i) h (a i)
+    (mpr (b i) (And (d i) (test i)) (inter i)
+      (pair (d i) (test i) (mp (a i) (d i) (up i hi) h) (sub i h)))))
+(thm UvGapAbove (Pi lt UvOrder a UvSet t UvSet p UvP d UvSet b UvSet
+    (-> (UvCases lt) (UvBelow lt a p d)
+        (Pi i UvP (-> (lt p i) (a i) (b i)))
+        (UvGap a t) (t p) (UvHigher lt b t p)))
+  (fn lt UvOrder a UvSet t UvSet p UvP d UvSet b UvSet
+      cases (UvCases lt) low (UvBelow lt a p d)
+      keep (Pi i UvP (-> (lt p i) (a i) (b i)))
+      gap (UvGap a t) h (t p) r Prop use (Pi j UvP (-> (lt p j) (b j) (Not (t j)) r))
+    (gap r (fn j UvP u (a j) n (Not (t j))
+      (cases p j r
+        (fn hi (lt p j) (use j hi (keep j hi u) n))
+        (fn eq (UvSingle p j) (n (eq t h) r))
+        (fn lo (lt j p) (left (Not (a j)) (d j) (low j lo) u r)))))))
+(thm UvNoSkip (Pi lt UvOrder test UvSet a UvSet p UvP d UvSet b UvSet t UvSet
+    (-> (UvCases lt) (UvTransitive lt) (UvSubset t test) (UvSubset a test)
+        (UvBelow lt a p d) (UvAbove lt a p d) (UvIntersect d test b)
+        (UvAtLeast lt a t) (UvGap a t) (UvAtLeast lt b t)))
+  (fn lt UvOrder test UvSet a UvSet p UvP d UvSet b UvSet t UvSet
+      cases (UvCases lt) trans (UvTransitive lt) sub (UvSubset t test) ok (UvSubset a test)
+      low (UvBelow lt a p d) up (UvAbove lt a p d) inter (UvIntersect d test b)
+      ge (UvAtLeast lt a t) gap (UvGap a t) i UvP h (t i)
+    (let keep (UvKeep lt test a p d b ok up inter)
+    (let hi (UvHigher lt b t i)
+      (cases p i (Or (b i) hi)
+        (fn pi (lt p i)
+          (ge i h (Or (b i) hi)
+            (fn u (a i) (inl (b i) hi (keep i pi u)))
+            (fn q (UvHigher lt a t i)
+              (inr (b i) hi
+                (fn r Prop k (Pi j UvP (-> (lt i j) (b j) (Not (t j)) r))
+                  (q r (fn j UvP ij (lt i j) m (a j)
+                    (k j ij (keep j (trans p i j pi ij) m)))))))))
+        (fn eq (UvSingle p i)
+          (inr (b i) hi
+            (eq (fn j UvP (-> (t j) (UvHigher lt b t j)))
+                (UvGapAbove lt a t p d b cases low keep gap) h)))
+        (fn ip (lt i p)
+          (inl (b i) hi (mpr (b i) (And (d i) (test i)) (inter i)
+            (pair (d i) (test i) (right (Not (a i)) (d i) (low i ip)) (sub i h))))))))))
+; A successful finite scan. A is the current word, p the least set
+; bit, d is A-1 and b is d bitwise AND test. Rejections and resource
+; exhaustion have no constructor.
+(def UvScan (-> UvOrder UvSet UvProperty UvSet Prop)
+  (fn lt UvOrder test UvSet pass UvProperty start UvSet
+    (Pi q UvProperty
+      (-> (Pi z UvSet (-> (UvVoid z) (pass z) (q z)))
+          (Pi a UvSet p UvP d UvSet b UvSet
+            (-> (UvFiniteBits a) (UvSubset a test) (a p) (Not (d p))
+                (UvBelow lt a p d) (UvAbove lt a p d) (UvIntersect d test b)
+                (pass a) (q b) (q a)))
+          (q start)))))
+(def UvHit (-> UvProperty UvSet Prop)
+  (fn pass UvProperty t UvSet
+    (Pi r Prop (-> (Pi a UvSet (-> (UvSameBits a t) (pass a) r)) r))))
+(thm UvCoverage (Pi lt UvOrder test UvSet pass UvProperty t UvSet
+    (-> (UvCases lt) (UvTransitive lt) (UvScan lt test pass test)
+        (UvSubset t test) (UvDecOn test t) (UvHit pass t)))
+  (fn lt UvOrder test UvSet pass UvProperty t UvSet
+      cases (UvCases lt) trans (UvTransitive lt) run (UvScan lt test pass test)
+      sub (UvSubset t test) dec (UvDecOn test t)
+    (run (fn x UvSet (-> (UvAtLeast lt x t) (UvHit pass t)))
+      (fn z UvSet void (UvVoid z) h (pass z) ge (UvAtLeast lt z t)
+          r Prop use (Pi x UvSet (-> (UvSameBits x t) (pass x) r))
+        (use z (UvReached lt z t ge (fn i UvP u (z i) (void i u (t i)))) h))
+      (fn a UvSet p UvP d UvSet b UvSet
+          fin (UvFiniteBits a) ok (UvSubset a test) at (a p) np (Not (d p))
+          low (UvBelow lt a p d) up (UvAbove lt a p d) inter (UvIntersect d test b)
+          h (pass a) ih (-> (UvAtLeast lt b t) (UvHit pass t)) ge (UvAtLeast lt a t)
+          r Prop use (Pi x UvSet (-> (UvSameBits x t) (pass x) r))
+        (UvSplitBits a t fin (fn i UvP u (a i) (dec i (ok i u))) r
+          (fn equal (UvSubset a t) (use a (UvReached lt a t ge equal) h))
+          (fn gap (UvGap a t)
+            (ih (UvNoSkip lt test a p d b t cases trans sub ok low up inter ge gap) r use))))
+      (UvStart lt test t sub))))
+
+; Transport rows between extensionally equal masks. The two rules
+; mentioning active bits in a derivation reduce to the two param cases.
+(thm UvTransfer (Pi test UvSet a UvSet b UvSet e UvExpr flag Prop bits UvSet c UvCut o UvVec
+    (-> (UvSameBits a b) (UvPlan test a e flag bits c o) (UvPlan test b e flag bits c o)))
+  (fn test UvSet a UvSet b UvSet e UvExpr flag Prop bits UvSet c UvCut o UvVec
+      same (UvSameBits a b) h (UvPlan test a e flag bits c o)
+      R UvRowRel z (R UvEZero False UvEmpty UvZero UvOff)
+      untested (Pi p UvP (-> (Not (test p))
+        (R (UvEParam p) False (UvSingle p) UvZero (UvUnit p))))
+      off (Pi p UvP (-> (test p) (Not (b p))
+        (R (UvEParam p) False (UvSingle p) UvZero UvOff)))
+      on (Pi p UvP (-> (b p)
+        (R (UvEParam p) False (UvSingle p) (UvSucc UvZero) (UvShiftCols (UvUnit p)))))
+    (h R z untested
+      (fn p UvP yes (test p) n (Not (a p))
+        (off p yes (fn m (b p) (n (mpr (a p) (b p) (same p) m)))))
+      (fn p UvP m (a p) (on p (mp (a p) (b p) (same p) m))))))
+(thm UvTransferPass (Pi test UvSet u UvSet v UvSet x UvExpr y UvExpr
+    (-> (UvSameBits u v) (UvPass test u x y) (UvPass test v x y)))
+  (fn test UvSet u UvSet v UvSet x UvExpr y UvExpr same (UvSameBits u v)
+      h (UvPass test u x y) result Prop
+      use (Pi a Prop b UvSet c UvCut o UvVec m Prop n UvSet d UvCut r UvVec
+              (-> (UvPlan test v x a b c o) (UvPlan test v y m n d r)
+                  (UvRowsLe c o d r) result))
+    (h result
+      (fn a Prop b UvSet c UvCut o UvVec m Prop n UvSet d UvCut r UvVec
+          l (UvPlan test u x a b c o) k (UvPlan test u y m n d r)
+        (use a b c o m n d r (UvTransfer test u v x a b c o same l)
+                             (UvTransfer test u v y m n d r same k))))))
+(def UvRun (-> UvOrder UvSet UvExpr UvExpr Prop)
+  (fn lt UvOrder test UvSet x UvExpr y UvExpr
+    (UvScan lt test (fn u UvSet (UvPass test u x y)) test)))
+(thm UvRunSound (Pi lt UvOrder test UvSet x UvExpr y UvExpr
+    (-> UvFree (UvCases lt) (UvTransitive lt) (UvRun lt test x y)
+      (Pi v UvVec (-> (UvAssignment v) (UvLe (x v) (y v))))))
+  (fn lt UvOrder test UvSet x UvExpr y UvExpr free UvFree
+      cases (UvCases lt) trans (UvTransitive lt) scan (UvRun lt test x y)
+      v UvVec ass (UvAssignment v)
+    (let a (UvActive test v)
+      (UvPassSound test x y v free ass
+        (UvCoverage lt test (fn u UvSet (UvPass test u x y)) a
+          cases trans scan (UvRegionSubset test v) (UvDecActive test v ass)
+          (UvPass test a x y) (fn u UvSet (UvTransferPass test u a x y)))))))
+(thm UvRunEqual (Pi lt UvOrder test UvSet x UvExpr y UvExpr
+    (-> UvFree (UvCases lt) (UvTransitive lt) (UvRun lt test x y) (UvRun lt test y x)
+      (Pi v UvVec (-> (UvAssignment v) (UvSame (x v) (y v))))))
+  (fn lt UvOrder test UvSet x UvExpr y UvExpr free UvFree
+      cases (UvCases lt) trans (UvTransitive lt) le (UvRun lt test x y) ge (UvRun lt test y x)
+      v UvVec ass (UvAssignment v)
+    (UvBoth (x v) (y v) (UvRunSound lt test x y free cases trans le v ass)
+                        (UvRunSound lt test y x free cases trans ge v ass))))

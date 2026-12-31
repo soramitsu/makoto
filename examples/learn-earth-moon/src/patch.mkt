@@ -1,0 +1,268 @@
+const N: usize = 38;
+
+fn connected(g: &[u64], live: u64) -> bool {
+    if live == 0 { return false; }
+    let mut seen = live & (u64::MAX ^ (live-1));
+    for step in 0usize..N+1 {
+        let before = seen;
+        for i in 0usize..g.len() {
+            if (seen & color::bit(i)) != 0 { seen = seen | (g[i] & live); }
+        }
+        if before == seen { return seen == live; }
+    }
+    false
+}
+
+// The witness gives unoriented triangular faces. Check them directly,
+// without using the rule that proposed faces in the witness generator.
+fn byte() -> usize uses io {
+    match read_byte() {
+        Some(b) => b as usize,
+        None => 256usize,
+    }
+}
+
+fn expect(text: &[u8]) -> bool uses io {
+    for i in 0usize..text.len() {
+        if byte() != text[i] as usize { return false; }
+    }
+    true
+}
+
+// Canonical decimal integers with at most two digits. Use 100 for errors.
+fn label(end: usize) -> usize uses io {
+    let first = byte();
+    if first < 48 || first > 57 { return 100; }
+    let last = byte();
+    if last == end { return first-48; }
+    if first == 48 || last < 48 || last > 57 || byte() != end { return 100; }
+    10*(first-48)+(last-48)
+}
+
+fn read_labels(out: &mut [usize]) -> bool uses io {
+    for i in 0usize..out.len() {
+        out[i] = label(if i+1 == out.len() { 10usize } else { 32usize });
+        if out[i] >= 9 { return false; }
+    }
+    true
+}
+
+fn faces(g: &[u64], triangles: &[usize]) -> bool {
+    let n = g.len();
+    if n < 4 || n > N || triangles.len() != 6*n-12 || !connected(&g,color::bit(n)-1) { return false; }
+    let mut links = [0u64;1444];
+    let mut prev = 0usize;
+    for f in 0usize..triangles.len()/3 {
+        let a = triangles[3*f];
+        let b = triangles[3*f+1];
+        let c = triangles[3*f+2];
+        if a >= b || b >= c || c >= n { return false; }
+        let key = (a*N+b)*N+c;
+        if key <= prev { return false; }
+        prev = key;
+        for j in 0usize..3 {
+            let v = triangles[3*f+j];
+            let x = triangles[3*f+(j+1)%3];
+            let y = triangles[3*f+(j+2)%3];
+            links[v*N+x] = links[v*N+x] | color::bit(y);
+            links[v*N+y] = links[v*N+y] | color::bit(x);
+        }
+    }
+    let mut arcs = 0usize;
+    for v in 0usize..n {
+        if g[v] >= color::bit(n) || (g[v] & color::bit(v)) != 0 { return false; }
+        arcs += color::size(g[v]);
+        for x in 0usize..n {
+            let edge = (g[v] & color::bit(x)) != 0;
+            if edge != ((g[x] & color::bit(v)) != 0) { return false; }
+            let needed = if edge { 2usize } else { 0usize };
+            if color::size(links[v*N+x]) != needed { return false; }
+        }
+        if !connected(&links[v*N..v*N+n],g[v]) { return false; }
+    }
+    arcs == 6*n-12
+}
+
+fn table(g: &mut [u64], first: bool) -> bool uses io {
+    let n = g.len();
+    let count = if first { 3*n-7 } else { 3*n-6 };
+    let mut prev = 0usize;
+    for e in 0usize..count {
+        if !expect(b"edge ") { return false; }
+        let i = label(32);
+        let j = label(10);
+        if i >= j || j >= n || i*n+j <= prev { return false; }
+        prev = i*n+j;
+        g[i] = g[i] | color::bit(j);
+        g[j] = g[j] | color::bit(i);
+    }
+    let mut x = 0usize;
+    let mut y = 0usize;
+    if first {
+        if !expect(b"temporary ") { return false; }
+        x = label(32);
+        y = label(10);
+        if x >= y || y >= n || (g[x] & color::bit(y)) != 0 { return false; }
+        g[x] = g[x] | color::bit(y);
+        g[y] = g[y] | color::bit(x);
+    }
+    let mut triangles = [0usize;216];
+    for i in 0usize..2*n-4 {
+        if !expect(b"face ") { return false; }
+        triangles[3*i] = label(32);
+        triangles[3*i+1] = label(32);
+        triangles[3*i+2] = label(10);
+    }
+    if !faces(&g,&triangles[0..6*n-12]) { return false; }
+    if first {
+        g[x] = g[x] ^ color::bit(y);
+        g[y] = g[y] ^ color::bit(x);
+    }
+    true
+}
+
+fn glue(g: &mut [u64], patch: &[u64], labels: &[usize]) {
+    assert labels.len() == patch.len();
+    for i in 0usize..labels.len() {
+        for j in 0usize..labels.len() {
+            if (patch[i] & color::bit(j)) != 0 {
+                g[labels[i]] = g[labels[i]] | color::bit(labels[j]);
+            }
+        }
+    }
+}
+
+fn layers(a: &mut [u64], b: &mut [u64]) {
+    let mut t = [0usize;1568];
+    maps::generate(&mut t,31);
+    for i in 0usize..28 {
+        for j in 0usize..28 {
+            let side = maps::layer(&t,i,j);
+            if side == 1 { a[i] = a[i] | color::bit(j); }
+            if side == 2 { b[i] = b[i] | color::bit(j); }
+        }
+    }
+    let edge = [560u64,3520,392,404,937,3025,3362,2366,766,305,2114,1250];
+    let quad = [6606u64,45,9843,3107,9220,1038,645,4673,6145,12484,14396,5385,12161,5652];
+    let x = [28usize,29,30,31,32,33,34,35,36,37,0,14];
+    let y = [28usize,29,30,31,32,33,34,35,36,37,0,9,1,21];
+    glue(&mut a,&edge,&x);
+    glue(&mut b,&quad,&y);
+    // Discard the diagonal shared by the two quadrilateral caps.
+    assert (b[0] & 2) != 0 && (b[1] & 1) != 0;
+    b[0] = b[0] ^ 2;
+    b[1] = b[1] ^ 1;
+}
+
+fn proper(g: &[u64], labels: &[usize]) -> bool {
+    for i in 0usize..labels.len() {
+        if labels[i] >= 9 { return false; }
+        for j in 0usize..i {
+            if (g[i] & color::bit(j)) != 0 && labels[i] == labels[j] { return false; }
+        }
+    }
+    true
+}
+
+fn finish(g: &[u64], labels: &mut [usize], left: usize) -> bool
+    decreases left
+{
+    if left == 0 { return true; }
+    let v = g.len()-left;
+    let mut mask = 0u64;
+    for j in 0usize..v {
+        if (g[v] & color::bit(j)) != 0 { mask = mask | color::bit(labels[j]); }
+    }
+    for c in 0usize..9 {
+        if (mask & color::bit(c)) == 0 {
+            labels[v] = c;
+            if finish(&g,&mut labels,left-1) { return true; }
+        }
+    }
+    false
+}
+
+fn extend(g: &[u64], prefix: &[usize], labels: &mut [usize]) -> bool {
+    assert prefix.len()+10 == g.len() && proper(&g,&prefix);
+    for i in 0usize..prefix.len() { labels[i] = prefix[i]; }
+    finish(&g,&mut labels,10)
+}
+
+pub fn check() -> bool uses io {
+    if !expect(b"vertices ") { return false; }
+    let n = label(10);
+    if n < 22 || n > N || !expect(b"host ") { return false; }
+    let p = label(10);
+    if p+10 != n || !expect(b"fixed ") { return false; }
+    let mut fixed = [0usize;28];
+    let mut alternate = [0usize;38];
+    let mut a = [0u64;38];
+    let mut b = [0u64;38];
+    if !read_labels(&mut fixed[0..p]) || !expect(b"alternate ") { return false; }
+    if !read_labels(&mut alternate[0..n]) { return false; }
+    if !expect(b"layer 1\n") || !table(&mut a[0..n],true) { return false; }
+    if !expect(b"layer 2\n") || !table(&mut b[0..n],false) || byte() != 256 { return false; }
+    if n == N {
+        // Bind the 38-vertex example to the original search seed.
+        let mut x = [0u64;38];
+        let mut y = [0u64;38];
+        layers(&mut x,&mut y);
+        for i in 0usize..N {
+            if x[i] != a[i] || y[i] != b[i] { return false; }
+        }
+    }
+    let mut g = [0u64;38];
+    let mut host = 0usize;
+    for i in 0usize..n {
+        if (a[i] & b[i]) != 0 { return false; }
+        g[i] = a[i] | b[i];
+        if i < p { host += color::size(g[i] & (color::bit(p)-1)); }
+    }
+    if host != 12*p-26 || !proper(&g,&fixed[0..p]) || !proper(&g,&alternate[0..n]) { return false; }
+    let cycle = [p+1,p+4,p+6,p+3,p+9];
+    for i in p..n {
+        let mut forbidden = 0u64;
+        for j in 0usize..p {
+            if (g[i] & color::bit(j)) != 0 { forbidden = forbidden | color::bit(fixed[j]); }
+        }
+        if forbidden != 3 { return false; }
+        let mut absent = 0u64;
+        for k in 0usize..5 {
+            if i == cycle[k] { absent = color::bit(cycle[(k+1)%5]) | color::bit(cycle[(k+4)%5]); }
+        }
+        let exterior = (color::bit(n)-1) ^ (color::bit(p)-1);
+        if (g[i] & exterior) != (exterior ^ color::bit(i) ^ absent) { return false; }
+    }
+    let mut labels = [0usize;38];
+    if extend(&g[0..n],&fixed[0..p],&mut labels) { return false; }
+    if !extend(&g[0..n],&alternate[0..p],&mut labels) || !proper(&g,&labels[0..n]) { return false; }
+    print_str("host="); print_uint(p as u64);
+    print_str(" host_edges="); print_uint((host/2) as u64);
+    print_str(" earth_edges="); print_uint((3*n-7) as u64);
+    print_str(" moon_edges="); print_uint((3*n-6) as u64);
+    print_str(" spheres=2\nexterior_edges=40 common_forbidden=0,1 fixed_extends=no\n");
+    print_str("other_extends=yes coloring=");
+    for i in 0usize..n {
+        if i != 0 { print_str(","); }
+        print_uint(labels[i] as u64);
+    }
+    println();
+    true
+}
+
+#[test]
+fn patch_controls() {
+    let mut a = [0u64;38];
+    let mut b = [0u64;38];
+    layers(&mut a,&mut b);
+    let bad = [0usize,0,0];
+    assert !proper(&a,&bad);
+    let mut triples = [0usize;216];
+    assert !faces(&b,&triples);
+    triples[0] = 0;
+    triples[1] = 1;
+    triples[2] = 38;
+    assert !faces(&b,&triples);
+    assert connected(&a,color::bit(N)-1);
+    assert !connected(&a,color::bit(0) | color::bit(1));
+}

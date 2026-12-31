@@ -1,0 +1,575 @@
+// Write a model as Makoto code, with an estimate of its cost. Every sum on
+// the way must fit in a signed 64-bit integer for all inputs in range. A
+// model for which that is not certain has no code.
+//
+// The code is a list of plain statements that leave the output in one local
+// variable. The self-hosted compiler limits how deeply expressions nest.
+use model::bits;
+use model::signed;
+use std::byte_writer::Writer;
+use std::byte_writer::integer;
+use std::byte_writer::put;
+
+const WIDE: usize = 21;
+const LAYERS: usize = 4;
+
+// Names of the inputs, all signed 64-bit integers.
+pub struct Names { pub text: Vec<u8>, pub ends: Vec<usize> }
+
+// The inputs, their ranges and the range of the output.
+#[derive(Copy)]
+pub struct Box { pub count: usize, pub lows: [i64; 16], pub highs: [i64; 16], pub low: i64, pub high: i64 }
+
+// What a part of the code can evaluate to, and what it costs at most. A
+// comparison with its branch costs three, another operation one.
+#[derive(Copy)]
+struct Part { fits: bool, low: i64, high: i64, cost: usize }
+
+// The cost of a model, and which form its code takes.
+#[derive(Copy)]
+pub struct Plan {
+    pub fits: bool,
+    pub cost: usize,
+    // One unit or chain of units becomes comparisons of plain sums.
+    folded: bool,
+    // The lowest value before the division, and the range after it.
+    least: i64,
+    low: i64,
+    high: i64,
+}
+
+fn point(v: i64) -> Part { Part { fits: true, low: v, high: v, cost: 0 } }
+fn nowhere() -> Part { Part { fits: false, low: 0, high: 0, cost: 0 } }
+fn smaller(a: i64, b: i64) -> i64 { if b < a { b } else { a } }
+fn larger(a: i64, b: i64) -> i64 { if a < b { b } else { a } }
+fn costlier(a: &Part, b: &Part) -> usize { if a.cost > b.cost { a.cost } else { b.cost } }
+
+fn kept(v: i128) -> bool { v >= (i64::MIN as i128) && v <= (i64::MAX as i128) }
+
+// Add a weight times a value between `low` and `high` to a sum. The code
+// subtracts a term with a negative weight, so its size must fit as well.
+fn widen(p: &mut Part, low: i64, high: i64, weight: i64) {
+    let a = (low as i128) * (weight as i128);
+    let b = (high as i128) * (weight as i128);
+    let mut least = p.low as i128;
+    let mut most = p.high as i128;
+    if a < b { least += a; most += b; } else { least += b; most += a; }
+    if !kept(a) || !kept(-a) || !kept(b) || !kept(-b) || !kept(least) || !kept(most) || weight == i64::MIN { p.fits = false; return; }
+    p.low = least as i64;
+    p.high = most as i64;
+}
+
+// Add a term. The first one needs no operation to join the sum.
+fn term(p: &mut Part, first: bool, low: i64, high: i64, weight: i64) -> bool {
+    if weight == 0 { return first; }
+    widen(&mut p, low, high, weight);
+    if weight == -1 && !first { p.cost += 1; return false; }
+    if !first { p.cost += 1; }
+    if weight != 1 { p.cost += 1; }
+    false
+}
+
+// A bias and weights. Positive terms come first, so that differences look
+// like differences.
+fn linear(w: &[u64], lows: &[i64], highs: &[i64]) -> Part {
+    let mut out = point(signed(w[0]));
+    let mut first = w[0] == 0;
+    for side in 0usize..2 {
+        for j in 0usize..w.len() - 1 {
+            let weight = signed(w[1 + j]);
+            if (weight < 0) == (side == 1) && out.fits { first = term(&mut out, first, lows[j], highs[j], weight); }
+        }
+    }
+    out
+}
+
+// The bias and weights a + w*b, or nothing if one overflows.
+fn mixed(a: &[u64], w: i64, b: &[u64], out: &mut [u64]) -> bool {
+    for i in 0usize..b.len() {
+        let product = (w as i128) * (signed(b[i]) as i128);
+        let sum = (signed(a[i]) as i128) + product;
+        if !kept(product) || !kept(sum) { return false; }
+        out[i] = bits(sum as i64);
+    }
+    true
+}
+
+// The positive or negative part of a unit.
+fn half(unit: &[u64], sign: i64, out: &mut [u64]) -> bool {
+    for i in 0usize..unit.len() {
+        let weight = signed(unit[i]);
+        if weight == i64::MIN && sign < 0 { return false; }
+        out[i] = bits(larger(weight * sign, 0));
+    }
+    true
+}
+
+// The sums that stand in for one unit: without and with it, and the parts
+// of the unit with positive and with negative weights.
+fn sides(m: &[u64], n: usize, base: &mut [u64], active: &mut [u64], left: &mut [u64], right: &mut [u64]) -> bool {
+    let at = model::START + n + 1;
+    for i in 0usize..n { base[i] = m[model::START + i]; }
+    mixed(&base, signed(m[at - 1]), &m[at..at + n], &mut active) && half(&m[at..at + n], 1, &mut left) && half(&m[at..at + n], -1, &mut right)
+}
+
+// One unit folds into a comparison of its positive and negative parts.
+fn folded(m: &[u64], b: &Box) -> Part {
+    let n = b.count + 1;
+    let lows = b.lows;
+    let highs = b.highs;
+    let w = signed(m[model::START + n]);
+    let mut base = [0u64; 17];
+    let mut active = [0u64; 17];
+    let mut left = [0u64; 17];
+    let mut right = [0u64; 17];
+    if !sides(&m, n, &mut base, &mut active, &mut left, &mut right) { return nowhere(); }
+    let p = linear(&active[0..n], &lows, &highs);
+    let q = linear(&base[0..n], &lows, &highs);
+    let u = linear(&left[0..n], &lows, &highs);
+    let v = linear(&right[0..n], &lows, &highs);
+    if !p.fits || !q.fits || !u.fits || !v.fits { return nowhere(); }
+    let mut opposite = true;
+    for i in 0usize..n { if signed(base[i]) == i64::MIN || bits(-signed(base[i])) != active[i] { opposite = false; } }
+    // The larger of the two for a positive weight, else the smaller.
+    let mut out = Part { fits: true, low: 0, high: 0, cost: 3 + u.cost + v.cost + costlier(&p, &q) };
+    if w >= 0 {
+        out.low = larger(p.low, q.low);
+        out.high = larger(p.high, q.high);
+        if opposite { out.low = larger(out.low, 0); }
+    } else {
+        out.low = smaller(p.low, q.low);
+        out.high = smaller(p.high, q.high);
+        if opposite { out.high = smaller(out.high, 0); }
+    }
+    out
+}
+
+// Where the weights of a layer's unit start.
+fn layer(d: usize, layers: usize, k: usize) -> usize {
+    let mut p = model::START + 1 + d + layers;
+    for i in 0usize..k { p += 1 + d + i; }
+    p
+}
+
+// Rewrite a chain of units as one comparison per layer, starting with the
+// first. `sums` gets the starting sum and then the other side for each
+// layer. `greater` tells whether the larger one counts.
+fn chained(m: &[u64], b: &Box, sums: &mut [u64], greater: &mut [u64]) -> Part {
+    let d = b.count;
+    let lows = b.lows;
+    let highs = b.highs;
+    let layers = m[3] as usize;
+    let mut now = [0u64; 21];
+    for i in 0usize..1 + d + layers { now[i] = m[model::START + i]; }
+    let mut parts = [0i64; 8];
+    let mut cost = 0usize;
+    let mut k = layers;
+    while k > 0 {
+        k -= 1;
+        let w = signed(now[1 + d + k]);
+        now[1 + d + k] = 0;
+        if w == 0 { return nowhere(); }
+        for i in 0usize..k { if now[1 + d + i] != 0 { return nowhere(); } }
+        let other = linear(&now[0..1 + d], &lows, &highs);
+        if !other.fits { return nowhere(); }
+        for i in 0usize..1 + d { sums[(k + 1) * WIDE + i] = now[i]; }
+        greater[k] = if w > 0 { 1 } else { 0 };
+        parts[2 * k] = other.low;
+        parts[2 * k + 1] = other.high;
+        cost += other.cost + 3;
+        let at = layer(d, layers, k);
+        let mut next = [0u64; 21];
+        if !mixed(&now, w, &m[at..at + 1 + d + k], &mut next) { return nowhere(); }
+        now = next;
+    }
+    let mut out = linear(&now[0..1 + d], &lows, &highs);
+    if !out.fits { return out; }
+    for i in 0usize..1 + d { sums[i] = now[i]; }
+    for i in 0usize..layers {
+        if greater[i] == 1 {
+            out.low = larger(out.low, parts[2 * i]);
+            out.high = larger(out.high, parts[2 * i + 1]);
+        } else {
+            out.low = smaller(out.low, parts[2 * i]);
+            out.high = smaller(out.high, parts[2 * i + 1]);
+        }
+    }
+    out.cost += cost;
+    out
+}
+
+// The ranges of the inputs and then of each unit, and of the sum at the end.
+fn stacked(m: &[u64], b: &Box, lows: &mut [i64], highs: &mut [i64]) -> Part {
+    let d = b.count;
+    let layers = m[3] as usize;
+    let mut cost = 0usize;
+    for j in 0usize..d { lows[j] = b.lows[j]; highs[j] = b.highs[j]; }
+    for k in 0usize..layers {
+        let at = layer(d, layers, k);
+        let one = linear(&m[at..at + 1 + d + k], &lows, &highs);
+        if !one.fits { return one; }
+        lows[LAYERS + 16 + k] = one.low;
+        highs[LAYERS + 16 + k] = one.high;
+        lows[d + k] = larger(one.low, 0);
+        highs[d + k] = larger(one.high, 0);
+        if one.high > 0 { cost += one.cost; }
+        if one.high > 0 && one.low < 0 { cost += 2; }
+    }
+    let mut out = linear(&m[model::START..model::START + 1 + d + layers], &lows, &highs);
+    out.cost += cost;
+    out
+}
+
+// The range and the longest path of the tree at `at`.
+fn branches(m: &[u64], at: usize, levels: usize) -> Part
+    decreases levels
+{
+    if m[at] == 0 || levels == 0 { return point(signed(m[at + 1])); }
+    let p = branches(&m, at + 2, levels - 1);
+    let q = branches(&m, model::skip(&m, at + 2), levels - 1);
+    Part { fits: true, low: smaller(p.low, q.low), high: larger(p.high, q.high), cost: 3 + costlier(&p, &q) }
+}
+
+fn trees(m: &[u64]) -> Part {
+    let mut out = point(signed(m[3]));
+    let mut p = model::START;
+    for k in 0usize..m[2] as usize {
+        let one = branches(&m, p, 8);
+        if k > 0 || m[3] != 0 { out.cost += 1; }
+        widen(&mut out, one.low, one.high, 1);
+        if !out.fits { return out; }
+        out.cost += one.cost;
+        p = model::skip(&m, p);
+    }
+    out
+}
+
+fn network(m: &[u64], b: &Box) -> Part {
+    let d = b.count;
+    let lows = b.lows;
+    let highs = b.highs;
+    let mut out = linear(&m[model::START..model::START + 1 + d], &lows, &highs);
+    let mut p = model::START + 1 + d;
+    for k in 0usize..m[3] as usize {
+        let one = linear(&m[p + 1..p + 2 + d], &lows, &highs);
+        if !out.fits || !one.fits { return nowhere(); }
+        out.cost += one.cost + 2;
+        // Even an empty sum stands there, as a zero.
+        let more = term(&mut out, false, larger(one.low, 0), larger(one.high, 0), signed(m[p]));
+        p += 2 + d;
+    }
+    out
+}
+
+// Whether a shift can divide.
+fn power(v: i64) -> bool { ((v as u64) & ((v as u64) - 1)) == 0 }
+
+pub fn plan(m: &[u64], b: &Box) -> Plan {
+    let kind = signed(m[0]);
+    let mut short_form = false;
+    let mut out = point(signed(m[1]));
+    let mut divisor = 1i64;
+    if kind == model::TREE { out = branches(&m, model::NODES, 8); }
+    if kind == model::SUM { out = trees(&m); }
+    if kind == model::NETWORK {
+        divisor = signed(m[2]);
+        out = network(&m, &b);
+        if out.fits && m[3] == 1 {
+            let short = folded(&m, &b);
+            if short.fits { out = short; short_form = true; }
+        }
+    }
+    if kind == model::DEEP {
+        divisor = signed(m[2]);
+        let mut lows = [0i64; 24];
+        let mut highs = [0i64; 24];
+        let mut sums = [0u64; 105];
+        let mut greater = [0u64; 4];
+        out = stacked(&m, &b, &mut lows, &mut highs);
+        if out.fits {
+            let short = chained(&m, &b, &mut sums, &mut greater);
+            if short.fits && short.cost <= out.cost { out = short; short_form = true; }
+        }
+    }
+    let least = out.low;
+    let most = out.high;
+    if divisor > 1 {
+        if least < 0 && least != i64::MIN { out.cost = out.cost + (if most <= 0 { 2 } else { 4 }); }
+        out.cost = out.cost + (if power(divisor) { 1 } else { 4 });
+        out.low = least / divisor;
+        out.high = most / divisor;
+    }
+    if out.low < b.low { out.cost += 2; }
+    if out.high > b.high { out.cost += 2; }
+    Plan { fits: out.fits, cost: out.cost, folded: short_form, least: least, low: out.low, high: out.high }
+}
+
+fn literal(out: &mut Writer, v: i64) uses alloc {
+    integer(&mut out, v);
+    put(&mut out, b"i64");
+}
+
+fn line(out: &mut Writer, depth: usize) uses alloc {
+    put(&mut out, b"\n");
+    for i in 0usize..depth { put(&mut out, b"    "); }
+}
+
+// A name of the generated code. The prefix keeps it apart from the inputs.
+fn local(out: &mut Writer, v: &[u8], name: &[u8]) uses alloc { put(&mut out, &v); put(&mut out, &name); }
+fn numbered(out: &mut Writer, v: &[u8], name: &[u8], k: usize) uses alloc {
+    local(&mut out, &v, &name);
+    integer(&mut out, k as i64);
+}
+
+// Input `j`, or the unit of a layer when `j` goes beyond the inputs.
+fn input(out: &mut Writer, names: &Names, v: &[u8], j: usize) uses alloc {
+    let d = names.ends.len();
+    if j >= d { numbered(&mut out, &v, b"h", j - d); return; }
+    let from = if j == 0 { 0 } else { names.ends[j - 1] };
+    put(&mut out, &names.text[from..names.ends[j]]);
+}
+
+// Add input `j` with its weight to the text of a sum.
+fn added(out: &mut Writer, first: bool, weight: i64, names: &Names, v: &[u8], j: usize) uses alloc {
+    if first { if weight < 0 { put(&mut out, b"-"); } }
+    else if weight < 0 { put(&mut out, b" - "); }
+    else { put(&mut out, b" + "); }
+    input(&mut out, &names, &v, j);
+    if weight == 1 || weight == -1 { return; }
+    put(&mut out, b" * ");
+    literal(&mut out, if weight < 0 { -weight } else { weight });
+}
+
+fn sum(out: &mut Writer, w: &[u64], names: &Names, v: &[u8]) uses alloc {
+    let mut first = w[0] == 0;
+    if !first { literal(&mut out, signed(w[0])); }
+    for side in 0usize..2 {
+        for j in 0usize..w.len() - 1 {
+            let weight = signed(w[1 + j]);
+            if weight == 0 || (weight < 0) != (side == 1) { continue; }
+            added(&mut out, first, weight, &names, &v, j);
+            first = false;
+        }
+    }
+    if first { put(&mut out, b"0i64"); }
+}
+
+// Start a statement for the output so far.
+fn total(out: &mut Writer, depth: usize, v: &[u8], operator: &[u8]) uses alloc {
+    line(&mut out, depth);
+    local(&mut out, &v, b"t");
+    put(&mut out, &operator);
+}
+
+// Replace the output if it is on one side of a limit.
+fn limit(out: &mut Writer, v: &[u8], operator: &[u8], value: i64) uses alloc {
+    line(&mut out, 1);
+    put(&mut out, b"if ");
+    local(&mut out, &v, b"t");
+    put(&mut out, &operator);
+    literal(&mut out, value);
+    put(&mut out, b" { ");
+    local(&mut out, &v, b"t");
+    put(&mut out, b" = ");
+    literal(&mut out, value);
+    put(&mut out, b"; }");
+}
+
+// The leaf that the largest inputs reach.
+fn last(m: &[u64], at: usize) -> u64 {
+    let mut p = at;
+    for i in 0usize..8 { if m[p] != 0 { p = model::skip(&m, p + 2); } }
+    m[p + 1]
+}
+
+// The statements of a tree. A tree on its own sets the output, and one of
+// several adds to it. Leaves with the value `known` need no statement.
+fn branched(out: &mut Writer, m: &[u64], at: usize, names: &Names, v: &[u8], known: u64, sums: bool, levels: usize) uses alloc
+    decreases levels
+{
+    let depth = 9 - levels;
+    if m[at] == 0 || levels == 0 {
+        let leaf = signed(m[at + 1]);
+        if m[at + 1] == known { return; }
+        if !sums { total(&mut out, depth, &v, b" = "); }
+        else if leaf < 0 { total(&mut out, depth, &v, b" -= "); }
+        else { total(&mut out, depth, &v, b" += "); }
+        literal(&mut out, if sums && leaf < 0 { -leaf } else { leaf });
+        put(&mut out, b";");
+        return;
+    }
+    let low = at + 2;
+    let high = model::skip(&m, low);
+    let left = m[low] != 0 || m[low + 1] != known;
+    let right = m[high] != 0 || m[high + 1] != known;
+    line(&mut out, depth);
+    put(&mut out, b"if ");
+    input(&mut out, &names, &v, (m[at] - 1) as usize);
+    if left { put(&mut out, b" <= "); } else { put(&mut out, b" > "); }
+    literal(&mut out, signed(m[at + 1]));
+    put(&mut out, b" {");
+    if left { branched(&mut out, &m, low, &names, &v, known, sums, levels - 1); }
+    if left && right { line(&mut out, depth); put(&mut out, b"} else {"); }
+    if right { branched(&mut out, &m, high, &names, &v, known, sums, levels - 1); }
+    line(&mut out, depth);
+    put(&mut out, b"}");
+}
+
+// One unit of a network, never negative.
+fn unit(out: &mut Writer, w: &[u64], names: &Names, v: &[u8], k: usize, low: i64, high: i64) uses alloc {
+    line(&mut out, 1);
+    let cut = low < 0 && high > 0;
+    if cut { put(&mut out, b"let mut "); } else { put(&mut out, b"let "); }
+    numbered(&mut out, &v, b"h", k);
+    put(&mut out, b" = ");
+    if high <= 0 { put(&mut out, b"0i64;"); return; }
+    sum(&mut out, &w, &names, &v);
+    put(&mut out, b";");
+    if !cut { return; }
+    line(&mut out, 1);
+    put(&mut out, b"if ");
+    numbered(&mut out, &v, b"h", k);
+    put(&mut out, b" < 0i64 { ");
+    numbered(&mut out, &v, b"h", k);
+    put(&mut out, b" = 0i64; }");
+}
+
+// The smaller or larger of the output so far and another sum.
+fn compared(out: &mut Writer, w: &[u64], greater: bool, names: &Names, b: &Box, v: &[u8], k: usize) uses alloc {
+    let lows = b.lows;
+    let highs = b.highs;
+    let one = linear(&w, &lows, &highs);
+    if one.cost > 0 {
+        line(&mut out, 1);
+        put(&mut out, b"let ");
+        numbered(&mut out, &v, b"o", k);
+        put(&mut out, b" = ");
+        sum(&mut out, &w, &names, &v);
+        put(&mut out, b";");
+    }
+    line(&mut out, 1);
+    put(&mut out, b"if ");
+    local(&mut out, &v, b"t");
+    if greater { put(&mut out, b" < "); } else { put(&mut out, b" > "); }
+    if one.cost > 0 { numbered(&mut out, &v, b"o", k); } else { sum(&mut out, &w, &names, &v); }
+    put(&mut out, b" { ");
+    local(&mut out, &v, b"t");
+    put(&mut out, b" = ");
+    if one.cost > 0 { numbered(&mut out, &v, b"o", k); } else { sum(&mut out, &w, &names, &v); }
+    put(&mut out, b"; }");
+}
+
+fn start(out: &mut Writer, v: &[u8], changes: bool) uses alloc {
+    line(&mut out, 1);
+    if changes { put(&mut out, b"let mut "); } else { put(&mut out, b"let "); }
+    local(&mut out, &v, b"t");
+    put(&mut out, b" = ");
+}
+
+// A network with one layer, before the division.
+fn wide(out: &mut Writer, m: &[u64], names: &Names, b: &Box, p: &Plan, v: &[u8], changes: bool) uses alloc {
+    let d = b.count;
+    let n = d + 1;
+    if p.folded {
+        let mut base = [0u64; 17];
+        let mut active = [0u64; 17];
+        let mut left = [0u64; 17];
+        let mut right = [0u64; 17];
+        assert sides(&m, n, &mut base, &mut active, &mut left, &mut right);
+        start(&mut out, &v, true);
+        sum(&mut out, &base[0..n], &names, &v);
+        put(&mut out, b";");
+        line(&mut out, 1);
+        put(&mut out, b"if ");
+        sum(&mut out, &left[0..n], &names, &v);
+        put(&mut out, b" >= ");
+        sum(&mut out, &right[0..n], &names, &v);
+        put(&mut out, b" { ");
+        local(&mut out, &v, b"t");
+        put(&mut out, b" = ");
+        sum(&mut out, &active[0..n], &names, &v);
+        put(&mut out, b"; }");
+        return;
+    }
+    // The bias and weights of each unit follow its weight in the sum.
+    let count = m[3] as usize;
+    for k in 0usize..count {
+        let at = model::START + n + k * (n + 1) + 1;
+        unit(&mut out, &m[at..at + n], &names, &v, k, -1, 1);
+    }
+    start(&mut out, &v, changes);
+    sum(&mut out, &m[model::START..model::START + n], &names, &v);
+    for k in 0usize..count { added(&mut out, false, signed(m[model::START + n + k * (n + 1)]), &names, &v, d + k); }
+    put(&mut out, b";");
+}
+
+// A network with several layers of one unit, before the division.
+fn long(out: &mut Writer, m: &[u64], names: &Names, b: &Box, p: &Plan, v: &[u8], changes: bool) uses alloc {
+    let n = b.count + 1;
+    let layers = m[3] as usize;
+    if p.folded {
+        let mut sums = [0u64; 105];
+        let mut greater = [0u64; 4];
+        let whole = chained(&m, &b, &mut sums, &mut greater);
+        start(&mut out, &v, true);
+        sum(&mut out, &sums[0..n], &names, &v);
+        put(&mut out, b";");
+        for k in 0usize..layers { compared(&mut out, &sums[(k + 1) * WIDE..(k + 1) * WIDE + n], greater[k] == 1, &names, &b, &v, k); }
+        return;
+    }
+    let mut lows = [0i64; 24];
+    let mut highs = [0i64; 24];
+    let whole = stacked(&m, &b, &mut lows, &mut highs);
+    for k in 0usize..layers {
+        let at = layer(b.count, layers, k);
+        unit(&mut out, &m[at..at + n + k], &names, &v, k, lows[LAYERS + 16 + k], highs[LAYERS + 16 + k]);
+    }
+    start(&mut out, &v, changes);
+    sum(&mut out, &m[model::START..model::START + n + layers], &names, &v);
+    put(&mut out, b";");
+}
+
+// Statements that leave the output in the local `t`, after the prefix `v`.
+// The caller declares the inputs under their names.
+pub fn code(out: &mut Writer, m: &[u64], names: &Names, b: &Box, p: &Plan, v: &[u8]) uses alloc {
+    let kind = signed(m[0]);
+    let parts = if kind == model::NETWORK || kind == model::DEEP { signed(m[2]) } else { 1 };
+    let changes = parts > 1 || p.low < b.low || p.high > b.high;
+    if kind == model::NETWORK { wide(&mut out, &m, &names, &b, &p, &v, changes); }
+    else if kind == model::DEEP { long(&mut out, &m, &names, &b, &p, &v, changes); }
+    else if kind == model::TREE {
+        let known = last(&m, model::NODES);
+        start(&mut out, &v, changes || m[model::NODES] != 0);
+        literal(&mut out, signed(known));
+        put(&mut out, b";");
+        branched(&mut out, &m, model::NODES, &names, &v, known, false, 8);
+    } else {
+        // A constant, or a sum of trees that starts with one.
+        let trees = if kind == model::SUM { m[2] as usize } else { 0 };
+        start(&mut out, &v, changes || trees > 0);
+        literal(&mut out, if kind == model::SUM { signed(m[3]) } else { signed(m[1]) });
+        put(&mut out, b";");
+        let mut at = model::START;
+        for k in 0usize..trees {
+            branched(&mut out, &m, at, &names, &v, 0, true, 8);
+            at = model::skip(&m, at);
+        }
+    }
+    if parts > 1 {
+        total(&mut out, 1, &v, b" = ");
+        if p.least >= 0 {
+            put(&mut out, b"((");
+            local(&mut out, &v, b"t");
+            put(&mut out, b" as u64) / ");
+            integer(&mut out, parts);
+            put(&mut out, b"u64) as i64;");
+        } else {
+            local(&mut out, &v, b"t");
+            put(&mut out, b" / ");
+            literal(&mut out, parts);
+            put(&mut out, b";");
+        }
+    }
+    if p.low < b.low { limit(&mut out, &v, b" < ", b.low); }
+    if p.high > b.high { limit(&mut out, &v, b" > ", b.high); }
+}

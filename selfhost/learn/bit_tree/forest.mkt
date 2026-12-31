@@ -1,0 +1,330 @@
+// One exact decision tree per output bit. Nodes 0 and 1 denote the two
+// leaves. Splits follow their children, and encode (column,bit) as 64*c+b.
+pub struct Forest {
+    pub roots: Vec<usize>,
+    pub tests: Vec<usize>,
+    pub low: Vec<usize>,
+    pub high: Vec<usize>,
+}
+
+pub fn empty() -> Forest uses alloc {
+    let mut f = Forest { roots: vec_new(), tests: vec_new(), low: vec_new(), high: vec_new() };
+    assert vec_try_reserve(&mut f.tests,2) && vec_try_reserve(&mut f.low,2)
+        && vec_try_reserve(&mut f.high,2);
+    for i in 0usize..2 {
+        vec_push(&mut f.tests, 0usize);
+        vec_push(&mut f.low, 0usize);
+        vec_push(&mut f.high, 0usize);
+    }
+    f
+}
+
+pub const SHAPE: usize = 1;
+pub const SIZE: usize = 2;
+pub const OUTPUT: usize = 3;
+pub const LENGTH: usize = 4;
+pub const INPUT: usize = 5;
+pub const SELECTION: usize = 6;
+pub const SPACE: usize = 7;
+pub const BUDGET: usize = 8;
+pub const CONFLICT: usize = 9;
+pub const BUFFER: usize = 10;
+const SPLITS: usize = 4096;
+const DEPTH: usize = 32;
+const SCANS: usize = 1073741824;
+const MAX_WORDS: usize = 8388608;
+
+pub fn diagnostic(code: usize) uses io {
+    if code == SHAPE { eprint_bytes(b"bit trees require 1..=65536 rows and widths in 1..=64\n"); }
+    else if code == SIZE { eprint_bytes(b"bit trees support 131072 input bits and 64 MiB of packed columns\n"); }
+    else if code == OUTPUT { eprint_bytes(b"output exceeds its declared width\n"); }
+    else if code == LENGTH { eprint_bytes(b"row length disagrees with the declared columns\n"); }
+    else if code == INPUT { eprint_bytes(b"input exceeds its declared width\n"); }
+    else if code == SELECTION { eprint_bytes(b"invalid bit tree training subset\n"); }
+    else if code == SPACE { eprint_bytes(b"cannot allocate bit tree workspace\n"); }
+    else if code == BUDGET { eprint_bytes(b"bit tree exceeded the depth, split or scan budget\n"); }
+    else if code == CONFLICT { eprint_bytes(b"identical input rows have conflicting outputs\n"); }
+    else { eprint_bytes(b"invalid bit tree output buffer\n"); }
+}
+
+pub fn shape(widths: &[usize], output: usize, n: usize) -> usize {
+    if n == 0 || n > 65536 || widths.len() == 0 || widths.len() > 131072
+        || output == 0 || output > 64 { return SHAPE; }
+    let mut size = 0usize;
+    for j in 0usize..widths.len() {
+        if widths[j] == 0 || widths[j] > 64 { return SHAPE; }
+        size += widths[j];
+    }
+    if size > 131072 || size > MAX_WORDS/((n+63)/64) { return SIZE; }
+    0
+}
+
+// Validate the entire matrix before fitting even a subset of its rows.
+pub fn check(rows: &[u64], widths: &[usize], labels: &[u64], output: usize) -> usize {
+    let problem = shape(&widths,output,labels.len());
+    if problem != 0 { return problem; }
+    let limit = u64::MAX >> ((64-output) as u32);
+    for i in 0usize..labels.len() {
+        if labels[i] > limit { return OUTPUT; }
+    }
+    if rows.len() != widths.len()*labels.len() { return LENGTH; }
+    for i in 0usize..labels.len() {
+        for j in 0usize..widths.len() {
+            if rows[i*widths.len()+j] > (u64::MAX >> ((64-widths[j]) as u32)) { return INPUT; }
+        }
+    }
+    0
+}
+
+fn ones(word: u64) -> u64 {
+    let a = word - ((word >> 1) & 0x5555555555555555);
+    let b = (a & 0x3333333333333333) + ((a >> 2) & 0x3333333333333333);
+    let c = (b + (b >> 4)) & 0x0f0f0f0f0f0f0f0f;
+    (c *% 0x0101010101010101) >> 56
+}
+
+// Exact Gini improvement up to a factor common to all splits. On equal
+// scores prefer the more balanced cut, then the earliest column and bit.
+// A zero score is eligible: two uninformative bits can determine parity.
+fn choose(columns: &[u64], mask: &[u64], labels: &[u64], n: u64, p: u64) -> usize {
+    let words = mask.len();
+    let bits = columns.len()/words;
+    let mut best = bits;
+    let mut numerator = 0u128;
+    let mut denominator = 0u128;
+    for bit in 0usize..bits {
+        let mut high = 0u64;
+        let mut hits = 0u64;
+        for i in 0usize..words {
+            let x = mask[i] & columns[bit*words+i];
+            high += ones(x);
+            hits += ones(x & labels[i]);
+        }
+        if high == 0 || high == n { continue; }
+        // All perfect splits have the same balance, so the first wins.
+        if (hits == p && high == p) || (hits == 0 && high == n-p) { return bit; }
+        let a = n*hits;
+        let b = p*high;
+        let d = (if a > b { a-b } else { b-a }) as u128;
+        let num = d*d;
+        let den = (high*(n-high)) as u128;
+        let left = num*denominator;
+        let right = numerator*den;
+        if left > right || (left == right && den > denominator) {
+            numerator = num;
+            denominator = den;
+            best = bit;
+        }
+    }
+    best
+}
+
+struct Budget { splits: usize, scans: usize, error: usize }
+
+// Partition by intersecting the parent bitmap with a packed column.
+// Siblings reuse the same scratch level. Each tree charges the same
+// shared budgets, including the full cost of an early perfect split.
+fn grow(columns: &[u64], tests: &[usize], labels: &[u64], masks: &mut [u64],
+        depth: usize, budget: &mut Budget, f: &mut Forest) -> usize uses alloc
+    decreases depth
+{
+    let words = labels.len();
+    let mut n = 0u64;
+    let mut p = 0u64;
+    for i in 0usize..words {
+        n += ones(masks[i]);
+        p += ones(masks[i] & labels[i]);
+    }
+    if p == 0 { return 0; }
+    if p == n { return 1; }
+    if depth == 0 || budget.splits == 0 || budget.scans < columns.len() {
+        budget.error = BUDGET;
+        return 0;
+    }
+    budget.splits -= 1;
+    budget.scans -= columns.len();
+    let selected = choose(&columns,&masks[0..words],&labels,n,p);
+    if selected == tests.len() {
+        budget.error = CONFLICT;
+        return 0;
+    }
+    let start = selected*words;
+    let end = masks.len();
+    for j in 0usize..words { masks[words+j] = masks[j] & !columns[start+j]; }
+    let low = grow(&columns,&tests,&labels,&mut masks[words..end],depth-1,&mut budget,&mut f);
+    if budget.error != 0 { return 0; }
+    for j in 0usize..words { masks[words+j] = masks[j] & columns[start+j]; }
+    let high = grow(&columns,&tests,&labels,&mut masks[words..end],depth-1,&mut budget,&mut f);
+    if budget.error != 0 { return 0; }
+    let id = f.tests.len();
+    vec_push(&mut f.tests,tests[selected]);
+    vec_push(&mut f.low,low);
+    vec_push(&mut f.high,high);
+    id
+}
+
+fn train(rows: &[u64], widths: &[usize], outputs: &[u64], output_width: usize,
+         indices: &[usize], f: &mut Forest, budget: &mut Budget) -> usize uses alloc {
+    if f.roots.len() != 0 || f.tests.len() != 2 || f.low.len() != 2 || f.high.len() != 2 { return BUFFER; }
+    let status = check(&rows,&widths,&outputs,output_width);
+    if status != 0 { return status; }
+    if indices.len() == 0 || indices.len() > outputs.len() { return SELECTION; }
+    for i in 0usize..indices.len() { if indices[i] >= outputs.len() { return SELECTION; } }
+    let words = (indices.len()+63)/64;
+    let mut size = 0usize;
+    for j in 0usize..widths.len() { size += widths[j]; }
+    let mut tests: Vec<usize> = vec_new();
+    let mut columns: Vec<u64> = vec_new();
+    let mut labels: Vec<u64> = vec_new();
+    let mut masks: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut tests,size) || !vec_try_reserve(&mut columns,words*size)
+        || !vec_try_reserve(&mut labels,words) || !vec_try_reserve(&mut masks,words*(DEPTH+1))
+        || !vec_try_reserve(&mut f.roots,output_width) || !vec_try_reserve(&mut f.tests,SPLITS)
+        || !vec_try_reserve(&mut f.low,SPLITS) || !vec_try_reserve(&mut f.high,SPLITS) { return SPACE; }
+    for j in 0usize..widths.len() {
+        for k in 0usize..widths[j] { vec_push(&mut tests,j*64+k); }
+    }
+    for i in 0usize..size*words { vec_push(&mut columns,0u64); }
+    for i in 0usize..indices.len() {
+        let offset = indices[i]*widths.len();
+        let mut base = 0usize;
+        for j in 0usize..widths.len() {
+            let mut value = rows[offset+j];
+            while value != 0 {
+                let rest = value & (value-1);
+                let at = base + (ones((value^rest)-1) as usize);
+                columns[at*words+i/64] |= 1u64 << ((i%64) as u32);
+                value = rest;
+            }
+            base += widths[j];
+        }
+    }
+    for j in 0usize..words { vec_push(&mut labels,0u64); }
+    for j in 0usize..words*(DEPTH+1) { vec_push(&mut masks,u64::MAX); }
+    masks[words-1] >>= ((words*64-indices.len()) as u32);
+    let mut roots = [0usize;64];
+    for bit in 0usize..output_width {
+        for j in 0usize..words { labels[j] = 0; }
+        for i in 0usize..indices.len() {
+            let truth = (outputs[indices[i]] >> (bit as u32)) & 1;
+            labels[i/64] |= truth << ((i%64) as u32);
+        }
+        roots[bit] = grow(&columns,&tests,&labels,&mut masks,DEPTH,&mut budget,&mut f);
+        if budget.error != 0 { return budget.error; }
+    }
+    // A rejected fit exposes no roots, including on a later output bit.
+    for i in 0usize..output_width { vec_push(&mut f.roots,roots[i]); }
+    0
+}
+
+pub fn subset(rows: &[u64], widths: &[usize], outputs: &[u64], output_width: usize,
+              indices: &[usize], f: &mut Forest) -> usize uses alloc {
+    let mut budget = Budget { splits: SPLITS, scans: SCANS, error: 0 };
+    train(&rows,&widths,&outputs,output_width,&indices,&mut f,&mut budget)
+}
+
+#[test]
+fn perfect_splits_still_charge_every_bitmap_word() uses alloc {
+    // Two words per bit, eight bits per row and two output lanes. Both
+    // lanes split on the first bit. The second lane spends the last 16.
+    let mut x = [0u64;65];
+    let mut y = [0u64;65];
+    let mut ids = [0usize;65];
+    let width = [8usize];
+    for i in 0usize..65 { ids[i] = i; }
+    x[64] = 1;
+    y[64] = 3;
+    let mut exact = Budget { splits: SPLITS, scans: 32, error: 0 };
+    let mut f = empty();
+    assert train(&x,&width,&y,2,&ids,&mut f,&mut exact) == 0;
+    assert exact.scans == 0 && exact.splits == SPLITS-2;
+    let mut short = Budget { splits: SPLITS, scans: 31, error: 0 };
+    let mut rejected = empty();
+    assert train(&x,&width,&y,2,&ids,&mut rejected,&mut short) == BUDGET;
+    assert rejected.roots.len() == 0 && short.scans == 15;
+    assert fit(&x,&width,&y,2,&mut f) == BUFFER;
+}
+
+pub fn fit(rows: &[u64], widths: &[usize], outputs: &[u64], output_width: usize,
+           f: &mut Forest) -> usize uses alloc {
+    if outputs.len() > 65536 { return SHAPE; }
+    let mut all: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut all,outputs.len()) { return SPACE; }
+    for i in 0usize..outputs.len() { vec_push(&mut all,i); }
+    subset(&rows,&widths,&outputs,output_width,&all,&mut f)
+}
+
+pub fn predict(f: &Forest, row: &[u64]) -> Option<u64> {
+    let n = f.tests.len();
+    if f.roots.len() == 0 || f.roots.len() > 64 || n < 2 || n > SPLITS+2
+        || f.low.len() != n || f.high.len() != n { return None; }
+    let mut answer = 0u64;
+    for i in 0usize..f.roots.len() {
+        let mut node = f.roots[i];
+        let mut depth = 0usize;
+        while node > 1 {
+            if node >= n || depth == DEPTH { return None; }
+            let test = f.tests[node];
+            if test/64 >= row.len() { return None; }
+            let b = (row[test/64] >> ((test%64) as u32)) & 1;
+            let child = if b == 0 { f.low[node] } else { f.high[node] };
+            if child >= node { return None; }
+            node = child;
+            depth += 1;
+        }
+        answer |= (node as u64) << (i as u32);
+    }
+    Some(answer)
+}
+
+// Enforce a tree for each output before reporting or emitting source.
+// Sharing leaves is harmless. Sharing an internal node could expand an
+// apparently small forest to an exponentially large expression.
+pub fn valid(f: &Forest) -> bool uses alloc {
+    let n = f.tests.len();
+    if f.roots.len() == 0 || f.roots.len() > 64 || n < 2 || n > SPLITS+2
+        || f.low.len() != n || f.high.len() != n { return false; }
+    let mut used = [false;4098];
+    let mut height = [0usize;4098];
+    for i in 2usize..n {
+        let a = f.low[i];
+        let b = f.high[i];
+        if a >= i || b >= i || f.tests[i] >= 64*131072 { return false; }
+        if a > 1 && used[a] { return false; }
+        used[a] = true;
+        if b > 1 && used[b] { return false; }
+        used[b] = true;
+        let h = if height[a] > height[b] { height[a] } else { height[b] };
+        if h >= DEPTH { return false; }
+        height[i] = h+1;
+    }
+    for i in 0usize..f.roots.len() {
+        let id = f.roots[i];
+        if id >= n || (id > 1 && used[id]) { return false; }
+        used[id] = true;
+    }
+    for i in 2usize..n { if !used[i] { return false; } }
+    true
+}
+
+pub fn active(f: &Forest) -> Vec<usize> uses alloc {
+    let mut bits: Vec<usize> = vec_new();
+    if !valid(&f) { return bits; }
+    assert vec_try_reserve(&mut bits,f.tests.len()-2);
+    for i in 2usize..f.tests.len() {
+        let value = f.tests[i];
+        let mut at = 0usize;
+        let mut end = bits.len();
+        while at < end {
+            let mid = at+(end-at)/2;
+            if value > bits[mid] { at = mid+1; } else { end = mid; }
+        }
+        if at == bits.len() || bits[at] != value {
+            let mut j = bits.len();
+            vec_push(&mut bits,value);
+            while j > at { bits[j] = bits[j-1]; j -= 1; }
+            bits[at] = value;
+        }
+    }
+    bits
+}

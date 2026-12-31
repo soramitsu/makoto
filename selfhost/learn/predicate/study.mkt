@@ -1,0 +1,272 @@
+// Learn stopping predicates from complete outputs, callbacks and truth
+// tables. Measure row iteration and flat prediction in alternating pairs.
+mod data;
+mod network;
+mod forest;
+mod encoder;
+mod heads;
+mod decoder;
+mod fit;
+mod sequence;
+mod report;
+mod timing;
+mod count;
+mod rows;
+mod emissions;
+mod terminal;
+mod guard;
+mod decision;
+mod split;
+mod observations;
+mod feedback;
+mod predicate;
+mod trials;
+mod classify;
+mod predicate_tests;
+mod coverage;
+
+fn direct(kind: usize) -> bool {
+    kind == observations::POSITION || kind == observations::PARITY
+}
+
+fn table_fit(kind: usize, data: &[u8]) -> Option<Vec<u64>> uses alloc {
+    let width = if kind == observations::POSITION { 1usize } else { 0usize };
+    let mut tree: Vec<u64> = vec_new();
+    let accepted = split::fit(&data,width,1,&mut tree)?;
+    if !accepted { return None; }
+    Some(tree)
+}
+
+fn train(kind: usize, inputs: &[u64], roots: &[usize], labels: &[u8], lengths: &[usize],
+         limits: &[usize], predictions: &mut Vec<u8>) -> Option<Vec<u64>> uses alloc {
+    if direct(kind) { return table_fit(kind,&labels); }
+    if kind == observations::EQUALITY {
+        return predicate::fit_graph(&inputs,&labels,&lengths,1,0,1,1,1,&limits);
+    }
+    if kind == observations::FULL_INDEX {
+        return predicate::fit_graph_until(&inputs,&labels,&lengths,1,0,1,1,1,&limits,1,&mut predictions);
+    }
+    if kind == observations::THRESHOLDS {
+        return predicate::fit_tree(&inputs,2,2,&roots,&labels,&lengths,2,2,&limits);
+    }
+    predicate::fit_tree_until(&inputs,2,2,&roots,&labels,&lengths,2,2,&limits,2,&mut predictions)
+}
+
+fn elapsed(start: i64) -> u64 uses time {
+    let end = os_steady_ns();
+    assert start >= 0 && end >= start;
+    (end-start) as u64
+}
+
+fn fit_batch(kind: usize, inputs: &[u64], roots: &[usize], labels: &[u8],
+             lengths: &[usize], limits: &[usize], n: usize) -> Option<u64> uses alloc, time {
+    let start = os_steady_ns();
+    for i in 0usize..n {
+        let mut predictions: Vec<u8> = vec_new();
+        let model = train(kind,&inputs,&roots,&labels,&lengths,&limits,&mut predictions)?;
+        if model.len() == 0 { return None; }
+    }
+    Some(elapsed(start))
+}
+
+fn same(a: &[u8], b: &[u8]) {
+    assert a.len() == b.len();
+    for i in 0usize..a.len() { assert a[i] == b[i]; }
+}
+
+// Check each observation with its original full position, including
+// both copies of the byte positions in the two-period table.
+fn replay(kind: usize, data: &[u8], tree: &[u64]) {
+    let width = if kind == observations::POSITION { 1usize } else { 0usize };
+    let stride = 3+width;
+    for i in 0usize..(data.len()/stride) {
+        let at = i*stride;
+        let index = if width == 1 { i/2 } else { i };
+        assert data[at+1+width] == (index%256) as u8;
+        let answer = decision::evaluate(&tree,&data[at..at+1],&data[at+1..at+1+width],index);
+        assert answer == Some(data[at+2+width] == 1);
+    }
+}
+
+fn mask() -> Option<()> uses alloc {
+    let mut data: Vec<u8> = vec_new();
+    observations::table(observations::PARITY,true,&mut data);
+    let tree = table_fit(observations::PARITY,&data)?;
+    let mut tests = [0u64;3];
+    assert decision::any_of(&tree,&mut tests) == Some(1usize);
+    // Bit(Index, 5).
+    assert tests[0] == 4 && tests[1] == 12 && tests[2] == 5;
+    replay(observations::PARITY,&data,&tree);
+    Some(())
+}
+
+fn verify(kind: usize, inputs: &[u64], roots: &[usize], labels: &[u8],
+          lengths: &[usize], limits: &[usize], model: &[u64]) -> Option<()> uses alloc {
+    let words = if kind == observations::EQUALITY { sequence::GRAPH } else { sequence::TREE };
+    assert model[0] == words as u64;
+    let at = 1+words+decoder::WORDS;
+    let mut tests = [0u64;6];
+    assert decision::any_of(&model[at..model.len()],&mut tests) == Some(2usize);
+    if kind == observations::EQUALITY {
+        // Channel zero equals seven or three.
+        let expected = [3u64,0,23,3,0,19];
+        for i in 0usize..6 { assert tests[i] == expected[i]; }
+        let mut start = 0usize;
+        let mut pos = 0usize;
+        for i in 0usize..lengths.len() {
+            let end = start+data::length(&inputs,start);
+            let out = predicate::predict(&inputs[start..end],&model,Some(limits[i]),true,0)?;
+            same(&out,&labels[pos..pos+lengths[i]]);
+            pos += lengths[i];
+            start = end;
+        }
+        assert start == inputs.len() && pos == labels.len();
+    } else {
+        // Nine is at most channel one, or channel zero is at most two.
+        let expected = [2u64,25,1,2,0,18];
+        for i in 0usize..6 { assert tests[i] == expected[i]; }
+        let mut offsets = [0usize;27];
+        let out = predicate::predict_forest(&inputs,&roots,&model,&limits,&mut offsets)?;
+        same(&out,&labels);
+        assert offsets[0] == 0;
+        for i in 0usize..lengths.len() { assert offsets[i+1] == offsets[i]+2*lengths[i]; }
+    }
+    Some(())
+}
+
+fn fit_case(kind: usize, inputs: &[u64], roots: &[usize], labels: &[u8], lengths: &[usize],
+            limits: &[usize], json: bool) -> Option<Vec<u64>> uses alloc, time, io {
+    let mut predictions: Vec<u8> = vec_new();
+    let model = train(kind,&inputs,&roots,&labels,&lengths,&limits,&mut predictions)?;
+    assert model.len() > 0;
+    let mut n = 1usize;
+    while n < 32768 {
+        let ns = fit_batch(kind,&inputs,&roots,&labels,&lengths,&limits,n)?;
+        if ns >= 1000000 { break; }
+        n *= 2;
+    }
+    let mut times = [0u64;16];
+    for i in 0usize..16 {
+        times[i] = fit_batch(kind,&inputs,&roots,&labels,&lengths,&limits,n)?;
+    }
+    let mut repeated: Vec<u8> = vec_new();
+    let again = train(kind,&inputs,&roots,&labels,&lengths,&limits,&mut repeated)?;
+    assert model.len() == again.len();
+    for i in 0usize..model.len() { assert again[i] == model[i]; }
+    same(&predictions,&repeated);
+    if direct(kind) {
+        replay(kind,&labels,&model);
+    } else if kind == observations::FULL_INDEX || kind == observations::BOTH {
+        same(&predictions,&labels);
+    } else {
+        verify(kind,&inputs,&roots,&labels,&lengths,&limits,&model)?;
+    }
+    report::training(kind,n,&times,json);
+    Some(model)
+}
+
+fn learn(kind: usize, json: bool) -> Option<Vec<u64>> uses alloc, time, io {
+    let mut inputs: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    let mut roots = [0usize;26];
+    let mut lengths = [0usize;26];
+    let mut limits = [0usize;26];
+    let mut n = 0usize;
+    if direct(kind) {
+        observations::table(kind,false,&mut labels);
+    } else {
+        n = observations::training(kind,&mut inputs,&mut labels,&mut roots,&mut lengths,&mut limits);
+    }
+    let capped = if kind == observations::FULL_INDEX { 0usize } else { n };
+    fit_case(kind,&inputs,&roots[0..n],&labels,&lengths[0..n],&limits[0..capped],json)
+}
+
+fn check(input: &[u64], model: &[u64], limit: Option<usize>,
+         expected: &[u8]) -> Option<()> uses alloc {
+    let individual = predicate::predict(&input,&model,limit,false,expected.len())?;
+    let flat = predicate::predict(&input,&model,limit,true,0)?;
+    same(&individual,&expected);
+    same(&flat,&expected);
+    Some(())
+}
+
+fn batch(input: &[u64], model: &[u64], limit: Option<usize>, bulk: bool,
+         reserve: usize, n: usize) -> Option<u64> uses alloc, time {
+    let start = os_steady_ns();
+    for i in 0usize..n {
+        let bytes = predicate::predict(&input,&model,limit,bulk,reserve)?;
+    }
+    Some(elapsed(start))
+}
+
+fn calibrate(input: &[u64], model: &[u64], limit: Option<usize>,
+             bulk: bool, reserve: usize) -> Option<usize> uses alloc, time {
+    let mut n = 1usize;
+    while n < 32768 {
+        let ns = batch(&input,&model,limit,bulk,reserve,n)?;
+        if ns >= 1000000 { break; }
+        n *= 2;
+    }
+    Some(n)
+}
+
+fn measure(kind: usize, model: &[u64], depth: usize, a: u8, b: u8,
+           cap: usize, json: bool) -> Option<()> uses alloc, time, io {
+    let mut input: Vec<u64> = vec_new();
+    let mut expected: Vec<u8> = vec_new();
+    observations::append(kind,depth,a,b,cap,&mut input,&mut expected);
+    let limit = if kind == observations::POSITION { None } else { Some(cap) };
+    let bytes = expected.len();
+    check(&input,&model,limit,&expected)?;
+    let fast_count = calibrate(&input,&model,limit,true,0)?;
+    let ref_count = calibrate(&input,&model,limit,false,bytes)?;
+    let n = if fast_count < 8*ref_count { fast_count } else { 8*ref_count };
+    let mut reference = [0u64;16];
+    let mut fast = [0u64;16];
+    for i in 0usize..16 {
+        if i%2 == 0 {
+            reference[i] = batch(&input,&model,limit,false,bytes,n)?;
+            fast[i] = batch(&input,&model,limit,true,0,n)?;
+        } else {
+            fast[i] = batch(&input,&model,limit,true,0,n)?;
+            reference[i] = batch(&input,&model,limit,false,bytes,n)?;
+        }
+    }
+    check(&input,&model,limit,&expected)?;
+    let size = if kind == observations::EQUALITY { a as usize } else { depth };
+    report::prediction(kind,size,bytes,n,&reference,&fast,json);
+    Some(())
+}
+
+fn graphs(json: bool) -> Option<()> uses alloc, time, io {
+    let model = learn(observations::EQUALITY,json)?;
+    let x = [7u8,6,255,135,255,2];
+    let caps = [1024usize,8192,10,4096,usize::MAX,65537];
+    for i in 0usize..6 { measure(observations::EQUALITY,&model,1,x[i],0,caps[i],json)?; }
+    let callback = learn(observations::FULL_INDEX,json)?;
+    let tree = learn(observations::POSITION,json)?;
+    let changed = predicate::replace(&model,&tree)?;
+    measure(observations::POSITION,&changed,1,255,0,0,json)?;
+    mask()?;
+    let parity = learn(observations::PARITY,json)?;
+    Some(())
+}
+
+fn trees(json: bool) -> Option<()> uses alloc, time, io {
+    let model = learn(observations::THRESHOLDS,json)?;
+    let callback = learn(observations::BOTH,json)?;
+    let depths = [1usize,1,1,1,4096,262144];
+    let a = [2u8,7,255,255,255,255];
+    let b = [2u8,1,0,0,0,0];
+    let caps = [32usize,8,1,usize::MAX,64,64];
+    for i in 0usize..6 {
+        measure(observations::THRESHOLDS,&model,depths[i],a[i],b[i],caps[i],json)?;
+    }
+    Some(())
+}
+
+fn main() uses alloc, time, io, env {
+    let json = report::json_lines();
+    assert graphs(json) == Some(());
+    assert trees(json) == Some(());
+}

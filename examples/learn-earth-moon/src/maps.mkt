@@ -1,0 +1,249 @@
+// Each half of the table is an oriented triangular map. A nonzero entry
+// T[x,y] = z+1 records the face x,y,z to the left of x -> y.
+const N: usize = 28;
+const SIDE: usize = 784;
+
+fn face(t: &mut [usize], p: usize, x: usize, y: usize, z: usize) {
+    t[p+x*N+y] = z+1;
+    t[p+y*N+z] = x+1;
+    t[p+z*N+x] = y+1;
+}
+
+fn bipyramid(t: &mut [usize], p: usize, n: usize) {
+    for i in 2usize..n {
+        let j = if i+1 == n { 2usize } else { i+1 };
+        face(&mut t,p,0,i,j);
+        face(&mut t,p,1,j,i);
+    }
+}
+
+// Draw a new vertex inside an existing triangle.
+fn grow(t: &mut [usize], p: usize, rng: &mut [u64]) {
+    for z in 11usize..N {
+        let start = (history::word(&mut rng) % (SIDE as u64)) as usize;
+        for i in 0usize..SIDE {
+            let k = (start+i)%SIDE;
+            if t[p+k] == 0 { continue; }
+            let x = k/N;
+            let y = k%N;
+            let w = t[p+k]-1;
+            face(&mut t,p,x,y,z);
+            face(&mut t,p,y,w,z);
+            face(&mut t,p,w,x,z);
+            break;
+        }
+    }
+}
+
+// Edges of Sulanke's K6 joined to C5. A soft preference only.
+pub fn target(x: usize, y: usize) -> bool {
+    if x >= 11 || y >= 11 || x == y { return false; }
+    x < 6 || y < 6 || x+1 == y || y+1 == x || x+4 == y || y+4 == x
+}
+
+fn joined(t: &[usize], x: usize, y: usize) -> bool {
+    t[x*N+y] != 0 || t[SIDE+x*N+y] != 0
+}
+
+// Reward distinct edges, degree up to nine, and optionally a dense prefix.
+fn value(x: usize, y: usize, dx: usize, dy: usize, bonus: usize) -> usize {
+    let mut score = 6usize;
+    if dx <= 9 { score += 4; }
+    if dy <= 9 { score += 4; }
+    if target(x,y) { score += bonus; }
+    score
+}
+
+// Exchange x-y for a-b. Its inverse exchanges a-b for y-x.
+fn flip(t: &mut [usize], p: usize, x: usize, y: usize, a: usize, b: usize) {
+    t[p+x*N+y] = 0;
+    t[p+y*N+x] = 0;
+    face(&mut t,p,a,x,b);
+    face(&mut t,p,b,y,a);
+}
+
+// Replay one prescribed exchange on a previously checked single sphere.
+pub fn exchange(t: &mut [usize], removed: usize, added: usize) -> bool {
+    if t.len() != SIDE || removed >= SIDE || added >= SIDE { return false; }
+    let x = removed/N;
+    let y = removed%N;
+    if x >= y || t[removed] == 0 || t[y*N+x] == 0 || t[added] != 0 { return false; }
+    let a = t[removed]-1;
+    let b = t[y*N+x]-1;
+    if a == b || (a*N+b != added && b*N+a != added) { return false; }
+    flip(&mut t,0,x,y,a,b);
+    true
+}
+
+fn shuffle(t: &mut [usize], n: usize, rng: &mut [u64], steps: usize, bonus: usize) {
+    let mut d = [0usize;28];
+    for x in 0usize..n {
+        for y in 0usize..n {
+            if joined(&t,x,y) { d[x] += 1; }
+        }
+    }
+    for i in 0usize..steps {
+        let raw = (history::word(&mut rng) % ((2*n*n) as u64)) as usize;
+        let p = (raw/(n*n))*SIDE;
+        let x = (raw/n)%n;
+        let y = raw%n;
+        if t[p+x*N+y] == 0 { continue; }
+        let a = t[p+x*N+y]-1;
+        let b = t[p+y*N+x]-1;
+        if a == b || t[p+a*N+b] != 0 { continue; }
+        let loses = t[SIDE-p+x*N+y] == 0;
+        let adds = t[SIDE-p+a*N+b] == 0;
+        let loss = if loses { value(x,y,d[x],d[y],bonus) } else { 0usize };
+        let gain = if adds { value(a,b,d[a]+1,d[b]+1,bonus) } else { 0usize };
+        if loss > gain {
+            let heat = (steps-i)*100/steps;
+            if heat < 20 || history::word(&mut rng)%10000 >=
+               ((heat*heat/(1+loss-gain)) as u64) { continue; }
+        }
+        flip(&mut t,p,x,y,a,b);
+        if loses { d[x] -= 1; d[y] -= 1; }
+        if adds { d[a] += 1; d[b] += 1; }
+    }
+}
+
+pub fn generate(t: &mut [usize], seed: u64) {
+    let mut rng = [seed];
+    for i in 0usize..2*SIDE { t[i] = 0; }
+    bipyramid(&mut t,0,11);
+    bipyramid(&mut t,SIDE,11);
+    shuffle(&mut t,11,&mut rng,24000,20);
+    grow(&mut t,0,&mut rng);
+    grow(&mut t,SIDE,&mut rng);
+    let bonus = (history::word(&mut rng)%40) as usize;
+    shuffle(&mut t,N,&mut rng,60000,bonus);
+}
+
+// Start on all vertices at once. No subgraph bonus or face insertion.
+pub fn full_order(t: &mut [usize], rng: &mut [u64]) {
+    for i in 0usize..2*SIDE { t[i] = 0; }
+    bipyramid(&mut t,0,N);
+    bipyramid(&mut t,SIDE,N);
+    shuffle(&mut t,N,&mut rng,60000,0);
+}
+
+// Audit final maps independently of the mutation history. Every directed
+// edge belongs to one oriented face, the reverse exists, and every vertex
+// link is one cycle. Connectedness and E = 3V-6 then give a sphere.
+pub fn sphere(t: &[usize]) -> bool {
+    if t.len() != SIDE { return false; }
+    let mut arcs = 0usize;
+    for x in 0usize..N {
+        let mut d = 0usize;
+        let mut start = N;
+        for y in 0usize..N {
+            if t[x*N+y] == 0 { continue; }
+            let z = t[x*N+y]-1;
+            if x == y || z >= N || z == x || z == y || t[y*N+x] == 0 ||
+               t[y*N+z] != x+1 || t[z*N+x] != y+1 || t[x*N+z] == 0 { return false; }
+            d += 1;
+            start = y;
+        }
+        if d < 3 { return false; }
+        let mut y = start;
+        for j in 0usize..d {
+            y = t[x*N+y]-1;
+            if y == start && j+1 != d { return false; }
+        }
+        if y != start { return false; }
+        arcs += d;
+    }
+    if arcs != 6*N-12 { return false; }
+    let mut queue = [0usize;28];
+    let mut seen = [0usize;28];
+    seen[0] = 1;
+    let mut count = 1usize;
+    for j in 0usize..N {
+        if j == count { return false; }
+        for y in 0usize..N {
+            if t[queue[j]*N+y] != 0 && seen[y] == 0 {
+                queue[count] = y;
+                count += 1;
+                seen[y] = 1;
+            }
+        }
+    }
+    true
+}
+
+// Assign a shared edge to Earth only. Deleting it on the Moon preserves planarity.
+pub fn layer(t: &[usize], x: usize, y: usize) -> usize {
+    if t[x*N+y] != 0 { return 1; }
+    if t[SIDE+x*N+y] != 0 { return 2; }
+    0
+}
+
+pub fn graph(t: &[usize], g: &mut [u64]) {
+    assert sphere(&t[0..SIDE]) && sphere(&t[SIDE..2*SIDE]);
+    for x in 0usize..N {
+        g[x] = 0;
+        for y in 0usize..N {
+            if layer(&t,x,y) != 0 { g[x] = g[x] | (1u64 << (y as u32)); }
+        }
+    }
+}
+
+fn toggle(g: &mut [u64], x: usize, y: usize) {
+    g[x] = g[x] ^ color::bit(y);
+    g[y] = g[y] ^ color::bit(x);
+}
+
+// Exhaust all legal flip sequences from this pair, including repeated
+// states. Stop only on a graph with no 9-coloring. Keep the successful
+// path in t for a separate replay of the complete map and exact number.
+pub fn neighborhood(t: &mut [usize], g: &mut [u64], colors: &[usize],
+                    depth: usize, visits: &mut [usize]) -> bool
+    decreases depth
+{
+    if depth == 0 { return false; }
+    let mut next = [0usize;28];
+    for side in 0usize..2 {
+        let p = side*SIDE;
+        for x in 0usize..N {
+            for y in x+1..N {
+                if t[p+x*N+y] == 0 { continue; }
+                let a = t[p+x*N+y]-1;
+                let b = t[p+y*N+x]-1;
+                if a == b || t[p+a*N+b] != 0 { continue; }
+                let loses = t[SIDE-p+x*N+y] == 0;
+                let adds = t[SIDE-p+a*N+b] == 0;
+                flip(&mut t,p,x,y,a,b);
+                if loses { toggle(&mut g,x,y); }
+                if adds { toggle(&mut g,a,b); }
+                visits[depth] += 1;
+                // Deleting an edge cannot break a proper coloring. Only
+                // a new monochromatic diagonal calls for another search.
+                if adds && colors[a] == colors[b] {
+                    visits[0] += 1;
+                    if !color::nine(&g,&mut next) { return true; }
+                    if neighborhood(&mut t,&mut g,&next,depth-1,&mut visits) { return true; }
+                } else if neighborhood(&mut t,&mut g,&colors,depth-1,&mut visits) {
+                    return true;
+                }
+                flip(&mut t,p,a,b,y,x);
+                if loses { toggle(&mut g,x,y); }
+                if adds { toggle(&mut g,a,b); }
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn reject_bad_embedding() {
+    let mut t = [0usize;1568];
+    generate(&mut t,0);
+    assert sphere(&t[0..SIDE]) && sphere(&t[SIDE..2*SIDE]);
+    assert !sphere(&t[0..SIDE-1]);
+    t[0] = 1;
+    assert !sphere(&t[0..SIDE]);
+    t[0] = 0;
+    for i in 0usize..SIDE {
+        if t[i] != 0 { t[i] = 0; break; }
+    }
+    assert !sphere(&t[0..SIDE]);
+}

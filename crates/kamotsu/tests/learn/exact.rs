@@ -377,7 +377,6 @@ fn an_unnamed_table_needs_no_module_in_the_current_package() {
     let [candidates, kept] = ["candidates", "kept"].map(|k| examples[k].as_u64().unwrap());
     assert!(kept >= 2 && kept + failed <= candidates, "{examples}");
 
-    // The 32-bit fitter follows the same rule.
     let args = [
         "learn",
         "--examples",

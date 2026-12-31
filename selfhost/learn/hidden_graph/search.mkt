@@ -1,0 +1,456 @@
+// Deterministic hidden graph fitting for one root or all vertices.
+use readout::Loss;
+use data::Scope;
+
+// Rectangular projections (4 x 8), eight layer slots (4 x 4 own,
+// 4 x 4 incoming, 4 biases), four readout weights, bias, dimensions.
+// All signed entries store the coefficient plus 255. Keeping the
+// layout fixed lets a rejected trial restore just one coefficient and the fitted readouts.
+pub const WORDS: usize = 361;
+
+fn initial(model: &mut [u64], nodes: usize, edges: usize, width: usize, depth: usize, outputs: usize) {
+    for i in 0usize..357 { model[i] = 255; }
+    for i in 361usize..396 { model[i] = 255; }
+    model[396] = outputs as u64;
+    model[357] = nodes as u64;
+    model[358] = edges as u64;
+    model[359] = width as u64;
+    model[360] = depth as u64;
+    for i in 0usize..width {
+        if i < nodes { model[9*i] = 256; }
+        if i < edges { model[32+9*i] = 256; }
+        for k in 0usize..depth { model[80+36*k+5*i] = 256; }
+    }
+}
+
+// One transposed set of training labels and one shared state buffer
+// per sample. A scalar graph carries its own label in its header.
+// For joint fits, tags refer to the original row-major label buffer.
+struct Batch {
+    scope: Scope,
+    outputs: usize,
+    rows: usize,
+    states: Vec<u64>,
+    columns: Vec<u8>,
+    conflict: bool,
+}
+
+fn prepare(rows: &[u64], ids: &[usize], labels: &[u8], tags: &[usize],
+           batch: &mut Batch, sampled: bool) -> bool uses alloc {
+    let scope = batch.scope;
+    let outputs = batch.outputs;
+    let mut size = 0usize;
+    for i in 0usize..ids.len() {
+        size += data::emitted(&rows,ids[i],scope);
+    }
+    batch.rows = size;
+    batch.conflict = sampled && data::conflict(&rows,&ids,&labels,&tags,outputs,scope);
+    if !vec_try_reserve(&mut batch.states,4*size)
+        || !vec_try_reserve(&mut batch.columns,size*outputs) { return false; }
+    for i in 0usize..(4*size) { vec_push(&mut batch.states,0u64); }
+    for j in 0usize..outputs {
+        for i in 0usize..ids.len() {
+            let at = ids[i];
+            if labels.len() == 0 {
+                vec_push(&mut batch.columns,rows[at+3] as u8);
+            } else {
+                let count = data::emitted(&rows,at,scope);
+                for k in 0usize..count {
+                    vec_push(&mut batch.columns,labels[tags[i]+k*outputs+j]);
+                }
+            }
+        }
+    }
+    true
+}
+
+fn blank(outputs: usize, scope: Scope) -> Batch uses alloc {
+    Batch { scope: scope, outputs: outputs, rows: 0, states: vec_new(), columns: vec_new(), conflict: false }
+}
+
+fn gather(rows: &[u64], ids: &[usize], model: &[u64], work: &mut [u64],
+          scope: Scope, states: &mut Vec<u64>) {
+    let all = scope.all;
+    let width = model[359] as usize;
+    let mut pos = 0usize;
+    for i in 0usize..ids.len() {
+        let at = ids[i];
+        let end = at+data::length(&rows,at);
+        network::propagate(&rows[at..end],&model,&mut work,all);
+        let first = if all { 0usize } else { rows[at+2] as usize };
+        let last = if all { rows[at] as usize } else { first+1 };
+        for v in first..last {
+            let copies = data::copies(scope,rows[at+4+v]);
+            for k in 0usize..copies {
+                for j in 0usize..width { states[pos+j] = work[4*v+j]; }
+                pos += 4;
+            }
+        }
+    }
+    assert pos == states.len();
+}
+
+fn evaluate(rows: &[u64], ids: &[usize], heads: &[u64], work: &mut [u64],
+            batch: &mut Batch, model: &mut [u64], local: bool, ceiling: u64) -> Loss {
+    let scope = batch.scope;
+    gather(&rows,&ids,&model,&mut work,scope,&mut batch.states);
+    let size = batch.rows;
+    let width = model[359] as usize;
+    let mut loss = Loss { squared: 0, max: 0, cost: 0 };
+    for j in 0usize..batch.outputs {
+        let pos = network::head(j);
+        let y = readout::head(&batch.states,&batch.columns[j*size..(j+1)*size],
+                              &heads,&mut model[pos..pos+5],width,local);
+        loss.squared += y.squared;
+        // Further heads cannot reduce squared error. Only prune on a
+        // strict excess, since ties can still improve peak error or cost.
+        if loss.squared > ceiling { break; }
+        loss.cost += y.cost;
+        if y.max > loss.max { loss.max = y.max; }
+    }
+    loss
+}
+
+struct Budget {
+    remaining: usize,
+    loss: Loss,
+}
+
+fn change(rows: &[u64], ids: &[usize], heads: &[u64], work: &mut [u64], batch: &mut Batch,
+          model: &mut [u64], budget: &mut Budget, slot: usize, value: u64) {
+    if budget.remaining == 0 || budget.loss.squared == 0 || model[slot] == value { return; }
+    budget.remaining -= 1;
+    let saved = model[slot];
+    let mut prior = [0u64;40];
+    for j in 0usize..batch.outputs {
+        let pos = network::head(j);
+        for i in 0usize..5 { prior[5*j+i] = model[pos+i]; }
+    }
+    model[slot] = value;
+    let trial = evaluate(&rows,&ids,&heads,&mut work,&mut batch,&mut model,true,budget.loss.squared);
+    if readout::better(trial,budget.loss) {
+        budget.loss = trial;
+    } else {
+        model[slot] = saved;
+        for j in 0usize..batch.outputs {
+            let pos = network::head(j);
+            for i in 0usize..5 { model[pos+i] = prior[5*j+i]; }
+        }
+    }
+}
+
+// Visit the same coordinates in each sweep. Earlier accepted changes
+// determine both the local head candidates and subsequent bias steps.
+fn refine(rows: &[u64], ids: &[usize], heads: &[u64], work: &mut [u64], batch: &mut Batch,
+          model: &mut [u64], loss: Loss) {
+    let width = model[359] as usize;
+    let steps = model[360] as usize;
+    let mut volume = 0usize;
+    for i in 0usize..ids.len() {
+        let at = ids[i];
+        volume += (rows[at] as usize)+(rows[at+1] as usize);
+    }
+    let mut visits = steps*volume;
+    if batch.scope.all { visits += batch.rows*batch.outputs*(1+4*width); }
+    let mut budget = Budget { remaining: 8388608/visits, loss: loss };
+    for sweep in 0usize..2 {
+        let before = budget.loss;
+        for back in 0usize..steps {
+            let layer = 64+36*(steps-1-back);
+            for i in 0usize..width {
+                for j in 0usize..width {
+                    let pos = layer+4*i+j;
+                    for k in 0usize..5 {
+                        let w = (255+readout::weight(k)) as u64;
+                        change(&rows,&ids,&heads,&mut work,&mut batch,&mut model,&mut budget,pos+16,w);
+                        change(&rows,&ids,&heads,&mut work,&mut batch,&mut model,&mut budget,pos,w);
+                    }
+                }
+            }
+        }
+        for i in 0usize..width {
+            for bank in 0usize..2 {
+                let columns = model[357+bank] as usize;
+                for j in 0usize..columns {
+                    let pos = 32*bank+8*i+j;
+                    for k in 0usize..5 {
+                        let w = (255+readout::weight(k)) as u64;
+                        change(&rows,&ids,&heads,&mut work,&mut batch,&mut model,&mut budget,pos,w);
+                    }
+                }
+            }
+        }
+        for k in 0usize..steps {
+            for i in 0usize..width {
+                let pos = 96+36*k+i;
+                let mut delta = 128u64;
+                while delta > 0 {
+                    let lower = if model[pos] < delta { 0u64 } else { model[pos]-delta };
+                    change(&rows,&ids,&heads,&mut work,&mut batch,&mut model,&mut budget,pos,lower);
+                    let upper = if model[pos]+delta > 510 { 510u64 } else { model[pos]+delta };
+                    change(&rows,&ids,&heads,&mut work,&mut batch,&mut model,&mut budget,pos,upper);
+                    delta = delta/2;
+                }
+            }
+        }
+        if budget.remaining == 0 || budget.loss.squared == 0 || !readout::better(budget.loss,before) { break; }
+    }
+}
+
+// Compete a pure message pass, an extension of the preceding fit,
+// a residual layer, a delay line and alternative edge projections.
+// On a tie the earlier candidate wins.
+fn depth(rows: &[u64], ids: &[usize], heads: &[u64], work: &mut [u64], batch: &mut Batch,
+         model: &mut [u64], previous: &[u64], words: usize) {
+    let n = model[357] as usize;
+    let e = model[358] as usize;
+    let width = model[359] as usize;
+    let steps = model[360] as usize;
+    let mut loss = evaluate(&rows,&ids,&heads,&mut work,&mut batch,&mut model,false,u64::MAX);
+    if loss.squared == 0 { return; }
+    // Gated fits also try retaining the vertex's own input alone.
+    let delay = if batch.scope.gated { 3usize } else { 2usize };
+    let count = if e == 0 { delay+1 } else { delay+1+width };
+    let mut trial = [0u64;397];
+    for variant in 0usize..count {
+        initial(&mut trial,n,e,width,steps,batch.outputs);
+        if variant == 0 {
+            if previous.len() == 0 { continue; }
+            let start = previous.len()-words;
+            for j in 0usize..(64+36*(steps-1)) { trial[j] = previous[start+j]; }
+        } else if variant < delay {
+            for k in 0usize..steps {
+                for i in 0usize..width {
+                    trial[64+36*k+5*i] = 256;
+                    if variant == 2 { trial[80+36*k+5*i] = 255; }
+                }
+            }
+        } else if variant == delay {
+            for k in 0usize..steps {
+                for i in 1usize..width {
+                    trial[64+36*k+5*i-1] = 256;
+                    trial[80+36*k+5*i] = 255;
+                }
+            }
+        } else {
+            let shift = variant-delay-1;
+            for i in 0usize..width {
+                for j in 0usize..e {
+                    let identity = shift != 0 && (i+shift)%width == j;
+                    trial[32+8*i+j] = if identity { 256u64 } else { 255u64 };
+                }
+            }
+        }
+        let score = evaluate(&rows,&ids,&heads,&mut work,&mut batch,&mut trial,false,loss.squared);
+        if readout::better(score,loss) {
+            for i in 0usize..MULTI { model[i] = trial[i]; }
+            loss = score;
+            if loss.squared == 0 { return; }
+        }
+    }
+    // Identical compact neighborhoods with different labels prevent
+    // exact prediction at this depth, irrespective of the weights.
+    if !batch.conflict {
+        refine(&rows,&ids,&heads,&mut work,&mut batch,&mut model,loss);
+    }
+}
+
+// Fit each depth on a label-stratified sample. Always choose the
+// final readout and decide whether to stop against every observation.
+// A multi-output network appends seven more five-word readouts and
+// the number of active outputs to the scalar representation.
+pub const MULTI: usize = 397;
+
+fn train(graphs: &[u64], labels: &[u8], node_width: usize, edge_width: usize,
+         max_hops: usize, width: usize, outputs: usize, scope: Scope) -> Option<Vec<u64>> uses alloc {
+    let all = scope.all;
+    if width == 0 || width > 4 || max_hops == 0 || max_hops > 8
+        || outputs == 0 || outputs > 8 { return None; }
+    let mut ids = [0usize;4096];
+    let mut tags = [0usize;4096];
+    let len = data::order(&graphs,node_width,edge_width,&labels,outputs,scope,&mut ids,&mut tags)?;
+    let mut model = [0u64;397];
+    let mut out: Vec<u64> = vec_new();
+    let words = if labels.len() == 0 && !scope.gated { WORDS } else { MULTI };
+    if !vec_try_reserve(&mut out,max_hops*words) { return None; }
+    if len == 0 {
+        initial(&mut model,node_width,edge_width,width,1,outputs);
+        for i in 0usize..words { vec_push(&mut out,model[i]); }
+        return Some(out);
+    }
+    let heads = readout::choices(width);
+    let count = if len < 128 { len } else { 128usize };
+    let horizon = if all { 0usize } else { max_hops };
+    let visible = data::neighborhoods(&graphs,&ids[0..len],count,horizon)?;
+    let mut roots = [0usize;128];
+    data::index(&visible,&mut roots[0..count]);
+    let mut examples = [0usize;128];
+    let mut selected = [0usize;128];
+    let mut offsets = [0usize;128];
+    let mut work = [0u64;49152];
+    for steps in 1usize..(max_hops+1) {
+        let radius = if all { 0usize } else { steps };
+        let rows = data::neighborhoods(&visible,&roots[0..count],count,radius)?;
+        let visits = data::index(&rows,&mut examples[0..count]);
+        let mut size = count*4096/visits;
+        if size < 8 { size = 8; }
+        if size > count { size = count; }
+        for i in 0usize..size {
+            let sample = data::sample(i,count,size);
+            selected[i] = examples[sample];
+            offsets[i] = tags[data::sample(sample,len,count)];
+        }
+        let mut batch = blank(outputs,scope);
+        if !prepare(&rows,&selected[0..size],&labels,&offsets[0..size],&mut batch,true) { return None; }
+        initial(&mut model,node_width,edge_width,width,steps,outputs);
+        depth(&rows,&selected[0..size],&heads,&mut work,&mut batch,&mut model,&out,words);
+        let mut squared = 0u64;
+        if size == len {
+            let score = evaluate(&rows,&selected[0..size],&heads,&mut work,&mut batch,&mut model,false,u64::MAX);
+            squared = score.squared;
+        } else {
+            let mut full = blank(outputs,scope);
+            if !prepare(&graphs,&ids[0..len],&labels,&tags[0..len],&mut full,false) { return None; }
+            let score = evaluate(&graphs,&ids[0..len],&heads,&mut work,&mut full,&mut model,false,u64::MAX);
+            squared = score.squared;
+        }
+        for i in 0usize..words { vec_push(&mut out,model[i]); }
+        if squared == 0 { break; }
+    }
+    Some(out)
+}
+
+pub fn fit(graphs: &[u64], node_width: usize, edge_width: usize, max_hops: usize,
+           width: usize) -> Option<Vec<u64>> uses alloc {
+    if width < 2 { return None; }
+    let empty = [0u8;1];
+    train(&graphs,&empty[0..0],node_width,edge_width,max_hops,width,1,data::scope(false))
+}
+
+pub fn fit_multi(graphs: &[u64], labels: &[u8], node_width: usize, edge_width: usize,
+                 max_hops: usize, width: usize, outputs: usize, all: bool) -> Option<Vec<u64>> uses alloc {
+    if labels.len() == 0 { return None; }
+    train(&graphs,&labels,node_width,edge_width,max_hops,width,outputs,data::scope(all))
+}
+
+pub fn fit_gated(graphs: &[u64], labels: &[u8], node_width: usize, edge_width: usize,
+                 max_hops: usize, width: usize, outputs: usize, rule: &[u64]) -> Option<Vec<u64>> uses alloc {
+    let scope = data::gated(&rule,node_width)?;
+    train(&graphs,&labels,node_width,edge_width,max_hops,width,outputs,scope)
+}
+
+fn accepted(rows: &[u64], n: usize, e: usize, hops: usize, width: usize) -> Option<usize> uses alloc {
+    let models = fit(&rows,n,e,hops,width)?;
+    Some(models.len())
+}
+
+#[test]
+fn refuse_invalid_training_sets() uses alloc {
+    let mut rows: [u64;7] = [1,1,0,10,17,0,0];
+    assert accepted(&rows,1,0,1,1) == None;
+    assert accepted(&rows,1,0,1,5) == None;
+    assert accepted(&rows,1,0,0,2) == None;
+    assert accepted(&rows,1,0,9,2) == None;
+    assert accepted(&rows,0,0,1,2) == None;
+    assert accepted(&rows,1,9,1,2) == None;
+    assert accepted(&rows[0..0],1,0,1,2) == None;
+    assert accepted(&rows[0..6],1,0,1,2) == None;
+    rows[3] = 256;
+    assert accepted(&rows,1,0,1,2) == None;
+    rows[0] = u64::MAX;
+    assert accepted(&rows,1,0,1,2) == None;
+}
+
+fn wide_fit() -> Option<()> uses alloc {
+    // Hold the identity columns at zero. Fitting must find the eighth
+    // node channel and sixth edge channel in a sample of 128 roots.
+    let mut rows: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut rows,255*8);
+    for i in 0u64..17 {
+        for j in 0u64..15 {
+            let y = i*9+j*8;
+            let label = if y > 255 { 255u64 } else { y };
+            let g = [2u64,1,1,label,(i*9)<<56,0,65536,(j*4)<<40];
+            for k in 0usize..8 { vec_push(&mut rows,g[k]); }
+        }
+    }
+    let model = fit(&rows,8,8,1,2)?;
+    assert model.len() == WORDS;
+    for i in 0usize..255 {
+        let at = i*8;
+        let label = rows[at+3] as u8;
+        assert network::predict(&rows[at..at+8],&model) == Some(label);
+    }
+    let unseen = [2u64,1,1,0,25u64<<56,0,65536,57u64<<40];
+    assert network::predict(&unseen,&model) == Some(139u8);
+    Some(())
+}
+
+#[test]
+fn wide_features() uses alloc {
+    assert wide_fit() == Some(());
+}
+
+// Alternate three- and four-vertex chains. The extra vertex is isolated,
+// so the designated root is not always the last vertex.
+fn joint_chains(all: bool) -> Option<()> uses alloc {
+    let mut rows: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut rows,32*12) && vec_try_reserve(&mut labels,32*8);
+    let edges = [65536u64,0x0107,131073,0x0209];
+    for i in 0usize..32 {
+        let n = 3+i%2;
+        let a = (i*47)%256;
+        let b = (i*13)%256;
+        let g = [n as u64,2,2,0,(a+256*b) as u64,0x0201,0x0204,0x0b16];
+        for j in 0usize..(4+n) { vec_push(&mut rows,g[j]); }
+        for j in 0usize..4 { vec_push(&mut rows,edges[j]); }
+        let x = if a > 239 { 255u8 } else { (a+16) as u8 };
+        let y = if b > 252 { 255u8 } else { (b+3) as u8 };
+        let expected = [0u8,0,7,1,x,y,0,0];
+        let start = if all { 0usize } else { 4usize };
+        let end = if all { 2*n } else { 6usize };
+        for j in start..end { vec_push(&mut labels,expected[j]); }
+    }
+    let models = fit_multi(&rows,&labels,2,2,2,2,2,all)?;
+    assert models.len() == 2*MULTI;
+    let mut at = 0usize;
+    let mut pos = 0usize;
+    for i in 0usize..32 {
+        let end = at+11+i%2;
+        let got = network::predict_multi(&rows[at..end],&models[MULTI..models.len()],all)?;
+        let length = if all { 2*(3+i%2) } else { 2usize };
+        assert got.len() == length;
+        for j in 0usize..length { assert got[j] == labels[pos+j]; }
+        at = end;
+        pos += length;
+    }
+    assert at == rows.len() && pos == labels.len();
+    let unseen = [3u64,2,2,0,0x0ee6,0x0201,0x0204,65536,0x0116,131073,0x0228];
+    let got = network::predict_multi(&unseen,&models[MULTI..models.len()],all)?;
+    assert got[got.len()-2] == 255 && got[got.len()-1] == 17;
+    Some(())
+}
+
+fn joint_labels(labels: &[u8], outputs: usize, all: bool) -> Option<usize> uses alloc {
+    let g = [3u64,2,2,0,0x0201,0x0201,0x0204,65536,0x0302,131073,0x0403];
+    let model = fit_multi(&g,&labels,2,2,1,1,outputs,all)?;
+    let got = network::predict_multi(&g,&model,all)?;
+    assert got.len() == labels.len();
+    for i in 0usize..got.len() { assert got[i] == labels[i]; }
+    Some(model.len())
+}
+
+#[test]
+fn joint_scopes_and_label_sizes() uses alloc {
+    assert joint_chains(true) == Some(());
+    assert joint_chains(false) == Some(());
+    let labels = [1u8,2,3,4,5,6,7,8,9];
+    assert joint_labels(&labels[0..8],8,false) == Some(MULTI);
+    assert joint_labels(&labels[0..0],0,false) == None;
+    assert joint_labels(&labels[0..0],1,false) == None;
+    assert joint_labels(&labels,9,false) == None;
+    assert joint_labels(&labels[0..5],2,true) == None;
+    assert joint_labels(&labels[0..7],2,true) == None;
+    assert joint_labels(&labels[0..6],2,false) == None;
+}

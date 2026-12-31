@@ -74,3 +74,64 @@ m_i64 CHECKPOINT_REMOVE(m_i64 dir, m_slice name) {
     if (parent < 0) return parent;
     return unlinkat(parent, leaf, 0) ? -errno : 0;
 }
+
+// Only linked for guides in a single-threaded frozen search. Publish
+// anonymous local endpoints as normal generation-checked Makoto streams.
+#ifdef GUIDE_CHILDSTART
+#include <sys/wait.h>
+#ifdef M_TASK_PERMITS
+#error "locked guides require a single-threaded runner"
+#endif
+static pid_t guide_pid;
+static m_i64 guide_channel;
+static zstore *guide_base;
+
+m_i64 GUIDE_CHILDWAIT(m_i64 pid) {
+    if (pid <= 0 || pid != guide_pid) return -1;
+    int status;
+    pid_t got;
+    do { got = waitpid(guide_pid, &status, 0); } while (got < 0 && errno == EINTR);
+    guide_pid = 0;
+    guide_channel = 0;
+    return got == pid && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+// A failed objective can exit before Makoto reaches disconnect().
+static void guide_cleanup(void) {
+    if (guide_pid > 0) {
+        if (guide_channel > 0) f_os_net_close(guide_channel);
+        GUIDE_CHILDWAIT(guide_pid);
+    }
+}
+
+m_i64 GUIDE_CHILDSTART(m_mut channel) {
+    static int registered;
+    if (guide_pid || (!registered && atexit(guide_cleanup))) return -1;
+    registered = 1;
+    int fd[2];
+    if (!channel.len || !net_vacant() || fflush(NULL) ||
+        socketpair(AF_UNIX, SOCK_STREAM, 0, fd)) return -1;
+    if (net_setup(fd[0]) || net_setup(fd[1])) {
+        close(fd[0]); close(fd[1]); return -1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) { close(fd[0]); close(fd[1]); return -1; }
+    close(fd[pid ? 1 : 0]);
+    if (!pid && !freopen("/dev/null", "w", stderr)) _exit(1);
+    m_i64 h = net_publish(fd[pid ? 0 : 1], NET_STREAM, 0);
+    if (pid) { guide_pid = pid; guide_channel = h; }
+    else { guide_pid = -1; guide_base = zhead; }
+    channel.data[0] = h > 0 ? (m_u64)h : 0;
+    return pid;
+}
+
+m_i64 GUIDE_CHILDRESET(void) {
+    if (guide_pid != -1) return -1;
+    zrestore(guide_base);
+    return 0;
+}
+
+m_i64 GUIDE_CHILDEXIT(m_i64 code) {
+    _exit((int)code);
+}
+#endif

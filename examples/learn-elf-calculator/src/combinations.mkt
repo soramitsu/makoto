@@ -1,0 +1,144 @@
+use std::csv::field;
+
+// Fresh fixtures fixed before evaluating the revised arithmetic search.
+// Draw distinct, increasing values by stratifying each class.
+pub fn fresh(k: usize, start: &mut [u64], goals: &mut [u64]) -> [usize;2] {
+    let seeds = [18073u64,299983,418007,581701,612971,733047,862441,913327];
+    let sizes = [9usize,21,35,27,24,30,20,18];
+    let counts = [1usize,5,8,48,3,7,4,2];
+    let spans = [10000000u64,100000000000,100000000000000,30000000000000000];
+    let mut state = [seeds[k]];
+    for i in 0usize..counts[k] { start[i] = 1+history::word(&mut state)%97; }
+    for i in 0usize..sizes[k] {
+        let draw = history::word(&mut state);
+        let x = i as u64;
+        if k < 4 { goals[i] = 1+x*spans[k]+draw%spans[k]; }
+        // Six clusters with independent offsets.
+        if k == 4 { goals[i] = (x/4+1)*138721999003007 + (x%4)*100003 + draw%100003; }
+        // Almost multiples, with small signed errors.
+        if k == 5 { goals[i] = (x+1)*712983100037 + draw%41-20; }
+        // Large exact squares and small perturbations, interleaved.
+        if k == 6 {
+            let r = (x+1)*30000000 + draw%30000000;
+            goals[i] = r*r + (x%2)*(draw%23);
+        }
+        // Eighteen orders of magnitude.
+        if k == 7 {
+            let mut span = 1u64;
+            for j in 0usize..i { span *= 10; }
+            goals[i] = span+draw%(9*span);
+        }
+    }
+    [counts[k],sizes[k]]
+}
+
+fn print_row(row: &[usize]) uses io {
+    for i in 0usize..row.len() { print_str(","); print_uint(row[i] as u64); }
+    println();
+}
+
+fn row(start: &[u64], goals: &[u64], limit: u64, totals: &mut [usize], flip: bool)
+    -> Option<()> uses alloc, time, io {
+    let mut saved = [0u8;16384];
+    let mut code = [0u8;16384];
+    let mut scores = [0usize;7];
+    let begin = os_steady_ms();
+    let prior = search::dictionary(&start,&goals,limit,&mut saved)?;
+    let end = os_steady_ms();
+    if begin < 0 || end < begin { return None; }
+    scores[0] = prior.best;
+    scores[4] = (end-begin) as usize;
+    if replay::score(&start,&goals,limit,&saved[0..4*prior.best]) != Some(prior.best) { return None; }
+    for j in 0usize..2 {
+        let arm = if flip { 1-j } else { j };
+        scores[1+arm] = prior.best;
+        if prior.best == prior.lower { continue; }
+        for p in 0usize..4*prior.best { code[p] = saved[p]; }
+        let a = os_steady_ms();
+        let found = reuse::rounds(&start,&goals,limit,prior.best,2+arm,&mut code)?;
+        let b = os_steady_ms();
+        if a < 0 || b < a || found.probes != 8 || found.best > prior.best { return None; }
+        scores[1+arm] = found.best;
+        scores[3] = found.probes;
+        scores[5+arm] = (b-a) as usize;
+        if replay::score(&start,&goals,limit,&code[0..4*found.best]) != Some(found.best) { return None; }
+        if round_trip(&start,&goals,limit,&code[0..4*found.best]) != Some(found.best) { return None; }
+    }
+    for j in 0usize..scores.len() { totals[j] += scores[j]; }
+    print_row(&scores);
+    Some(())
+}
+
+fn run() -> Option<()> uses alloc, io, time {
+    let known = [3u64,7,11,19,23];
+    let later = [2u64,5,13,17,29];
+    let primes = [2u64,3,5,7,11,13];
+    let mut goals = [0u64;35];
+    let mut bank = [0u64;48];
+    print_str("case,dictionary,control,joint,extra_probes_each,dictionary_ms,control_extra_ms,joint_extra_ms\n");
+    for group in 0usize..3 {
+        let count = if group == 0 { 10usize } else { 8usize };
+        let mut totals = [0usize;7];
+        for k in 0usize..count {
+            let flip = k%2 == 1;
+            if group == 0 {
+                let n = trials::fill(k,&mut goals);
+                trials::label(k);
+                if k == 0 { row(&known[0..1],&goals[0..n],9,&mut totals,flip)?; }
+                else if k <= 3 { row(&known,&goals[0..n],1000000000000000000,&mut totals,flip)?; }
+                else { row(&later,&goals[0..n],goals[n-1],&mut totals,flip)?; }
+            } else if group == 1 {
+                let n = irregular::fill(k,&mut goals);
+                print_uint(irregular::seed(k));
+                row(&primes,&goals[0..n],goals[n-1],&mut totals,flip)?;
+            } else {
+                let n = fresh(k,&mut bank,&mut goals);
+                print_str("fresh_"); print_uint(k as u64);
+                row(&bank[0..n[0]],&goals[0..n[1]],goals[n[1]-1],&mut totals,flip)?;
+            }
+        }
+        if group == 0 { print_str("original_total"); }
+        else if group == 1 { print_str("irregular_total"); }
+        else { print_str("fresh_total"); }
+        print_row(&totals);
+    }
+    Some(())
+}
+
+pub fn compare() -> bool uses io, alloc, time {
+    match run() { Some(_) => true, None => false }
+}
+
+pub fn round_trip(start: &[u64], goals: &[u64], limit: u64, code: &[u8]) -> Option<usize> uses alloc {
+    let encoded = wire::cell(&code)?;
+    let entry = field(&encoded,0)?;
+    if entry.next != encoded.len() || !entry.last { return None; }
+    let json = std::csv::value(&encoded,entry)?;
+    let mut decoded = [0u8;16384];
+    let n = wire::decode(&json,&mut decoded)?;
+    if !std::bytes::equal(&decoded[0..n],&code) { return None; }
+    replay::score(&start,&goals,limit,&decoded[0..n])
+}
+
+#[test]
+fn fresh_costs_and_mutations() uses alloc {
+    let mut bank = [0u64;48];
+    let mut goals = [0u64;35];
+    let mut out = [0u8;16384];
+    let expected = [71usize,195,374,336,166,130,176,146];
+    for i in 0usize..8 {
+        let n = fresh(i,&mut bank,&mut goals);
+        let limit = goals[n[1]-1];
+        match search::joint(&bank[0..n[0]],&goals[0..n[1]],limit,&mut out) {
+            Some(best) => {
+                assert best.best == expected[i] && best.probes <= 156;
+                let len = 4*best.best;
+                assert round_trip(&bank[0..n[0]],&goals[0..n[1]],limit,&out[0..len]) == Some(best.best);
+                assert round_trip(&bank[0..n[0]],&goals[0..n[1]],limit,&out[0..len-4]) == None;
+                out[2] = 48;
+                assert round_trip(&bank[0..n[0]],&goals[0..n[1]],limit,&out[0..len]) == None;
+            },
+            None => { assert false; }
+        }
+    }
+}

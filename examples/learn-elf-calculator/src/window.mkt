@@ -1,0 +1,150 @@
+// Work backwards from a target through mixed-radix digits. Only permanent
+// dictionary slots can be read during reconstruction. The bank can use
+// every other register for the running accumulator.
+pub struct Table {
+    // Zero means absent. Otherwise store one plus the register index.
+    index: [u8;2049],
+    values: [u64;48],
+    count: usize,
+}
+
+pub fn table(bank: &[u64], mask: u64) -> Table {
+    assert bank.len() == 48;
+    let mut t = Table { index: [0u8;2049], values: [0u64;48], count: 0 };
+    for i in 0usize..48 {
+        let v = bank[i];
+        if (mask & (1u64 << (i as u32))) == 0 || v == 0 || v > 2048 { continue; }
+        t.index[v as usize] = (i+1) as u8;
+        t.values[t.count] = v;
+        t.count += 1;
+    }
+    t
+}
+
+fn slot(t: &Table, x: u64) -> u8 {
+    if x > 2048 { 0 } else { t.index[x as usize] }
+}
+
+// Each depth is a fixed-width sorted beam of sixteen residuals. A digit
+// with a nonzero correction advances two levels, an exact step just one.
+// A known residual ranks first. The other residuals prefer smaller values.
+struct Book {
+    key: [u64;528],
+    link: [u64;528],
+    used: [u8;33],
+}
+
+fn offer(b: &mut Book, depth: usize, x: u64, initial: u8, parent: usize,
+         op: u8, rhs: u8, correction: u8) {
+    if depth > 32 { return; }
+    let low = depth*16;
+    let key = if initial > 0 { 0u64 } else { x };
+    let size = b.used[depth] as usize;
+    if size == 16 && b.key[low+15] <= key { return; }
+    let mut at = low;
+    while at < low+size && b.key[at] < key { at += 1; }
+    if at < low+size && b.key[at] == key { return; }
+    let mut last = low+size;
+    if size == 16 { last -= 1; } else { b.used[depth] += 1; }
+    while last > at {
+        b.key[last] = b.key[last-1];
+        b.link[last] = b.link[last-1];
+        last -= 1;
+    }
+    b.key[at] = key;
+    // Levels are immutable once expanded. The low 16 bits refer to a
+    // shallower level, followed by four byte-sized reconstruction fields.
+    b.link[at] = (parent as u64) | ((op as u64) << 16) | ((rhs as u64) << 24) |
+                 ((correction as u64) << 32) | ((initial as u64) << 40);
+}
+
+fn expand(b: &mut Book, t: &Table, depth: usize, at: usize, limit: u64) {
+    let x = b.key[at];
+    for i in 0usize..t.count {
+        let v = t.values[i];
+        let rhs = t.index[v as usize]-1;
+        if x <= 4096 {
+            let gap = if x > v { x-v } else { v-x };
+            let digit = slot(&t,gap);
+            if digit > 0 || (gap > 0 && gap < x && gap < 1024) {
+                // Opcode zero encodes v minus the accumulator.
+                let op = if x > v { 43u8 } else { 0u8 };
+                offer(&mut b,depth+1,gap,digit,at,op,rhs,0);
+                if digit > 0 { return; }
+            }
+        }
+        if v < 2 || v >= x { continue; }
+        let q = x/v;
+        let r = x%v;
+        if r == 0 {
+            offer(&mut b,depth+1,q,slot(&t,q),at,42,rhs,0);
+        } else {
+            let down = slot(&t,r);
+            if down > 0 {
+                offer(&mut b,depth+2,q,slot(&t,q),at,42,rhs,down);
+            }
+            let up = slot(&t,v-r);
+            if up > 0 && x+(v-r) <= limit {
+                offer(&mut b,depth+2,q+1,slot(&t,q+1),at,42,rhs,128+up);
+            }
+        }
+    }
+}
+
+// Write an initial source register, then (opcode, right register) pairs.
+// Fixed width and depth make this a bounded heuristic even though every
+// decoded program is replayed exactly by the caller.
+pub fn plan(t: &Table, target: u64, limit: u64, steps: &mut [u8]) -> Option<usize> {
+    if target == 0 || target > limit || limit > 1000000000000000000 || steps.len() < 65 {
+        return None;
+    }
+    let mut b = Book { key: [0u64;528], link: [0u64;528], used: [0u8;33] };
+    offer(&mut b,0,target,slot(&t,target),0,0,0,0);
+    for d in 0usize..33 {
+        let first = 16*d;
+        if b.used[d] > 0 && b.key[first] == 0 {
+            let mut i = first;
+            steps[0] = ((b.link[i] >> 40) as u8) - 1;
+            let mut n = 1usize;
+            while i != 0 {
+                let line = b.link[i];
+                steps[n] = ((line >> 16) & 255) as u8;
+                steps[n+1] = ((line >> 24) & 255) as u8;
+                n += 2;
+                let correction = ((line >> 32) & 255) as u8;
+                if correction != 0 {
+                    steps[n] = if correction < 128 { 43u8 } else { 45u8 };
+                    steps[n+1] = (correction & 127)-1;
+                    n += 2;
+                }
+                i = (line & 65535) as usize;
+            }
+            assert n == 2*d+1;
+            return Some(n);
+        }
+        if d == 32 { break; }
+        for k in 0usize..(b.used[d] as usize) {
+            expand(&mut b,&t,d,first+k,limit);
+        }
+    }
+    None
+}
+
+#[test]
+fn signed_corrections_and_bounded_plans() {
+    let mut bank = [0u64;48];
+    bank[0] = 1;
+    bank[1] = 10;
+    let t = table(&bank,3);
+    let mut code = [0u8;65];
+    assert plan(&t,10,100,&mut code) == Some(1usize) && code[0] == 1;
+    assert plan(&t,99,100,&mut code) == Some(5usize);
+    assert code[0] == 1 && code[1] == 42 && code[2] == 1 && code[3] == 45 && code[4] == 0;
+    // The two-step construction would need 100 as an intermediate.
+    assert plan(&t,99,99,&mut code) != Some(5usize);
+    assert plan(&t,100,99,&mut code) == None;
+    assert plan(&t,0,99,&mut code) == None;
+    assert plan(&t,10,100,&mut code[0..64]) == None;
+    let empty = table(&bank,0);
+    assert plan(&empty,10,100,&mut code) == None;
+}

@@ -1,0 +1,65 @@
+// Compare two complete local exports with the existing CSV validator.
+// Side lengths are measured in trillionths, missing groups use the grid.
+mod angle;
+mod geometry;
+mod real;
+mod replay;
+
+fn load(path: &[u8], sides: &mut [u64]) -> Result<usize,i64> uses alloc, fs {
+    let data = std::fs::read(&path,33554432)?;
+    match replay::read(&data,&mut sides) {
+        Some(count) => Ok(count),
+        None => Err(-22)
+    }
+}
+
+fn read(at: usize, sides: &mut [u64]) -> bool uses fs, alloc, env {
+    let mut path = [0u8;4096];
+    let len = os_arg(at,&mut path);
+    if len <= 0 || len > 4096 { return false; }
+    match load(&path[0..len as usize],&mut sides) {
+        Ok(count) => count > 0,
+        Err(code) => false
+    }
+}
+
+fn bound(side: u64, k: usize) -> u64 {
+    if side == 0 { (k as u64)*1000000000000 } else { side }
+}
+
+fn main() -> u8 uses io, fs, alloc, env {
+    let mut prev = [0u64;1001];
+    let mut next = [0u64;1001];
+    let mut arg = [0u8;8];
+    if os_arg(3,&mut arg) != -2 || !read(1,&mut prev) || !read(2,&mut next) {
+        eprint_bytes(b"expected two valid local packing files\n");
+        return 2;
+    }
+    let mut wins = 0u64;
+    let mut extra = 0u64;
+    let mut losses = 0u64;
+    let mut k = 1usize;
+    print_str("n,prior_trillionths,new_trillionths,previously_grid\n");
+    for n in 1usize..1001 {
+        if k*k < n { k += 1; }
+        let a = bound(prev[n],k);
+        let b = bound(next[n],k);
+        if a == b { continue; }
+        print_uint(n as u64); print_str(","); print_uint(a); print_str(","); print_uint(b);
+        if prev[n] == 0 { extra += 1; print_str(",1\n"); } else { print_str(",0\n"); }
+        if a < b { losses += 1; } else { wins += 1; }
+    }
+    print_str("# wins="); print_uint(wins);
+    print_str(" from_grid="); print_uint(extra);
+    print_str(" losses="); print_uint(losses);
+    print_str(" estimates_millionths="); print_uint(replay::score(&prev));
+    print_str(","); print_uint(replay::score(&next)); println();
+    if losses > 0 { return 1; }
+    0
+}
+
+#[test]
+fn grid_fallback() {
+    assert bound(0,32) == 32000000000000;
+    assert bound(2707112000000,3) == 2707112000000;
+}

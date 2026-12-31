@@ -1,0 +1,105 @@
+; Judgements of the dependent core. Work over the constructors of a
+; term algebra. top is index zero. up weakens across one binder. sub
+; simultaneously opens the nearest binder and drops that index.
+; Church encodings over an arbitrary algebra on environment functions.
+; Its operations are independent arguments, including the operators for
+; explicit substitution and let. Neither the syntax nor typing computes
+; beta or uses the membership relation.
+(type KV (-> V V))
+(type KSortOp (-> UvCut KV))
+(type KUnary (-> KV KV))
+(type KBinary (-> KV KV KV))
+(type KT (-> KSortOp KV KUnary KBinary KBinary KBinary KBinary KBinary KV))
+(def KTop KT (fn s KSortOp v KV w KUnary i KBinary p KBinary l KBinary a KBinary z KBinary v))
+(def KSort (-> UvCut KT)
+  (fn k UvCut s KSortOp v KV w KUnary i KBinary p KBinary l KBinary a KBinary z KBinary (s k)))
+(def KUp (-> KT KT)
+  (fn t KT s KSortOp v KV w KUnary i KBinary p KBinary l KBinary a KBinary z KBinary
+    (w (t s v w i p l a z))))
+(def KSub (-> KT KT KT)
+  (fn t KT u KT s KSortOp v KV w KUnary i KBinary p KBinary l KBinary a KBinary z KBinary
+    (i (t s v w i p l a z) (u s v w i p l a z))))
+(def KPi (-> KT KT KT)
+  (fn t KT u KT s KSortOp v KV w KUnary i KBinary p KBinary l KBinary a KBinary z KBinary
+    (p (t s v w i p l a z) (u s v w i p l a z))))
+(def KLam (-> KT KT KT)
+  (fn t KT u KT s KSortOp v KV w KUnary i KBinary p KBinary l KBinary a KBinary z KBinary
+    (l (t s v w i p l a z) (u s v w i p l a z))))
+(def KApp (-> KT KT KT)
+  (fn t KT u KT s KSortOp v KV w KUnary i KBinary p KBinary l KBinary a KBinary z KBinary
+    (a (t s v w i p l a z) (u s v w i p l a z))))
+(def KLet (-> KT KT KT)
+  (fn t KT u KT s KSortOp v KV w KUnary i KBinary p KBinary l KBinary a KBinary z KBinary
+    (z (t s v w i p l a z) (u s v w i p l a z))))
+(type KPred (-> V Prop))
+(type KSnoc (-> KPred KT KPred))
+(type KG (-> KPred KSnoc KPred))
+(def KNil KG (fn nil KPred cons KSnoc nil))
+(def KBind (-> KG KT KG) (fn g KG a KT nil KPred cons KSnoc (cons (g nil cons) a)))
+(type KRel (-> KG KT KT Prop))
+(type KSig (-> KT KT Prop))
+
+; The parameter D holds the closed constants already available. The
+; rules here are syntax only. R is typing and E is conversion.
+(def KUse (-> KSig KRel Prop)
+  (fn D KSig R KRel (Pi x KT a KT (-> (D x a) (R KNil x a)))))
+(def KLookup (-> KRel Prop)
+  (fn R KRel (Pi g KG a KT (R (KBind g a) KTop (KUp a)))))
+(def KShift (-> KRel Prop)
+  (fn R KRel (Pi g KG a KT x KT b KT
+    (-> (R g x b) (R (KBind g a) (KUp x) (KUp b))))))
+(def KAscend (-> KRel Prop)
+  (fn R KRel (Pi g KG i UvCut
+    (-> (UvFinite i) (R g (KSort i) (KSort (UvSucc i)))))))
+(def KForm (-> KRel Prop)
+  (fn R KRel (Pi g KG a KT b KT i UvCut j UvCut
+    (-> (UvFinite i) (UvFinite j) (R g a (KSort i)) (R (KBind g a) b (KSort j))
+      (R g (KPi a b) (KSort (UvIMax i j)))))))
+(def KIntro (-> KRel Prop)
+  (fn R KRel (Pi g KG a KT t KT b KT i UvCut
+    (-> (R g a (KSort i)) (R (KBind g a) t b) (R g (KLam a t) (KPi a b))))))
+(def KElim (-> KRel Prop)
+  (fn R KRel (Pi g KG a KT b KT f KT x KT
+    (-> (R g f (KPi a b)) (R g x a) (R g (KApp f x) (KSub b x))))))
+(def KLocal (-> KRel Prop)
+  (fn R KRel (Pi g KG a KT b KT x KT t KT
+    (-> (R g x a) (R g (KSub t x) b) (R g (KLet x t) b)))))
+(def KConv (-> KRel KRel Prop)
+  (fn R KRel E KRel (Pi g KG x KT a KT b KT
+    (-> (R g x a) (E g a b) (R g x b)))))
+(def KRefl (-> KRel Prop) (fn E KRel (Pi g KG x KT (E g x x))))
+(def KSym (-> KRel Prop) (fn E KRel (Pi g KG x KT y KT (-> (E g x y) (E g y x)))))
+(def KTrans (-> KRel Prop) (fn E KRel (Pi g KG x KT y KT z KT
+  (-> (E g x y) (E g y z) (E g x z)))))
+(def KLevelEq (-> KRel Prop) (fn E KRel (Pi g KG i UvCut j UvCut
+  (-> (UvSame i j) (E g (KSort i) (KSort j))))))
+(def KCong (-> (-> KT KT KT) KRel Prop)
+  (fn op (-> KT KT KT) E KRel (Pi g KG a KT b KT f KT h KT
+    (-> (E g a b) (E (KBind g a) f h) (E g (op a f) (op b h))))))
+(def KApplyCong (-> KRel Prop)
+  (fn E KRel (Pi g KG f KT h KT x KT y KT
+    (-> (E g f h) (E g x y) (E g (KApp f x) (KApp h y))))))
+(def KBeta (-> KRel KRel Prop)
+  (fn R KRel E KRel (Pi g KG a KT t KT x KT
+    (-> (R g x a) (E g (KApp (KLam a t) x) (KSub t x))))))
+(def KZeta (-> KRel Prop)
+  (fn E KRel (Pi g KG x KT t KT (E g (KLet x t) (KSub t x)))))
+(def KEta (-> KRel KRel Prop)
+  (fn R KRel E KRel (Pi g KG f KT a KT b KT
+    (-> (R g f (KPi a b)) (E g (KLam a (KApp (KUp f) KTop)) f)))))
+(def KIrrel (-> KRel KRel Prop)
+  (fn R KRel E KRel (Pi g KG p KT x KT y KT
+    (-> (R g p (KSort UvZero)) (R g x p) (R g y p) (E g x y)))))
+(def KRules (-> KSig KRel KRel Prop)
+  (fn D KSig R KRel E KRel (Pi z Prop
+    (-> (-> (KUse D R) (KLookup R) (KShift R) (KAscend R) (KForm R) (KIntro R)
+      (KElim R) (KLocal R) (KConv R E) (KRefl E) (KSym E) (KTrans E)
+      (KLevelEq E) (KCong KPi E) (KCong KLam E) (KApplyCong E) (KBeta R E)
+      (KZeta E) (KEta R E) (KIrrel R E) z) z))))
+; Least simultaneous closure, by universal quantification over relations.
+(def KHas (-> KSig KRel)
+  (fn D KSig g KG x KT a KT (Pi R KRel E KRel (-> (KRules D R E) (R g x a)))))
+(def KEqual (-> KSig KRel)
+  (fn D KSig g KG x KT y KT (Pi R KRel E KRel (-> (KRules D R E) (E g x y)))))
+(def KVoid KSig (fn t KT a KT False))
+(def KAbsurd KT (KPi (KSort UvZero) KTop))

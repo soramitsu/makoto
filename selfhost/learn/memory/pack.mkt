@@ -1,0 +1,279 @@
+// A uniform word operation is optional. Infer its lane truth table at
+// the corners, then check it against the whole frozen response memory.
+use model::Model;
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::equal;
+
+const WORK: usize = 33554432;
+pub const SOURCE: usize = 262144;
+
+fn word(width: usize) -> bool {
+    width == 8 || width == 16 || width == 32 || width == 64
+}
+
+// Names come from the checked record layout and may contain projections
+// or match expressions. Offsets point into their concatenated bytes.
+pub fn layout(m: &Model, names: &[u8], offsets: &[usize]) -> bool {
+    if !word(m.output) || offsets.len() == 0 || offsets[0] != 0 { return false; }
+    let n = offsets.len()-1;
+    if offsets[n] != names.len() { return false; }
+    for i in 0usize..n {
+        if offsets[i] > offsets[i+1] { return false; }
+    }
+    for j in 0usize..m.axes.len() {
+        let a = m.axes[j];
+        if a.column >= n || (a.width != 1 && !word(a.width)) { return false; }
+        if offsets[a.column] == offsets[a.column+1] { return false; }
+    }
+    true
+}
+
+// Even at width eight, 18 pins would cost more than WORK to enumerate.
+struct Candidate {
+    pins: [usize; 17],
+    answers: Vec<u8>,
+}
+
+fn value(m: &Model, c: &Candidate, point: &[u64], left: &mut usize) -> Option<u64> {
+    let cost = (m.axes.len()+1)*m.output;
+    if left < cost { return None; }
+    left -= cost;
+    let mut answer = 0u64;
+    for bit in 0usize..m.output {
+        let mut address = 0usize;
+        for j in 0usize..m.axes.len() {
+            let i = c.pins[j];
+            let shift = if m.axes[i].width == 1 { 0u32 } else { bit as u32 };
+            let lane = ((point[i] >> shift) & 1) as usize;
+            address |= lane << (j as u32);
+        }
+        answer |= (c.answers[address] as u64) << (bit as u32);
+    }
+    Some(answer)
+}
+
+// A block may occur at several origins. Only skip repeated work after
+// comparing every mask and every rise and fall at all aligned corners.
+// Hash collisions alone can never establish equality.
+struct Seen {
+    heads: Vec<usize>,
+    data: Vec<u64>,
+}
+
+fn repeated(seen: &mut Seen, key: &[u64]) -> Option<bool> uses alloc {
+    let mut h = 0u64;
+    for i in 0usize..key.len() { h = (h ^ key[i]) *% 0x9e3779b97f4a7c15; }
+    let bucket = ((h ^ (h >> 32)) as usize) % seen.heads.len();
+    let mut at = seen.heads[bucket];
+    while at != 0 {
+        let mut same = true;
+        for i in 0usize..key.len() {
+            if seen.data[at+i] != key[i] { same = false; break; }
+        }
+        if same { return Some(true); }
+        at = seen.data[at-1] as usize;
+    }
+    if !vec_try_reserve(&mut seen.data, key.len()+1) { return None; }
+    vec_push(&mut seen.data, seen.heads[bucket] as u64);
+    seen.heads[bucket] = seen.data.len();
+    for i in 0usize..key.len() { vec_push(&mut seen.data, key[i]); }
+    Some(false)
+}
+
+#[derive(Copy)]
+struct Region {
+    origin: [u64; 17],
+    masks: [u64; 17],
+}
+
+// Every reachable assignment to an individual output lane occurs at
+// a corner because only aligned power-of-two intervals are admitted.
+fn certify(m: &Model, c: &Candidate, node: usize, base: i128, region: Region,
+           seen: &mut Seen, key: &mut [u64], left: &mut usize) -> Option<()> uses alloc
+    decreases node
+{
+    if node >= m.blocks.len() { return None; }
+    let n = m.axes.len();
+    let mut point = region.origin;
+    let start = value(&m, &c, &point, &mut left)?;
+    if (start as i128) != base { return None; }
+    key[0] = node as u64;
+    for i in 0usize..n { key[1+i] = region.masks[i]; }
+    let mut constant = true;
+    for corner in 0usize..c.answers.len() {
+        for i in 0usize..n {
+            let set = ((corner >> (i as u32)) & 1) == 1;
+            point[i] = region.origin[i] | (if set { region.masks[i] } else { 0u64 });
+        }
+        let y = value(&m, &c, &point, &mut left)?;
+        key[1+n+2*corner] = y & !start;
+        key[2+n+2*corner] = start & !y;
+        if y != start { constant = false; }
+    }
+    let done = repeated(&mut seen, &key)?;
+    if done { return Some(()); }
+    let b = m.blocks[node];
+    if b.kind == model::FLAT {
+        if !constant { return None; }
+    } else if b.kind == model::TABLE {
+        if b.start > m.entries.len() || b.length > m.entries.len()-b.start { return None; }
+        let mut length = 1usize;
+        for i in 0usize..n {
+            if region.masks[i] >= (b.length/length) as u64 { return None; }
+            length *= (region.masks[i] as usize)+1;
+        }
+        if length != b.length { return None; }
+        for j in 0usize..length {
+            let mut k = j;
+            for t in 0usize..n {
+                let i = n-1-t;
+                let span = (region.masks[i] as usize)+1;
+                point[i] = region.origin[i] | ((k%span) as u64);
+                k /= span;
+            }
+            let y = value(&m, &c, &point, &mut left)?;
+            if (y as i128)-base != m.entries[b.start+j].value { return None; }
+        }
+    } else if b.kind == model::SPLIT {
+        let i = b.axis;
+        if i >= n || b.low >= node || b.high >= node { return None; }
+        let mask = region.masks[i];
+        if mask == 0 || b.cut != mask/2+1 { return None; }
+        if b.delta < -base || b.delta > (model::limit(m.output) as i128)-base { return None; }
+        let mut child = region;
+        child.masks[i] = b.cut-1;
+        certify(&m, &c, b.low, base, child, &mut seen, &mut key, &mut left)?;
+        child.origin[i] |= b.cut;
+        certify(&m, &c, b.high, base+b.delta, child, &mut seen, &mut key, &mut left)?;
+    } else { return None; }
+    Some(())
+}
+
+// Split on the last pin first. Boolean guards therefore surround ordinary
+// word expressions, with the lowest address pin at the innermost level.
+fn expand(m: &Model, names: &[u8], offsets: &[usize], c: &Candidate, n: usize,
+          start: usize, zero: &[u8], ones: &[u8], left: &mut usize) -> Option<Vec<u8>> uses alloc
+    decreases n
+{
+    if n == 0 {
+        if c.answers[start] == 0 { return std::bytes::copy(&zero); }
+        return std::bytes::copy(&ones);
+    }
+    let axis = m.axes[c.pins[n-1]];
+    let from = offsets[axis.column]; let end = offsets[axis.column+1];
+    let mid = start + (1usize << ((n-1) as u32));
+    let no = expand(&m, &names, &offsets, &c, n-1, start, &zero, &ones, &mut left)?;
+    let yes = expand(&m, &names, &offsets, &c, n-1, mid, &zero, &ones, &mut left)?;
+    let mut text: Vec<u8> = vec_new();
+    if equal(&no, &yes) {
+        if !append(&mut text, &no) { return None; }
+    } else {
+        if end-from > SOURCE { return None; }
+        if axis.width == 1 {
+            if !append(&mut text, b"if ") || !append(&mut text, &names[from..end]) || !append(&mut text, b" { ")
+                || !append(&mut text, &yes) || !append(&mut text, b" } else { ")
+                || !append(&mut text, &no) || !append(&mut text, b" }") { return None; }
+        } else if equal(&no, &zero) && equal(&yes, &ones) {
+            if !append(&mut text, &names[from..end]) { return None; }
+        } else if equal(&no, &ones) && equal(&yes, &zero) {
+            if !append(&mut text, b"(!") || !append(&mut text, &names[from..end]) || !append(&mut text, b")") { return None; }
+        } else if equal(&no, &zero) {
+            if !append(&mut text, b"(") || !append(&mut text, &names[from..end]) || !append(&mut text, b" & ")
+                || !append(&mut text, &yes) || !append(&mut text, b")") { return None; }
+        } else if equal(&yes, &zero) {
+            if !append(&mut text, b"(") || !append(&mut text, &no) || !append(&mut text, b" & (!")
+                || !append(&mut text, &names[from..end]) || !append(&mut text, b"))") { return None; }
+        } else {
+            if !append(&mut text, b"((") || !append(&mut text, &names[from..end]) || !append(&mut text, b" & ")
+                || !append(&mut text, &yes) || !append(&mut text, b") | ((!")
+                || !append(&mut text, &names[from..end]) || !append(&mut text, b") & ")
+                || !append(&mut text, &no) || !append(&mut text, b"))") { return None; }
+        }
+    }
+    if text.len() > left || text.len() > SOURCE { return None; }
+    left -= text.len();
+    Some(text)
+}
+
+pub fn expression(m: &Model, names: &[u8], offsets: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let n = m.axes.len();
+    if n > 17 || !layout(&m, &names, &offsets) { return None; }
+    let count = 1usize << (n as u32);
+    let cost = count*(n+1)*m.output;
+    if cost > WORK { return None; }
+    let mut left = WORK-cost;
+    let mut region = Region { origin: [0u64; 17], masks: [0u64; 17] };
+    let mut pins = [0usize; 17];
+    let mut next = 0usize;
+    for i in 0usize..n {
+        let w = m.axes[i].width;
+        if w != 1 && w != m.output { return None; }
+        region.masks[i] = model::limit(w);
+        if w != 1 { pins[next] = i; next += 1; }
+    }
+    for i in 0usize..n {
+        if m.axes[i].width == 1 { pins[next] = i; next += 1; }
+    }
+    let mut work = model::workspace(&m);
+    let mut point = [0u64; 17];
+    let mut answers: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut answers, count) { return None; }
+    for address in 0usize..count {
+        for j in 0usize..n {
+            let i = pins[j];
+            point[i] = if (address >> (j as u32)) & 1 == 1 { region.masks[i] } else { 0u64 };
+        }
+        let y = model::evaluate(&m, &point[0..n], true, &mut work)?;
+        if y != 0 && y != model::limit(m.output) { return None; }
+        vec_push(&mut answers, if y == 0 { 0u8 } else { 1u8 });
+    }
+    let c = Candidate { pins: pins, answers: answers };
+    let mut heads: Vec<usize> = vec_new();
+    let mut key: Vec<u64> = vec_new();
+    let size = 1+n+2*count;
+    let mut buckets = 256usize;
+    while buckets < m.blocks.len() && buckets < 65536 { buckets *= 2; }
+    if !vec_try_reserve(&mut heads, buckets) || !vec_try_reserve(&mut key, size) { return None; }
+    for i in 0usize..buckets { vec_push(&mut heads, 0usize); }
+    for i in 0usize..size { vec_push(&mut key, 0u64); }
+    let data: Vec<u64> = vec_new();
+    let mut seen = Seen { heads: heads, data: data };
+    certify(&m, &c, m.root, m.base, region, &mut seen, &mut key, &mut left)?;
+    let mut zero: Vec<u8> = vec_new();
+    let mut ones: Vec<u8> = vec_new();
+    if !append(&mut zero, b"0u") || !append_decimal(&mut zero, m.output as u64)
+        || !append(&mut ones, b"u") || !append_decimal(&mut ones, m.output as u64)
+        || !append(&mut ones, b"::MAX") { return None; }
+    expand(&m, &names, &offsets, &c, n, 0, &zero, &ones, &mut left)
+}
+
+// Identical endpoints allow the initial identity hypothesis. The
+// interior byte 197 distinguishes the two tables during certification.
+#[test]
+fn interior_entry_must_match_before_packing() uses alloc {
+    for change in 0usize..2 {
+        let mut axes: Vec<model::Axis> = vec_new();
+        let mut blocks: Vec<model::Block> = vec_new();
+        let mut entries: Vec<model::Offset> = vec_new();
+        assert vec_try_reserve(&mut axes, 1) && vec_try_reserve(&mut blocks, 1)
+            && vec_try_reserve(&mut entries, 256);
+        vec_push(&mut axes, model::Axis { column: 0, width: 8 });
+        let mut b = model::flat();
+        b.kind = model::TABLE;
+        b.length = 256;
+        vec_push(&mut blocks, b);
+        for i in 0usize..256 {
+            let y = if change == 1 && i == 197 { 4i128 } else { i as i128 };
+            vec_push(&mut entries, model::Offset { value: y });
+        }
+        let m = Model { axes: axes, blocks: blocks, entries: entries, output: 8,
+                    root: 0, base: 0, queries: 0, reused: 0 };
+        let offsets = [0usize, 1];
+        let text = expression(&m, b"x", &offsets);
+        match text {
+            Some(v) => { assert change == 0 && equal(&v, b"x"); },
+            None => { assert change == 1; },
+        }
+    }
+}

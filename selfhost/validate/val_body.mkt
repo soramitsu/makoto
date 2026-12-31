@@ -1,0 +1,1936 @@
+// The body of a function and the proof steps of a lemma: typing, flow of
+// initialization, loans, drops, loops and effects (ch. 03 sections 3 and
+// 6.3, codes E0902 to E0911, E0916, E0918 and E0920 to E0927).
+use core_types::canonical_decimal;
+use core_types::effect_bit;
+use core_types::effect_set;
+use core_types::int_contains;
+use core_types::int_signed;
+use core_types::is_int;
+use core_types::payload_list;
+use core_types::put;
+use core_types::put_word;
+use core_types::same_type;
+use core_types::spec_children;
+use val_diag::Check;
+use val_diag::close;
+use val_diag::contains;
+use val_diag::err;
+use val_diag::insert;
+use val_diag::open;
+use val_diag::reset;
+use val_diag::say;
+use val_diag::span_ok;
+use val_types::BYTES;
+use val_types::Form;
+use val_types::NOTHING;
+use val_types::copies;
+use val_types::element;
+use val_types::enum_def;
+use val_types::form;
+use val_types::is_linear;
+use val_types::linear;
+use val_types::needs_drop;
+use val_types::owning;
+use val_types::plain;
+use val_types::refine_def;
+use val_types::row_item;
+use val_types::row_len;
+use val_types::row_of;
+use val_types::row_ok;
+use val_types::same_form;
+use val_types::strip_form;
+use val_types::struct_def;
+use val_types::variants;
+use val_types::wrap;
+use val_spec::Cx;
+use val_spec::INIT;
+use val_spec::bind;
+use val_spec::check_arms;
+use val_spec::check_in;
+use val_spec::expect;
+use val_spec::expect_ty;
+use val_spec::over;
+use val_spec::spec_pattern;
+use val_flow::DISJOINT;
+use val_flow::Facts;
+use val_flow::NESTED;
+use val_flow::Path;
+use val_flow::State;
+use val_flow::Store;
+use val_flow::assign_state;
+use val_flow::clobber;
+use val_flow::copy_state;
+use val_flow::count;
+use val_flow::dead_state;
+use val_flow::drop_below;
+use val_flow::fact_path;
+use val_flow::fact_value;
+use val_flow::find_path;
+use val_flow::forget_at;
+use val_flow::full;
+use val_flow::holds;
+use val_flow::is_prefix;
+use val_flow::join;
+use val_flow::learn;
+use val_flow::load;
+use val_flow::may_contain;
+use val_flow::maybe;
+use val_flow::new_store;
+use val_flow::no_facts;
+use val_flow::path;
+use val_flow::prefix;
+use val_flow::relation;
+use val_flow::root;
+use val_flow::same_path;
+use val_flow::same_state;
+use val_flow::save;
+use val_flow::set_local;
+use val_flow::whole;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use core_ids::ARG_CONST;
+use core_ids::ARG_MUT;
+use core_ids::ARG_SCRATCH;
+use core_ids::ARG_SHARED;
+use core_ids::ARG_VALUE;
+use core_ids::BINOP_ADDWRAP;
+use core_ids::BINOP_EQ;
+use core_ids::BINOP_LT;
+use core_ids::BINOP_MULWRAP;
+use core_ids::BINOP_NE;
+use core_ids::BINOP_SHL;
+use core_ids::BINOP_SHLWRAP;
+use core_ids::BINOP_SHR;
+use core_ids::BINOP_SUBWRAP;
+use core_ids::CLAUSE_PROP;
+use core_ids::CONSTBIGINT_UNSIGNED;
+use core_ids::CONSTBIGINT_VALUE;
+use core_ids::CONSTDEF_NAME;
+use core_ids::CONSTDEF_TY;
+use core_ids::CONSTINT_TY;
+use core_ids::CONSTINT_VALUE;
+use core_ids::CONSTVAL_BIGINT;
+use core_ids::CONSTVAL_BOOL;
+use core_ids::CONSTVAL_BYTES;
+use core_ids::CONSTVAL_INT;
+use core_ids::CONSTVAL_UNIT;
+use core_ids::EFFECT_ALLOC;
+use core_ids::EFFECT_IO;
+use core_ids::EFFECT_THREAD;
+use core_ids::ENUMDEF_NAME;
+use core_ids::ENUMDEF_VARIANTS;
+use core_ids::FIELDDEF_NAME;
+use core_ids::FIELDDEF_TY;
+use core_ids::FUNC_EFFECTS;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_PARTIAL;
+use core_ids::FUNC_RET;
+use core_ids::GHOSTARM_PATTERN;
+use core_ids::GHOSTARM_STEPS;
+use core_ids::GHOSTASSERT_HINT;
+use core_ids::GHOSTASSERT_PROP;
+use core_ids::GHOSTASSUME_PROP;
+use core_ids::GHOSTBY_PROP;
+use core_ids::GHOSTBY_STEPS;
+use core_ids::GHOSTCALL_ARGS;
+use core_ids::GHOSTCALL_LEMMA;
+use core_ids::GHOSTFORALL_BINDERS;
+use core_ids::GHOSTFORALL_GUARD;
+use core_ids::GHOSTFORALL_PROP;
+use core_ids::GHOSTFORALL_STEPS;
+use core_ids::GHOSTIF_COND;
+use core_ids::GHOSTIF_ELSE_STEPS;
+use core_ids::GHOSTIF_THEN_STEPS;
+use core_ids::GHOSTKIND_ASSERT;
+use core_ids::GHOSTKIND_ASSERTBY;
+use core_ids::GHOSTKIND_ASSERTFORALL;
+use core_ids::GHOSTKIND_ASSUME;
+use core_ids::GHOSTKIND_IF;
+use core_ids::GHOSTKIND_LEMMACALL;
+use core_ids::GHOSTKIND_LET;
+use core_ids::GHOSTLET_DST;
+use core_ids::GHOSTLET_VALUE;
+use core_ids::GHOSTMATCH_ARMS;
+use core_ids::GHOSTMATCH_SCRUTINEE;
+use core_ids::GHOSTSTMT_KIND;
+use core_ids::GHOSTSTMT_SPAN;
+use core_ids::HINT_UNFOLD;
+use core_ids::INTRINSIC_PRINTSTR;
+use core_ids::INTTY_U32;
+use core_ids::INTTY_U8;
+use core_ids::INTTY_USIZE;
+use core_ids::LEMMA_LOCALS;
+use core_ids::LEMMA_NAME;
+use core_ids::LEMMA_PARAMS;
+use core_ids::LOCALDECL_GHOST;
+use core_ids::LOCALDECL_MUTABLE;
+use core_ids::LOCALDECL_ORIGIN;
+use core_ids::LOCALDECL_TY;
+use core_ids::LOCALORIGIN_TEMP;
+use core_ids::LOOPJUMP_DEPTH;
+use core_ids::OPERAND_CONST;
+use core_ids::OPERAND_MOVE;
+use core_ids::PARAMMODE_GHOST;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PATTERNBIND_BINDS;
+use core_ids::PATTERNBIND_VARIANT;
+use core_ids::PATTERN_BIND;
+use core_ids::PATTERN_SOME;
+use core_ids::PATTERN_VARIANT;
+use core_ids::PATTERN_WILDCARD;
+use core_ids::PLACE_LOCAL;
+use core_ids::PLACE_PROJ;
+use core_ids::PROGRAM_CONSTS;
+use core_ids::PROGRAM_FNS;
+use core_ids::PROGRAM_LEMMAS;
+use core_ids::PROGRAM_SPEC_FNS;
+use core_ids::PROJRANGE_0;
+use core_ids::PROJRANGE_1;
+use core_ids::PROJ_DEREF;
+use core_ids::PROJ_FIELD;
+use core_ids::PROJ_INDEX;
+use core_ids::PROJ_RANGE;
+use core_ids::PROJ_VARIANT;
+use core_ids::REFINEDEF_BASE;
+use core_ids::RVALUE_ARRAY;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_CAST;
+use core_ids::RVALUE_COERCE;
+use core_ids::RVALUE_LEN;
+use core_ids::RVALUE_LOAD;
+use core_ids::RVALUE_NONE;
+use core_ids::RVALUE_REPEAT;
+use core_ids::RVALUE_SOME;
+use core_ids::RVALUE_STRUCT;
+use core_ids::RVALUE_TAG;
+use core_ids::RVALUE_UNARY;
+use core_ids::RVALUE_UNPACK;
+use core_ids::RVALUE_USE;
+use core_ids::RVALUE_VARIANT;
+use core_ids::RVBINARY_LHS;
+use core_ids::RVBINARY_OP;
+use core_ids::RVBINARY_RHS;
+use core_ids::RVCAST_ARG;
+use core_ids::RVCAST_TO;
+use core_ids::RVCAST_WRAPPING;
+use core_ids::RVREPEAT_ELEM;
+use core_ids::RVREPEAT_LEN;
+use core_ids::RVSTRUCT_FIELDS;
+use core_ids::RVSTRUCT_TY;
+use core_ids::RVUNARY_ARG;
+use core_ids::RVUNARY_OP;
+use core_ids::RVVARIANT_FIELDS;
+use core_ids::RVVARIANT_INDEX;
+use core_ids::RVVARIANT_TY;
+use core_ids::SPECKIND_LOCAL;
+use core_ids::SPECKIND_OLD;
+use core_ids::SPEC_KIND;
+use core_ids::SPEC_TY;
+use core_ids::STMTASSIGN_PLACE;
+use core_ids::STMTASSIGN_SRC;
+use core_ids::STMTBOUNDSCHECK_DST;
+use core_ids::STMTBOUNDSCHECK_INDEX;
+use core_ids::STMTBOUNDSCHECK_PLACE;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTCALL_DST;
+use core_ids::STMTCALL_GHOST_ARGS;
+use core_ids::STMTDROP_PLACE;
+use core_ids::STMTIF_COND;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_BREAK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_CONTINUE;
+use core_ids::STMTKIND_DROP;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RANGECHECK;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_SPAWN;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_UNREACHABLE;
+use core_ids::STMTKIND_VARIANTCHECK;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTKIND_WITHLOCK;
+use core_ids::STMTLET_DST;
+use core_ids::STMTLET_RV;
+use core_ids::STMTRANGECHECK_HI;
+use core_ids::STMTRANGECHECK_HI_DST;
+use core_ids::STMTRANGECHECK_LO;
+use core_ids::STMTRANGECHECK_LO_DST;
+use core_ids::STMTRANGECHECK_PLACE;
+use core_ids::STMTRETURN_VALUE;
+use core_ids::STMTSPAWN_ARGS;
+use core_ids::STMTSPAWN_CALLEE;
+use core_ids::STMTSPAWN_DST;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::STMTSWITCH_SCRUTINEE;
+use core_ids::STMTVARIANTCHECK_PLACE;
+use core_ids::STMTVARIANTCHECK_VARIANT;
+use core_ids::STMTWHILE_BODY;
+use core_ids::STMTWHILE_COND;
+use core_ids::STMTWHILE_DECREASES;
+use core_ids::STMTWHILE_HEAD;
+use core_ids::STMTWHILE_INVARIANTS;
+use core_ids::STMTWITHLOCK_ARGS;
+use core_ids::STMTWITHLOCK_CALLEE;
+use core_ids::STMTWITHLOCK_DST;
+use core_ids::STMTWITHLOCK_MUTEX;
+use core_ids::STMT_KIND;
+use core_ids::STMT_SPAN;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::STRUCTDEF_LINEAR;
+use core_ids::STRUCTDEF_NAME;
+use core_ids::SWITCHARM_BODY;
+use core_ids::SWITCHARM_PATTERN;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BIGINT;
+use core_ids::TY_BIGUINT;
+use core_ids::TY_BOOL;
+use core_ids::TY_BOX;
+use core_ids::TY_ENUM;
+use core_ids::TY_INT;
+use core_ids::TY_MATHINT;
+use core_ids::TY_MATHNAT;
+use core_ids::TY_MUTEX;
+use core_ids::TY_OPTION;
+use core_ids::TY_REFINED;
+use core_ids::TY_SHARED;
+use core_ids::TY_SLICE;
+use core_ids::TY_STRUCT;
+use core_ids::TY_TASK;
+use core_ids::TY_UNIT;
+use core_ids::TY_VEC;
+use core_ids::UNOP_BITNOT;
+use core_ids::UNOP_NEG;
+use core_ids::UNOP_NOT;
+
+pub struct Body {
+    // The function and its number, or zero and the lemma's number.
+    func: u64,
+    me: u64,
+    params: usize,
+    // Whether the item calls itself.
+    pub recursive: bool,
+    // How each local is initialized: chains of four numbers (next, kind,
+    // statement content, unused) that start in `first`.
+    first: Vec<usize>,
+    inits: Vec<u64>,
+    // The enclosing loops, innermost last, three numbers each: whether its
+    // head is being checked, and the saved states of its breaks and
+    // continues.
+    frames: Vec<usize>,
+    loops: usize,
+    // The saved state at the back edge of the last round.
+    back: usize,
+    store: Store,
+    // More rounds than a loop can need to reach its fixpoint.
+    cap: usize,
+}
+
+const BY_LET: u64 = 0;
+const BY_BOUNDS: u64 = 1;
+const BY_RANGE: u64 = 2;
+const BY_CALL: u64 = 3;
+const BY_BINDER: u64 = 4;
+const BY_GHOST: u64 = 5;
+const BY_ASSIGN: u64 = 6;
+
+pub fn new_body(p: &Image, v: &Check, func: u64, me: u64, params: usize) -> Body uses alloc {
+    let store = new_store();
+    let mut b = Body { func: func, me: me, params: params, recursive: false, first: vec_new(), inits: vec_new(), frames: vec_new(), loops: 0, back: 0, store: store, cap: 0 };
+    for i in 0usize..len(&p,v.locals) { vec_push(&mut b.first,0usize); }
+    for i in 0usize..4 { vec_push(&mut b.inits,0u64); }
+    b
+}
+
+fn local_count(p: &Image, v: &Check) -> usize { len(&p,v.locals) }
+
+fn decl(p: &Image, v: &Check, l: u64) -> u64 {
+    if l < len(&p,v.locals) as u64 { item(&p,v.locals,l as usize) } else { 0 }
+}
+
+// The mode of a parameter plus one, zero for other locals.
+fn mode(p: &Image, b: &Body, l: u64) -> u64 {
+    if b.func == 0 { return 0; }
+    let params = get(&p,b.func,FUNC_PARAMS);
+    if l < len(&p,params) as u64 { get(&p,item(&p,params,l as usize),PARAM_MODE)+1 } else { 0 }
+}
+
+// ---- Errors ----------------------------------------------------------------
+
+fn start_err(p: &Image, v: &mut Check, code: u64, s: u64) uses alloc {
+    open(&mut v,code,get(&p,s,STMT_SPAN));
+    say(&p,&mut v,b"%i: `%k`: ",s,0,0);
+}
+
+fn serr(p: &Image, v: &mut Check, code: u64, s: u64, text: &[u8], a: u64, b: u64, c: u64) uses alloc {
+    if v.quiet { return; }
+    start_err(&p,&mut v,code,s);
+    say(&p,&mut v,&text,a,b,c);
+    close(&mut v);
+}
+
+// An error whose template ends with two paths, or one when `r` has no root.
+fn path_err(p: &Image, v: &mut Check, code: u64, s: u64, text: &[u8], a: u64, q: Path, more: &[u8]) uses alloc {
+    if v.quiet { return; }
+    start_err(&p,&mut v,code,s);
+    say(&p,&mut v,&text,a,0,0);
+    say(&p,&mut v,b"%P",q.local,q.proj,q.n);
+    say(&p,&mut v,&more,a,0,0);
+    close(&mut v);
+}
+
+fn mismatch(p: &Image, v: &mut Check, s: u64, what: &[u8], arg: u64, got: Form, want: Form) uses alloc {
+    if v.quiet || got.kind == NOTHING || same_form(&p,got,want) { return; }
+    start_err(&p,&mut v,902,s);
+    say(&p,&mut v,&what,arg,0,0);
+    say(&p,&mut v,b" has type `%F`",got.kind,got.at,0);
+    say(&p,&mut v,b", expected `%F`",want.kind,want.at,0);
+    close(&mut v);
+}
+
+fn usize_form() -> Form { wrap(TY_INT,INTTY_USIZE) }
+
+// ---- Initializations -------------------------------------------------------
+
+fn note(b: &mut Body, l: u64, kind: u64, at: u64) uses alloc {
+    if l >= b.first.len() as u64 { return; }
+    let old = b.first[l as usize];
+    let here = b.inits.len();
+    vec_push(&mut b.inits,old as u64);
+    vec_push(&mut b.inits,kind);
+    vec_push(&mut b.inits,at);
+    vec_push(&mut b.inits,0u64);
+    b.first[l as usize] = here;
+}
+
+fn note_ghosts(p: &Image, b: &mut Body, kind: u64) uses alloc {
+    let mut stack: Vec<u64> = vec_new();
+    ghost_kinds(&p,kind,&mut stack);
+    for i in 0usize..stack.len() {
+        if tag(&p,stack[i]) == GHOSTKIND_LET { note(&mut b,get(&p,payload(&p,stack[i]),GHOSTLET_DST),BY_GHOST,0); }
+    }
+}
+
+// Record how every local is initialized, and how large a fixpoint can be.
+pub fn prescan(p: &Image, v: &Check, b: &mut Body, body: u64) uses alloc {
+    let mut all: Vec<u64> = vec_new();
+    statements(&p,body,&mut all);
+    for i in 0usize..all.len() {
+        let kind = get(&p,all[i],STMT_KIND);
+        let k = tag(&p,kind);
+        let d = payload(&p,kind);
+        if k == STMTKIND_LET { note(&mut b,get(&p,d,STMTLET_DST),BY_LET,0); }
+        if k == STMTKIND_BOUNDSCHECK { note(&mut b,get(&p,d,STMTBOUNDSCHECK_DST),BY_BOUNDS,get(&p,d,STMTBOUNDSCHECK_PLACE)); }
+        if k == STMTKIND_RANGECHECK {
+            note(&mut b,get(&p,d,STMTRANGECHECK_LO_DST),BY_RANGE,d);
+            note(&mut b,get(&p,d,STMTRANGECHECK_HI_DST),BY_RANGE,d);
+        }
+        if k == STMTKIND_CALL && get(&p,d,STMTCALL_DST) != 0 { note(&mut b,get(&p,d,STMTCALL_DST)-1,BY_CALL,0); }
+        if k == STMTKIND_SPAWN { note(&mut b,get(&p,d,STMTSPAWN_DST),BY_CALL,0); }
+        if k == STMTKIND_WITHLOCK && get(&p,d,STMTWITHLOCK_DST) != 0 { note(&mut b,get(&p,d,STMTWITHLOCK_DST)-1,BY_CALL,0); }
+        if k == STMTKIND_ASSIGN {
+            let place = get(&p,d,STMTASSIGN_PLACE);
+            if get(&p,place,PLACE_PROJ) == 0 { note(&mut b,get(&p,place,PLACE_LOCAL),BY_ASSIGN,0); }
+        }
+        if k == STMTKIND_SWITCH {
+            let arms = get(&p,d,STMTSWITCH_ARMS);
+            for j in 0usize..len(&p,arms) {
+                let pattern = get(&p,item(&p,arms,j),SWITCHARM_PATTERN);
+                let slot = payload(&p,pattern);
+                if tag(&p,pattern) == PATTERN_SOME && slot != 0 { note(&mut b,slot-1,BY_BINDER,0); }
+                if tag(&p,pattern) != PATTERN_BIND { continue; }
+                let binds = get(&p,slot,PATTERNBIND_BINDS);
+                for n in 0usize..len(&p,binds) { if item(&p,binds,n) != 0 { note(&mut b,item(&p,binds,n)-1,BY_BINDER,0); } }
+            }
+        }
+        if k == STMTKIND_GHOST { note_ghosts(&p,&mut b,d); }
+    }
+    b.cap = 2*local_count(&p,&v)+2*all.len()+4;
+}
+
+// The number of initializations of a local, and of those of one kind.
+fn inits_of(b: &Body, l: u64) -> usize {
+    let mut n = 0usize;
+    let mut at = b.first[l as usize];
+    while at != 0 { n += 1; at = b.inits[at] as usize; }
+    n
+}
+
+fn inits_by(b: &Body, l: u64, kind: u64) -> usize {
+    let mut n = 0usize;
+    let mut at = b.first[l as usize];
+    while at != 0 {
+        if b.inits[at+1] == kind { n += 1; }
+        at = b.inits[at] as usize;
+    }
+    n
+}
+
+pub fn check_inits(p: &Image, v: &mut Check, b: &Body) uses alloc {
+    for i in 0usize..b.first.len() {
+        let l = i as u64;
+        let all = inits_of(&b,l);
+        if all > 1 {
+            if inits_by(&b,l,BY_CALL) > 0 { err(&p,&mut v,917,0,b"%i: call destination %l is initialized by another statement as well",l,0,0); }
+            if inits_by(&b,l,BY_BOUNDS) > 0 { err(&p,&mut v,916,0,b"%i: checked index %l must be assigned by its `BoundsCheck` statement only",l,0,0); }
+            if inits_by(&b,l,BY_RANGE) > 0 { err(&p,&mut v,921,0,b"%i: checked range end %l must be assigned by its `RangeCheck` statement only",l,0,0); }
+        }
+        if i < b.params && all > inits_by(&b,l,BY_ASSIGN) { err(&p,&mut v,904,0,b"%i: parameter %l is the destination of an initialization",l,0,0); }
+    }
+}
+
+// Whether a local is bound only by checks of exactly this place: bounds
+// checks, or range checks with these two ends.
+fn checked(p: &Image, b: &Body, l: u64, q: Path, kind: u64, lo: u64, hi: u64) -> bool {
+    if b.func == 0 { return false; }
+    let mut at = b.first[l as usize];
+    if at == 0 { return false; }
+    while at != 0 {
+        let d = b.inits[at+2];
+        if b.inits[at+1] != kind { return false; }
+        if kind == BY_BOUNDS && !same_path(&p,path(&p,d),q) { return false; }
+        if kind == BY_RANGE {
+            if !same_path(&p,path(&p,get(&p,d,STMTRANGECHECK_PLACE)),q) { return false; }
+            if get(&p,d,STMTRANGECHECK_LO_DST) != lo || get(&p,d,STMTRANGECHECK_HI_DST) != hi { return false; }
+        }
+        at = b.inits[at] as usize;
+    }
+    true
+}
+
+// ---- Specifications --------------------------------------------------------
+
+fn flow_cx(v: &mut Check, b: &Body, st: &State) -> Cx uses alloc {
+    for i in 0usize..st.whole.len() {
+        let one = if full(&st,i as u64) { 1u8 } else { 0u8 };
+        if i < v.init.len() { v.init[i] = one; } else { vec_push(&mut v.init,one); }
+    }
+    let mut cx = over(INIT,b.params);
+    cx.old_ok = if b.func == 0 { 0 } else { 1 };
+    cx
+}
+
+fn spec_at(p: &Image, v: &mut Check, b: &Body, st: &State, e: u64) uses alloc {
+    if v.quiet { return; }
+    let cx = flow_cx(&mut v,&b,&st);
+    check_in(&p,&mut v,cx,e);
+}
+
+fn prop_at(p: &Image, v: &mut Check, b: &Body, st: &State, e: u64, what: &[u8]) uses alloc {
+    if v.quiet { return; }
+    spec_at(&p,&mut v,&b,&st,e);
+    expect(&p,&mut v,e,plain(TY_BOOL),&what);
+}
+
+// ---- Operands --------------------------------------------------------------
+
+// The type of a destination that `s` initializes: it exists, is executable
+// and not yet initialized, and holds nothing that must be released.
+fn fresh(p: &Image, v: &mut Check, s: u64, l: u64, st: &State, what: &[u8]) -> Form uses alloc {
+    let d = decl(&p,&v,l);
+    if d == 0 { fresh_err(&p,&mut v,900,s,&what,b" local #%n does not exist",l); return plain(NOTHING); }
+    let ty = form(&p,get(&p,d,LOCALDECL_TY));
+    if get(&p,d,LOCALDECL_GHOST) == 1 { fresh_err(&p,&mut v,911,s,&what,b" %l is a ghost local",l); }
+    if whole(&st,l) { fresh_err(&p,&mut v,904,s,&what,b" %l is already definitely initialized here",l); }
+    else if maybe(&st,l) && owning(&p,&v,ty) {
+        fresh_err(&p,&mut v,923,s,&what,b" %l may still hold a value that owns storage or is linear (a `Drop` is missing on some path)",l);
+    }
+    ty
+}
+
+fn fresh_err(p: &Image, v: &mut Check, code: u64, s: u64, what: &[u8], text: &[u8], l: u64) uses alloc {
+    if v.quiet { return; }
+    start_err(&p,&mut v,code,s);
+    say(&p,&mut v,&what,0,0,0);
+    say(&p,&mut v,&text,l,0,0);
+    close(&mut v);
+}
+
+fn digits_ok(p: &Image, id: u64) -> bool { canonical_decimal(&p.bytes[p.starts[id as usize]..p.starts[id as usize+1]]) }
+fn digits_fit(p: &Image, k: u64, id: u64) -> bool { int_contains(k,&p.bytes[p.starts[id as usize]..p.starts[id as usize+1]]) }
+fn negative(p: &Image, id: u64) -> bool { id != 0 && p.bytes[p.starts[id as usize]] == 45 }
+
+// Read an operand. A move leaves its local uninitialized.
+fn operand(p: &Image, v: &mut Check, b: &Body, s: u64, o: u64, st: &mut State) -> Form uses alloc {
+    let k = tag(&p,o);
+    let l = payload(&p,o);
+    if k == OPERAND_CONST { return constant(&p,&mut v,s,l); }
+    let d = decl(&p,&v,l);
+    if d == 0 { serr(&p,&mut v,900,s,b"operand local #%n does not exist",l,0,0); return plain(NOTHING); }
+    let ty = form(&p,get(&p,d,LOCALDECL_TY));
+    if get(&p,d,LOCALDECL_GHOST) == 1 { serr(&p,&mut v,911,s,b"executable operand %l is a ghost local",l,0,0); }
+    if !whole(&st,l) { serr(&p,&mut v,904,s,b"%l is used but not definitely initialized (or was moved)",l,0,0); }
+    else if !full(&st,l) { serr(&p,&mut v,904,s,b"%l is used but a part of it was dropped",l,0,0); }
+    let copy = copies(&p,&v,ty);
+    if k == OPERAND_MOVE {
+        if copy { serr(&p,&mut v,902,s,b"`Move` of %l, whose type is Copy",l,0,0); }
+        let m = mode(&p,&b,l);
+        if m == PARAMMODE_REF+1 || m == PARAMMODE_REFMUT+1 { serr(&p,&mut v,904,s,b"reference parameter %l is moved",l,0,0); }
+        set_local(&p,&mut st,l,false);
+    } else if !copy { serr(&p,&mut v,902,s,b"`Copy` of %l, whose type is not Copy",l,0,0); }
+    ty
+}
+
+fn constant(p: &Image, v: &mut Check, s: u64, c: u64) -> Form uses alloc {
+    let k = tag(&p,c);
+    let d = payload(&p,c);
+    if k == CONSTVAL_UNIT { return plain(TY_UNIT); }
+    if k == CONSTVAL_BOOL { return plain(TY_BOOL); }
+    if k == CONSTVAL_BIGINT {
+        let text = get(&p,d,CONSTBIGINT_VALUE);
+        let unsigned = get(&p,d,CONSTBIGINT_UNSIGNED) == 1;
+        if !digits_ok(&p,text) || (unsigned && negative(&p,text)) { serr(&p,&mut v,902,s,b"invalid arbitrary-precision constant `%s`",text,0,0); }
+        return plain(if unsigned { TY_BIGUINT } else { TY_BIGINT });
+    }
+    if k == CONSTVAL_INT {
+        let text = get(&p,d,CONSTINT_VALUE);
+        let ty = get(&p,d,CONSTINT_TY);
+        if !digits_ok(&p,text) { serr(&p,&mut v,902,s,b"constant `%s` is not a canonical decimal",text,0,0); }
+        else if !digits_fit(&p,ty,text) { serr(&p,&mut v,902,s,b"constant %s out of range of %y",text,ty,0); }
+        return wrap(TY_INT,ty);
+    }
+    // A byte string is the value of a [u8; N].
+    if len(&p,d) <= 65535 { return wrap(BYTES,len(&p,d) as u64); }
+    serr(&p,&mut v,902,s,b"a byte-string constant longer than 65535 bytes outside the argument of print_str",0,0,0);
+    plain(NOTHING)
+}
+
+// ---- Places ----------------------------------------------------------------
+
+// The type of a path without diagnostics, NOTHING when it is ill-typed or
+// denotes the payload record of a variant.
+fn type_of_path(p: &Image, v: &Check, q: Path) -> Form {
+    let none = plain(NOTHING);
+    let d = decl(&p,&v,q.local);
+    if d == 0 { return none; }
+    let mut cur = form(&p,get(&p,d,LOCALDECL_TY));
+    let mut fields = row_of(&p,none,0);
+    for i in 0usize..q.n as usize {
+        let step = item(&p,q.proj,i);
+        let k = tag(&p,step);
+        let x = payload(&p,step);
+        if row_ok(fields) {
+            if k != PROJ_FIELD || x >= row_len(&p,fields) as u64 { return none; }
+            cur = form(&p,row_item(&p,fields,x as usize));
+            fields = row_of(&p,none,0);
+            continue;
+        }
+        if k == PROJ_VARIANT {
+            fields = row_of(&p,cur,x);
+            if !row_ok(fields) { return none; }
+            continue;
+        }
+        cur = project(&p,strip_form(&p,cur),k,x);
+        if cur.kind == NOTHING { return none; }
+    }
+    if row_ok(fields) { none } else { cur }
+}
+
+// One field, element, range or content of a stripped type.
+fn project(p: &Image, at: Form, k: u64, x: u64) -> Form {
+    let none = plain(NOTHING);
+    if k == PROJ_FIELD {
+        if at.kind != TY_STRUCT { return none; }
+        let def = struct_def(&p,at.at);
+        if def == 0 || x >= len(&p,get(&p,def,STRUCTDEF_FIELDS)) as u64 { return none; }
+        return form(&p,get(&p,item(&p,get(&p,def,STRUCTDEF_FIELDS),x as usize),FIELDDEF_TY));
+    }
+    if k == PROJ_DEREF {
+        if at.kind == TY_BOX || at.kind == TY_SHARED { return form(&p,at.at); }
+        return none;
+    }
+    let inner = element(&p,at);
+    if k == PROJ_INDEX || inner.kind == NOTHING { return inner; }
+    // The element has a type block unless the container is a byte string,
+    // which is never the type of a local.
+    wrap(TY_SLICE,if at.kind == TY_ARRAY { get(&p,at.at,0) } else { at.at })
+}
+
+// Whether the path goes through the Deref of a Shared, which is read-only.
+fn through_shared(p: &Image, v: &Check, q: Path) -> bool {
+    for i in 0usize..q.n as usize {
+        if tag(&p,item(&p,q.proj,i)) != PROJ_DEREF { continue; }
+        if strip_form(&p,type_of_path(&p,&v,prefix(q,i))).kind == TY_SHARED { return true; }
+    }
+    false
+}
+
+// The type of a place. Checks its projections, checked indices and ranges
+// and the variants it assumes, but not that its root is initialized.
+fn place_ty(p: &Image, v: &mut Check, b: &Body, s: u64, q: Path, st: &State) -> Form uses alloc {
+    let none = plain(NOTHING);
+    let d = decl(&p,&v,q.local);
+    if d == 0 { serr(&p,&mut v,900,s,b"place root #%n does not exist",q.local,0,0); return none; }
+    if get(&p,d,LOCALDECL_GHOST) == 1 { serr(&p,&mut v,911,s,b"place root %l is a ghost local",q.local,0,0); }
+    let mut cur = form(&p,get(&p,d,LOCALDECL_TY));
+    let mut fields = row_of(&p,none,0);
+    for i in 0usize..q.n as usize {
+        let step = item(&p,q.proj,i);
+        let k = tag(&p,step);
+        let x = payload(&p,step);
+        let here = prefix(q,i);
+        if row_ok(fields) {
+            if k != PROJ_FIELD { serr(&p,&mut v,902,s,b"a `Variant` projection must be followed by a `Field` projection",0,0,0); return none; }
+            if x >= row_len(&p,fields) as u64 { serr(&p,&mut v,902,s,b"payload field %n does not exist",x,0,0); return none; }
+            cur = form(&p,row_item(&p,fields,x as usize));
+            fields = row_of(&p,none,0);
+            continue;
+        }
+        if k == PROJ_VARIANT {
+            fields = row_of(&p,cur,x);
+            if !row_ok(fields) { serr(&p,&mut v,920,s,b"variant %n of a value of type `%F`",x,cur.kind,cur.at); return none; }
+            if !holds(&p,&st.variants,here,x) {
+                path_err(&p,&mut v,920,s,b"no `VariantCheck` of `",x,here,b"` for variant %n dominates this projection (or the place was written since)");
+            }
+            if i+1 == q.n as usize { serr(&p,&mut v,902,s,b"a `Variant` projection must be followed by a `Field` projection",0,0,0); return none; }
+            continue;
+        }
+        let at = strip_form(&p,cur);
+        let next = project(&p,at,k,x);
+        if next.kind == NOTHING {
+            if k == PROJ_FIELD { serr(&p,&mut v,902,s,b"field %n of a value of type `%F`",x,cur.kind,cur.at); }
+            if k == PROJ_INDEX { serr(&p,&mut v,902,s,b"index into a value of type `%F`",cur.kind,cur.at,0); }
+            if k == PROJ_RANGE { serr(&p,&mut v,921,s,b"a range of a value of type `%F`",cur.kind,cur.at,0); }
+            if k == PROJ_DEREF { serr(&p,&mut v,902,s,b"`Deref` of a value of type `%F` (only `Box` and `Shared` are dereferenced)",cur.kind,cur.at,0); }
+            return none;
+        }
+        if k == PROJ_INDEX { index_step(&p,&mut v,&b,s,here,x,at.kind == TY_VEC,&st); }
+        if k == PROJ_RANGE {
+            if i+1 != q.n as usize { serr(&p,&mut v,921,s,b"a range projection must be the last projection",0,0,0); }
+            if !range_step(&p,&mut v,&b,s,here,x,at.kind == TY_VEC,&st) { return none; }
+        }
+        cur = next;
+    }
+    if row_ok(fields) { none } else { cur }
+}
+
+fn index_step(p: &Image, v: &mut Check, b: &Body, s: u64, q: Path, l: u64, vec: bool, st: &State) uses alloc {
+    let d = decl(&p,&v,l);
+    if d == 0 { serr(&p,&mut v,900,s,b"index local #%n does not exist",l,0,0); return; }
+    if get(&p,d,LOCALDECL_GHOST) == 1 { serr(&p,&mut v,911,s,b"index %l is a ghost local",l,0,0); }
+    if !is_int(&p,get(&p,d,LOCALDECL_TY),INTTY_USIZE) { serr(&p,&mut v,902,s,b"index %l is not a usize",l,0,0); }
+    if !whole(&st,l) { serr(&p,&mut v,904,s,b"index %l is not definitely initialized",l,0,0); }
+    if !checked(&p,&b,l,q,BY_BOUNDS,0,0) {
+        path_err(&p,&mut v,916,s,b"index %l is not a checked index for `",l,q,b"` (it must be bound only by `BoundsCheck` statements of exactly that place)");
+    } else if vec && !holds(&p,&st.lens,q,l) {
+        path_err(&p,&mut v,916,s,b"the length of `",l,q,b"` may have changed since the bounds check of index %l");
+    }
+}
+
+fn range_step(p: &Image, v: &mut Check, b: &Body, s: u64, q: Path, x: u64, vec: bool, st: &State) -> bool uses alloc {
+    let lo = get(&p,x,PROJRANGE_0);
+    let hi = get(&p,x,PROJRANGE_1);
+    for i in 0usize..2 {
+        let l = if i == 0 { lo } else { hi };
+        let d = decl(&p,&v,l);
+        if d == 0 { serr(&p,&mut v,900,s,b"range end local #%n does not exist",l,0,0); return false; }
+        if !is_int(&p,get(&p,d,LOCALDECL_TY),INTTY_USIZE) { serr(&p,&mut v,902,s,b"range end %l is not a usize",l,0,0); }
+        if !whole(&st,l) { serr(&p,&mut v,904,s,b"range end %l is not definitely initialized",l,0,0); }
+    }
+    if !checked(&p,&b,lo,q,BY_RANGE,lo,hi) || !checked(&p,&b,hi,q,BY_RANGE,lo,hi) {
+        if v.quiet { return true; }
+        start_err(&p,&mut v,921,s);
+        say(&p,&mut v,b"%l..%l are not the checked ends of one `RangeCheck` of exactly `",lo,hi,0);
+        say(&p,&mut v,b"%P`",q.local,q.proj,q.n);
+        close(&mut v);
+    } else if vec && !(holds(&p,&st.lens,q,lo) && holds(&p,&st.lens,q,hi)) {
+        path_err(&p,&mut v,921,s,b"the length of `",0,q,b"` may have changed since its range check");
+    }
+    true
+}
+
+// The first hole that may share memory with a path, or the count.
+fn hole_over(p: &Image, st: &State, q: Path) -> usize {
+    for i in 0usize..count(&st.holes) { if relation(&p,fact_path(&st.holes,i),q) != DISJOINT { return i; } }
+    count(&st.holes)
+}
+
+// A place that is read, lent or dropped: its root is initialized and no
+// part of it was dropped.
+fn place_init(p: &Image, v: &mut Check, s: u64, q: Path, st: &State, code: u64) uses alloc {
+    if v.quiet || decl(&p,&v,q.local) == 0 { return; }
+    if !whole(&st,q.local) { serr(&p,&mut v,code,s,b"root %l of the place is not definitely initialized",q.local,0,0); return; }
+    let i = hole_over(&p,&st,q);
+    if i == count(&st.holes) { return; }
+    let h = fact_path(&st.holes,i);
+    start_err(&p,&mut v,code,s);
+    say(&p,&mut v,b"`%P` overlaps `",q.local,q.proj,q.n);
+    say(&p,&mut v,b"%P`, which was dropped",h.local,h.proj,h.n);
+    close(&mut v);
+}
+
+fn writable(p: &Image, v: &Check, b: &Body, l: u64) -> bool {
+    let m = mode(&p,&b,l);
+    if m != 0 { return m == PARAMMODE_REFMUT+1; }
+    let d = decl(&p,&v,l);
+    d != 0 && get(&p,d,LOCALDECL_MUTABLE) == 1 && get(&p,d,LOCALDECL_GHOST) == 0 && l >= b.params as u64
+}
+
+// Merge holes that cover every field of a struct into one hole, and a hole
+// at the root into an uninitialized local. If any part was only possibly
+// dropped, the whole may still own storage on another path. A declared
+// linear wrapper still requires a move when all its fields are gone.
+fn normalise(p: &Image, v: &Check, st: &mut State, l: u64) uses alloc {
+    let mut again = true;
+    while again {
+        again = false;
+        for i in 0usize..count(&st.holes) {
+            let h = fact_path(&st.holes,i);
+            if h.local != l || h.n != 0 { continue; }
+            let may_own = fact_value(&st.holes,i) == 0;
+            set_local(&p,&mut st,l,false);
+            if may_own && l < st.maybe.len() as u64 { st.maybe[l as usize] = 1; }
+            return;
+        }
+        for i in 0usize..count(&st.holes) {
+            let h = fact_path(&st.holes,i);
+            if h.local != l || tag(&p,item(&p,h.proj,h.n as usize-1)) != PROJ_FIELD { continue; }
+            let parent = prefix(h,h.n as usize-1);
+            let at = strip_form(&p,type_of_path(&p,&v,parent));
+            if at.kind != TY_STRUCT { continue; }
+            let def = struct_def(&p,at.at);
+            if def == 0 { continue; }
+            let fields = len(&p,get(&p,def,STRUCTDEF_FIELDS));
+            let mut definite = get(&p,def,STRUCTDEF_LINEAR) == 0;
+            let mut found = 0usize;
+            // Holes are distinct, so counting the fields is enough.
+            for j in 0usize..count(&st.holes) {
+                let c = fact_path(&st.holes,j);
+                if c.n != h.n || !is_prefix(&p,parent,c) { continue; }
+                let last = item(&p,c.proj,c.n as usize-1);
+                if tag(&p,last) != PROJ_FIELD || payload(&p,last) >= fields as u64 { continue; }
+                found += 1;
+                if fact_value(&st.holes,j) == 0 { definite = false; }
+            }
+            if fields == 0 || found < fields { continue; }
+            drop_below(&p,&mut st,parent);
+            learn(&mut st.holes,parent,if definite { 1 } else { 0 });
+            again = true;
+            break;
+        }
+    }
+}
+
+// ---- Values ----------------------------------------------------------------
+
+fn is_number(f: Form) -> bool { f.kind == TY_INT }
+fn is_large(f: Form) -> bool { f.kind == TY_BIGINT || f.kind == TY_BIGUINT }
+
+// Check a list of operands against the types of fields.
+fn operands(p: &Image, v: &mut Check, b: &Body, s: u64, list: u64, st: &mut State) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..len(&p,list) {
+        let t = operand(&p,&mut v,&b,s,item(&p,list,i),&mut st);
+        vec_push(&mut out,t.kind);
+        vec_push(&mut out,t.at);
+    }
+    out
+}
+
+fn rvalue(p: &Image, v: &mut Check, b: &Body, s: u64, rv: u64, dst: Form, st: &mut State) uses alloc {
+    let k = tag(&p,rv);
+    let d = payload(&p,rv);
+    if k == RVALUE_USE {
+        let t = operand(&p,&mut v,&b,s,d,&mut st);
+        mismatch(&p,&mut v,s,b"the operand",0,t,dst);
+        return;
+    }
+    if k == RVALUE_COERCE {
+        let t = operand(&p,&mut v,&b,s,d,&mut st);
+        if t.kind == NOTHING { return; }
+        let big_cast = is_large(dst) && (is_number(t) || is_large(t));
+        if !big_cast && !same_form(&p,strip_form(&p,t),strip_form(&p,dst)) {
+            if v.quiet { return; }
+            start_err(&p,&mut v,902,s);
+            say(&p,&mut v,b"a coercion from `%F` to `",t.kind,t.at,0);
+            say(&p,&mut v,b"%F` changes the base type",dst.kind,dst.at,0);
+            close(&mut v);
+        } else if same_form(&p,t,dst) { serr(&p,&mut v,902,s,b"a coercion to the same type",0,0,0); }
+        return;
+    }
+    if k == RVALUE_UNARY {
+        let t = operand(&p,&mut v,&b,s,get(&p,d,RVUNARY_ARG),&mut st);
+        let op = get(&p,d,RVUNARY_OP);
+        if t.kind == NOTHING { return; }
+        if op == UNOP_NOT {
+            mismatch(&p,&mut v,s,b"the operand of `!`",0,t,plain(TY_BOOL));
+            mismatch(&p,&mut v,s,b"the result",0,dst,plain(TY_BOOL));
+            return;
+        }
+        if op == UNOP_NEG && t.kind != TY_BIGINT && !(is_number(t) && int_signed(t.at)) {
+            serr(&p,&mut v,902,s,b"negation requires a signed machine integer or BigInt",0,0,0);
+        }
+        // The complement of a value without a width can be negative.
+        if op == UNOP_BITNOT && !is_number(t) && t.kind != TY_BIGINT { serr(&p,&mut v,902,s,b"bitwise complement of a non-integer or BigUint",0,0,0); }
+        mismatch(&p,&mut v,s,b"the result",0,dst,t);
+        return;
+    }
+    if k == RVALUE_BINARY { binary(&p,&mut v,&b,s,d,dst,&mut st); return; }
+    if k == RVALUE_CAST {
+        let t = operand(&p,&mut v,&b,s,get(&p,d,RVCAST_ARG),&mut st);
+        if t.kind == NOTHING { return; }
+        if is_large(t) && get(&p,d,RVCAST_WRAPPING) == 1 { serr(&p,&mut v,902,s,b"wrapping cast of an arbitrary-precision integer",0,0,0); }
+        else if !is_number(t) && !is_large(t) { serr(&p,&mut v,902,s,b"cast of a value that is not an executable integer",0,0,0); }
+        mismatch(&p,&mut v,s,b"the result",0,dst,wrap(TY_INT,get(&p,d,RVCAST_TO)));
+        return;
+    }
+    if k == RVALUE_LOAD || k == RVALUE_LEN || k == RVALUE_TAG {
+        let q = path(&p,d);
+        place_init(&p,&mut v,s,q,&st,904);
+        let t = place_ty(&p,&mut v,&b,s,q,&st);
+        if k == RVALUE_TAG {
+            if t.kind != NOTHING && no_variants(&p,t) { serr(&p,&mut v,920,s,b"`Tag` of a place of type `%F`, which is not an enum or Option",t.kind,t.at,0); }
+            mismatch(&p,&mut v,s,b"the tag",0,dst,wrap(TY_INT,INTTY_U32));
+            return;
+        }
+        if t.kind == NOTHING { return; }
+        if k == RVALUE_LOAD {
+            if !copies(&p,&v,t) { serr(&p,&mut v,902,s,b"`Load` of a non-Copy component (a non-Copy value is read only by moving its whole local)",0,0,0); }
+            mismatch(&p,&mut v,s,b"the loaded value",0,t,dst);
+            return;
+        }
+        if element(&p,strip_form(&p,t)).kind == NOTHING { serr(&p,&mut v,902,s,b"`len` of a place that is not an array, slice or Vec",0,0,0); }
+        mismatch(&p,&mut v,s,b"the result",0,dst,usize_form());
+        return;
+    }
+    if k == RVALUE_STRUCT || k == RVALUE_VARIANT { aggregate(&p,&mut v,&b,s,k,d,dst,&mut st); return; }
+    if k == RVALUE_ARRAY {
+        let types = operands(&p,&mut v,&b,s,d,&mut st);
+        if dst.kind != TY_ARRAY || get(&p,dst.at,1) != len(&p,d) as u64 {
+            serr(&p,&mut v,902,s,b"an array of the wrong length or into a non-array destination",0,0,0);
+            return;
+        }
+        for i in 0usize..len(&p,d) { mismatch(&p,&mut v,s,b"an element",0,wrap(types[i*2],types[i*2+1]),element(&p,dst)); }
+        return;
+    }
+    if k == RVALUE_REPEAT {
+        let count = get(&p,d,RVREPEAT_LEN);
+        let t = operand(&p,&mut v,&b,s,get(&p,d,RVREPEAT_ELEM),&mut st);
+        if dst.kind != TY_ARRAY || get(&p,dst.at,1) != count {
+            serr(&p,&mut v,902,s,b"a repeat of the wrong length or into a non-array destination",0,0,0);
+            return;
+        }
+        if t.kind == NOTHING { return; }
+        mismatch(&p,&mut v,s,b"the element",0,t,element(&p,dst));
+        // A repeated element is copied `count` times.
+        if count != 1 && !copies(&p,&v,t) { serr(&p,&mut v,902,s,b"a repeat of a non-Copy element",0,0,0); }
+        return;
+    }
+    if k == RVALUE_SOME {
+        let t = operand(&p,&mut v,&b,s,d,&mut st);
+        if dst.kind == TY_OPTION { mismatch(&p,&mut v,s,b"the payload",0,t,form(&p,dst.at)); }
+        else { serr(&p,&mut v,902,s,b"`Some` into a non-Option destination",0,0,0); }
+        return;
+    }
+    if k == RVALUE_NONE {
+        if dst.kind != TY_OPTION { serr(&p,&mut v,902,s,b"`None` into a non-Option destination",0,0,0); }
+        return;
+    }
+    let moved = tag(&p,d) == OPERAND_MOVE;
+    if k == RVALUE_UNPACK {
+        if !moved { serr(&p,&mut v,902,s,b"`Unpack` takes a moved struct operand",0,0,0); }
+        let t = operand(&p,&mut v,&b,s,d,&mut st);
+        if t.kind == NOTHING { return; }
+        let def = if t.kind == TY_STRUCT { struct_def(&p,t.at) } else { 0 };
+        if def == 0 || get(&p,def,STRUCTDEF_LINEAR) == 0 || len(&p,get(&p,def,STRUCTDEF_FIELDS)) != 1 {
+            serr(&p,&mut v,902,s,b"`Unpack` requires a linear struct with exactly one field",0,0,0);
+            return;
+        }
+        mismatch(&p,&mut v,s,b"the unpacked field",0,project(&p,t,PROJ_FIELD,0),dst);
+        return;
+    }
+    if !moved { serr(&p,&mut v,902,s,b"`Unbox` takes a moved `Box` operand",0,0,0); }
+    let t = operand(&p,&mut v,&b,s,d,&mut st);
+    if t.kind == NOTHING { return; }
+    if t.kind == TY_BOX { mismatch(&p,&mut v,s,b"the unboxed value",0,form(&p,t.at),dst); }
+    else { serr(&p,&mut v,902,s,b"`Unbox` of a value of type `%F`",t.kind,t.at,0); }
+}
+
+fn no_variants(p: &Image, t: Form) -> bool { match variants(&p,t) { Some(count) => false, None => true, } }
+
+fn binary(p: &Image, v: &mut Check, b: &Body, s: u64, d: u64, dst: Form, st: &mut State) uses alloc {
+    let op = get(&p,d,RVBINARY_OP);
+    let x = operand(&p,&mut v,&b,s,get(&p,d,RVBINARY_LHS),&mut st);
+    let y = operand(&p,&mut v,&b,s,get(&p,d,RVBINARY_RHS),&mut st);
+    if x.kind == NOTHING || y.kind == NOTHING { return; }
+    if op == BINOP_EQ || op == BINOP_NE {
+        mismatch(&p,&mut v,s,b"the right operand",0,y,x);
+        if !copies(&p,&v,x) { serr(&p,&mut v,902,s,b"equality on a non-Copy type",0,0,0); }
+        mismatch(&p,&mut v,s,b"the result",0,dst,plain(TY_BOOL));
+        return;
+    }
+    if op >= BINOP_LT {
+        if !is_number(x) && !is_large(x) { serr(&p,&mut v,902,s,b"ordered comparison of a value that is not an executable integer",0,0,0); }
+        mismatch(&p,&mut v,s,b"the right operand",0,y,x);
+        mismatch(&p,&mut v,s,b"the result",0,dst,plain(TY_BOOL));
+        return;
+    }
+    if op == BINOP_SHL || op == BINOP_SHLWRAP || op == BINOP_SHR {
+        if !is_number(x) && !(is_large(x) && op != BINOP_SHLWRAP) { serr(&p,&mut v,902,s,b"shift of a value that is not an integer, or a wrapping shift of a big integer",0,0,0); }
+        mismatch(&p,&mut v,s,b"the shift amount",0,y,wrap(TY_INT,INTTY_U32));
+        mismatch(&p,&mut v,s,b"the result",0,dst,x);
+        return;
+    }
+    let wraps = op == BINOP_ADDWRAP || op == BINOP_SUBWRAP || op == BINOP_MULWRAP;
+    if !is_number(x) && !(is_large(x) && !wraps) { serr(&p,&mut v,902,s,b"invalid arithmetic on this operand type (refinements are weakened first)",0,0,0); }
+    mismatch(&p,&mut v,s,b"the right operand",0,y,x);
+    mismatch(&p,&mut v,s,b"the result",0,dst,x);
+}
+
+fn aggregate(p: &Image, v: &mut Check, b: &Body, s: u64, k: u64, d: u64, dst: Form, st: &mut State) uses alloc {
+    let record = k == RVALUE_STRUCT;
+    let id = if record { get(&p,d,RVSTRUCT_TY) } else { get(&p,d,RVVARIANT_TY) };
+    let given = if record { get(&p,d,RVSTRUCT_FIELDS) } else { get(&p,d,RVVARIANT_FIELDS) };
+    let types = operands(&p,&mut v,&b,s,given,&mut st);
+    let n = len(&p,given);
+    if record {
+        let def = struct_def(&p,id);
+        if def == 0 { serr(&p,&mut v,902,s,b"type #%n is not a struct",id,0,0); return; }
+        let fields = get(&p,def,STRUCTDEF_FIELDS);
+        if len(&p,fields) != n { serr(&p,&mut v,902,s,b"%q has %n fields, given %n",get(&p,def,STRUCTDEF_NAME),len(&p,fields) as u64,n as u64); }
+        else {
+            for i in 0usize..n {
+                let f = item(&p,fields,i);
+                mismatch(&p,&mut v,s,b"field `%s`",get(&p,f,FIELDDEF_NAME),wrap(types[i*2],types[i*2+1]),form(&p,get(&p,f,FIELDDEF_TY)));
+            }
+        }
+        mismatch(&p,&mut v,s,b"the result",0,dst,wrap(TY_STRUCT,id));
+        return;
+    }
+    let def = enum_def(&p,id);
+    let index = get(&p,d,RVVARIANT_INDEX);
+    if def == 0 { serr(&p,&mut v,902,s,b"type #%n is not an enum",id,0,0); return; }
+    let name = get(&p,def,ENUMDEF_NAME);
+    let fields = payload_list(&p,def,index);
+    if index >= len(&p,get(&p,def,ENUMDEF_VARIANTS)) as u64 { serr(&p,&mut v,902,s,b"%q has no variant %n",name,index,0); }
+    else if len(&p,fields) != n {
+        if !v.quiet {
+            start_err(&p,&mut v,902,s);
+            say(&p,&mut v,b"variant %n of %q has %n payload fields",index,name,len(&p,fields) as u64);
+            say(&p,&mut v,b", given %n",n as u64,0,0);
+            close(&mut v);
+        }
+    } else {
+        for i in 0usize..n { mismatch(&p,&mut v,s,b"payload field %n",i as u64,wrap(types[i*2],types[i*2+1]),form(&p,item(&p,fields,i))); }
+    }
+    mismatch(&p,&mut v,s,b"the result",0,dst,wrap(TY_ENUM,id));
+}
+
+// ---- Loans -----------------------------------------------------------------
+
+const READ: u64 = 0;
+const MOVED: u64 = 1;
+const SHARED: u64 = 2;
+const MUTABLE: u64 = 3;
+
+// What the arguments of one call do to their places, four numbers each (a
+// path and READ, MOVED, SHARED or MUTABLE), and the exclusive loans with
+// whether the formal is a slice.
+struct Uses { occ: Facts, muts: Facts }
+
+fn new_uses() -> Uses uses alloc {
+    let occ = no_facts();
+    let muts = no_facts();
+    Uses { occ: occ, muts: muts }
+}
+
+fn uses_operand(p: &Image, u: &mut Uses, o: u64) uses alloc {
+    if tag(&p,o) == OPERAND_CONST { return; }
+    learn(&mut u.occ,root(payload(&p,o)),if tag(&p,o) == OPERAND_MOVE { MOVED } else { READ });
+}
+
+// The slice that an array or Vec is lent as, otherwise NOTHING.
+fn unsized_form(p: &Image, f: Form) -> Form {
+    if f.kind == TY_ARRAY { return wrap(TY_SLICE,get(&p,f.at,0)); }
+    if f.kind == TY_VEC { return wrap(TY_SLICE,f.at); }
+    plain(NOTHING)
+}
+
+fn weaker(p: &Image, f: Form) -> Form {
+    let def = if f.kind == TY_REFINED { refine_def(&p,f.at) } else { 0 };
+    if def == 0 { plain(NOTHING) } else { form(&p,get(&p,def,REFINEDEF_BASE)) }
+}
+
+// Whether a place of type t may be lent where the referent is `formal`:
+// exactly, or an array or Vec at a slice of its element. A shared loan may
+// also weaken t along its refinements, or be lent at a refinement of the
+// formal's base, which is an obligation (ch. 04 section 9.4).
+fn loan_fits(p: &Image, t: Form, formal: Form, shared: bool) -> bool {
+    let mut from = t;
+    while from.kind != NOTHING {
+        let slice = unsized_form(&p,from);
+        let mut to = formal;
+        while to.kind != NOTHING {
+            if same_form(&p,from,to) || (slice.kind != NOTHING && same_form(&p,slice,to)) { return true; }
+            to = if shared { weaker(&p,to) } else { plain(NOTHING) };
+        }
+        from = if shared { weaker(&p,from) } else { plain(NOTHING) };
+    }
+    false
+}
+
+fn loan(p: &Image, v: &mut Check, b: &Body, s: u64, q: Path, pre: &State, shared: bool, formal: Form, k: u64) uses alloc {
+    let d = decl(&p,&v,q.local);
+    if d == 0 { serr(&p,&mut v,900,s,b"argument %n: root #%n does not exist",k,q.local,0); return; }
+    if get(&p,d,LOCALDECL_GHOST) == 1 { serr(&p,&mut v,911,s,b"argument %n: a ghost local is lent",k,0,0); }
+    if !whole(&pre,q.local) { serr(&p,&mut v,904,s,b"argument %n: lent root %l is not definitely initialized",k,q.local,0); }
+    else {
+        let i = hole_over(&p,&pre,q);
+        if i < count(&pre.holes) { path_err(&p,&mut v,904,s,b"argument %n: the lent place overlaps `",k,fact_path(&pre.holes,i),b"`, which was dropped"); }
+    }
+    if !shared && !writable(&p,&v,&b,q.local) { serr(&p,&mut v,906,s,b"argument %n: %l is lent `&mut` but is not writable",k,q.local,0); }
+    if !shared && through_shared(&p,&v,q) {
+        serr(&p,&mut v,927,s,b"argument %n: an exclusive loan through a `Deref` of `Shared` (shared values are read-only)",k,0,0);
+    }
+    let t = place_ty(&p,&mut v,&b,s,q,&pre);
+    if v.quiet || t.kind == NOTHING || loan_fits(&p,t,formal,shared) { return; }
+    start_err(&p,&mut v,905,s);
+    say(&p,&mut v,b"argument %n: a place of type `%F`",k,t.kind,t.at);
+    say(&p,&mut v,b" is lent where the referent type is `%F`",formal.kind,formal.at,0);
+    if !shared { say(&p,&mut v,b" (a `&mut` referent must have exactly the formal type, or be unsized to it)",0,0,0); }
+    close(&mut v);
+}
+
+// The type of formal parameter k of a function, or NOTHING.
+fn formal_ty(p: &Image, target: u64, param: u64) -> Form {
+    let locals = get(&p,target,FUNC_LOCALS);
+    let l = get(&p,param,PARAM_LOCAL);
+    if l >= len(&p,locals) as u64 { return plain(NOTHING); }
+    form(&p,get(&p,item(&p,locals,l as usize),LOCALDECL_TY))
+}
+
+// The executable arguments of a call or lock against the parameters of
+// `target` from number `skip` on, ghost parameters left out: modes, types
+// and loans. Loans are judged in the state before the call.
+fn lend(p: &Image, v: &mut Check, b: &Body, s: u64, target: u64, skip: usize, args: u64, st: &mut State, pre: &State, u: &mut Uses) uses alloc {
+    let params = get(&p,target,FUNC_PARAMS);
+    let mut at = skip;
+    for i in 0usize..len(&p,args) {
+        while get(&p,item(&p,params,at),PARAM_MODE) == PARAMMODE_GHOST { at += 1; }
+        let param = item(&p,params,at);
+        at += 1;
+        let a = item(&p,args,i);
+        let kind = tag(&p,a);
+        let x = payload(&p,a);
+        let m = get(&p,param,PARAM_MODE);
+        let k = i as u64;
+        let formal = formal_ty(&p,target,param);
+        if formal.kind == NOTHING { continue; }
+        if m == PARAMMODE_VALUE && kind == ARG_VALUE {
+            let t = operand(&p,&mut v,&b,s,x,&mut st);
+            mismatch(&p,&mut v,s,b"argument %n",k,t,formal);
+            uses_operand(&p,&mut u,x);
+        } else if m == PARAMMODE_REFMUT && kind == ARG_SCRATCH {
+            scratch(&p,&mut v,&b,s,target,x,formal);
+        } else if m == PARAMMODE_REF && kind == ARG_SHARED {
+            let q = path(&p,x);
+            loan(&p,&mut v,&b,s,q,&pre,true,formal,k);
+            learn(&mut u.occ,q,SHARED);
+        } else if m == PARAMMODE_REFMUT && kind == ARG_MUT {
+            let q = path(&p,x);
+            loan(&p,&mut v,&b,s,q,&pre,false,formal,k);
+            learn(&mut u.occ,q,MUTABLE);
+            learn(&mut u.muts,q,if strip_form(&p,formal).kind == TY_SLICE { 1 } else { 0 });
+        } else if m == PARAMMODE_REF && kind == ARG_CONST {
+            let consts = get(&p,p.root,PROGRAM_CONSTS);
+            if x >= len(&p,consts) as u64 { serr(&p,&mut v,900,s,b"argument %n: constant #%n does not exist",k,x,0); continue; }
+            let c = item(&p,consts,x as usize);
+            let t = form(&p,get(&p,c,CONSTDEF_TY));
+            if v.quiet || loan_fits(&p,t,formal,true) { continue; }
+            start_err(&p,&mut v,905,s);
+            say(&p,&mut v,b"argument %n: constant %q of type `%t`",k,get(&p,c,CONSTDEF_NAME),get(&p,c,CONSTDEF_TY));
+            say(&p,&mut v,b" is lent where the referent type is `%F`",formal.kind,formal.at,0);
+            close(&mut v);
+        } else { serr(&p,&mut v,905,s,b"argument %n does not match the parameter mode %m",k,m,0); }
+    }
+}
+
+const MAX_SCRATCH_BYTES: u64 = 67108864;
+
+fn scratch(p: &Image, v: &mut Check, b: &Body, s: u64, target: u64, size: u64, formal: Form) uses alloc {
+    let bytes = formal.kind == TY_SLICE && is_int(&p,formal.at,INTTY_U8);
+    if size == 0 || size > MAX_SCRATCH_BYTES || !bytes { serr(&p,&mut v,900,s,b"invalid call-scoped byte workspace",0,0,0); }
+    if get(&p,target,FUNC_INTRINSIC) != 0 || tag(&p,get(&p,s,STMT_KIND)) != STMTKIND_CALL {
+        serr(&p,&mut v,900,s,b"scratch workspaces require an ordinary function",0,0,0);
+    }
+    let effects = if b.func == 0 { 0 } else { effect_set(&p,get(&p,b.func,FUNC_EFFECTS)) };
+    // Core has no language tag. Only a program entirely in the 0.1 profile
+    // keeps the older io charge, and that is decided once.
+    if v.scratch == 0 {
+        let alloc_charge = effects & effect_bit(EFFECT_ALLOC) != 0 || beyond_01(&p);
+        v.scratch = if alloc_charge { EFFECT_ALLOC+1 } else { EFFECT_IO+1 };
+    }
+    let required = v.scratch-1;
+    if effects & effect_bit(required) == 0 { serr(&p,&mut v,909,s,b"scratch_bytes requires the %E effect",required,0,0); }
+}
+
+// Two uses of one root, one of them exclusive, conflict unless their paths
+// first differ at distinct fields or variants. Two index or range steps of
+// one container are left to the `disjoint` obligation.
+fn conflicts(p: &Image, v: &mut Check, s: u64, occ: &Facts) uses alloc {
+    if v.quiet { return; }
+    let n = count(&occ);
+    reset(&mut v.once);
+    for i in 0usize..n {
+        for j in i+1..n {
+            let x = fact_path(&occ,i);
+            let y = fact_path(&occ,j);
+            let a = fact_value(&occ,i);
+            let c = fact_value(&occ,j);
+            if x.local != y.local || (a != MUTABLE && a != MOVED && c != MUTABLE && c != MOVED) { continue; }
+            if contains(&v.once,x.local) || relation(&p,x,y) != NESTED { continue; }
+            let first = insert(&mut v.once,x.local);
+            start_err(&p,&mut v,905,s);
+            say(&p,&mut v,b"%l is lent `&mut` or moved and also occurs elsewhere in the same argument list ([",x.local,0,0);
+            let mut some = false;
+            for k in 0usize..n {
+                if fact_path(&occ,k).local != x.local { continue; }
+                if some { put(&mut v.text,b", "); }
+                put_word(b"Read Move Shared Mut",fact_value(&occ,k),&mut v.text);
+                some = true;
+            }
+            say(&p,&mut v,b"]; `%P` and `",x.local,x.proj,x.n);
+            say(&p,&mut v,b"%P` overlap)",y.local,y.proj,y.n);
+            close(&mut v);
+        }
+    }
+}
+
+fn occurs(occ: &Facts, l: u64) -> bool {
+    for i in 0usize..count(&occ) { if fact_path(&occ,i).local == l { return true; } }
+    false
+}
+
+fn temporary(p: &Image, d: u64) -> bool {
+    tag(&p,get(&p,d,LOCALDECL_ORIGIN)) == LOCALORIGIN_TEMP && get(&p,d,LOCALDECL_MUTABLE) == 0
+}
+
+// The destination of a call or lock. `slot` is a local plus one, or zero.
+fn call_dst(p: &Image, v: &mut Check, s: u64, slot: u64, target: u64, occ: &Facts, st: &mut State) uses alloc {
+    let ret = form(&p,get(&p,target,FUNC_RET));
+    let name = get(&p,target,FUNC_NAME);
+    if slot == 0 {
+        if ret.kind != TY_UNIT { serr(&p,&mut v,902,s,b"%q returns a value but the call has no destination",name,0,0); }
+        return;
+    }
+    if ret.kind == TY_UNIT { serr(&p,&mut v,902,s,b"%q returns () but the call has a destination",name,0,0); return; }
+    let l = slot-1;
+    let t = fresh(&p,&mut v,s,l,&st,b"call destination");
+    mismatch(&p,&mut v,s,b"the call destination",0,t,ret);
+    let d = decl(&p,&v,l);
+    if d != 0 && !temporary(&p,d) { serr(&p,&mut v,917,s,b"call destination %l must be a fresh immutable temporary",l,0,0); }
+    if occurs(&occ,l) { serr(&p,&mut v,905,s,b"call destination %l is the root of an argument of the same call",l,0,0); }
+    set_local(&p,&mut st,l,true);
+}
+
+// An effect that the current function must declare.
+fn needs_effect(p: &Image, v: &mut Check, b: &Body, s: u64, e: u64, why: &[u8], name: u64) uses alloc {
+    if v.quiet || b.func == 0 || effect_set(&p,get(&p,b.func,FUNC_EFFECTS)) & effect_bit(e) != 0 { return; }
+    start_err(&p,&mut v,909,s);
+    say(&p,&mut v,&why,name,0,0);
+    say(&p,&mut v,b" uses `%E`, not in the effects of %q",e,get(&p,b.func,FUNC_NAME),0);
+    close(&mut v);
+}
+
+fn needs_effects(p: &Image, v: &mut Check, b: &Body, s: u64, target: u64, why: &[u8]) uses alloc {
+    let effects = get(&p,target,FUNC_EFFECTS);
+    for i in 0usize..len(&p,effects) { needs_effect(&p,&mut v,&b,s,item(&p,effects,i),&why,get(&p,target,FUNC_NAME)); }
+}
+
+// The function with a number, or zero.
+fn func_at(p: &Image, f: u64) -> u64 {
+    let fns = get(&p,p.root,PROGRAM_FNS);
+    if f < len(&p,fns) as u64 { item(&p,fns,f as usize) } else { 0 }
+}
+
+// Locals that an expression mentions outside `old`.
+fn mentioned(p: &Image, e: u64, u: &mut Uses) uses alloc {
+    let mut stack: Vec<u64> = vec_new();
+    vec_push(&mut stack,e);
+    let mut depth = 1usize;
+    while depth > 0 {
+        depth -= 1;
+        let at = stack[depth];
+        let kind = get(&p,at,SPEC_KIND);
+        if tag(&p,kind) == SPECKIND_OLD { continue; }
+        if tag(&p,kind) == SPECKIND_LOCAL { learn(&mut u.occ,root(payload(&p,kind)),READ); continue; }
+        let mut kids: Vec<u64> = vec_new();
+        spec_children(&p,at,&mut kids);
+        let mut left = kids.len();
+        while left > 0 {
+            left -= 1;
+            if depth == stack.len() { vec_push(&mut stack,kids[left]); } else { stack[depth] = kids[left]; }
+            depth += 1;
+        }
+    }
+}
+
+fn clobber_all(p: &Image, st: &mut State, u: &Uses) uses alloc {
+    for i in 0usize..count(&u.muts) { clobber(&p,&mut st,fact_path(&u.muts,i),fact_value(&u.muts,i) == 1); }
+}
+
+fn call(p: &Image, v: &mut Check, b: &mut Body, s: u64, d: u64, st: &mut State) uses alloc {
+    let f = payload(&p,get(&p,d,STMTCALL_CALLEE));
+    let args = get(&p,d,STMTCALL_ARGS);
+    let ghosts = get(&p,d,STMTCALL_GHOST_ARGS);
+    let dst = get(&p,d,STMTCALL_DST);
+    let target = func_at(&p,f);
+    if target == 0 { serr(&p,&mut v,900,s,b"callee fn #%n does not exist",f,0,0); return; }
+    if b.func != 0 {
+        if b.me == f { b.recursive = true; }
+        needs_effects(&p,&mut v,&b,s,target,b"calls %q which");
+        if get(&p,b.func,FUNC_PARTIAL) == 0 && get(&p,target,FUNC_PARTIAL) == 1 {
+            serr(&p,&mut v,926,s,b"a total function calls the partial function %q",get(&p,target,FUNC_NAME),0,0);
+        }
+    }
+    let op = get(&p,target,FUNC_INTRINSIC);
+    if op != 0 && tag(&p,op-1) == INTRINSIC_PRINTSTR {
+        let mut ok = len(&p,args) == 1 && ghosts == 0 && dst == 0;
+        if ok {
+            let a = item(&p,args,0);
+            ok = tag(&p,a) == ARG_VALUE && tag(&p,payload(&p,a)) == OPERAND_CONST && tag(&p,payload(&p,payload(&p,a))) == CONSTVAL_BYTES;
+        }
+        if !ok { serr(&p,&mut v,914,s,b"print_str takes exactly one byte-string constant, no ghost arguments and no destination",0,0,0); }
+        return;
+    }
+    let params = get(&p,target,FUNC_PARAMS);
+    let mut ghost_params = 0usize;
+    for i in 0usize..len(&p,params) { if get(&p,item(&p,params,i),PARAM_MODE) == PARAMMODE_GHOST { ghost_params += 1; } }
+    let value_params = len(&p,params)-ghost_params;
+    if len(&p,args) != value_params || len(&p,ghosts) != ghost_params {
+        if v.quiet { return; }
+        start_err(&p,&mut v,902,s);
+        say(&p,&mut v,b"%q takes %n executable and %n ghost arguments",get(&p,target,FUNC_NAME),value_params as u64,ghost_params as u64);
+        say(&p,&mut v,b", given %n and %n",len(&p,args) as u64,len(&p,ghosts) as u64,0);
+        close(&mut v);
+        return;
+    }
+    let pre = copy_state(&st);
+    let mut u = new_uses();
+    lend(&p,&mut v,&b,s,target,0,args,&mut st,&pre,&mut u);
+    let mut at = 0usize;
+    for i in 0usize..len(&p,ghosts) {
+        while get(&p,item(&p,params,at),PARAM_MODE) != PARAMMODE_GHOST { at += 1; }
+        let want = formal_ty(&p,target,item(&p,params,at));
+        at += 1;
+        let g = item(&p,ghosts,i);
+        if want.kind != NOTHING {
+            spec_at(&p,&mut v,&b,&pre,g);
+            expect(&p,&mut v,g,want,b"ghost argument");
+        }
+        mentioned(&p,g,&mut u);
+    }
+    conflicts(&p,&mut v,s,&u.occ);
+    clobber_all(&p,&mut st,&u);
+    call_dst(&p,&mut v,s,dst,target,&u.occ,&mut st);
+}
+
+fn spawn_call(p: &Image, v: &mut Check, b: &Body, s: u64, d: u64, st: &mut State) uses alloc {
+    let f = get(&p,d,STMTSPAWN_CALLEE);
+    let args = get(&p,d,STMTSPAWN_ARGS);
+    let dst = get(&p,d,STMTSPAWN_DST);
+    let target = func_at(&p,f);
+    if target == 0 { serr(&p,&mut v,900,s,b"spawned fn #%n does not exist",f,0,0); return; }
+    let name = get(&p,target,FUNC_NAME);
+    let params = get(&p,target,FUNC_PARAMS);
+    if get(&p,target,FUNC_INTRINSIC) != 0 { serr(&p,&mut v,924,s,b"%q is an intrinsic; a task runs a function with a body",name,0,0); }
+    for i in 0usize..len(&p,params) {
+        if get(&p,item(&p,params,i),PARAM_MODE) == PARAMMODE_VALUE { continue; }
+        serr(&p,&mut v,924,s,b"every parameter of the spawned function %q must be a `Value` parameter",name,0,0);
+        break;
+    }
+    let mut u = new_uses();
+    if len(&p,args) != len(&p,params) { serr(&p,&mut v,924,s,b"%q takes %n arguments, given %n",name,len(&p,params) as u64,len(&p,args) as u64); }
+    else {
+        for i in 0usize..len(&p,args) {
+            let o = item(&p,args,i);
+            let formal = formal_ty(&p,target,item(&p,params,i));
+            let t = operand(&p,&mut v,&b,s,o,&mut st);
+            if !v.quiet && t.kind != NOTHING && formal.kind != NOTHING && !same_form(&p,t,formal) {
+                start_err(&p,&mut v,924,s);
+                say(&p,&mut v,b"argument %n has type `%F`",i as u64,t.kind,t.at);
+                say(&p,&mut v,b", the parameter `%F`",formal.kind,formal.at,0);
+                close(&mut v);
+            }
+            uses_operand(&p,&mut u,o);
+        }
+    }
+    conflicts(&p,&mut v,s,&u.occ);
+    needs_effect(&p,&mut v,&b,s,EFFECT_ALLOC,b"spawning %q",name);
+    needs_effect(&p,&mut v,&b,s,EFFECT_THREAD,b"spawning %q",name);
+    needs_effects(&p,&mut v,&b,s,target,b"spawning %q");
+    // The destination is an Option<Task<R>>: starting a task can fail.
+    let t = fresh(&p,&mut v,s,dst,&st,b"spawn destination");
+    let ret = get(&p,target,FUNC_RET);
+    let fits = t.kind == TY_OPTION && tag(&p,t.at) == TY_TASK && same_type(&p,payload(&p,t.at),ret);
+    if t.kind != NOTHING && !fits { serr(&p,&mut v,924,s,b"the spawn destination has type `%F`, expected `Option<Task<%t>>`",t.kind,t.at,ret); }
+    let l = decl(&p,&v,dst);
+    if l != 0 && !temporary(&p,l) { serr(&p,&mut v,917,s,b"spawn destination %l must be a fresh immutable temporary",dst,0,0); }
+    if occurs(&u.occ,dst) { serr(&p,&mut v,905,s,b"spawn destination %l is an argument of the same statement",dst,0,0); }
+    set_local(&p,&mut st,dst,true);
+}
+
+fn with_lock(p: &Image, v: &mut Check, b: &Body, s: u64, d: u64, st: &mut State) uses alloc {
+    let f = get(&p,d,STMTWITHLOCK_CALLEE);
+    let args = get(&p,d,STMTWITHLOCK_ARGS);
+    let mutex = path(&p,get(&p,d,STMTWITHLOCK_MUTEX));
+    place_init(&p,&mut v,s,mutex,&st,904);
+    let t = place_ty(&p,&mut v,&b,s,mutex,&st);
+    let held = strip_form(&p,t);
+    if t.kind != NOTHING && held.kind != TY_MUTEX { serr(&p,&mut v,924,s,b"the lock place has type `%F`, which is not a `Mutex`",t.kind,t.at,0); }
+    let target = func_at(&p,f);
+    if target == 0 { serr(&p,&mut v,900,s,b"lock body fn #%n does not exist",f,0,0); return; }
+    let name = get(&p,target,FUNC_NAME);
+    let params = get(&p,target,FUNC_PARAMS);
+    if get(&p,target,FUNC_INTRINSIC) != 0 { serr(&p,&mut v,924,s,b"%q is an intrinsic; a lock body is a function with a body",name,0,0); }
+    if get(&p,target,FUNC_PARTIAL) == 1 { serr(&p,&mut v,924,s,b"the lock body %q must be total",name,0,0); }
+    let effects = get(&p,target,FUNC_EFFECTS);
+    for i in 0usize..len(&p,effects) {
+        if item(&p,effects,i) == EFFECT_ALLOC { continue; }
+        serr(&p,&mut v,924,s,b"the effects of the lock body %q must be contained in {alloc}",name,0,0);
+        break;
+    }
+    for i in 0usize..len(&p,params) {
+        if get(&p,item(&p,params,i),PARAM_MODE) != PARAMMODE_GHOST { continue; }
+        serr(&p,&mut v,924,s,b"the lock body %q has ghost parameters",name,0,0);
+        return;
+    }
+    if params != 0 && get(&p,item(&p,params,0),PARAM_MODE) == PARAMMODE_REFMUT {
+        let formal = formal_ty(&p,target,item(&p,params,0));
+        if !v.quiet && held.kind == TY_MUTEX && formal.kind != NOTHING && !same_form(&p,form(&p,held.at),formal) {
+            start_err(&p,&mut v,924,s);
+            say(&p,&mut v,b"the lock content has type `%t`",held.at,0,0);
+            say(&p,&mut v,b", the first parameter of the lock body `&mut %F`",formal.kind,formal.at,0);
+            close(&mut v);
+        }
+    } else { serr(&p,&mut v,924,s,b"the first parameter of the lock body %q must be `&mut` of the lock content",name,0,0); }
+    if len(&p,args)+1 != len(&p,params) {
+        let after = if params == 0 { 0u64 } else { len(&p,params) as u64-1 };
+        serr(&p,&mut v,924,s,b"the lock body %q takes %n arguments after the content, given %n",name,after,len(&p,args) as u64);
+        return;
+    }
+    needs_effect(&p,&mut v,&b,s,EFFECT_THREAD,b"locking with %q",name);
+    needs_effects(&p,&mut v,&b,s,target,b"locking with %q");
+    let pre = copy_state(&st);
+    let mut u = new_uses();
+    learn(&mut u.occ,mutex,SHARED);
+    lend(&p,&mut v,&b,s,target,1,args,&mut st,&pre,&mut u);
+    conflicts(&p,&mut v,s,&u.occ);
+    clobber_all(&p,&mut st,&u);
+    call_dst(&p,&mut v,s,get(&p,d,STMTWITHLOCK_DST),target,&u.occ,&mut st);
+}
+
+// ---- Drops and returns -----------------------------------------------------
+
+fn drop_stmt(p: &Image, v: &mut Check, b: &Body, s: u64, place: u64, st: &mut State) uses alloc {
+    let q = path(&p,place);
+    let d = decl(&p,&v,q.local);
+    if d == 0 { serr(&p,&mut v,900,s,b"place root #%n does not exist",q.local,0,0); return; }
+    if get(&p,d,LOCALDECL_GHOST) == 1 { serr(&p,&mut v,911,s,b"a `Drop` of a ghost local",0,0,0); return; }
+    if mode(&p,&b,q.local) == PARAMMODE_REF+1 { serr(&p,&mut v,923,s,b"a `Drop` behind a shared loan",0,0,0); }
+    if through_shared(&p,&v,q) { serr(&p,&mut v,927,s,b"a `Drop` through a `Deref` of `Shared` (shared values are read-only)",0,0,0); }
+    place_init(&p,&mut v,s,q,&st,923);
+    let t = place_ty(&p,&mut v,&b,s,q,&st);
+    if t.kind != NOTHING {
+        if linear(&p,&v,t) { serr(&p,&mut v,923,s,b"a linear value is never dropped (it must be moved)",0,0,0); }
+        else if copies(&p,&v,t) { serr(&p,&mut v,923,s,b"a `Drop` of a Copy place (only affine values are dropped)",0,0,0); }
+    }
+    if q.n == 0 { set_local(&p,&mut st,q.local,false); return; }
+    drop_below(&p,&mut st,q);
+    learn(&mut st.holes,q,1);
+    clobber(&p,&mut st,q,false);
+    normalise(&p,&v,&mut st,q.local);
+}
+
+// At a return every owning or linear local is uninitialized on every path
+// and every &mut parameter is whole.
+fn return_rule(p: &Image, v: &mut Check, b: &Body, s: u64, st: &State) uses alloc {
+    if b.func == 0 || v.quiet { return; }
+    for i in 0usize..local_count(&p,&v) {
+        let l = i as u64;
+        let d = decl(&p,&v,l);
+        if get(&p,d,LOCALDECL_GHOST) == 1 { continue; }
+        let m = mode(&p,&b,l);
+        if m == PARAMMODE_REFMUT+1 && !full(&st,l) {
+            serr(&p,&mut v,923,s,b"`&mut` parameter %l is not fully initialised at `Return` (a dropped part was not refilled)",l,0,0);
+        }
+        if m > PARAMMODE_VALUE+1 || !maybe(&st,l) || !needs_drop(&p,&v,get(&p,d,LOCALDECL_TY)) { continue; }
+        if is_linear(&p,&v,get(&p,d,LOCALDECL_TY)) { serr(&p,&mut v,923,s,b"linear local %l may still be initialised at `Return` (it must be moved or dropped on every path)",l,0,0); }
+        else { serr(&p,&mut v,923,s,b"local %l may still be initialised at `Return` (it must be moved or dropped on every path)",l,0,0); }
+    }
+}
+
+fn assign(p: &Image, v: &mut Check, b: &Body, s: u64, d: u64, st: &mut State) uses alloc {
+    let q = path(&p,get(&p,d,STMTASSIGN_PLACE));
+    let t = operand(&p,&mut v,&b,s,get(&p,d,STMTASSIGN_SRC),&mut st);
+    let l = q.local;
+    let at = decl(&p,&v,l);
+    if at != 0 && !writable(&p,&v,&b,l) { serr(&p,&mut v,906,s,b"%l is not writable (a `mutable` local or a `&mut` parameter)",l,0,0); }
+    if through_shared(&p,&v,q) { serr(&p,&mut v,927,s,b"an assignment through a `Deref` of `Shared` (shared values are read-only)",0,0,0); }
+    if q.n == 0 {
+        if at != 0 {
+            let ty = form(&p,get(&p,at,LOCALDECL_TY));
+            if strip_form(&p,ty).kind == TY_SLICE { serr(&p,&mut v,906,s,b"a whole slice is assigned",0,0,0); }
+            if get(&p,at,LOCALDECL_GHOST) == 1 { serr(&p,&mut v,911,s,b"a ghost local is assigned by an executable statement",0,0,0); }
+            mismatch(&p,&mut v,s,b"the stored value",0,t,ty);
+            if maybe(&st,l) && owning(&p,&v,ty) {
+                serr(&p,&mut v,923,s,b"%l may still hold a value that owns storage or is linear; it must be dropped or moved before it is overwritten",l,0,0);
+            }
+        }
+        set_local(&p,&mut st,l,true);
+        return;
+    }
+    if !whole(&st,l) { serr(&p,&mut v,904,s,b"root %l of the place is not definitely initialized",l,0,0); }
+    let pt = place_ty(&p,&mut v,&b,s,q,&st);
+    if pt.kind != NOTHING { mismatch(&p,&mut v,s,b"the stored value",0,t,pt); }
+    let owns = pt.kind != NOTHING && owning(&p,&v,pt);
+    let mut above = count(&st.holes);
+    for i in 0usize..count(&st.holes) {
+        let h = fact_path(&st.holes,i);
+        if h.n < q.n && may_contain(&p,h,q) { above = i; break; }
+    }
+    let same = find_path(&p,&st.holes,q);
+    if above < count(&st.holes) { path_err(&p,&mut v,904,s,b"a write into `",0,fact_path(&st.holes,above),b"`, which was dropped"); }
+    else if same < count(&st.holes) {
+        if fact_value(&st.holes,same) == 0 && owns { serr(&p,&mut v,923,s,b"an overwrite of an owning place that was not dropped on every path",0,0,0); }
+        else { forget_at(&mut st.holes,same); }
+    } else if owns {
+        serr(&p,&mut v,923,s,b"an overwrite of an initialised place that owns storage or is linear (a `Drop` of the place must precede it)",0,0,0);
+    } else { drop_below(&p,&mut st,q); }
+    clobber(&p,&mut st,q,false);
+}
+
+// ---- Statements ------------------------------------------------------------
+
+// The container that a bounds or range check names: whether it is a Vec.
+fn container(p: &Image, v: &mut Check, b: &Body, s: u64, q: Path, st: &State, range: bool) -> bool uses alloc {
+    place_init(&p,&mut v,s,q,&st,904);
+    let t = place_ty(&p,&mut v,&b,s,q,&st);
+    let k = strip_form(&p,t).kind;
+    if t.kind == NOTHING || k == TY_ARRAY || k == TY_SLICE || k == TY_VEC { return k == TY_VEC; }
+    if range { serr(&p,&mut v,921,s,b"a range check of a place that is not an array, slice or Vec",0,0,0); }
+    else { serr(&p,&mut v,916,s,b"a bounds check of a place that is not an array, slice or Vec",0,0,0); }
+    false
+}
+
+fn bounds_check(p: &Image, v: &mut Check, b: &Body, s: u64, d: u64, st: &mut State) uses alloc {
+    let q = path(&p,get(&p,d,STMTBOUNDSCHECK_PLACE));
+    let l = get(&p,d,STMTBOUNDSCHECK_DST);
+    let t = operand(&p,&mut v,&b,s,get(&p,d,STMTBOUNDSCHECK_INDEX),&mut st);
+    mismatch(&p,&mut v,s,b"the index",0,t,usize_form());
+    let vec = container(&p,&mut v,&b,s,q,&st,false);
+    let to = fresh(&p,&mut v,s,l,&st,b"checked index");
+    if to.kind != NOTHING {
+        mismatch(&p,&mut v,s,b"the checked index",0,to,usize_form());
+        if !temporary(&p,decl(&p,&v,l)) { serr(&p,&mut v,916,s,b"the destination of a bounds check must be an immutable temporary",0,0,0); }
+    }
+    set_local(&p,&mut st,l,true);
+    if vec { learn(&mut st.lens,q,l); }
+}
+
+fn range_check(p: &Image, v: &mut Check, b: &Body, s: u64, d: u64, st: &mut State) uses alloc {
+    let q = path(&p,get(&p,d,STMTRANGECHECK_PLACE));
+    let lo = get(&p,d,STMTRANGECHECK_LO_DST);
+    let hi = get(&p,d,STMTRANGECHECK_HI_DST);
+    let first = operand(&p,&mut v,&b,s,get(&p,d,STMTRANGECHECK_LO),&mut st);
+    mismatch(&p,&mut v,s,b"a range end",0,first,usize_form());
+    let last = operand(&p,&mut v,&b,s,get(&p,d,STMTRANGECHECK_HI),&mut st);
+    mismatch(&p,&mut v,s,b"a range end",0,last,usize_form());
+    let vec = container(&p,&mut v,&b,s,q,&st,true);
+    if lo == hi { serr(&p,&mut v,921,s,b"the two checked range ends are one local",0,0,0); }
+    for i in 0usize..2 {
+        let l = if i == 0 { lo } else { hi };
+        let to = fresh(&p,&mut v,s,l,&st,b"checked range end");
+        if to.kind != NOTHING {
+            mismatch(&p,&mut v,s,b"a checked range end",0,to,usize_form());
+            if !temporary(&p,decl(&p,&v,l)) { serr(&p,&mut v,921,s,b"the destinations of a range check must be immutable temporaries",0,0,0); }
+        }
+        set_local(&p,&mut st,l,true);
+    }
+    if vec { learn(&mut st.lens,q,lo); learn(&mut st.lens,q,hi); }
+}
+
+fn return_stmt(p: &Image, v: &mut Check, b: &Body, s: u64, d: u64, st: &mut State) uses alloc {
+    let value = get(&p,d,STMTRETURN_VALUE);
+    let ret = if b.func == 0 { plain(TY_UNIT) } else { form(&p,get(&p,b.func,FUNC_RET)) };
+    if value == 0 {
+        if ret.kind != TY_UNIT { serr(&p,&mut v,907,s,b"`Return` without a value in a function that returns a value",0,0,0); }
+    } else {
+        if ret.kind == TY_UNIT { serr(&p,&mut v,907,s,b"`Return` with a value in a function that returns ()",0,0,0); }
+        let t = operand(&p,&mut v,&b,s,value-1,&mut st);
+        if ret.kind != TY_UNIT { mismatch(&p,&mut v,s,b"the returned value",0,t,ret); }
+    }
+    return_rule(&p,&mut v,&b,s,&st);
+    st.live = false;
+}
+
+// Leave a loop or start its next round. The state is saved with the loop.
+fn jump(p: &Image, v: &mut Check, b: &mut Body, s: u64, depth: u64, exits: bool, st: &mut State) uses alloc {
+    let n = b.loops;
+    if depth >= n as u64 {
+        serr(&p,&mut v,922,s,b"depth %n does not name an enclosing loop of this body (%n enclosing)",depth,n as u64,0);
+        st.live = false;
+        return;
+    }
+    let frame = (n-1-(depth as usize))*3;
+    if b.frames[frame] == 1 { serr(&p,&mut v,922,s,b"depth %n names a loop from inside that loop's head",depth,0,0); st.live = false; return; }
+    let slot = if exits { frame+1 } else { frame+2 };
+    let mut met = load(&b.store,b.frames[slot],st.whole.len());
+    join(&p,&mut met,&st);
+    let at = save(&mut b.store,&met);
+    b.frames[slot] = at;
+    st.live = false;
+}
+
+fn variant_check(p: &Image, v: &mut Check, b: &Body, s: u64, d: u64, st: &mut State) uses alloc {
+    let q = path(&p,get(&p,d,STMTVARIANTCHECK_PLACE));
+    let k = get(&p,d,STMTVARIANTCHECK_VARIANT);
+    place_init(&p,&mut v,s,q,&st,904);
+    let t = place_ty(&p,&mut v,&b,s,q,&st);
+    if t.kind == NOTHING { return; }
+    if no_variants(&p,t) { serr(&p,&mut v,920,s,b"a `VariantCheck` of a place of type `%F`, which is not an enum or Option",t.kind,t.at,0); return; }
+    let n = match variants(&p,t) { Some(some) => some as u64, None => 0, };
+    if k >= n { serr(&p,&mut v,920,s,b"variant %n does not exist (%n variants)",k,n,0); return; }
+    if !holds(&p,&st.variants,q,k) { learn(&mut st.variants,q,k); }
+}
+
+// The pattern of arm `arm` in the state at its start.
+fn arm_pattern(p: &Image, v: &mut Check, s: u64, pattern: u64, arm: u64, t: Form, moved: bool, st: &mut State) uses alloc {
+    let k = tag(&p,pattern);
+    let d = payload(&p,pattern);
+    let base = strip_form(&p,t);
+    let content = if base.kind == TY_OPTION { form(&p,base.at) } else { plain(NOTHING) };
+    let consumed = moved && linear(&p,&v,t);
+    if k == PATTERN_SOME {
+        if content.kind != NOTHING && !copies(&p,&v,content) {
+            serr(&p,&mut v,908,s,b"arm %n: `Some` patterns are the 0.1 spelling for Copy payloads; a non-Copy payload is matched with `Bind { variant: 1, .. }`",arm,0,0);
+        }
+        if d == 0 { return; }
+        let lt = fresh(&p,&mut v,s,d-1,&st,b"pattern binder");
+        if content.kind != NOTHING { mismatch(&p,&mut v,s,b"the payload binder",0,lt,content); }
+        set_local(&p,&mut st,d-1,true);
+        return;
+    }
+    if k == PATTERN_BIND {
+        let variant = get(&p,d,PATTERNBIND_VARIANT);
+        let binds = get(&p,d,PATTERNBIND_BINDS);
+        if content.kind != NOTHING && (variant != 1 || copies(&p,&v,content)) {
+            serr(&p,&mut v,908,s,b"arm %n: an Option is matched with `None`, `Some` (Copy payload) or `Bind { variant: 1, .. }` (non-Copy payload)",arm,0,0);
+        }
+        let fields = row_of(&p,t,variant);
+        if !row_ok(fields) || row_len(&p,fields) != len(&p,binds) {
+            if v.quiet { return; }
+            start_err(&p,&mut v,908,s);
+            say(&p,&mut v,b"arm %n: a binding pattern on variant %n with %n slots",arm,variant,len(&p,binds) as u64);
+            say(&p,&mut v,b" does not fit a scrutinee of type `%F`",t.kind,t.at,0);
+            close(&mut v);
+            return;
+        }
+        for j in 0usize..len(&p,binds) {
+            let ft = form(&p,row_item(&p,fields,j));
+            let slot = item(&p,binds,j);
+            if slot == 0 {
+                if moved && linear(&p,&v,ft) { serr(&p,&mut v,923,s,b"arm %n: payload field %n is linear and would be dropped (it needs a binder)",arm,j as u64,0); }
+                continue;
+            }
+            let lt = fresh(&p,&mut v,s,slot-1,&st,b"pattern binder");
+            mismatch(&p,&mut v,s,b"binder %n",j as u64,lt,ft);
+            set_local(&p,&mut st,slot-1,true);
+        }
+        return;
+    }
+    if !consumed { return; }
+    if k == PATTERN_WILDCARD { serr(&p,&mut v,923,s,b"arm %n: a wildcard arm would drop a linear scrutinee",arm,0,0); }
+    if k != PATTERN_VARIANT { return; }
+    let fields = row_of(&p,t,d);
+    if !row_ok(fields) { return; }
+    for j in 0usize..row_len(&p,fields) {
+        if !is_linear(&p,&v,row_item(&p,fields,j)) { continue; }
+        serr(&p,&mut v,923,s,b"arm %n: the linear payload of variant %n would be dropped",arm,d,0);
+        return;
+    }
+}
+
+// A statement without nested blocks.
+fn simple(p: &Image, v: &mut Check, b: &mut Body, s: u64, k: u64, d: u64, st: &mut State) uses alloc {
+    if k == STMTKIND_LET {
+        let l = get(&p,d,STMTLET_DST);
+        let t = fresh(&p,&mut v,s,l,&st,b"`Let` destination");
+        if t.kind != NOTHING { rvalue(&p,&mut v,&b,s,get(&p,d,STMTLET_RV),t,&mut st); }
+        set_local(&p,&mut st,l,true);
+    }
+    if k == STMTKIND_BOUNDSCHECK { bounds_check(&p,&mut v,&b,s,d,&mut st); }
+    if k == STMTKIND_RANGECHECK { range_check(&p,&mut v,&b,s,d,&mut st); }
+    if k == STMTKIND_ASSIGN { assign(&p,&mut v,&b,s,d,&mut st); }
+    if k == STMTKIND_CALL { call(&p,&mut v,&mut b,s,d,&mut st); }
+    if k == STMTKIND_RETURN { return_stmt(&p,&mut v,&b,s,d,&mut st); }
+    if k == STMTKIND_UNREACHABLE { st.live = false; }
+    if k == STMTKIND_BREAK { jump(&p,&mut v,&mut b,s,get(&p,d,LOOPJUMP_DEPTH),true,&mut st); }
+    if k == STMTKIND_CONTINUE { jump(&p,&mut v,&mut b,s,get(&p,d,LOOPJUMP_DEPTH),false,&mut st); }
+    if k == STMTKIND_VARIANTCHECK { variant_check(&p,&mut v,&b,s,d,&mut st); }
+    if k == STMTKIND_DROP { drop_stmt(&p,&mut v,&b,s,get(&p,d,STMTDROP_PLACE),&mut st); }
+    if k == STMTKIND_SPAWN { spawn_call(&p,&mut v,&b,s,d,&mut st); }
+    if k == STMTKIND_WITHLOCK { with_lock(&p,&mut v,&b,s,d,&mut st); }
+    if k == STMTKIND_GHOST {
+        loud_span(&p,&mut v,get(&p,s,STMT_SPAN));
+        ghost(&p,&mut v,&mut b,GHOST,d,get(&p,s,STMT_SPAN),&mut st,2048);
+    }
+}
+
+// Spans of ghost statements are checked in every round of a loop.
+fn loud_span(p: &Image, v: &mut Check, span: u64) uses alloc {
+    let quiet = v.quiet;
+    v.quiet = false;
+    span_ok(&p,&mut v,span,b"%i",0,0);
+    v.quiet = quiet;
+}
+
+const BLOCK: usize = 0;
+const ROUND: usize = 1;
+
+pub fn block(p: &Image, v: &mut Check, b: &mut Body, list: u64, st: &mut State) uses alloc { flow(&p,&mut v,&mut b,BLOCK,list,&mut st,4096); }
+
+// BLOCK runs a list of statements and leaves the state after it. ROUND is
+// one pass over loop statement `at` from the state at its head: it leaves
+// the state after the loop, and saves the state at the back edge in b.back.
+fn flow(p: &Image, v: &mut Check, b: &mut Body, form: usize, at: u64, st: &mut State, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    if form == ROUND {
+        let w = payload(&p,get(&p,at,STMT_KIND));
+        let body = get(&p,w,STMTWHILE_BODY);
+        let cond = get(&p,w,STMTWHILE_COND);
+        let frame = (b.loops-1)*3;
+        b.frames[frame] = 1;
+        b.frames[frame+1] = 0;
+        b.frames[frame+2] = 0;
+        flow(&p,&mut v,&mut b,BLOCK,get(&p,w,STMTWHILE_HEAD),&mut st,fuel-1);
+        b.frames[frame] = 0;
+        if !st.live {
+            // No condition is read and there is no body or back edge.
+            let falsity = tag(&p,cond) == OPERAND_CONST && tag(&p,payload(&p,cond)) == CONSTVAL_BOOL && payload(&p,payload(&p,cond)) == 0;
+            if body != 0 || !falsity {
+                serr(&p,&mut v,918,at,b"the head never completes normally, so the body must be empty and the condition `Const(Bool(false))`",0,0,0);
+            }
+            b.back = b.frames[frame+2];
+        } else {
+            let t = operand(&p,&mut v,&b,at,cond,&mut st);
+            mismatch(&p,&mut v,at,b"the loop condition",0,t,plain(TY_BOOL));
+            let mut end = copy_state(&st);
+            flow(&p,&mut v,&mut b,BLOCK,body,&mut end,fuel-1);
+            let again = load(&b.store,b.frames[frame+2],st.whole.len());
+            join(&p,&mut end,&again);
+            let back = save(&mut b.store,&end);
+            b.back = back;
+        }
+        let exits = load(&b.store,b.frames[frame+1],st.whole.len());
+        join(&p,&mut st,&exits);
+        return;
+    }
+    for i in 0usize..len(&p,at) {
+        let s = item(&p,at,i);
+        if !st.live { serr(&p,&mut v,907,s,b"statement follows a statement that never completes normally",0,0,0); return; }
+        let k = tag(&p,get(&p,s,STMT_KIND));
+        let d = payload(&p,get(&p,s,STMT_KIND));
+        if k == STMTKIND_IF {
+            let t = operand(&p,&mut v,&b,s,get(&p,d,STMTIF_COND),&mut st);
+            mismatch(&p,&mut v,s,b"the condition",0,t,plain(TY_BOOL));
+            let mut other = copy_state(&st);
+            flow(&p,&mut v,&mut b,BLOCK,get(&p,d,STMTIF_THEN_BLOCK),&mut st,fuel-1);
+            flow(&p,&mut v,&mut b,BLOCK,get(&p,d,STMTIF_ELSE_BLOCK),&mut other,fuel-1);
+            join(&p,&mut st,&other);
+        } else if k == STMTKIND_SWITCH {
+            let o = get(&p,d,STMTSWITCH_SCRUTINEE);
+            let arms = get(&p,d,STMTSWITCH_ARMS);
+            let t = operand(&p,&mut v,&b,s,o,&mut st);
+            if t.kind == NOTHING { continue; }
+            check_arms(&p,&mut v,t,arms,SWITCHARM_PATTERN,get(&p,s,STMT_SPAN),false,b"%i: `%k`",s);
+            let mut out = dead_state(&st);
+            for j in 0usize..len(&p,arms) {
+                let a = item(&p,arms,j);
+                let mut arm = copy_state(&st);
+                arm_pattern(&p,&mut v,s,get(&p,a,SWITCHARM_PATTERN),j as u64,t,tag(&p,o) == OPERAND_MOVE,&mut arm);
+                flow(&p,&mut v,&mut b,BLOCK,get(&p,a,SWITCHARM_BODY),&mut arm,fuel-1);
+                join(&p,&mut out,&arm);
+            }
+            assign_state(&mut st,&out);
+        } else if k == STMTKIND_WHILE {
+            let measure = get(&p,d,STMTWHILE_DECREASES);
+            if measure == 0 && (b.func == 0 || get(&p,b.func,FUNC_PARTIAL) == 0) { serr(&p,&mut v,918,s,b"a loop without `decreases`",0,0,0); }
+            let mark = b.store.top;
+            if b.loops*3 == b.frames.len() { for n in 0usize..3 { vec_push(&mut b.frames,0usize); } }
+            b.loops += 1;
+            // Bring the state at the head to its fixpoint in silence.
+            let quiet = v.quiet;
+            v.quiet = true;
+            let mut stable = false;
+            let mut left = b.cap;
+            while left > 0 && !stable {
+                left -= 1;
+                let mut exit = copy_state(&st);
+                flow(&p,&mut v,&mut b,ROUND,s,&mut exit,fuel-1);
+                let back = load(&b.store,b.back,st.whole.len());
+                let mut next = copy_state(&st);
+                join(&p,&mut next,&back);
+                stable = same_state(&p,&next,&st);
+                assign_state(&mut st,&next);
+                b.store.top = mark;
+            }
+            v.quiet = quiet;
+            if !stable { serr(&p,&mut v,918,s,b"loop initialisation and drop facts did not reach a fixed point",0,0,0); }
+            let invariants = get(&p,d,STMTWHILE_INVARIANTS);
+            for j in 0usize..len(&p,invariants) { prop_at(&p,&mut v,&b,&st,get(&p,item(&p,invariants,j),CLAUSE_PROP),b"loop invariant"); }
+            for j in 0usize..len(&p,measure) {
+                let m = item(&p,measure,j);
+                spec_at(&p,&mut v,&b,&st,m);
+                let k = tag(&p,get(&p,m,SPEC_TY));
+                if k != TY_MATHINT && k != TY_MATHNAT { serr(&p,&mut v,903,s,b"a loop measure component is not an int",0,0,0); }
+            }
+            flow(&p,&mut v,&mut b,ROUND,s,&mut st,fuel-1);
+            b.loops -= 1;
+            b.store.top = mark;
+        } else { simple(&p,&mut v,&mut b,s,k,d,&mut st); }
+    }
+}
+
+// ---- Ghost statements ------------------------------------------------------
+
+const STEPS: usize = 0;
+const GHOST: usize = 1;
+
+pub fn steps(p: &Image, v: &mut Check, b: &mut Body, list: u64, st: &mut State) uses alloc {
+    ghost(&p,&mut v,&mut b,STEPS,list,0,&mut st,2048);
+}
+
+// STEPS runs a list of proof steps and GHOST one of them. Bound variables
+// in scope are those below v.depth.
+fn ghost(p: &Image, v: &mut Check, b: &mut Body, form: usize, at: u64, span: u64, st: &mut State, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    if form == STEPS {
+        for i in 0usize..len(&p,at) {
+            let g = item(&p,at,i);
+            let here = get(&p,g,GHOSTSTMT_SPAN);
+            loud_span(&p,&mut v,here);
+            ghost(&p,&mut v,&mut b,GHOST,get(&p,g,GHOSTSTMT_KIND),here,&mut st,fuel-1);
+        }
+        return;
+    }
+    let k = tag(&p,at);
+    let d = payload(&p,at);
+    if k == GHOSTKIND_ASSERT {
+        prop_at(&p,&mut v,&b,&st,get(&p,d,GHOSTASSERT_PROP),b"assertion");
+        let hint = get(&p,d,GHOSTASSERT_HINT);
+        if hint == 0 || tag(&p,hint) != HINT_UNFOLD { return; }
+        let names = payload(&p,hint);
+        for i in 0usize..len(&p,names) {
+            if item(&p,names,i) < len(&p,get(&p,p.root,PROGRAM_SPEC_FNS)) as u64 { continue; }
+            err(&p,&mut v,900,span,b"%i: hint unfolds spec function #%n which does not exist",item(&p,names,i),0,0);
+        }
+        return;
+    }
+    if k == GHOSTKIND_ASSERTBY {
+        prop_at(&p,&mut v,&b,&st,get(&p,d,GHOSTBY_PROP),b"assertion");
+        let mut inner = copy_state(&st);
+        ghost(&p,&mut v,&mut b,STEPS,get(&p,d,GHOSTBY_STEPS),0,&mut inner,fuel-1);
+        return;
+    }
+    if k == GHOSTKIND_ASSERTFORALL {
+        let depth = v.depth;
+        let prop = get(&p,d,GHOSTFORALL_PROP);
+        let binders = get(&p,d,GHOSTFORALL_BINDERS);
+        if !v.quiet {
+            let cx = flow_cx(&mut v,&b,&st);
+            for i in 0usize..len(&p,binders) { bind(&p,&mut v,cx,item(&p,binders,i),true,prop); }
+        }
+        let guard = get(&p,d,GHOSTFORALL_GUARD);
+        if guard != 0 { prop_at(&p,&mut v,&b,&st,guard-1,b"guard"); }
+        prop_at(&p,&mut v,&b,&st,prop,b"assertion");
+        let mut inner = copy_state(&st);
+        ghost(&p,&mut v,&mut b,STEPS,get(&p,d,GHOSTFORALL_STEPS),0,&mut inner,fuel-1);
+        v.depth = depth;
+        return;
+    }
+    if k == GHOSTKIND_ASSUME { prop_at(&p,&mut v,&b,&st,get(&p,d,GHOSTASSUME_PROP),b"assumption"); return; }
+    if k == GHOSTKIND_LET {
+        let l = get(&p,d,GHOSTLET_DST);
+        let to = decl(&p,&v,l);
+        if to == 0 { err(&p,&mut v,900,span,b"%i: ghost let destination #%n does not exist",l,0,0); return; }
+        if b.func != 0 && get(&p,to,LOCALDECL_GHOST) == 0 { err(&p,&mut v,911,span,b"%i: ghost let assigns executable local %l",l,0,0); }
+        if l < b.params as u64 { err(&p,&mut v,904,span,b"%i: ghost let assigns parameter %l",l,0,0); }
+        if whole(&st,l) { err(&p,&mut v,904,span,b"%i: ghost let destination %l is already initialized",l,0,0); }
+        let value = get(&p,d,GHOSTLET_VALUE);
+        spec_at(&p,&mut v,&b,&st,value);
+        expect_ty(&p,&mut v,value,get(&p,to,LOCALDECL_TY),b"ghost let value");
+        set_local(&p,&mut st,l,true);
+        return;
+    }
+    if k == GHOSTKIND_LEMMACALL {
+        let id = get(&p,d,GHOSTCALL_LEMMA);
+        let args = get(&p,d,GHOSTCALL_ARGS);
+        let lemmas = get(&p,p.root,PROGRAM_LEMMAS);
+        if b.func == 0 && id == b.me { b.recursive = true; }
+        if id >= len(&p,lemmas) as u64 { err(&p,&mut v,900,span,b"%i: lemma #%n does not exist",id,0,0); return; }
+        let l = item(&p,lemmas,id as usize);
+        let params = get(&p,l,LEMMA_PARAMS);
+        if len(&p,args) != len(&p,params) {
+            err(&p,&mut v,903,span,b"%i: lemma %q takes %n arguments, given %n",get(&p,l,LEMMA_NAME),len(&p,params) as u64,len(&p,args) as u64);
+            return;
+        }
+        let locals = get(&p,l,LEMMA_LOCALS);
+        for i in 0usize..len(&p,args) {
+            let e = item(&p,args,i);
+            spec_at(&p,&mut v,&b,&st,e);
+            let to = item(&p,params,i);
+            if to < len(&p,locals) as u64 { expect_ty(&p,&mut v,e,get(&p,item(&p,locals,to as usize),LOCALDECL_TY),b"lemma argument"); }
+        }
+        return;
+    }
+    if k == GHOSTKIND_IF {
+        prop_at(&p,&mut v,&b,&st,get(&p,d,GHOSTIF_COND),b"condition");
+        let mut other = copy_state(&st);
+        ghost(&p,&mut v,&mut b,STEPS,get(&p,d,GHOSTIF_THEN_STEPS),0,&mut st,fuel-1);
+        ghost(&p,&mut v,&mut b,STEPS,get(&p,d,GHOSTIF_ELSE_STEPS),0,&mut other,fuel-1);
+        join(&p,&mut st,&other);
+        return;
+    }
+    let e = get(&p,d,GHOSTMATCH_SCRUTINEE);
+    let arms = get(&p,d,GHOSTMATCH_ARMS);
+    spec_at(&p,&mut v,&b,&st,e);
+    check_arms(&p,&mut v,wrap(tag(&p,get(&p,e,SPEC_TY)),payload(&p,get(&p,e,SPEC_TY))),arms,GHOSTARM_PATTERN,span,true,b"%i: ghost match",0);
+    if arms == 0 { return; }
+    let mut out = dead_state(&st);
+    for i in 0usize..len(&p,arms) {
+        let depth = v.depth;
+        let a = item(&p,arms,i);
+        if !v.quiet {
+            let cx = flow_cx(&mut v,&b,&st);
+            spec_pattern(&p,&mut v,cx,e,get(&p,a,GHOSTARM_PATTERN),e);
+        }
+        let mut arm = copy_state(&st);
+        ghost(&p,&mut v,&mut b,STEPS,get(&p,a,GHOSTARM_STEPS),0,&mut arm,fuel-1);
+        v.depth = depth;
+        join(&p,&mut out,&arm);
+    }
+    assign_state(&mut st,&out);
+}

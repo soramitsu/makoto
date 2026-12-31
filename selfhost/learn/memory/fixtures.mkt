@@ -1,0 +1,91 @@
+// Fixed training and evaluation sets for the public memory client.
+use oracle::Teacher;
+
+pub struct Batch {
+    pub x: Vec<u64>,
+    pub widths: Vec<usize>,
+    pub y: Vec<u64>,
+    pub output: usize,
+    pub state: [u64;1],
+}
+
+fn draw(state: &mut [u64]) -> u64 {
+    let mut x = state[0];
+    x ^= x <<% 13;
+    x ^= x >> 7;
+    x ^= x <<% 17;
+    state[0] = x;
+    x & 0xffffffff
+}
+
+fn guard(state: &mut [u64], row: &mut [u64]) {
+    for i in 0usize..4 { row[i] = draw(&mut state); }
+    row[3] &= 1;
+}
+
+pub fn bits(index: usize, row: &mut [u64]) {
+    for j in 0usize..row.len() { row[j] = ((index >> (j as u32)) & 1) as u64; }
+}
+
+pub fn training(kind: usize, t: &Teacher) -> Batch uses alloc {
+    let guarded = kind == oracle::GUARD || kind == oracle::REVERSED;
+    let n = if guarded { 4usize } else if kind == oracle::TWELVE { 12 }
+            else if kind == oracle::CONSTANT || kind == oracle::CANCEL { 2 } else { 1 };
+    let count = if guarded { 256usize } else if kind == oracle::TWELVE { 13 } else { 2 };
+    let width = if guarded || kind == oracle::THRESHOLD { 32usize }
+                else if kind == oracle::INVERT { 64 }
+                else if kind == oracle::TWELVE || kind == oracle::CANCEL { 1 } else { 8 };
+    let out = if kind == oracle::INVERT || kind == oracle::LARGE_OFFSET { 64usize }
+              else if kind <= oracle::THRESHOLD || guarded { 32 } else { 8 };
+    let mut b = Batch { x: vec_new(), widths: vec_new(), y: vec_new(), output: out, state: [8716u64] };
+    assert vec_try_reserve(&mut b.x, n*count);
+    assert vec_try_reserve(&mut b.widths, n);
+    assert vec_try_reserve(&mut b.y, count);
+    for j in 0usize..n {
+        let w = if guarded && j == 3 { 1usize } else { width };
+        vec_push(&mut b.widths, w);
+    }
+    let mut row = [0u64; 12];
+    for i in 0usize..count {
+        if guarded { guard(&mut b.state, &mut row[0..4]); }
+        else if kind == oracle::TWELVE {
+            let index = if i == 0 { 0usize } else { 1usize << ((i-1) as u32) };
+            bits(index, &mut row);
+        } else if kind == oracle::QUADRATIC { row[0] = 1+8*(i as u64); }
+        else if kind == oracle::THRESHOLD { row[0] = 99999999*(i as u64); }
+        else if kind == oracle::CANCEL { row[0] = 1; row[1] = 1-(i as u64); }
+        else if kind == oracle::CONSTANT {
+            row[0] = 15*(i as u64);
+            row[1] = if i == 0 { 255 } else { 16 };
+        } else { row[0] = if i == 0 { 0 } else { model::limit(width) }; }
+        for j in 0usize..n { vec_push(&mut b.x, row[j]); }
+        let y = oracle::label(&t, &row[0..n]);
+        vec_push(&mut b.y, y);
+    }
+    // Both masks use the same training rows and consecutive held-out panels.
+    if kind == oracle::REVERSED {
+        for i in 0usize..1024 { guard(&mut b.state, &mut row[0..4]); }
+    }
+    b
+}
+
+pub fn checks(kind: usize) -> usize {
+    let counts = [4096usize,256,6,256,1024,1024,65536,5,4,256];
+    counts[kind]
+}
+
+pub fn input(kind: usize, i: usize, state: &mut [u64], row: &mut [u64]) {
+    if kind == oracle::TWELVE { bits(i, &mut row); }
+    else if kind == oracle::GUARD || kind == oracle::REVERSED { guard(&mut state, &mut row); }
+    else if kind == oracle::THRESHOLD {
+        let x = [0u64,1,1000002,1000003,1000004,4294967295];
+        row[0] = x[i];
+    } else if kind == oracle::INVERT {
+        let x = [0u64,1,2,0x8000000000000000,u64::MAX];
+        row[0] = x[i];
+    } else if kind == oracle::CONSTANT || kind == oracle::CANCEL {
+        let n = if kind == oracle::CONSTANT { 256usize } else { 2 };
+        row[0] = (i/n) as u64;
+        row[1] = (i%n) as u64;
+    } else { row[0] = i as u64; }
+}

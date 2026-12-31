@@ -1,0 +1,218 @@
+// Model layout: network word count, identity encoder, decoder, then
+// a preorder decision tree. The decoder's byte-length head is unused.
+// An empty model signals no match. None signals an invalid request or
+// allocation failure. Callback fits store a false leaf for replay.
+fn train(graph: bool, inputs: &[u64], roots: &[usize], labels: &[u8], lengths: &[usize],
+         fields: usize, links: usize, hops: usize, width: usize, channels: usize,
+         limits: &[usize], id: usize, answers: &mut Vec<u8>, trace: &mut [u64]) -> Option<Vec<u64>> uses alloc {
+    if answers.len() != 0 { return None; }
+    if trace.len() != 0 { trace[0] = 0; }
+    let mut starts = [0usize;4096];
+    let mut ctx: Vec<u8> = vec_new();
+    let samples = trials::setup(graph,&inputs,&roots,labels.len(),&lengths,fields,links,hops,
+                                width,channels,&limits,id != 0,&mut starts,&mut ctx)?;
+    let mut seen: Vec<u8> = vec_new();
+    let mut best = fit::empty();
+    let mut net = [0u64;397];
+    let mut winner = [0u64;397];
+    let words = if graph { sequence::GRAPH } else { sequence::TREE };
+    // Length in words followed by at most 511 four-word tree nodes.
+    let mut tree = [0u64;2045];
+    let mut proposal = 0usize;
+    while true {
+        let ready = trials::propose(proposal,graph,&inputs,&roots,&starts,fields,links,width,hops,
+                                    &mut net[0..words],&mut ctx)?;
+        if !ready || (id == 0 && samples == 0) { break; }
+        let better = classify::consider(&ctx,&labels,&lengths,width,channels,&limits,samples,
+                                         id,&mut seen,&mut best,&mut tree,&mut answers,&mut trace)?;
+        if better {
+            for i in 0usize..words { winner[i] = net[i]; }
+            if best.loss == 0 { break; }
+        }
+        proposal += 1;
+    }
+    trials::finish(&winner[0..words],&best,&tree)
+}
+
+pub fn fit_graph(graphs: &[u64], labels: &[u8], lengths: &[usize], nodes: usize,
+                 edges: usize, hops: usize, width: usize, channels: usize,
+                 limits: &[usize]) -> Option<Vec<u64>> uses alloc {
+    let mut unused: Vec<u8> = vec_new();
+    let mut trace = [0u64;1];
+    train(true,&graphs,&lengths[0..0],&labels,&lengths,nodes,edges,hops,width,channels,&limits,0,
+          &mut unused,&mut trace[0..0])
+}
+
+pub fn fit_tree(nodes: &[u64], fields: usize, links: usize, roots: &[usize], labels: &[u8],
+                lengths: &[usize], width: usize, channels: usize,
+                limits: &[usize]) -> Option<Vec<u64>> uses alloc {
+    let mut unused: Vec<u8> = vec_new();
+    let mut trace = [0u64;1];
+    train(false,&nodes,&roots,&labels,&lengths,fields,links,0,width,channels,&limits,0,
+          &mut unused,&mut trace[0..0])
+}
+
+// Nonzero ids select supplied functions in the program's feedback module.
+// Accepted predictions are concatenated in the order of the training data.
+pub fn fit_graph_until(graphs: &[u64], labels: &[u8], lengths: &[usize], nodes: usize,
+                       edges: usize, hops: usize, width: usize, channels: usize,
+                       limits: &[usize], id: usize, answers: &mut Vec<u8>) -> Option<Vec<u64>> uses alloc {
+    let mut trace = [0u64;1];
+    fit_graph_observed(&graphs,&labels,&lengths,nodes,edges,hops,width,channels,&limits,id,&mut answers,&mut trace[0..0])
+}
+
+pub fn fit_tree_until(nodes: &[u64], fields: usize, links: usize, roots: &[usize], labels: &[u8],
+                      lengths: &[usize], width: usize, channels: usize, limits: &[usize],
+                      id: usize, answers: &mut Vec<u8>) -> Option<Vec<u64>> uses alloc {
+    let mut trace = [0u64;1];
+    fit_tree_observed(&nodes,fields,links,&roots,&labels,&lengths,width,channels,&limits,id,&mut answers,&mut trace[0..0])
+}
+
+// Word zero counts invocations. Each five-word record holds the full
+// position, row length, context length and the two packed byte strings.
+pub fn fit_graph_observed(graphs: &[u64], labels: &[u8], lengths: &[usize], nodes: usize,
+                          edges: usize, hops: usize, width: usize, channels: usize,
+                          limits: &[usize], id: usize, answers: &mut Vec<u8>,
+                          trace: &mut [u64]) -> Option<Vec<u64>> uses alloc {
+    if id == 0 { return None; }
+    train(true,&graphs,&lengths[0..0],&labels,&lengths,nodes,edges,hops,width,channels,&limits,id,
+          &mut answers,&mut trace)
+}
+
+pub fn fit_tree_observed(nodes: &[u64], fields: usize, links: usize, roots: &[usize], labels: &[u8],
+                         lengths: &[usize], width: usize, channels: usize, limits: &[usize],
+                         id: usize, answers: &mut Vec<u8>, trace: &mut [u64]) -> Option<Vec<u64>> uses alloc {
+    if id == 0 { return None; }
+    train(false,&nodes,&roots,&labels,&lengths,fields,links,0,width,channels,&limits,id,
+          &mut answers,&mut trace)
+}
+
+pub fn replace(model: &[u64], tree: &[u64]) -> Option<Vec<u64>> uses alloc {
+    let end = trials::boundary(&model,4)?;
+    let start = end-decoder::WORDS;
+    let graph = model[0] == sequence::GRAPH as u64;
+    if graph {
+        if !encoder::graph_valid(&model[1..start]) { return None; }
+    } else if !encoder::tree_valid(&model[1..start]) { return None; }
+    let width = if graph { model[1+359] as usize } else { model[1+142] as usize };
+    if !decoder::valid_readouts(&model[start..end],width)
+        || !decision::valid(&tree,width,model[start+1] as usize) { return None; }
+    let mut out: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut out,end+tree.len()) { return None; }
+    for i in 0usize..end { vec_push(&mut out,model[i]); }
+    for i in 0usize..tree.len() { vec_push(&mut out,tree[i]); }
+    Some(out)
+}
+
+// Read with decision::next or decision::rest, keeping the active context
+// bytes and the model suffix at trials::boundary(&model,4) unchanged.
+pub fn open(input: &[u64], model: &[u64], limit: Option<usize>,
+            ctx: &mut [u8], state: &mut [u64]) -> Option<usize> uses alloc {
+    if state.len() != decision::STATE { return None; }
+    decision::close(&mut state);
+    let end = trials::boundary(&model,4)?;
+    let width = sequence::encode(&input,&model[1..end],&mut ctx)?;
+    if !decision::new(&model[end-decoder::WORDS..end],&ctx[0..width],&model[end..model.len()],
+                      sequence::limit(limit),&mut state) { return None; }
+    Some(width)
+}
+
+pub fn predict(input: &[u64], model: &[u64], limit: Option<usize>,
+               bulk: bool, reserve: usize) -> Option<Vec<u8>> uses alloc {
+    let end = trials::boundary(&model,4)?;
+    let mut ctx = [0u8;4];
+    let width = sequence::encode(&input,&model[1..end],&mut ctx)?;
+    decision::generate(&model[end-decoder::WORDS..end],&ctx[0..width],&model[end..model.len()],
+                       sequence::limit(limit),bulk,reserve)
+}
+
+// Read the channel count only after the encoder and decoder validate.
+pub fn predict_rows(input: &[u64], model: &[u64], limit: Option<usize>) -> Option<Vec<Vec<u8>>> uses alloc {
+    let bytes = predict(&input,&model,limit,true,0)?;
+    let start = 1+(model[0] as usize);
+    emissions::rows(&bytes,model[start+1] as usize)
+}
+
+// Callers can supply their own stateful test between candidate and decide.
+// Keep the full position even when the row and decoder position repeat.
+pub struct Callback {
+    pub ctx: [u8;4],
+    pub width: usize,
+    pub channels: usize,
+    state: [u64;86],
+    position: usize,
+    pending: bool,
+    done: bool,
+}
+
+pub fn open_until(input: &[u64], model: &[u64], limit: Option<usize>) -> Option<Callback> uses alloc {
+    let end = trials::boundary(&model,4)?;
+    let mut ctx = [0u8;4];
+    let width = sequence::encode(&input,&model[1..end],&mut ctx)?;
+    let start = end-decoder::WORDS;
+    let mut state = [0u64;86];
+    if !rows::new(&model[start..end],&ctx[0..width],sequence::limit(limit),&mut state) { return None; }
+    let channels = model[start+1] as usize;
+    if !decision::valid(&model[end..model.len()],width,channels) { return None; }
+    Some(Callback { ctx: ctx, width: width, channels: channels, state: state,
+                    position: 0, pending: false, done: false })
+}
+
+// A short buffer or an unanswered test must not advance the decoder.
+pub fn candidate(reader: &mut Callback, row: &mut [u8]) -> Option<usize> {
+    if reader.done || reader.pending || !rows::next(&mut reader.state,&mut row) { return None; }
+    reader.pending = true;
+    Some(reader.position)
+}
+
+// Some(true) emits the row. A stop discards it and closes the reader.
+pub fn decide(reader: &mut Callback, stop: bool) -> Option<bool> {
+    if !reader.pending { return None; }
+    reader.pending = false;
+    reader.done = stop;
+    if !stop { reader.position += 1; }
+    Some(!stop)
+}
+
+pub fn predict_until(input: &[u64], model: &[u64], limit: Option<usize>,
+                     id: usize) -> Option<Vec<u8>> uses alloc {
+    if id == 0 { return None; }
+    let mut reader = open_until(&input,&model,limit)?;
+    let channels = reader.channels;
+    let mut row = [0u8;8];
+    let mut out: Vec<u8> = vec_new();
+    while true {
+        let j = match candidate(&mut reader,&mut row) { Some(i) => i, None => { break; }, };
+        let omit = feedback::evaluate(id,&row[0..channels],&reader.ctx[0..reader.width],j)?;
+        let accept = decide(&mut reader,omit)?;
+        if !accept { break; }
+        if out.len() > usize::MAX/2-channels || !vec_try_reserve(&mut out,channels) { return None; }
+        vec_extend_from_slice(&mut out,&row[0..channels]);
+    }
+    Some(out)
+}
+
+pub fn predict_forest(nodes: &[u64], roots: &[usize], model: &[u64], limits: &[usize],
+                      offsets: &mut [usize]) -> Option<Vec<u8>> uses alloc {
+    let end = trials::boundary(&model,4)?;
+    let start = end-decoder::WORDS;
+    if model[0] != sequence::TREE as u64 || offsets.len() != roots.len()+1
+        || roots.len() > nodes.len() || (limits.len() != 0 && limits.len() != roots.len())
+        || !encoder::tree_valid(&model[1..start]) { return None; }
+    let width = model[1+142] as usize;
+    let mut ctx: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut ctx,roots.len()*width) { return None; }
+    for i in 0usize..(roots.len()*width) { vec_push(&mut ctx,0u8); }
+    if !encoder::contexts(&nodes,&roots,&model[1..start],&mut ctx) { return None; }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..roots.len() {
+        let cap = if limits.len() == 0 { sequence::DEFAULT_LIMIT } else { limits[i] };
+        let part = decision::generate(&model[start..end],&ctx[i*width..(i+1)*width],
+                                      &model[end..model.len()],cap,true,0)?;
+        offsets[i] = out.len();
+        if part.len() > usize::MAX/2-out.len() || !vec_try_reserve(&mut out,part.len()) { return None; }
+        vec_extend_from_slice(&mut out,&part);
+    }
+    offsets[roots.len()] = out.len();
+    Some(out)
+}

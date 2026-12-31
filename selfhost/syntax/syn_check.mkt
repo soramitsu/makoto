@@ -1,0 +1,339 @@
+// Checks of a finished item that need no tokens: its attributes, and whether
+// its file may contain it (kotowari/01, sections 7 and 8, and kotowari/02,
+// section 10.1).
+use diag::Diagnostics;
+use diag::Span;
+use syn_ast::Ast;
+use syn_ast::get;
+use syn_ast::kind;
+use syn_codes::put;
+use syn_codes::report;
+use syn_codes::report3;
+
+// A set of text ids: `seen[id]` holds the number of the last set the text was
+// entered into. Gives whether the text is new to set `serial`.
+pub fn enter(seen: &mut Vec<usize>, id: usize, serial: usize) -> bool uses alloc {
+    while seen.len() <= id {
+        let room = vec_try_reserve(&mut seen, 1);
+        assert room;
+        vec_push(&mut seen, 0);
+    }
+    if seen[id] == serial { return false; }
+    seen[id] = serial;
+    true
+}
+
+// ---- Attributes ------------------------------------------------------------
+
+fn is_total_free_fn(a: &Ast, item: usize, member: bool) -> bool {
+    !member && kind(&a, item) == syn_ast::FN_ITEM && get(&a, item, syn_ast::ITEM_GENERICS) == 0
+        && get(&a, item, syn_ast::FN_PARTIAL) == 0
+}
+
+fn is_fn_with_body(a: &Ast, item: usize) -> bool {
+    kind(&a, item) == syn_ast::FN_ITEM && get(&a, item, syn_ast::FN_BODY) != 0
+}
+
+fn starts(text: &[u8], prefix: &[u8]) -> bool {
+    if text.len() < prefix.len() { return false; }
+    let mut i = 0usize;
+    while i < prefix.len() {
+        if text[i] != prefix[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+// `sha256:` and 64 lowercase hexadecimal digits.
+fn is_digest(text: &[u8]) -> bool {
+    if text.len() != 71 || !starts(&text, b"sha256:") { return false; }
+    let mut i = 7usize;
+    while i < 71 {
+        let c = text[i];
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn case_id(a: &Ast, cases: usize, i: usize) -> usize {
+    get(&a, syn_ast::item(&a, cases, i), syn_ast::STR_BYTES)
+}
+
+fn has_model_prefix(a: &Ast, cases: usize) -> bool {
+    let mut i = 0usize;
+    while i < syn_ast::len(&a, cases) {
+        if starts(&a.texts[case_id(&a, cases, i)], b"model:") { return true; }
+        i += 1;
+    }
+    false
+}
+
+fn is_pin(a: &Ast, cases: usize) -> bool {
+    syn_ast::len(&a, cases) == 1 && is_digest(&a.texts[case_id(&a, cases, 0)])
+}
+
+fn is_data(kind: usize) -> bool {
+    kind == syn_ast::STRUCT_ITEM || kind == syn_ast::ENUM_ITEM
+}
+
+// An unsupported derive takes precedence, but every known name still counts
+// for later derives. Reports at most one error and says whether it did.
+fn derive(a: &Ast, list: &mut Diagnostics, seen: &mut Vec<usize>, serial: usize, attr: usize, data: bool) uses alloc {
+    let args = get(&a, attr, syn_ast::ATTR_ARGS);
+    let place = syn_ast::span(&a, attr);
+    if syn_ast::len(&a, args) == 0 {
+        report(&mut list, syn_codes::BAD_ATTRIBUTE, place, b"expected `#[derive(Copy)]`, `#[derive(Clone)]` or `#[derive(Eq)]`");
+        return;
+    }
+    let mut unknown = 0usize;
+    let mut repeated = 0usize;
+    let mut i = 0usize;
+    while i < syn_ast::len(&a, args) {
+        let x = syn_ast::item(&a, args, i);
+        let known = syn_ast::named(&a, x, b"Copy") || syn_ast::named(&a, x, b"Clone") || syn_ast::named(&a, x, b"Eq");
+        if !known {
+            if unknown == 0 { unknown = x; }
+        } else {
+            let fresh = enter(&mut seen, syn_ast::name(&a, x), serial);
+            if !fresh && repeated == 0 { repeated = x; }
+        }
+        i += 1;
+    }
+    if unknown > 0 {
+        syn_codes::refuse(&mut list, syn_codes::MACROS, syn_ast::span(&a, unknown));
+    } else if repeated > 0 {
+        report3(&mut list, syn_codes::BAD_ATTRIBUTE, place, b"`", &a.texts[syn_ast::name(&a, repeated)], b"` is derived twice");
+    } else if !data {
+        report(&mut list, syn_codes::BAD_ATTRIBUTE, place, b"`#[derive(\xE2\x80\xA6)]` applies only to structs and enums");
+    }
+}
+
+// Whether one attribute other than a derive was refused.
+fn contract(a: &Ast, list: &mut Diagnostics, attr: usize, item: usize, member: bool, both: bool) -> bool uses alloc {
+    let name = get(&a, attr, syn_ast::ATTR_NAME);
+    let place = syn_ast::span(&a, attr);
+    let cases = get(&a, attr, syn_ast::ATTR_CASES);
+    let code = syn_codes::BAD_ATTRIBUTE;
+    if both {
+        report(&mut list, code, place, b"a function cannot declare both contract cases and a contract model");
+        return true;
+    }
+    if syn_ast::named(&a, name, b"contract_cases") {
+        if syn_ast::len(&a, cases) == 0 || !is_total_free_fn(&a, item, member) {
+            report(&mut list, code, place, b"contract cases require a non-generic total free function and quoted equations");
+            return true;
+        }
+        if has_model_prefix(&a, cases) {
+            report(&mut list, code, place, b"the `model:` prefix is reserved for `#[contract_model(...)]`");
+            return true;
+        }
+        return false;
+    }
+    if !is_total_free_fn(&a, item, member) {
+        report(&mut list, code, place, b"a contract model requires a non-generic total free function");
+        return true;
+    }
+    if !is_pin(&a, cases) {
+        report(&mut list, code, place, b"a contract model requires one quoted `sha256:` digest with 64 lowercase hex digits");
+        return true;
+    }
+    false
+}
+
+fn other(a: &Ast, list: &mut Diagnostics, attr: usize, item: usize, member: bool, inline: bool) -> bool uses alloc {
+    let name = get(&a, attr, syn_ast::ATTR_NAME);
+    let place = syn_ast::span(&a, attr);
+    let args = get(&a, attr, syn_ast::ATTR_ARGS);
+    let count = syn_ast::len(&a, args);
+    let k = kind(&a, item);
+    let code = syn_codes::BAD_ATTRIBUTE;
+    if syn_ast::named(&a, name, b"err_only_on_alloc_failure") {
+        if count > 0 {
+            report(&mut list, code, place, b"`#[err_only_on_alloc_failure]` takes no arguments");
+            return true;
+        }
+        if !is_total_free_fn(&a, item, member) || is_fn_with_body(&a, item) {
+            report(&mut list, code, place, b"`#[err_only_on_alloc_failure]` requires a non-generic, total free function declaration in a specification");
+            return true;
+        }
+        return false;
+    }
+    if syn_ast::named(&a, name, b"test") {
+        if count > 0 {
+            report(&mut list, code, place, b"`#[test]` takes no arguments");
+            return true;
+        }
+        if k != syn_ast::FN_ITEM {
+            report(&mut list, code, place, b"`#[test]` applies only to exec functions");
+            return true;
+        }
+        return false;
+    }
+    if syn_ast::named(&a, name, b"inline") {
+        let always = count == 1 && syn_ast::named(&a, syn_ast::item(&a, args, 0), b"always");
+        if !always {
+            report(&mut list, code, place, b"expected `#[inline(always)]`");
+            return true;
+        }
+        if !is_fn_with_body(&a, item) {
+            report(&mut list, code, place, b"`#[inline(always)]` applies only to exec function definitions");
+            return true;
+        }
+        return false;
+    }
+    if syn_ast::named(&a, name, b"clear_registers") {
+        if count > 0 {
+            report(&mut list, code, place, b"`#[clear_registers]` takes no arguments");
+            return true;
+        }
+        if !is_fn_with_body(&a, item) {
+            report(&mut list, code, place, b"`#[clear_registers]` applies only to exec function definitions");
+            return true;
+        }
+        if inline {
+            report(&mut list, code, place, b"`#[clear_registers]` and `#[inline(always)]` exclude each other: an inlined body has no return of its own");
+            return true;
+        }
+        return false;
+    }
+    if syn_ast::named(&a, name, b"linear") {
+        if count > 0 {
+            report(&mut list, code, place, b"`#[linear]` takes no arguments");
+            return true;
+        }
+        if k != syn_ast::STRUCT_ITEM {
+            report(&mut list, code, place, b"`#[linear]` applies only to structs");
+            return true;
+        }
+        return false;
+    }
+    report3(&mut list, code, place, b"unknown attribute `", &a.texts[syn_ast::name(&a, name)], b"`; expected `#[derive(\xE2\x80\xA6)]`, `#[linear]`, `#[err_only_on_alloc_failure]`, `#[contract_cases(\xE2\x80\xA6)]`, `#[contract_model(\xE2\x80\xA6)]`, `#[test]`, `#[inline(always)]` or `#[clear_registers]`");
+    true
+}
+
+// Arguments, item kind and uniqueness of the attributes of an item, or of a
+// member of an impl. Uses the set numbers `serial` and `serial + 1`.
+pub fn attributes(a: &Ast, list: &mut Diagnostics, seen: &mut Vec<usize>, serial: usize, item: usize, member: bool) uses alloc {
+    let k = kind(&a, item);
+    // These allow none, which the parser has reported.
+    if k == syn_ast::EXAMPLE_ITEM || k == syn_ast::USE_ITEM || k == syn_ast::MOD_ITEM { return; }
+    let attrs = get(&a, item, syn_ast::ITEM_ATTRS);
+    let n = syn_ast::len(&a, attrs);
+    let mut inline = false;
+    let mut i = 0usize;
+    while i < n {
+        if syn_ast::named(&a, get(&a, syn_ast::item(&a, attrs, i), syn_ast::ATTR_NAME), b"inline") { inline = true; }
+        i += 1;
+    }
+    let mut cases = false;
+    let mut model = false;
+    i = 0;
+    while i < n {
+        let attr = syn_ast::item(&a, attrs, i);
+        let name = get(&a, attr, syn_ast::ATTR_NAME);
+        let fresh = enter(&mut seen, syn_ast::name(&a, name), serial);
+        let is_cases = syn_ast::named(&a, name, b"contract_cases");
+        let is_model = syn_ast::named(&a, name, b"contract_model");
+        cases = cases || is_cases;
+        model = model || is_model;
+        if syn_ast::named(&a, name, b"derive") {
+            derive(&a, &mut list, &mut seen, serial + 1, attr, is_data(k));
+        } else {
+            let refused = if is_cases || is_model {
+                contract(&a, &mut list, attr, item, member, cases && model)
+            } else {
+                other(&a, &mut list, attr, item, member, inline)
+            };
+            if !refused && !fresh {
+                report3(&mut list, syn_codes::BAD_ATTRIBUTE, syn_ast::span(&a, attr), b"duplicate attribute `", &a.texts[syn_ast::name(&a, name)], b"`");
+            }
+        }
+        i += 1;
+    }
+}
+
+// ---- File roles ------------------------------------------------------------
+
+// The keyword that introduces an item.
+pub fn keyword(out: &mut Vec<u8>, k: usize) uses alloc {
+    if k == syn_ast::FN_ITEM { put(&mut out, b"fn"); }
+    if k == syn_ast::SPEC_FN_ITEM { put(&mut out, b"spec fn"); }
+    if k == syn_ast::LEMMA_ITEM { put(&mut out, b"lemma"); }
+    if k == syn_ast::AXIOM_ITEM { put(&mut out, b"axiom"); }
+    if k == syn_ast::STRUCT_ITEM { put(&mut out, b"struct"); }
+    if k == syn_ast::ENUM_ITEM { put(&mut out, b"enum"); }
+    if k == syn_ast::TYPE_ITEM { put(&mut out, b"type"); }
+    if k == syn_ast::CONST_ITEM { put(&mut out, b"const"); }
+    if k == syn_ast::EXAMPLE_ITEM { put(&mut out, b"example"); }
+    if k == syn_ast::USE_ITEM { put(&mut out, b"use"); }
+    if k == syn_ast::MOD_ITEM { put(&mut out, b"mod"); }
+    if k == syn_ast::TRAIT_ITEM { put(&mut out, b"trait"); }
+    if k == syn_ast::IMPL_ITEM { put(&mut out, b"impl"); }
+}
+
+fn misplaced(list: &mut Diagnostics, place: Span, k: usize, tail: &[u8]) uses alloc {
+    let mut word: Vec<u8> = vec_new();
+    keyword(&mut word, k);
+    report3(&mut list, syn_codes::ITEM_NOT_ALLOWED_IN_ROLE, place, b"`", &word, &tail);
+}
+
+fn free_role(a: &Ast, list: &mut Diagnostics, item: usize, role: usize) uses alloc {
+    let k = kind(&a, item);
+    let name = get(&a, item, syn_ast::ITEM_NAME);
+    let head = if name > 0 { syn_ast::span(&a, name) } else { syn_ast::span(&a, item) };
+    let in_spec = role == syn_ast::ROLE_SPEC;
+    let code = syn_codes::FN_BODY_ROLE;
+    if k == syn_ast::FN_ITEM && role != syn_ast::ROLE_PROOF {
+        let body = get(&a, item, syn_ast::FN_BODY);
+        if body == 0 && !in_spec {
+            report(&mut list, code, head, b"a function without a body is a contract declaration, which belongs in the module's .spec.mkt file");
+        }
+        if body > 0 && in_spec && get(&a, item, syn_ast::FN_CONST) == 0 {
+            report(&mut list, code, head, b"a .spec.mkt file declares contracts only; the function body belongs in the module's .mkt file");
+        }
+        return;
+    }
+    if k == syn_ast::SPEC_FN_ITEM {
+        if get(&a, item, syn_ast::FN_BODY) == 0 && !in_spec {
+            report(&mut list, code, head, b"a spec fn without a body is an uninterpreted declaration, which belongs in a .spec.mkt file");
+        }
+        return;
+    }
+    if role == syn_ast::ROLE_IMPL { return; }
+    if in_spec {
+        if k == syn_ast::LEMMA_ITEM || k == syn_ast::AXIOM_ITEM || k == syn_ast::MOD_ITEM || k == syn_ast::IMPL_ITEM {
+            misplaced(&mut list, head, k, b"` items are not allowed in a .spec.mkt file");
+        }
+        return;
+    }
+    if k == syn_ast::LEMMA_ITEM || k == syn_ast::AXIOM_ITEM || k == syn_ast::USE_ITEM { return; }
+    misplaced(&mut list, head, k, b"` items are not allowed in a .proof.mkt file (only `lemma`, `axiom`, `spec fn` and `use`)");
+}
+
+// The items each file role may contain. Executable methods follow the split
+// of free functions. An inherent view has a logical body in both files.
+pub fn placement(a: &Ast, list: &mut Diagnostics, item: usize, role: usize) uses alloc {
+    if kind(&a, item) != syn_ast::IMPL_ITEM || get(&a, item, syn_ast::IMPL_TRAIT) != 0 || role == syn_ast::ROLE_PROOF {
+        free_role(&a, &mut list, item, role);
+        return;
+    }
+    let members = get(&a, item, syn_ast::IMPL_ITEMS);
+    if role == syn_ast::ROLE_SPEC && members == 0 {
+        free_role(&a, &mut list, item, role);
+        return;
+    }
+    let mut i = 0usize;
+    while i < syn_ast::len(&a, members) {
+        let m = syn_ast::item(&a, members, i);
+        let name = get(&a, m, syn_ast::ITEM_NAME);
+        let view = kind(&a, m) != syn_ast::SPEC_FN_ITEM
+            || syn_ast::named(&a, name, b"view") && get(&a, m, syn_ast::FN_BODY) != 0;
+        if view {
+            free_role(&a, &mut list, m, role);
+        } else {
+            report(&mut list, syn_codes::ITEM_NOT_ALLOWED_IN_ROLE, syn_ast::span(&a, name), b"an inherent specification function must define `spec fn view(&self) -> V` with a body");
+        }
+        i += 1;
+    }
+}

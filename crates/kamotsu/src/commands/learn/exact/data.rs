@@ -1,6 +1,6 @@
 //! Read exact integers from JSON. Keep each number's original digits instead
 //! of the parser's `f64` or 64-bit value.
-use super::layout::{range, type_name, wide};
+use super::layout::{range, type_name};
 use makoto_core::{IntTy, Ty};
 use num_bigint::BigInt;
 use serde::de::IgnoredAny;
@@ -359,27 +359,6 @@ impl Table {
             .map(|(i, row)| example(row).map_err(|e| fail(format!("row {i}: {e}"))))
             .collect::<Result<_, _>>()?;
         Ok(table)
-    }
-
-    /// Whether the original 32-bit fitter cannot represent this table. Quoted
-    /// integers ask for exact handling even when they are small.
-    pub fn needs_exact(&self) -> bool {
-        let declared = self.input_types.iter().flatten().chain(&self.output_type);
-        if declared
-            .into_iter()
-            .any(|t| big_name(t).is_some_and(|t| wide(&t)))
-        {
-            return true;
-        }
-        self.rows
-            .iter()
-            .flat_map(|(x, y)| x.iter().chain(y))
-            .any(|raw| match cell(raw) {
-                Ok(Cell::Int { value, quoted }) => {
-                    quoted || i32::try_from(&value).is_err() && u32::try_from(&value).is_err()
-                }
-                _ => false,
-            })
     }
 
     pub fn decode(&self) -> Result<Examples, String> {

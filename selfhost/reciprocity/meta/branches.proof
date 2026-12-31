@@ -1,0 +1,103 @@
+; Relate actual open/close tree paths to explicit substitution. Each
+; call can have a different set of row keys and a different valuation of
+; the same local names. Only agreement within that one call is required.
+(def MfGraphOpen MfOpen
+  (fn body KT arg KT result KT (Pi q Prop
+    (-> (Pi p BsNames f BsOps a BqAtoms g BqEnv t BiT l BiI b BiI y BiT j BiI u BiT
+        (-> (BsTags p f) (BiRow t l b) (BiLe l (BiS BiZ)) (BiRow y BiZ j)
+          (BiRunOpen y BiZ t u) (BqQuote p a g t body) (BqQuote p a g y arg)
+          (BqQuote p a g u result) q)) q))))
+(def MfSub (-> KH MfOpen Prop)
+  (fn h KH o MfOpen (Pi body KT arg KT result KT
+    (-> (o body arg result)
+        (Pi r V (VEq (KDen h result r) (KDen h (KSub body arg) r)))))))
+(thm MfOpenOk
+  (-> VTheory BiInj BiSep BiKeys (Pi h KH (MfSub h MfGraphOpen)))
+  (fn th VTheory inj BiInj sep BiSep keys BiKeys h KH body KT arg KT result KT
+    step (MfGraphOpen body arg result) r V
+    (step (VEq (KDen h result r) (KDen h (KSub body arg) r))
+      (fn p BsNames f BsOps a BqAtoms g BqEnv t BiT l BiI b BiI y BiT j BiI u BiT
+          tags (BsTags p f) row (BiRow t l b) bound (BiLe l (BiS BiZ)) value (BiRow y BiZ j)
+          op (BiRunOpen y BiZ t u) qt (BqQuote p a g t body)
+          qy (BqQuote p a g y arg) qu (BqQuote p a g u result)
+        (BqOpening th inj sep keys h p f a g t l b y j u body arg result
+          tags row bound value op qt qy qu r)))))
+(def MfIn (-> KH V KSig)
+  (fn h KH r V x KT a KT (mem (KDen h x r) (KDen h a r))))
+(def MfEq (-> KH V KSig)
+  (fn h KH r V x KT y KT (VEq (KDen h x r) (KDen h y r))))
+(def MfBelow (-> KSig KSig Prop)
+  (fn f KSig g KSig (Pi x KT a KT (-> (f x a) (g x a)))))
+(thm MfCall
+  (-> VTheory (Pi h KH o MfOpen (-> (MfSub h o)
+    (Pi r V x KT y KT ty KT a KT b KT z KT
+      (-> (MfIn h r x ty) (MfEq h r ty (KPi a b)) (MfIn h r y a)
+          (o b y z) (MfIn h r (KApp x y) z))))))
+  (fn th VTheory h KH o MfOpen sub (MfSub h o)
+      r V x KT y KT ty KT a KT b KT z KT
+      fun (MfIn h r x ty) pi (MfEq h r ty (KPi a b)) arg (MfIn h r y a) opened (o b y z)
+    (let d (KDen h) (let B (KBody d b r)
+      (VCast (B (d y r)) (d z r) (d (KApp x y) r)
+        (VSym (d z r) (B (d y r)) (sub b y z opened r))
+        (VElim th (d a r) B (d x r) (d y r)
+          (VCast (d ty r) (VProd (d a r) B) (d x r) pi fun) arg))))))
+; Induction steps over subcalls. Arguments are the exact untrusted
+; programs translated by reflect.mkt and their actual return values.
+(thm MfSmallApply
+  (-> VTheory (Pi h KH o MfOpen (-> (MfSub h o)
+    (Pi r V i KSig w KSig e KSig (-> (MfBelow i (MfIn h r)) (MfBelow w (MfEq h r))
+      (MfBelow e (MfEq h r)) (Pi x KT y KT z KT
+        (-> (MfSmallApp i w e o x y z) (MfIn h r (KApp x y) z))))))))
+  (fn th VTheory h KH o MfOpen sub (MfSub h o) r V i KSig w KSig e KSig
+      ih (MfBelow i (MfIn h r)) wh (MfBelow w (MfEq h r)) eh (MfBelow e (MfEq h r))
+      x KT y KT z KT run (MfSmallApp i w e o x y z)
+    (let G (MfIn h r (KApp x y) z)
+    (let k (fn a KT b KT
+      (MfSeq (i y) (fn arg KT (MfNeed (e a arg) (o b y)))))
+      (run G (fn ft KT f (i x ft) rest (MfProduct (w ft) k z)
+        (rest G (fn a KT b KT pi (w ft (KPi a b)) args (k a b z)
+          (args G (fn arg KT m (i y arg) checks (MfNeed (e a arg) (o b y) z)
+            (checks G (fn eq (e a arg) op (o b y z)
+              (MfCall th h o sub r x y ft a b z (ih x ft f) (wh ft (KPi a b) pi)
+                (VCast (KDen h arg r) (KDen h a r) (KDen h y r)
+                  (VSym (KDen h a r) (KDen h arg r) (eh a arg eq))
+                  (ih y arg m)) op)))))))))))))
+(thm MfArchiveApply
+  (-> VTheory (Pi h KH o MfOpen (-> (MfSub h o)
+    (Pi r V i KSig w KSig c KSig (-> (MfBelow i (MfIn h r)) (MfBelow w (MfEq h r))
+      (MfBelow c (MfIn h r)) (Pi x KT y KT z KT
+        (-> (MfArchiveApp i w c o x y z) (MfIn h r (KApp x y) z))))))))
+  (fn th VTheory h KH o MfOpen sub (MfSub h o) r V i KSig w KSig c KSig
+      ih (MfBelow i (MfIn h r)) wh (MfBelow w (MfEq h r)) ch (MfBelow c (MfIn h r))
+      x KT y KT z KT run (MfArchiveApp i w c o x y z)
+    (let G (MfIn h r (KApp x y) z)
+    (let k (fn a KT b KT (MfNeed (c y a) (o b y)))
+      (run G (fn ft KT f (i x ft) rest (MfProduct (w ft) k z)
+        (rest G (fn a KT b KT pi (w ft (KPi a b)) args (k a b z)
+          (args G (fn ok (c y a) op (o b y z)
+            (MfCall th h o sub r x y ft a b z (ih x ft f) (wh ft (KPi a b) pi)
+              (ch y a ok) op)))))))))))
+(thm MfBody
+  (Pi h KH o MfOpen (-> (MfSub h o) (Pi r V i KSig (-> (MfBelow i (MfIn h r))
+    (Pi x KT y KT z KT (-> (MfSeq (o y x) i z) (MfIn h r (KLet x y) z)))))))
+  (fn h KH o MfOpen sub (MfSub h o) r V i KSig ih (MfBelow i (MfIn h r))
+      x KT y KT z KT run (MfSeq (o y x) i z)
+    (run (MfIn h r (KLet x y) z) (fn b KT open (o y x b) result (i b z)
+      (VMove (KDen h b r) (KDen h (KLet x y) r) (KDen h z r)
+        (sub y x b open r) (ih b z result))))))
+(thm MfSmallLocal
+  (Pi h KH o MfOpen (-> (MfSub h o) (Pi r V i KSig (-> (MfBelow i (MfIn h r))
+    (Pi x KT y KT z KT (-> (MfSmallLet i o x y z) (MfIn h r (KLet x y) z)))))))
+  (fn h KH o MfOpen sub (MfSub h o) r V i KSig ih (MfBelow i (MfIn h r))
+      x KT y KT z KT run (MfSmallLet i o x y z)
+    (run (MfIn h r (KLet x y) z)
+      (fn a KT ty (i x a) (MfBody h o sub r i ih x y z)))))
+(thm MfArchiveLocal
+  (Pi h KH o MfOpen (-> (MfSub h o) (Pi r V i KSig (-> (MfBelow i (MfIn h r))
+    (Pi c KSig sort MfResult none Prop x KT y KT z KT ty KT
+      (-> (MfArchiveLet i c sort o none x y z ty) (MfIn h r (KLet y z) ty)))))))
+  (fn h KH o MfOpen sub (MfSub h o) r V i KSig ih (MfBelow i (MfIn h r))
+    c KSig sort MfResult none Prop x KT y KT z KT ty KT
+    run (MfArchiveLet i c sort o none x y z ty)
+    (MfBody h o sub r i ih y z ty
+      (right (MfAnnotation none (i y) (sort x) (c y x)) (MfSeq (o z y) i ty) run))))

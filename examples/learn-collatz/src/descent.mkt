@@ -1,0 +1,133 @@
+// Descent lemmas for the shortcut map T(n) = n/2 or (3n+1)/2.
+// For n = 2^j*m + residue the first j parities do not depend on m, and
+//     T^j(n) = 3^odd*m + image.
+// When 3^odd < 2^j this is below n for every m >= start.
+pub const CAP: usize = 126;
+
+pub const OPEN: usize = 0;
+pub const FOUND: usize = 1;
+pub const WIDE: usize = 2;
+
+#[derive(Copy)]
+pub struct Lemma {
+    pub state: usize,
+    pub j: usize,
+    pub odd: usize,
+    pub residue: u128,
+    pub image: u128,
+    pub start: u128,
+}
+
+pub fn power2(j: usize) -> u128 { 1u128 << (j as u32) }
+
+pub fn fits(x: u128) -> bool { x <= (u128::MAX-1)/3 }
+
+pub fn shortcut(x: u128) -> u128 { if x % 2 == 0 { x/2 } else { (3*x+1)/2 } }
+
+// The first j <= limit with 3^odd < 2^j along the parities of n. OPEN means
+// that no such j exists within the limit, WIDE that u128 was too narrow.
+// Once 3^odd passes 2^limit no later index can contract, so stop as OPEN
+// before 3^odd itself can leave u128.
+pub fn find(n: u128, limit: usize) -> Lemma {
+    assert limit <= CAP;
+    let mut l = Lemma { state: OPEN, j: 0, odd: 0, residue: 0, image: 0, start: 0 };
+    let mut x = n;
+    let mut two = 1u128;
+    let mut three = 1u128;
+    for j in 1usize..(limit+1) {
+        if x % 2 == 1 {
+            if !fits(x) {
+                l.state = WIDE;
+                return l;
+            }
+            three = 3*three;
+            l.odd += 1;
+            if three > power2(limit) { return l; }
+        }
+        x = shortcut(x);
+        two = 2*two;
+        if three < two {
+            l.state = FOUND;
+            l.j = j;
+            l.residue = n % two;
+            l.image = x-three*(n/two);
+            if l.image >= l.residue { l.start = (l.image-l.residue)/(two-three)+1; }
+            return l;
+        }
+    }
+    l
+}
+
+// Recompute a lemma from its residue. Require the first contracting index,
+// the exact image and the least valid start.
+pub fn check(l: &Lemma) -> bool {
+    if l.state != FOUND || l.j == 0 || l.j > CAP { return false; }
+    let two = power2(l.j);
+    if l.residue >= two { return false; }
+    let mut x = l.residue;
+    let mut three = 1u128;
+    let mut odd = 0usize;
+    for i in 0usize..l.j {
+        if i > 0 && three < power2(i) { return false; }
+        if x % 2 == 1 {
+            if !fits(x) || !fits(three) { return false; }
+            three = 3*three;
+            odd += 1;
+        }
+        x = shortcut(x);
+    }
+    if odd != l.odd || x != l.image || three >= two { return false; }
+    let least = if x < l.residue { 0u128 } else { (x-l.residue)/(two-three)+1 };
+    l.start == least
+}
+
+#[test]
+fn three_modulo_sixteen() {
+    // 3, 5, 8, 4, 2, so T^4(16m+3) = 9m+2.
+    let l = find(3,16);
+    assert l.state == FOUND && l.j == 4 && l.odd == 2 && l.residue == 3;
+    assert l.image == 2 && l.start == 0 && check(&l);
+    let same = find(16*1000+3,16);
+    assert same.j == 4 && same.residue == 3 && same.image == 2 && check(&same);
+    assert find(3,3).state == OPEN;
+}
+
+#[test]
+fn all_ones_survive() {
+    for k in 1usize..41 {
+        let l = find(power2(k)-1,k);
+        assert l.state == OPEN && !check(&l);
+    }
+    assert find(27,58).state == OPEN && find(27,59).state == FOUND;
+    assert find(u128::MAX,CAP).state == WIDE;
+}
+
+#[test]
+fn corrupted_certificates_are_rejected() {
+    let good = find(27,CAP);
+    assert check(&good);
+    let mut l = good; l.j += 1; assert !check(&l);
+    l = good; l.j -= 1; assert !check(&l);
+    l = good; l.j = 0; assert !check(&l);
+    l = good; l.j = CAP+1; assert !check(&l);
+    l = good; l.odd -= 1; assert !check(&l);
+    l = good; l.residue += 1; assert !check(&l);
+    l = good; l.residue += power2(good.j); assert !check(&l);
+    l = good; l.image += 1; assert !check(&l);
+    l = good; l.start += 1; assert !check(&l);
+    // T^2(4m+1) = 3m+1 needs m >= 1. Claiming m = 0 covers the fixed cycle.
+    let mut one = find(1,8);
+    assert one.j == 2 && one.start == 1 && check(&one);
+    one.start = 0;
+    assert !check(&one);
+}
+
+#[test]
+fn a_long_climb_is_open_not_wide() {
+    // 35655 does not contract within the cap. A walk that first descends at
+    // an index past 126 has taken at least 127 shortcut and 80 odd steps.
+    assert find(35655,CAP).state == OPEN;
+    assert find(10087,CAP).j == 105;
+    let w = walk::first_descent(35655,1000);
+    assert w.end == walk::REACHED && w.steps >= 207;
+}

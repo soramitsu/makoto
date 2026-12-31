@@ -1,0 +1,1381 @@
+// ARM64 code for checked Flow.
+//
+// Within a block, values stay in machine registers. A value goes to its
+// home, eight bytes in the frame, only if it is needed after a point where
+// the machine registers are lost: the end of the block, a call, or the
+// eviction of the value for another one. Values are extended to 64 bits by
+// their type everywhere but in memory.
+//
+//   x0 to x7    parameters until the first call, then only arguments
+//   x8 to x15   values
+//   x16, x17    scratch within one operation, and x17 for far offsets
+//   v0, v1      scratch of copy
+//
+// Constants and addresses of slots, globals and data items are only noted.
+// They take a machine register when an operation needs one. A register that
+// is written once, by such an instruction, never has a home, because every
+// use can compute the value again.
+//
+// A register that carries a value from one block to another has a home of
+// its own. The others share homes: the end of a value frees its home.
+//
+// The frame, from SP up: arguments that calls pass on the stack, slots,
+// homes, and the frame record at x29. A parameter from the ninth on has
+// its home where the caller put it, above the record.
+//
+// An operation reads its operands before it writes its destination, which
+// can have the machine register of an operand that is not used again.
+use flow::Program;
+use flow::Body;
+use flow::NONE;
+use flow::U64;
+use flow::push;
+use flow::width;
+use flow::signed;
+use encode::SP;
+use encode::ZERO;
+use encode::registers;
+use encode::immediate;
+
+// Machine registers that hold values: FIRST to LAST - 1 for any value and
+// those below for parameters.
+const FIRST: usize = 8;
+const LAST: usize = 16;
+/// Not in a machine register.
+const ABSENT: usize = 255;
+
+// The size of a page of the stack on this target.
+const PAGE: usize = 16384;
+
+// Marks of an operation, added to its code: the value of a or b is not
+// used again, nor is that of the destination.
+const LAST_A: usize = 256;
+const LAST_B: usize = 512;
+const UNUSED: usize = 1024;
+// The same mark on an argument of a call.
+const LAST_ARGUMENT: usize = 0x100000000;
+
+// What is noted about the value of a register instead of the value: a
+// constant, the distance from SP, or a byte of a global or data item with
+// the number of the item times 2^32.
+const CONSTANT: u8 = 1;
+const FRAME: u8 = 2;
+const IN_GLOBAL: u8 = 3;
+const IN_DATA: u8 = 4;
+/// The epoch of a note that holds in the whole function.
+const ALWAYS: usize = usize::MAX;
+/// Instructions that computing such a value again may take. A load takes 1.
+const SHORT: usize = 3;
+
+// An operand that is a small constant instead of a machine register.
+const SMALL: usize = 32;
+
+// Relocations: the kind and what the symbol names, for the object writer.
+pub const BRANCH26: usize = 0;
+pub const PAGE21: usize = 1;
+pub const PAGEOFF12: usize = 2;
+pub const TO_FUNCTION: usize = 0;
+pub const TO_DATA: usize = 1;
+pub const TO_GLOBAL: usize = 2;
+/// 0 is the fault exit and 1 + f the runtime function f.
+pub const TO_RUNTIME: usize = 3;
+
+/// The machine code of the program.
+pub struct Code {
+    pub text: Vec<u8>,
+    /// The offset of every function, and then of the entry point.
+    pub starts: Vec<usize>,
+    /// Two words each: the offset in the code, and the number of the item
+    /// times 16, plus its class times 4, plus the kind.
+    pub relocations: Vec<usize>,
+    /// Bit f is set if the program uses runtime function f.
+    pub runtime: usize,
+}
+
+// The state of one function. Offsets of code count instructions.
+struct Work {
+    words: Vec<usize>,
+    relocations: Vec<usize>,
+    // The offset of every label: blocks, then the common ends of the
+    // faults of each class, then faults.
+    labels: Vec<usize>,
+    // Pairs of a branch without its distance, and its label.
+    links: Vec<usize>,
+    // Conditional branches reach 1 MiB. In a larger function they skip an
+    // unconditional one, which reaches 128 MiB.
+    far: bool,
+    // Class and position of every fault, and the label plus 1 of the fault
+    // of each class at the current position, or 0.
+    faults: Vec<usize>,
+    recent: Vec<usize>,
+    position: usize,
+    runtime: usize,
+    // The offsets of the first slot and home from SP.
+    slots: usize,
+    first_home: usize,
+    // The home of every register or NONE, the register of every home or
+    // NONE, and the homes without a register.
+    homes: Vec<usize>,
+    owners: Vec<usize>,
+    free: Vec<usize>,
+    parameters: usize,
+    // For every register: whether another block needs its value, its
+    // machine register or ABSENT, whether its home has its value, and a
+    // note, which counts if it is of this epoch.
+    carried: Vec<u8>,
+    place: Vec<u8>,
+    saved: Vec<u8>,
+    noted: Vec<usize>,
+    note: Vec<u8>,
+    value: Vec<usize>,
+    epoch: usize,
+    // Registers in the order of their notes, and the first in this block.
+    notes: Vec<usize>,
+    fresh: usize,
+    // For every machine register: the register it holds or NONE, and when
+    // it was last used.
+    holds: Vec<usize>,
+    age: Vec<usize>,
+    clock: usize,
+    // Machine registers that the current operation uses, as bits.
+    pinned: usize,
+}
+
+fn put(w: &mut Work, word: u32) uses alloc { push(&mut w.words, word as usize); }
+
+// A branch over a fixed number of instructions, forwards or backwards.
+fn hop(w: &mut Work, from: usize, to: usize, condition: u32, x: u32) uses alloc {
+    match encode::conditional(from, to, condition, x) {
+        Some(word) => { put(&mut w, word); },
+        None => { assert false; },
+    }
+}
+
+fn mov(w: &mut Work, d: u32, m: u32) uses alloc { put(&mut w, registers(encode::ORR, d, ZERO, m)); }
+
+// The instructions that set x to a constant. Start from all zeros or all
+// ones, whichever needs fewer.
+fn constant(w: &mut Work, x: u32, value: usize) uses alloc {
+    let mut zeros = 0u32;
+    let mut ones = 0u32;
+    for i in 0u32..4 {
+        let half = (value >> (16 * i)) & 65535;
+        if half == 0 { zeros += 1; }
+        if half == 65535 { ones += 1; }
+    }
+    let negated = ones > zeros;
+    let skipped = if negated { 65535usize } else { 0usize };
+    let mut started = false;
+    for i in 0u32..4 {
+        let half = (value >> (16 * i)) & 65535;
+        if half != skipped {
+            if started { put(&mut w, encode::move_keep(x, i, half as u32)); }
+            else { put(&mut w, encode::move_wide(x, i, (half ^ skipped) as u32, negated)); }
+            started = true;
+        }
+    }
+    if !started { put(&mut w, encode::move_wide(x, 0, 0, negated)); }
+}
+
+// The number of instructions of constant().
+fn constant_length(value: usize) -> usize {
+    let mut zeros = 0usize;
+    let mut ones = 0usize;
+    for i in 0u32..4 {
+        let half = (value >> (16 * i)) & 65535;
+        if half == 0 { zeros += 1; }
+        if half == 65535 { ones += 1; }
+    }
+    let skipped = if ones > zeros { ones } else { zeros };
+    if skipped == 4 { 1 } else { 4 - skipped }
+}
+
+// x = n + value for a value below 2^24, where register 31 as n is SP.
+fn add_constant(w: &mut Work, x: u32, n: u32, value: usize) uses alloc {
+    let high = (value / 4096) as u32;
+    let low = (value % 4096) as u32;
+    if high == 0 { put(&mut w, immediate(encode::ADD_IMMEDIATE, x, n, low)); return; }
+    put(&mut w, immediate(encode::ADD_IMMEDIATE | encode::SCALED, x, n, high));
+    if low != 0 { put(&mut w, immediate(encode::ADD_IMMEDIATE, x, x, low)); }
+}
+
+// x = n + value for any value. x17 is lost if the value is large.
+fn add_offset(w: &mut Work, x: u32, n: u32, value: usize) uses alloc {
+    if value < 0x1000000 { add_constant(&mut w, x, n, value); return; }
+    constant(&mut w, 17, value);
+    put(&mut w, registers(encode::ADD, x, n, 17));
+}
+
+// Load or store a value of type t at n plus an offset. x17 is lost if the
+// offset is too large for the instruction.
+fn access(w: &mut Work, op: u32, t: u8, x: u32, n: u32, offset: usize) uses alloc {
+    let size = flow::bytes(t);
+    let mut form = op;
+    if op == encode::LOAD && signed(t) && size < 8 { form = encode::LOAD_SIGNED; }
+    if encode::direct(offset, size) {
+        put(&mut w, encode::memory(form, x, n, offset as u32, size as u32));
+        return;
+    }
+    constant(&mut w, 17, offset);
+    put(&mut w, encode::memory_at(form, x, n, 17, size as u32));
+}
+
+// Branches and labels.
+
+fn jump(w: &mut Work, label: usize) uses alloc {
+    let at = w.words.len();
+    push(&mut w.links, at);
+    push(&mut w.links, label);
+    put(&mut w, 0);
+}
+
+// Branch to the label if the condition holds.
+fn leap(w: &mut Work, condition: u32, x: u32, label: usize) uses alloc {
+    if w.far {
+        hop(&mut w, 0, 2, condition ^ 1, x);
+        jump(&mut w, label);
+        return;
+    }
+    let at = w.words.len();
+    push(&mut w.links, at);
+    push(&mut w.links, label);
+    // Not an instruction yet: 1024 plus the condition and the register. An
+    // unconditional branch is 0 until then.
+    put(&mut w, 1024 + condition * 32 + x);
+}
+
+// The label of a fault at the current position. Faults of one class at one
+// position share their code.
+fn fault_label(w: &mut Work, class: usize) -> usize uses alloc {
+    if w.recent[class] == 0 {
+        let at = w.position;
+        push(&mut w.faults, class);
+        push(&mut w.faults, at);
+        push(&mut w.labels, 0);
+        w.recent[class] = w.labels.len();
+    }
+    w.recent[class] - 1
+}
+
+fn fault_if(w: &mut Work, condition: u32, x: u32, class: usize) uses alloc {
+    let label = fault_label(&mut w, class);
+    leap(&mut w, condition, x, label);
+}
+
+fn relocate(w: &mut Work, kind: usize, class: usize, item: usize) uses alloc {
+    let at = w.words.len();
+    push(&mut w.relocations, at);
+    push(&mut w.relocations, item * 16 + class * 4 + kind);
+}
+
+fn call(w: &mut Work, class: usize, item: usize) uses alloc {
+    relocate(&mut w, BRANCH26, class, item);
+    put(&mut w, encode::call());
+}
+
+fn call_runtime(w: &mut Work, f: usize) uses alloc {
+    w.runtime = w.runtime | (1usize <<% (f as u32));
+    call(&mut w, TO_RUNTIME, f + 1);
+}
+
+// The code after the last block. Each fault sets its position and goes on
+// to the end for its class.
+fn finish_faults(w: &mut Work, blocks: usize) uses alloc {
+    let mut classes = 0usize;
+    for i in 0usize..w.faults.len() / 2 {
+        let class = w.faults[2 * i];
+        let at = w.faults[2 * i + 1];
+        w.labels[blocks + flow::CLASSES + i] = w.words.len();
+        constant(&mut w, 1, at);
+        jump(&mut w, blocks + class);
+        classes = classes | (1usize <<% (class as u32));
+    }
+    for class in 1usize..flow::CLASSES {
+        if (classes >> (class as u32)) & 1 == 1 {
+            w.labels[blocks + class] = w.words.len();
+            constant(&mut w, 0, class);
+            call(&mut w, TO_RUNTIME, 0);
+        }
+    }
+}
+
+// The branch at an offset, once its target is known.
+fn linked(word: u32, at: usize, to: usize) -> Option<u32> {
+    if word == 0 { return encode::branch(at, to); }
+    encode::conditional(at, to, (word - 1024) / 32, word % 32)
+}
+
+// Fill in the distances. Return false if one is too large.
+fn resolve(w: &mut Work) -> bool {
+    for i in 0usize..w.links.len() / 2 {
+        let at = w.links[2 * i];
+        let label = w.links[2 * i + 1];
+        let word = w.words[at];
+        match linked(word as u32, at, w.labels[label]) {
+            Some(done) => { w.words[at] = done as usize; },
+            None => { return false; },
+        }
+    }
+    true
+}
+
+// Set x to byte k of a global or data item.
+fn symbol_address(w: &mut Work, x: u32, class: usize, item: usize, k: usize) uses alloc {
+    relocate(&mut w, PAGE21, class, item);
+    put(&mut w, encode::page(x));
+    relocate(&mut w, PAGEOFF12, class, item);
+    put(&mut w, immediate(encode::ADD_IMMEDIATE, x, x, 0));
+    if k > 0 { add_offset(&mut w, x, x, k); }
+}
+
+// Where the values are.
+
+// The number of the home of r, which gets one if it has none. A register
+// that carries values between blocks gets a new one, never one that was
+// free: its value can be alive in a block that came before this one in the
+// text and used that home for its own values.
+fn home(w: &mut Work, r: usize) -> usize uses alloc {
+    if w.homes[r] == NONE {
+        let mut h = w.owners.len();
+        if w.free.len() > 0 && w.carried[r] == 0 {
+            let end = w.free.len() - 1;
+            h = vec_remove(&mut w.free, end);
+        } else { push(&mut w.owners, NONE); }
+        assert w.owners[h] == NONE;
+        w.owners[h] = r;
+        w.homes[r] = h;
+    }
+    let found = w.homes[r];
+    assert w.owners[found] == r;
+    found
+}
+
+// Free the home of a value that ended. A register that carries values
+// between blocks keeps its home, since other blocks use the same one.
+fn free_home(w: &mut Work, r: usize) uses alloc {
+    let h = w.homes[r];
+    if h == NONE || w.carried[r] == 1 { return; }
+    w.homes[r] = NONE;
+    w.owners[h] = NONE;
+    push(&mut w.free, h);
+}
+
+// Load x from the home of r or store it there.
+fn access_home(w: &mut Work, op: u32, x: u32, r: usize) uses alloc {
+    if r >= 8 && r < w.parameters { access(&mut w, op, U64, x, 29, 16 + 8 * (r - 8)); return; }
+    let h = home(&mut w, r);
+    let at = w.first_home + 8 * h;
+    access(&mut w, op, U64, x, SP, at);
+}
+
+fn is_noted(w: &Work, r: usize) -> bool { w.noted[r] == w.epoch || w.noted[r] == ALWAYS }
+
+fn has_constant(w: &Work, r: usize) -> bool { is_noted(&w, r) && w.note[r] == CONSTANT }
+
+fn has_address(w: &Work, r: usize) -> bool { is_noted(&w, r) && w.note[r] == FRAME }
+
+// Set x to a noted value.
+fn realize(w: &mut Work, x: u32, r: usize) uses alloc {
+    let value = w.value[r];
+    let note = w.note[r];
+    if note == CONSTANT { constant(&mut w, x, value); }
+    else if note == FRAME {
+        if value < 0x1000000 { add_constant(&mut w, x, SP, value); return; }
+        constant(&mut w, x, value);
+        put(&mut w, registers(encode::ADD_SP, x, SP, x));
+    }
+    else if note == IN_GLOBAL { symbol_address(&mut w, x, TO_GLOBAL, value >> 32, value % 0x100000000); }
+    else {
+        assert note == IN_DATA;
+        symbol_address(&mut w, x, TO_DATA, value >> 32, value % 0x100000000);
+    }
+}
+
+// The number of instructions of realize(). A sum with an address takes one
+// or two for the address and up to two for the sum.
+fn realized_length(note: u8, value: usize) -> usize {
+    if note == CONSTANT { return constant_length(value); }
+    let k = if note == FRAME { value } else { value % 0x100000000 };
+    let base = if note == FRAME { 0usize } else { 2usize };
+    if k == 0 && note != FRAME { return base; }
+    if k < 0x1000000 { return if k < 4096 || k % 4096 == 0 { base + 1 } else { base + 2 }; }
+    base + constant_length(k) + 1
+}
+
+// Store x, which has the value of r, in the home of r.
+fn save(w: &mut Work, x: u32, r: usize) uses alloc {
+    access_home(&mut w, encode::STORE, x, r);
+    w.saved[r] = 1;
+}
+
+fn restore(w: &mut Work, x: u32, r: usize) uses alloc { access_home(&mut w, encode::LOAD, x, r); }
+
+// Forget which machine register holds r.
+fn detach(w: &mut Work, r: usize) {
+    let m = w.place[r] as usize;
+    if m == ABSENT { return; }
+    w.place[r] = ABSENT as u8;
+    w.holds[m] = NONE;
+    w.pinned = w.pinned & !(1usize <<% (m as u32));
+}
+
+fn attach(w: &mut Work, m: usize, r: usize) {
+    w.place[r] = m as u8;
+    w.holds[m] = r;
+}
+
+fn pin(w: &mut Work, m: usize) {
+    w.pinned = w.pinned | (1usize <<% (m as u32));
+    w.clock += 1;
+    w.age[m] = w.clock;
+}
+
+// Take a machine register for a value: a free one, or the one that was not
+// used for the longest time.
+fn take(w: &mut Work) -> usize uses alloc {
+    let mut best = ABSENT;
+    let mut oldest = usize::MAX;
+    for m in FIRST..LAST {
+        if w.holds[m] == NONE { best = m; break; }
+        if w.age[m] < oldest && (w.pinned >> (m as u32)) & 1 == 0 {
+            oldest = w.age[m];
+            best = m;
+        }
+    }
+    assert best != ABSENT;
+    let r = w.holds[best];
+    if r != NONE {
+        if w.saved[r] == 0 && !is_noted(&w, r) { save(&mut w, best as u32, r); }
+        detach(&mut w, r);
+    }
+    pin(&mut w, best);
+    best
+}
+
+// The machine register with the value of r.
+fn fetch(w: &mut Work, r: usize) -> u32 uses alloc {
+    let held = w.place[r] as usize;
+    if held != ABSENT { pin(&mut w, held); return held as u32; }
+    let m = take(&mut w);
+    if is_noted(&w, r) { realize(&mut w, m as u32, r); } else { restore(&mut w, m as u32, r); }
+    attach(&mut w, m, r);
+    m as u32
+}
+
+// A machine register for the new value of r. The old value is gone.
+fn define(w: &mut Work, r: usize) -> u32 uses alloc {
+    assert w.noted[r] != ALWAYS;
+    detach(&mut w, r);
+    w.noted[r] = 0;
+    w.saved[r] = 0;
+    let m = take(&mut w);
+    attach(&mut w, m, r);
+    m as u32
+}
+
+// Note the new value of r without computing it.
+fn define_note(w: &mut Work, r: usize, note: u8, value: usize) uses alloc {
+    if w.noted[r] == ALWAYS { return; }
+    detach(&mut w, r);
+    w.saved[r] = 0;
+    w.noted[r] = w.epoch;
+    w.note[r] = note;
+    w.value[r] = value;
+    push(&mut w.notes, r);
+}
+
+// Nothing uses the value of r again.
+fn drop_value(w: &mut Work, r: usize) uses alloc {
+    detach(&mut w, r);
+    free_home(&mut w, r);
+    if w.noted[r] != ALWAYS { w.noted[r] = 0; }
+}
+
+// Give up the operands that the operation used last.
+fn drop_operands(w: &mut Work, code: usize, first: usize, second: usize) uses alloc {
+    if code & LAST_A != 0 { drop_value(&mut w, first); }
+    if code & LAST_B != 0 { drop_value(&mut w, second); }
+}
+
+// Send every value that lives on to its home before a call.
+fn save_all(w: &mut Work) uses alloc {
+    for m in 0usize..LAST {
+        let r = w.holds[m];
+        if r != NONE && w.saved[r] == 0 && !is_noted(&w, r) { save(&mut w, m as u32, r); }
+    }
+}
+
+fn forget_all(w: &mut Work) {
+    for m in 0usize..LAST {
+        let r = w.holds[m];
+        if r != NONE { detach(&mut w, r); }
+    }
+}
+
+// Send every value that another block needs to its home. This leaves the
+// flags and the machine registers from x0 to x15 alone.
+fn leave_block(w: &mut Work) uses alloc {
+    for m in 0usize..LAST {
+        let r = w.holds[m];
+        if r != NONE {
+            if w.carried[r] == 0 { detach(&mut w, r); }
+            else if w.saved[r] == 0 { save(&mut w, m as u32, r); }
+        }
+    }
+    let end = w.notes.len();
+    for i in w.fresh..end {
+        let r = w.notes[i];
+        if w.carried[r] == 1 && w.saved[r] == 0 && is_noted(&w, r) {
+            if has_constant(&w, r) && w.value[r] == 0 { save(&mut w, ZERO, r); }
+            else { realize(&mut w, 16, r); save(&mut w, 16, r); }
+        }
+    }
+    w.fresh = end;
+}
+
+// Operations.
+
+// A small constant, or a machine register with the value.
+fn operand(w: &mut Work, r: usize) -> usize uses alloc {
+    if has_constant(&w, r) && w.value[r] < 4096 { return SMALL + w.value[r]; }
+    let m = fetch(&mut w, r);
+    m as usize
+}
+
+// d = n op y, with the form for registers and the one for a constant.
+fn combine(w: &mut Work, op: u32, constant_op: u32, d: u32, n: u32, y: usize) uses alloc {
+    if y >= SMALL { put(&mut w, immediate(constant_op, d, n, (y - SMALL) as u32)); }
+    else { put(&mut w, registers(op, d, n, y as u32)); }
+}
+
+fn plus_minus(w: &mut Work, subtract: bool, d: u32, n: u32, y: usize) uses alloc {
+    if subtract { combine(&mut w, encode::SUB, encode::SUB_IMMEDIATE, d, n, y); }
+    else { combine(&mut w, encode::ADD, encode::ADD_IMMEDIATE, d, n, y); }
+}
+
+fn compare_with(w: &mut Work, n: u32, y: usize) uses alloc {
+    combine(&mut w, encode::SUBS, encode::SUBS_IMMEDIATE, ZERO, n, y);
+}
+
+// Fault unless x holds a value of a type narrower than 64 bits.
+fn fits(w: &mut Work, x: u32, t: u8) uses alloc {
+    put(&mut w, encode::compare_extended(x, width(t), signed(t)));
+    fault_if(&mut w, encode::NE, 0, flow::OVERFLOW);
+}
+
+// Reduce d to the type.
+fn wrap(w: &mut Work, d: u32, t: u8) uses alloc {
+    if width(t) < 64 { put(&mut w, encode::extend(d, d, width(t), signed(t))); }
+}
+
+fn add(w: &mut Work, t: u8, subtract: bool, d: u32, n: u32, y: usize) uses alloc {
+    if width(t) < 64 {
+        plus_minus(&mut w, subtract, d, n, y);
+        fits(&mut w, d, t);
+        return;
+    }
+    if subtract { combine(&mut w, encode::SUBS, encode::SUBS_IMMEDIATE, d, n, y); }
+    else { combine(&mut w, encode::ADDS, encode::ADDS_IMMEDIATE, d, n, y); }
+    // Subtraction clears the carry when it borrows.
+    let bad = if signed(t) { encode::VS } else if subtract { encode::LO } else { encode::HS };
+    fault_if(&mut w, bad, 0, flow::OVERFLOW);
+}
+
+fn multiply(w: &mut Work, t: u8, d: u32, n: u32, m: u32) uses alloc {
+    if width(t) < 64 {
+        put(&mut w, registers(encode::MUL, d, n, m));
+        fits(&mut w, d, t);
+    } else if signed(t) {
+        put(&mut w, registers(encode::SMULH, 17, n, m));
+        put(&mut w, registers(encode::MUL, d, n, m));
+        put(&mut w, encode::compare_sign(17, d));
+        fault_if(&mut w, encode::NE, 0, flow::OVERFLOW);
+    } else {
+        put(&mut w, registers(encode::UMULH, 17, n, m));
+        fault_if(&mut w, encode::NZ, 17, flow::OVERFLOW);
+        put(&mut w, registers(encode::MUL, d, n, m));
+    }
+}
+
+// Fault for a zero divisor, and for MIN / -1 at 64 bits.
+fn check_divisor(w: &mut Work, t: u8, n: u32, m: u32) uses alloc {
+    fault_if(&mut w, encode::Z, m, flow::DIV_ZERO);
+    if signed(t) && width(t) == 64 {
+        // The hardware quotient of MIN and -1 is MIN. If the divisor is
+        // -1, the negated dividend must not overflow.
+        put(&mut w, immediate(encode::ADDS_IMMEDIATE, ZERO, m, 1));
+        let past = if w.far { 4usize } else { 3usize };
+        hop(&mut w, 0, past, encode::NE, 0);
+        put(&mut w, registers(encode::SUBS, ZERO, ZERO, n));
+        fault_if(&mut w, encode::VS, 0, flow::OVERFLOW);
+    }
+}
+
+// checked says that the divisor is a constant other than 0 and -1.
+fn divide(w: &mut Work, t: u8, remainder: bool, checked: bool, d: u32, n: u32, m: u32) uses alloc {
+    if !checked { check_divisor(&mut w, t, n, m); }
+    let op = if signed(t) { encode::SDIV } else { encode::UDIV };
+    let quotient = if remainder { 16u32 } else { d };
+    put(&mut w, registers(op, quotient, n, m));
+    // The narrow quotient of MIN and -1 is exact in 64 bits. It also makes
+    // the remainder fault.
+    if signed(t) && width(t) < 64 && !checked { fits(&mut w, quotient, t); }
+    if remainder { put(&mut w, encode::multiply_subtract(d, 16, m, n)); }
+}
+
+// The exponent of a power of two, or 64.
+fn exponent(value: usize) -> u32 {
+    if value == 0 || value & (value - 1) != 0 { return 64; }
+    for i in 0u32..64 {
+        if value == 1usize <<% i { return i; }
+    }
+    64
+}
+
+// Fault unless x16, which is n shifted left, shifts back to n in x17. Then
+// no bits were lost.
+fn unshifted(w: &mut Work, d: u32, n: u32) uses alloc {
+    put(&mut w, registers(encode::SUBS, ZERO, 17, n));
+    fault_if(&mut w, encode::NE, 0, flow::OVERFLOW);
+    mov(&mut w, d, 16);
+}
+
+fn shift(w: &mut Work, t: u8, code: usize, d: u32, n: u32, m: u32) uses alloc {
+    put(&mut w, immediate(encode::SUBS_IMMEDIATE, ZERO, m, width(t)));
+    fault_if(&mut w, encode::HS, 0, flow::SHIFT);
+    let right = if signed(t) { encode::ASR } else { encode::LSR };
+    if code == flow::SHR { put(&mut w, registers(right, d, n, m)); return; }
+    if code == flow::SHLW { put(&mut w, registers(encode::LSL, d, n, m)); wrap(&mut w, d, t); return; }
+    if width(t) < 64 { put(&mut w, registers(encode::LSL, d, n, m)); fits(&mut w, d, t); return; }
+    put(&mut w, registers(encode::LSL, 16, n, m));
+    put(&mut w, registers(right, 17, 16, m));
+    unshifted(&mut w, d, n);
+}
+
+// A shift by a constant below the width.
+fn shift_constant(w: &mut Work, t: u8, code: usize, d: u32, n: u32, count: u32) uses alloc {
+    if code == flow::SHR { put(&mut w, encode::shift_right(d, n, count, signed(t))); return; }
+    if code == flow::SHLW { put(&mut w, encode::shift_left(d, n, count)); wrap(&mut w, d, t); return; }
+    if width(t) < 64 { put(&mut w, encode::shift_left(d, n, count)); fits(&mut w, d, t); return; }
+    put(&mut w, encode::shift_left(16, n, count));
+    put(&mut w, encode::shift_right(17, 16, count, signed(t)));
+    unshifted(&mut w, d, n);
+}
+
+fn condition(code: usize, s: bool) -> u32 {
+    if code == flow::EQ { return encode::EQ; }
+    if code == flow::NE { return encode::NE; }
+    if s {
+        if code == flow::LT { return encode::LT; }
+        if code == flow::LE { return encode::LE; }
+        if code == flow::GT { return encode::GT; }
+        return encode::GE;
+    }
+    if code == flow::LT { return encode::LO; }
+    if code == flow::LE { return encode::LS; }
+    if code == flow::GT { return encode::HI; }
+    encode::HS
+}
+
+// Whether every value of one type is one of the other, so that a register
+// with the value needs no change. bool counts as an unsigned type.
+fn within(from: u8, to: u8) -> bool {
+    if signed(from) { return signed(to) && width(from) <= width(to); }
+    if signed(to) { return width(from) < width(to); }
+    width(from) <= width(to)
+}
+
+fn cast(w: &mut Work, from: u8, to: u8, checked: bool, d: u32, n: u32) uses alloc {
+    if !checked {
+        if width(to) < 64 { put(&mut w, encode::extend(d, n, width(to), signed(to))); }
+        else { mov(&mut w, d, n); }
+        return;
+    }
+    // The sign bit is the only one that u64 and the signed types interpret
+    // differently.
+    if (from == U64 && signed(to)) || (signed(from) && to == U64) {
+        compare_with(&mut w, n, SMALL);
+        fault_if(&mut w, encode::LT, 0, flow::OVERFLOW);
+    }
+    if width(to) < 64 { fits(&mut w, n, to); }
+    mov(&mut w, d, n);
+}
+
+// Give the value of one register to another. If it is the last use, the
+// machine register changes its owner.
+fn move_value(w: &mut Work, code: usize, to: usize, from: usize) uses alloc {
+    if to == from { return; }
+    if is_noted(&w, from) {
+        let note = w.note[from];
+        let value = w.value[from];
+        drop_operands(&mut w, code, from, NONE);
+        define_note(&mut w, to, note, value);
+        return;
+    }
+    let n = fetch(&mut w, from);
+    if code & LAST_A != 0 {
+        drop_value(&mut w, from);
+        detach(&mut w, to);
+        assert w.noted[to] != ALWAYS;
+        w.noted[to] = 0;
+        w.saved[to] = 0;
+        attach(&mut w, n as usize, to);
+        return;
+    }
+    let d = define(&mut w, to);
+    mov(&mut w, d, n);
+}
+
+// Operations with a constant as the second operand that take one or two
+// instructions. Return false for the others.
+fn compute_constant(w: &mut Work, t: u8, code: usize, to: usize, first: usize, second: usize) -> bool uses alloc {
+    if second == NONE || !has_constant(&w, second) { return false; }
+    let op = code % 256;
+    let value = w.value[second];
+    let power = exponent(value);
+    let divides = (op == flow::DIV || op == flow::REM) && !signed(t) && power < 64;
+    let masks = op == flow::AND && value > 0 && value < usize::MAX && exponent(value +% 1) < 64;
+    let shifts = op >= flow::SHL && op <= flow::SHLW && value < width(t) as usize;
+    if !divides && !masks && !shifts { return false; }
+    let n = fetch(&mut w, first);
+    drop_operands(&mut w, code, first, second);
+    let d = define(&mut w, to);
+    if shifts { shift_constant(&mut w, t, op, d, n, value as u32); }
+    else if masks { put(&mut w, encode::extend(d, n, exponent(value + 1), false)); }
+    else if op == flow::DIV { put(&mut w, encode::shift_right(d, n, power, false)); }
+    else if power == 0 { constant(&mut w, d, 0); }
+    else { put(&mut w, encode::extend(d, n, power, false)); }
+    true
+}
+
+fn compute_sum(w: &mut Work, t: u8, code: usize, to: usize, first: usize, second: usize) uses alloc {
+    let op = code % 256;
+    let subtract = op == flow::SUB || op == flow::SUBW;
+    // The constant of a sum can come first.
+    let swap = !subtract && has_constant(&w, first) && !has_constant(&w, second);
+    let x = if swap { second } else { first };
+    let y = if swap { first } else { second };
+    let n = fetch(&mut w, x);
+    let m = operand(&mut w, y);
+    drop_operands(&mut w, code, first, second);
+    let d = define(&mut w, to);
+    if op == flow::ADD || op == flow::SUB { add(&mut w, t, subtract, d, n, m); return; }
+    plus_minus(&mut w, subtract, d, n, m);
+    wrap(&mut w, d, t);
+}
+
+// An operation with a destination and only registers.
+fn compute(w: &mut Work, b: &Body, code: usize, to: usize, first: usize, second: usize) uses alloc {
+    let op = code % 256;
+    let t = b.types[first];
+    let t2 = b.types[to];
+    if op == flow::MOVE || (op >= flow::CAST && within(t, t2)) {
+        move_value(&mut w, code, to, first);
+        return;
+    }
+    if op == flow::ADD || op == flow::ADDW || op == flow::SUB || op == flow::SUBW {
+        compute_sum(&mut w, t, code, to, first, second);
+        return;
+    }
+    let done = compute_constant(&mut w, t, code, to, first, second);
+    if done { return; }
+    let checked = second != NONE && has_constant(&w, second) && w.value[second] != 0 && w.value[second] != usize::MAX;
+    let n = fetch(&mut w, first);
+    let mut m = ZERO;
+    if second != NONE { m = fetch(&mut w, second); }
+    drop_operands(&mut w, code, first, second);
+    let d = define(&mut w, to);
+    if op == flow::MUL { multiply(&mut w, t, d, n, m); }
+    else if op == flow::MULW { put(&mut w, registers(encode::MUL, d, n, m)); wrap(&mut w, d, t); }
+    else if op == flow::DIV { divide(&mut w, t, false, checked, d, n, m); }
+    else if op == flow::REM { divide(&mut w, t, true, checked, d, n, m); }
+    else if op == flow::AND { put(&mut w, registers(encode::AND, d, n, m)); }
+    else if op == flow::OR { put(&mut w, registers(encode::ORR, d, n, m)); }
+    else if op == flow::XOR { put(&mut w, registers(encode::EOR, d, n, m)); }
+    else if op <= flow::SHLW { shift(&mut w, t, op, d, n, m); }
+    else if op == flow::NEG {
+        put(&mut w, registers(encode::SUBS, d, ZERO, n));
+        if width(t) < 64 { fits(&mut w, d, t); }
+        else { fault_if(&mut w, encode::VS, 0, flow::OVERFLOW); }
+    }
+    else if op == flow::NOT {
+        // A bool is one bit wide, so this is also the logical complement.
+        put(&mut w, registers(encode::ORN, d, ZERO, n));
+        wrap(&mut w, d, t);
+    }
+    else { cast(&mut w, t, t2, op == flow::CAST, d, n); }
+}
+
+// Set the flags for a comparison and return its condition.
+fn compare(w: &mut Work, b: &Body, code: usize, first: usize, second: usize) -> u32 uses alloc {
+    let n = fetch(&mut w, first);
+    let y = operand(&mut w, second);
+    compare_with(&mut w, n, y);
+    drop_operands(&mut w, code, first, second);
+    condition(code % 256, signed(b.types[first]))
+}
+
+// An address in the frame is part of the instruction.
+fn load_store(w: &mut Work, b: &Body, code: usize, to: usize, first: usize, second: usize, k: usize) uses alloc {
+    let mut offset = k;
+    let mut base = SP;
+    if has_address(&w, first) { offset = k + w.value[first]; }
+    else { base = fetch(&mut w, first); }
+    if code % 256 == flow::STORE {
+        let mut x = ZERO;
+        if !has_constant(&w, second) || w.value[second] != 0 { x = fetch(&mut w, second); }
+        access(&mut w, encode::STORE, b.types[second], x, base, offset);
+        drop_operands(&mut w, code, first, second);
+        return;
+    }
+    drop_operands(&mut w, code, first, second);
+    let d = define(&mut w, to);
+    access(&mut w, encode::LOAD, b.types[to], d, base, offset);
+}
+
+fn address(w: &mut Work, b: &Body, to: usize, k: usize, item: usize) uses alloc {
+    let kind = item % 0x100000000;
+    let number = item >> 32;
+    if kind == flow::SLOT {
+        let at = w.slots + b.slot_starts[number] + k;
+        define_note(&mut w, to, FRAME, at);
+        return;
+    }
+    let note = if kind == flow::GLOBAL { IN_GLOBAL } else { IN_DATA };
+    define_note(&mut w, to, note, k + (number <<% 32));
+}
+
+fn offset(w: &mut Work, code: usize, to: usize, first: usize, k: usize) uses alloc {
+    // The sum has to leave the number of the item alone.
+    if is_noted(&w, first) && w.note[first] != CONSTANT && w.value[first] % 0x100000000 + k < 0x100000000 {
+        let note = w.note[first];
+        let at = w.value[first] + k;
+        drop_operands(&mut w, code, first, NONE);
+        define_note(&mut w, to, note, at);
+        return;
+    }
+    if k == 0 { move_value(&mut w, code, to, first); return; }
+    let n = fetch(&mut w, first);
+    drop_operands(&mut w, code, first, NONE);
+    let d = define(&mut w, to);
+    add_offset(&mut w, d, n, k);
+}
+
+fn index(w: &mut Work, code: usize, to: usize, first: usize, second: usize, k: usize) uses alloc {
+    let n = fetch(&mut w, first);
+    let m = fetch(&mut w, second);
+    drop_operands(&mut w, code, first, second);
+    let d = define(&mut w, to);
+    let power = exponent(k);
+    if power < 64 { put(&mut w, encode::shifted(encode::ADD, d, n, m, power)); return; }
+    constant(&mut w, 17, k);
+    put(&mut w, encode::multiply_add(d, m, 17, n));
+}
+
+// The largest size that zero and copy treat without a loop.
+const STRAIGHT: usize = 256;
+
+// Clear or copy up to 15 bytes at an offset that is a multiple of 16. b is
+// ZERO to clear them.
+fn move_rest(w: &mut Work, a: u32, b: u32, from: usize, count: usize) uses alloc {
+    let mut at = from as u32;
+    let mut size = 8u32;
+    for _i in 0usize..4 {
+        if (count as u32) & size != 0 {
+            if b == ZERO { put(&mut w, encode::memory(encode::STORE, ZERO, a, at, size)); }
+            else {
+                put(&mut w, encode::memory(encode::LOAD, 16, b, at, size));
+                put(&mut w, encode::memory(encode::STORE, 16, a, at, size));
+            }
+            at += size;
+        }
+        size = size / 2;
+    }
+}
+
+// Clear 32 bytes at a.
+fn clear_step(w: &mut Work, a: u32) uses alloc {
+    put(&mut w, encode::pair(encode::STORE_X, ZERO, ZERO, a, 0));
+    put(&mut w, encode::pair(encode::STORE_X, ZERO, ZERO, a, 16));
+}
+
+fn clear(w: &mut Work, a: u32, count: usize) uses alloc {
+    if count > STRAIGHT {
+        // From the end in steps of 32 bytes while x16, the offset of the
+        // step, is not negative. The bytes that remain at the start are a
+        // last whole step, which overlaps the one before.
+        constant(&mut w, 16, count - 32);
+        put(&mut w, registers(encode::ADD, 17, a, 16));
+        clear_step(&mut w, 17);
+        put(&mut w, immediate(encode::SUBS_IMMEDIATE, 16, 16, 32));
+        hop(&mut w, 4, 0, encode::GE, 0);
+        if count % 32 != 0 { clear_step(&mut w, a); }
+        return;
+    }
+    for i in 0usize..count / 16 {
+        put(&mut w, encode::pair(encode::STORE_X, ZERO, ZERO, a, (16 * i) as u32));
+    }
+    move_rest(&mut w, a, ZERO, count / 16 * 16, count % 16);
+}
+
+fn copy_step(w: &mut Work, a: u32, b: u32, at: usize) uses alloc {
+    put(&mut w, encode::pair(encode::LOAD_Q, 0, 1, b, at as u32));
+    put(&mut w, encode::pair(encode::STORE_Q, 0, 1, a, at as u32));
+}
+
+fn copy(w: &mut Work, a: u32, b: u32, count: usize) uses alloc {
+    if count > STRAIGHT {
+        constant(&mut w, 16, count - 32);
+        put(&mut w, registers(encode::ADD, 17, b, 16));
+        put(&mut w, encode::pair(encode::LOAD_Q, 0, 1, 17, 0));
+        put(&mut w, registers(encode::ADD, 17, a, 16));
+        put(&mut w, encode::pair(encode::STORE_Q, 0, 1, 17, 0));
+        put(&mut w, immediate(encode::SUBS_IMMEDIATE, 16, 16, 32));
+        hop(&mut w, 5, 0, encode::GE, 0);
+        if count % 32 != 0 { copy_step(&mut w, a, b, 0); }
+        return;
+    }
+    for i in 0usize..count / 32 { copy_step(&mut w, a, b, 32 * i); }
+    let mut from = count / 32 * 32;
+    if count % 32 >= 16 {
+        put(&mut w, encode::pair(encode::LOAD_X, 16, 17, b, from as u32));
+        put(&mut w, encode::pair(encode::STORE_X, 16, 17, a, from as u32));
+        from += 16;
+    }
+    move_rest(&mut w, a, b, from, count % 16);
+}
+
+// Set x, one of x0 to x7, to an argument. Those below x have theirs.
+fn pass(w: &mut Work, x: u32, r: usize) uses alloc {
+    let held = w.place[r] as usize;
+    if held == x as usize { return; }
+    if held != ABSENT && held >= FIRST { mov(&mut w, x, held as u32); }
+    // An earlier argument may have replaced a parameter in x0 to x7. The
+    // caller has saved it.
+    else if is_noted(&w, r) { realize(&mut w, x, r); }
+    else { restore(&mut w, x, r); }
+}
+
+fn pass_on_stack(w: &mut Work, i: usize, r: usize) uses alloc {
+    let held = w.place[r] as usize;
+    let mut x = 16u32;
+    if held != ABSENT { x = held as u32; }
+    else if is_noted(&w, r) { realize(&mut w, 16, r); }
+    else { restore(&mut w, 16, r); }
+    access(&mut w, encode::STORE, U64, x, SP, 8 * (i - 8));
+}
+
+// Bring the arguments of a call into place and save what lives on.
+fn prepare(w: &mut Work, b: &Body, extra: usize) uses alloc {
+    let first = extra % 0x100000000;
+    let count = extra >> 32;
+    for i in 0usize..count {
+        let r = b.arguments[first + i] % LAST_ARGUMENT;
+        let held = w.place[r] as usize;
+        // pass() takes this one from its home.
+        if i < 8 && held < FIRST && held != i && w.saved[r] == 0 { save(&mut w, held as u32, r); }
+    }
+    for i in 0usize..count {
+        let r = b.arguments[first + i];
+        // A value that ends here needs no home if a machine register has it.
+        if r >= LAST_ARGUMENT && w.place[r - LAST_ARGUMENT] as usize != ABSENT { w.saved[r - LAST_ARGUMENT] = 1; }
+    }
+    save_all(&mut w);
+    for i in 8usize..count { pass_on_stack(&mut w, i, b.arguments[first + i] % LAST_ARGUMENT); }
+    for i in 0usize..count {
+        if i < 8 { pass(&mut w, i as u32, b.arguments[first + i] % LAST_ARGUMENT); }
+    }
+    forget_all(&mut w);
+    for i in 0usize..count {
+        let r = b.arguments[first + i];
+        if r >= LAST_ARGUMENT { drop_value(&mut w, r - LAST_ARGUMENT); }
+    }
+}
+
+fn take_result(w: &mut Work, code: usize, to: usize) uses alloc {
+    if to == NONE || code & UNUSED != 0 { return; }
+    let d = define(&mut w, to);
+    mov(&mut w, d, 0);
+}
+
+fn print_item(w: &mut Work, p: &Program, k: usize) uses alloc {
+    save_all(&mut w);
+    forget_all(&mut w);
+    symbol_address(&mut w, 0, TO_DATA, k, 0);
+    constant(&mut w, 1, p.data_ends[k] - flow::data_start(&p, k));
+    call_runtime(&mut w, flow::PRINT_BYTES);
+}
+
+// Make room for the frame below the frame record. Touch every page of a
+// frame of a page or more from the top, so that a stack overflow cannot
+// step over the guard page. After a smaller frame, the record of the next
+// call is at most one page below this one.
+fn enter(w: &mut Work, frame: usize) uses alloc {
+    put(&mut w, encode::push_record());
+    put(&mut w, immediate(encode::ADD_IMMEDIATE, 29, SP, 0));
+    let pages = frame / PAGE;
+    let rest = frame % PAGE;
+    if pages > 0 {
+        constant(&mut w, 17, pages);
+        put(&mut w, immediate(encode::SUB_IMMEDIATE | encode::SCALED, SP, SP, (PAGE / 4096) as u32));
+        put(&mut w, encode::memory(encode::STORE, ZERO, SP, 0, 8));
+        put(&mut w, immediate(encode::SUBS_IMMEDIATE, 17, 17, 1));
+        hop(&mut w, 3, 0, encode::NE, 0);
+    }
+    if rest >= 4096 { put(&mut w, immediate(encode::SUB_IMMEDIATE | encode::SCALED, SP, SP, (rest / 4096) as u32)); }
+    if rest % 4096 > 0 { put(&mut w, immediate(encode::SUB_IMMEDIATE, SP, SP, (rest % 4096) as u32)); }
+    if pages > 0 && rest > 0 { put(&mut w, encode::memory(encode::STORE, ZERO, SP, 0, 8)); }
+}
+
+fn leave(w: &mut Work) uses alloc {
+    put(&mut w, immediate(encode::ADD_IMMEDIATE, SP, 29, 0));
+    put(&mut w, encode::pop_record());
+    put(&mut w, encode::ret());
+}
+
+// Blocks.
+
+// Whether the current value of r is needed after a point in the block. seen
+// has twice the number of the block plus 1 if a later operation of the
+// block uses r, and plus 2 if one writes it first.
+fn needed(seen: &[usize], carried: &[u8], n: usize, open: bool, r: usize) -> bool {
+    if seen[r] == 2 * n + 1 { return true; }
+    if seen[r] == 2 * n + 2 { return false; }
+    open && carried[r] == 1
+}
+
+// Mark the last use of every value in block n, from the end. Return whether
+// another block follows it.
+fn mark(b: &mut Body, seen: &mut [usize], n: usize, from: usize, to: usize) -> bool {
+    // After ret and trap nothing is needed.
+    let open = b.ops[4 * (to - 1)] % 256 <= flow::BRANCH;
+    for k in 0usize..to - from {
+        let at = 4 * (to - 1 - k);
+        let mut code = b.ops[at] % 0x100000000;
+        let r = b.ops[at] >> 32;
+        if r != NONE {
+            if !needed(&seen, &b.carried, n, open, r) { code = code | UNUSED; }
+            seen[r] = 2 * n + 2;
+        }
+        if code % 256 == flow::CALL || code % 256 == flow::RT {
+            let first = b.ops[at + 3] % 0x100000000;
+            let count = b.ops[at + 3] >> 32;
+            for i in 0usize..count {
+                let z = b.arguments[first + count - 1 - i];
+                if !needed(&seen, &b.carried, n, open, z) { b.arguments[first + count - 1 - i] = z + LAST_ARGUMENT; }
+                seen[z] = 2 * n + 1;
+            }
+        }
+        let x = b.ops[at + 1] % 0x100000000;
+        let y = b.ops[at + 1] >> 32;
+        // A register that is both operands ends with the second.
+        if y != NONE {
+            if !needed(&seen, &b.carried, n, open, y) { code = code | LAST_B; }
+            seen[y] = 2 * n + 1;
+        }
+        if x != NONE {
+            if !needed(&seen, &b.carried, n, open, x) { code = code | LAST_A; }
+            seen[x] = 2 * n + 1;
+        }
+        b.ops[at] = code | (r <<% 32);
+    }
+    open
+}
+
+// Go to block n if the condition holds, and otherwise to block m. next is
+// the block whose code follows.
+fn branch(w: &mut Work, condition: u32, x: u32, n: usize, m: usize, next: usize) uses alloc {
+    if n == next {
+        if m != next { leap(&mut w, condition ^ 1, x, m); }
+        return;
+    }
+    leap(&mut w, condition, x, n);
+    if m != next { jump(&mut w, m); }
+}
+
+fn operation(w: &mut Work, p: &Program, b: &Body, at: usize, next: usize) uses alloc {
+    let code = b.ops[at] % 0x100000000;
+    let to = b.ops[at] >> 32;
+    let first = b.ops[at + 1] % 0x100000000;
+    let second = b.ops[at + 1] >> 32;
+    let value = b.ops[at + 2];
+    let extra = b.ops[at + 3];
+    let op = code % 256;
+    if op == flow::CONST { define_note(&mut w, to, CONSTANT, value); }
+    else if op >= flow::EQ && op <= flow::GE {
+        let holds = compare(&mut w, &b, code, first, second);
+        let d = define(&mut w, to);
+        put(&mut w, encode::set_if(d, holds));
+    }
+    else if op <= flow::CASTW { compute(&mut w, &b, code, to, first, second); }
+    else if op == flow::AT {
+        w.position = value;
+        for i in 0usize..flow::CLASSES { w.recent[i] = 0; }
+    }
+    else if op == flow::ADDR { address(&mut w, &b, to, value, extra); }
+    else if op == flow::OFFSET { offset(&mut w, code, to, first, value); }
+    else if op == flow::INDEX { index(&mut w, code, to, first, second, value); }
+    else if op <= flow::STORE { load_store(&mut w, &b, code, to, first, second, value); }
+    else if op == flow::ZERO {
+        let a = fetch(&mut w, first);
+        clear(&mut w, a, value);
+        drop_operands(&mut w, code, first, second);
+    }
+    else if op == flow::COPY {
+        let a = fetch(&mut w, first);
+        let c = fetch(&mut w, second);
+        copy(&mut w, a, c, value);
+        drop_operands(&mut w, code, first, second);
+    }
+    else if op == flow::BOUNDS {
+        let n = fetch(&mut w, first);
+        let y = operand(&mut w, second);
+        compare_with(&mut w, n, y);
+        fault_if(&mut w, encode::HS, 0, flow::BOUNDS_FAULT);
+        drop_operands(&mut w, code, first, second);
+    }
+    else if op == flow::CHECK {
+        let n = fetch(&mut w, first);
+        fault_if(&mut w, encode::Z, n, value);
+        drop_operands(&mut w, code, first, second);
+    }
+    else if op == flow::CALL {
+        prepare(&mut w, &b, extra);
+        call(&mut w, TO_FUNCTION, value);
+        take_result(&mut w, code, to);
+    }
+    else if op == flow::RT {
+        prepare(&mut w, &b, extra);
+        call_runtime(&mut w, value);
+        take_result(&mut w, code, to);
+    }
+    else if op == flow::STR { print_item(&mut w, &p, value); }
+    else if op == flow::JUMP {
+        leave_block(&mut w);
+        if value != next { jump(&mut w, value); }
+    }
+    else if op == flow::BRANCH {
+        let n = fetch(&mut w, first);
+        leave_block(&mut w);
+        branch(&mut w, encode::NZ, n, value % 0x100000000, value >> 32, next);
+    }
+    else if op == flow::RET {
+        if first != NONE {
+            let held = w.place[first] as usize;
+            if held != ABSENT && held != 0 { mov(&mut w, 0, held as u32); } else { pass(&mut w, 0, first); }
+        }
+        leave(&mut w);
+    }
+    else {
+        let label = fault_label(&mut w, value);
+        jump(&mut w, label);
+    }
+    if code & UNUSED != 0 { drop_value(&mut w, to); }
+}
+
+// The branch or check that follows a comparison and uses its result, or
+// NONE. Only a position may stand between them.
+fn partner(b: &Body, i: usize) -> usize {
+    let op = b.ops[4 * i] % 256;
+    if op < flow::EQ || op > flow::GE { return NONE; }
+    let mut j = i + 1;
+    if b.ops[4 * j] % 256 == flow::AT { j += 1; }
+    let user = b.ops[4 * j] % 256;
+    if user != flow::BRANCH && user != flow::CHECK { return NONE; }
+    if b.ops[4 * j + 1] % 0x100000000 != b.ops[4 * i] >> 32 { return NONE; }
+    j
+}
+
+// A comparison together with the branch or check at j, which uses the flags
+// instead of the result.
+fn compare_and_use(w: &mut Work, p: &Program, b: &Body, i: usize, j: usize, next: usize) uses alloc {
+    let code = b.ops[4 * i] % 0x100000000;
+    let to = b.ops[4 * i] >> 32;
+    let holds = compare(&mut w, &b, code, b.ops[4 * i + 1] % 0x100000000, b.ops[4 * i + 1] >> 32);
+    let user = b.ops[4 * j] % 0x100000000;
+    if user & LAST_A == 0 {
+        let d = define(&mut w, to);
+        put(&mut w, encode::set_if(d, holds));
+    } else { drop_value(&mut w, to); }
+    if j > i + 1 { operation(&mut w, &p, &b, 4 * (i + 1), next); }
+    let value = b.ops[4 * j + 2];
+    if user % 256 == flow::CHECK { fault_if(&mut w, holds ^ 1, 0, value); return; }
+    leave_block(&mut w);
+    branch(&mut w, holds, 0, value % 0x100000000, value >> 32, next);
+}
+
+fn blank(b: &Body, far: bool) -> Work uses alloc {
+    let count = b.types.len();
+    let slots = check::outgoing(&b);
+    let mut w = Work { words: vec_new(), relocations: vec_new(), labels: vec_new(), links: vec_new(), far: far,
+                       faults: vec_new(), recent: vec_new(), position: 0, runtime: 0,
+                       slots: slots, first_home: slots + b.slots_size, homes: vec_new(), owners: vec_new(),
+                       free: vec_new(), parameters: b.parameters, carried: vec_new(), place: vec_new(),
+                       saved: vec_new(), noted: vec_new(), note: vec_new(), value: vec_new(), epoch: 1,
+                       notes: vec_new(), fresh: 0, holds: vec_new(), age: vec_new(), clock: 0, pinned: 0 };
+    flow::fill(&mut w.labels, b.blocks.len() + flow::CLASSES, 0);
+    flow::fill(&mut w.recent, flow::CLASSES, 0);
+    flow::fill(&mut w.homes, count, NONE);
+    flow::push_bytes(&mut w.carried, &b.carried);
+    flow::fill_bytes(&mut w.place, count, ABSENT as u8);
+    flow::fill_bytes(&mut w.saved, count, 1);
+    flow::fill(&mut w.noted, count, 0);
+    flow::fill_bytes(&mut w.note, count, 0);
+    flow::fill(&mut w.value, count, 0);
+    flow::fill(&mut w.holds, LAST, NONE);
+    flow::fill(&mut w.age, LAST, 0);
+    w
+}
+
+// Note the registers that have the same value everywhere: the ones that
+// are written once in the function, by an instruction that only makes a
+// constant or address, unless computing it takes many instructions.
+fn note_always(w: &mut Work, b: &Body) uses alloc {
+    let mut writes: Vec<u8> = vec_new();
+    flow::fill_bytes(&mut writes, b.types.len(), 0);
+    for r in 0usize..b.parameters { writes[r] = 1; }
+    for i in 0usize..b.ops.len() / 4 {
+        let r = b.ops[4 * i] >> 32;
+        if r != NONE && writes[r] < 2 { writes[r] = writes[r] + 1; }
+    }
+    for i in 0usize..b.ops.len() / 4 {
+        let op = b.ops[4 * i] % 256;
+        let r = b.ops[4 * i] >> 32;
+        if (op == flow::CONST || op == flow::ADDR) && writes[r] == 1 {
+            if op == flow::CONST { define_note(&mut w, r, CONSTANT, b.ops[4 * i + 2]); }
+            else { address(&mut w, &b, r, b.ops[4 * i + 2], b.ops[4 * i + 3]); }
+            w.saved[r] = 1;
+            w.noted[r] = if realized_length(w.note[r], w.value[r]) <= SHORT { ALWAYS } else { 0 };
+        }
+    }
+    w.fresh = w.notes.len();
+}
+
+// The number of ways into every block, but at most 2.
+fn entries(b: &Body, count: &mut [u8]) {
+    for n in 0usize..b.blocks.len() {
+        for i in 0usize..2 {
+            let to = b.exits[3 * n + i];
+            if to != NONE && count[to] < 2 { count[to] = count[to] + 1; }
+        }
+    }
+}
+
+fn last(b: &Body, n: usize) -> usize {
+    if n + 1 == b.blocks.len() { return b.ops.len() / 4; }
+    b.blocks[n + 1]
+}
+
+// Generate a marked function without the start that makes room for its
+// frame. entering tells which of the first eight parameters are used, and
+// entered the ways into every block. Return false if a branch is too long.
+fn assemble(w: &mut Work, p: &Program, b: &Body, entering: &[u8], entered: &[u8]) -> bool uses alloc {
+    let blocks = b.blocks.len();
+    note_always(&mut w, &b);
+    for r in 0usize..FIRST {
+        if entering[r] == 1 { attach(&mut w, r, r); w.saved[r] = 0; }
+    }
+    for n in 0usize..blocks {
+        w.labels[n] = w.words.len();
+        // Machine registers and notes keep their values only from the
+        // block before, and only if it is the one way into this one.
+        if n > 0 && !(entered[n] == 1 && (b.exits[3 * n - 3] == n || b.exits[3 * n - 2] == n)) {
+            forget_all(&mut w);
+            w.epoch += 1;
+        }
+        let end = last(&b, n);
+        let mut from = b.blocks[n];
+        for i in b.blocks[n]..end {
+            if i >= from {
+                w.pinned = 0;
+                let j = partner(&b, i);
+                if j == NONE { operation(&mut w, &p, &b, 4 * i, n + 1); }
+                else {
+                    compare_and_use(&mut w, &p, &b, i, j, n + 1);
+                    from = j + 1;
+                }
+            }
+        }
+    }
+    finish_faults(&mut w, blocks);
+    resolve(&mut w)
+}
+
+fn append(c: &mut Code, w: &Work) uses alloc {
+    let base = c.text.len();
+    c.runtime = c.runtime | w.runtime;
+    let ready = vec_try_reserve(&mut c.text, 4 * w.words.len());
+    assert ready;
+    for i in 0usize..w.words.len() {
+        let word = w.words[i];
+        vec_push(&mut c.text, word as% u8);
+        vec_push(&mut c.text, (word >> 8) as% u8);
+        vec_push(&mut c.text, (word >> 16) as% u8);
+        vec_push(&mut c.text, (word >> 24) as% u8);
+    }
+    for i in 0usize..w.relocations.len() / 2 {
+        push(&mut c.relocations, base + 4 * w.relocations[2 * i]);
+        push(&mut c.relocations, w.relocations[2 * i + 1]);
+    }
+}
+
+// The start of a function. The size of its frame is known only after the
+// rest, which has no address of its own yet.
+fn begin(c: &mut Code, frame: usize) uses alloc {
+    let b = flow::empty(0, 0);
+    let mut w = blank(&b, false);
+    enter(&mut w, frame);
+    push(&mut c.starts, c.text.len());
+    append(&mut c, &w);
+}
+
+fn attempt(c: &mut Code, p: &Program, b: &Body, entering: &[u8], entered: &[u8], far: bool) -> bool uses alloc {
+    let mut w = blank(&b, far);
+    let done = assemble(&mut w, &p, &b, &entering, &entered);
+    if done {
+        begin(&mut c, (w.first_home + 8 * w.owners.len() + 15) / 16 * 16);
+        append(&mut c, &w);
+    }
+    done
+}
+
+/// Generate one checked function. Return false if a branch does not reach
+/// its target.
+pub fn function(c: &mut Code, p: &Program, b: &mut Body) -> bool uses alloc {
+    let mut seen: Vec<usize> = vec_new();
+    let mut entering: Vec<u8> = vec_new();
+    flow::fill(&mut seen, b.types.len(), 0);
+    flow::fill_bytes(&mut entering, FIRST, 0);
+    for n in 0usize..b.blocks.len() {
+        let from = b.blocks[n];
+        let to = last(&b, n);
+        let open = mark(&mut b, &mut seen, n, from, to);
+        if n == 0 {
+            for r in 0usize..b.parameters {
+                if r < FIRST && needed(&seen, &b.carried, 0, open, r) { entering[r] = 1; }
+            }
+        }
+    }
+    let mut entered: Vec<u8> = vec_new();
+    flow::fill_bytes(&mut entered, b.blocks.len(), 0);
+    entries(&b, &mut entered);
+    let near = attempt(&mut c, &p, &b, &entering, &entered, false);
+    if near { return true; }
+    attempt(&mut c, &p, &b, &entering, &entered, true)
+}
+
+/// The entry point calls the entry function and returns its exit status in
+/// w0, which is 0 if the function has no result.
+pub fn entry(c: &mut Code, p: &Program, id: usize) uses alloc {
+    let b = flow::empty(0, 0);
+    let mut w = blank(&b, false);
+    call(&mut w, TO_FUNCTION, id);
+    if p.results[id] == flow::VOID { constant(&mut w, 0, 0); }
+    leave(&mut w);
+    begin(&mut c, 0);
+    append(&mut c, &w);
+}
+
+pub fn code() -> Code {
+    Code { text: vec_new(), starts: vec_new(), relocations: vec_new(), runtime: 0 }
+}

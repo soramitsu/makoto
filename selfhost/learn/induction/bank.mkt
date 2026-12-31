@@ -1,0 +1,228 @@
+// A class is identified by its result type and all its values on the
+// current witnesses. Keep the first representative. A hash collision
+// only adds comparisons and never changes the order of enumeration.
+use program::Step;
+
+pub const FOUND: usize = 0;
+pub const WORK: usize = 1;
+pub const SPACE: usize = 2;
+pub const INVALID: usize = 3;
+pub const OPEN: usize = 4;
+
+pub struct Bank {
+    pub n: usize,
+    pub stride: usize,
+    pub output: usize,
+    pub fuel: usize,
+    pub status: usize,
+    pub candidates: usize,
+    pub count: usize,
+    code: Vec<usize>,
+    pub values: Vec<u64>,
+    pub masks: Vec<u64>,
+    pub arms: Vec<usize>,
+    pub layers: Vec<usize>,
+    pub labels: [u64;512],
+    pub query: [u64;520],
+    fields: [u64;1536],
+    slots: Vec<usize>,
+}
+
+pub fn begin(x: &[u64], y: &[u64], width: usize, output: usize, ids: &[usize], fuel: usize) -> Bank uses alloc {
+    let mut b = Bank { n: ids.len(), stride: ids.len()+(ids.len()+63)/64, output: output, fuel: fuel, status: OPEN, candidates: 0,
+        count: 0, code: vec_new(), values: vec_new(), masks: vec_new(), arms: vec_new(), layers: vec_new(), labels: [0u64;512],
+        query: [0u64;520], fields: [0u64;1536], slots: vec_new() };
+    for k in 0usize..ids.len() {
+        b.labels[k] = y[ids[k]];
+        for i in 0usize..width { b.fields[i*ids.len()+k] = x[ids[k]*width+i]; }
+    }
+    if vec_try_reserve(&mut b.layers,16) { vec_push(&mut b.layers,0usize); }
+    else { b.status = INVALID; }
+    b
+}
+
+pub fn spend(b: &mut Bank, n: usize) -> bool {
+    if b.fuel < n { b.status = WORK; return false; }
+    b.fuel -= n;
+    true
+}
+
+fn hash(width: usize, data: &[u64]) -> usize {
+    let mut h = width as u64;
+    for i in 0usize..data.len() {
+        h = (h ^ data[i]) *% 0x9e3779b185ebca87;
+        h = h ^ (h >> 32);
+    }
+    (h ^ (h >> 19)) as usize
+}
+
+fn place(slots: &mut [usize], start: usize, id: usize) {
+    let mut at = start & (slots.len()-1);
+    while slots[at] != 0 { at = (at+1) & (slots.len()-1); }
+    slots[at] = id+1;
+}
+
+fn rebuild(slots: &mut [usize], code: &[usize], values: &[u64], n: usize) {
+    for i in 0usize..slots.len() { slots[i] = 0; }
+    for id in 0usize..(code.len()/5) {
+        let key = hash(code[5*id+1],&values[id*n..(id+1)*n]);
+        place(&mut slots,key,id);
+    }
+}
+
+fn grow(b: &mut Bank) -> bool uses alloc {
+    let extra = if b.slots.len() == 0 { 32usize } else { b.slots.len() };
+    if !vec_try_reserve(&mut b.slots,extra) { return false; }
+    for i in 0usize..extra { vec_push(&mut b.slots,0usize); }
+    rebuild(&mut b.slots,&b.code,&b.values,b.stride);
+    true
+}
+
+fn find(b: &Bank, width: usize, key: usize) -> usize {
+    if b.slots.len() == 0 { return 0; }
+    let mask = b.slots.len()-1;
+    let mut at = key & mask;
+    while b.slots[at] != 0 {
+        let id = b.slots[at]-1;
+        if b.code[5*id+1] == width {
+            let mut k = 0usize;
+            while k < b.stride && b.values[id*b.stride+k] == b.query[k] { k += 1; }
+            if k == b.stride { return id; }
+        }
+        at = (at+1) & mask;
+    }
+    b.count
+}
+
+// Each row has a full u64 payload. Append one fault bit per row so
+// that even u64::MAX remains a valid observed value.
+pub fn value(b: &Bank, id: usize, k: usize) -> u128 {
+    let at = id*b.stride;
+    if (b.values[at+b.n+k/64] & (1u64 << ((k%64) as u32))) != 0 { return program::FAULT; }
+    b.values[at+k] as u128
+}
+
+pub fn lookup(b: &Bank) -> usize {
+    find(&b,b.output,hash(b.output,&b.query[0..b.stride]))
+}
+
+// Charge the full witness panel even for duplicates. Only a new
+// signature consumes class storage. Return true when the search stops.
+pub fn offer(b: &mut Bank, op: usize, width: usize, a: usize, second: usize, c: usize) -> bool uses alloc {
+    let n = b.n;
+    if !spend(&mut b,n) { return true; }
+    b.candidates += 1;
+    for i in n..b.stride { b.query[i] = 0; }
+    if op == program::FIELD {
+        for i in 0usize..n { b.query[i] = b.fields[a*n+i]; }
+    } else if op == program::LITERAL {
+        for i in 0usize..n { b.query[i] = a as u64; }
+    } else {
+        for i in 0usize..n {
+            let x = value(&b,a,i);
+            let y = if op >= program::ADD { value(&b,second,i) } else { 0u128 };
+            let z = if op == program::IF { value(&b,c,i) } else { 0u128 };
+            let v = program::eval(op,width,x,y,z);
+            b.query[i] = v as% u64;
+            if v == program::FAULT {
+                b.query[n+i/64] = b.query[n+i/64] | (1u64 << ((i%64) as u32));
+            }
+        }
+    }
+    let id = b.count;
+    let key = hash(width,&b.query[0..b.stride]);
+    if find(&b,width,key) != id { return false; }
+    if id >= 262144 || id >= 4194304/n { b.status = SPACE; return true; }
+    if (2*id >= b.slots.len() && !grow(&mut b)) || !vec_try_reserve(&mut b.code,5)
+        || !vec_try_reserve(&mut b.values,b.stride) || !vec_try_reserve(&mut b.masks,b.stride-n)
+        || (width == b.output && !vec_try_reserve(&mut b.arms,1)) {
+        b.status = INVALID;
+        return true;
+    }
+    place(&mut b.slots,key,id);
+    vec_push(&mut b.code,op);
+    vec_push(&mut b.code,width);
+    vec_push(&mut b.code,a);
+    vec_push(&mut b.code,second);
+    vec_push(&mut b.code,c);
+    b.count += 1;
+    // Cache guard truth sets and the errors of each possible arm.
+    // A fault counts as a mismatch even when the requested value is 0.
+    // Only the first representative needs these sets.
+    let mut exact = width == b.output;
+    if exact { vec_push(&mut b.arms,id); }
+    let mut bits = 0u64;
+    for i in 0usize..n {
+        let v = b.query[i];
+        if (width == 1 && v == 1) || (width == b.output && v != b.labels[i]) {
+            bits = bits | (1u64 << ((i%64) as u32));
+        }
+        if i%64 == 63 || i+1 == n {
+            bits = bits | b.query[n+i/64];
+            if bits != 0 { exact = false; }
+            vec_push(&mut b.masks,bits);
+            bits = 0;
+        }
+        vec_push(&mut b.values,v);
+    }
+    for i in n..b.stride { vec_push(&mut b.values,b.query[i]); }
+    if exact { b.status = FOUND; }
+    exact
+}
+
+pub fn width(b: &Bank, id: usize) -> usize { b.code[5*id+1] }
+
+fn read(code: &[usize], i: usize) -> Step {
+    let at = i*5;
+    Step { op: code[at], width: code[at+1], a: code[at+2], b: code[at+3], c: code[at+4] }
+}
+
+// The successful root was inserted last. Its operands are earlier
+// representatives. Use the discarded hash index as the live-ID map.
+fn compact(code: &[usize], ids: &mut [usize], out: &mut Vec<Step>) -> bool uses alloc {
+    let n = code.len()/5;
+    for i in 0usize..n { ids[i] = 0; }
+    ids[n-1] = 1;
+    let mut live = 0usize;
+    for j in 0usize..n {
+        let i = n-1-j;
+        if ids[i] == 0 { continue; }
+        live += 1;
+        let step = read(&code,i);
+        if step.op >= program::NOT { ids[step.a] = 1; }
+        if step.op >= program::ADD { ids[step.b] = 1; }
+        if step.op == program::IF { ids[step.c] = 1; }
+    }
+    if !vec_try_reserve(&mut out,live) { return false; }
+    for i in 0usize..n {
+        if ids[i] == 0 { continue; }
+        let mut step = read(&code,i);
+        if step.op >= program::NOT { step.a = ids[step.a]; }
+        if step.op >= program::ADD { step.b = ids[step.b]; }
+        if step.op == program::IF { step.c = ids[step.c]; }
+        ids[i] = out.len();
+        vec_push(&mut out,step);
+    }
+    true
+}
+
+pub fn finish(b: &mut Bank, code: &mut Vec<Step>) uses alloc {
+    assert b.status == FOUND && code.len() == 0;
+    if !compact(&b.code,&mut b.slots,&mut code) { b.status = INVALID; }
+}
+
+#[test]
+fn duplicates_are_charged_even_at_the_storage_limit() uses alloc {
+    // 8,192 classes of 512 values each fill the cell limit before
+    // the separate 262,144-class limit. A duplicate needs no new cell.
+    let rows = [0u64;1];
+    let target = [u64::MAX;1];
+    let ids = [0usize;512];
+    let mut b = begin(&rows,&target,1,64,&ids,512*8194);
+    for i in 0usize..8192 {
+        assert !offer(&mut b,program::LITERAL,64,i,0,0);
+    }
+    assert !offer(&mut b,program::LITERAL,64,0,0,0) && b.count == 8192;
+    assert offer(&mut b,program::LITERAL,64,8192,0,0);
+    assert b.count == 8192 && b.candidates == 8194 && b.status == SPACE && b.fuel == 0;
+}

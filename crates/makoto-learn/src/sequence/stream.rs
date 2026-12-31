@@ -10,28 +10,14 @@
 //! The iterator keeps fixed-size state after encoding. For very large
 //! results consume a prefix or write the rows incrementally. Flat and
 //! nested collection check output sizes and reserve fallibly.
-//!
-//! ```
-//! use makoto_learn::{fold::Node,sequence::stream::{fit_tree,Source}};
-//! let leaf = |n| Node { payload: vec![n], children: vec![None] };
-//! let data = [leaf(0), leaf(3), leaf(7)];
-//! let labels = [0,3,7].map(|n| (0..n).map(|i| vec![i%2]).collect());
-//! let model = fit_tree(&data, &[0,1,2], &labels, 1, 1, None).unwrap().remove(0);
-//! assert_eq!(model.count.source, Source::Feature(0));
-//! let mut rows = model.stream(&[leaf(70_000)], None).unwrap();
-//! assert_eq!(rows.len(), 70_000);
-//! assert_eq!(rows.nth(256).unwrap().as_ref(), &[0]);
-//! ```
 use super::{
     check_graphs, check_labels, check_trees, encoder, graph_encoder, hidden_fold, hidden_graph,
-    search, tree_context, tree_encoder, Decoder, Graph, Node,
+    search, tree_encoder, Decoder, Graph, Node,
 };
 mod count;
 mod rows;
 pub use count::{Length, Source};
 pub use rows::{Row, Rows};
-#[cfg(test)]
-mod tests;
 
 /// Graph encoder with clipped-sum pooling and a machine-sized count.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,11 +56,6 @@ impl GraphModel {
     pub fn predict_flat(&self, graph: &Graph, horizon: Option<usize>) -> Option<Vec<u8>> {
         self.stream(graph, horizon)?.try_collect_flat()
     }
-
-    /// Materialize separate byte vectors for every output row.
-    pub fn predict(&self, graph: &Graph, horizon: Option<usize>) -> Option<Vec<Vec<u8>>> {
-        self.stream(graph, horizon)?.collect_rows()
-    }
 }
 
 /// Postorder tree encoder with a machine-sized count.
@@ -91,32 +72,6 @@ impl TreeModel {
         tree_encoder(&self.network)
             && self.decoder.valid_readouts(self.network.payload.len())
             && self.count.valid(self.network.payload[0].len(), false)
-    }
-
-    /// Encode one postorder tree and generate rows on demand. Returns
-    /// `None` for an invalid model or input, arithmetic overflow or a
-    /// missing required horizon. Negative selected features are invalid.
-    pub fn stream(&self, nodes: &[Node], horizon: Option<usize>) -> Option<Rows<'_>> {
-        if !self.valid() {
-            return None;
-        }
-        let context = tree_context(&self.network, nodes)?;
-        let n = self.count.apply(self.count.source.tree(nodes, horizon)?)?;
-        Some(Rows::new(
-            &self.decoder,
-            &context[..self.network.payload.len()],
-            n,
-        ))
-    }
-
-    /// Generate a checked, contiguous byte vector for one postorder tree.
-    pub fn predict_flat(&self, nodes: &[Node], horizon: Option<usize>) -> Option<Vec<u8>> {
-        self.stream(nodes, horizon)?.try_collect_flat()
-    }
-
-    /// Materialize separate byte vectors for every output row.
-    pub fn predict(&self, nodes: &[Node], horizon: Option<usize>) -> Option<Vec<Vec<u8>>> {
-        self.stream(nodes, horizon)?.collect_rows()
     }
 
     /// Generate one contiguous byte vector per input tree. Both the

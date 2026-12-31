@@ -1,0 +1,89 @@
+// Check the eight consecutive reports. Each shard has 41 input
+// representatives and four depth records per representative.
+fn byte() -> u64 uses io {
+    match read_byte() { Some(b) => b as u64, None => 256u64 }
+}
+
+fn number(end: u64) -> Option<u64> uses io {
+    let mut b = byte();
+    if b < 48 || b > 57 { return None; }
+    if b == 48 {
+        if byte() == end { return Some(0u64); }
+        return None;
+    }
+    let mut x = 0u64;
+    for i in 0usize..17 {
+        if b < 48 || b > 57 { return None; }
+        x = x*10+b-48;
+        b = byte();
+        if b == end { return Some(x); }
+    }
+    None
+}
+
+fn check(a: &[u64], row: u64, k: u64) -> bool {
+    if a.len() != 10 || row == 0 || row > 328 || k == 0 || k > 4 { return false; }
+    let mut count = 1u64;
+    for i in 1u64..k+1 { count = count*(43-i)/i; }
+    if a[0] != row || a[1] != k || a[2] != count || a[3] == 0 { return false; }
+    if a[4] != (count << ((42-k) as u32)) || a[5] > a[4] || a[6] > a[5] { return false; }
+    if k == 1 && a[8] != a[6] { return false; }
+    let old_rows = a[5]-a[6];
+    if old_rows < count || old_rows > k*count { return false; }
+    a[7] <= a[6] && a[7] <= (1u64 << ((42-k) as u32)) && a[7]*count >= a[6] && a[9] == 0
+}
+
+fn audit() -> bool uses io {
+    let header = b"row,drop,cores,nodes,accounted,attachments,changed,max_options,completed,new\n";
+    let mut sums = [0u64;40];
+    let mut a = [0u64;10];
+    for r in 1u64..329 {
+        if (r-1)%41 == 0 {
+            for j in 0usize..header.len() { if byte() != header[j] as u64 { return false; } }
+        }
+        for k in 1usize..5 {
+            for i in 0usize..10 {
+                let last = if i == 9 { 10u64 } else { 44u64 };
+                match number(last) { Some(x) => { a[i] = x; }, None => { return false; } }
+            }
+            if !check(&a,r,k as u64) { return false; }
+            for i in 2usize..10 {
+                let j = (k-1)*10+i;
+                if i == 7 {
+                    if a[i] > sums[j] { sums[j] = a[i]; }
+                } else {
+                    if a[i] > u64::MAX-sums[j] { return false; }
+                    sums[j] += a[i];
+                }
+            }
+        }
+    }
+    if byte() != 256 { return false; }
+    print_str("drop,cores,nodes,accounted,attachments,changed,max_options,completed,new\n");
+    for k in 0usize..4 {
+        print_uint((k+1) as u64);
+        for i in 2usize..10 { print_str(",");print_uint(sums[10*k+i]); }
+        println();
+    }
+    true
+}
+
+fn main() -> u8 uses env, io {
+    let mut v = [0u8;1];
+    if os_arg(1,&mut v) != -2 { return 2; }
+    if audit() { return 0; }
+    eprint_bytes(b"missing coverage, malformed record or new class requiring inspection\n");
+    1
+}
+
+#[test]
+fn controls() {
+    let mut a = [1u64,1,42,36298,92358976733184,56,14,3,14,0];
+    assert check(&a,1,1) && !check(&a,2,1) && !check(&a,1,2);
+    a[4] -= 1;
+    assert !check(&a,1,1);
+    a[4] += 1; a[8] -= 1;
+    assert !check(&a,1,1);
+    a[8] += 1; a[9] = 1;
+    assert !check(&a,1,1);
+}

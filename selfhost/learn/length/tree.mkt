@@ -1,0 +1,269 @@
+// A model stores the count rule in the first four words, followed
+// by the forest model. Input and output rows both follow postorder.
+// A zero-copy child still contributes its hidden state to its parent.
+
+fn apply(nodes: &[u64], rule: &[u64], net: &[u64]) -> Option<Vec<u8>> uses alloc {
+    if !forest::valid(&net) { return None; }
+    let fields = net[140] as usize;
+    let links = net[141] as usize;
+    let outputs = net[143] as usize;
+    if !gate::valid(&rule,fields) || !forest::schema(&nodes,fields,links) { return None; }
+    let stride = fields+links;
+    let n = nodes.len()/stride;
+    let feature = rule[0] as usize;
+    let mut bytes: Vec<u8> = vec_new();
+    let mut first = 0usize;
+    while first < n {
+        if gate::count(&rule,nodes[first*stride+feature] as% i64) != 0 { break; }
+        first += 1;
+    }
+    if first == n { return Some(bytes); }
+
+    let mut states: Vec<u64> = vec_new();
+    if !forest::states(&nodes,&net,&mut states) { return None; }
+    let limit = 100+5*outputs;
+    let direct = gate::identity(&net[100..limit],net[142] as usize);
+    for i in first..n {
+        let copies = gate::count(&rule,nodes[i*stride+feature] as% i64);
+        if copies > 0 && !gate::emit(&net[100..limit],&states[4*i..4*i+4],copies,direct,&mut bytes) {
+            return None;
+        }
+    }
+    Some(bytes)
+}
+
+pub fn predict(nodes: &[u64], model: &[u64]) -> Option<Vec<u8>> uses alloc {
+    if model.len() != 148 { return None; }
+    apply(&nodes,&model[0..4],&model[4..148])
+}
+
+// Omitted children still contribute to the state of a later parent.
+pub fn predict_rows(nodes: &[u64], model: &[u64]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let bytes = predict(&nodes,&model)?;
+    emissions::rows(&bytes,model[147] as usize)
+}
+
+// Check all spans before reading a payload or scoring an alignment.
+// forest::schema enforces earlier child indices. In addition, no child
+// may belong to an earlier training example.
+fn spans(nodes: &[u64], fields: usize, links: usize, roots: &[usize],
+         lengths: &[usize], rows: usize, counts: &mut Vec<usize>) -> bool uses alloc {
+    if nodes.len() == 0 || fields == 0 || fields > 16 || links == 0 || links > 2 { return false; }
+    let stride = fields+links;
+    let n = nodes.len()/stride;
+    if n > 65536 || roots.len() == 0 || roots.len() > n || roots.len() != lengths.len()
+        || roots[roots.len()-1] != n-1 || !forest::schema(&nodes,fields,links)
+        || !vec_try_reserve(&mut counts,roots.len()) { return false; }
+    let mut start = 0usize;
+    let mut total = 0usize;
+    for i in 0usize..roots.len() {
+        if roots[i] < start || roots[i] >= n { return false; }
+        let end = roots[i]+1;
+        if lengths[i] > 4*(end-start) { return false; }
+        total += lengths[i];
+        for j in start..end {
+            for k in 0usize..links {
+                let child = nodes[stride*j+fields+k];
+                if child != u64::MAX && child < start as u64 { return false; }
+            }
+        }
+        vec_push(&mut counts,end-start);
+        start = end;
+    }
+    total == rows
+}
+
+fn fit_one(nodes: &[u64], fields: usize, links: usize, labels: &[u8], width: usize,
+           outputs: usize, rule: &[u64]) -> Option<Vec<u64>> uses alloc {
+    if !gate::valid(&rule,fields) { return None; }
+    let stride = fields+links;
+    let mut indices: Vec<usize> = vec_new();
+    let rows = labels.len()/outputs;
+    if !vec_try_reserve(&mut indices,rows) { return None; }
+    for i in 0usize..(nodes.len()/stride) {
+        let x = nodes[stride*i+(rule[0] as usize)] as% i64;
+        let copies = gate::count(&rule,x);
+        if copies > rows-indices.len() { return None; }
+        for j in 0usize..copies { vec_push(&mut indices,i); }
+    }
+    if indices.len() != rows { return None; }
+    train::fit_emissions(&nodes,fields,links,&labels,outputs,width,&indices)
+}
+
+pub fn fit(nodes: &[u64], fields: usize, links: usize, roots: &[usize],
+           labels: &[u8], lengths: &[usize], width: usize, outputs: usize) -> Option<Vec<u64>> uses alloc {
+    if width == 0 || width > 4 || outputs == 0 || outputs > 8 || labels.len()%outputs != 0 {
+        return None;
+    }
+    let mut counts: Vec<usize> = vec_new();
+    if !spans(&nodes,fields,links,&roots,&lengths,labels.len()/outputs,&mut counts) { return None; }
+    let stride = fields+links;
+    let n = nodes.len()/stride;
+    let mut values: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut values,n*fields) { return None; }
+    for i in 0usize..n {
+        for j in 0usize..fields { vec_push(&mut values,nodes[stride*i+j]); }
+    }
+    let rules = gate::candidates(&values,fields,&counts,&lengths,outputs)?;
+    if rules.len() == 0 || rules.len()%4 != 0 { return None; }
+    // Score all emitted bytes. Equal losses keep the simpler rule
+    // returned first by the count search.
+    let mut best = u64::MAX;
+    let mut model = [0u64;148];
+    for i in 0usize..(rules.len()/4) {
+        let at = 4*i;
+        let net = fit_one(&nodes,fields,links,&labels,width,outputs,&rules[at..at+4])?;
+        let actual = apply(&nodes,&rules[at..at+4],&net)?;
+        if actual.len() != labels.len() { return None; }
+        let score = gate::loss(&labels,&actual);
+        if score < best {
+            best = score;
+            for j in 0usize..4 { model[j] = rules[at+j]; }
+            for j in 0usize..144 { model[4+j] = net[j]; }
+        }
+        if score == 0 { break; }
+    }
+    let mut out: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut out,148) { return None; }
+    for i in 0usize..148 { vec_push(&mut out,model[i]); }
+    Some(out)
+}
+
+fn observed(nodes: &[u64], model: &[u64]) -> Option<usize> uses alloc {
+    let bytes = predict(&nodes,&model)?;
+    Some(bytes.len())
+}
+
+fn row_count(nodes: &[u64], model: &[u64]) -> Option<usize> uses alloc {
+    let table = predict_rows(&nodes,&model)?;
+    Some(table.len())
+}
+
+fn one(row: &[u8], expected: u8) -> bool {
+    row.len() == 1 && row[0] == expected
+}
+
+fn silent_children() -> Option<()> uses alloc {
+    let none = u64::MAX;
+    let nodes = [4u64,none,none, 5,none,none, 3,none,none, 7,2,none, 10,none,none, 6,none,4];
+    let roots = [0usize,1,3,5];
+    let lengths = [0usize,1,1,2];
+    let labels = [5u8,10,10,16];
+    for width in 1usize..5 {
+        let model = fit(&nodes,1,2,&roots,&labels,&lengths,width,1)?;
+        assert model[0] == 0 && model[1] == 5 && model[2] == 0 && model[3] == 1;
+        // The first child emits no row but still contributes 4.
+        let held = [4u64,none,none, 9,none,none, 245,0,1];
+        let out = predict(&held,&model)?;
+        assert out.len() == 2 && out[0] == 9 && out[1] == 255;
+        let table = predict_rows(&held,&model)?;
+        assert table.len() == 2 && one(&table[0],9) && one(&table[1],255);
+        assert observed(&held[0..3],&model) == Some(0usize);
+    }
+    Some(())
+}
+
+fn repeated_rows() -> Option<()> uses alloc {
+    let none = u64::MAX;
+    let low = (-4i64) as% u64;
+    let mid = (-3i64) as% u64;
+    let high = (-2i64) as% u64;
+    let nodes = [1u64,mid,none, 10,high,none, 8,low,none, 6,none,2, 3,mid,none, 17,low,4];
+    let roots = [0usize,1,3,5];
+    let lengths = [4usize,0,4,8];
+    let labels = [1u8,1,1,1,8,8,8,8,3,3,3,3,17,17,17,17];
+    let model = fit(&nodes,2,1,&roots,&labels,&lengths,1,1)?;
+    assert model[0] == 1 && model[1] == high && model[2] == 4 && model[3] == 0;
+    let held = [200u64,low,none, 19,(-6i64) as% u64,0, 1,0,1];
+    let out = predict(&held,&model)?;
+    assert out.len() == 8;
+    for i in 0usize..4 { assert out[i] == 200 && out[i+4] == 19; }
+    let table = predict_rows(&held,&model)?;
+    assert table.len() == 8;
+    for i in 0usize..4 { assert one(&table[i],200) && one(&table[i+4],19); }
+    Some(())
+}
+
+// Both sides of a split have the requested length. The first rule
+// chooses identical leaves, which cannot explain two different labels.
+fn choose_by_values() -> Option<()> uses alloc {
+    let none = u64::MAX;
+    let nodes = [7u64,1,none, 2,0,none, 7,1,none, 19,0,none];
+    let roots = [3usize];
+    let lengths = [2usize];
+    let labels = [2u8,19];
+    let model = fit(&nodes,2,1,&roots,&labels,&lengths,1,1)?;
+    assert model[0] == 1 && model[1] == 1 && model[2] == 1 && model[3] == 0;
+    let out = predict(&nodes,&model)?;
+    assert out.len() == 2 && out[0] == 2 && out[1] == 19;
+    Some(())
+}
+
+fn empty_observations() -> Option<()> uses alloc {
+    let mut nodes = [17u64,u64::MAX,u64::MAX];
+    let roots = [0usize];
+    let labels = [0u8;1];
+    let lengths = [0usize];
+    let model = fit(&nodes,1,2,&roots,&labels[0..0],&lengths,1,8)?;
+    assert model[2] == 0 && model[3] == 0 && model[147] == 8;
+    assert observed(&nodes,&model) == Some(0usize);
+    assert observed(&nodes[0..0],&model) == Some(0usize);
+    assert row_count(&nodes,&model) == Some(0usize);
+    assert row_count(&nodes[0..0],&model) == Some(0usize);
+    assert row_count(&nodes,&model[0..147]) == None;
+    // An always-empty result still requires a valid forest and gate.
+    nodes[1] = 0;
+    assert observed(&nodes,&model) == None;
+    assert row_count(&nodes,&model) == None;
+    nodes[1] = u64::MAX;
+    nodes[0] = i64::MAX as u64;
+    assert row_count(&nodes,&model) == None;
+    nodes[0] = 4294967296;
+    assert observed(&nodes,&model) == None;
+    nodes[0] = 17;
+    let mut bad = [0u64;148];
+    for i in 0usize..148 { bad[i] = model[i]; }
+    bad[2] = 5;
+    assert observed(&nodes,&bad) == None;
+    assert row_count(&nodes,&bad) == None;
+    Some(())
+}
+
+#[test]
+fn gate_and_forest() uses alloc {
+    assert silent_children() == Some(());
+    assert repeated_rows() == Some(());
+    assert choose_by_values() == Some(());
+    assert empty_observations() == Some(());
+}
+
+fn accepted_tree(nodes: &[u64], roots: &[usize], labels: &[u8], lengths: &[usize],
+                 width: usize, outputs: usize) -> Option<usize> uses alloc {
+    let model = fit(&nodes,1,2,&roots,&labels,&lengths,width,outputs)?;
+    Some(model.len())
+}
+
+#[test]
+fn malformed_training_spans() uses alloc {
+    let none = u64::MAX;
+    let nodes = [0u64,none,none, 0,0,none];
+    let roots = [1usize];
+    let labels = [1u8;9];
+    let lengths = [0usize,0,1,2,9];
+    // Tied payloads cannot produce exactly one row from two nodes.
+    assert accepted_tree(&nodes,&roots,&labels[0..1],&lengths[2..3],1,1) == None;
+    assert accepted_tree(&nodes,&roots,&labels,&lengths[4..5],1,1) == None;
+    assert accepted_tree(&nodes,&roots,&labels[0..2],&lengths[3..4],1,2) == None;
+    assert accepted_tree(&nodes,&roots,&labels[0..0],&lengths[0..1],0,1) == None;
+    assert accepted_tree(&nodes,&roots[0..0],&labels[0..0],&lengths[0..0],1,1) == None;
+    let invalid = [0usize,1,1,0,usize::MAX,1];
+    let large = [i64::MAX as u64,none,none];
+    let forward = [1u64,1,none];
+    assert accepted_tree(&large,&invalid[0..1],&labels[0..0],&lengths[0..1],1,1) == None;
+    assert accepted_tree(&forward,&invalid[0..1],&labels[0..0],&lengths[0..1],1,1) == None;
+    assert accepted_tree(&nodes,&invalid[0..1],&labels[0..0],&lengths[0..1],1,1) == None;
+    for i in 0usize..5 {
+        // [0,1] splits the child and its parent across examples.
+        assert accepted_tree(&nodes,&invalid[i..i+2],&labels[0..0],&lengths[0..2],1,1) == None;
+    }
+}

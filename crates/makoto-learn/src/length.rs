@@ -118,16 +118,6 @@ impl GraphModel {
             }),
         )
     }
-
-    /// One row per emission in vertex order.
-    pub fn predict(&self, graph: &Graph) -> Option<Vec<Vec<u8>>> {
-        Some(
-            self.predict_flat(graph)?
-                .chunks_exact(self.network.readout.len())
-                .map(<[u8]>::to_vec)
-                .collect(),
-        )
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,16 +152,6 @@ impl TreeModel {
             &self.network.output_bias,
             |state| self.network.row(state),
         ))
-    }
-
-    /// One row per emission, concatenating trees in the supplied order.
-    pub fn predict(&self, nodes: &[Node]) -> Option<Vec<Vec<u8>>> {
-        Some(
-            self.predict_flat(nodes)?
-                .chunks_exact(self.network.readout.len())
-                .map(<[u8]>::to_vec)
-                .collect(),
-        )
     }
 }
 

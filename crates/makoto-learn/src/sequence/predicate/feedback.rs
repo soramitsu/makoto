@@ -66,9 +66,6 @@ impl<F: FnMut(&[u8], &[u8], usize) -> Option<bool>> Classifier<F> for Checked {
 /// Capped runs have no omitted state to check. All examples may be capped.
 /// Supply one limit per graph or use the default of 4,096 rows per graph.
 /// Returns the best candidate by row error or an empty vector on no match.
-/// To run it again, install the returned network and decoder in a
-/// [graph model](super::GraphModel) with a placeholder false leaf and call
-/// [stream_until](super::GraphModel::stream_until) with your test.
 #[allow(clippy::too_many_arguments)]
 pub fn fit_graph_until(
     graphs: &[Graph],

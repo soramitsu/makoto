@@ -19,7 +19,36 @@ on:
       - 'crates/**'
       - 'std/**'
       - 'selfhost/**'
+      - 'formal/lean/audit/S1/inventory/hosts/rules.json'
+      - 'formal/lean/audit/S1/inventory/rules/intrinsics.json'
       - 'examples/learn-minimize/scaling/**'
+      - 'examples/learn-conic/**'
+      - 'examples/learn-geometry/**'
+      - 'examples/learn-radial/**'
+      - 'examples/learn-reciprocity/**'
+      - 'examples/learn-minimize/Kamotsu.toml'
+      - 'examples/learn-minimize/search.sh'
+      - 'examples/learn-minimize/src/calibration*.mkt'
+      - 'examples/learn-minimize/guides/**'
+      - 'examples/learn-shapes/src/samples*.mkt'
+      - 'examples/learn-shapes/src/network*.mkt'
+      - 'examples/learn-recursive/src/window*.mkt'
+      - 'examples/learn-recursive/src/history*.mkt'
+      - 'examples/learn-recursive/histories.json'
+      - 'examples/learn-bigint/src/cost*.mkt'
+      - 'examples/learn-bigint/Kamotsu.toml'
+      - 'examples/learn-bigint/observations.json'
+      - 'examples/learn-general/Kamotsu.toml'
+      - 'examples/learn-general/*.sh'
+      - 'examples/learn-general/*.json'
+      - 'examples/learn-general/bench/**'
+      - 'examples/learn-general/src/**'
+      - 'examples/learn/Kamotsu.toml'
+      - 'examples/learn/src/**'
+      - 'examples/learn-shapes/Kamotsu.toml'
+      - 'examples/learn-shapes/src/channels*.mkt'
+      - 'examples/metal-map/src/pixels*.mkt'
+      - 'examples/codec/src/codec*.mkt'
       - 'libraries/flate2/src/**'
       - 'libraries/flate2/Kamotsu.toml'
       - 'libraries/reqwest/src/rq_bytes*.mkt'
@@ -477,6 +506,12 @@ on:
       - 'formal/native/reconciliation/projection_inputs/**'
       - 'formal/native/reconciliation/boundary_image.sh'
       - 'formal/native/reconciliation/*_probe.sh'
+      - 'formal/native/reconciliation/*_probe.mkt'
+      - 'formal/native/reconciliation/receipt_build.sh'
+      - 'formal/native/reconciliation/receipt_test.sh'
+      - 'formal/native/reconciliation/linked_image.sh'
+      - 'formal/native/reconciliation/reservation_host.sh'
+      - 'formal/native/reconciliation/lifetime_archive.py'
       - 'formal/native/reconciliation/refill_words/**'
       - 'formal/native/reconciliation/seed_words/**'
       - 'formal/native/reconciliation/seed_probe.sh'
@@ -651,20 +686,75 @@ jobs:
           sh selfhost/bootstrap.sh --snapshot
           gzip -dc selfhost/seed.c.gz | cmp - target/selfhost/makoto-seed.c
           sh selfhost/kit.sh
-      - name: Check payment width, UTF-8 and CRCs with the self-hosted compiler
+      - name: Check stored Core digests and 0.2 round trips
+        run: PATH=/usr/bin:/bin sh selfhost/core/check.sh target/selfhost
+      - name: Check payment width, UTF-8, CRCs and BLAKE3 vectors with the self-hosted compiler
         run: |
           export PATH=/usr/bin:/bin
           python3 crates/makoto-cgen/benchmarks/settlement/run.py
           python3 examples/norito/conformance/utf8.py
           python3 examples/norito/conformance/utf8.py --portable
           sh selfhost/maintainer/kernel-test.sh
+          sh libraries/studies/host-callers/diagnostics/blake3-reference.sh target/selfhost/makoto-seed > /dev/null
+      - name: Evaluate saved learners and wide integer functions with the self-hosted tools
+        run: |
+          export PATH=/usr/bin:/bin
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          export EVALUATE_PARTS="$tmp/parts" LEARN_CONSTANT_TOOLS="$tmp/constants"
+          export LEARN_REVIEW_TOOL="$tmp/review"
+          sh selfhost/maintainer/learner-examples/build.sh target/selfhost/makoto-seed "$LEARN_CONSTANT_TOOLS" check constants
+          sh selfhost/learn/evaluate/build.sh target/selfhost/makoto-seed "$EVALUATE_PARTS"
+          sh selfhost/learn/review/build.sh target/selfhost/makoto-seed "$LEARN_REVIEW_TOOL"
+          sh selfhost/learn/review/policy-check.sh target/selfhost
+          sh selfhost/learn/review/declarations-check.sh target/selfhost
+          sh selfhost/learn/review/scripts-check.sh target/selfhost
+          sh selfhost/learn/review/reference-check.sh "$LEARN_REVIEW_TOOL" target/selfhost
+          sh selfhost/learn/review/check.sh target/selfhost
+          sh selfhost/learn/evaluate/rows-check.sh target/selfhost
+          sh selfhost/learn/evaluate/report-check.sh target/selfhost
+          sh selfhost/learn/evaluate/failure-check.sh target/selfhost
+          sh selfhost/learn/evaluate/meter/check.sh target/selfhost
+          sh selfhost/learn/evaluate/check.sh target/selfhost
+          sh selfhost/learn/evaluate/saved-check.sh target/selfhost
       - name: Check the self-hosted integer optimizer and archived first hits
         run: |
           export PATH=/usr/bin:/bin
           sh selfhost/learn/check.sh target/selfhost/makoto-seed
           sh selfhost/learn/radial/check.sh target/selfhost/makoto-seed
+          sh selfhost/learn/conic/check.sh target/selfhost/makoto-seed
+          sh selfhost/learn/geometry/check.sh target/selfhost/makoto-seed
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          export LEARN_EXAMPLE_TOOLS="$tmp/examples"
+          sh selfhost/maintainer/learner-examples/build.sh target/selfhost/makoto-seed "$LEARN_EXAMPLE_TOOLS" check
+          sh selfhost/learn/general/digest-check.sh target/selfhost
+          sh selfhost/learn/general/package-check.sh target/selfhost
+          sh selfhost/learn/plane/check.sh target/selfhost
+          sh selfhost/learn/general/check.sh target/selfhost
+          sh examples/learn-general/benchmark.sh --trials 4
+          sh examples/learn-general/probes.sh
+          sh examples/learn-conic/benchmark.sh
+          sh examples/learn-geometry/benchmark.sh
+          sh examples/learn-radial/benchmark.sh
+          sh examples/learn-reciprocity/check.sh
           sh selfhost/learn/extrema/check.sh target/selfhost/makoto-seed
           sh selfhost/learn/extrema/studies-check.sh target/selfhost/makoto-seed
+          sh selfhost/learn/extrema/pilot-check.sh target/selfhost/makoto-seed
+          sh selfhost/learn/hidden-check.sh target/selfhost/makoto-seed
+          sh selfhost/learn/sequence/check.sh target/selfhost/makoto-seed
+          sh selfhost/learn/stream/check.sh target/selfhost/makoto-seed
+          sh selfhost/learn/stop/check.sh target/selfhost/makoto-seed
+          sh selfhost/learn/predicate/check.sh target/selfhost/makoto-seed
+          sh selfhost/learn/function/check.sh target/selfhost/makoto-seed
+          sh selfhost/learn/function/generalize-check.sh target/selfhost/makoto-seed
+          sh selfhost/learn/trees/check.sh target/selfhost/makoto-seed
+          sh selfhost/learn/action/check.sh target/selfhost/makoto-seed
+          sh selfhost/learn/boosted/check.sh target/selfhost/makoto-seed
+          sh selfhost/learn/induction/check.sh target/selfhost/makoto-seed
+          sh selfhost/learn/induction/labels-check.sh target/selfhost/makoto-seed
+          sh selfhost/learn/induction/multiple-check.sh target/selfhost/makoto-seed
+          sh selfhost/learn/memory/check.sh target/selfhost/makoto-seed
           sh examples/learn-minimize/scaling/studies/history-check.sh
           sh examples/learn-minimize/scaling/overhead/test.sh
           sh examples/learn-minimize/scaling/timing/check.sh
@@ -673,7 +763,19 @@ jobs:
           sh examples/learn-minimize/scaling/trace/test.sh --offline
           sh examples/learn-minimize/scaling/big/report/check.sh
           sh examples/learn-minimize/scaling/big/fitted_summary/check.sh
+          sh examples/learn-minimize/scaling/big/layout/admit-check.sh target/selfhost/makoto-seed target/selfhost/makoto-package
+          sh examples/learn-minimize/scaling/big/layout/locked-check.sh target/selfhost/makoto-seed target/selfhost/makoto-package target/selfhost/makoto-checked
           sh examples/learn-minimize/scaling/big/check.sh
+      - name: Fit and validate memory and bit-tree models in wide record packages
+        run: |
+          export PATH=/usr/bin:/bin
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          export MEMORY_ARRAY_TOOLS="$tmp/arrays"
+          sh selfhost/maintainer/array-options/build.sh target/selfhost/makoto-seed "$MEMORY_ARRAY_TOOLS" check
+          sh selfhost/learn/memory/wide/check.sh target/selfhost
+          sh selfhost/learn/bit_tree/check.sh target/selfhost
+          sh selfhost/learn/identity/check.sh target/selfhost
       - name: Check wide division and replay its self-hosted benchmark report
         run: |
           export PATH=/usr/bin:/bin
@@ -720,6 +822,20 @@ jobs:
           sh formal/native/proof_store_tests.sh
           sh formal/native/timings/test.sh --seed target/selfhost/makoto-seed
           sh formal/native/release/prepared_timings/test.sh --seed target/selfhost/makoto-seed
+      - name: Replay the measured receipt generators and column writes with Makoto
+        run: |
+          export PATH=/usr/bin:/bin
+          here=formal/native/reconciliation
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          sh "$here/receipt_build.sh" image "$tmp/image"
+          sh formal/native/image/test.sh "$tmp/image"
+          sh "$here/receipt_build.sh" boundary_bindings "$tmp/bindings"
+          sh "$here/boundary_bindings/test.sh" "$tmp/bindings"
+          sh "$here/seed_words/test.sh"
+          sh "$here/refill_words/test.sh"
+          sh "$here/capture_rows/test.sh"
+          sh "$here/measured_code/test.sh"
       - name: Compare public frame reads with the archived structural and String outcomes
         run: |
           export PATH=/usr/bin:/bin
@@ -1234,9 +1350,9 @@ jobs:
                          reconciliation/llvm_batch reconciliation/batch_walk reconciliation/batch_adapter \
                          reconciliation/reservation_words reconciliation/lifetime_words \
                          reconciliation/acquire_words reconciliation/lifetime_events reconciliation/boundary_words \
-                         reconciliation/boundary_bindings reconciliation/bounded_words reconciliation/projection_inputs reconciliation/refill_words \
-                         reconciliation/measured_code reconciliation/semantics_records \
-                         reconciliation/bridge_calls reconciliation/capture_rows reconciliation/stack_checks reconciliation/seed_words \
+                         reconciliation/boundary_bindings reconciliation/bounded_words reconciliation/projection_inputs \
+                         reconciliation/semantics_records \
+                         reconciliation/bridge_calls reconciliation/stack_checks \
                          reconciliation/trajectory_blocks reconciliation/trajectory_pages \
                          reconciliation/trajectory_sources reconciliation/trajectory_checks reconciliation/entry_pieces reconciliation/vector_selectors \
                          reconciliation/vector_elements reconciliation/vector_fixed reconciliation/callback_checks \

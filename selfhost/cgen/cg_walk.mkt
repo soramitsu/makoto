@@ -1,0 +1,197 @@
+// Pre-order lists of the statements in a block, for the analyses.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+
+pub struct Flat {
+    pub stmt: Vec<u64>,
+    // The block that holds each statement and its position there.
+    pub block: Vec<u64>,
+    pub at: Vec<usize>,
+    // 1 inside a loop body. The head of a loop can run without the body.
+    pub looped: Vec<u8>,
+}
+
+fn push(list: &mut Vec<u64>, v: u64) uses alloc {
+    let ok = vec_try_reserve(&mut list,1);
+    assert ok;
+    vec_push(&mut list,v);
+}
+
+fn open(blocks: &mut Vec<u64>, next: &mut Vec<usize>, looped: &mut Vec<u8>, block: u64, flag: u8) uses alloc {
+    push(&mut blocks,block);
+    let ok = vec_try_reserve(&mut next,1) && vec_try_reserve(&mut looped,1);
+    assert ok;
+    vec_push(&mut next,0usize);
+    vec_push(&mut looped,flag);
+}
+
+pub fn flatten(p: &Image, block: u64) -> Flat uses alloc {
+    let mut out = Flat { stmt: vec_new(), block: vec_new(), at: vec_new(), looped: vec_new() };
+    let mut blocks: Vec<u64> = vec_new();
+    let mut next: Vec<usize> = vec_new();
+    let mut looped: Vec<u8> = vec_new();
+    open(&mut blocks,&mut next,&mut looped,block,0);
+    while blocks.len() > 0 {
+        let top = blocks.len()-1;
+        let list = blocks[top];
+        let i = next[top];
+        let flag = looped[top];
+        if i == len(&p,list) {
+            let gone_block = vec_remove(&mut blocks,top);
+            let gone_next = vec_remove(&mut next,top);
+            let gone_flag = vec_remove(&mut looped,top);
+            continue;
+        }
+        next[top] = i+1;
+        let s = item(&p,list,i);
+        push(&mut out.stmt,s);
+        push(&mut out.block,list);
+        let ok = vec_try_reserve(&mut out.at,1) && vec_try_reserve(&mut out.looped,1);
+        assert ok;
+        vec_push(&mut out.at,i);
+        vec_push(&mut out.looped,flag);
+        // The last block opened is the first one visited.
+        let k = cg_core::kind(&p,s);
+        if k == core_ids::STMTKIND_IF {
+            let r = cg_core::part(&p,s);
+            open(&mut blocks,&mut next,&mut looped,get(&p,r,core_ids::STMTIF_ELSE_BLOCK),flag);
+            open(&mut blocks,&mut next,&mut looped,get(&p,r,core_ids::STMTIF_THEN_BLOCK),flag);
+        } else if k == core_ids::STMTKIND_WHILE {
+            open(&mut blocks,&mut next,&mut looped,cg_core::loop_body(&p,s),1);
+            open(&mut blocks,&mut next,&mut looped,cg_core::head(&p,s),flag);
+        } else if k == core_ids::STMTKIND_SWITCH {
+            let arms = get(&p,cg_core::part(&p,s),core_ids::STMTSWITCH_ARMS);
+            let mut j = len(&p,arms);
+            while j > 0 {
+                j -= 1;
+                open(&mut blocks,&mut next,&mut looped,get(&p,item(&p,arms,j),core_ids::SWITCHARM_BODY),flag);
+            }
+        }
+    }
+    out
+}
+
+// Uses of local slots are written as local * 2, plus 1 for a subscript.
+fn operand(p: &Image, o: u64, out: &mut Vec<u64>) uses alloc {
+    if cg_core::is_read(&p,o) { push(&mut out,payload(&p,o)*2); }
+}
+
+fn place(p: &Image, at: u64, out: &mut Vec<u64>) uses alloc {
+    push(&mut out,cg_core::place_local(&p,at)*2);
+    let list = cg_core::projections(&p,at);
+    for i in 0usize..len(&p,list) {
+        let proj = item(&p,list,i);
+        if tag(&p,proj) == core_ids::PROJ_INDEX { push(&mut out,payload(&p,proj)*2+1); }
+        else if tag(&p,proj) == core_ids::PROJ_RANGE {
+            push(&mut out,get(&p,payload(&p,proj),core_ids::PROJRANGE_0)*2+1);
+            push(&mut out,get(&p,payload(&p,proj),core_ids::PROJRANGE_1)*2+1);
+        }
+    }
+}
+
+fn operands(p: &Image, list: u64, out: &mut Vec<u64>) uses alloc {
+    for i in 0usize..len(&p,list) { operand(&p,item(&p,list,i),&mut out); }
+}
+
+fn arguments(p: &Image, list: u64, out: &mut Vec<u64>) uses alloc {
+    for i in 0usize..len(&p,list) {
+        let arg = item(&p,list,i);
+        if tag(&p,arg) == core_ids::ARG_VALUE { operand(&p,payload(&p,arg),&mut out); }
+        else if cg_core::is_loan(&p,arg) { place(&p,payload(&p,arg),&mut out); }
+    }
+}
+
+fn rvalue(p: &Image, s: u64, out: &mut Vec<u64>) uses alloc {
+    let k = tag(&p,get(&p,cg_core::part(&p,s),core_ids::STMTLET_RV));
+    if k == core_ids::RVALUE_NONE { return; }
+    let v = cg_core::rv(&p,s);
+    if k == core_ids::RVALUE_USE || k == core_ids::RVALUE_COERCE || k == core_ids::RVALUE_SOME
+        || k == core_ids::RVALUE_UNBOX || k == core_ids::RVALUE_UNPACK { operand(&p,v,&mut out); }
+    else if k == core_ids::RVALUE_UNARY { operand(&p,get(&p,v,core_ids::RVUNARY_ARG),&mut out); }
+    else if k == core_ids::RVALUE_CAST { operand(&p,get(&p,v,core_ids::RVCAST_ARG),&mut out); }
+    else if k == core_ids::RVALUE_REPEAT { operand(&p,get(&p,v,core_ids::RVREPEAT_ELEM),&mut out); }
+    else if k == core_ids::RVALUE_BINARY {
+        operand(&p,get(&p,v,core_ids::RVBINARY_LHS),&mut out);
+        operand(&p,get(&p,v,core_ids::RVBINARY_RHS),&mut out);
+    }
+    else if k == core_ids::RVALUE_LOAD || k == core_ids::RVALUE_LEN || k == core_ids::RVALUE_TAG { place(&p,v,&mut out); }
+    else if k == core_ids::RVALUE_STRUCT { operands(&p,get(&p,v,core_ids::RVSTRUCT_FIELDS),&mut out); }
+    else if k == core_ids::RVALUE_ARRAY { operands(&p,v,&mut out); }
+    else if k == core_ids::RVALUE_VARIANT { operands(&p,get(&p,v,core_ids::RVVARIANT_FIELDS),&mut out); }
+    else { assert false; }
+}
+
+// Replace `out` by the slots that one statement reads itself, including the
+// root of a loan or a store. Nested blocks are not entered.
+pub fn inputs(p: &Image, s: u64, out: &mut Vec<u64>) uses alloc {
+    cg_text::cut(&mut out,0);
+    let k = cg_core::kind(&p,s);
+    if k == core_ids::STMTKIND_GHOST || k == core_ids::STMTKIND_UNREACHABLE || k == core_ids::STMTKIND_BREAK
+        || k == core_ids::STMTKIND_CONTINUE { return; }
+    if k == core_ids::STMTKIND_LET { rvalue(&p,s,&mut out); return; }
+    let r = cg_core::part(&p,s);
+    if k == core_ids::STMTKIND_BOUNDSCHECK {
+        operand(&p,get(&p,r,core_ids::STMTBOUNDSCHECK_INDEX),&mut out);
+        place(&p,get(&p,r,core_ids::STMTBOUNDSCHECK_PLACE),&mut out);
+    } else if k == core_ids::STMTKIND_ASSIGN {
+        operand(&p,get(&p,r,core_ids::STMTASSIGN_SRC),&mut out);
+        place(&p,get(&p,r,core_ids::STMTASSIGN_PLACE),&mut out);
+    } else if k == core_ids::STMTKIND_CALL { arguments(&p,get(&p,r,core_ids::STMTCALL_ARGS),&mut out); }
+    else if k == core_ids::STMTKIND_IF { operand(&p,get(&p,r,core_ids::STMTIF_COND),&mut out); }
+    else if k == core_ids::STMTKIND_WHILE { operand(&p,get(&p,r,core_ids::STMTWHILE_COND),&mut out); }
+    else if k == core_ids::STMTKIND_SWITCH { operand(&p,get(&p,r,core_ids::STMTSWITCH_SCRUTINEE),&mut out); }
+    else if k == core_ids::STMTKIND_RETURN {
+        let v = get(&p,r,core_ids::STMTRETURN_VALUE);
+        if v != 0 { operand(&p,v-1,&mut out); }
+    } else if k == core_ids::STMTKIND_VARIANTCHECK { place(&p,get(&p,r,core_ids::STMTVARIANTCHECK_PLACE),&mut out); }
+    else if k == core_ids::STMTKIND_DROP { place(&p,get(&p,r,core_ids::STMTDROP_PLACE),&mut out); }
+    else if k == core_ids::STMTKIND_RANGECHECK {
+        place(&p,get(&p,r,core_ids::STMTRANGECHECK_PLACE),&mut out);
+        operand(&p,get(&p,r,core_ids::STMTRANGECHECK_LO),&mut out);
+        operand(&p,get(&p,r,core_ids::STMTRANGECHECK_HI),&mut out);
+    } else if k == core_ids::STMTKIND_SPAWN { operands(&p,get(&p,r,core_ids::STMTSPAWN_ARGS),&mut out); }
+    else if k == core_ids::STMTKIND_WITHLOCK {
+        place(&p,get(&p,r,core_ids::STMTWITHLOCK_MUTEX),&mut out);
+        arguments(&p,get(&p,r,core_ids::STMTWITHLOCK_ARGS),&mut out);
+    } else { assert false; }
+}
+
+// Append the slots that one statement can write: results, bindings, stores
+// and exclusive loans. Checked subscripts are not included.
+pub fn outputs(p: &Image, s: u64, out: &mut Vec<u64>) uses alloc {
+    let k = cg_core::kind(&p,s);
+    if k == core_ids::STMTKIND_LET { push(&mut out,cg_core::dst(&p,s)); return; }
+    if k == core_ids::STMTKIND_SPAWN { push(&mut out,get(&p,cg_core::part(&p,s),core_ids::STMTSPAWN_DST)); return; }
+    if k == core_ids::STMTKIND_ASSIGN {
+        push(&mut out,cg_core::place_local(&p,get(&p,cg_core::part(&p,s),core_ids::STMTASSIGN_PLACE)));
+        return;
+    }
+    if k == core_ids::STMTKIND_CALL || k == core_ids::STMTKIND_WITHLOCK {
+        let r = cg_core::part(&p,s);
+        let dst = get(&p,r,if k == core_ids::STMTKIND_CALL { core_ids::STMTCALL_DST } else { core_ids::STMTWITHLOCK_DST });
+        let args = get(&p,r,if k == core_ids::STMTKIND_CALL { core_ids::STMTCALL_ARGS } else { core_ids::STMTWITHLOCK_ARGS });
+        if dst != 0 { push(&mut out,dst-1); }
+        for i in 0usize..len(&p,args) {
+            let arg = item(&p,args,i);
+            if tag(&p,arg) == core_ids::ARG_MUT { push(&mut out,cg_core::place_local(&p,payload(&p,arg))); }
+        }
+        return;
+    }
+    if k != core_ids::STMTKIND_SWITCH { return; }
+    let arms = get(&p,cg_core::part(&p,s),core_ids::STMTSWITCH_ARMS);
+    for i in 0usize..len(&p,arms) { bindings(&p,get(&p,item(&p,arms,i),core_ids::SWITCHARM_PATTERN),&mut out); }
+}
+
+// Append the slots that a pattern binds.
+pub fn bindings(p: &Image, pattern: u64, out: &mut Vec<u64>) uses alloc {
+    let k = tag(&p,pattern);
+    if k == core_ids::PATTERN_SOME { if payload(&p,pattern) != 0 { push(&mut out,payload(&p,pattern)-1); } }
+    else if k == core_ids::PATTERN_BIND {
+        let binds = get(&p,payload(&p,pattern),core_ids::PATTERNBIND_BINDS);
+        for i in 0usize..len(&p,binds) { if item(&p,binds,i) != 0 { push(&mut out,item(&p,binds,i)-1); } }
+    }
+}

@@ -21,17 +21,25 @@ It can search the full `u128` range, hold selected fields fixed or choose
 among supplied data. The [literature review and measurements](learn-minimize.md)
 explain when a small evaluation budget works.
 
-For sensor recordings, the [Rust extrema API](learn-extrema.md) can search
+For sensor recordings, the [extrema modules](learn-extrema.md) can search
 under a read budget, learn a stopping threshold, or scan for sustained
 peaks and dips. Try the [Kepler, Parkfield and EEG benchmarks](learn-extrema-open.md),
 compare [learned search on unseen recordings](learn-extrema-transfer.md),
 test [multiscale search across earthquakes](learn-extrema-earthquakes.md)
 or explore [synthetic recordings](learn-extrema.md#synthetic-recordings).
 
-`kamotsu learn` can fit a function from **labeled examples** or by **running
+A learner can fit a function from **labeled examples** or by **running
 a checked Makoto function**. Both produce a separate source package with a
 public function, a sealed specification and a `learn.json` report. The
 generated code runs without the learner or the training file.
+
+There are two programs. The [Makoto learner](../selfhost/learn/general/learn.sh)
+fits functions of up to 16 booleans and integers of at most 32 bits.
+It can also [evaluate saved functions](#evaluate-and-compare-saved-functions)
+with wider integers. It needs the [self-hosted tools](../selfhost/README.md)
+and a C11 compiler.
+`kamotsu learn` handles larger integers, sequences, graphs, trees and
+starting points, and it can prove equivalence.
 
 ## Learn from input and output examples
 
@@ -40,18 +48,26 @@ The last value in each row is the answer. The learner reads only this
 table and creates a new library without loading the photometry package.
 
 ```sh
-cargo build --locked -p kamotsu
-tool="${CARGO_TARGET_DIR:-target}/debug/kamotsu"
+sh selfhost/bootstrap.sh --snapshot
 out="$(mktemp -d)"
-"$tool" learn --examples examples/learn-general/calibration.json --max-error 1 \
+sh selfhost/learn/general/learn.sh \
+    --examples examples/learn-general/calibration.json --max-error 1 \
     --as model::predict --out "$out/fit"
 cat "$out/fit/src/model.mkt" "$out/fit/src/model.spec.mkt"
-"$tool" --package "$out/fit" test
 ```
 
-The affine fit computes `2 * x0 + 10`. Three answers are exact and two
-differ by one. The command checks every supplied answer by running the
-generated code. **Agreement on a table gives no guarantee on unseen rows.**
+Set `MAKOTO_TOOLS` to use tools from another directory. The affine fit computes
+`10 + x0 * 2`. Three answers are exact and two differ by one. The command
+checks every supplied answer by running the generated code.
+**Agreement on a table gives no guarantee on unseen rows.**
+
+The `makoto-general/1` report in `learn.json` records `rows_digest` for
+the input rows in observation order. For labeled data it also records
+`labels_digest` for the corresponding outputs and `examples_digest` for
+the original file bytes. The first two hash compact matrices of integers
+with booleans encoded as 0 or 1. Changing only JSON whitespace changes
+the file digest but leaves the two matrices unchanged. All three use
+SHA-256 with the prefix `makoto.source.v1` followed by a zero byte.
 
 Use `--examples` for labeled data and `--inputs` for inputs whose answers
 should come from a teacher. A table accepts 1 to 65,536 distinct inputs,
@@ -70,8 +86,8 @@ The generated function takes scalar arguments `x0`, `x1`, … in column
 order. Multiple answers form one fixed array. The learner infers the
 smallest supported integer type covering each input column and a single
 type covering all output values. Nonnegative columns use unsigned types.
-Larger or quoted values select [exact learning](#learn-with-integers-of-any-size).
-To define a wider domain, wrap the rows in an object and specify types.
+Use [exact learning](#learn-with-integers-of-any-size) for larger or quoted
+values. To define a wider domain, wrap the rows in an object and specify types.
 
 ```json
 {
@@ -86,54 +102,88 @@ To define a wider domain, wrap the rows in an object and specify types.
 
 Each type field is optional. Use `bool`, `u8`, `u16`, `u32`, `i8`, `i16`
 or `i32`. Boolean outputs require exact matches. The default error budget
-is zero. Use `--architecture` and `--optimize` to guide the numeric
-search. Tables use static selection. Teacher queries, native timing,
-structured encoders and equivalence proofs require a teacher.
+is zero. Use `--architecture` and `--optimize` to [guide the
+search](#choose-an-architecture).
 
-The default name is `model::predict`. Without `--as`, Kamotsu creates a
-standalone library, unless the current package already has a `model` module.
-To add the function to an existing editable package, select an owned module
-with `--as`. An explicitly named, already declared target supplies
-its own signature and contract. Use the ordinary coordinate order for
-array and record fields. The report records the file digest, the ordered
-input and label digests, and the measured errors.
+The finished function runs on every input of its types with contract checks
+before the package appears. Together the types may therefore have at most
+4,294,967,296 different inputs. For a larger domain, declare narrower types
+or use [exact learning](#learn-with-integers-of-any-size). Several outputs
+form an array, which the self-hosted compiler accepts only for unsigned types.
+
+The default name is `model::predict`, and the result is a new library with
+one function. Name a package first to work on a copy of it instead.
+
+```sh
+printf '%s\n' '[[0,10],[1,12],[2,14]]' > "$out/levels.json"
+sh selfhost/learn/general/learn.sh examples/learn-general \
+    --examples "$out/levels.json" --as calibration::preview --out "$out/levels"
+```
+
+If the package declares the function, its types and contract stay as they
+are. The table must match the types, and the learned function must keep the
+contract on every input. Otherwise the function is added to its module.
+Its contract includes as many examples as `Kotowari.toml` requires.
 
 ## Learn from a function without writing a wrapper
 
-With the same shell variables, ask Kamotsu to run the calibration function
-on all 256 byte values and add `calibration::corrected_learned` to the copy.
+With the same shell variables, run the calibration function
+on all 256 byte values and add `calibration::corrected_learned` to a copy.
 
 ```sh
-"$tool" --package examples/learn-general learn \
-    --item calibration::corrected --max-error 1 \
-    --selection static --out "$out/calibration"
+sh selfhost/learn/general/learn.sh examples/learn-general \
+    --item calibration::corrected --max-error 1 --out "$out/calibration"
 cat "$out/calibration/src/calibration.mkt" "$out/calibration/learn.json"
 ```
 
 Use `--samples 32` for a repeatable subset or `--probes 32` for adaptive
 queries. Omit `--as` for the suffix `_learned`, or choose a new name in
 the same module with `--as calibration::fast`. If the default name is
-taken, provide `--as` explicitly. The input files stay unchanged.
+taken, provide `--as` explicitly. The input files stay unchanged. Add
+`--compare` to call the original on every input as well and measure the
+errors there.
+
+Parameters can be booleans and integers of at most 32 bits, arrays and
+records from the same module, also nested ones. The function needs an
+`ensures` clause and must accept every input. Functions with effects or
+`partial` are refused, and so are packages with dependencies. The self-hosted
+compiler does not accept `i8` or `i16` in records, signed or boolean arrays,
+or arrays of records yet.
+
+By default the learner measures every input, up to 65,536 of them. For a
+larger domain choose `--samples N` or `--inputs FILE`. The file holds a JSON
+array of rows such as `[[200, 5], [150, 8]]`.
 
 ### What the generated specification covers
 
-`generated_target.contract` in `learn.json` describes a newly added function.
+`specification` in `learn.json` describes what the new function promises.
 
-| Value | What the compiler checks |
+| Value | Contract |
 | --- | --- |
-| `teacher` | The original contract and its examples, copied to the new name for zero error, guarded lookup, and structured or variable-size input modes |
-| `bounded-formula` | For a fixed numeric teacher with a single integer postcondition of the form `ensures result == expression`, the result stays within the requested positive error of that expression |
-| `observations` | For labeled data and other fixed numeric approximations with positive error, the specified result bounds at up to four evenly spaced rows in observation order |
+| `existing` | The one that `--as` already had |
+| `teacher` | The original contract and its examples, copied to the new name for zero error |
+| `bounded-formula` | For a teacher with a single postcondition of the form `ensures result == expression`, the result stays within the requested positive error of that expression |
+| `observations` | For labeled data and other approximations with positive error, the specified result bounds at up to four evenly spaced rows in observation order |
 
-The last mode includes the selected input values and result bounds in
-the public source. A stricter package policy can require more than four
-rows. Supply enough distinct observations to meet its minimum example
-counts. When the budget allows every value of the first output for a
+The last kind includes the selected input values and result bounds in
+the public source. When the budget allows every value of the first output for a
 negative example, the specification fixes one prediction there so the
-compiler can check a forbidden outcome. All modes separately replay
-the emitted code on **every** observation. Supply a predeclared target
-when callers need a specific contract. A review pin on an existing package
-must match both sides, so adding a declaration changes that review.
+compiler can check a forbidden outcome. In each case the generated code also
+runs on **every** observation. Supply a predeclared target
+when callers need a specific contract.
+
+The learner compiles the new package with contract checks and runs the
+function on every possible input. It also runs the package tests and
+checks the companion examples, including `admits` and `forbids` proposals.
+For some Boolean inputs and array results it builds a
+[private example checker](../selfhost/maintainer/learner-examples/README.md).
+If a test fails, the learner tries the next candidate when available.
+It publishes only after rechecking the locked source, manifest and policy.
+If no candidate passes, the output directory stays absent.
+
+These are execution checks. The self-hosted source prover cannot yet
+translate the generated signed 64-bit bodies into proof obligations.
+The separate `kamotsu learn` command supports proof replay.
 
 ## Learn a starting point
 
@@ -242,11 +292,13 @@ result is also what makes a proved error bound possible. A `requires` clause
 limits the sampled inputs, and the learned function repeats it.
 
 Observations, coefficients, thresholds, predictions and errors stay exact
-integers from the JSON file to the generated source. Kamotsu uses this
-path when a table has quoted integers or values beyond 32 bits, or when
-the function in a Makoto 0.2 package has an integer wider than 32 bits.
-Small machine types keep the fitter described above. Byte selectors that
-[`bit-tree`](#learn-binary-decisions-on-wide-records) supports also keep it.
+integers from the JSON file to the generated source. `kamotsu learn --examples`
+uses this exact path for every table, including small integers. To infer
+small machine types or fit Boolean data, use
+[`sh selfhost/learn/general/learn.sh --examples`](#learn-from-input-and-output-examples).
+For `--item`, Kamotsu uses exact learning when the function in a Makoto 0.2
+package has an integer wider than 32 bits. Byte selectors that
+[`bit-tree`](#learn-binary-decisions-on-wide-records) supports keep their own path.
 
 Write large values as decimal strings. Bare JSON integers of any length
 are also read exactly. Fractions and exponents are errors. An integer column
@@ -315,47 +367,77 @@ All large numbers are decimal strings.
 
 ## Evaluate and compare saved functions
 
-The output directory is an ordinary package and the saved model. A new
-process can run any checked function in it on new inputs.
+The output directory is an ordinary library. Run a saved function in
+a new process by giving the [evaluator](../selfhost/learn/evaluate/README.md)
+its package, name and inputs. The first command uses the table fit from
+[the first example](#learn-from-input-and-output-examples). The second
+calls a private function with two arbitrary-precision arguments.
 
 ```sh
-kamotsu learn --evaluate --item cost::calculate --input '["1208925819614629174706176"]'
-kamotsu --package learned learn --evaluate --item cost::calculate_learned \
-    --inputs rows.json
+sh selfhost/learn/general/learn.sh "$out/fit" --evaluate --item model::predict --input 200
+sh selfhost/learn/general/learn.sh examples/learn-bigint --evaluate \
+    --item cost::calculate --input '["340282366920938463463374607431768211456","-5"]'
 ```
 
-`--input` takes one row and `--inputs` a JSON list of rows, in the
-coordinate order of array elements and record fields. A function that was
-learned from a table is called `model::predict` unless you chose a name.
+`--input` takes one JSON row. `--inputs` reads a regular file containing
+1 to 65,536 distinct rows, up to 16 MiB. Give array elements in index
+order and record fields in declaration order. Quote large integers if
+your JSON tool would round them. Each side of the signature can have
+up to 256 Boolean or integer coordinates, including `BigInt` and `BigUint`.
 
-Add `--as` to compare two functions. `--model` names the package that holds
-the learned one. Without it both come from the current package.
+Add `--as` to compare two functions with matching coordinate types. By
+default both come from the same package. With `--model` the second one
+comes from another directory.
 
 ```sh
-kamotsu learn --evaluate --item cost::calculate \
-    --as cost::calculate_learned --model learned --inputs rows.json
+sh selfhost/learn/general/learn.sh examples/learn-general \
+    --item calibration::corrected --as calibration::preview \
+    --max-error 1 --compare --out "$out/sensor"
+printf '%s\n' '[[0],[100],[255]]' > "$out/rows.json"
+sh selfhost/learn/general/learn.sh examples/learn-general --evaluate \
+    --item calibration::corrected --as calibration::preview \
+    --model "$out/sensor" --inputs "$out/rows.json" --max-error 1
 ```
 
-Each row shows both outputs and the exact error, learned minus original.
-The last line gives the number of exact rows, the maximum error and the
-total error. With `--max-error N` a larger error exits with status 1. Add
-`--message-format json` before `learn` for a `makoto.learn.evaluate.v1`
-report. These numbers are measurements on the given rows.
+Here the signed errors (learned minus original) are 0, 1 and 0. The
+summary counts exact rows and gives the maximum and sum of absolute
+errors over all output coordinates. A missed `--max-error` prints the
+full comparison and exits with status 1. A rejected row or failed
+contract produces no report.
+
+The [execution meter](../selfhost/learn/evaluate/meter/README.md)
+allows 10,000,000 steps and 2,000 active calls per function and input
+row. It counts only the path taken. Saved functions can use dynamic
+exclusive ranges, `while` with a decreasing measure and direct integer
+recursion on a decreasing unsigned argument. If either function exceeds
+a limit, the evaluator reports the failing input and withholds the
+entire comparison. Each contract clause has a separate limit of
+2,000,000 specification steps and 1,000 nested specification calls.
+An unknown operand can still lead to a definite answer. For example,
+a later witness settles an existential quantifier. The evaluator
+withholds results if any check remains undecidable.
+
+Add `--message-format json` for `makoto-evaluate/1` with source lock
+digests. With [`--package-review`](../selfhost/learn/review/README.md),
+each item also carries the package's source inventory digest (`sources`)
+and candidate specification digest (`review_digest`). In this example,
+training changes the body of `preview` and keeps its specification.
+The source digests differ and the review digests match. A package with
+an unsealed public function gets a null review digest.
+
+The evaluator checks contracts on the supplied calls. It issues no proof
+or approval. The separate command `kamotsu --message-format json learn --evaluate`
+still supplies the `makoto.learn.evaluate.v1` format.
 
 ## Try an example
 
-Build the tools in the same checkout and run from the repository root.
+Run this from the repository root with the `out` directory from above.
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/target/learn-demo"
-cargo build --release --locked -p kamotsu -p makotoc
-tools="$CARGO_TARGET_DIR/release"
-out="$(mktemp -d)"
-"$tools/kamotsu" --package examples/learn-general learn \
-    --item contrast::distance --as contrast::preview \
-    --architecture auto --max-error 0 --out "$out/contrast"
+sh selfhost/learn/general/learn.sh examples/learn-general \
+    --item contrast::distance --as contrast::preview --compare \
+    --out "$out/contrast"
 cat "$out/contrast/src/contrast.mkt" "$out/contrast/learn.json"
-"$tools/kamotsu" --package "$out/contrast" test --native
 ```
 
 The two arguments of `distance` are bytes. The learner queries all 65,536
@@ -363,6 +445,15 @@ pairs. The result first falls, then rises as one argument crosses the other.
 One rectified linear unit (ReLU) and a linear term are enough to capture this
 turn. You can force an affine model by passing `--architecture affine` and
 a fresh output path. No single affine model can meet the zero-error budget.
+
+The commands for the other models below still come from the Rust package
+manager. Build it in the same checkout.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target/learn-demo"
+cargo build --release --locked -p kamotsu -p makotoc
+tools="$CARGO_TARGET_DIR/release"
+```
 
 The [photometry examples](../examples/learn-general/README.md) also cover
 thresholds, a record and approximate sensor calibration. The
@@ -419,18 +510,17 @@ in Makoto. The launchers use a POSIX shell, jq, Clang and the tools built
 from this checkout. Suites with vectorized or specialized calling conventions
 link C batch loops to the generated library. The graph stopping suites
 [link the fitted package directly](../examples/learn-function-table/bench/src/main.mkt).
-The timing reports include raw pairs for independent checks. The
-[classifier checks](../examples/learn-geometry/bench/run.sh) exercise the
-public C interface and directly linked functions on every byte pair.
+The timing reports include raw pairs for independent checks.
 See the [driver guide](../tools/bench/README.md) for the fixture checks and
 the dependencies of the separate scaling and release suites.
 
 ```sh
-for suite in learn learn-general learn-graph learn-features learn-deep-graph learn-deep-features learn-hidden learn-outputs learn-variable-graph learn-fold learn-hidden-fold learn-tree-outputs learn-sequence-switch learn-length-graph learn-length-tree learn-sequence-graph learn-sequence-tree learn-stream-graph learn-stream-tree learn-stream-count learn-stop-graph learn-stop-tree learn-predicate-graph learn-predicate-tree learn-custom-stop learn-fusion learn-function-graph learn-function-tree learn-function-table learn-nested-fusion learn-allocations learn-generalize-graph learn-generalize-tree learn-dependent-fusion; do
+for suite in learn learn-graph learn-features learn-deep-graph learn-deep-features learn-hidden learn-outputs learn-variable-graph learn-fold learn-hidden-fold learn-tree-outputs learn-sequence-switch learn-length-graph learn-length-tree learn-sequence-graph learn-sequence-tree learn-stream-graph learn-stream-tree learn-stream-count learn-stop-graph learn-stop-tree learn-predicate-graph learn-predicate-tree learn-custom-stop learn-fusion learn-function-graph learn-function-tree learn-function-table learn-nested-fusion learn-allocations learn-generalize-graph learn-generalize-tree learn-dependent-fusion; do
     "examples/$suite/benchmark.sh" \
         --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
         --report "$out/$suite.json" || break
 done
+sh examples/learn-general/benchmark.sh --report "$out/learn-general.json"
 for suite in learn-length-graph learn-length-tree learn-sequence-graph learn-sequence-tree learn-stream-graph learn-stream-tree learn-stop-graph learn-stop-tree learn-custom-stop learn-function-graph learn-function-tree learn-generalize-graph learn-generalize-tree; do
     "examples/$suite/benchmark.sh" --all-inputs \
         --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
@@ -472,10 +562,21 @@ examples/learn-dependent-fusion/benchmark.sh --flat \
 examples/learn-dependent-fusion/benchmark.sh --flat --failures \
     --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
     --report "$out/flat-failures.json"
-for suite in learn-shapes learn-relay learn-geometry learn-conic learn-radial; do
+for suite in learn-shapes learn-relay; do
     "examples/$suite/benchmark.sh" \
         --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
         --report "$out/$suite.json" || break
+done
+```
+
+The learners written in Makoto need only the
+[self-hosted tools](../selfhost/README.md) and a C11 compiler. Their
+[shared launcher](../selfhost/learn/plane/compare.sh) compares each original
+and learned function with a separate formula on every byte pair.
+
+```sh
+for suite in learn-geometry learn-conic learn-radial; do
+    "examples/$suite/benchmark.sh" --report "$out/$suite.json" || break
 done
 ```
 
@@ -486,43 +587,87 @@ It also runs a worker with a 64 KiB stack and a nonzero reading only at
 the deepest node.
 The relay driver checks unseen examples separately from the timing batch.
 
-To measure the Rust learner separately from compilation and proof replay,
-run the [structured benchmark](../crates/makoto-learn/examples/structured.rs).
+To measure graph and tree fitting separately from compilation and proof
+replay, run the [self-hosted benchmarks](../selfhost/learn/hidden-check.sh)
+with a [bootstrapped seed](../selfhost/README.md#start-without-rust).
+After a warm-up, four studies report the median of nine runs. The
+[learned length study](../selfhost/learn/length/study.mkt) uses eleven
+runs and times fitting, filtering, repetition and empty results separately.
 
 ```sh
-cargo run --locked --release -p makoto-learn --example structured
-cargo run --locked --release -p makoto-learn --example hidden_graph
-cargo run --locked --release -p makoto-learn --example structured_outputs
-cargo run --locked --release -p makoto-learn --example tree_outputs
-cargo run --locked --release -p makoto-learn --example learned_length
-cargo run --locked --release -p makoto-learn --example sequence -- --jsonl
-cargo run --locked --release -p makoto-learn --example stream -- --jsonl
-cargo run --locked --release -p makoto-learn --example stop -- --jsonl
-cargo run --locked --release -p makoto-learn --example predicate -- --jsonl
-cargo run --locked --release -p makoto-learn --example function -- --jsonl
-cargo run --locked --release -p makoto-learn --example generalize -- --jsonl
+sh selfhost/learn/hidden-check.sh target/selfhost/makoto-seed
 ```
 
-The [sequence benchmark](../crates/makoto-learn/examples/sequence.rs)
-checks the optimized decoder against a dense Rust implementation of
-the same fitted model. The Makoto drivers compare the generated source
-to each teacher. They include compilation checks and proof replay before
-timing inference.
-The [learned length benchmark](../crates/makoto-learn/examples/learned_length.rs)
-times fitting, filtering, repetition and empty results separately.
-The [tree output benchmark](../crates/makoto-learn/examples/tree_outputs.rs)
-checks up to eight outputs per node on balanced trees and deep chains.
-The Rust drivers report median times after a warm-up. Each sparse graph
-fit uses 48 graphs with 9, 1,024 or 4,096 vertices. Only nine vertices can
+The [structured benchmark](../selfhost/learn/structured/study.mkt)
+fits 48 graphs with 9, 1,024 or 4,096 vertices. Only nine vertices can
 reach the root in eight hops. A second fit combines eight hops with two
 node and two edge features and checks 80 unseen chains. The last measurement
 times iterative prediction over 262,144 linked tree nodes.
-The [hidden state benchmark](../crates/makoto-learn/examples/hidden_graph.rs)
+The [tree output benchmark](../selfhost/learn/hidden_fold/study.mkt)
+checks up to eight outputs per node on balanced trees and deep chains.
+The [hidden state benchmark](../selfhost/learn/hidden_graph/study.mkt)
 tests widths two through four, including signed readouts, an update
 that mixes channels before clipping and large disconnected graphs.
-The [structured outputs benchmark](../crates/makoto-learn/examples/structured_outputs.rs)
+The [structured outputs benchmark](../selfhost/learn/structured_outputs.mkt)
 measures fitting and predicting three graph outputs at the root and at
 every vertex, then tests two to four hidden channels on a deep tree.
+
+The [sequence benchmark](../selfhost/learn/sequence/study.mkt)
+checks the optimized decoder against a [dense implementation](../selfhost/learn/sequence/dense.mkt)
+of the same model and [independent teacher formulas](../selfhost/learn/sequence/fixtures.mkt).
+It times 16 batches per case and alternates which decoder runs first.
+The JSON Lines report always lists the dense time first in each pair.
+Run the checks or build a new executable to save the raw samples.
+
+```sh
+sh selfhost/learn/sequence/check.sh target/selfhost/makoto-seed
+sh selfhost/learn/hidden-build.sh target/selfhost/makoto-seed sequence target/sequence
+target/sequence --jsonl
+```
+
+The [stream benchmark](../selfhost/learn/stream/study.mkt) fits counts
+from a supplied horizon, raw feature sums or the size of a tree. Each
+timed prediction includes encoding the input and collecting the result.
+The first time in a pair measures reading one row at a time. The second
+measures bulk collection. Both must match the [teacher bytes](../selfhost/learn/stream/cases.mkt)
+before and after timing.
+
+```sh
+sh selfhost/learn/stream/check.sh target/selfhost/makoto-seed
+sh selfhost/learn/hidden-build.sh target/selfhost/makoto-seed stream target/stream
+target/stream --jsonl
+```
+
+The [stopping benchmark](../selfhost/learn/stop/study.mkt) compares
+checking the rule before each row with computing the crossing directly
+when the two values approach each other by unit steps. It also measures
+an unseen input that would repeat indefinitely without a limit.
+
+```sh
+sh selfhost/learn/stop/check.sh target/selfhost/makoto-seed
+sh selfhost/learn/hidden-build.sh target/selfhost/makoto-seed stop target/stop
+target/stop --jsonl
+```
+
+The [predicate](../selfhost/learn/predicate/study.mkt),
+[full-position](../selfhost/learn/function/study.mkt) and
+[generalization](../selfhost/learn/function/generalize.mkt) studies
+compare collecting individual rows with bulk prediction. The checks
+run the module tests and validate both report formats. Use new output
+paths for the executables that produce raw timing samples.
+
+```sh
+sh selfhost/learn/predicate/check.sh target/selfhost/makoto-seed
+sh selfhost/learn/function/check.sh target/selfhost/makoto-seed
+sh selfhost/learn/function/generalize-check.sh target/selfhost/makoto-seed
+for study in predicate function generalize; do
+    sh selfhost/learn/hidden-build.sh target/selfhost/makoto-seed "$study" "target/$study" || exit 1
+    "target/$study" --jsonl || exit 1
+done
+```
+
+The native example drivers compare the generated source to each teacher.
+They include compilation checks and proof replay before timing inference.
 The [interpreter benchmark](../examples/learn-fold/README.md#benchmark-the-interpreter)
 runs learned Makoto code on a small worker stack with contracts enabled.
 
@@ -603,10 +748,25 @@ other discovery modes, native timing, probes and structured options.
 The teacher must accept complete records including the zero record.
 The initial N records are followed by up to 65,536 additional calls.
 
-The [fitter](../crates/makoto-learn/src/memory/fit.rs) isolates fields
-with observed effects by changing groups of fields. It views those
-scalars as the axes of an array. At most 256 points in a region means
-it can record every entry. In a larger region it samples six contexts,
+The standalone [Makoto learner](../selfhost/learn/memory/memory.mkt)
+takes row-major unsigned observations, column widths, labels and the
+output width. Check each row's length before flattening it. Supply a
+module named `oracle` with a `Teacher` and a fallible
+`query(&mut Teacher, &[u64]) -> Option<u64>`. Pass a mutable teacher
+and a fresh `memory::report()` after the four data arguments to
+`memory::learn`. The report counts attempted calls. When a query returns
+`None`, the status is `cache::TEACHER`. Keep any detailed diagnostic
+in the [teacher](../selfhost/learn/memory/oracle.mkt).
+On success, `model::predict` needs only the frozen model and the input
+row. Run the standalone
+client with `sh selfhost/learn/memory/check.sh target/selfhost/makoto-seed`.
+The Kamotsu command still uses its [wide record adapter](../crates/kamotsu/src/commands/learn/bit_tree.rs)
+and the [legacy fitter](../crates/makoto-learn/src/memory/fit.rs).
+
+The fitter isolates fields with observed effects by changing groups
+of fields. The [region builder](../selfhost/learn/memory/regions.mkt)
+views those scalars as the axes of an array. It records every entry in
+regions of up to 256 points. In a larger region it samples six contexts,
 including opposite corners. It compares how much the whole result
 changes when each field moves between its endpoints. A large change
 suggests an axis to divide. It searches for a crossing halfway through
@@ -616,7 +776,7 @@ input range.
 Two regions with the same shape and matching sampled differences from
 their starting answers can share the same block. A constant region can
 omit all entries. These are assumptions about unmeasured values. The
-frozen [predictor](../crates/makoto-learn/src/memory.rs) must reproduce
+frozen [predictor](../selfhost/learn/memory/model.mkt) must reproduce
 all initial rows, field probes and block queries before code generation.
 Rare effects, nonmonotone changes and accidental sample matches can
 defeat the search. The implementation limits query count, storage,
@@ -633,18 +793,55 @@ return that answer. At a table add the selected entry in row-major order,
 last axis fastest. Signed offsets are stored as decimal strings.
 
 The renderer can emit the table and range tests directly. An optional
-[packing pass](../crates/makoto-learn/src/memory/pack.rs) can replace
+[packing pass](../selfhost/learn/memory/pack.mkt) can replace
 them with word operations only after checking equivalence over the entire
 stored partition. Packing has no role in learning or prediction.
 Kamotsu compares the memory, generated code and teacher on the initial
 observations and two held-out panels. Proof replay separately checks
 the generated code against the declared contract.
 
+### Fit a memory in a library
+
+The [self-hosted command](../selfhost/learn/memory/learn.sh) works on a
+standalone library with no dependencies or `src/main.mkt`. Choose two
+distinct public functions in the same module. Both need matching input
+and output types, sealed postconditions and no preconditions or effects.
+The teacher must be independent of the target. Parameter names may differ.
+Use trusted sources since fitting runs the teacher and the library's tests.
+
+For ordinary unsigned records, run the command with the checked compiler
+in `target/selfhost`. The [Reading example](../selfhost/learn/memory/wide/cases/src/tone.spec.mkt)
+has an optional array field that needs a [private compiler build](../selfhost/maintainer/array-options/README.md).
+From the repository root after bootstrapping, run
+
+```sh
+work=$(mktemp -d)
+sh selfhost/maintainer/array-options/build.sh target/selfhost/makoto-seed "$work/dev" check
+MAKOTO_MEMORY_CHECKED="$work/dev/checked" sh selfhost/learn/memory/learn.sh \
+    selfhost/learn/memory/wide/cases --item tone::exact --as tone::preview \
+    --samples 512 --max-error 0 --out "$work/fitted"
+```
+
+The command accepts 2 through 65,536 initial samples within the training
+budget. It locks the input, replaces only the target body in a copy and
+repeats the fit. The teacher, stored model and generated function must
+agree on every training row, 4,096 random rows and 512 boundary rows.
+The candidate must also pass its own tests and companion examples.
+Use a new output directory. It receives `Kamotsu.toml`, `src` and
+`learn.json`. In this example `tone::preview` returns `r.signal.level`.
+
+The `makoto-memory/1` report contains the fitted model and sampled
+validation results. Each panel records its seed and a SHA-256 digest
+of the input rows serialized as little-endian 64-bit words. Add
+[`--measure-core`](#measure-a-record-reader) to include the teacher
+identity and interpreter step totals for supported record readers.
+The command does not issue a proof or a release.
+
 ## Induce an expression from whole values
 
 Use `--induce --samples N --max-error 0` with the unsigned wide record
 layout below. This mode excludes architecture and optimization flags, the
-other discovery modes, native timing, radial probes and structured options. It
+other discovery modes, native timing and structured options. It
 uses the checked teacher to label N complete records and up to 65,536
 additional queries, which may include repeats and the all-zero record.
 Every call must succeed.
@@ -1290,45 +1487,125 @@ The fit is bounded by 131,072 input bits, 64 MiB of packed bit columns,
 escape the sample. A greedy split can miss a compact tree. Use the sealed
 postcondition to specify any required behavior beyond the observations.
 
+### Fit bit trees in a library
+
+The [self-hosted command](../selfhost/learn/bit_tree/learn.sh) fits a
+standalone library with two existing functions in one module. Supply
+an unrestricted teacher and a separate target of the same type. They
+can use different parameter names. After bootstrapping, try the
+[wide record example](#fit-a-memory-in-a-library) with the same private
+compiler for optional arrays.
+
+```sh
+work=$(mktemp -d)
+sh selfhost/maintainer/array-options/build.sh target/selfhost/makoto-seed "$work/dev" check
+MAKOTO_BIT_TREE_CHECKED="$work/dev/checked" sh selfhost/learn/bit_tree/learn.sh \
+    selfhost/learn/memory/wide/cases --item tone::exact --as tone::preview \
+    --samples 512 --max-error 0 --measure-core --out "$work/fitted"
+```
+
+The [Makoto fitter](../selfhost/learn/bit_tree/forest.mkt) chooses 32
+bits in column 29. The [renderer](../selfhost/learn/bit_tree/render.mkt)
+reduces them to `r.signal.level`. For libraries supported by the pinned
+compiler, omit the compiler override. Allow 2 through 65,536 training
+rows within the limits above. Generated bodies are limited to 262,144 bytes.
+
+The command repeats the fit in a copy of the package, checks the
+three panels and runs the library tests and examples. It writes the
+changed library and `learn.json` to a new directory. The
+`makoto-bit-tree/1` report records the trees in low-to-high bit order,
+active columns, panel seeds and row digests. These are runtime checks.
+Proof replay and automatic model selection still require the Kamotsu command.
+
+### Measure a record reader
+
+Both library commands accept `--measure-core`. The [reader](../selfhost/learn/identity/lower/main.mkt)
+uses the locked input accepted by the checked compiler. It supports
+one Copy record passed by value or shared reference, a field projection
+returning a word, and forwarding calls by shared reference in the same
+module. Both the teacher and the emitted function must be supported.
+If a requested measurement fails, the command leaves the output directory
+absent. Omit the flag for other bodies, including conditional expressions.
+
+In the example above, `learn.json` includes the following fields.
+
+| Field | Value |
+| --- | --- |
+| `teacher_model` | `sha256:93c6c8fc34b62baa39d7354d73043154a93a806e75bdfcbe4934483ba9ad9313` |
+| `validation.teacher_steps` | 10,240 |
+| `validation.candidate_steps` | 10,240 |
+
+The digest covers the teacher's executable Core and reachable layouts.
+The command checks that rewriting the target preserved the teacher.
+The [counter](../selfhost/learn/identity/src/steps.mkt) charges one step
+per reached statement, including statements in callees at each call.
+Both functions load a field and return it on all 5,120 rows. The original
+`tone::preview` forwarded to the teacher and would cost four steps per
+row. The totals exclude fitting, extra queries and package tests.
+
+## Learn one discrete action
+
+Use the standalone [action module](../selfhost/learn/action/action.mkt)
+to choose a single byte-valued action from an unsigned record. The caller
+defines the action IDs and implements any effects. See the
+[client and tests](../selfhost/learn/action/study.mkt) for examples.
+
+Pass `action::fit(&rows, &widths, &labels, &mut info)` a row-major
+`u64` array, a `usize` width per column, one `u64` label in 0 through
+255 per row and a report from `action::report()`. Check individual row
+lengths before flattening. On failure the result is `None` and
+`info.status` identifies the refusal. On success,
+`action::predict(&model, &row)` reads only fields on the selected path.
+It returns `None` if a required field is missing.
+
+The fitter accepts 1 to 65,536 rows and widths from 1 to 64. For each
+64-bit field it tries comparisons against powers of two before single
+bits. These extra tests and any word padding count toward the limits of
+131,072 input bits and 64 MiB of packed columns. Each output bit needs
+observations covering every combination of its selected inputs. Together
+the output bits can select at most 16 tests. Greedy fits sample up to
+4,096 distinct projections. The bounded fit uses every projection.
+The selected tree has depth at most eight and must reproduce every
+original label. Check unseen records separately.
+
 ## Choose inputs adaptively
 
 Use `--probes N` when the teacher is expensive and nearby inputs may have
-similar responses. Kamotsu prepares the input pool as above and fits the
-model using only the measured responses. It queries N distinct row indices
-unless [geometry](#learn-coordinates-for-generated-code),
-[conic](#learn-a-curved-boundary) or [radial](#learn-rings-and-nested-boundaries)
-stops early. The source package needs
-no geometry library.
+similar responses. The learner prepares the input pool as above and fits the
+model using only the measured responses. It queries N distinct row indices.
+Both the Makoto learner and `kamotsu learn` have this option.
+The learners for [sums and differences](#learn-coordinates-for-generated-code),
+[curved boundaries](#learn-a-curved-boundary) and
+[rings](#learn-rings-and-nested-boundaries) have their own commands and can
+stop early.
 
 ```sh
-"$tools/kamotsu" --package examples/learn-general learn \
-    --item exposure::band --as exposure::preview --max-error 0 \
-    --architecture tree --probes 32 --selection static --out "$out/bands"
+sh selfhost/learn/general/learn.sh examples/learn-general \
+    --item exposure::band --as exposure::preview \
+    --architecture tree --probes 32 --out "$out/bands"
 cat "$out/bands/src/exposure.mkt" "$out/bands/learn.json"
 ```
 
 This example starts with all 256 possible byte values and follows changes
 in the exposure band. The tree must still satisfy every band in the sealed
-specification. Two probes leave too little information and verification
-rejects the candidate. For a larger example, `--samples 2048 --probes 32`
+specification. Two probes leave too little information and the final check
+rejects every candidate. For a larger example, `--samples 2048 --probes 32`
 uses 32 responses from a generated pool of up to 2,048 rows. With
 `--inputs FILE` the pool is the entire file in its original order.
 
-* N must fit in the pool. The range is 2–256, extending to 4,096 with
-  `--probe-prior subunit` or 16,384 with `--probe-prior clipped`.
-  Each probe returns **all** output
+* N must fit in the pool. The range is 2–256. Each probe returns **all** output
   coordinates. Every pool row is type checked and encoded. This can cost
   more than evaluating a cheap teacher directly.
-* Probes support numeric inputs and the [fixed feature encoders](#train-on-variable-sized-arguments)
-  below. With probes, `auto` searches numeric models on those features.
-  Explicit `gnn`, `fold`, `--hops`, `--hidden-width` and `--keys` are
+* In `kamotsu learn` probes also support the [fixed feature encoders](#train-on-variable-sized-arguments)
+  below. There, `auto` searches numeric models on those features.
+  With probes, explicit `gnn`, `fold`, `--hops`, `--hidden-width` and `--keys` are
   incompatible. The ordinary input limits apply before selection.
-* The budget covers training queries. Contract checks, package tests and
-  native timing may execute the teacher separately. Use `--selection static`
-  to skip timing. The pre-refit split is drawn from adaptively selected
+* The budget covers training queries. Contract checks and `--compare` execute
+  the teacher separately, and so do package tests and native timing in
+  `kamotsu learn`. Use `--selection static` there to skip timing. The pre-refit split is drawn from adaptively selected
   rows and cannot measure accuracy on an independent population.
 
-The [default sampler](../crates/makoto-learn/src/geometry.rs) scales each feature
+The [default sampler](../selfhost/learn/geometry/views.mkt) scales each feature
 to its observed range in the pool. It begins near the low corner, then
 visits the farthest row. For multiple varying features it compares three
 ways to predict the next response, initially giving each a third of the weight.
@@ -1349,8 +1626,22 @@ probe goes to a farthest remaining row. Equal scores prefer earlier rows.
 This strategy can miss a narrow spike entirely. The weights describe
 predictive performance within this search and carry no coverage guarantee.
 
-Inspect `validation.probes` for the ordered zero-based `indices`, original
-pool size, sampling method, feature matrix digest and final `views`.
+You can also call the sampler from your own Makoto code. Use `views::start(&pool, features, budget)`
+with 2–65,536 rows of 1–16 features in a flat row-major array. For signed
+cells, apply `views::ordered` to each input and label. An invalid shape
+or budget returns `None`. Otherwise, read `row = state.next` and stop at
+`forms::NONE`. Measure only that row and pass the whole label to
+`views::observe(&mut state, row, &label)`. A wrong row or a change in
+output width returns false and leaves the request outstanding.
+The [geometry learner](../selfhost/learn/geometry/learn.mkt)
+uses the scalar interface when it resumes a cut search. `kamotsu learn` still
+uses the [Rust sampler](../crates/makoto-learn/src/geometry.rs) to collect
+typed arguments, step counts and reports.
+
+Inspect `observations.probes` in `learn.json` for the ordered zero-based
+`indices`, original pool size, sampling method and final `views`. In the
+report of `kamotsu learn` they are under `validation.probes`, with a digest of
+the feature matrix.
 Axis numbers and projection coefficients use normalized feature order.
 `validation.rows_digest` covers the selected rows in measurement order.
 For variable inputs `validation.inputs_digest` identifies the original
@@ -1359,22 +1650,33 @@ finite domain was observed. [Compare equal budgets](../examples/learn-general/RE
 
 ## Learn coordinates for generated code
 
-Choose `--architecture geometry` for thresholds on combinations of readings.
-For example, the following command learns a tolerance band from byte pairs.
-The generated function computes the two signed differences `5*a - 3*b` and
-`3*b - 5*a`, takes their maximum and compares it to 70. The slopes, choice
-of coordinates and thresholds come from the observations. The contract is
-checked separately before publication.
+Use the [geometry learner](../selfhost/learn/geometry/learn.sh) for
+thresholds on combinations of readings. It is a separate program written in
+Makoto. The following command learns a tolerance band from byte pairs. The
+generated function takes the absolute value of `5*a - 3*b` and compares it
+to 70. The slopes, choice of coordinates and thresholds come from the
+observations. The contract is checked separately before publication.
 
 ```sh
-"$tools/kamotsu" --package examples/learn-geometry learn \
-    --item band::classify --as band::preview --max-error 0 \
-    --architecture geometry --probes 24 --selection static --out "$out/band"
+sh selfhost/learn/geometry/learn.sh examples/learn-geometry \
+    --item band::classify --as band::preview --probes 24 --out "$out/band"
 cat "$out/band/src/band.mkt" "$out/band/learn.json"
 ```
 
-The [fitter](../crates/makoto-learn/src/oblique.rs) builds a tree on integer
-coordinates. It considers individual readings, weighted sums and differences
+Both functions must be in one module and take the same 1 to 16 features, as
+separate values, one array or one record from that module. A feature is a
+`bool`, `u8`, `i8`, `u16` or `i16`, and together they may have at most
+65,536 different inputs. The self-hosted compiler does not accept `bool` in
+arrays, or `i8` and `i16` in arrays and records, yet. The output is a `bool`
+or an integer of at most 32 bits. The rules for contracts, effects and packages
+are those of the [conic learner](#learn-a-curved-boundary). So are the run
+over every possible input, `--compare` and `--examples`. A table may have
+types with up to 16,777,216 different inputs. The learned function always
+matches every observation, so there is no `--max-error`.
+
+The [fitter](../selfhost/learn/geometry/tree.mkt) builds a tree of depth at
+most eight on integer [coordinates](../selfhost/learn/geometry/forms.mkt).
+It considers individual readings, weighted sums and differences
 of pairs, their absolute values and pairwise maxima or minima. With two
 features, two distinct labels and up to 256 observations it also infers a
 separating direction. For a straight cut, every pair from opposite classes
@@ -1385,36 +1687,40 @@ classes have disjoint ranges, with coefficients up to 16 in magnitude.
 Different branches can use different coordinates. Only the coordinates
 needed by the selected tree appear in the generated source.
 
-With `--probes N`, N is a cap. The [sampler](../crates/makoto-learn/src/oblique/queries.rs)
-starts at the lexicographically smallest row and looks for a second response.
+`--probes N` is a cap from 2 to 256 and defaults to 64. The
+[sampler](../selfhost/learn/geometry/cuts.mkt) starts at the
+lexicographically smallest row and looks for a second response.
 It then queries rows where competing cuts disagree, favoring roughly even
 splits. Before stopping in two dimensions it also checks other directions
 consistent with the observed labels. A third response or a lack of viable
-cuts switches to the default sampler, keeping all previous observations.
-Omit `--probes` to fit on the ordinary input set without adaptive selection.
+cuts switches to [interpolation](../selfhost/learn/geometry/views.mkt), the
+method of the [default sampler](#choose-inputs-adaptively), keeping all
+previous observations. `--probes all` calls the original on every input.
 The extra work scales with the size of the pool and the number of directions.
 
 In `learn.json`, tree feature indices refer to `model.coordinates`. Each
 entry is one linear form (`first`) or the maximum of `first` and `second`.
-With probes, `validation.probes` records the budget, indices, stopping reason
-(`agreement`, `budget` or `interpolation`) and number of extra queries for
-inferred directions (`refinements`). The `remaining` counts track the initial
-set of oriented cuts only. A zero can still leave other directions to test.
-Agreement covers the surviving cuts on the pool. An isolated exception can
-still be missed. Use a sufficiently strong contract or an independent check
-for unseen inputs. See the [examples and exhaustive checks](../examples/learn-geometry/README.md).
+`probes` records the budget, indices, stopping reason
+(`agreement`, `budget`, `interpolation` or `complete`) and number of extra
+queries for inferred directions (`refinements`). The `remaining` counts track
+the initial set of oriented cuts only. A zero can still leave other directions
+to test. Agreement covers the surviving cuts on the pool. An isolated
+exception can still be missed. Use a sufficiently strong contract or
+`--compare`. See the [examples and exhaustive checks](../examples/learn-geometry/README.md).
 
 ## Learn a curved boundary
 
-Use `--architecture conic` when two sensor readings jointly determine a
-binary decision. The [examples](../examples/learn-conic/README.md) include
-a disk, two ellipses and a saddle. Each run infers the center, orientation,
-curvature and cutoff from observed values. It receives no shape name.
+Use the [conic learner](../selfhost/learn/conic/learn.sh) when two sensor
+readings jointly determine a binary decision. It is written in Makoto and
+runs separately from `kamotsu learn`. The
+[examples](../examples/learn-conic/README.md) include a disk, two ellipses
+and a saddle. Each run infers the center, orientation, curvature and cutoff
+from observed values. It receives no shape name.
 
 ```sh
-"$tools/kamotsu" --package examples/learn-conic learn \
-    --item rotated::classify --as rotated::preview --max-error 0 \
-    --architecture conic --probes 48 --selection static --out "$out/rotated"
+sh selfhost/bootstrap.sh --snapshot
+sh selfhost/learn/conic/learn.sh examples/learn-conic \
+    --item rotated::classify --as rotated::preview --probes 48 --out "$out/rotated"
 cat "$out/rotated/src/rotated.mkt" "$out/rotated/learn.json"
 ```
 
@@ -1423,32 +1729,57 @@ the readings, then compares `2*u*u + u*v + v*v` with 6,241. The cross term
 tilts the ellipse. The output on the lower side, including equality, is
 `model.below`. The other output is `model.above`.
 
-The [fitter](../crates/makoto-learn/src/conic.rs) requires two integer
-features with at most 256 values per declared range, one scalar output
-and at most two observed responses. One response yields a constant fit.
-It searches for an integer center inside the declared box. For centered
-readings `u` and `v` the score is `a*u*u + b*u*v + c*v*v`. The weights are
-coprime integers with sum of absolute values at most six. The search
-excludes singular forms with `4*a*c == b*b`. The score difference for two
-observations is linear in the center coordinates. Opposite labels therefore
-restrict the possible centers without testing every threshold at each center.
-The fitter favors circles, simple coefficients and the midpoint of the box
-when several coordinates fit. It uses the largest observed score on the
-lower side as the threshold.
+Both functions must be in one module and take the same two features: two
+values, a `[u8; 2]` array or a record from that module. A feature is a `u8`,
+an `i8` or a `bool`. The self-hosted compiler does not accept `i8` in arrays
+and records yet. The output is a `bool` or an integer of at most 32 bits.
+Functions with a `requires` clause, effects or `partial` are refused, and so
+are packages with dependencies. The target needs an `ensures` clause.
+`--probes` allows 2 to 256 calls and defaults to 64.
 
-The [sampler](../crates/makoto-learn/src/conic/queries.rs) starts near the
-midpoint and spreads out until it observes a second response. It tries
-radial symmetry around the midpoint first, then probes where feasible
-curves disagree. On large sets it samples candidate curves and inputs to
-choose the next query. Early `agreement` requires checking every remaining
-curve and threshold over the complete pool. A third response or an
-inconsistent set of measurements rejects the conic search.
+The learner replaces the body of the `--as` function in a copy of the
+package. It compiles the copy with contract checks and runs the function on
+every possible input. A broken contract leaves no package. A clause that the
+compiler cannot evaluate, such as a quantifier over all integers, is refused.
+`--compare` also calls the original on every input. These runs cover the
+whole contract but produce no proof certificate. The source prover does not
+translate signed 64-bit bodies like the generated one yet.
+
+To learn from labels alone, pass a [table of examples](#learn-from-input-and-output-examples)
+with two inputs and one output per row.
+
+```sh
+sh selfhost/learn/conic/learn.sh --examples "$out/labels.json" \
+    --as gate::open --out "$out/gate"
+```
+
+This creates a new library, by default with the function `model::predict`.
+It must reproduce every row. Up to four rows become its contract. Outputs
+for other inputs are a guess.
+
+The [fitter](../selfhost/learn/conic/curve.mkt) needs at most two observed
+responses. One response yields a constant fit. It searches for an integer
+center inside the box of possible inputs. For centered readings `u` and `v`
+the score is `a*u*u + b*u*v + c*v*v`. The weights are coprime integers with
+sum of absolute values at most six. The search excludes singular forms with
+`4*a*c == b*b`. The score difference for two observations is linear in the
+center coordinates. Opposite labels therefore restrict the possible centers
+without testing every threshold at each center. The fitter favors circles,
+simple coefficients and the midpoint of the box when several coordinates
+fit. It uses the largest observed score on the lower side as the threshold.
+
+The sampler starts near the midpoint and spreads out until it observes a
+second response. It tries radial symmetry around the midpoint first, then
+probes where feasible curves disagree. On large sets it samples candidate
+curves and inputs to choose the next query. Early `agreement` requires
+checking every remaining curve and threshold over the complete pool. A third
+response or an inconsistent set of measurements rejects the conic search.
 
 The report records `model.center`, `model.weights` in square, product,
-square order and `model.threshold`. With probes, `validation.probes.remaining`
-counts feasible signed weight triples and centers after each observation.
-One remaining center can still allow several cutoffs. `budget` means the
-probe limit was reached without establishing agreement.
+square order and `model.threshold`. `probes.remaining` counts feasible
+signed weight triples and centers after each observation. One remaining
+center can still allow several cutoffs. `budget` means the probe limit was
+reached without establishing agreement.
 
 Agreement is conditional on this family. A ring needs two cutoffs. A
 fourth-power boundary can match every query and still differ between
@@ -1458,26 +1789,30 @@ and separate verification costs are acceptable.
 
 ## Learn rings and nested boundaries
 
-Use `--architecture radial` when the output can change several times as
-two readings move away from an unknown center. You supply a probe limit
-and leave both the polynomial degree and the number of thresholds open.
-For example, [this package](../examples/learn-radial/README.md) includes
-a frame with two fourth-power boundaries.
+Use the [radial learner](../selfhost/learn/radial/learn.sh) when the output
+can change several times as two readings move away from an unknown center.
+It is written in Makoto and runs separately from `kamotsu learn`. You supply
+a probe limit and leave both the polynomial degree and the number of
+thresholds open. For example, [this package](../examples/learn-radial/README.md)
+includes a frame with two fourth-power boundaries.
 
 ```sh
-"$tools/kamotsu" --package examples/learn-radial learn \
-    --item frame::classify --as frame::preview --max-error 0 \
-    --architecture radial --probes 48 --selection static --out "$out/frame"
+sh selfhost/learn/radial/learn.sh examples/learn-radial \
+    --item frame::classify --as frame::preview --probes 48 --out "$out/frame"
 cat "$out/frame/src/frame.mkt" "$out/frame/learn.json"
 ```
 
-The [fitter](../crates/makoto-learn/src/radial.rs) takes one scalar
-response and two integer features with at most 256 values in each declared
-range. It considers integer centers `(h,k)` in the box and scores
-`(x-h)^p + (y-k)^p` for `p` in 2, 4 and 6. Order the observations by
-score. Equal scores must have equal responses. Each response change
-requires exactly one threshold, up to six. The same output can appear
-in several intervals. A single observed response gives a constant.
+The functions, tables, `--compare` and the final check on every input work as
+for [curved boundaries](#learn-a-curved-boundary). `--probes` defaults to 96
+here, and `--probes all` measures every input. The function can have up to
+seven different outputs.
+
+The [fitter](../selfhost/learn/radial/rings.mkt) considers integer centers
+`(h,k)` in the box of possible inputs and scores `(x-h)^p + (y-k)^p` for `p`
+in 2, 4 and 6. Order the observations by score. Equal scores must have equal
+responses. Each response change requires exactly one threshold, up to six.
+The same output can appear in several intervals. A single observed response
+gives a constant.
 
 The fitter prefers the fewest changes, then a center at the box midpoint
 rounded down, then lower degree and smaller squared distance to that
@@ -1485,7 +1820,7 @@ midpoint. Each inclusive cutoff is the last measured score of its interval.
 The generated function uses integer products and comparisons. See
 `model.center`, `model.degree`, `model.thresholds` and `model.values`.
 
-The [sampler](../crates/makoto-learn/src/radial/queries.rs) tries opposite
+The [sampler](../selfhost/learn/radial/probe.mkt) tries opposite
 points on a line through the midpoint, then asks where plausible models
 disagree. If a new measurement forces another threshold, it reconsiders
 all centers and powers. With one coordinate left it favors integer radii,
@@ -1493,15 +1828,14 @@ checks adjacent attainable scores and bisects unresolved gaps.
 
 On a complete 256 by 256 grid the radial-v3 sampler starts with the
 midpoint and four opposite pairs. If all nine labels agree, it uses
-[a learned sequence](../crates/makoto-learn/src/radial/queries/cover.rs)
+[a learned sequence](../selfhost/learn/radial/plan.mkt)
 to look for a thin band. At training time, each new point maximizes the
 number of remaining synthetic bands on which it would change the answer.
 An unchanged answer removes those bands. The [trainer](../selfhost/learn/radial/cover.mkt)
 also accounts for the initial probes falling inside a band. All equal
 histories follow the same sequence, so training runs offline. The first
 different answer immediately returns control to the usual fitting rules.
-Incomplete pools, duplicate positions and other grid sizes retain the
-general line and distance sampler.
+Other grid sizes retain the general line and distance sampler.
 
 A `cover` check predicts the first label. Its `alternatives` value counts
 synthetic training examples still consistent before that probe, including
@@ -1509,7 +1843,7 @@ any repetitions. These counts guide placement only. They do not restrict
 the centers, powers or cutoffs used for fitting. Constant observations
 consume the budget and never establish absence of a hidden band.
 
-The [boundary checks](../crates/makoto-learn/src/radial/queries/audit.rs)
+The [boundary checks](../selfhost/learn/radial/audit.mkt)
 also ask which unmeasured points might expose a missing boundary.
 The sampler tries other centers and powers that fit the labels with one or two extra
 thresholds, up to the six-cut limit. It gives more weight to explanations
@@ -1519,29 +1853,29 @@ most strongly dispute a settled prediction. A contradiction raises the
 minimum and reopens the search. The sampler also checks the inferred
 center and looks for an unobserved ring inside an apparent disk.
 
-`validation.probes.checks` records each such query. `query` counts
-measurements from one, `index` counts pool rows from zero and `kind`
+`probes.checks` records each such query. `query` counts measurements from
+one, `index` counts input pairs from zero with `x` changing fastest and `kind`
 is `cover`, `challenge`, `center` or `interior`. Compare `predicted` with
 `observed` to see which measurements ruled out the current fit.
 `alternatives` counts the competing center and power pairs considered
 for a challenge. Every check consumes one probe from the same budget.
 
-`validation.probes.minimum_cuts` and `remaining` record the minimum
+`probes.minimum_cuts` and `probes.remaining` record the minimum
 number of thresholds and the number of center and degree pairs achieving
 it after each measurement. `minimal-agreement` means that all models
-with that minimum give the same output on every pool row. A more complex
+with that minimum give the same output on every input pair. A more complex
 model can still hide a narrow band or an isolated exception. `budget`
 means that acquisition reached its cap. Always use a suitable contract
-or independent checks. For a rotated ellipse, use `conic` for its cross term.
+or independent checks. For a rotated ellipse, use the
+[conic learner](#learn-a-curved-boundary) for its cross term.
 
 ### Learn a subunit band
 
-Use `--architecture radial --probe-prior subunit --probes 4096` for a single
-output with at most two distinct values on a complete 256 by 256 grid.
-The pool can be reordered or translated. Missing or repeated points are
-rejected. Other radial jobs keep the default sampler and 256-probe limit.
+Add `--probe-prior subunit --probes 4096` for a function with at most two
+different outputs on a complete 256 by 256 grid. Smaller grids are rejected.
+Other radial jobs keep the default sampler and 256-probe limit.
 
-The [sampler](../crates/makoto-learn/src/radial/queries/subunit.rs) uses an
+The [sampler](../selfhost/learn/radial/band.mkt) uses an
 offline sequence until it observes a response different from the first one.
 It then tracks bands consistent with the readings, considering both label
 orientations, integer centers, powers 2, 4 and 6, widths of one quarter or
@@ -1553,7 +1887,7 @@ edge. It returns to the ordinary radial search for any remaining differences.
 Only observed examples train the emitted function. The usual contract
 checks apply. A constant sequence can exhaust the budget and miss a band.
 
-In `validation.probes`, `policy` is `radial-subunit-v1` and `first_difference`
+In `probes`, `policy` is `radial-subunit-v1` and `first_difference`
 is a one-based query number or null. Each entry in `steps` records the
 choice before the answer. The kind is `cover`, `split`, `boundary` or `fit`.
 For a split or boundary query, `candidates` counts the remaining bands,
@@ -1576,19 +1910,19 @@ sh selfhost/learn/radial/build.sh target/selfhost/makoto-seed "$work/cover" cove
 
 ### Search for clipped or intact thin bands
 
-Use `--architecture radial --probe-prior clipped --probes 4096` on the same
+Use `--probe-prior clipped --probes 4096` on the same
 complete grid for a mix of intact rings and rings crossing one edge.
 The [trainer](../selfhost/learn/radial/first.mkt) samples
 integer radius parts from 32 through 119 and a mix of quarter and odd
 sixteenth phases. It adds fresh simulated rings consistent with the
 constant readings after probes 1,024, 2,048 and 3,072. The search uses
-the [learned order](../crates/makoto-learn/src/radial/queries/subunit/clipped.rs)
+the [learned order](../selfhost/learn/radial/clipped.mkt)
 until a different reading arrives, then follows the usual subunit rules.
 This specialized order can be slower on a wider range of radii and centers.
 
 Budgets above 4,096 continue with quarter turns of that order, skipping
 repeats, then an odd stride up to 16,384 probes in total. This fallback
-still cannot exclude all hidden bands. The policy in `validation.probes`
+still cannot exclude all hidden bands. The policy in `probes`
 is `radial-clipped-v1`. The shift is null and `--probe-shift` is unavailable.
 
 ```sh
@@ -1915,8 +2249,10 @@ The [bounded search](../crates/makoto-learn/src/hidden_fold.rs) can miss
 valid models. Check `model.payload_weights`, `child_weights`, `readout`
 and `subtree_max_error` in the report. Generated code packs the hidden
 bytes into a single `u32` so one call per child supplies every channel.
-The Rust API takes `fold::Node` rows in postorder, with child indices
-strictly smaller than the parent index.
+The [Makoto fitter](../selfhost/learn/hidden_fold/train.mkt) reads nodes
+in postorder. Each row contains the signed payload fields as `u64` bit
+patterns followed by one or two child indices. A child must precede its
+parent. Use `u64::MAX` for an absent child.
 
 ### Return multiple tree scores or a row per node
 
@@ -1947,10 +2283,22 @@ applies. The emitter skips unused hidden channels only after following
 dependencies through every child matrix. It also simplifies identity
 readouts and positive differences of two byte channels.
 
-In Rust, [`hidden_fold::fit_multi`](../crates/makoto-learn/src/hidden_fold.rs)
-takes one row per postorder node. Use `predict_root` for the last node,
-`predict` for a vector of rows, or `predict_flat` for contiguous bytes.
-The flat layout keeps each node's channels together.
+In Makoto, pass the packed nodes and one contiguous row of labels per
+node to [`train::fit_multi`](../selfhost/learn/hidden_fold/train.mkt).
+Use [`forest::predict`](../selfhost/learn/hidden_fold/forest.mkt) for
+one independently owned byte vector per node in postorder. Use
+`forest::predict_flat` for the same bytes in a contiguous buffer.
+Both return an empty vector for an empty forest with a valid model.
+Use `forest::predict_root` for the last node alone.
+The [worked examples](../selfhost/learn/hidden_fold/study.mkt)
+cover one and two child positions and a signed payload.
+
+Root prediction validates every row, including disconnected subtrees.
+It returns `None` on an empty forest, a malformed model or an invalid
+row. During validation it measures the largest distance between a parent
+and its children. The predictor keeps a circular buffer large enough
+for that distance and the current row, capped at the forest size.
+On a chain it needs only two rows, even when links alternate sides.
 
 ### Depth and training limits
 
@@ -2023,10 +2371,16 @@ the individual byte errors.
 This model cannot generate arbitrary sequences. In particular, two
 copies at one node contain the same bytes. A length depending only on
 an aggregate across distant nodes may require a different model.
-The [Rust API](../crates/makoto-learn/src/length.rs) exposes
-`length::fit_graph` and `length::fit_tree`. Both accept sequences grouped
-by input and provide `predict` for rows or `predict_flat` for contiguous
-bytes. For trees, pass the final postorder index of each tree in the forest.
+
+In Makoto, [`graph::fit`](../selfhost/learn/length/graph.mkt) and
+[`tree::fit`](../selfhost/learn/length/tree.mkt) take the label bytes
+and a row count per input. For trees, also pass the final postorder
+index of each tree in the forest. Graph fitting returns one model
+per depth. Select one `graph::WORDS` slice for prediction.
+Both modules provide `predict_rows` for a separate byte vector per
+emission and `predict` for contiguous bytes in the same order.
+The [study](../selfhost/learn/length/study.mkt) shows the packed inputs
+and training calls.
 
 ## Generate a sequence
 
@@ -2041,6 +2395,16 @@ starts with a vertex reading of 1 and a loop edge carrying 2. It returns
 `[[3, 0, 0], [0, 3, 4], [3, 0, 2]]`. The first two channels exchange
 values. The third reads the previous first channel and adds the new
 position. A single vertex can produce 255 rows.
+
+For an already fitted decoder, use
+[`decoder::predict(&decoder,&context)`](../selfhost/learn/sequence/decoder.mkt)
+to get flat bytes in row order. The [handoff planner](../selfhost/learn/sequence/handoff.mkt)
+recognizes exchanges between channels when exactly one channel adds the
+position and no transition reads it. For an accepted `handoff::plan`,
+pass the original first row and an index below the predicted length to
+`handoff::project`. It selects the even or odd sources and clips the sum
+on the position-dependent channel. The [sequence check](../selfhost/learn/sequence/check.sh)
+compares this projection against the recurrent decoder.
 
 Using the [setup](#try-an-example), learn this function and replay its proof.
 
@@ -2084,10 +2448,16 @@ checks every edge endpoint. For independent updates that add constants,
 the candidate may calculate a row directly from its index. Each channel
 then moves in one direction, so clipping once gives the same result as
 clipping every step. More general transitions use simultaneous updates.
-The [Rust API](../crates/makoto-learn/src/sequence.rs) exposes
-`sequence::fit_graph`, `sequence::fit_tree`, `predict` and `predict_flat`.
-Use `predict_forest_flat` for consecutive postorder trees with absolute
-root indices and child links.
+
+In [Makoto](../selfhost/learn/sequence/sequence.mkt), train with
+`sequence::fit_graph` or `sequence::fit_tree`. Pass the input and
+model to `sequence::predict_rows` for one byte vector per step or to
+`sequence::predict` for contiguous bytes. For consecutive postorder
+trees use `sequence::predict_forest` with absolute root indices and
+child links. Its offsets delimit each tree's output, including empty
+sequences. The [leaf example](../selfhost/learn/sequence/training_tests.mkt)
+learns from counts of 0, 1, 3 and 6. On an unseen leaf with value 5 it
+returns `[5, 4, 3, 2, 1]`.
 
 ## Generate longer sequences
 
@@ -2152,15 +2522,23 @@ both the recurrent and indexed implementations can omit the hidden-state
 computation while retaining input checks and the count calculation. Native selection compares
 alternatives that pass the requested proof.
 
-For incremental output, the [Rust API](../crates/makoto-learn/src/sequence/stream.rs)
-offers `sequence::stream::{fit_graph, fit_tree}`. Pass `Some(&steps)`
-or `None` after the usual fit arguments. Call `model.stream(input, horizon)`
-with `Some(n)` or `None` to obtain an exact-size iterator. Each row
-exposes its bytes through `as_ref()`. Decoding keeps constant space
-after encoding. `try_collect_flat()` reserves space fallibly and can
-reuse a generated block when both the state and the position phase
-repeat. The [native Rust benchmark](../crates/makoto-learn/examples/stream.rs)
-compares this with appending each generated row to a preallocated buffer.
+For incremental output, [`stream::fit_graph` and `stream::fit_tree`](../selfhost/learn/stream/stream.mkt)
+take a slice of training horizons. Pass an empty slice to fit a count
+from the inputs alone. For a graph or a single postorder tree,
+`stream::open(&input,&model,horizon,&mut state)` returns the exact
+row count and initializes a buffer of `rows::STATE` words. Use
+[`rows::next`, `rows::nth` or `rows::rest`](../selfhost/learn/stream/rows.mkt)
+to read, skip or collect the remaining rows. The [alternating leaf
+example](../selfhost/learn/stream/stream_tests.mkt) reads row 256
+of 70,000 and collects the remaining 69,743 rows. Skips are relative
+to the current position. The reader keeps constant space after encoding.
+
+To own every row separately,
+call `stream::predict_rows(&input,&model,horizon)`. It reserves the table
+before decoding and returns `None` if allocation fails. For a contiguous
+buffer, use `stream::predict(&input,&model,horizon,true)`. Only the position
+input to the decoder wraps at 256. A forest restarts the count and decoder
+at each tree and records the resulting byte offsets.
 
 ## Learn when to stop
 
@@ -2214,12 +2592,28 @@ and reserves once. This changes the allocation schedule. Use a finite
 domain to let native selection compare the two implementations. The
 strict all-input check requires matching allocation effects.
 
-The [Rust API](../crates/makoto-learn/src/sequence/stop.rs) exposes
-`sequence::stop::{fit_graph, fit_tree}`. Pass `Some(&limits)` with one
-limit per example or `None` for the default. Use `model.stream(input,
-Some(limit))` to pull accepted rows lazily or `predict_flat` to collect
-their bytes. The [release benchmark](../crates/makoto-learn/examples/stop.rs)
-checks both paths against independent formulas.
+The [Makoto fitter](../selfhost/learn/stop/stop.mkt) takes one limit
+per example or an empty slice for the default of 4,096 rows. If every
+example reaches its limit, the fitter has no evidence of a natural stop
+and returns an empty model. For lazy prediction, call `stop::open` with
+a buffer of `guard::STATE` words and read with [`guard::next`](../selfhost/learn/stop/guard.mkt).
+Use `guard::rest(&mut state,true,0)` after a prefix to collect the remaining
+bytes. `guard::remaining` gives an upper bound until the reader stops.
+The first row that satisfies the rule is omitted, even if it is the
+initial row. To collect all bytes in one buffer, use
+`stop::predict(&input,&model,limit,true,0)`. The
+[tests](../selfhost/learn/stop/stop_tests.mkt) check the learned
+crossing against every input byte pair. A separate leaf example
+learns to count down from 7 through 4 and returns only 7 and 6
+when the limit is two.
+
+Use `stop::predict_rows(&input,&model,limit)` to collect a byte vector
+per accepted row. The [predicate](../selfhost/learn/predicate/predicate.mkt)
+and [full-position](../selfhost/learn/function/function.mkt) modules
+provide the same `predict_rows` interface with their respective models.
+Pass `None` for the default limit or `Some(n)` for at most `n` rows.
+The [row collector](../selfhost/learn/emissions.mkt) keeps each row
+independent, including repeated values.
 
 ## Learn or supply a stopping predicate
 
@@ -2305,14 +2699,53 @@ trailing `steps: usize` or the default of 4,096 limits generation.
 A true decision never emits the tested row, and exhausting the limit
 makes no extra predicate call.
 
-The [Rust API](../crates/makoto-learn/src/sequence/predicate.rs) has
-`Predicate::fit` for labeled decisions, `fit_graph` and `fit_tree` for
-sequence examples, and `fit_graph_until` and `fit_tree_until` for a
-callback taking `(row, context, index)`. Return `Some(true)` to stop,
-`Some(false)` to continue or `None` to reject the candidate. Use
-`stream_until` for lazy inference with a Boolean callback.
-The [benchmark](../crates/makoto-learn/examples/predicate.rs) includes
-training, lazy inference and materialization.
+For individual decisions, [`split::fit`](../selfhost/learn/predicate/split.mkt)
+reads the row bytes, context bytes, position byte and stop bit for
+each sample. Pass the fitted tree to
+[`decision::evaluate(&tree,&row,&ctx,index)`](../selfhost/learn/predicate/decision.mkt).
+It checks every branch before evaluating the low byte of the position.
+The [exclusive OR example](../selfhost/learn/predicate/predicate_tests.mkt)
+uses two row bytes and no context. It stops on `[0,1]` and continues
+on `[1,1]`.
+
+The [Makoto benchmark](../selfhost/learn/predicate/study.mkt) calls
+[`fit_graph` and `fit_tree`](../selfhost/learn/predicate/predicate.mkt)
+for sequences. To collect the bytes of one graph or tree, use
+`predicate::predict(&input,&model,limit,true,0)`. The
+[tree tests](../selfhost/learn/predicate/predicate_tests.mkt) compare
+bulk, row-by-row and lazy decoding with an independent stopping rule.
+For lazy reads, pass a four-byte context buffer and `decision::STATE`
+words to `predicate::open(&input,&model,limit,&mut ctx,&mut state)`.
+It returns the context width. Keep `&ctx[0..width]` and the decision
+tree `&model[end..model.len()]` unchanged for [`decision::next` and
+`decision::rest`](../selfhost/learn/predicate/decision.mkt), with
+`end` from `trials::boundary(&model,4)`.
+
+The functions `fit_graph_until` and `fit_tree_until` select a
+[supplied function](../selfhost/learn/predicate/feedback.mkt) by ID.
+That function sees the full position even when the learned byte tests
+cannot distinguish two positions. It returns `Some(true)` to stop,
+`Some(false)` to continue or `None` to reject the candidate.
+
+To inspect the calls made during fitting, use `fit_graph_observed`
+or `fit_tree_observed` with the same arguments and a final
+`&mut [u64]` trace. One word suffices to count calls. To retain the
+first `n` calls, supply `1 + 5*n` words. The first word counts every
+call, including rejected proposals. Each complete record holds the
+position, row length, context length, packed row and packed context.
+The first byte occupies the low eight bits of each packed word.
+The [callback tests](../selfhost/learn/predicate/predicate_tests.mkt)
+check that a censored prefix stops without probing another row and
+that each forest root starts at position zero.
+
+For a caller-defined rule at prediction time, open a reader with
+`predicate::open_until(&input,&model,limit)`. Each successful
+`predicate::candidate(&mut reader,&mut row)` returns the full index.
+Apply your rule to that index, `&row[0..reader.channels]` and
+`&reader.ctx[0..reader.width]`. The caller can keep its own history.
+Call `predicate::decide(&mut reader,stop)` once per candidate. Emit
+the row only on `Some(true)`. A stop discards the row and closes
+the reader. A second decision without a candidate returns `None`.
 
 ## Learn a stopping function
 
@@ -2365,12 +2798,71 @@ length remains unknown it falls back to incremental generation.
 Changing the allocation schedule can affect failure behavior. The
 chosen equivalence check runs before native selection.
 
-In Rust, [`sequence::function`](../crates/makoto-learn/src/sequence/function.rs)
-provides `Function::fit` for labeled decisions, `fit_graph` and `fit_tree`
-for trajectories, lazy `stream` iterators and `predict_flat` for bulk
-output. The [Rust benchmark](../crates/makoto-learn/examples/function.rs)
-measures both inference paths, the full-position bit test and the table
-fallback.
+The [Makoto benchmark](../selfhost/learn/function/study.mkt) measures
+both inference paths, a full-position bit test and the table fallback.
+For labeled decisions, [`rules::fit`](../selfhost/learn/function/rules.mkt)
+reads each sample as four words `[index, packed_row, packed_context, stop]`.
+Use the full index and a stop bit of zero or one. Pack bytes starting at
+bit 56 and zero the unused low bytes. Pass an empty vector for the fitted program.
+`Some(true)` means a fit, `Some(false)` means conflicting decisions or
+an exhausted symbolic search, and `None` signals invalid input or
+allocation failure. Use [`program::evaluate(&tree,&row,&ctx,index)`](../selfhost/learn/function/program.mkt)
+with the original byte slices and full index. Both decision evaluators
+return `None` for invalid programs.
+
+Use [`function::fit_graph` and `function::fit_tree`](../selfhost/learn/function/function.mkt)
+for trajectories. To read a prefix, call
+`function::open(&input,&model,limit,&mut ctx,&mut state)` with a
+four-byte context buffer and `program::STATE` words. Use the returned
+width for `&ctx[0..width]` and take the guard suffix starting at
+`trials::boundary(&model,3)`. Pass both unchanged to the
+[iterator](../selfhost/learn/function/program.mkt). Use `program::next`
+for individual rows and `program::rest` to collect the remaining bytes.
+
+For a graph or one postorder tree, call
+`function::predict(&input,&model,limit,true,0)` for contiguous bytes
+or `function::predict_rows(&input,&model,limit)` for owned rows.
+The [trajectory tests](../selfhost/learn/function/trajectory_tests.mkt)
+also show how to restart at each root with `function::predict_forest`.
+
+### Write and replay a stopping rule in Makoto
+
+The [rule writers](../selfhost/learn/writers/study.mkt) take the output
+of `split::fit` for a predicate or `rules::fit` for a full-position
+function. Use `full = false` for the four-word predicate nodes and
+`full = true` for the five-word nodes or a terminal table. The position
+feature in a predicate repeats every 256 rows. A table key keeps the
+entire position.
+
+- [`record::rule`](../selfhost/learn/writers/record.mkt) writes the
+  predicate or function object in `learn.json`. Set `steps` for an
+  explicit step argument. Otherwise the limit is 4,096. Set `symbolic`
+  to include the generalization flag on a full-position rule.
+- [`source::expression`](../selfhost/learn/writers/source.mkt) writes
+  the right side of a Boolean binding. Supply the row identifiers
+  followed by the context identifiers and pass the position name
+  separately. Test the result before emitting each row.
+- [`plan::indexed`](../selfhost/learn/writers/plan.mkt) checks whether
+  the decoder and rule determine the first stop in advance. For an
+  eligible plan, `source::count` takes initial row names, context names
+  and a limit name. Its function body returns the earliest hit capped
+  by the limit. Use the ordinary row loop for a valid rule without a
+  plan. A writer returning `None` produced no usable source or record.
+
+Run `sh selfhost/learn/writers/check.sh target/selfhost/makoto-seed`
+to compile and replay the generated functions. To inspect the samples,
+build the driver in a fresh directory.
+
+```sh
+out=$(mktemp -d)
+sh selfhost/learn/hidden-build.sh target/selfhost/makoto-seed writers "$out/write"
+"$out/write" --records
+"$out/write" --source > "$out/rules.mkt"
+```
+
+These checks exercise the Makoto writers directly. A package using
+`--prove-equivalent` still goes through Kamotsu's sequence emitter and
+requires the separate equivalence replay.
 
 ## Learn a stop rule for unseen states
 
@@ -2428,13 +2920,15 @@ examples this admits the implementation with the teacher's executable
 Core and reservation schedule. Kamotsu excludes the faster bulk
 implementation from timing when it cannot prove the requested claim.
 
-Rust callers can use `Function::fit_generalizing` on decisions or
-`fit_graph_generalizing` and `fit_tree_generalizing` on trajectories in
-[`sequence::function`](../crates/makoto-learn/src/sequence/function.rs).
-The [Rust benchmark](../crates/makoto-learn/examples/generalize.rs)
-trains on even values, checks odd values and times streaming and bulk
-prediction, including a second channel that changes at each step
-until saturation.
+In Makoto, set `symbolic` to `true` in [`rules::fit`](../selfhost/learn/function/rules.mkt)
+or use [`fit_graph_generalizing` and `fit_tree_generalizing`](../selfhost/learn/function/function.mkt)
+on trajectories. The [benchmark](../selfhost/learn/function/generalize.mkt)
+trains on even values and checks all 128 odd graph inputs and 16,384
+odd tree pairs against [independent formulas](../selfhost/learn/function/holdouts.mkt).
+It times individual rows and bulk prediction, including a second
+channel that changes at each step until saturation. The
+[individual decision tests](../selfhost/learn/function/function_tests.mkt)
+cover unseen residues, mixed affine deadlines and conflicting examples.
 
 ## Verify optimized models in Makoto
 
@@ -4782,10 +5276,14 @@ a report. A finite proof says nothing about inputs outside those bounds.
 ## Choose an architecture
 
 `--architecture auto` compares the applicable families below. Pass a family
-name to restrict the search. A `u16 -> u8` command with default sampling and
+name to restrict the search. The Makoto learner has `constant`, `affine`,
+`tree`, `error-tree`, `boosted`, `relu`, `deep` and `scale`. The others need
+`kamotsu learn`. A `u16 -> u8` command with default sampling and
 latency retains the original `scale` behavior when `--architecture` is omitted.
-Other numeric signatures default to automatic selection. The `geometry`,
-`conic` and `radial` families require explicit selection and are excluded from `auto`.
+Other numeric signatures default to automatic selection. The learners
+for [sums and differences](#learn-coordinates-for-generated-code),
+[curved boundaries](#learn-a-curved-boundary) and
+[rings](#learn-rings-and-nested-boundaries) are separate programs.
 
 | Family | Candidate calculation |
 | --- | --- |
@@ -4795,16 +5293,13 @@ Other numeric signatures default to automatic selection. The `geometry`,
 | `tree` | Compare greedy regression trees at depths 1, 2, 3, 4, 6 and 8 with the error-bounded tree below |
 | `error-tree` | Fit constant leaves directly to `--max-error`, up to 256 leaves and depth eight |
 | `boosted` | An integer bias plus a sum of up to eight [shallow trees](#combine-shallow-integer-trees), each of depth at most one or two |
-| `geometry` | Tree with the same depth limits over learned integer projections and maxima of two linear forms |
-| `conic` | Threshold on one learned quadratic coordinate of two centered integer readings |
-| `radial` | Up to six thresholds on a sum of centered powers of degree 2, 4 or 6 |
 | `relu` | A linear term plus a weighted sum of up to 1, 2, 4 or 8 rectified affine functions, followed by integer division |
 | `deep` | Two to four hidden layers with one learned ReLU per layer, skip connections from the inputs and an integer output layer |
 | `gnn` | One to eight rounds of incoming messages, one to four hidden bytes per vertex and up to eight outputs at a root, each vertex or each generated step |
 | `fold` | [Sequence reductions with an affine readout](#learn-an-order-sensitive-fold) for scalar slices and vectors. For recursive records, a shared bottom-up rule over child results or one to four hidden bytes per subtree, optionally followed by a sequence decoder |
 | `scale` | The special unsigned channel model `x / d` with a divisor between 256 and 65,535 |
 
-For `--architecture error-tree`, the [fitter](../crates/makoto-learn/src/tree/bounded.rs)
+For `--architecture error-tree`, the [fitter](../selfhost/learn/general/bounded.mkt)
 sorts each coordinate separately and keeps tied inputs together. It extends
 each leaf as far as the label range permits. A midpoint is within error
 `E` for every label in a leaf exactly when the range has width at most
@@ -4828,11 +5323,11 @@ are off by one, which the requested budget permits.
 ```sh
 work=$(mktemp -d)
 printf '%s\n' '[[0,0],[1,0],[2,0],[3,2],[4,3],[5,5]]' > "$work/rows.json"
-kamotsu --package "$work" learn --examples "$work/rows.json" \
+sh selfhost/learn/general/learn.sh --examples "$work/rows.json" \
     --architecture error-tree --max-error 1 --out "$work/fit"
 ```
 
-The [regression fitter](../crates/makoto-learn/src/regression.rs) adds one
+The [regression fitter](../selfhost/learn/general/fit.mkt) adds one
 hidden unit at a time. It tries individual coordinates, pair sums and pair
 differences, learns a threshold, then refits the output weights by least
 squares. Floating-point training proposes integer coefficients and divisors.
@@ -4841,7 +5336,7 @@ division toward zero and saturation to the output type. The generated code
 uses integer operations. For a single unit, the emitter can combine the
 linear terms on each side of the threshold and remove redundant clamps.
 
-The [deep fitter](../crates/makoto-learn/src/regression/deep.rs) grows a
+The [deep fitter](../selfhost/learn/general/network.mkt) grows a
 network one layer at a time. After the first layer each unit depends on
 the previous activation. It tests thresholds learned from the data and
 thresholds fixed at zero, refitting the output weights across all available
@@ -4868,12 +5363,12 @@ import itertools, json
 rows = itertools.product(range(4), repeat=6)
 print(json.dumps([[x, sum(v >= 2 for v in x)] for x in rows]))
 PY
-kamotsu --package "$work" learn --examples "$work/sensors.json" \
+sh selfhost/learn/general/learn.sh --examples "$work/sensors.json" \
     --architecture boosted --optimize size --max-error 0 --out "$work/fit"
 cat "$work/fit/src/model.mkt"
 ```
 
-The [fitter](../crates/makoto-learn/src/boosted.rs) grows a tree on the
+The [fitter](../selfhost/learn/general/boosted.mkt) grows a tree on the
 remaining signed errors, then revisits the leaf values of earlier trees.
 It retains six fractional bits during fitting. At budgets of two, four
 and eight trees it rounds leaf differences to integers, refits the integer
@@ -4900,12 +5395,12 @@ does not establish accuracy on new combinations. See the
 
 ## Compare two objectives on the same function
 
-Use the `tools` and `out` variables from the first example. Both commands
+Use the `out` directory from the first example. Both commands
 allow the same one-level error and explore the same families.
 
 ```sh
 for goal in latency accuracy; do
-    "$tools/kamotsu" --package examples/learn learn \
+    sh selfhost/learn/general/learn.sh examples/learn \
         --item tone::exact --as tone::preview --max-error 1 \
         --architecture auto --optimize "$goal" --out "$out/$goal"
     cat "$out/$goal/src/tone.mkt"
@@ -4914,10 +5409,29 @@ done
 
 The latency objective often selects division by 256. The accuracy objective
 can recover the rounding formula with bias 128 and divisor 257. Look at
-`model.trials` to see the error and cost of each proposal, then check
-`attempts` to see which candidates reached proof replay.
+`model.trials` to see the error and cost of each proposal.
 
 ## Read the selection report
+
+The Makoto learner writes one JSON object with these fields.
+
+| Field | Content |
+| --- | --- |
+| `specification` | [What the new function promises](#what-the-generated-specification-covers) |
+| `choice`, `choices` | Which model in rank order passed the final check, and how many were ready to try (at most 16) |
+| `model` | Parameters of the selected model, row counts and the `trials` with their errors, costs and rejection reasons |
+| `fit` | Errors of the model on every observation |
+| `observations` | How the inputs were chosen and whether they cover every input |
+| `rows_digest` | Identity of the ordered input matrix |
+| `labels_digest`, `examples_digest` | Identities of the ordered labels and the original file for [labeled tables](#learn-from-input-and-output-examples) |
+| `check` | Number of inputs that the finished function ran on, and with `--compare` its errors against the original |
+
+It follows steps 1 to 3 below. Then it compiles the first model with contract
+checks, runs it on every input and checks the package tests and examples.
+If a candidate fails, it tries the next one. If none pass, no output
+package appears. It measures no times, so
+`latency` means the estimated cost. The remaining text describes the
+`makoto.learn.v1` report of `kamotsu learn`.
 
 The first three steps below describe ordinary regression. Graph networks
 use the bounded search above and folds score composed subtree predictions.
@@ -4929,8 +5443,7 @@ accuracy. The same verification and native timing steps follow.
    aside one fifth (rounded up) for validation. Each trial records its
    `validation_before_refit` errors on those excluded rows when available.
 2. It refits each model with the validation rows included. Explicit `scale`
-   and `radial` searches and every `error-tree` trial use all measured rows
-   for this pass. Each trial records its own `refit_rows`. Every refitted model
+   searches and every `error-tree` trial use all measured rows for this pass. Each trial records its own `refit_rows`. Every refitted model
    is scored over **all** observed rows. Infeasible, duplicate or unsafe
    candidates are marked in `trials`. The refit score includes training rows.
 3. It orders feasible proposals according to `--optimize`. The default

@@ -1,0 +1,289 @@
+// Sixteen disjoint pools from one seeded shuffle of the family.
+const POOLS: usize = 16;
+const SHARE: usize = 1024;
+const BUDGET: usize = 64;
+const ORDERS: usize = 100;
+const GROUP: usize = 100;
+
+fn item(n: usize) uses io { print_str(","); print_uint(n as u64); }
+
+fn signed(a: usize, b: usize) uses io {
+    if a < b { print_str(",-"); print_uint((b-a) as u64); } else { item(a-b); }
+}
+
+// sum/count with two truncated decimals.
+fn mean(sum: usize, count: usize) uses io {
+    let value = 100*sum/count;
+    item(value/100);
+    print_str(".");
+    if value%100 < 10 { print_str("0"); }
+    print_uint((value%100) as u64);
+}
+
+fn density(x: &[u8]) uses io {
+    print_str("prefix,ones,ones_minus_zeros");
+    println();
+    let mut ones = 0usize;
+    let mut next = 16usize;
+    let mut top = 0usize;
+    let mut at = 0usize;
+    for t in 0usize..x.len() {
+        ones += x[t] as usize;
+        let n = t+1;
+        let zeros = n-ones;
+        let gap = if ones > zeros { ones-zeros } else { zeros-ones };
+        if gap > top { top = gap; at = n; }
+        if n == next {
+            print_uint(n as u64);
+            item(ones);
+            signed(ones, zeros);
+            println();
+            next *= 2;
+        }
+    }
+    print_str("# largest |ones-zeros| over all prefixes");
+    item(top);
+    print_str(", first at prefix");
+    item(at);
+    println();
+}
+
+fn periods(x: &[u8]) uses io {
+    print_str("periods_up_to,every_preperiod_at_least,at_period,longest_final_agreement,at_period");
+    println();
+    let limits = [64usize,1024,8192,32768];
+    for j in 0usize..4 {
+        let low = period::weakest(&x, limits[j]);
+        let tail = period::longest_tail(&x, limits[j]);
+        print_uint(limits[j] as u64);
+        item(low.value);
+        item(low.period);
+        item(tail.value);
+        item(tail.period);
+        println();
+    }
+    assert period::detect(&x, x.len()/2, x.len()/4).period == 0;
+}
+
+// The same detector on cells that must be eventually periodic.
+fn edges() uses io, alloc {
+    print_str("left_diagonal,detected_period,detected_preperiod,state_period,state_preperiod");
+    println();
+    let list = [7usize,15,23,31];
+    for j in 0usize..4 {
+        let x = period::diagonal(list[j], family::CELLS);
+        let found = period::detect(&x, family::CELLS/4, family::CELLS/4);
+        let cycle = period::edge_cycle(list[j]+1);
+        assert cycle.period > 0 && found.period > 0;
+        assert cycle.period%found.period == 0 && found.value <= cycle.value;
+        print_uint(list[j] as u64);
+        item(found.period);
+        item(found.value);
+        item(cycle.period);
+        item(cycle.value);
+        println();
+    }
+}
+
+struct Totals {
+    wins: usize,
+    ties: usize,
+    losses: usize,
+    better: usize,
+    equal: usize,
+    worse: usize,
+    optimum: usize,
+    learned: usize,
+    shuffled: usize,
+    learned_later: usize,
+    shuffled_later: usize,
+}
+
+// train holds the cost of every rule and later its held-out exceptions. The
+// tables score the baselines and audit Learn, which measures for itself.
+fn pools(x: &[u8], rules: &[usize], train: &[usize], later: &[usize]) uses io, alloc {
+    let n = family::size();
+    assert POOLS*SHARE <= n;
+    let mut order: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut order, n);
+    for i in 0usize..n { vec_push(&mut order, i); }
+    let mut rng = [42u64];
+    search::shuffle(&mut order, &mut rng);
+    let mut sum = Totals { wins: 0, ties: 0, losses: 0, better: 0, equal: 0, worse: 0, optimum: 0,
+                           learned: 0, shuffled: 0, learned_later: 0, shuffled_later: 0 };
+    print_str("pool,learn,shuffled,optimum,rules_below_learn,orders_learn_beats,orders_equal,orders_better");
+    print_str(",stride,place,lag,learn_holdout,shuffled_holdout");
+    println();
+    for g in 0usize..POOLS {
+        let mut ids: Vec<usize> = vec_new();
+        assert vec_try_reserve(&mut ids, SHARE);
+        for i in 0usize..SHARE { vec_push(&mut ids, order[g*SHARE+i]); }
+        let mut trace: Vec<usize> = vec_new();
+        let mut plain: Vec<usize> = vec_new();
+        let learned = search::measured(&x, &rules, &ids, BUDGET, true, &mut trace);
+        let shuffled = search::measured(&x, &rules, &ids, BUDGET, false, &mut plain);
+        assert learned.cost == train[learned.rule] && shuffled.cost == train[shuffled.rule];
+        let mut low = family::TERMS;
+        let mut below = 0usize;
+        for i in 0usize..SHARE {
+            let cost = train[ids[i]];
+            if cost < low { low = cost; }
+            if cost < learned.cost { below += 1; }
+        }
+        let mut better = 0usize;
+        let mut equal = 0usize;
+        for k in 0usize..ORDERS {
+            search::shuffle(&mut ids, &mut rng);
+            let mut first = family::TERMS;
+            for i in 0usize..BUDGET {
+                let cost = train[ids[i]];
+                if cost < first { first = cost; }
+            }
+            if learned.cost < first { better += 1; }
+            if learned.cost == first { equal += 1; }
+        }
+        print_uint(g as u64);
+        item(learned.cost);
+        item(shuffled.cost);
+        item(low);
+        item(below);
+        item(better);
+        item(equal);
+        item(ORDERS-better-equal);
+        item(rules[3*learned.rule]);
+        item(rules[3*learned.rule+1]);
+        item(rules[3*learned.rule+2]);
+        item(later[learned.rule]);
+        item(later[shuffled.rule]);
+        println();
+        if learned.cost < shuffled.cost { sum.wins += 1; }
+        if learned.cost == shuffled.cost { sum.ties += 1; }
+        if learned.cost > shuffled.cost { sum.losses += 1; }
+        if learned.cost == low { sum.optimum += 1; }
+        sum.better += better;
+        sum.equal += equal;
+        sum.worse += ORDERS-better-equal;
+        sum.learned += learned.cost;
+        sum.shuffled += shuffled.cost;
+        sum.learned_later += later[learned.rule];
+        sum.shuffled_later += later[shuffled.rule];
+    }
+    print_str("# wins,ties,losses against one shuffled order");
+    item(sum.wins); item(sum.ties); item(sum.losses);
+    println();
+    print_str("# beats,equals,loses to 1600 further orders");
+    item(sum.better); item(sum.equal); item(sum.worse);
+    println();
+    print_str("# pools where Learn reached the optimum");
+    item(sum.optimum);
+    println();
+    print_str("# mean training exceptions Learn,shuffled");
+    mean(sum.learned, POOLS); mean(sum.shuffled, POOLS);
+    println();
+    print_str("# mean held-out exceptions Learn,shuffled");
+    mean(sum.learned_later, POOLS); mean(sum.shuffled_later, POOLS);
+    println();
+}
+
+struct Group {
+    count: usize,
+    train: usize,
+    later: usize,
+    under: usize,
+}
+
+// Rules with at most cut training exceptions. Ties are never split.
+fn group(train: &[usize], later: &[usize], cut: usize) -> Group {
+    let mut g = Group { count: 0, train: 0, later: 0, under: 0 };
+    for i in 0usize..train.len() {
+        if train[i] <= cut {
+            g.count += 1;
+            g.train += train[i];
+            g.later += later[i];
+            if 2*later[i] < family::TERMS { g.under += 1; }
+        }
+    }
+    g
+}
+
+// Select with training cells over the whole family, then look at the rest.
+fn exhaustive(rules: &[usize], train: &[usize], later: &[usize]) uses io {
+    let n = train.len();
+    let mut best = 0usize;
+    let mut after = 0usize;
+    for i in 1usize..n {
+        if train[i] < train[best] { best = i; }
+        if family::better(later[i]) < family::better(later[after]) { after = i; }
+    }
+    let mut below = 0usize;
+    for i in 0usize..n { if later[i] < later[best] { below += 1; } }
+    print_str("choice,stride,place,lag,training_exceptions,holdout_exceptions,rules_below_in_holdout");
+    println();
+    print_str("training_best");
+    item(rules[3*best]); item(rules[3*best+1]); item(rules[3*best+2]);
+    item(train[best]); item(later[best]); item(below);
+    println();
+    let mut less = 0usize;
+    for i in 0usize..n { if later[i] < later[after] { less += 1; } }
+    print_str("holdout_extreme");
+    item(rules[3*after]); item(rules[3*after+1]); item(rules[3*after+2]);
+    item(train[after]); item(later[after]); item(less);
+    println();
+    let mut cut = train[best];
+    while group(&train, &later, cut).count < GROUP { cut += 1; }
+    let top = group(&train, &later, cut);
+    let all = group(&train, &later, family::TERMS);
+    assert all.count == n;
+    print_str("group,rules,mean_training,mean_holdout,holdout_under_500");
+    println();
+    print_str("training_top");
+    item(top.count); mean(top.train, top.count); mean(top.later, top.count); item(top.under);
+    println();
+    print_str("whole_family");
+    item(all.count); mean(all.train, all.count); mean(all.later, all.count); item(all.under);
+    println();
+}
+
+fn blocks_of(x: &[u8]) uses io, alloc {
+    let rules = family::list();
+    let mut train: Vec<usize> = vec_new();
+    let mut later: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut train, family::size());
+    assert vec_try_reserve(&mut later, family::size());
+    for i in 0usize..family::size() {
+        let s = rules[3*i];
+        let r = rules[3*i+1];
+        let d = rules[3*i+2];
+        let bad = family::training(&x, s, r, d);
+        vec_push(&mut train, family::better(bad));
+        vec_push(&mut later, family::holdout(&x, s, r, d, 2*bad > family::TERMS));
+    }
+    pools(&x, &rules, &train, &later);
+    exhaustive(&rules, &train, &later);
+}
+
+pub fn run() uses io, alloc {
+    let x = evolve::column(family::CELLS);
+    assert evolve::diagonal_check(&x);
+    // Replay the first 2048 rows cell by cell from the rule table.
+    let last = 2047usize;
+    let slow = evolve::reference(30, last);
+    let mut p = evolve::start(last);
+    for t in 0usize..last { assert evolve::step(&mut p); }
+    assert evolve::same_row(&p, &slow.row) && slow.column.len() == last+1;
+    for t in 0usize..last+1 { assert slow.column[t] == x[t]; }
+    print_str("# Rule 30 center column, cells 0..65535. Moving origin agrees on all cells. Scalar reference through time");
+    item(last);
+    println();
+    print_str("[density]"); println();
+    density(&x);
+    print_str("[periods]"); println();
+    periods(&x);
+    print_str("[left edge control]"); println();
+    edges();
+    print_str("[block rules, Rule 30 center]"); println();
+    blocks_of(&x);
+    print_str("[block rules, planted wave with half-period 37]"); println();
+    let wave = family::wave();
+    blocks_of(&wave);
+}

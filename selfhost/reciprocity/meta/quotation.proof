@@ -1,0 +1,582 @@
+; Derive an inhabitant of the syntax translation for every valid row.
+; This is a relation so the construction requires no description or
+; choice principle on the metalogic's uninterpreted row carrier.
+(type BqAtoms (-> BiA V))
+(type BqEnv (-> BiI V))
+(type BqRel (-> BiT KT Prop))
+(def BqConst (-> V KT)
+  (fn x V h KSortOp t KV w KUnary s KBinary p KBinary l KBinary a KBinary z KBinary r V x))
+(def BqIndex (-> BiI KT Prop)
+  (fn i BiI t KT (Pi P (-> BiI KT Prop)
+    (-> (P BiZ KTop) (Pi n BiI u KT (-> (P n u) (P (BiS n) (KUp u)))) (P i t)))))
+(thm BqZero (BqIndex BiZ KTop)
+  (fn P (-> BiI KT Prop) z (P BiZ KTop)
+      s (Pi n BiI u KT (-> (P n u) (P (BiS n) (KUp u)))) z))
+(thm BqSuc
+  (Pi n BiI u KT (-> (BqIndex n u) (BqIndex (BiS n) (KUp u))))
+  (fn n BiI u KT h (BqIndex n u) P (-> BiI KT Prop) z (P BiZ KTop)
+      s (Pi j BiI x KT (-> (P j x) (P (BiS j) (KUp x))))
+    (s n u (h P z s))))
+(def BqHasIndex (-> BiI Prop)
+  (fn i BiI (Pi G Prop (-> (Pi u KT (-> (BqIndex i u) G)) G))))
+(thm BqFindIndex
+  (Pi i BiI (-> (BiNat i) (BqHasIndex i)))
+  (fn i BiI n (BiNat i)
+    (n BqHasIndex
+      (fn G Prop use (Pi u KT (-> (BqIndex BiZ u) G)) (use KTop BqZero))
+      (fn j BiI h (BqHasIndex j) G Prop use (Pi u KT (-> (BqIndex (BiS j) u) G))
+        (h G (fn t KT p (BqIndex j t) (use (KUp t) (BqSuc j t p))))))))
+(thm BqRefl (Pi t KT (BsEq t t)) (fn t KT P (-> KT Prop) h (P t) h))
+; Only apply and the three binder constructors enter the binary rule.
+; The two implications make the depth policy inspectable by elimination.
+(def BqCombine (-> BsNames BiK BsShift KT KT KT Prop)
+  (fn p BsNames k BiK b BsShift x KT y KT z KT
+    (And (-> (BiEq (b BiZ) BiZ) (BsEq (KApp x y) z))
+         (-> (BiEq (b BiZ) (BiS BiZ)) (BsEq (p k x y) z)))))
+(thm BqApply
+  (-> BiSep (Pi p BsNames k BiK x KT y KT (BqCombine p k BiStay x y (KApp x y))))
+  (fn sep BiSep p BsNames k BiK x KT y KT
+    (pair (-> (BiEq BiZ BiZ) (BsEq (KApp x y) (KApp x y)))
+          (-> (BiEq BiZ (BiS BiZ)) (BsEq (p k x y) (KApp x y)))
+      (fn h (BiEq BiZ BiZ) (BqRefl (KApp x y)))
+      (fn h (BiEq BiZ (BiS BiZ)) (sep BiZ (BiSym BiZ (BiS BiZ) h) (BsEq (p k x y) (KApp x y)))))))
+(thm BqBind
+  (-> BiSep (Pi p BsNames k BiK x KT y KT (BqCombine p k BiS x y (p k x y))))
+  (fn sep BiSep p BsNames k BiK x KT y KT
+    (pair (-> (BiEq (BiS BiZ) BiZ) (BsEq (KApp x y) (p k x y)))
+          (-> (BiEq (BiS BiZ) (BiS BiZ)) (BsEq (p k x y) (p k x y)))
+      (fn h (BiEq (BiS BiZ) BiZ) (sep BiZ h (BsEq (KApp x y) (p k x y))))
+      (fn h (BiEq (BiS BiZ) (BiS BiZ)) (BqRefl (p k x y))))))
+(def BqJoin (-> BsNames BqRel Prop)
+  (fn p BsNames R BqRel (Pi k BiK b BsShift x BiT y BiT u KT v KT z KT
+    (-> (R x u) (R y v) (BsOfShift b) (BqCombine p k b u v z) (R (BiFork k b x y) z)))))
+(def BqQuote (-> BsNames BqAtoms BqEnv BqRel)
+  (fn p BsNames a BqAtoms g BqEnv t BiT u KT
+    (Pi R BqRel
+      (-> (Pi c BiA (R (BiAtom c) (BqConst (a c))))
+          (Pi i BiI (R (BiV i) (BqConst (g i))))
+          (Pi i BiI x KT (-> (BqIndex i x) (R (BiB i) x)))
+          (BqJoin p R) (R t u)))))
+(thm BqCtor
+  (Pi p BsNames a BqAtoms g BqEnv (BqJoin p (BqQuote p a g)))
+  (fn p BsNames a BqAtoms g BqEnv k BiK b BsShift x BiT y BiT u KT v KT z KT
+      h (BqQuote p a g x u) j (BqQuote p a g y v) shift (BsOfShift b) link (BqCombine p k b u v z)
+      R BqRel atom (Pi c BiA (R (BiAtom c) (BqConst (a c))))
+      var (Pi i BiI (R (BiV i) (BqConst (g i))))
+      idx (Pi i BiI t KT (-> (BqIndex i t) (R (BiB i) t))) fork (BqJoin p R)
+    (fork k b x y u v z (h R atom var idx fork) (j R atom var idx fork) shift link)))
+(def BqSome (-> BqRel BiT Prop)
+  (fn Q BqRel t BiT (Pi G Prop (-> (Pi u KT (-> (Q t u) G)) G))))
+(thm BqConstruct
+  (-> BiSep
+    (Pi p BsNames a BqAtoms g BqEnv t BiT l BiI f BiI
+      (-> (BiRow t l f) (BqSome (BqQuote p a g) t))))
+  (fn sep BiSep p BsNames a BqAtoms g BqEnv t BiT l BiI f BiI row (BiRow t l f)
+    (let Q (BqQuote p a g)
+      (row (fn x BiT n BiI m BiI (BqSome Q x))
+        (fn c BiA G Prop use (Pi u KT (-> (Q (BiAtom c) u) G))
+          (use (BqConst (a c))
+            (fn R BqRel atom (Pi b BiA (R (BiAtom b) (BqConst (a b))))
+                var (Pi i BiI (R (BiV i) (BqConst (g i))))
+                idx (Pi i BiI s KT (-> (BqIndex i s) (R (BiB i) s))) fork (BqJoin p R)
+              (atom c))))
+        (fn i BiI hi (BiNat i) G Prop use (Pi u KT (-> (Q (BiV i) u) G))
+          (use (BqConst (g i))
+            (fn R BqRel atom (Pi b BiA (R (BiAtom b) (BqConst (a b))))
+                var (Pi j BiI (R (BiV j) (BqConst (g j))))
+                idx (Pi j BiI s KT (-> (BqIndex j s) (R (BiB j) s))) fork (BqJoin p R)
+              (var i))))
+        (fn i BiI hi (BiNat i) G Prop use (Pi u KT (-> (Q (BiB i) u) G))
+          (BqFindIndex i hi G (fn u KT h (BqIndex i u)
+            (use u
+              (fn R BqRel atom (Pi b BiA (R (BiAtom b) (BqConst (a b))))
+                  var (Pi j BiI (R (BiV j) (BqConst (g j))))
+                  idx (Pi j BiI s KT (-> (BqIndex j s) (R (BiB j) s))) fork (BqJoin p R)
+                (idx i u h))))))
+        (fn k BiK s BsShift x BiT y BiT n BiI m BiI r BiI v BiI w BiI b BiI j BiI
+            hx (BqSome Q x) hy (BqSome Q y) trim (BiTrim s m w)
+            mx (BiMax n w b) mf (BiMax r v j)
+          (BsWhich s m w trim (fn shift BsShift (BqSome Q (BiFork k shift x y)))
+            (fn G Prop use (Pi z KT (-> (Q (BiFork k BiStay x y) z) G))
+              (hx G (fn u KT xu (Q x u)
+                (hy G (fn z KT yz (Q y z)
+                  (use (KApp u z)
+                    (BqCtor p a g k BiStay x y u z (KApp u z) xu yz BsStay
+                      (BqApply sep p k u z))))))))
+            (fn G Prop use (Pi z KT (-> (Q (BiFork k BiS x y) z) G))
+              (hx G (fn u KT xu (Q x u)
+                (hy G (fn z KT yz (Q y z)
+                  (use (p k u z)
+                    (BqCtor p a g k BiS x y u z (p k u z) xu yz BsEnter
+                      (BqBind sep p k u z))))))))))))))
+
+; Inverting a translation exposes the actual children and operations.
+(def BqChildren (-> BsNames BqRel KT BiK BsShift BiT BiT Prop)
+  (fn p BsNames Q BqRel z KT k BiK b BsShift x BiT y BiT
+    (Pi G Prop (-> (Pi u KT v KT
+      (-> (Q x u) (Q y v) (BsOfShift b) (BqCombine p k b u v z) G)) G))))
+(def BqA (-> BqAtoms KT BiA Prop)
+  (fn a BqAtoms z KT c BiA (BsEq (BqConst (a c)) z)))
+(def BqV (-> BqEnv KT BiI Prop)
+  (fn g BqEnv z KT i BiI (BsEq (BqConst (g i)) z)))
+(def BqB (-> KT BiI Prop) (fn z KT i BiI (BqIndex i z)))
+(def BqObs (-> BsNames BqAtoms BqEnv BqRel)
+  (fn p BsNames a BqAtoms g BqEnv t BiT z KT
+    (BiCase (BqA a z) (BqV g z) (BqB z) (BqChildren p (BqQuote p a g) z) t)))
+(def BqAIn (-> BqAtoms KT (-> BiT Prop) Prop)
+  (fn a BqAtoms z KT D (-> BiT Prop) (Pi c BiA (-> (BqA a z c) (D (BiAtom c))))))
+(def BqVIn (-> BqEnv KT (-> BiT Prop) Prop)
+  (fn g BqEnv z KT D (-> BiT Prop) (Pi i BiI (-> (BqV g z i) (D (BiV i))))))
+(def BqBIn (-> KT (-> BiT Prop) Prop)
+  (fn z KT D (-> BiT Prop) (Pi i BiI (-> (BqB z i) (D (BiB i))))))
+(def BqFIn (-> BsNames BqRel KT (-> BiT Prop) Prop)
+  (fn p BsNames Q BqRel z KT D (-> BiT Prop)
+    (Pi k BiK b BsShift x BiT y BiT (-> (BqChildren p Q z k b x y) (D (BiFork k b x y))))))
+(thm BqFromObs
+  (Pi p BsNames a BqAtoms g BqEnv x BiT z KT
+    (-> (BqObs p a g x z) (BqQuote p a g x z)))
+  (fn p BsNames a BqAtoms g BqEnv x BiT z KT h (BqObs p a g x z)
+      R BqRel atom (Pi c BiA (R (BiAtom c) (BqConst (a c))))
+      var (Pi i BiI (R (BiV i) (BqConst (g i))))
+      idx (Pi i BiI t KT (-> (BqIndex i t) (R (BiB i) t))) fork (BqJoin p R)
+    (h (fn t BiT (R t z))
+      (fn c BiA eq (BqA a z c) (eq (R (BiAtom c)) (atom c)))
+      (fn i BiI eq (BqV g z i) (eq (R (BiV i)) (var i)))
+      (fn i BiI b (BqB z i) (idx i z b))
+      (fn k BiK b BsShift t BiT y BiT c (BqChildren p (BqQuote p a g) z k b t y)
+        (c (R (BiFork k b t y) z)
+          (fn u KT v KT l (BqQuote p a g t u) r (BqQuote p a g y v)
+              sh (BsOfShift b) comb (BqCombine p k b u v z)
+            (fork k b t y u v z (l R atom var idx fork) (r R atom var idx fork) sh comb)))))))
+(thm BqToObs
+  (Pi p BsNames a BqAtoms g BqEnv x BiT z KT
+    (-> (BqQuote p a g x z) (BqObs p a g x z)))
+  (fn p BsNames a BqAtoms g BqEnv x BiT z KT h (BqQuote p a g x z)
+    (let Q (BqQuote p a g)
+      (h (BqObs p a g)
+        (fn c BiA D (-> BiT Prop)
+            atom (BqAIn a (BqConst (a c)) D) var (BqVIn g (BqConst (a c)) D)
+            idx (BqBIn (BqConst (a c)) D) fork (BqFIn p Q (BqConst (a c)) D)
+          (atom c (BqRefl (BqConst (a c)))))
+        (fn i BiI D (-> BiT Prop)
+            atom (BqAIn a (BqConst (g i)) D) var (BqVIn g (BqConst (g i)) D)
+            idx (BqBIn (BqConst (g i)) D) fork (BqFIn p Q (BqConst (g i)) D)
+          (var i (BqRefl (BqConst (g i)))))
+        (fn i BiI u KT q (BqIndex i u) D (-> BiT Prop)
+            atom (BqAIn a u D) var (BqVIn g u D) idx (BqBIn u D) fork (BqFIn p Q u D)
+          (idx i q))
+        (fn k BiK b BsShift t BiT y BiT u KT v KT w KT
+            l (BqObs p a g t u) r (BqObs p a g y v) sh (BsOfShift b) comb (BqCombine p k b u v w)
+            D (-> BiT Prop) atom (BqAIn a w D) var (BqVIn g w D) idx (BqBIn w D) fork (BqFIn p Q w D)
+          (fork k b t y
+            (fn G Prop use (Pi m KT n KT (-> (Q t m) (Q y n) (BsOfShift b) (BqCombine p k b m n w) G))
+              (use u v (BqFromObs p a g t u l) (BqFromObs p a g y v r) sh comb))))))))
+(def BqAO (-> BsNames BqAtoms BqEnv KT Prop)
+  (fn p BsNames a BqAtoms g BqEnv u KT
+    (Pi c BiA (-> (BqObs p a g (BiAtom c) u) (BqA a u c)))))
+(def BqVO (-> BsNames BqAtoms BqEnv KT Prop)
+  (fn p BsNames a BqAtoms g BqEnv u KT
+    (Pi i BiI (-> (BqObs p a g (BiV i) u) (BqV g u i)))))
+(def BqBO (-> BsNames BqAtoms BqEnv KT Prop)
+  (fn p BsNames a BqAtoms g BqEnv u KT
+    (Pi i BiI (-> (BqObs p a g (BiB i) u) (BqB u i)))))
+(def BqFO (-> BsNames BqAtoms BqEnv KT Prop)
+  (fn p BsNames a BqAtoms g BqEnv u KT
+    (Pi k BiK b BsShift x BiT y BiT
+      (-> (BqObs p a g (BiFork k b x y) u) (BqChildren p (BqQuote p a g) u k b x y)))))
+(thm BqAtomOut
+  (-> BiKeys (Pi p BsNames a BqAtoms g BqEnv c BiA u KT
+    (-> (BqQuote p a g (BiAtom c) u) (BqA a u c))))
+  (fn keys BiKeys p BsNames a BqAtoms g BqEnv c BiA u KT h (BqQuote p a g (BiAtom c) u)
+    (keys (BqA a u) (BqV g u) (BqB u) (BqChildren p (BqQuote p a g) u) (BqA a u c)
+      (fn atom (BqAO p a g u) var (BqVO p a g u) idx (BqBO p a g u) fork (BqFO p a g u)
+        (atom c (BqToObs p a g (BiAtom c) u h))))))
+(thm BqVarOut
+  (-> BiKeys (Pi p BsNames a BqAtoms g BqEnv i BiI u KT
+    (-> (BqQuote p a g (BiV i) u) (BqV g u i))))
+  (fn keys BiKeys p BsNames a BqAtoms g BqEnv i BiI u KT h (BqQuote p a g (BiV i) u)
+    (keys (BqA a u) (BqV g u) (BqB u) (BqChildren p (BqQuote p a g) u) (BqV g u i)
+      (fn atom (BqAO p a g u) var (BqVO p a g u) idx (BqBO p a g u) fork (BqFO p a g u)
+        (var i (BqToObs p a g (BiV i) u h))))))
+(thm BqIdxOut
+  (-> BiKeys (Pi p BsNames a BqAtoms g BqEnv i BiI u KT
+    (-> (BqQuote p a g (BiB i) u) (BqIndex i u))))
+  (fn keys BiKeys p BsNames a BqAtoms g BqEnv i BiI u KT h (BqQuote p a g (BiB i) u)
+    (keys (BqA a u) (BqV g u) (BqB u) (BqChildren p (BqQuote p a g) u) (BqB u i)
+      (fn atom (BqAO p a g u) var (BqVO p a g u) idx (BqBO p a g u) fork (BqFO p a g u)
+        (idx i (BqToObs p a g (BiB i) u h))))))
+(thm BqForkOut
+  (-> BiKeys (Pi p BsNames a BqAtoms g BqEnv k BiK b BsShift x BiT y BiT u KT
+    (-> (BqQuote p a g (BiFork k b x y) u)
+        (BqChildren p (BqQuote p a g) u k b x y))))
+  (fn keys BiKeys p BsNames a BqAtoms g BqEnv k BiK b BsShift x BiT y BiT u KT
+      h (BqQuote p a g (BiFork k b x y) u)
+    (keys (BqA a u) (BqV g u) (BqB u) (BqChildren p (BqQuote p a g) u)
+      (BqChildren p (BqQuote p a g) u k b x y)
+      (fn atom (BqAO p a g u) var (BqVO p a g u) idx (BqBO p a g u) fork (BqFO p a g u)
+        (fork k b x y (BqToObs p a g (BiFork k b x y) u h))))))
+
+; Lookup into the nested ordered pair stack, independent of any
+; assigned meaning of a free local. Positive slots pop exactly once.
+(thm BqIdxZero
+  (-> BiSep (Pi u KT (-> (BqIndex BiZ u) (BsEq KTop u))))
+  (fn sep BiSep u KT h (BqIndex BiZ u)
+    (h (fn n BiI x KT (-> (BiEq n BiZ) (BsEq KTop x)))
+      (fn eq (BiEq BiZ BiZ) (BqRefl KTop))
+      (fn n BiI x KT ih (-> (BiEq n BiZ) (BsEq KTop x)) e (BiEq (BiS n) BiZ)
+        (sep n e (BsEq KTop (KUp x))))
+      (BiRefl BiZ))))
+(def BqDad (-> BiI KT Prop)
+  (fn i BiI u KT (Pi G Prop (-> (Pi x KT (-> (BqIndex i x) (BsEq (KUp x) u) G)) G))))
+(thm BqIdxSuc
+  (-> BiInj BiSep (Pi i BiI u KT (-> (BqIndex (BiS i) u) (BqDad i u))))
+  (fn inj BiInj sep BiSep i BiI u KT h (BqIndex (BiS i) u)
+    (let P (fn n BiI y KT (And (BqIndex n y) (-> (BiEq n (BiS i)) (BqDad i y))))
+      (right (BqIndex (BiS i) u) (-> (BiEq (BiS i) (BiS i)) (BqDad i u))
+        (h P
+          (pair (BqIndex BiZ KTop) (-> (BiEq BiZ (BiS i)) (BqDad i KTop))
+            BqZero (fn e (BiEq BiZ (BiS i)) (sep i (BiSym BiZ (BiS i) e) (BqDad i KTop))))
+          (fn n BiI x KT ih (P n x)
+            (let child (left (BqIndex n x) (-> (BiEq n (BiS i)) (BqDad i x)) ih)
+              (pair (BqIndex (BiS n) (KUp x)) (-> (BiEq (BiS n) (BiS i)) (BqDad i (KUp x)))
+                (BqSuc n x child)
+                (fn e (BiEq (BiS n) (BiS i)) G Prop
+                    use (Pi t KT (-> (BqIndex i t) (BsEq (KUp t) (KUp x)) G))
+                  (use x (inj n i e (fn k BiI (BqIndex k x)) child) (BqRefl (KUp x))))))))
+        (BiRefl (BiS i))))))
+(thm BqTopValue
+  (-> VTheory BiSep (Pi h KH r V a V u KT
+    (-> (BqIndex BiZ u) (VEq (KDen h u (VPair r a)) a))))
+  (fn th VTheory sep BiSep h KH r V a V u KT q (BqIndex BiZ u)
+    (BqIdxZero sep u q (fn t KT (VEq (KDen h t (VPair r a)) a)) (VCdrPair th r a))))
+(thm BqPop
+  (-> VTheory BiInj BiSep
+    (Pi h KH i BiI r V a V u KT (-> (BqIndex (BiS i) u)
+      (Pi G Prop (-> (Pi x KT (-> (BqIndex i x)
+        (VEq (KDen h u (VPair r a)) (KDen h x r)) G)) G)))))
+  (fn th VTheory inj BiInj sep BiSep h KH i BiI r V a V u KT idx (BqIndex (BiS i) u)
+      G Prop use (Pi x KT (-> (BqIndex i x) (VEq (KDen h u (VPair r a)) (KDen h x r)) G))
+    (BqIdxSuc inj sep i u idx G
+      (fn x KT pred (BqIndex i x) eq (BsEq (KUp x) u)
+        (use x pred
+          (eq (fn t KT (VEq (KDen h t (VPair r a)) (KDen h x r)))
+            (VCong (KDen h x) (VCar (VPair r a)) r (VCarPair th r a))))))))
+(def BqWindow (-> KH BsRel)
+  (fn h KH d BiI r V s V (Pi i BiI x KT y KT
+    (-> (BiNat i) (BiLt i d) (BqIndex i x) (BqIndex i y) (VEq (KDen h x r) (KDen h y s))))))
+(thm BqEmpty
+  (-> BiSep (Pi h KH r V s V (BqWindow h BiZ r s)))
+  (fn sep BiSep h KH r V s V i BiI x KT y KT hi (BiNat i) lt (BiLt i BiZ)
+      ix (BqIndex i x) iy (BqIndex i y)
+    (sep i (BiZeroOnly sep (BiS i) lt) (VEq (KDen h x r) (KDen h y s)))))
+(thm BqPush
+  (-> VTheory BiInj BiSep (Pi h KH (BsLift (BqWindow h))))
+  (fn th VTheory inj BiInj sep BiSep h KH d BiI r V s V a V old (BqWindow h d r s)
+      i BiI x KT y KT hi (BiNat i)
+    (let p (VPair r a) (let q (VPair s a)
+    (let G (VEq (KDen h x p) (KDen h y q))
+      (BsOrdinal i hi
+        (fn j BiI (-> (BiLt j (BiS d)) (BqIndex j x) (BqIndex j y) G))
+        (fn z (BiLt BiZ (BiS d)) ix (BqIndex BiZ x) iy (BqIndex BiZ y)
+          (BsBridge (KDen h x p) a a (KDen h y q)
+            (BqTopValue th sep h r a x ix) (BqTopValue th sep h s a y iy) (VRefl a)))
+        (fn j BiI hj (BiNat j) lt (BiLt (BiS j) (BiS d))
+            ix (BqIndex (BiS j) x) iy (BqIndex (BiS j) y)
+          (BqPop th inj sep h j r a x ix G
+            (fn u KT iu (BqIndex j u) dx (VEq (KDen h x p) (KDen h u r))
+              (BqPop th inj sep h j s a y iy G
+                (fn v KT iv (BqIndex j v) dy (VEq (KDen h y q) (KDen h v s))
+                  (BsBridge (KDen h x p) (KDen h u r) (KDen h v s) (KDen h y q)
+                    dx dy (old j u v hj (BiDown inj (BiS j) d lt) iu iv)))))))))))))
+
+; Congruence for translated terms under related stack pairs.
+(def BqEqual (-> KH BsRel BiI KT KT Prop)
+  (fn h KH R BsRel d BiI x KT y KT
+    (Pi r V s V (-> (R d r s) (VEq (KDen h x r) (KDen h y s))))))
+(def BqLine (-> KH BqRel BqRel BsRel BiI BiT BiT Prop)
+  (fn h KH A BqRel B BqRel R BsRel d BiI t BiT u BiT
+    (Pi x KT y KT (-> (A t x) (B u y) (BqEqual h R d x y)))))
+(thm BqTag
+  (Pi h KH p BsNames f BsOps (-> (BsTags p f) (Pi k BiK (KReadBin (KDen h) (p k) (f k)))))
+  (fn h KH p BsNames f BsOps tags (BsTags p f) k BiK
+    (let e (KDen h)
+      (tags k (KReadBin e)
+        (fn a KT b KT r V (VRefl (VProd (e a r) (KBody e b r))))
+        (fn a KT b KT r V (VRefl (VLam (e a r) (KBody e b r))))
+        (fn a KT b KT r V (VRefl (KBody e b r (e a r))))))))
+(thm BqAppEq
+  (Pi h KH p BsNames k BiK t KT u KT z KT r V
+    (-> (BqCombine p k BiStay t u z)
+        (VEq (KDen h z r) (VApp (KDen h t r) (KDen h u r)))))
+  (fn h KH p BsNames k BiK t KT u KT z KT r V q (BqCombine p k BiStay t u z)
+    (let a (VApp (KDen h t r) (KDen h u r))
+      (left (-> (BiEq BiZ BiZ) (BsEq (KApp t u) z))
+            (-> (BiEq BiZ (BiS BiZ)) (BsEq (p k t u) z)) q (BiRefl BiZ)
+            (fn b KT (VEq (KDen h b r) a)) (VRefl a)))))
+(thm BqBindEq
+  (Pi h KH p BsNames f BsOps k BiK t KT u KT z KT r V
+    (-> (BsTags p f) (BqCombine p k BiS t u z)
+        (VEq (KDen h z r) (f k (KDen h t r) (KBody (KDen h) u r)))))
+  (fn h KH p BsNames f BsOps k BiK t KT u KT z KT r V
+      tags (BsTags p f) q (BqCombine p k BiS t u z)
+    (let a (f k (KDen h t r) (KBody (KDen h) u r))
+      (right (-> (BiEq (BiS BiZ) BiZ) (BsEq (KApp t u) z))
+             (-> (BiEq (BiS BiZ) (BiS BiZ)) (BsEq (p k t u) z)) q (BiRefl (BiS BiZ))
+             (fn b KT (VEq (KDen h b r) a)) (BqTag h p f tags k t u r)))))
+(thm BqCongruence
+  (-> VTheory
+    (Pi h KH p BsNames f BsOps k BiK b BsShift R BsRel d BiI x KT y KT u KT v KT t KT w KT
+      (-> (BsTags p f) (BsLift R) (BsOfShift b) (BqEqual h R d x u) (BqEqual h R (b d) y v)
+          (BqCombine p k b x y t) (BqCombine p k b u v w) (BqEqual h R d t w))))
+  (fn th VTheory h KH p BsNames f BsOps k BiK b BsShift R BsRel d BiI
+      x KT y KT u KT v KT t KT w KT tags (BsTags p f) lift (BsLift R)
+      choose (BsOfShift b) leftIH (BqEqual h R d x u)
+    (let e (KDen h)
+      (choose (fn s BsShift
+                (-> (BqEqual h R (s d) y v) (BqCombine p k s x y t)
+                    (BqCombine p k s u v w) (BqEqual h R d t w)))
+        (fn rightIH (BqEqual h R d y v) a (BqCombine p k BiStay x y t)
+            c (BqCombine p k BiStay u v w) r V s V rel (R d r s)
+          (BsBridge (e t r) (VApp (e x r) (e y r)) (VApp (e u s) (e v s)) (e w s)
+            (BqAppEq h p k x y t r a) (BqAppEq h p k u v w s c)
+            (VAppCong (e x r) (e u s) (e y r) (e v s) (leftIH r s rel) (rightIH r s rel))))
+        (fn rightIH (BqEqual h R (BiS d) y v) a (BqCombine p k BiS x y t)
+            c (BqCombine p k BiS u v w) r V s V rel (R d r s)
+          (BsBridge (e t r) (f k (e x r) (KBody e y r)) (f k (e u s) (KBody e v s)) (e w s)
+            (BqBindEq h p f k x y t r tags a) (BqBindEq h p f k u v w s tags c)
+            (BsTagsCong th p f tags k (e x r) (e u s) (KBody e y r) (KBody e v s)
+              (leftIH r s rel) (fn z V (rightIH (VPair r z) (VPair s z) (lift d r s z rel))))))))))
+(type BqProof (-> BiI BiT BiT Prop))
+(def BqStep (-> BqProof Prop)
+  (fn D BqProof (Pi k BiK b BsShift d BiI x BiT y BiT u BiT v BiT
+    (-> (BsOfShift b) (D d x u) (D (b d) y v) (D d (BiFork k b x y) (BiFork k b u v))))))
+(thm BqBranches
+  (-> VTheory BiKeys
+    (Pi h KH p BsNames f BsOps a BqAtoms g BqEnv j BqEnv R BsRel
+      (-> (BsTags p f) (BsLift R)
+          (BqStep (BqLine h (BqQuote p a g) (BqQuote p a j) R)))))
+  (fn th VTheory keys BiKeys h KH p BsNames f BsOps a BqAtoms g BqEnv j BqEnv R BsRel
+      tags (BsTags p f) lift (BsLift R)
+    (let A (BqQuote p a g) (let B (BqQuote p a j) (let D (BqLine h A B R)
+      (fn k BiK b BsShift d BiI x BiT y BiT u BiT v BiT
+          shift (BsOfShift b) leftIH (D d x u) rightIH (D (b d) y v)
+          t KT w KT xt (A (BiFork k b x y) t) uw (B (BiFork k b u v) w)
+        (BqForkOut keys p a g k b x y t xt (BqEqual h R d t w)
+          (fn X KT Y KT lx (A x X) ly (A y Y) sb (BsOfShift b) xy (BqCombine p k b X Y t)
+            (BqForkOut keys p a j k b u v w uw (BqEqual h R d t w)
+              (fn U KT W KT lu (B u U) lv (B v W) sb2 (BsOfShift b) uv (BqCombine p k b U W w)
+                (BqCongruence th h p f k b R d X Y U W t w tags lift shift
+                  (leftIH X U lx lu) (rightIH Y W ly lv) xy uv)))))))))))
+(thm BqAtomsAgree
+  (-> BiKeys (Pi h KH p BsNames a BqAtoms g BqEnv j BqEnv R BsRel
+    (BiAtoms (BqLine h (BqQuote p a g) (BqQuote p a j) R))))
+  (fn keys BiKeys h KH p BsNames a BqAtoms g BqEnv j BqEnv R BsRel d BiI c BiA
+      x KT y KT ix (BqQuote p a g (BiAtom c) x) iy (BqQuote p a j (BiAtom c) y)
+      r V s V rel (R d r s)
+    (BqAtomOut keys p a g c x ix (fn z KT (VEq (KDen h z r) (KDen h y s)))
+      (BqAtomOut keys p a j c y iy (fn z KT (VEq (a c) (KDen h z s))) (VRefl (a c))))))
+
+(def BqIndexRule (-> BqProof BsShift BsLeaf Prop)
+  (fn D BqProof c BsShift B BsLeaf
+    (Pi d BiI i BiI u BiT (-> (BiNat i) (BiLt i (c d)) (B d i u) (D d (BiB i) u)))))
+(thm BqSimulate
+  (-> BiKeys
+    (Pi D BqProof c BsShift L BsLeaf B BsLeaf
+      (-> (BiAtoms D) (BiLeaves D BiV L) (BqIndexRule D c B) (BqStep D) (BsOfShift c)
+        (Pi t BiT l BiI f BiI d BiI u BiT
+          (-> (BiRow t l f) (BiLe l (c d)) (BiRaw L B d t u) (D d t u))))))
+  (fn keys BiKeys D BqProof c BsShift L BsLeaf B BsLeaf atom (BiAtoms D)
+      var (BiLeaves D BiV L) idx (BqIndexRule D c B) fork (BqStep D) clock (BsOfShift c)
+      t BiT l BiI f BiI d BiI u BiT row (BiRow t l f) le (BiLe l (c d))
+    (let P (fn x BiT n BiI g BiI
+              (Pi j BiI (-> (BiLe n (c j))
+                (Pi z BiT (-> (BiRaw L B j x z) (D j x z))))))
+      (row P
+        (fn a BiA j BiI h (BiLe BiZ (c j)) z BiT p (BiRaw L B j (BiAtom a) z)
+          (BiPeelA keys L B j a z p (D j (BiAtom a)) (atom j a)))
+        (fn i BiI hi (BiNat i) j BiI h (BiLe BiZ (c j)) z BiT p (BiRaw L B j (BiV i) z)
+          (var j i z (BiPeelV keys L B j i z p)))
+        (fn i BiI hi (BiNat i) j BiI h (BiLt i (c j)) z BiT p (BiRaw L B j (BiB i) z)
+          (idx j i z hi h (BiPeelB keys L B j i z p)))
+        (fn k BiK s BsShift x BiT y BiT n BiI m BiI r BiI v BiI w BiI b BiI g BiI
+            leftIH (P x n r) rightIH (P y m v) trim (BiTrim s m w)
+            mx (BiMax n w b) mf (BiMax r v g) j BiI h (BiLe b (c j))
+            z BiT p (BiRaw L B j (BiFork k s x y) z)
+          (BiPeelF keys L B j k s x y z p (D j (BiFork k s x y) z)
+            (fn x1 BiT y1 BiT p1 (BiRaw L B j x x1) p2 (BiRaw L B (s j) y y1)
+                eq (BiSame (BiFork k s x1 y1) z)
+              (eq (D j (BiFork k s x y))
+                (fork k s j x y x1 y1 (BsWhich s m w trim)
+                  (leftIH j (BiTrans n b (c j) (BiLeftMax n w b mx) h) x1 p1)
+                  (rightIH (s j)
+                    (BsCommute s c j (BsWhich s m w trim) clock (BiLe m)
+                      (BiTrimLe s m w (c j) trim (BiTrans w b (c j) (BiRightMax n w b mx) h)))
+                    y1 p2))))))
+        d le u))))
+(thm BqKeepLocal
+  (-> BiKeys (Pi h KH p BsNames a BqAtoms g BqEnv j BqEnv R BsRel d BiI i BiI
+    (-> (VEq (g i) (j i)) (BqLine h (BqQuote p a g) (BqQuote p a j) R d (BiV i) (BiV i)))))
+  (fn keys BiKeys h KH p BsNames a BqAtoms g BqEnv j BqEnv R BsRel d BiI i BiI eq (VEq (g i) (j i))
+      x KT y KT ix (BqQuote p a g (BiV i) x) iy (BqQuote p a j (BiV i) y)
+      r V s V rel (R d r s)
+    (BqVarOut keys p a g i x ix (fn z KT (VEq (KDen h z r) (KDen h y s)))
+      (BqVarOut keys p a j i y iy (fn z KT (VEq (g i) (KDen h z s))) eq))))
+(thm BqStableVar
+  (-> BiKeys (Pi h KH p BsNames a BqAtoms g BqEnv R BsRel
+    (BiLeaves (BqLine h (BqQuote p a g) (BqQuote p a g) R) BiV (BiKeep BiV))))
+  (fn keys BiKeys h KH p BsNames a BqAtoms g BqEnv R BsRel
+      d BiI i BiI u BiT eq (BiSame (BiV i) u)
+    (eq (BqLine h (BqQuote p a g) (BqQuote p a g) R d (BiV i))
+      (BqKeepLocal keys h p a g g R d i (VRefl (g i))))))
+(def BqFits (-> KH BsRel Prop)
+  (fn h KH R BsRel (Pi d BiI r V s V (-> (R d r s) (BqWindow h d r s)))))
+(thm BqSlot
+  (-> BiKeys (Pi h KH p BsNames a BqAtoms g BqEnv j BqEnv R BsRel
+    (-> (BqFits h R)
+      (BqIndexRule (BqLine h (BqQuote p a g) (BqQuote p a j) R) BiStay (BiKeep BiB)))))
+  (fn keys BiKeys h KH p BsNames a BqAtoms g BqEnv j BqEnv R BsRel fits (BqFits h R)
+      d BiI i BiI u BiT hi (BiNat i) lt (BiLt i d) same (BiSame (BiB i) u)
+    (same (BqLine h (BqQuote p a g) (BqQuote p a j) R d (BiB i))
+      (fn x KT y KT ix (BqQuote p a g (BiB i) x) iy (BqQuote p a j (BiB i) y)
+          r V s V rel (R d r s)
+        (fits d r s rel i x y hi lt (BqIdxOut keys p a g i x ix) (BqIdxOut keys p a j i y iy))))))
+(thm BqClosed
+  (-> VTheory BiInj BiSep BiKeys
+    (Pi h KH p BsNames f BsOps a BqAtoms g BqEnv t BiT l BiI
+      (-> (BsTags p f) (BiRow t BiZ l)
+        (Pi x KT y KT (-> (BqQuote p a g t x) (BqQuote p a g t y)
+          (Pi r V s V (VEq (KDen h x r) (KDen h y s))))))))
+  (fn th VTheory inj BiInj sep BiSep keys BiKeys h KH p BsNames f BsOps a BqAtoms g BqEnv
+      t BiT l BiI tags (BsTags p f) row (BiRow t BiZ l)
+      x KT y KT ix (BqQuote p a g t x) iy (BqQuote p a g t y) r V s V
+    (let Q (BqQuote p a g) (let R (BqWindow h)
+      (BqSimulate keys (BqLine h Q Q R) BiStay (BiKeep BiV) (BiKeep BiB)
+        (BqAtomsAgree keys h p a g g R) (BqStableVar keys h p a g R)
+        (BqSlot keys h p a g g R (fn d BiI b V c V win (R d b c) win))
+        (BqBranches th keys h p f a g g R tags (BqPush th inj sep h)) BsStay
+        t BiZ l BiZ t row (BiSelf BiZ) (BsNoEdit BiZ t (BiBound t BiZ l BiZ row (BiSelf BiZ)))
+        x y ix iy r s (BqEmpty sep h r s))))))
+
+; A discharged slot is the unique extra slot at the current cutoff.
+; Deeper slots need no comparison under the open_body input checks.
+(def BqCut (-> KH V BiI V Prop)
+  (fn h KH x V d BiI r V (Pi u KT (-> (BqIndex d u) (VEq (KDen h u r) x)))))
+(def BqGap (-> KH V BsRel)
+  (fn h KH x V d BiI r V s V (And (BqWindow h d r s) (BqCut h x d r))))
+(thm BqCutPush
+  (-> VTheory BiInj BiSep
+    (Pi h KH x V d BiI r V a V (-> (BqCut h x d r) (BqCut h x (BiS d) (VPair r a)))))
+  (fn th VTheory inj BiInj sep BiSep h KH x V d BiI r V a V cut (BqCut h x d r)
+      u KT iu (BqIndex (BiS d) u)
+    (BqPop th inj sep h d r a u iu (VEq (KDen h u (VPair r a)) x)
+      (fn t KT it (BqIndex d t) e (VEq (KDen h u (VPair r a)) (KDen h t r))
+        (VTrans (KDen h u (VPair r a)) (KDen h t r) x e (cut t it))))))
+(thm BqGapPush
+  (-> VTheory BiInj BiSep (Pi h KH x V (BsLift (BqGap h x))))
+  (fn th VTheory inj BiInj sep BiSep h KH x V d BiI r V s V a V gap (BqGap h x d r s)
+    (gap (BqGap h x (BiS d) (VPair r a) (VPair s a))
+      (fn win (BqWindow h d r s) cut (BqCut h x d r)
+        (pair (BqWindow h (BiS d) (VPair r a) (VPair s a)) (BqCut h x (BiS d) (VPair r a))
+          (BqPush th inj sep h d r s a win) (BqCutPush th inj sep h x d r a cut))))))
+(thm BqStart
+  (-> VTheory BiSep (Pi h KH x V r V (BqGap h x BiZ (VPair r x) r)))
+  (fn th VTheory sep BiSep h KH x V r V
+    (pair (BqWindow h BiZ (VPair r x) r) (BqCut h x BiZ (VPair r x))
+      (BqEmpty sep h (VPair r x) r) (BqTopValue th sep h r x))))
+(def BqConstant (-> KH BqRel BiT V Prop)
+  (fn h KH Q BqRel t BiT x V
+    (Pi u KT (-> (Q t u) (Pi r V (VEq x (KDen h u r)))))))
+(thm BqReadIndex
+  (-> BiInj BiKeys
+    (Pi h KH p BsNames a BqAtoms g BqEnv t BiT x V
+      (let Q (BqQuote p a g)
+        (-> (BqConstant h Q t x) (BqIndexRule (BqLine h Q Q (BqGap h x)) BiS (BiRead t))))))
+  (fn inj BiInj keys BiKeys h KH p BsNames a BqAtoms g BqEnv t BiT x V
+      constant (BqConstant h (BqQuote p a g) t x)
+      d BiI i BiI u BiT hi (BiNat i) lt (BiLt i (BiS d)) edit (BiRead t d i u)
+    (let Q (BqQuote p a g) (let R (BqGap h x)
+    (let D (BqLine h Q Q R d (BiB i))
+      (edit (D u)
+        (fn eq (BiEq i d) hit (BiSame t u)
+          (hit D (fn v KT w KT iv (Q (BiB i) v) iw (Q t w) r V s V rel (R d r s)
+            (VTrans (KDen h v r) x (KDen h w s)
+              (right (BqWindow h d r s) (BqCut h x d r) rel v
+                (eq (fn n BiI (BqIndex n v)) (BqIdxOut keys p a g i v iv)))
+              (constant w iw s)))))
+        (fn ne (BiNe i d) miss (BiSame (BiB i) u)
+          (BqSlot keys h p a g g R
+            (fn j BiI r V s V q (R j r s) (left (BqWindow h j r s) (BqCut h x j r) q))
+            d i u hi (BiDropOuter inj i d lt ne) miss))))))))
+(thm BqOpening
+  (-> VTheory BiInj BiSep BiKeys
+    (Pi h KH p BsNames f BsOps a BqAtoms g BqEnv
+        t BiT l BiI b BiI y BiT j BiI u BiT x KT z KT w KT
+      (-> (BsTags p f) (BiRow t l b) (BiLe l (BiS BiZ)) (BiRow y BiZ j)
+          (BiRunOpen y BiZ t u) (BqQuote p a g t x) (BqQuote p a g y z) (BqQuote p a g u w)
+          (Pi r V (VEq (KDen h w r) (KBody (KDen h) x r (KDen h z r)))))))
+  (fn th VTheory inj BiInj sep BiSep keys BiKeys h KH p BsNames f BsOps a BqAtoms g BqEnv
+      t BiT l BiI b BiI y BiT j BiI u BiT x KT z KT w KT
+      tags (BsTags p f) row (BiRow t l b) le (BiLe l (BiS BiZ)) arg (BiRow y BiZ j)
+      run (BiRunOpen y BiZ t u) ix (BqQuote p a g t x) iz (BqQuote p a g y z)
+      iw (BqQuote p a g u w) r V
+    (let Q (BqQuote p a g) (let v (KDen h z r) (let R (BqGap h v)
+      (VSym (KDen h x (VPair r v)) (KDen h w r)
+        (BqSimulate keys (BqLine h Q Q R) BiS (BiKeep BiV) (BiRead y)
+          (BqAtomsAgree keys h p a g g R) (BqStableVar keys h p a g R)
+          (BqReadIndex inj keys h p a g y v
+            (fn c KT ic (Q y c) (BqClosed th inj sep keys h p f a g y j tags arg z c iz ic r)))
+          (BqBranches th keys h p f a g g R tags (BqGapPush th inj sep h v)) BsEnter
+          t l b BiZ u row le (BiOpenRefines inj sep y BiZ t u run)
+          x w ix iw (VPair r v) r (BqStart th sep h v r))))))))
+
+; Abstraction is dual. Only the new local changes interpretation.
+(def BqKeep (-> BqEnv BqEnv BiI Prop)
+  (fn g BqEnv j BqEnv z BiI (Pi i BiI (-> (BiNe i z) (VEq (g i) (j i))))))
+(def BqHole (-> KH V BsRel)
+  (fn h KH x V d BiI r V s V (And (BqWindow h d r s) (BqCut h x d s))))
+(thm BqHolePush
+  (-> VTheory BiInj BiSep (Pi h KH x V (BsLift (BqHole h x))))
+  (fn th VTheory inj BiInj sep BiSep h KH x V d BiI r V s V a V hole (BqHole h x d r s)
+    (hole (BqHole h x (BiS d) (VPair r a) (VPair s a))
+      (fn win (BqWindow h d r s) cut (BqCut h x d s)
+        (pair (BqWindow h (BiS d) (VPair r a) (VPair s a)) (BqCut h x (BiS d) (VPair s a))
+          (BqPush th inj sep h d r s a win) (BqCutPush th inj sep h x d s a cut))))))
+(thm BqWriteLocal
+  (-> BiKeys (Pi h KH p BsNames a BqAtoms g BqEnv j BqEnv z BiI
+    (-> (BqKeep g j z)
+      (BiLeaves (BqLine h (BqQuote p a g) (BqQuote p a j) (BqHole h (g z))) BiV (BiWrite z)))))
+  (fn keys BiKeys h KH p BsNames a BqAtoms g BqEnv j BqEnv z BiI keep (BqKeep g j z)
+      d BiI i BiI u BiT edit (BiWrite z d i u)
+    (let A (BqQuote p a g) (let B (BqQuote p a j) (let R (BqHole h (g z))
+    (let D (BqLine h A B R d (BiV i))
+      (edit (D u)
+        (fn eq (BiEq i z) hit (BiSame (BiB d) u)
+          (hit D (fn x KT y KT ix (A (BiV i) x) iy (B (BiB d) y) r V s V rel (R d r s)
+            (BqVarOut keys p a g i x ix (fn t KT (VEq (KDen h t r) (KDen h y s)))
+              ((BiSym i z eq) (fn n BiI (VEq (g n) (KDen h y s)))
+                (VSym (KDen h y s) (g z)
+                  (right (BqWindow h d r s) (BqCut h (g z) d s) rel y
+                    (BqIdxOut keys p a j d y iy))))))))
+        (fn ne (BiNe i z) miss (BiSame (BiV i) u)
+          (miss D (BqKeepLocal keys h p a g j R d i (keep i ne)))))))))))
+(thm BqClosing
+  (-> VTheory BiInj BiSep BiKeys
+    (Pi h KH p BsNames f BsOps a BqAtoms g BqEnv j BqEnv z BiI
+        t BiT b BiI u BiT x KT w KT
+      (-> (BsTags p f) (BqKeep g j z) (BiRow t BiZ b) (BiRunClose z BiZ t u)
+          (BqQuote p a g t x) (BqQuote p a j u w)
+          (Pi r V (VEq (KDen h x r) (KBody (KDen h) w r (g z)))))))
+  (fn th VTheory inj BiInj sep BiSep keys BiKeys h KH p BsNames f BsOps a BqAtoms
+      g BqEnv j BqEnv z BiI t BiT b BiI u BiT x KT w KT
+      tags (BsTags p f) keep (BqKeep g j z) row (BiRow t BiZ b) run (BiRunClose z BiZ t u)
+      ix (BqQuote p a g t x) iw (BqQuote p a j u w) r V
+    (let A (BqQuote p a g) (let B (BqQuote p a j)
+    (let R (BqHole h (g z)) (let s (VPair r (g z))
+      (BqSimulate keys (BqLine h A B R) BiStay (BiWrite z) (BiKeep BiB)
+        (BqAtomsAgree keys h p a g j R) (BqWriteLocal keys h p a g j z keep)
+        (BqSlot keys h p a g j R
+          (fn n BiI v V q V rel (R n v q) (left (BqWindow h n v q) (BqCut h (g z) n q) rel)))
+        (BqBranches th keys h p f a g j R tags (BqHolePush th inj sep h (g z))) BsStay
+        t BiZ b BiZ u row (BiSelf BiZ) (BiCloseRefines inj sep z BiZ t u run)
+        x w ix iw r s (pair (BqWindow h BiZ r s) (BqCut h (g z) BiZ s)
+          (BqEmpty sep h r s) (BqTopValue th sep h r (g z))))))))))

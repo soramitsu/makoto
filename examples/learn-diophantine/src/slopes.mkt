@@ -1,0 +1,656 @@
+// For a=A/C, b=B/C, use the slope (V-1)/(U-1)=r/s where
+// U²=1+a*x, V²=1+b*x. All four sign choices are allowed.
+#[derive(Copy)]
+struct Pair { a: i128, b: i128, c: i128, loss: i128 }
+
+fn compact(seed: &[BigInt], j: usize) -> fraction::Q {
+    let x = sixths::get(&seed,j);
+    if x.n < -(1BigInt << 62) || x.n > (1BigInt << 62) || x.d > (1BigInt << 62) { return fraction::zero(); }
+    fraction::reduced(x.n as i128,x.d as i128)
+}
+
+fn optional(seed: &[BigInt]) -> Pair {
+    let mut best = Pair { a: 0, b: 0, c: 0, loss: 0 };
+    for j in 0usize..seed.len()/2 {
+        let y = compact(&seed,j);
+        if y.n == 0 { continue; }
+        for i in 0usize..j {
+            let x = compact(&seed,i);
+            if x.n == 0 { continue; }
+            let d = fraction::gcd(x.d,y.d);
+            let a = x.n*(y.d/d);
+            let b = y.n*(x.d/d);
+            let c = x.d*(y.d/d);
+            let g = fraction::gcd(a,b);
+            let mut e = fraction::abs(a);
+            if fraction::abs(b) > e { e = fraction::abs(b); }
+            let w = if e > c { e } else { c };
+            if w > 1000000000000000000 { continue; }
+            // See README for the four-slope height inequality.
+            let loss = 2*(e/g)*(2*c+e);
+            if best.loss == 0 || loss < best.loss {
+                best = Pair { a: a, b: b, c: c, loss: loss };
+            }
+        }
+    }
+    best
+}
+
+fn choose(seed: &[BigInt]) -> Pair {
+    let best = optional(&seed);
+    assert best.loss > 0;
+    best
+}
+
+// Identify earlier near-misses for extra depth, independently of
+// which parameter representative survives sign and order deduplication.
+fn deeper(six: &[BigInt]) -> bool {
+    let nums = [-18444i64,1532244,44044,4300];
+    let dens = [22445i64,1584845,67335,2079];
+    for i in 0usize..4 {
+        let j = if i%2 == 0 { i+1 } else { i-1 };
+        for k in 0usize..2 {
+            let s = if k == 0 { 1BigInt } else { -1BigInt };
+            let x = interpolate::Ratio { n: s*(nums[i] as BigInt), d: dens[i] as BigInt };
+            let y = interpolate::Ratio { n: s*(nums[j] as BigInt), d: dens[j] as BigInt };
+            if sixths::member(&six,x) && !sixths::member(&six,y) && sixths::audit(&six,y) == 20 { return true; }
+        }
+    }
+    false
+}
+
+// A numeric bound for comparison with the already completed sweep.
+// This does not rerun either of its searches.
+pub fn quartic_bound(six: &[BigInt]) -> i128 {
+    let t = choose(&six);
+    let h = 100001i128;
+    let bound = (h*h*h*h-1)/t.loss;
+    let direct = if deeper(&six) { 1000000000000i128 } else { 10000000000i128 };
+    if direct > bound { direct } else { bound }
+}
+
+pub fn quartic_run() uses io, alloc {
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut params: Vec<u64> = vec_new();
+    quartic::sources(24,4096,&mut rows,&mut params);
+    let mut data = [0usize;40704];
+    let mut direct_stats = [0usize;4];
+    let mut slope_stats = [0usize;4];
+    let mut good = [0usize;4];
+    let mut rng = [42u64];
+    let mut rank = [0usize;7];
+    let mut best = 0i128;
+    assert rows.len() == 12*2209;
+    print_str("# row,id,u,t1,sixth,direct_height,slope_height"); println();
+    for i in 0usize..rows.len()/12 {
+        withheld(&rows[12*i..12*i+12],&mut rank,&mut rng);
+        let mut hits: Vec<BigInt> = vec_new();
+        let deep = deeper(&rows[12*i..12*i+12]);
+        let height = if deep { 1000000000000usize } else { 10000000000usize };
+        if deep { good[2] += 1; }
+        projective::search(&rows[12*i..12*i+12],height,&mut data,&mut hits,&mut direct_stats);
+        if recheck(&rows[12*i..12*i+12],&hits) { return; }
+        let bound = search(&rows[12*i..12*i+12],100000,&mut data,&mut hits,&mut slope_stats);
+        if recheck(&rows[12*i..12*i+12],&hits) { return; }
+        if bound > (height as i128) { good[0] += 1; }
+        if bound >= 1000000000000 { good[1] += 1; }
+        if deep || bound >= 1000000000000 { good[3] += 1; }
+        if bound > best { best = bound; }
+        let q = fraction::read(&params,2*i);
+        print_str("row,"); print_uint((i+1) as u64); print_str(",");
+        fraction::show(fraction::reduced(4*q.n,q.d)); print_str(",");
+        fraction::show(fraction::read(&params,2*i+1)); print_str(",");
+        sixths::show(sixths::get(&rows,6*i+5)); print_str(",");
+        print_uint(height as u64); print_str(",");
+        triples::decimal(bound as BigInt); println();
+    }
+    print_str("# method,classes,probes,exact,hits"); println();
+    show(b"direct",&direct_stats);
+    show(b"slopes",&slope_stats);
+    print_str("# counts,slopes_higher,slopes_1e12,deep,combined_1e12"); println();
+    show(b"counts",&good);
+    print_str("top,"); triples::decimal(best as BigInt); println();
+    print_str("# held4096,rows,pairs,learn,shuffled,height,penalty,all"); println();
+    show(b"held4096",&rank);
+}
+
+fn value(t: Pair, r: i128, s: i128) -> interpolate::Ratio {
+    let d = (t.b*s*s-t.a*r*r) as BigInt;
+    let m = (4*r*s*(s-r)) as BigInt;
+    let n = m*(t.c as BigInt)*((t.a*r-t.b*s) as BigInt);
+    interpolate::Ratio { n: n, d: d*d }
+}
+
+fn inspect(t: Pair, seed: &[BigInt], r: i128, s: i128, hits: &mut Vec<BigInt>, stats: &mut [usize]) uses alloc {
+    let raw = value(t,r,s);
+    if raw.n == 0 || raw.d == 0 { return; }
+    let x = interpolate::reduced(raw);
+    if sixths::member(&hits,x) || sixths::member(&seed,x) { return; }
+    for j in 0usize..seed.len()/2 {
+        if !sixths::edge(sixths::get(&seed,j),x) { return; }
+    }
+    // Independent reduction followed by two binary square tests.
+    let n = seed.len()/2;
+    if n >= 4 { assert sixths::audit(&seed,x) == n*(n+1)/2; }
+    parabola::put(&mut hits,x.n,x.d);
+    stats[3] += 1;
+}
+
+const PRIMES: usize = 48;
+const STRIDE: usize = 768;
+fn prime(j: usize) -> usize {
+    projective::prime(j+5)
+}
+
+fn residue(n: i128, p: usize) -> usize {
+    ((n%(p as i128)+(p as i128))%(p as i128)) as usize
+}
+
+// One table per prime. Entries 0..255 hold inverses, 256..511
+// allowed slopes, 512..767 their membership flags. Use p for infinity.
+// Scaling (r,s) multiplies the radicand tested by a fourth power.
+fn table(seed: &[BigInt], t: Pair, p: usize, data: &mut [usize]) -> usize {
+    let mut square = [false;256];
+    for i in 0usize..p {
+        square[i*i%p] = true;
+        if i == 0 { continue; }
+        for j in 1usize..p {
+            if i*j%p == 1 { data[i] = j; break; }
+        }
+        assert data[i] != 0;
+    }
+    let a = residue(t.a,p);
+    let b = residue(t.b,p);
+    let c = residue(t.c,p);
+    let mut reduced = [0usize;12];
+    for i in 0usize..seed.len() { reduced[i] = residue((seed[i]%(p as BigInt)) as i128,p); }
+    let mut size = 0usize;
+    for r in 0usize..p+1 {
+        // At infinity the cleared expression is already a square.
+        let w = (b+p-(a*r*r%p))%p;
+        let d = w*w%p;
+        let n = 4*c*r*(1+p-r)*(a*r+p-b)%p;
+        let mut ok = true;
+        for i in 0usize..seed.len()/2 {
+            let k = reduced[2*i+1];
+            if !square[(k*(k*d+reduced[2*i]*n))%p] {
+                ok = false; break;
+            }
+        }
+        data[512+r] = 0;
+        if ok {
+            data[256+size] = r;
+            data[512+r] = 1;
+            size += 1;
+        }
+    }
+    assert data[512] == 1 && data[512+p] == 1;
+    size
+}
+
+fn passes(r: i128, s: usize, order: &[usize], data: &[usize]) -> bool {
+    for i in 0usize..order.len() {
+        let base = order[i]*STRIDE;
+        let p = prime(order[i]);
+        if s%p == 0 { continue; }
+        let m = residue(r,p)*data[base+s%p]%p;
+        if data[base+512+m] == 0 { return false; }
+    }
+    true
+}
+
+fn probe(seed: &[BigInt], t: Pair, r: i128, s: usize, order: &[usize], data: &[usize], hits: &mut Vec<BigInt>, stats: &mut [usize]) uses alloc {
+    if r == 0 || r == s as i128 || t.a*r == t.b*(s as i128) { return; }
+    stats[1] += 1;
+    if !passes(r,s,&order,&data) || fraction::gcd(r,s as i128) != 1 { return; }
+    stats[2] += 1;
+    inspect(t,&seed,r,s as i128,&mut hits,&mut stats);
+}
+
+// Enumerate r = ±(a*j-b*i), s = u*j+v*i, |r|<=H,
+// 1<=s<=H, 1<=j<=top. While b>2H, i cannot be negative.
+// For i=0 only j=1 can be primitive. For positive i exchange
+// variables using b=q*a+w, j'=i, i'=j-q*i and reverse the sign.
+fn strip(seed: &[BigInt], t: Pair, cap: usize, aa: usize, bb: usize, den: usize, order: &[usize], data: &[usize], hits: &mut Vec<BigInt>, stats: &mut [usize]) uses alloc {
+    stats[0] += 1;
+    let mut a = aa;
+    let mut b = bb;
+    let mut u = den;
+    let mut v = 0usize;
+    let mut top = cap/den;
+    let mut reverse = false;
+    while b > 2*cap {
+        if top == 0 || a == 0 { return; }
+        if a <= cap && u <= cap {
+            let x = a as i128;
+            let r = if reverse { -x } else { x };
+            probe(&seed,t,r,u,&order,&data,&mut hits,&mut stats);
+        }
+        top = (((a as u128)*(top as u128)+(cap as u128))/(b as u128)) as usize;
+        let w = b%a;
+        let next = (b/a)*u+v;
+        v = u; u = next;
+        b = a; a = w;
+        reverse = !reverse;
+    }
+    for j in 1usize..top+1 {
+        let mut h = (a*j+cap)%b;
+        while h <= 2*cap {
+            let delta = (h as i128)-(cap as i128);
+            let i = ((a*j) as i128-delta)/(b as i128);
+            let s = (u as i128)*(j as i128)+(v as i128)*i;
+            if s > 0 && s <= cap as i128 {
+                let r = if reverse { -delta } else { delta };
+                probe(&seed,t,r,s as usize,&order,&data,&mut hits,&mut stats);
+            }
+            h += b;
+        }
+    }
+}
+
+// Parameterize the current congruences as s=den*j, r=a*j mod b.
+// A finite class fixes one lift of a, infinity multiplies den by p.
+fn combine(seed: &[BigInt], t: Pair, cap: usize, a: usize, b: usize, den: usize, order: &[usize], sizes: &[usize], data: &[usize], hits: &mut Vec<BigInt>, stats: &mut [usize]) uses alloc {
+    if den > cap { return; }
+    if 8*b*den >= cap*cap || order.len() == 0 {
+        strip(&seed,t,cap,a,b,den,&order,&data,&mut hits,&mut stats);
+        return;
+    }
+    let k = order[0];
+    let p = prime(k);
+    let base = k*STRIDE;
+    let inv = data[base+b%p];
+    assert inv > 0;
+    for j in 0usize..sizes[k] {
+        let r = data[base+256+j];
+        if r == p {
+            combine(&seed,t,cap,a*p%b,b,den*p,&order[1..order.len()],&sizes,&data,&mut hits,&mut stats);
+        } else {
+            let q = ((den%p)*r+p-a%p)*inv%p;
+            combine(&seed,t,cap,a+b*q,b*p,den,&order[1..order.len()],&sizes,&data,&mut hits,&mut stats);
+        }
+    }
+}
+
+fn search(seed: &[BigInt], cap: usize, data: &mut [usize], hits: &mut Vec<BigInt>, stats: &mut [usize]) -> i128 uses alloc {
+    assert cap > 0 && cap <= 16000000;
+    let t = choose(&seed);
+    let mut sizes = [0usize;48];
+    let mut order = [0usize;48];
+    for j in 0usize..PRIMES {
+        let p = prime(j);
+        let c = table(&seed,t,p,&mut data[j*STRIDE..(j+1)*STRIDE]);
+        sizes[j] = c;
+        let mut at = j;
+        while at > 0 {
+            let k = order[at-1];
+            if sizes[k]*sizes[k]*p <= c*c*prime(k) { break; }
+            order[at] = k;
+            at -= 1;
+        }
+        order[at] = j;
+    }
+    combine(&seed,t,cap,0,1,1,&order,&sizes,&data,&mut hits,&mut stats);
+    let h = (cap as i128)+1;
+    (h*h*h*h-1)/t.loss
+}
+
+fn show(label: &[u8], counts: &[usize]) uses io {
+    print_bytes(&label);
+    for i in 0usize..counts.len() { print_str(","); print_uint(counts[i] as u64); }
+    println();
+}
+
+fn recheck(six: &[BigInt], hits: &[BigInt]) -> bool uses alloc, io {
+    for i in 0usize..hits.len()/2 {
+        let x = sixths::get(&hits,i);
+        if six.len() == 12 {
+            print_str("solution,"); sixths::witness(&six,x,21);
+            return true;
+        }
+        assert sixths::audit(&six,x) == 15;
+        let mut row: Vec<BigInt> = vec_new();
+        assert vec_try_reserve(&mut row,12);
+        for j in 0usize..10 { vec_push(&mut row,six[j]); }
+        vec_push(&mut row,x.n); vec_push(&mut row,x.d);
+        for j in 0usize..i {
+            let y = sixths::get(&hits,j);
+            if sixths::edge(x,y) {
+                print_str("solution,"); sixths::witness(&row,y,21);
+                return true;
+            }
+            assert sixths::audit(&row,y) == 20;
+        }
+    }
+    false
+}
+
+fn convert(row: &[u64], out: &mut Vec<BigInt>) uses alloc {
+    for i in 0usize..row.len()/2 {
+        let x = fraction::read(&row,i);
+        parabola::put(&mut out,x.n as BigInt,x.d as BigInt);
+    }
+}
+
+// Label one anchor pair by the withheld values reached by a direct
+// height-16 slope scan. The two bits identify the two held-out ends.
+fn short(t: Pair, row: &[u64]) -> usize {
+    let mut seen = 0usize;
+    for j in 1usize..17 {
+        for i in 0usize..33 {
+            let r = (i as i128)-16;
+            let s = j as i128;
+            if r == 0 || fraction::gcd(r,s) != 1 { continue; }
+            let z = value(t,r,s);
+            if z.d == 0 || z.n == 0 { continue; }
+            if interpolate::member(z,fraction::read(&row,5)) { seen = seen | 1; }
+            if interpolate::member(z,fraction::read(&row,6)) { seen = seen | 2; }
+        }
+    }
+    seen
+}
+
+fn ends(k: usize) -> usize { (k&1)+(k>>1) }
+
+// For an already valid hidden extension, the four root sign choices
+// are all possible slopes. Reconstruct the value on a positive label.
+fn recovered(t: Pair, x: interpolate::Ratio, limit: i128) -> bool {
+    let h = (t.c as BigInt)*x.d;
+    let u = interpolate::root(h*(h+(t.a as BigInt)*x.n));
+    let v = interpolate::root(h*(h+(t.b as BigInt)*x.n));
+    assert u >= 0 && v >= 0;
+    for j in 0usize..4 {
+        let n = if j%2 == 0 { v-h } else { -v-h };
+        let d = if j < 2 { u-h } else { -u-h };
+        assert n != 0 && d != 0;
+        let y = if d < 0 { interpolate::Ratio { n: -n, d: -d } } else { interpolate::Ratio { n: n, d: d } };
+        let z = interpolate::reduced(y);
+        if z.n < -(limit as BigInt) || z.n > limit as BigInt || z.d > limit as BigInt { continue; }
+        let back = value(t,z.n as i128,z.d as i128);
+        assert back.d > 0 && back.n*x.d == x.n*back.d;
+        return true;
+    }
+    false
+}
+
+fn withheld(row: &[BigInt], totals: &mut [usize], rng: &mut [u64]) uses alloc {
+    let mut labels = [0usize;10];
+    let mut order = [0usize;10];
+    let mut penalty: Vec<u128> = vec_new();
+    let mut sizes: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut penalty,10) && vec_try_reserve(&mut sizes,10);
+    let mut k = 0usize;
+    let mut all = 0usize;
+    for j in 0usize..5 {
+        for i in 0usize..j {
+            let mut pair: Vec<BigInt> = vec_new();
+            assert vec_try_reserve(&mut pair,4);
+            vec_push(&mut pair,row[2*i]); vec_push(&mut pair,row[2*i+1]);
+            vec_push(&mut pair,row[2*j]); vec_push(&mut pair,row[2*j+1]);
+            let t = optional(&pair);
+            if t.loss == 0 { continue; }
+            if recovered(t,sixths::get(&row,5),4096) { labels[k] = 1; all = 1; }
+            let sum = fraction::height(compact(&row,i))+fraction::height(compact(&row,j));
+            vec_push(&mut sizes,sum as u128);
+            vec_push(&mut penalty,t.loss as u128);
+            let swap = (history::word(&mut rng)%((k+1) as u64)) as usize;
+            order[k] = order[swap]; order[swap] = k;
+            k += 1;
+        }
+    }
+    if k < 2 { return; }
+    totals[0] += 1; totals[1] += k;
+    compare(&labels,&order,&sizes,&penalty,all,1,&mut totals[2..7]);
+}
+
+// Every pair is measured for the benchmark. Only queried losses
+// enter the Learn history. All four policies have two queries.
+fn benchmark(row: &[u64], totals: &mut [usize], rng: &mut [u64]) uses alloc {
+    let mut labels = [0usize;10];
+    let mut order = [0usize;10];
+    let mut penalty: Vec<u128> = vec_new();
+    let mut sizes: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut penalty,10) && vec_try_reserve(&mut sizes,10);
+    let mut all = 0usize;
+    let mut k = 0usize;
+    for j in 0usize..5 {
+        for i in 0usize..j {
+            let x = fraction::read(&row,i);
+            let y = fraction::read(&row,j);
+            let mut pair: Vec<BigInt> = vec_new();
+            parabola::put(&mut pair,x.n as BigInt,x.d as BigInt);
+            parabola::put(&mut pair,y.n as BigInt,y.d as BigInt);
+            let t = choose(&pair);
+            labels[k] = short(t,&row);
+            all = all | labels[k];
+            let sum = fraction::height(x)+fraction::height(y);
+            vec_push(&mut sizes,sum as u128);
+            vec_push(&mut penalty,t.loss as u128);
+            let swap = (history::word(&mut rng)%((k+1) as u64)) as usize;
+            order[k] = order[swap]; order[swap] = k;
+            k += 1;
+        }
+    }
+    compare(&labels,&order,&sizes,&penalty,all,2,&mut totals);
+}
+
+fn compare(labels: &[usize], order: &[usize], sizes: &[u128], penalty: &[u128], all: usize, targets: usize, totals: &mut [usize]) uses alloc {
+    let mut features: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut features,40) && vec_try_reserve(&mut costs,2);
+    for j in 0usize..sizes.len() {
+        let i = order[j];
+        vec_push(&mut features,sizes[i]);
+        vec_push(&mut features,fifths::bits(sizes[i] as BigInt));
+        vec_push(&mut features,penalty[i]);
+        vec_push(&mut features,fifths::bits(penalty[i] as BigInt));
+    }
+    let mut learner = pool::new(&features,4);
+    let mut best = 0usize;
+    let mut high = 0u128;
+    let mut found = [0usize;4];
+    let mut used = [false;20];
+    for j in 0usize..2 {
+        let pos = match pool::next(&mut learner,&features,&costs,best,high) {
+            Some(p) => p,
+            None => { assert false; 0usize },
+        };
+        let measured = labels[order[pos]];
+        found[0] = found[0] | measured;
+        found[1] = found[1] | labels[order[j]];
+        let loss = (targets-ends(measured)) as u128;
+        vec_push(&mut costs,loss);
+        if loss > high { high = loss; }
+        if loss < costs[best] { best = j; }
+        for rule in 0usize..2 {
+            let mut pick = 10usize;
+            for z in 0usize..sizes.len() {
+                let i = order[z];
+                if used[10*rule+i] { continue; }
+                if pick == 10 || (rule == 0 && sizes[i] < sizes[pick]) ||
+                    (rule == 1 && penalty[i] < penalty[pick]) { pick = i; }
+            }
+            used[10*rule+pick] = true;
+            found[2+rule] = found[2+rule] | labels[pick];
+        }
+    }
+    for j in 0usize..4 { totals[j] += ends(found[j]); }
+    totals[4] += ends(all);
+}
+
+pub fn run() uses alloc, io {
+    let mut data = [0usize;36864];
+    let mut stats = [0usize;4];
+    let mut row = [0u64;14];
+    let mut covered = 0usize;
+    let mut rank = [0usize;5];
+    let mut rng = [42u64];
+    print_str("# five,row_id,guaranteed_height,extensions"); println();
+    for i in 0usize..27 {
+        cross::fixture(i,&mut row);
+        benchmark(&row,&mut rank,&mut rng);
+        let mut hits: Vec<BigInt> = vec_new();
+        let mut five: Vec<BigInt> = vec_new();
+        convert(&row[0..10],&mut five);
+        let bound = search(&five,100000,&mut data,&mut hits,&mut stats);
+        for j in 5usize..7 {
+            let x = fraction::read(&row,j);
+            if sixths::member(&hits,interpolate::Ratio { n: x.n as BigInt, d: x.d as BigInt }) { covered += 1; }
+        }
+        if recheck(&five,&hits) { return; }
+        print_str("five,"); print_uint((i+1) as u64); print_str(","); triples::decimal(bound as BigInt);
+        print_str(","); print_uint((hits.len()/2) as u64); println();
+    }
+    print_str("# five_totals,congruence_classes,probes,exact_slopes,extensions"); println();
+    show(b"five_totals",&stats);
+    print_str("covered,"); print_uint(covered as u64); println();
+    print_str("# rank16,learn,shuffle,height,penalty,all_pairs"); println();
+    show(b"rank16",&rank);
+    let mut total = [0usize;4];
+    let mut checked = 0usize;
+    let ms = twins::parameters(3,true);
+    let ns = twins::parameters(3,false);
+    print_str("# six,m,n,slope_cap,guaranteed_height"); println();
+    for i in 0usize..ms.len()/2 {
+        let m = fraction::read(&ms,i);
+        for j in 0usize..ns.len()/2 {
+            let n = fraction::read(&ns,j);
+            let mut six: Vec<BigInt> = vec_new();
+            if !twins::seed(m,n,&mut six) { continue; }
+            assert sixths::audit(&six[0..10],sixths::get(&six,5)) == 15;
+            checked += 1;
+            let mut hits: Vec<BigInt> = vec_new();
+            let t = choose(&six);
+            let mut cap = 1000000usize;
+            while cap < 16000000 {
+                let h = cap as i128;
+                if (h*h*h*h)/t.loss >= 1000000000000 { break; }
+                cap *= 2;
+            }
+            let bound = search(&six,cap,&mut data,&mut hits,&mut total);
+            assert bound >= 1000000000000;
+            if recheck(&six,&hits) { return; }
+            print_str("six,"); fraction::show(m); print_str(","); fraction::show(n);
+            print_str(","); print_uint(cap as u64);
+            print_str(","); triples::decimal(bound as BigInt); println();
+        }
+    }
+    print_str("# six_totals,congruence_classes,probes,exact_slopes,extensions"); println();
+    show(b"six_totals",&total);
+    print_str("checked,"); print_uint(checked as u64); println();
+}
+
+// Independent reference for small inputs. Recover U from the line,
+// then compute (U²-1)/a. Enumerate *all* reduced slopes without masks.
+fn direct(seed: &[u64], cap: usize) uses alloc {
+    let mut entries: Vec<BigInt> = vec_new();
+    convert(&seed,&mut entries);
+    let t = choose(&entries);
+    let mut stats = [0usize;4];
+    let mut data = [0usize;36864];
+    let mut hits: Vec<BigInt> = vec_new();
+    let bound = search(&entries,cap,&mut data,&mut hits,&mut stats);
+    let mut expected: Vec<BigInt> = vec_new();
+    let mut row = [0u64;14];
+    for j in 0usize..seed.len() { row[j] = seed[j]; }
+    let count = seed.len()/2;
+    let score = (count*(count+1)/2) as i64;
+    let mut all = [0usize;48];
+    for j in 0usize..48 { all[j] = j; }
+    let mut checks = 0usize;
+    for j in 1usize..cap+1 {
+        for i in 0usize..2*cap+1 {
+            let r = (i as i128)-(cap as i128);
+            let s = j as i128;
+            if r == 0 || r == s || fraction::gcd(r,s) > 1 || t.a*r == t.b*s { continue; }
+            if passes(r,j,&all,&data) { checks += 1; }
+            let top = 2*t.a*r*s-t.a*r*r-t.b*s*s;
+            let bot = t.b*s*s-t.a*r*r;
+            if bot == 0 { continue; }
+            let x = fraction::reduced(t.c*(top*top-bot*bot),t.a*bot*bot);
+            assert x.n != 0;
+            fraction::write(&mut row,count,x);
+            if fraction::replay(&row[0..seed.len()+2]) != score { continue; }
+            let z = interpolate::Ratio { n: x.n as BigInt, d: x.d as BigInt };
+            assert sixths::member(&hits,z);
+            if !sixths::member(&expected,z) { parabola::put(&mut expected,z.n,z.d); }
+        }
+    }
+    assert checks == stats[2] && hits.len() == expected.len();
+    assert bound >= 120;
+    for j in 1usize..121 {
+        for i in 0usize..241 {
+            let x = fraction::reduced((i as i128)-120,j as i128);
+            fraction::write(&mut row,count,x);
+            if fraction::replay(&row[0..seed.len()+2]) == score {
+                assert sixths::member(&hits,interpolate::Ratio { n: x.n as BigInt, d: x.d as BigInt });
+            }
+        }
+    }
+}
+
+#[test]
+fn exhaustive_small_slopes() uses alloc {
+    let simple = [1u64,1,3,1,8,1];
+    direct(&simple,127);
+    let mut mixed = [0u64;4];
+    fraction::write(&mut mixed,0,fraction::reduced(-3,4));
+    fraction::write(&mut mixed,1,fraction::reduced(4,3));
+    direct(&mixed,67);
+    // x=1 works with -1 and 24/25, giving a zero square root.
+    fraction::write(&mut mixed,0,fraction::reduced(-1,1));
+    fraction::write(&mut mixed,1,fraction::reduced(24,25));
+    direct(&mixed,67);
+    // The pole b=a*m² is excluded even though it passes modular tests.
+    let x = Pair { a: 1, b: 4, c: 1, loss: 48 };
+    assert value(x,2,1).d == 0 && value(x,1,1).n == 0;
+}
+
+#[test]
+fn recover_hidden_pair_by_slopes() uses alloc {
+    let s = [216u64,185,7344,185,518,45,25900,690561,4004,1665];
+    let mut five: Vec<BigInt> = vec_new();
+    convert(&s,&mut five);
+    let mut stats = [0usize;4];
+    let mut data = [0usize;36864];
+    let mut hits: Vec<BigInt> = vec_new();
+    let bound = search(&five,8192,&mut data,&mut hits,&mut stats);
+    let a = interpolate::Ratio { n: 100, d: 333 };
+    let b = interpolate::Ratio { n: 166600, d: 37 };
+    assert bound >= 166600 && hits.len() == 4;
+    assert sixths::member(&hits,a) && sixths::member(&hits,b) && !sixths::edge(a,b);
+    assert !sixths::member(&hits,interpolate::Ratio { n: 101, d: 333 });
+    assert sixths::audit(&five,a) == 15 && sixths::audit(&five,b) == 15;
+}
+
+#[test]
+fn quartic_projective_and_slopes() uses alloc {
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut params: Vec<u64> = vec_new();
+    quartic::sources(3,7,&mut rows,&mut params);
+    let mut data = [0usize;40704];
+    let mut stats = [0usize;4];
+    let mut seen = 0usize;
+    for i in 0usize..rows.len()/12 {
+        let k = 12*i;
+        if !deeper(&rows[k..k+12]) { continue; }
+        seen += 1;
+        let mut hits: Vec<BigInt> = vec_new();
+        projective::search(&rows[k..k+10],2000000,&mut data,&mut hits,&mut stats);
+        assert hits.len() == 4 && sixths::member(&hits,sixths::get(&rows,6*i+5));
+        let x = sixths::get(&hits,0);
+        let y = sixths::get(&hits,1);
+        assert !sixths::edge(x,y) && sixths::audit(&rows[k..k+10],x) == 15;
+        let z = interpolate::Ratio { n: x.n+1, d: x.d };
+        assert !sixths::member(&hits,z) && sixths::audit(&rows[k..k+10],z) < 15;
+        let mut more: Vec<BigInt> = vec_new();
+        let t = choose(&rows[k..k+10]);
+        let bound = search(&rows[k..k+10],4096,&mut data,&mut more,&mut stats);
+        assert recovered(t,x,4096) == sixths::member(&more,x);
+        assert recovered(t,y,4096) == sixths::member(&more,y);
+        let mut empty: Vec<BigInt> = vec_new();
+        projective::search(&rows[k..k+12],100000000,&mut data,&mut empty,&mut stats);
+        assert empty.len() == 0;
+    }
+    assert seen == 2;
+}

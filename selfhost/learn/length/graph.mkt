@@ -1,0 +1,136 @@
+// One count rule followed by the fixed-pitch multi-output network.
+// Training returns one model per attempted depth, in increasing order.
+use data::Scope;
+
+pub const WORDS: usize = 401;
+
+// The network and graph have already passed their shape checks.
+// Reuse one propagation buffer across all graphs at this depth.
+fn append(g: &[u64], net: &[u64], scope: Scope,
+          work: &mut [u64], bytes: &mut Vec<u8>) -> bool uses alloc {
+    let rows = data::emitted(&g,0,scope);
+    if rows == 0 { return true; }
+    let outputs = net[396] as usize;
+    if !vec_try_reserve(&mut bytes,rows*outputs) { return false; }
+    let mut heads = [255u64;40];
+    let width = net[359] as usize;
+    for j in 0usize..outputs {
+        let at = network::head(j);
+        for k in 0usize..width { heads[5*j+k] = net[at+k]; }
+        heads[5*j+4] = net[at+4];
+    }
+    let direct = gate::identity(&heads[0..5*outputs],width);
+    network::propagate(&g,&net,&mut work,true);
+    for v in 0usize..(g[0] as usize) {
+        let copies = data::copies(scope,g[4+v]);
+        if copies != 0 && !gate::emit(&heads[0..5*outputs],&work[4*v..4*v+4],copies,direct,&mut bytes) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn predict(g: &[u64], model: &[u64]) -> Option<Vec<u8>> uses alloc {
+    if model.len() != WORDS || !network::valid_multi(&model[4..WORDS]) { return None; }
+    let nodes = model[361] as usize;
+    if !data::valid(&g,nodes,model[362] as usize) { return None; }
+    let scope = data::gated(&model[0..4],nodes)?;
+    let mut bytes: Vec<u8> = vec_new();
+    let mut work = [0u64;49152];
+    if !append(&g,&model[4..WORDS],scope,&mut work,&mut bytes) { return None; }
+    Some(bytes)
+}
+
+// One owned row per emission, ordered by vertex and then by copy.
+pub fn predict_rows(g: &[u64], model: &[u64]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let bytes = predict(&g,&model)?;
+    emissions::rows(&bytes,model[400] as usize)
+}
+
+// Check every graph and its label span before extracting features.
+// The gate sees the original input bytes, before any hidden layers.
+fn alignments(graphs: &[u64], lengths: &[usize], nodes: usize, edges: usize,
+              outputs: usize, bytes: usize) -> Option<Vec<u64>> uses alloc {
+    if nodes == 0 || nodes > 8 || edges > 8 || lengths.len() == 0 || lengths.len() > 4096 {
+        return None;
+    }
+    let mut counts = [0usize;4096];
+    let mut values: Vec<u64> = vec_new();
+    let mut volume = 0usize;
+    let mut at = 0usize;
+    let mut rows = 0usize;
+    for i in 0usize..lengths.len() {
+        if graphs.len()-at < 4 || graphs[at] > 4096 || graphs[at+1] > 4096 { return None; }
+        let end = at+data::length(&graphs,at);
+        if end > graphs.len() || !data::valid(&graphs[at..end],nodes,edges) { return None; }
+        let n = graphs[at] as usize;
+        volume += n+(graphs[at+1] as usize);
+        if volume > 262144 || lengths[i] > 4*n || !vec_try_reserve(&mut values,n*nodes) { return None; }
+        counts[i] = n;
+        rows += lengths[i];
+        for v in 0usize..n {
+            for j in 0usize..nodes {
+                vec_push(&mut values,(graphs[at+4+v] >> ((8*j) as u32)) & 255);
+            }
+        }
+        at = end;
+    }
+    if at != graphs.len() || rows*outputs != bytes { return None; }
+    gate::candidates(&values,nodes,&counts[0..lengths.len()],&lengths,outputs)
+}
+
+// Accumulate all bytes before computing the peak error, so the peak
+// belongs to the entire training set. Also check each graph boundary.
+fn score(graphs: &[u64], lengths: &[usize], labels: &[u8], net: &[u64],
+         scope: Scope) -> Option<u64> uses alloc {
+    if !network::valid_multi(&net) { return None; }
+    let mut bytes: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut bytes,labels.len()) { return None; }
+    let mut work = [0u64;49152];
+    let mut at = 0usize;
+    for i in 0usize..lengths.len() {
+        let end = at+data::length(&graphs,at);
+        let start = bytes.len();
+        if !append(&graphs[at..end],&net,scope,&mut work,&mut bytes)
+            || bytes.len()-start != lengths[i]*(net[396] as usize) { return None; }
+        at = end;
+    }
+    if bytes.len() != labels.len() { return None; }
+    Some(gate::loss(&labels,&bytes))
+}
+
+pub fn fit(graphs: &[u64], labels: &[u8], lengths: &[usize], nodes: usize, edges: usize,
+           hops: usize, width: usize, outputs: usize) -> Option<Vec<u64>> uses alloc {
+    if hops == 0 || hops > 8 || width == 0 || width > 4 || outputs == 0 || outputs > 8 { return None; }
+    let rules = alignments(&graphs,&lengths,nodes,edges,outputs,labels.len())?;
+    let mut winner = [0u64;3208];
+    let mut size = 0usize;
+    let mut best = u64::MAX;
+    for i in 0usize..(rules.len()/4) {
+        let at = i*4;
+        let scope = data::gated(&rules[at..at+4],nodes)?;
+        let nets = search::fit_gated(&graphs,&labels,nodes,edges,hops,width,outputs,&rules[at..at+4])?;
+        let count = nets.len()/search::MULTI;
+        let mut loss = u64::MAX;
+        for j in 0usize..count {
+            let start = j*search::MULTI;
+            let value = score(&graphs,&lengths,&labels,&nets[start..start+search::MULTI],scope)?;
+            if value < loss { loss = value; }
+        }
+        // Keep every depth of the winning alignment. Ties retain the
+        // simpler rule earlier in the candidate list.
+        if loss < best {
+            best = loss;
+            size = count*WORDS;
+            for j in 0usize..count {
+                for k in 0usize..4 { winner[j*WORDS+k] = rules[at+k]; }
+                for k in 0usize..search::MULTI { winner[j*WORDS+4+k] = nets[j*search::MULTI+k]; }
+            }
+        }
+        if best == 0 { break; }
+    }
+    let mut out: Vec<u64> = vec_new();
+    if size == 0 || !vec_try_reserve(&mut out,size) { return None; }
+    for i in 0usize..size { vec_push(&mut out,winner[i]); }
+    Some(out)
+}

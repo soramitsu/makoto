@@ -2,7 +2,6 @@ use std::sha256::begin;
 use std::sha256::extend;
 use std::sha256::finish;
 use std::bytes::equal;
-use std::bytes::repeat;
 use std::file_buffer::refill;
 use std::little_endian::load64;
 
@@ -66,6 +65,29 @@ fn unchanged(path: &[u8], handle: i64, before: &[u8]) -> i64
     same_path(&path,&before)
 }
 
+// Reads overwrite every byte they consume. Only the initialized length
+// matters here. Checking a repeated-byte prefix on every push makes a
+// large snapshot quadratic when the seed executes loop invariants.
+fn read_buffer(size: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(data) => data.len() == size, None => true, }
+{
+    let mut data: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut data,size);
+    if !room { return None; }
+    let mut i = 0usize;
+    while i < size
+        invariant i <= size
+        invariant data.len() == i
+        invariant capacity(data) >= size
+        decreases size-i
+    {
+        vec_push(&mut data,0u8);
+        i += 1;
+    }
+    Some(data)
+}
+
 fn contents(path: &[u8], handle: i64, limit: usize, complete: bool) -> Result<Vec<u8>,i64>
     uses fs, alloc
     ensures match result {
@@ -81,7 +103,7 @@ fn contents(path: &[u8], handle: i64, limit: usize, complete: bool) -> Result<Ve
         Ok(n) => n,
         Err(e) => { if e < -4095 || e >= 0 { return Err(-5); } return Err(e); },
     };
-    let mut data = match repeat(0,count) {
+    let mut data = match read_buffer(count) {
         Some(bytes) => bytes,
         None => { return Err(-12); },
     };
@@ -128,7 +150,7 @@ fn stream(handle: i64, size: u64) -> Result<[u8;64],i64>
     ensures match result { Ok(_) => true, Err(e) => -4095 <= e && e < 0, }
 {
     let mut prefix = begin();
-    let mut buffer = match repeat(0,32768) {
+    let mut buffer = match read_buffer(32768) {
         Some(bytes) => bytes,
         None => { return Err(-12); },
     };

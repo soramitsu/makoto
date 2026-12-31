@@ -1,0 +1,41 @@
+// core-check validate FILE   refuse ill-formed Core, one diagnostic a line
+// core-check print FILE      the readable listing of the program
+use val_diag::clean;
+use val_diag::render;
+use val_types::start;
+use val_types::type_table;
+use std::file_args::path_argument;
+use std::bytes::equal;
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    let path = path_argument(2)?;
+    let mut tail = [0u8;1];
+    if os_arg(3,&mut tail) != -2 { return None; }
+    let input = match std::file_snapshot::read(&path,16777216) {
+        Ok(data) => data,
+        Err(_) => { return None; },
+    };
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let p = image::decode(&s,ty,&input)?;
+    if equal(&mode,b"print") {
+        let out = val_print::print_program(&p);
+        print_bytes(&out);
+        return Some(());
+    }
+    if !equal(&mode,b"validate") { return None; }
+    let mut v = start(&p);
+    type_table(&p,&mut v);
+    let out = render(&p,&v);
+    print_bytes(&out);
+    assert clean(&v);
+    Some(())
+}
+
+fn main() uses alloc,env,fs,io {
+    match run() {
+        Some(_) => {},
+        None => { eprint_bytes(b"core-check: refused\n"); assert false; },
+    }
+}

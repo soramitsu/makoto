@@ -1,0 +1,241 @@
+// A prescribed nine-coloring that fails on ten additional vertices.
+// Bit j in row i records edge i--j. Vertices 0..27 are the host.
+// The first 28-vertex layers come from best.json, before deleting 0--1.
+fn layers(a: &mut [u64], b: &mut [u64]) {
+    let first = [
+        1327116u64,20981244,1923979,168986359,4196106,16777290,16785578,8270,
+        534,143655196,4194330,69636,67700740,194,67960837,35782664,67131396,
+        136347656,1589253,67391492,42205709,167936000,1042,168821248,98,
+        145784840,610304,44171784
+    ];
+    let second = [
+        2099186u64,111806977,1136,270592,229,135538581,1045,262449,270505,
+        16780323,18973285,21119490,29392896,135528744,4327424,25236480,
+        11043840,104876034,134226344,10551298,134225952,590851,92428288,
+        71929858,4234752,67239938,46268418,1318944
+    ];
+    for i in 0usize..28 { a[i] = first[i]; b[i] = second[i]; }
+    // Two patches found by splitting vertices of smaller triangulations.
+    // Their local vertices 0..9 become 28..37. The remaining vertices are
+    // glued to an edge in layer one and a quadrangle in layer two.
+    let x = [560u64,3520,392,404,937,3025,3362,2366,766,305,2114,1250];
+    let y = [6606u64,45,9843,3107,9220,1038,645,4673,6145,12484,14396,5385,12161,5652];
+    let ab = [0usize,14];
+    let quad = [0usize,9,1,21];
+    attach(&mut a,&x,&ab);
+    attach(&mut b,&y,&quad);
+    // Both second-layer pieces used the same temporary diagonal.
+    b[0] = b[0] ^ bit(1);
+    b[1] = b[1] ^ bit(0);
+}
+
+fn bit(i: usize) -> u64 { 1u64 << (i as u32) }
+
+fn pop(mask: u64) -> usize {
+    let mut m = mask;
+    let mut n = 0usize;
+    while m != 0 { m = m & (m-1); n += 1; }
+    n
+}
+
+fn attach(g: &mut [u64], patch: &[u64], outer: &[usize]) {
+    for i in 0usize..patch.len() {
+        let x = if i < 10 { i+28 } else { outer[i-10] };
+        for j in 0usize..patch.len() {
+            let y = if j < 10 { j+28 } else { outer[j-10] };
+            if (patch[i] & bit(j)) != 0 { g[x] = g[x] | bit(y); }
+        }
+    }
+}
+
+fn connected(g: &[u64], mask: u64) -> bool {
+    if mask == 0 { return false; }
+    let mut reached = mask ^ (mask & (mask-1));
+    while reached != mask {
+        let before = reached;
+        for i in 0usize..g.len() {
+            if (reached & bit(i)) != 0 { reached = reached | (g[i] & mask); }
+        }
+        if before == reached { return false; }
+    }
+    true
+}
+
+// A face proposal is a triangle whose removal leaves a connected graph.
+// Only the incidence checks below establish that these triangles work.
+fn link(g: &[u64], v: usize, out: &mut [u64]) {
+    let full = bit(g.len())-1;
+    for i in 0usize..g.len() {
+        out[i] = 0;
+        if (g[v] & bit(i)) == 0 { continue; }
+        let both = g[v] & g[i];
+        for j in 0usize..g.len() {
+            if (both & bit(j)) != 0 && connected(&g,full^bit(v)^bit(i)^bit(j)) {
+                out[i] = out[i] | bit(j);
+            }
+        }
+    }
+}
+
+// Each edge belongs to two faces and each vertex link is one cycle.
+// The resulting connected closed surface has Euler characteristic two.
+fn sphere(g: &[u64]) -> bool {
+    if g.len() < 4 || g.len() > 38 { return false; }
+    let full = bit(g.len())-1;
+    let mut arcs = 0usize;
+    let mut ring = [0u64;38];
+    for i in 0usize..g.len() {
+        if g[i] > full || (g[i] & bit(i)) != 0 { return false; }
+        for j in 0usize..i {
+            if ((g[i] & bit(j)) != 0) != ((g[j] & bit(i)) != 0) { return false; }
+        }
+        arcs += pop(g[i]);
+    }
+    if arcs != 6*g.len()-12 || !connected(&g,full) { return false; }
+    for i in 0usize..g.len() {
+        link(&g,i,&mut ring[0..g.len()]);
+        for j in 0usize..g.len() {
+            if (g[i] & bit(j)) != 0 && pop(ring[j]) != 2 { return false; }
+        }
+        if !connected(&ring[0..g.len()],g[i]) { return false; }
+    }
+    true
+}
+
+fn complete(a: &[u64]) -> [u64;38] {
+    let mut t = [0u64;38];
+    for i in 0usize..38 { t[i] = a[i]; }
+    t[2] = t[2] | bit(29);
+    t[29] = t[29] | bit(2);
+    t
+}
+
+fn prescribed() -> [usize;28] {
+    [0usize,0,2,3,6,4,1,5,7,1,5,5,1,2,1,2,0,4,6,4,5,1,2,3,3,6,5,0]
+}
+
+fn alternate() -> [usize;38] {
+    [4usize,0,1,2,7,3,5,6,8,5,6,4,3,1,3,4,0,1,0,4,6,2,2,1,1,3,5,4,
+     4,5,6,0,5,7,0,8,1,3]
+}
+
+fn proper(a: &[u64], b: &[u64], colors: &[usize]) -> bool {
+    for i in 0usize..colors.len() {
+        if colors[i] > 8 { return false; }
+        for j in 0usize..i {
+            if ((a[i] | b[i]) & bit(j)) != 0 && colors[i] == colors[j] { return false; }
+        }
+    }
+    true
+}
+
+fn verify(a: &[u64], b: &[u64], fixed: &[usize]) -> bool {
+    if a.len() != 38 || b.len() != 38 || fixed.len() != 28 { return false; }
+    if ((a[2] | b[2]) & bit(29)) != 0 || (a[29] & bit(2)) != 0 { return false; }
+    let t = complete(&a);
+    if !sphere(&t) || !sphere(&b) || !proper(&a,&b,&fixed) { return false; }
+    let host = bit(28)-1;
+    let mut arcs = 0usize;
+    for i in 0usize..38 {
+        if (a[i] & b[i]) != 0 { return false; }
+        if i < 28 { arcs += pop((a[i] | b[i]) & host); }
+    }
+    if arcs != 2*(6*28-13) { return false; }
+    // The exterior complement consists of just this cycle and five isolates.
+    let cycle = [29usize,32,34,31,37];
+    for i in 28usize..38 {
+        let g = a[i] | b[i];
+        let mut missing = 0u64;
+        for j in 0usize..5 {
+            if cycle[j] == i { missing = bit(cycle[(j+1)%5]) | bit(cycle[(j+4)%5]); }
+        }
+        let exterior = (bit(38)-1)^host;
+        if (g & exterior) != (exterior ^ bit(i) ^ missing) { return false; }
+        let mut banned = 0u64;
+        for j in 0usize..28 {
+            if (g & bit(j)) != 0 { banned = banned | bit(fixed[j]); }
+        }
+        if banned != 3 || pop(g & host) != 2 { return false; }
+    }
+    true
+}
+
+fn line(name: &[u8], labels: &[usize]) uses io {
+    print_bytes(&name);
+    for i in 0usize..labels.len() { print_str(" "); print_uint(labels[i] as u64); }
+    println();
+}
+
+fn output(graph: &[u64], add: bool) uses io {
+    let t = complete(&graph);
+    let mut ring = [0u64;38];
+    for i in 0usize..38 {
+        for j in i+1..38 {
+            if (graph[i] & bit(j)) != 0 {
+                let pair = [i,j];
+                line(b"edge",&pair);
+            }
+        }
+    }
+    if add { print_str("temporary 2 29\n"); }
+    for i in 0usize..38 {
+        if add { link(&t,i,&mut ring); } else { link(&graph,i,&mut ring); }
+        for j in i+1..38 {
+            for k in j+1..38 {
+                if (ring[j] & bit(k)) != 0 {
+                    let triple = [i,j,k];
+                    line(b"face",&triple);
+                }
+            }
+        }
+    }
+}
+
+fn main() uses io {
+    let mut a = [0u64;38];
+    let mut b = [0u64;38];
+    layers(&mut a,&mut b);
+    let fixed = prescribed();
+    let colors = alternate();
+    assert verify(&a,&b,&fixed);
+    assert proper(&a,&b,&colors);
+    print_str("vertices 38\nhost 28\n");
+    line(b"fixed",&fixed);
+    line(b"alternate",&colors);
+    print_str("layer 1\n");
+    output(&a,true);
+    print_str("layer 2\n");
+    output(&b,false);
+}
+
+#[test]
+fn witness_and_refusals() {
+    let mut a = [0u64;38];
+    let mut b = [0u64;38];
+    layers(&mut a,&mut b);
+    let mut fixed = prescribed();
+    let mut colors = alternate();
+    assert verify(&a,&b,&fixed) && proper(&a,&b,&colors);
+    colors[28] = colors[29];
+    assert !proper(&a,&b,&colors);
+    fixed[0] = fixed[14];
+    assert !verify(&a,&b,&fixed);
+    let good = prescribed();
+    assert !verify(&a,&b,&good[0..27]);
+    let plus = complete(&a);
+    assert !verify(&plus,&b,&good);
+    a[0] = a[0]^bit(14);
+    assert !verify(&a,&b,&good);
+    a[14] = a[14]^bit(0);
+    assert !verify(&a,&b,&good);
+}
+
+#[test]
+fn sphere_controls() {
+    let tetra = [14u64,13,11,7];
+    assert sphere(&tetra);
+    // K3,3 plus a triangle on the first shore has the edge count for
+    // a six-vertex triangulation but its links cannot form a sphere.
+    let bad = [62u64,61,59,7,7,7];
+    assert !sphere(&bad);
+}

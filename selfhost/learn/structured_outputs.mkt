@@ -1,0 +1,181 @@
+// Fit several shared graph outputs and evaluate a deep vector tree fold.
+mod data;
+mod network;
+mod readout;
+mod search;
+mod forest;
+mod train;
+mod timing;
+
+// A directed cycle has exactly one predecessor two steps upstream.
+// Derive all three labels from that position without running a network.
+fn ring(graphs: &mut Vec<u64>, labels: &mut Vec<u8>, n: usize, offset: usize, all: bool) uses alloc {
+    assert vec_try_reserve(&mut graphs, 4 + 3*n);
+    vec_push(&mut graphs, n as u64);
+    vec_push(&mut graphs, n as u64);
+    vec_push(&mut graphs, (n-1) as u64);
+    vec_push(&mut graphs, 0u64);
+    for i in 0usize..n {
+        let a = (31*i + offset) % 256;
+        let b = (i + 37*offset) % 256;
+        vec_push(&mut graphs, (a + 256*b) as u64);
+    }
+    for i in 0usize..n {
+        let next = (i+1) % n;
+        vec_push(&mut graphs, (i + 65536*next) as u64);
+        vec_push(&mut graphs, 0u64);
+    }
+    let start = if all { 0usize } else { n-1 };
+    assert vec_try_reserve(&mut labels, 3*(n-start));
+    for i in start..n {
+        let source = (i+n-2) % n;
+        let a = ((31*source + offset) % 256) as u8;
+        let b = ((source + 37*offset) % 256) as u8;
+        let difference = if a > b { a-b } else { 0u8 };
+        vec_push(&mut labels, a);
+        vec_push(&mut labels, b);
+        vec_push(&mut labels, difference);
+    }
+}
+
+fn same_models(models: &[u64], expected: &[u64]) {
+    assert models.len() == expected.len();
+    for i in 0usize..models.len() { assert models[i] == expected[i]; }
+}
+
+fn same_outputs(actual: &[u8], expected: &[u8]) {
+    assert actual.len() == expected.len();
+    for i in 0usize..actual.len() { assert actual[i] == expected[i]; }
+}
+
+fn graph_time(fitting: bool, all: bool, ns: u64) uses io {
+    if fitting { print_str("Fit 32 rings, "); }
+    else { print_str("Predict 4096 vertices, "); }
+    let mut length = if fitting { 29usize } else { 38usize };
+    if all { print_str("Nodes"); length += 1; } else { print_str("Root"); }
+    print_str(", 3 outputs");
+    timing::finish(length, 55, ns);
+}
+
+fn rings(all: bool) -> Option<()> uses alloc, io, time {
+    let mut graphs: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    for i in 0usize..32 { ring(&mut graphs, &mut labels, 8+i, i, all); }
+    let models = search::fit_multi(&graphs, &labels, 2, 0, 2, 2, 3, all)?;
+    let mut times = [0u64;9];
+    for i in 0usize..9 {
+        let start = os_steady_ns();
+        let actual = search::fit_multi(&graphs, &labels, 2, 0, 2, 2, 3, all)?;
+        timing::record(&mut times, i, start);
+        // Compare the entire depth sequence, including earlier fits.
+        same_models(&actual, &models);
+    }
+    graph_time(true, all, times[4]);
+    assert models.len() >= search::MULTI && models.len() % search::MULTI == 0;
+    let last = models.len() - search::MULTI;
+    let mut graph: Vec<u64> = vec_new();
+    let mut expected: Vec<u8> = vec_new();
+    ring(&mut graph, &mut expected, 4096, 139, all);
+    let first = network::predict_multi(&graph, &models[last..models.len()], all)?;
+    for i in 0usize..9 {
+        let start = os_steady_ns();
+        let actual = network::predict_multi(&graph, &models[last..models.len()], all)?;
+        timing::record(&mut times, i, start);
+        same_outputs(&actual, &first);
+    }
+    graph_time(false, all, times[4]);
+    same_outputs(&first, &expected);
+    Some(())
+}
+
+// Only the bottom leaf contributes a nonzero payload. Every parent
+// carries both hidden totals up its first child link.
+fn chain(nodes: &mut Vec<u64>, depth: usize) uses alloc {
+    assert vec_try_reserve(&mut nodes, 4*depth);
+    for i in 0usize..depth {
+        let a = if i == 0 { 180u64 } else { 0u64 };
+        let b = if i == 0 { 43u64 } else { 0u64 };
+        let left = if i == 0 { u64::MAX } else { (i-1) as u64 };
+        vec_push(&mut nodes, a);
+        vec_push(&mut nodes, b);
+        vec_push(&mut nodes, left);
+        vec_push(&mut nodes, u64::MAX);
+    }
+}
+
+fn tree_time(fitting: bool, width: usize, ns: u64) uses io {
+    if fitting { print_str("Fit tree, "); }
+    else { print_str("Predict tree depth 262144, "); }
+    print_uint(width as u64);
+    print_str(" hidden channels");
+    let length = if fitting { 27usize } else { 44usize };
+    timing::finish(length, 55, ns);
+}
+
+fn trees() -> Option<()> uses alloc, io, time {
+    let training = [
+        40u64,20,u64::MAX,u64::MAX,
+        240,220,u64::MAX,u64::MAX,
+        7,13,u64::MAX,u64::MAX,
+        30,5,0,u64::MAX,
+        30,5,u64::MAX,1
+    ];
+    let labels = [20u8,20,0,45,30];
+    let mut nodes: Vec<u64> = vec_new();
+    chain(&mut nodes, 262144);
+    for width in 2usize..5 {
+        let model = train::fit(&training, 2, 2, &labels, width)?;
+        let mut times = [0u64;9];
+        for i in 0usize..9 {
+            let start = os_steady_ns();
+            let actual = train::fit(&training, 2, 2, &labels, width)?;
+            timing::record(&mut times, i, start);
+            same_models(&actual, &model);
+        }
+        tree_time(true, width, times[4]);
+        let first = forest::predict_flat(&nodes, &model)?;
+        for i in 0usize..9 {
+            let start = os_steady_ns();
+            let actual = forest::predict_flat(&nodes, &model)?;
+            timing::record(&mut times, i, start);
+            same_outputs(&actual, &first);
+        }
+        tree_time(false, width, times[4]);
+        assert first.len() == 262144;
+        for i in 0usize..first.len() { assert first[i] == 137; }
+    }
+    Some(())
+}
+
+fn main() uses alloc, io, time {
+    assert rings(false) == Some(());
+    assert rings(true) == Some(());
+    assert trees() == Some(());
+}
+
+#[test]
+fn two_steps_upstream() uses alloc {
+    let mut graphs: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    ring(&mut graphs, &mut labels, 4, 254, true);
+    assert graphs.len() == 16 && graphs[2] == 3 && graphs[3] == 0;
+    assert graphs[4] == 254 + 256*182 && graphs[5] == 29 + 256*183;
+    assert graphs[8] == 65536 && graphs[14] == 3 && graphs[15] == 0;
+    let expected = [60u8,184,0, 91,185,0, 254,182,72, 29,183,0];
+    same_outputs(&labels, &expected);
+    let mut roots: Vec<u8> = vec_new();
+    ring(&mut graphs, &mut roots, 4, 254, false);
+    same_outputs(&roots, &expected[9..12]);
+    assert graphs.len() == 32;
+    for i in 0usize..16 { assert graphs[i] == graphs[i+16]; }
+}
+
+#[test]
+fn left_links() uses alloc {
+    let mut nodes: Vec<u64> = vec_new();
+    chain(&mut nodes, 3);
+    assert nodes.len() == 12 && nodes[0] == 180 && nodes[1] == 43;
+    assert nodes[2] == u64::MAX && nodes[3] == u64::MAX;
+    assert nodes[4] == 0 && nodes[5] == 0 && nodes[6] == 0 && nodes[7] == u64::MAX;
+    assert nodes[8] == 0 && nodes[9] == 0 && nodes[10] == 1 && nodes[11] == u64::MAX;
+}

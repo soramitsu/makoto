@@ -1,0 +1,487 @@
+// Search directly for x = r/s. A chart class [D,k] modulo m means
+// s = D*j, r = k*j mod (m/D). All classes here have D dividing m.
+const WIDTH: usize = 96;
+const MAX: usize = 45;
+const START: usize = 4;
+
+fn common(seed: &[BigInt]) -> BigInt {
+    let mut a = 0BigInt;
+    for i in 0usize..seed.len()/2 {
+        let v = seed[2*i]*seed[2*i+1];
+        let mut b = if v < 0 { -v } else { v };
+        while b != 0 {
+            let r = a%b;
+            a = b;
+            b = r;
+        }
+    }
+    a
+}
+
+fn inverse(a: usize, m: usize) -> usize {
+    let mut u = a;
+    let mut v = m;
+    let mut x = 1i128;
+    let mut y = 0i128;
+    while v != 0 {
+        let r = u%v;
+        let z = x-((u/v) as i128)*y;
+        x = y; y = z; u = v; v = r;
+    }
+    assert u == 1;
+    ((x+(m as i128))%(m as i128)) as usize
+}
+
+fn add(row: &mut [usize], d: usize, k: usize) {
+    let i = START+2*row[2];
+    row[i] = d;
+    row[i+1] = k;
+    row[2] += 1;
+}
+
+fn weight(row: &[usize]) -> usize {
+    let c = row[2];
+    c*c*c*c
+}
+
+// At a projective class both factors are known modulo m. If both
+// vanish mod p, their product mod m alone can lose valuation and
+// unit information that is still visible in the separate factors.
+fn normalized(a: usize, b: usize, p: usize, m: usize, field: &[bool]) -> bool {
+    if a == 0 || b == 0 { return true; }
+    let mut x = a;
+    let mut y = b;
+    let mut precision = m;
+    let mut odd = false;
+    while x%p == 0 || y%p == 0 {
+        if x%p == 0 { x /= p; odd = !odd; }
+        if y%p == 0 { y /= p; odd = !odd; }
+        precision /= p;
+    }
+    if odd { return false; }
+    if p != 2 { return field[x*y%p]; }
+    let q = if precision > 8 { 8usize } else { precision };
+    x*y%q == 1
+}
+
+// Test every projective class modulo p^e. The ordinary prime sieve
+// can miss information when a denominator vanishes. If p occurs to
+// odd order in one anchor denominator then p must divide r or s.
+fn local(seed: &[BigInt], p: usize, m: usize, odd: bool, row: &mut [usize]) -> bool {
+    let mut square = [false;1024];
+    let mut field = [false;1024];
+    for j in 0usize..m { square[j*j%m] = true; }
+    for j in 0usize..p { field[j*j%p] = true; }
+    let mut f = [0usize;12];
+    let mut positive = false;
+    let mut negative = false;
+    for j in 0usize..seed.len() {
+        let a = (seed[j]%(m as BigInt)) as i128;
+        f[j] = ((a+(m as i128)) as usize)%m;
+        if j%2 == 1 {
+            let w = f[j-1]*f[j]%p;
+            if w > 0 {
+                if field[w] { positive = true; } else { negative = true; }
+            }
+        }
+    }
+    row[0] = p; row[1] = m; row[2] = 0;
+    for j in 0usize..(m+m/p) {
+        let r = if j < m { j } else { 1usize };
+        let s = if j < m { 1usize } else { (j-m)*p };
+        if j < m && odd && r%p != 0 { continue; }
+        if j >= m && positive && negative { continue; }
+        let mut ok = true;
+        for i in 0usize..seed.len()/2 {
+            let d = f[2*i+1]*s%m;
+            let a = (d+f[2*i]*r)%m;
+            if !square[d*a%m] { ok = false; break; }
+            if m > p && d%p == 0 && a%p == 0 && !normalized(a,d,p,m,&field) {
+                ok = false; break;
+            }
+        }
+        if !ok { continue; }
+        if row[2] == MAX { return false; }
+        if j < m { add(&mut row,1,j); }
+        else if s == 0 { add(&mut row,m,0); }
+        else {
+            let d = fraction::gcd(s as i128,m as i128) as usize;
+            add(&mut row,d,inverse(s/d,m/d));
+        }
+    }
+    assert row[2] > 0;
+    true
+}
+
+fn odd_order(seed: &[BigInt], p: usize) -> bool {
+    let a = p as BigInt;
+    for i in 0usize..seed.len()/2 {
+        let mut d = seed[2*i+1];
+        let mut odd = false;
+        while d%a == 0 { d /= a; odd = !odd; }
+        if odd { return true; }
+    }
+    false
+}
+
+fn prime(p: usize) -> bool {
+    let mut i = 2usize;
+    while i*i <= p {
+        if p%i == 0 { return false; }
+        i += 1;
+    }
+    true
+}
+
+// Use at most one modulus per prime. The common divisor is only a
+// source of small denominator primes. An omitted prime cannot reject x.
+fn prepare(seed: &[BigInt], rows: &mut [usize], order: &mut [usize]) -> usize {
+    let mut g = common(&seed);
+    assert g > 0;
+    let mut n = 0usize;
+    for p in 2usize..998 {
+        if !prime(p) { continue; }
+        let a = p as BigInt;
+        let mut odd = false;
+        if g%a == 0 {
+            odd = odd_order(&seed,p);
+            while g%a == 0 { g /= a; }
+        }
+        let base = n*WIDTH;
+        let mut best = 0usize;
+        let mut m = p;
+        let mut candidate = [0usize;96];
+        while m <= 997 {
+            if local(&seed,p,m,odd,&mut candidate) {
+                let w = weight(&candidate);
+                if best == 0 || w*rows[base+1] < best*m {
+                    best = w;
+                    for j in 0usize..START+2*candidate[2] { rows[base+j] = candidate[j]; }
+                }
+            }
+            m *= p;
+        }
+        if best > 0 { n += 1; }
+    }
+    // Remaining small common factors outside the table give binary
+    // choices. Ignore larger cofactors to bound setup work.
+    if g <= 1000000000 {
+        let mut next = 999usize;
+        let mut v = g as usize;
+        while v > 1 {
+            let p = if next*next > v { v } else { next };
+            next += 2;
+            if v%p != 0 { continue; }
+            while v%p == 0 { v /= p; }
+            if !odd_order(&seed,p) { continue; }
+            let i = WIDTH*n;
+            rows[i] = p; rows[i+1] = p; rows[i+2] = 0;
+            add(&mut rows[i..i+WIDTH],1,0);
+            add(&mut rows[i..i+WIDTH],p,0);
+            n += 1;
+        }
+    }
+    for j in 0usize..n {
+        let i = WIDTH*j;
+        let mut at = j;
+        let w = weight(&rows[i..i+WIDTH]);
+        while at > 0 {
+            let t = order[at-1];
+            if weight(&rows[t..t+WIDTH])*rows[i+1] <= w*rows[t+1] { break; }
+            order[at] = t; at -= 1;
+        }
+        order[at] = i;
+    }
+    n
+}
+
+fn work(count: u128, determinant: u128, h: u128) -> u128 {
+    count*(4+2*h*h/determinant)
+}
+
+// Approximate the cost by four setup units per class plus the
+// expected number of visits in its rectangle. Try all final choices.
+fn plan(rows: &[usize], order: &mut [usize], cap: usize, details: &mut [usize]) -> usize {
+    let h = cap as u128;
+    let mut det = 1u128;
+    let mut count = 1u128;
+    let mut best = work(count,det,h);
+    let mut length = 0usize;
+    let mut last = 0usize;
+    for j in 0usize..order.len() {
+        for k in j..order.len() {
+            let i = order[k];
+            let v = det*(rows[i+1] as u128);
+            let c = count*(rows[i+2] as u128);
+            if v > 32*h*h || c > 10000000000 { continue; }
+            let trial = work(c,v,h);
+            if trial < best {
+                best = trial;
+                length = j+1;
+                last = k;
+            }
+        }
+        let a = order[j];
+        det *= rows[a+1] as u128;
+        count *= rows[a+2] as u128;
+        if det > 32*h*h || count*4 >= best || count > 10000000000 { break; }
+    }
+    if length > 0 {
+        let swap = order[length-1];
+        order[length-1] = order[last];
+        order[last] = swap;
+    }
+    assert best < 1000000000000;
+    details[0] = best as usize;
+    length
+}
+
+fn visit(seed: &[BigInt], cap: usize, a: u128, b: u128, den: usize, order: &[usize], rows: &[usize], tail: &[usize], data: &[usize], hits: &mut Vec<BigInt>, stats: &mut [usize]) uses alloc {
+    if den > cap { return; }
+    if order.len() == 0 {
+        projective::strip(&seed,cap,a,b,den,&tail,&data,&mut hits,&mut stats);
+        return;
+    }
+    let k = order[0];
+    let power = rows[k+1];
+    let mut inv = 0usize;
+    if a != 0 || power <= 997 { inv = inverse((b%(power as u128)) as usize,power); }
+    for i in 0usize..rows[k+2] {
+        let d = rows[k+START+2*i];
+        if d > cap/den { continue; }
+        let r = rows[k+START+2*i+1];
+        let m = power/d;
+        let base = (a*(d as u128))%b;
+        let lift = if m == 1 { 0usize } else {
+            ((den%m)*r+m-(base%(m as u128)) as usize)*inv%m
+        };
+        visit(&seed,cap,base+b*(lift as u128),b*(m as u128),den*d,&order[1..order.len()],&rows,&tail,&data,&mut hits,&mut stats);
+    }
+}
+
+fn search(seed: &[BigInt], limit: usize, data: &mut [usize], hits: &mut Vec<BigInt>, stats: &mut [usize], details: &mut [usize]) uses alloc {
+    assert limit <= 1000000000000;
+    let mut rows = [0usize;16320];
+    let mut sorted = [0usize;170];
+    let mut order = [0usize;170];
+    let n = prepare(&seed,&mut rows,&mut sorted);
+    let mut width = 0usize;
+    let mut cap = limit;
+    let targets = [1000000000000usize,200000000000,50000000000,20000000000];
+    for j in 0usize..4 {
+        order = sorted;
+        if limit == 0 { cap = targets[j]; }
+        width = plan(&rows,&mut order[0..n],cap,&mut details);
+        if limit != 0 { break; }
+        details[3] = j;
+        if details[0] <= 400000 { break; }
+    }
+    let mut tail = [0usize;53];
+    let mut sizes = [0usize;53];
+    let mut left = 0usize;
+    for j in 0usize..53 {
+        let p = projective::prime(j);
+        let mut used = false;
+        for i in 0usize..width { if rows[order[i]] == p { used = true; } }
+        if used { continue; }
+        let c = projective::table(&seed,p,&mut data[768*j..768*(j+1)]);
+        sizes[j] = c;
+        let mut at = left;
+        while at > 0 {
+            let k = tail[at-1];
+            if sizes[k]*sizes[k]*p <= c*c*projective::prime(k) { break; }
+            tail[at] = k;
+            at -= 1;
+        }
+        tail[at] = j;
+        left += 1;
+    }
+    for j in 0usize..width {
+        let k = order[j];
+        if rows[k] != rows[k+1] { details[1] += 1; }
+        if rows[k] > 251 { details[2] += 1; }
+    }
+    visit(&seed,cap,0,1,1,&order[0..width],&rows,&tail[0..left],&data,&mut hits,&mut stats);
+}
+
+fn show(label: &[u8], values: &[usize]) uses io {
+    print_bytes(&label);
+    for i in 0usize..values.len() { print_str(","); print_uint(values[i] as u64); }
+    println();
+}
+
+pub fn run() uses io, alloc {
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut params: Vec<u64> = vec_new();
+    quartic::sources(24,4096,&mut rows,&mut params);
+    let mut stats = [0usize;4];
+    let mut data = [0usize;40704];
+    let mut totals = [0usize;8];
+    let mut prev = [0usize;4];
+    let mut check = [0usize;4];
+    let mut tested = 0usize;
+    let targets = [1000000000000usize,200000000000,50000000000,20000000000];
+    assert rows.len() == 2209*12;
+    print_str("# row,id,u,t1,sixth,direct_height,combined_height,prime_powers,above_251"); println();
+    for i in 0usize..rows.len()/12 {
+        let mut hits: Vec<BigInt> = vec_new();
+        let mut details = [0usize;4];
+        let k = 12*i;
+        if i%50 == 0 {
+            let mut baseline: Vec<BigInt> = vec_new();
+            let mut improved: Vec<BigInt> = vec_new();
+            projective::search(&rows[k..k+12],10000000000,&mut data,&mut baseline,&mut prev);
+            search(&rows[k..k+12],10000000000,&mut data,&mut improved,&mut check,&mut details);
+            same(&baseline,&improved);
+            if improved.len() > 0 { print_str("solution,"); sixths::witness(&rows[k..k+12],sixths::get(&improved,0),21); return; }
+            tested += 1;
+        }
+        details[1] = 0; details[2] = 0;
+        search(&rows[k..k+12],0,&mut data,&mut hits,&mut stats,&mut details);
+        if hits.len() > 0 { print_str("solution,"); sixths::witness(&rows[12*i..12*i+12],sixths::get(&hits,0),21); return; }
+        let previous = slopes::quartic_bound(&rows[k..k+12]);
+        let cap = targets[details[3]];
+        let best = if previous > cap as i128 { previous } else { cap as i128 };
+        totals[details[3]] += 1;
+        if best > previous { totals[4] += 1; }
+        if best >= 1000000000000 { totals[5] += 1; }
+        if details[1] > 0 { totals[6] += 1; }
+        if details[2] > 0 { totals[7] += 1; }
+        let u = fraction::read(&params,2*i);
+        print_str("row,"); print_uint((i+1) as u64); print_str(",");
+        fraction::show(fraction::reduced(4*u.n,u.d)); print_str(",");
+        fraction::show(fraction::read(&params,2*i+1)); print_str(",");
+        sixths::show(sixths::get(&rows,6*i+5)); print_str(",");
+        print_uint(cap as u64); print_str(","); triples::decimal(best as BigInt);
+        print_str(","); print_uint(details[1] as u64); print_str(","); print_uint(details[2] as u64); println();
+    }
+    print_str("# method,classes,probes,exact,solutions"); println();
+    show(b"local",&stats);
+    print_str("controls,"); print_uint(tested as u64); println();
+    show(b"prime_1e10",&prev); show(b"local_1e10",&check);
+    print_str("# counts,1e12,2e11,5e10,2e10,improved,combined_1e12,powers,above_251"); println();
+    show(b"counts",&totals);
+}
+
+fn same(a: &[BigInt], b: &[BigInt]) {
+    assert a.len() == b.len();
+    for i in 0usize..a.len()/2 { assert sixths::member(&b,sixths::get(&a,i)); }
+}
+
+#[test]
+fn two_charts_and_both_signs() uses alloc {
+    let mut data = [0usize;40704];
+    let mut stats = [0usize;4];
+    let mut details = [0usize;3];
+    let mut input: Vec<BigInt> = vec_new();
+    parabola::put(&mut input,-1,1);
+    parabola::put(&mut input,24,25);
+    let mut expected: Vec<BigInt> = vec_new();
+    for j in 1usize..121 {
+        for i in 0usize..241 {
+            let n = (i as i128)-120;
+            if n == 0 || fraction::gcd(n,j as i128) != 1 { continue; }
+            let x = fraction::reduced(n,j as i128);
+            if x.n == -1 && x.d == 1 || x.n == 24 && x.d == 25 { continue; }
+            if fraction::edge(x,fraction::reduced(-1,1)) && fraction::edge(x,fraction::reduced(24,25)) {
+                parabola::put(&mut expected,n as BigInt,j as BigInt);
+            }
+        }
+    }
+    let mut actual: Vec<BigInt> = vec_new();
+    search(&input,120,&mut data,&mut actual,&mut stats,&mut details);
+    assert sixths::member(&actual,interpolate::Ratio { n: 1, d: 1 });
+    same(&expected,&actual);
+    let mut specified = [0usize;288];
+    assert local(&input,2,16,false,&mut specified[0..96]);
+    assert local(&input,3,27,false,&mut specified[96..192]);
+    assert local(&input,5,25,false,&mut specified[192..288]);
+    let mut forced: Vec<BigInt> = vec_new();
+    let order = [0usize,96,192];
+    visit(&input,120,0,1,1,&order,&specified,&order[0..0],&data,&mut forced,&mut stats);
+    same(&expected,&forced);
+    let mut large: Vec<BigInt> = vec_new();
+    parabola::put(&mut large,1,1009);
+    parabola::put(&mut large,-3,1009);
+    assert odd_order(&large,1009) && !odd_order(&large,3);
+    let mut more: Vec<BigInt> = vec_new();
+    search(&large,1009,&mut data,&mut more,&mut stats,&mut details);
+    assert sixths::member(&more,interpolate::Ratio { n: -1009, d: 1 });
+    assert !sixths::member(&more,interpolate::Ratio { n: -1008, d: 1 });
+}
+
+#[test]
+fn precision_and_reciprocal_lifts() uses alloc {
+    let mut field = [false;3];
+    field[0] = true; field[1] = true;
+    // In each case the raw product is zero modulo the chosen power.
+    assert !normalized(12,4,2,16,&field);
+    assert normalized(4,4,2,16,&field);
+    assert !normalized(6,3,3,9,&field);
+    assert normalized(3,3,3,9,&field);
+    assert !normalized(2,4,2,8,&field);
+    let mut data = [0usize;40704];
+    let mut stats = [0usize;4];
+    let mut input: Vec<BigInt> = vec_new();
+    parabola::put(&mut input,15,1);
+    parabola::put(&mut input,36,1);
+    let mut rows = [0usize;192];
+    assert local(&input,2,16,false,&mut rows[0..96]);
+    assert local(&input,3,27,false,&mut rows[96..192]);
+    let mut hits: Vec<BigInt> = vec_new();
+    let order = [0usize,96];
+    visit(&input,40,0,1,1,&order,&rows,&order[0..0],&data,&mut hits,&mut stats);
+    // 1/12 gives 9/4 and 4. Neither denominator is a unit in
+    // either chart and the lift at 2 uses inverse(3 mod 4) = 3.
+    assert sixths::member(&hits,interpolate::Ratio { n: 1, d: 12 });
+    assert !sixths::member(&hits,interpolate::Ratio { n: 1, d: 13 });
+    let mut reference: Vec<BigInt> = vec_new();
+    projective::search(&input,40,&mut data,&mut reference,&mut stats);
+    same(&hits,&reference);
+}
+
+#[test]
+fn hidden_quartic_extensions() uses alloc {
+    let mut puzzle = [0u64;14];
+    cross::fixture(24,&mut puzzle);
+    let mut row: Vec<BigInt> = vec_new();
+    sixths::convert(&puzzle[0..12],&mut row);
+    let mut data = [0usize;40704];
+    let mut stats = [0usize;4];
+    let mut details = [0usize;4];
+    let mut hits: Vec<BigInt> = vec_new();
+    search(&row[0..10],2000000,&mut data,&mut hits,&mut stats,&mut details);
+    assert hits.len() == 4;
+    let a = sixths::get(&row,5);
+    let end = fraction::read(&puzzle,6);
+    let b = interpolate::Ratio { n: end.n as BigInt, d: end.d as BigInt };
+    assert sixths::member(&hits,a) && sixths::member(&hits,b);
+    assert !sixths::edge(a,b) && sixths::audit(&row,b) == 20;
+    let bad = interpolate::Ratio { n: b.n+1, d: b.d };
+    assert !sixths::member(&hits,bad) && sixths::audit(&row,bad) < 20;
+    let mut more: Vec<BigInt> = vec_new();
+    search(&row,0,&mut data,&mut more,&mut stats,&mut details);
+    assert more.len() == 0 && details[3] < 4;
+}
+
+pub fn bounded(seed: &[BigInt], height: usize, data: &mut [usize], hits: &mut Vec<BigInt>, stats: &mut [usize]) uses alloc {
+    assert height > 0;
+    let mut details = [0usize;4];
+    search(&seed,height,&mut data,&mut hits,&mut stats,&mut details);
+}
+
+// Plan the next triple study without changing any of the earlier caps.
+pub fn triple_limit(seed: &[BigInt]) -> usize {
+    assert seed.len() == 6;
+    let mut rows = [0usize;16320];
+    let mut sorted = [0usize;170];
+    let n = prepare(&seed,&mut rows,&mut sorted);
+    let caps = [10000000usize,3000000,1000000,300000];
+    for i in 0usize..4 {
+        let mut order = sorted;
+        let mut details = [0usize;4];
+        let w = plan(&rows,&mut order[0..n],caps[i],&mut details);
+        if w > 0 && details[0] <= 800000 { return caps[i]; }
+    }
+    100000
+}

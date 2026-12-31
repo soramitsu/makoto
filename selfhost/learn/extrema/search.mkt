@@ -1,6 +1,7 @@
-// Budgeted search for the highest or lowest count in a recording. Counts
-// run from 0 to LIMIT. Scores always increase toward the requested end, so
-// minima use LIMIT - count. The first measured reading wins ties.
+// Budgeted search for the highest or lowest reading in a recording. Counts
+// run from 0 to LIMIT, and other keys to any limit below NONE. Scores always increase toward the requested end, so
+// minima use the limit minus the reading. The first measured reading wins ties.
+use draws::Draws;
 
 pub const LIMIT: u64 = 256;
 // No threshold, or no bound on the unread values.
@@ -55,8 +56,6 @@ pub fn score(minimum: bool, count: u64) -> u64 {
     if minimum { LIMIT - count } else { count }
 }
 
-const ORDER: u64 = 4294967295;
-
 fn unread(seen: &[usize], time: usize) -> bool {
     let slot = draws::locate(&seen, time);
     seen[slot] == 0
@@ -69,58 +68,98 @@ fn zeros(n: usize) -> Vec<u64> uses alloc {
     out
 }
 
-// Search the `len` readings starting at `base`, each at most `limit`.
-// `trace` receives the measured times in order and needs room for
-// min(budget, len) entries.
-pub fn run(rows: &[u64], base: usize, len: usize, p: Policy, trace: &mut [usize]) -> Report uses alloc {
-    assert len > 0 && p.budget > 0 && p.uniform > 0 && p.limit < ORDER;
+// A search in progress. While `report.stop` is BUDGET and `more` holds, ask
+// `next` for a time, measure it and `tell` the reading. The trace holds the
+// measured times in order and needs room for min(budget, len) entries.
+pub struct Search {
+    policy: Policy,
+    len: usize,
+    cap: usize,
+    uniform: usize,
+    order: Draws,
+    seen: Vec<usize>,
+    // A heap of readings that may still have an unread neighbor.
+    scores: Vec<u64>,
+    readings: Vec<usize>,
+    live: usize,
+    pub report: Report,
+}
+
+pub fn start(len: usize, p: Policy) -> Search uses alloc {
+    assert len > 0 && p.budget > 0 && p.uniform > 0 && p.limit < NONE;
     let cap = if p.budget < len { p.budget } else { len };
     let uniform = if p.uniform < cap && p.order == RANDOM { p.uniform } else { cap };
-    assert (cap as u64) < ORDER;
-    let refine = uniform < cap;
-    let room = if refine { cap } else { 0 };
-    let mut order = draws::new(len, if p.order == RANDOM { uniform } else { 0 }, p.seed);
-    let mut seen = draws::table(room);
-    // Candidates by score and then by earlier measurement. A measured time
-    // stays until both of its neighbors have been read.
-    let mut heap = zeros(room);
-    let mut live = 0usize;
-    let mut r = Report { time: 0, score: 0, calls: 0, uniform: 0, stop: BUDGET, gap: NONE };
-    while r.calls < cap && r.stop == BUDGET {
-        let mut time = 0usize;
-        if p.order == FORWARD { time = r.calls; }
-        else if p.order == BLOCKS {
-            let start = len * r.calls / cap;
-            time = start + draws::below(&mut order, len * (r.calls + 1) / cap - start);
-        }
-        else if r.calls < uniform { time = draws::next(&mut order); }
-        else {
-            let mut found = false;
-            while !found {
-                assert live > 0;
-                let near = trace[(ORDER - (heap[0] & ORDER)) as usize];
-                if near > 0 && unread(&seen, near - 1) { time = near - 1; found = true; }
-                else if near + 1 < len && unread(&seen, near + 1) { time = near + 1; found = true; }
-                else { live -= 1; heap::drop_root(&mut heap, live); }
-            }
-        }
-        let value = rows[base + time];
-        assert value <= p.limit;
-        let s = if p.minimum { p.limit - value } else { value };
-        trace[r.calls] = time;
-        if r.calls == 0 || s > r.score { r.time = time; r.score = s; }
-        r.calls += 1;
-        if s == p.limit { r.stop = PHYSICAL; }
-        else if r.calls == len { r.stop = EXHAUSTED; }
-        else if s >= p.threshold { r.stop = REACHED; }
-        else if refine {
-            let slot = draws::locate(&seen, time);
-            seen[slot] = time + 1;
-            heap::raise(&mut heap, live, (s << 32) | (ORDER - (r.calls - 1) as u64));
-            live += 1;
-        }
+    let room = if uniform < cap { cap } else { 0 };
+    let order = draws::new(len, if p.order == RANDOM { uniform } else { 0 }, p.seed);
+    let seen = draws::table(room);
+    let scores = zeros(room);
+    let mut readings: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut readings, room);
+    for i in 0usize..room { vec_push(&mut readings, 0usize); }
+    let report = Report { time: 0, score: 0, calls: 0, uniform: 0, stop: BUDGET, gap: NONE };
+    Search { policy: p, len: len, cap: cap, uniform: uniform, order: order, seen: seen,
+        scores: scores, readings: readings,
+        live: 0, report: report }
+}
+
+pub fn more(s: &Search) -> bool { s.report.stop == BUDGET && s.report.calls < s.cap }
+
+// Every call commits to its time, so tell the search about it before the
+// next call.
+pub fn next(s: &mut Search, trace: &[usize]) -> usize {
+    let calls = s.report.calls;
+    let len = s.len;
+    let cap = s.cap;
+    assert calls < cap;
+    if s.policy.order == FORWARD { return calls; }
+    if s.policy.order == BLOCKS {
+        let first = len * calls / cap;
+        return first + draws::below(&mut s.order, len * (calls + 1) / cap - first);
     }
-    if p.order == RANDOM { r.uniform = if r.calls < uniform { r.calls } else { uniform }; }
-    if r.stop <= EXHAUSTED { r.gap = 0; }
-    r
+    if calls < s.uniform { return draws::next(&mut s.order); }
+    while s.live > 0 {
+        let near = trace[s.readings[0]];
+        if near > 0 && unread(&s.seen, near - 1) { return near - 1; }
+        if near + 1 < len && unread(&s.seen, near + 1) { return near + 1; }
+        s.live -= 1;
+        let live = s.live;
+        heap::drop_reading(&mut s.scores, &mut s.readings, live);
+    }
+    // A measured time next to an unread one is always live.
+    assert false;
+    0
+}
+
+// Record the reading at a time from `next`. A value above the limit is
+// refused and leaves the search as it was, so the time can be read again.
+pub fn tell(s: &mut Search, time: usize, value: u64, trace: &mut [usize]) -> bool {
+    let limit = s.policy.limit;
+    if value > limit { return false; }
+    let score = if s.policy.minimum { limit - value } else { value };
+    let calls = s.report.calls;
+    trace[calls] = time;
+    if calls == 0 || score > s.report.score { s.report.time = time; s.report.score = score; }
+    s.report.calls = calls + 1;
+    if s.policy.order == RANDOM && calls < s.uniform { s.report.uniform = calls + 1; }
+    if score == limit { s.report.stop = PHYSICAL; s.report.gap = 0; }
+    else if calls + 1 == s.len { s.report.stop = EXHAUSTED; s.report.gap = 0; }
+    else if score >= s.policy.threshold { s.report.stop = REACHED; }
+    else if s.uniform < s.cap {
+        let slot = draws::locate(&s.seen, time);
+        s.seen[slot] = time + 1;
+        let live = s.live;
+        heap::add_reading(&mut s.scores, &mut s.readings, live, score, calls);
+        s.live = live + 1;
+    }
+    true
+}
+
+// Search the `len` readings in memory starting at `base`.
+pub fn run(rows: &[u64], base: usize, len: usize, p: Policy, trace: &mut [usize]) -> Report uses alloc {
+    let mut s = start(len, p);
+    while more(&s) {
+        let time = next(&mut s, &trace);
+        assert tell(&mut s, time, rows[base + time], &mut trace);
+    }
+    s.report
 }

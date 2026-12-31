@@ -12,12 +12,18 @@ reservation_init() {
     : >"$work/empty"
 }
 
+receipt_reader() {
+    sh "$here/receipt_build.sh" "$1" "$work/$1" || return 1
+    echo "$work/$1"
+}
+
 build_reader() {
     local package=$1 src=$here/$1
     case $package in
+        capture_rows|measured_code) receipt_reader "$package"; return ;;
         image|s1_package) src=$here/../$package ;;
         projection_inputs|boundary_words|bridge_calls|lifetime_events) ;;
-        boundary_bindings|acquire_words|reservation_words|proof_series|refill_words|lifetime_words|seed_words|capture_rows|measured_code|bounded_words|timed_closure) ;;
+        boundary_bindings|acquire_words|reservation_words|proof_series|lifetime_words|bounded_words|timed_closure) ;;
         *) return 2 ;;
     esac
     mkdir "$work/$package"

@@ -1,0 +1,282 @@
+// Machine integers. A value is an N-bit word in an unsigned carrier of its
+// width, or in mk_u128. Every result expression is total, also when one of
+// its fault predicates holds.
+use cg_text::Text;
+use cg_text::lit;
+use cg_text::num;
+use cg_text::num128;
+use cg_text::f1;
+use cg_text::f2;
+use cg_text::f3;
+use cg_text::f4;
+use cg_text::f5;
+use cg_text::f6;
+use core_ids::BINOP_ADD;
+use core_ids::BINOP_ADDWRAP;
+use core_ids::BINOP_BITAND;
+use core_ids::BINOP_BITOR;
+use core_ids::BINOP_BITXOR;
+use core_ids::BINOP_DIV;
+use core_ids::BINOP_EQ;
+use core_ids::BINOP_GE;
+use core_ids::BINOP_GT;
+use core_ids::BINOP_LE;
+use core_ids::BINOP_LT;
+use core_ids::BINOP_MUL;
+use core_ids::BINOP_MULWRAP;
+use core_ids::BINOP_NE;
+use core_ids::BINOP_REM;
+use core_ids::BINOP_SHL;
+use core_ids::BINOP_SHLWRAP;
+use core_ids::BINOP_SHR;
+use core_ids::BINOP_SUB;
+use core_ids::BINOP_SUBWRAP;
+use core_ids::INTTY_U128;
+use core_ids::INTTY_U32;
+
+// Fault classes. The exit status of a class is 100 plus its number.
+pub const BOUNDS: u64 = 1;
+pub const OVERFLOW: u64 = 2;
+pub const DIV_ZERO: u64 = 3;
+pub const SHIFT: u64 = 4;
+pub const UNREACHABLE: u64 = 5;
+pub const VARIANT: u64 = 6;
+
+// A value and its fault predicates in execution order. Class 0 is none.
+pub struct Operation { pub value: u64, pub class: u64, pub fails: u64, pub class2: u64, pub fails2: u64 }
+
+fn total(value: u64) -> Operation { Operation { value: value, class: 0, fails: 0, class2: 0, fails2: 0 } }
+fn faulty(value: u64, class: u64, fails: u64) -> Operation {
+    Operation { value: value, class: class, fails: fails, class2: 0, fails2: 0 }
+}
+
+pub fn is_shift(op: u64) -> bool { op == BINOP_SHL || op == BINOP_SHLWRAP || op == BINOP_SHR }
+pub fn is_comparison(op: u64) -> bool { op >= BINOP_EQ }
+
+struct Magnitude { n: u128, negative: bool }
+
+// The decimal text of a constant, or None outside 128 bits.
+fn magnitude(p: &image::Image, id: u64) -> Option<Magnitude> {
+    let a = p.starts[id as usize];
+    let b = p.starts[(id as usize)+1];
+    if a == b { return None; }
+    let negative = p.bytes[a] == 45;
+    let mut i = if negative || p.bytes[a] == 43 { a+1 } else { a };
+    if i == b { return None; }
+    let mut n = 0u128;
+    let limit = 340282366920938463463374607431768211455u128;
+    while i < b {
+        let c = p.bytes[i];
+        if c < 48 || c > 57 { return None; }
+        let d = (c-48) as u128;
+        if n > (limit-d)/10 { return None; }
+        n = n*10+d;
+        i += 1;
+    }
+    Some(Magnitude { n: n, negative: negative })
+}
+
+// The word of a literal, or None when the type excludes its value.
+pub fn literal_word(p: &image::Image, ty: u64, id: u64) -> Option<u128> {
+    let m = magnitude(&p,id)?;
+    let n = m.n;
+    let negative = m.negative;
+    if negative && ty == INTTY_U128 { return None; }
+    let limit = if negative { cg_types::min_magnitude(ty) } else { cg_types::max(ty) };
+    if n > limit { return None; }
+    if !negative { return Some(n); }
+    let word = 0u128 -% n;
+    let width = cg_types::bits(ty);
+    if width == 128 { return Some(word); }
+    Some(word & ((1u128 << (width as u32))-1))
+}
+
+pub fn literal(t: &mut Text, p: &image::Image, ty: u64, id: u64) -> Option<u64> uses alloc {
+    let word = literal_word(&p,ty,id)?;
+    Some(constant(&mut t,ty,word))
+}
+
+pub fn constant(t: &mut Text, ty: u64, word: u128) -> u64 uses alloc {
+    let low = num(&mut t,word as% u64);
+    if !cg_types::is_wide(ty) { return f1(&mut t,b"UINT64_C(#)",low); }
+    let high = (word >> 64) as u64;
+    if high == 0 { return f1(&mut t,b"((mk_u128)UINT64_C(#))",low); }
+    let top = num(&mut t,high);
+    f2(&mut t,b"(((mk_u128)UINT64_C(#) << 64) | (mk_u128)UINT64_C(#))",top,low)
+}
+
+fn word(t: &mut Text, arg: u64) -> u64 uses alloc { f1(&mut t,b"((mk_u128)(#))",arg) }
+
+pub fn neg(t: &mut Text, ty: u64, arg: u64) -> Operation uses alloc {
+    if cg_types::is_wide(ty) {
+        let w = word(&mut t,arg);
+        let value = f1(&mut t,b"((mk_u128)0 - #)",w);
+        return faulty(value,OVERFLOW,f1(&mut t,b"(# == ((mk_u128)1 << 127))",w));
+    }
+    let width = num(&mut t,cg_types::bits(ty));
+    let sign = num128(&mut t,1u128 << ((cg_types::bits(ty)-1) as u32));
+    let value = f2(&mut t,b"mk_i_neg(#, #)",arg,width);
+    faulty(value,OVERFLOW,f2(&mut t,b"((uint64_t)(#) == UINT64_C(#))",arg,sign))
+}
+
+pub fn bit_not(t: &mut Text, ty: u64, arg: u64) -> Operation uses alloc {
+    if cg_types::is_wide(ty) {
+        let w = word(&mut t,arg);
+        return total(f1(&mut t,b"(~#)",w));
+    }
+    let width = num(&mut t,cg_types::bits(ty));
+    total(f2(&mut t,b"mk_i_narrow(~(uint64_t)(#), #)",arg,width))
+}
+
+fn wide_cast(t: &mut Text, from: u64, to: u64, wrapping: bool, arg: u64) -> Operation uses alloc {
+    if cg_types::is_wide(from) && cg_types::is_wide(to) {
+        let w = word(&mut t,arg);
+        if wrapping || from == to { return total(w); }
+        return faulty(w,OVERFLOW,f1(&mut t,b"((# >> 127) != 0)",w));
+    }
+    if cg_types::is_wide(from) {
+        let w = word(&mut t,arg);
+        let dst = cg_types::bits(to);
+        let width = num(&mut t,dst);
+        let value = f2(&mut t,b"mk_i_narrow((uint64_t)#, #)",w,width);
+        if wrapping { return total(value); }
+        if cg_types::signed(from) && cg_types::signed(to) {
+            let bias = num(&mut t,dst-1);
+            return faulty(value,OVERFLOW,
+                f3(&mut t,b"((# + ((mk_u128)1 << #)) > (((mk_u128)1 << #) - 1))",w,bias,width));
+        }
+        let max = num128(&mut t,cg_types::max(to));
+        return faulty(value,OVERFLOW,f2(&mut t,b"(# > (mk_u128)UINT64_C(#))",w,max));
+    }
+    if !cg_types::signed(from) { return total(f1(&mut t,b"((mk_u128)(uint64_t)(#))",arg)); }
+    let src = num(&mut t,cg_types::bits(from));
+    let value = f2(&mut t,b"((mk_u128)mk_i_signed((uint64_t)(#), #))",arg,src);
+    if wrapping || cg_types::signed(to) { return total(value); }
+    faulty(value,OVERFLOW,f2(&mut t,b"mk_i_negative((uint64_t)(#), #, 1)",arg,src))
+}
+
+pub fn cast(t: &mut Text, from: u64, to: u64, wrapping: bool, arg: u64) -> Operation uses alloc {
+    if cg_types::is_wide(from) || cg_types::is_wide(to) { return wide_cast(&mut t,from,to,wrapping,arg); }
+    let src = num(&mut t,cg_types::bits(from));
+    let dst = num(&mut t,cg_types::bits(to));
+    let extended = if cg_types::signed(from) { f2(&mut t,b"(uint64_t)mk_i_signed(#, #)",arg,src) }
+        else { f1(&mut t,b"(uint64_t)(#)",arg) };
+    let value = f2(&mut t,b"mk_i_narrow(#, #)",extended,dst);
+    // A cast can fault only if its destination excludes a source value.
+    if wrapping || (cg_types::min_magnitude(from) <= cg_types::min_magnitude(to) && cg_types::max(from) <= cg_types::max(to)) {
+        return total(value);
+    }
+    if cg_types::signed(from) && cg_types::signed(to) {
+        return faulty(value,OVERFLOW,f3(&mut t,b"mk_i_signed_narrow_fails(#, #, #)",arg,src,dst));
+    }
+    // In the source carrier a negative value is above the largest positive
+    // one, so one upper bound excludes it too.
+    let a = cg_types::max(from);
+    let b = cg_types::max(to);
+    let max = num128(&mut t,if a < b { a } else { b });
+    faulty(value,OVERFLOW,f2(&mut t,b"((uint64_t)(#) > UINT64_C(#))",arg,max))
+}
+
+fn symbol(t: &mut Text, op: u64) -> u64 uses alloc {
+    if op == BINOP_ADD || op == BINOP_ADDWRAP { return lit(&mut t,b"+"); }
+    if op == BINOP_SUB || op == BINOP_SUBWRAP { return lit(&mut t,b"-"); }
+    if op == BINOP_MUL || op == BINOP_MULWRAP { return lit(&mut t,b"*"); }
+    if op == BINOP_BITAND { return lit(&mut t,b"&"); }
+    if op == BINOP_BITOR { return lit(&mut t,b"|"); }
+    if op == BINOP_BITXOR { return lit(&mut t,b"^"); }
+    if op == BINOP_EQ { return lit(&mut t,b"=="); }
+    if op == BINOP_NE { return lit(&mut t,b"!="); }
+    if op == BINOP_LT { return lit(&mut t,b"<"); }
+    if op == BINOP_LE { return lit(&mut t,b"<="); }
+    if op == BINOP_GT { return lit(&mut t,b">"); }
+    assert op == BINOP_GE;
+    lit(&mut t,b">=")
+}
+
+fn wide_binary(t: &mut Text, op: u64, ty: u64, lhs: u64, rhs: u64) -> Operation uses alloc {
+    let signed = cg_types::signed(ty);
+    let flag = num(&mut t,if signed { 1 } else { 0 });
+    let a = word(&mut t,lhs);
+    let b = word(&mut t,rhs);
+    if is_shift(op) {
+        let fails = f1(&mut t,b"((uint64_t)(#) >= 128U)",rhs);
+        if op == BINOP_SHR {
+            return faulty(f3(&mut t,b"mk_w_shr(#, (uint64_t)(#), #)",a,rhs,flag),SHIFT,fails);
+        }
+        let shifted = f2(&mut t,b"(# << ((uint64_t)(#) & 127U))",a,rhs);
+        if op == BINOP_SHLWRAP { return faulty(shifted,SHIFT,fails); }
+        let lost = f4(&mut t,b"(mk_w_shr(#, (uint64_t)(#), #) != #)",shifted,rhs,flag,a);
+        return Operation { value: shifted, class: SHIFT, fails: fails, class2: OVERFLOW, fails2: lost };
+    }
+    if op == BINOP_DIV || op == BINOP_REM {
+        let fails = if signed {
+            f3(&mut t,b"(# == 0 || (# == ((mk_u128)1 << 127) && # == ~(mk_u128)0))",b,a,b)
+        } else { f1(&mut t,b"(# == 0)",b) };
+        let value = if op == BINOP_DIV { f3(&mut t,b"mk_w_div(#, #, #)",a,b,flag) }
+            else { f3(&mut t,b"mk_w_rem(#, #, #)",a,b,flag) };
+        return faulty(value,DIV_ZERO,fails);
+    }
+    if signed && op == BINOP_LT { return total(f2(&mut t,b"mk_w_lt(#, #, 1)",a,b)); }
+    if signed && op == BINOP_GT { return total(f2(&mut t,b"mk_w_lt(#, #, 1)",b,a)); }
+    if signed && op == BINOP_LE { return total(f2(&mut t,b"(!mk_w_lt(#, #, 1))",b,a)); }
+    if signed && op == BINOP_GE { return total(f2(&mut t,b"(!mk_w_lt(#, #, 1))",a,b)); }
+    let s = symbol(&mut t,op);
+    let value = f3(&mut t,b"(# # #)",a,s,b);
+    if op == BINOP_ADD { return faulty(value,OVERFLOW,f3(&mut t,b"mk_w_add_fails(#, #, #)",a,b,flag)); }
+    if op == BINOP_SUB { return faulty(value,OVERFLOW,f3(&mut t,b"mk_w_sub_fails(#, #, #)",a,b,flag)); }
+    if op == BINOP_MUL { return faulty(value,OVERFLOW,f3(&mut t,b"mk_w_mul_fails(#, #, #)",a,b,flag)); }
+    total(value)
+}
+
+pub fn binary(t: &mut Text, op: u64, ty: u64, lhs: u64, rhs: u64) -> Operation uses alloc {
+    if cg_types::is_wide(ty) { return wide_binary(&mut t,op,ty,lhs,rhs); }
+    let bits = cg_types::bits(ty);
+    let width = num(&mut t,bits);
+    let signed = cg_types::signed(ty);
+    let flag = num(&mut t,if signed { 1 } else { 0 });
+    let a = f1(&mut t,b"(uint64_t)(#)",lhs);
+    let b = f1(&mut t,b"(uint64_t)(#)",rhs);
+    if is_shift(op) {
+        let fails = f2(&mut t,b"(# >= #U)",b,width);
+        if op == BINOP_SHR {
+            return faulty(f4(&mut t,b"mk_i_shr(#, #, #, #)",lhs,rhs,width,flag),SHIFT,fails);
+        }
+        let mask = num(&mut t,bits-1);
+        let shifted = f4(&mut t,b"mk_i_narrow(# << (# & #U), #)",a,b,mask,width);
+        if op == BINOP_SHLWRAP { return faulty(shifted,SHIFT,fails); }
+        // A left shift is exact precisely when its inverse recovers the word.
+        let lost = f5(&mut t,b"(mk_i_shr(#, #, #, #) != #)",shifted,rhs,width,flag,a);
+        return Operation { value: shifted, class: SHIFT, fails: fails, class2: OVERFLOW, fails2: lost };
+    }
+    if op == BINOP_DIV || op == BINOP_REM {
+        let sign = num128(&mut t,1u128 << ((bits-1) as u32));
+        let ones = num128(&mut t,(1u128 << (bits as u32))-1);
+        let fails = if signed {
+            f5(&mut t,b"(# == 0 || (# == UINT64_C(#) && # == UINT64_C(#)))",b,a,sign,b,ones)
+        } else { f1(&mut t,b"(# == 0)",b) };
+        let part = num(&mut t,if op == BINOP_REM { 1 } else { 0 });
+        let value = if signed { f4(&mut t,b"mk_i_sdivrem(#, #, #, #)",lhs,rhs,width,part) }
+            else { f3(&mut t,b"mk_i_udivrem(#, #, #)",lhs,rhs,part) };
+        return faulty(value,DIV_ZERO,fails);
+    }
+    let s = symbol(&mut t,op);
+    if is_comparison(op) {
+        if signed {
+            return total(f5(&mut t,b"(mk_i_signed(#, #) # mk_i_signed(#, #))",lhs,width,s,rhs,width));
+        }
+        return total(f3(&mut t,b"(# # #)",a,s,b));
+    }
+    if ty == INTTY_U32 && (op == BINOP_ADDWRAP || op == BINOP_SUBWRAP || op == BINOP_MULWRAP) {
+        // 0U keeps the operation unsigned even if uint32_t is promoted.
+        return total(f3(&mut t,b"(uint32_t)((0U + (uint32_t)(#)) # (uint32_t)(#))",lhs,s,rhs));
+    }
+    let value = f4(&mut t,b"mk_i_narrow(# # #, #)",a,s,b,width);
+    if (op == BINOP_ADD || op == BINOP_SUB) && signed && bits >= 32 {
+        let minus = num(&mut t,if op == BINOP_SUB { 1 } else { 0 });
+        return faulty(value,OVERFLOW,f4(&mut t,b"mk_i_signed_sum_fails(#, #, #, #)",lhs,rhs,width,minus));
+    }
+    if op == BINOP_ADD { return faulty(value,OVERFLOW,f4(&mut t,b"mk_i_add_fails(#, #, #, #)",lhs,rhs,width,flag)); }
+    if op == BINOP_SUB { return faulty(value,OVERFLOW,f4(&mut t,b"mk_i_sub_fails(#, #, #, #)",lhs,rhs,width,flag)); }
+    if op == BINOP_MUL { return faulty(value,OVERFLOW,f4(&mut t,b"mk_i_mul_fails(#, #, #, #)",lhs,rhs,width,flag)); }
+    total(value)
+}

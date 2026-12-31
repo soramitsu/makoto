@@ -1,0 +1,128 @@
+// Strict subset of JSON needed for integer arrays and instruction arrays.
+// Reject leading zeros, fractions, negative registers, trailing commas,
+// escaped operator spellings and unconsumed bytes.
+struct Cursor { pos: usize }
+
+fn skip(data: &[u8], c: &mut Cursor) {
+    while c.pos < data.len() {
+        let b = data[c.pos];
+        if b != 32 && b != 9 && b != 13 && b != 10 { break; }
+        c.pos += 1;
+    }
+}
+
+fn take(data: &[u8], c: &mut Cursor, expected: u8) -> bool {
+    skip(&data,&mut c);
+    if c.pos == data.len() || data[c.pos] != expected { return false; }
+    c.pos += 1;
+    true
+}
+
+fn number(data: &[u8], c: &mut Cursor) -> Option<u64> {
+    skip(&data,&mut c);
+    let start = c.pos;
+    while c.pos < data.len() && data[c.pos] >= 48 && data[c.pos] <= 57 { c.pos += 1; }
+    std::decimal::canonical_u64(&data[start..c.pos])
+}
+
+pub fn numbers(data: &[u8], out: &mut [u64]) -> Option<usize> {
+    let mut c = Cursor { pos: 0 };
+    if !take(&data,&mut c,91) { return None; }
+    let mut n = 0usize;
+    while n < out.len() {
+        let x = number(&data,&mut c)?;
+        if x == 0 { return None; }
+        out[n] = x;
+        n += 1;
+        if take(&data,&mut c,93) {
+            skip(&data,&mut c);
+            if c.pos == data.len() { return Some(n); }
+            return None;
+        }
+        if !take(&data,&mut c,44) { return None; }
+    }
+    None
+}
+
+pub fn decode(data: &[u8], out: &mut [u8]) -> Option<usize> {
+    if data.len() > 131072 { return None; }
+    let mut c = Cursor { pos: 0 };
+    if !take(&data,&mut c,91) { return None; }
+    let mut n = 0usize;
+    while !take(&data,&mut c,93) {
+        if n+4 > out.len() || n >= 16384 { return None; }
+        if n != 0 && !take(&data,&mut c,44) { return None; }
+        if !take(&data,&mut c,91) || !take(&data,&mut c,34) || c.pos+2 > data.len() ||
+           data[c.pos+1] != 34 { return None; }
+        let op = data[c.pos];
+        if op != 43 && op != 45 && op != 42 && op != 47 { return None; }
+        out[n] = op;
+        c.pos += 2;
+        for j in 1usize..4 {
+            if !take(&data,&mut c,44) { return None; }
+            let index = number(&data,&mut c)?;
+            if index >= 48 { return None; }
+            out[n+j] = index as u8;
+        }
+        if !take(&data,&mut c,93) { return None; }
+        n += 4;
+    }
+    skip(&data,&mut c);
+    if c.pos != data.len() { return None; }
+    Some(n)
+}
+
+// Encode only independently replayed programs. At most 16 bytes per
+// instruction plus brackets, before CSV escaping.
+pub fn cell(code: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if code.len()%4 != 0 || code.len() > 16384 { return None; }
+    let mut buf: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut buf,4*code.len()+2) { return None; }
+    vec_push(&mut buf,91u8);
+    for i in 0usize..(code.len()/4) {
+        let op = code[4*i];
+        if op != 43 && op != 45 && op != 42 && op != 47 { return None; }
+        if i > 0 { vec_push(&mut buf,44u8); }
+        vec_push(&mut buf,91u8);
+        vec_push(&mut buf,34u8);
+        vec_push(&mut buf,op);
+        vec_push(&mut buf,34u8);
+        for j in 1usize..4 {
+            let x = code[4*i+j];
+            if x >= 48 { return None; }
+            vec_push(&mut buf,44u8);
+            if x >= 10 { vec_push(&mut buf,48u8+x/10); }
+            vec_push(&mut buf,48u8+x%10);
+        }
+        vec_push(&mut buf,93u8);
+    }
+    vec_push(&mut buf,93u8);
+    std::csv::encode(&buf)
+}
+
+#[test]
+fn refuse_malformed_json() uses alloc {
+    let mut out = [0u8;32];
+    let mut xs = [0u64;3];
+    assert numbers(b"[1, 3,4]",&mut xs) == Some(3usize);
+    assert numbers(b"[1, 3,4,5]",&mut xs) == None;
+    assert numbers(b"[1, 3,]",&mut xs) == None;
+    assert numbers(b"[01]",&mut xs) == None;
+    assert numbers(b"[18446744073709551616]",&mut xs) == None;
+    assert decode(b"[]",&mut out) == Some(0usize);
+    assert decode(b"[[\"+\",0,0,47]] ",&mut out) == Some(4usize);
+    assert decode(b"[[\"+\",0,0,48]]",&mut out) == None;
+    assert decode(b"[[\"+\",0,-1,1]]",&mut out) == None;
+    assert decode(b"[[\"+\",0,00,1]]",&mut out) == None;
+    assert decode(b"[[\"+\",0,0,1],]",&mut out) == None;
+    assert decode(b"[[\"+\",0,0,1]]0",&mut out) == None;
+    assert decode(b"[[\"+\",0,0,1,2]]",&mut out) == None;
+    assert decode(b"[[\"%\",0,0,1]]",&mut out) == None;
+    let mut spaces: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut spaces,131073);
+    vec_push(&mut spaces,91u8);
+    vec_push(&mut spaces,93u8);
+    for i in 2usize..131073 { vec_push(&mut spaces,32u8); }
+    assert decode(&spaces[0..131072],&mut out) == Some(0usize);
+    assert decode(&spaces,&mut out) == None;
+}

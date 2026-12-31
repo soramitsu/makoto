@@ -1,14 +1,13 @@
 #!/bin/sh
-# Check the pinned generator inputs, the Rust sample and all report guards.
+# Check the pinned generator inputs, the archived sample and all report guards.
 set -eu
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 0 ]; then
-    cp -R "$here/src" "$here/Kamotsu.toml" "$dir/"
-    "${KAMOTSU:-kamotsu}" --package "$dir" build >&2
-    bin=$dir/target/debug/refill_words
+    bin=$dir/refill_words
+    sh "$here/../receipt_build.sh" refill_words "$bin"
 else
     bin=$1
 fi
@@ -30,9 +29,9 @@ reject() {
 }
 
 machine=$here/machine.json
-rust=$here/../refill_probe.rs
+generator=$here/../refill_probe.mkt
 report=$here/report.json
-"$bin" inputs "$machine" "$rust" >"$dir/input"
+"$bin" inputs "$machine" "$generator" >"$dir/input"
 test "$(digest "$dir/input")" = 3a75f45f04fb114feade641f7daeceed84072340ea32319eb2bdd264a6eba5a2
 "$bin" edits "$dir/input" >"$dir/edits"
 test "$(digest "$dir/edits")" = c68451ffb4e2cd0b42d30a09e01bdb4198f4578514c7c655c90d3d57f5ee31df
@@ -43,7 +42,7 @@ printf 'panic at slot at row 0\n' >"$dir/log"
 test "$("$bin" diagnostic "$dir/log" "$dir/changes/0.reason")" = true
 if "$bin" push-diagnostic "$dir/log" "$dir/changes/0.reason"; then exit 1; fi
 sed 's/3533415350/3533415351/' "$machine" >"$dir/bad"
-reject "changed generator input" inputs "$dir/bad" "$rust"
+reject "changed generator input" inputs "$dir/bad" "$generator"
 reject "changed local generator interpreter" inputs "$machine" "$dir/bad"
 
 # This is the pinned interpreter's 64-row --sample output. The standalone
@@ -71,10 +70,10 @@ reject "changed generator observations" check "$dir/bad"
 reject "reconciliation seeded rows changed" cross "$report" "$dir/bad" "$report"
 sed 's/"live_bytes": 50000000/"live_bytes": 50000001/' "$report" >"$dir/bad"
 reject "reconciliation bounded live_bytes changed" cross "$report" "$report" "$dir/bad"
-echo 'refill: 25 image edits, 64-row Rust sample, 18 report edits and 11 comparisons passed'
+echo 'refill: 25 image edits, 64-row archived sample, 18 report edits and 11 comparisons passed'
 
 push=$here/push.json
-source_file=$here/../push_probe.rs
+source_file=$here/../push_probe.mkt
 "$bin" push-inputs "$machine" "$source_file" >"$dir/input"
 test "$(digest "$dir/input")" = fa5563c8856877fa0a17eb9dcb5336cff50a92a49a44c4955b8a2419d1c8204f
 "$bin" push-edits "$dir/input" >"$dir/edits"
@@ -83,7 +82,7 @@ test "$(digest "$dir/edits")" = a7f4679ac0efbc59c5087185b49c4e242deabe73eb87a038
 test "$(digest "$dir/images")" = 8b2db11d3da8158b1ae9624583a89da8dda5f1f1a5b67d1e4bd842205191d91a
 sed 's/4294995996/4294995992/' "$machine" >"$dir/bad"
 reject "invalid push input" push-inputs "$dir/bad" "$source_file"
-reject "changed local push interpreter" push-inputs "$machine" "$rust"
+reject "changed local push interpreter" push-inputs "$machine" "$generator"
 base64 -d <"$here/synthetic.gz.b64" | gzip -dc >"$dir/sample"
 test "$(digest "$dir/sample")" = 1fc815e5a5f606270d4fe5bc88c8b7d1d736b5ef057699b244b4a3793f7a70ba
 "$bin" push-sample "$dir/sample" >"$dir/result"
@@ -120,6 +119,6 @@ test "$(digest "$dir/summary")" = 66e5c2dab4be544f690b9017409bae703ecff94cf56892
 cp "$report" "$dir/changed"
 printf '\n' >>"$dir/changed"
 if "$bin" summary "$dir/changed" >"$dir/out"; then exit 1; fi
-if "$bin" archive-fresh "$report" "$report" "$report" "$dir/changed" >"$dir/out"; then exit 1; fi
-test ! -s "$dir/out"
-echo 'Matched archive summaries, checked Rust diagnostics and rejected noncanonical observations.'
+reject "different fresh generator replay" archive-fresh "$report" "$report" "$report" "$dir/changed"
+echo 'Matched archive summaries, checked interpreter diagnostics and rejected noncanonical observations.'
+bash "$here/../receipt_test.sh" refill "$bin"

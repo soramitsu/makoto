@@ -1,0 +1,325 @@
+// Learn a full-position guard. Search in order: supported arithmetic
+// expressions, a bounded decision tree, then a sorted exact-state table.
+// Symbolic fits refuse the last step.
+fn base_value(data: &[u64], at: usize, feature: u64) -> u64 {
+    if feature == 13 { return 0; }
+    if feature < 8 { return ordering::byte(data[at+1],feature as usize); }
+    ordering::byte(data[at+2],(feature-8) as usize)
+}
+
+// Maximize the number of stops covered with no false positives. The
+// first threshold above all visible gaps is the most inclusive one.
+fn threshold(data: &[u64], ids: &[usize], width: usize, channels: usize,
+             stops: usize, test: &mut [u64]) -> usize {
+    let mut best = 0usize;
+    for j in 0usize..(width+channels+1) {
+        let mut feature = 13u64;
+        if j > 0 && j <= width { feature = 7+(j as u64); }
+        if j > width { feature = (j-width-1) as u64; }
+        let mut offset = 0u64;
+        let mut possible = true;
+        for i in 0usize..ids.len() {
+            let at = ids[i];
+            if data[at+3] == 1 { continue; }
+            let base = base_value(&data,at,feature);
+            if data[at] < base { continue; }
+            let gap = data[at]-base;
+            if gap == u64::MAX { possible = false; break; }
+            if gap >= offset { offset = gap+1; }
+        }
+        if !possible || (feature != 13 && offset > u64::MAX-255) { continue; }
+        let mut hits = 0usize;
+        for i in 0usize..ids.len() {
+            let at = ids[i];
+            if data[at+3] == 1 && data[at] >= offset+base_value(&data,at,feature) { hits += 1; }
+        }
+        if hits > best {
+            best = hits;
+            test[0] = 7;
+            test[1] = feature;
+            test[2] = offset;
+            if hits == stops { break; }
+        }
+    }
+    best
+}
+
+// An exact position or exact bit wins over a partially supported
+// threshold. Keep a high-bit split in reserve for aliased byte inputs.
+fn positions(data: &[u64], ids: &[usize], stops: usize, test: &mut [u64]) -> usize {
+    let mut first = 0u64;
+    for i in 0usize..ids.len() {
+        if data[ids[i]+3] == 1 { first = data[ids[i]]; break; }
+    }
+    let mut varied = 0u64;
+    let mut exact = true;
+    for i in 0usize..ids.len() {
+        let at = ids[i];
+        if (data[at] == first) != (data[at+3] == 1) { exact = false; }
+        varied = varied | (first ^ data[at]);
+    }
+    if exact {
+        test[0] = 8;
+        test[1] = first;
+        test[2] = 0;
+        return 64;
+    }
+    let mut best = 64usize;
+    let mut gain = 0usize;
+    for k in 0usize..64 {
+        let bit = 1u64 << (k as u32);
+        if (varied & bit) == 0 { continue; }
+        let mut yes = 0usize;
+        let mut positive = 0usize;
+        for i in 0usize..ids.len() {
+            let at = ids[i];
+            if (data[at]&bit) != 0 {
+                yes += 1;
+                positive += data[at+3] as usize;
+            }
+        }
+        if yes == stops && positive == stops {
+            test[0] = 9;
+            test[1] = k as u64;
+            test[2] = 0;
+            return 64;
+        }
+        let a = positive*ids.len();
+        let b = yes*stops;
+        let delta = if a > b { a-b } else { b-a };
+        if k >= 8 && (best == 64 || delta > gain) {
+            best = k;
+            gain = delta;
+        }
+    }
+    best
+}
+
+// Two full positions with the same low byte, row and context must
+// receive the same answer from any byte tree. Checking the first
+// observed row/context alone is sufficient to prove some fits impossible.
+fn aliases(data: &[u64], ids: &[usize]) -> bool {
+    let first = ids[0];
+    let mut seen = [0u8;256];
+    for i in 0usize..ids.len() {
+        let at = ids[i];
+        if data[at+1] != data[first+1] || data[at+2] != data[first+2] { continue; }
+        let low = (data[at]&255) as usize;
+        let answer = (data[at+3]+1) as u8;
+        if seen[low] != 0 && seen[low] != answer { return true; }
+        seen[low] = answer;
+    }
+    false
+}
+
+// Lift a fitted byte tree without changing branch order. A successful
+// byte fit that exhausts the outer budget rejects this symbolic search.
+fn byte_tree(data: &[u64], ids: &[usize], width: usize, channels: usize,
+             start: usize, words: &mut [u64]) -> Option<usize> uses alloc {
+    let mut input: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut input,ids.len()*(width+channels+2)) { return None; }
+    for i in 0usize..ids.len() {
+        let at = ids[i];
+        for j in 0usize..channels { vec_push(&mut input,ordering::byte(data[at+1],j) as u8); }
+        for j in 0usize..width { vec_push(&mut input,ordering::byte(data[at+2],j) as u8); }
+        vec_push(&mut input,(data[at]%256) as u8);
+        vec_push(&mut input,data[at+3] as u8);
+    }
+    let mut tree: Vec<u64> = vec_new();
+    let ok = split::fit(&input,width,channels,&mut tree)?;
+    if !ok { return Some(0usize); }
+    let n = tree.len()/4;
+    if start+n > program::MAX_NODES { return Some(program::MAX_NODES+1); }
+    for i in 0usize..n {
+        let dst = 5*(start+i);
+        let kind = tree[i*4];
+        let a = tree[i*4+1];
+        let b = tree[i*4+2];
+        words[dst] = kind;
+        words[dst+1] = a;
+        words[dst+2] = b;
+        if kind > 1 { words[dst+3] = (start as u64)+tree[i*4+3]; }
+        if kind == 2 && b == 16 { words[dst] = 3; }
+        if kind == 4 && a == 12 {
+            words[dst] = 9;
+            words[dst+1] = b;
+            words[dst+2] = 0;
+        }
+    }
+    Some(n)
+}
+
+fn accepts(data: &[u64], at: usize, test: &[u64]) -> bool {
+    if test[0] == 7 { return data[at] >= base_value(&data,at,test[1])+test[2]; }
+    if test[0] == 8 { return data[at] == test[1]; }
+    (data[at] & (1u64 << (test[1] as u32))) != 0
+}
+
+fn build(data: &[u64], ids: &mut [usize], width: usize, channels: usize,
+         words: &mut [u64]) -> Option<usize> uses alloc {
+    // A pending branch stores the jump slot for its no child and
+    // the range of samples belonging to that child.
+    let mut stack = [0usize;48];
+    let mut depth = 0usize;
+    let mut top = 0usize;
+    let mut lo = 0usize;
+    let mut hi = ids.len();
+    let mut nodes = 0usize;
+    while nodes < program::MAX_NODES {
+        let dst = nodes*5;
+        let mut stops = 0usize;
+        for i in lo..hi { stops += data[ids[i]+3] as usize; }
+        if stops == 0 || stops == hi-lo {
+            if stops > 0 { words[dst] = 1; }
+            nodes += 1;
+        } else {
+            if depth == program::MAX_DEPTH { return Some(0usize); }
+            let mut test = [0u64;5];
+            let hits = threshold(&data,&ids[lo..hi],width,channels,stops,&mut test);
+            let mut bit = 64usize;
+            if hits != stops {
+                bit = positions(&data,&ids[lo..hi],stops,&mut test);
+                if test[0] == 7 && hits < stops/32 { test[0] = 0; }
+            }
+            if test[0] == 0 {
+                let mut used = 0usize;
+                if bit == 64 || !aliases(&data,&ids[lo..hi]) {
+                    used = byte_tree(&data,&ids[lo..hi],width,channels,nodes,&mut words)?;
+                }
+                if used > program::MAX_NODES { return Some(0usize); }
+                if used != 0 { nodes += used; }
+                else if bit == 64 { return Some(0usize); }
+                else {
+                    test[0] = 9;
+                    test[1] = bit as u64;
+                    test[2] = 0;
+                }
+            }
+            if test[0] != 0 {
+                let mut mid = lo;
+                for i in lo..hi {
+                    let at = ids[i];
+                    if accepts(&data,at,&test) {
+                        ids[i] = ids[mid];
+                        ids[mid] = at;
+                        mid += 1;
+                    }
+                }
+                if mid == lo || mid == hi { return Some(0usize); }
+                for j in 0usize..3 { words[dst+j] = test[j]; }
+                stack[4*top] = dst+3;
+                stack[4*top+1] = mid;
+                stack[4*top+2] = hi;
+                depth += 1;
+                stack[4*top+3] = depth;
+                nodes += 1;
+                top += 1;
+                hi = mid;
+                continue;
+            }
+        }
+        if top == 0 {
+            // Validate the combined depth including every imported byte
+            // subtree, before accepting the symbolic representation.
+            if !program::valid(&words[0..nodes*5],width,channels) { return Some(0usize); }
+            return Some(nodes);
+        }
+        top -= 1;
+        words[stack[4*top]] = nodes as u64;
+        lo = stack[4*top+1];
+        hi = stack[4*top+2];
+        depth = stack[4*top+3];
+    }
+    Some(0usize)
+}
+
+fn rank(words: &[u64], at: usize) -> u64 {
+    if words[at] <= 4 { return 0; }
+    if words[at] == 7 && words[at+1] >= 8 && words[at+1] < 12 { return words[at+1]-7; }
+    5
+}
+
+// Only a positive OR chain permits reordering. Leave the jump targets
+// and leaf words untouched while sorting the tests stably.
+fn canonical(words: &mut [u64]) {
+    let mut tests = [0u64;48];
+    let n = match program::any_of(&words,&mut tests) {
+        Some(v) => v,
+        None => { return; },
+    };
+    for i in 1usize..n {
+        let mut at = 10*i;
+        while at > 0 && rank(&words,at) < rank(&words,at-10) {
+            for j in 0usize..5 {
+                if j == 3 { continue; }
+                let prior = words[at+j];
+                words[at+j] = words[at-10+j];
+                words[at-10+j] = prior;
+            }
+            at -= 10;
+        }
+    }
+}
+
+fn table(data: &[u64], ids: &mut [usize], width: usize, channels: usize,
+         out: &mut Vec<u64>) -> Option<bool> uses alloc {
+    ordering::sort(&data,&mut ids,false);
+    let n = match ordering::distinct(&data,&mut ids) {
+        Some(count) => count,
+        None => { return Some(false); },
+    };
+    let mut positives = 0usize;
+    for i in 0usize..n { positives += data[ids[i]+3] as usize; }
+    if !vec_try_reserve(&mut out,3+3*positives) { return None; }
+    vec_push(&mut out,10u64);
+    vec_push(&mut out,channels as u64);
+    vec_push(&mut out,width as u64);
+    for i in 0usize..n {
+        let at = ids[i];
+        if data[at+3] == 1 {
+            for j in 0usize..3 { vec_push(&mut out,data[at+j]); }
+        }
+    }
+    Some(true)
+}
+
+// A record contains [index, packed row, packed context, stop]. Invalid
+// input returns None. A conflict or exhausted symbolic search returns
+// Some(false), keeping the destination empty.
+pub fn fit(data: &[u64], width: usize, channels: usize, symbolic: bool,
+           out: &mut Vec<u64>) -> Option<bool> uses alloc {
+    if channels == 0 || channels > 8 || width > 4 || data.len() == 0
+        || data.len()%4 != 0 || data.len()/4 > program::MAX_DECISIONS || out.len() != 0 { return None; }
+    let n = data.len()/4;
+    let mut ids: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut ids,n) { return None; }
+    for i in 0usize..n {
+        let at = 4*i;
+        if !ordering::padded(data[at+1],channels) || !ordering::padded(data[at+2],width) || data[at+3] > 1 { return None; }
+        if data[at+3] == 1 { vec_push(&mut ids,at); }
+    }
+    let mut words = [0u64;315];
+    let mut nodes = 0usize;
+    if ids.len() >= 3 && ids.len() != n {
+        let count = ids.len();
+        ordering::sort(&data,&mut ids[0..count],true);
+        let unique = ordering::distinct(&data,&mut ids[0..count])?;
+        if unique >= 3 { nodes = expressions::fit(&data,width,channels,&mut words,&ids[0..unique]); }
+    }
+    if nodes == 0 {
+        for i in 0usize..words.len() { words[i] = 0; }
+        // Reuse the terminal offsets for the entire, original sample order.
+        let mut all = ids.len();
+        while all < n { vec_push(&mut ids,4*all); all += 1; }
+        for i in 0usize..n { ids[i] = i*4; }
+        nodes = build(&data,&mut ids[0..n],width,channels,&mut words)?;
+        if nodes == 0 {
+            if symbolic { return Some(false); }
+            return table(&data,&mut ids[0..n],width,channels,&mut out);
+        }
+        canonical(&mut words[0..nodes*5]);
+    }
+    if !vec_try_reserve(&mut out,5*nodes) { return None; }
+    for i in 0usize..(5*nodes) { vec_push(&mut out,words[i]); }
+    Some(true)
+}

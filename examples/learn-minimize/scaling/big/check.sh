@@ -9,18 +9,28 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-big-check.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 
-sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/layout" layout
+stage=$tmp/development
+sh "$root/selfhost/maintainer/signed-bytes/build.sh" "$seed" "$stage" check
+sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/layout" layout "$stage"
 sh "$here/layout/check.sh" "$tmp/layout"
+sh "$here/layout/links-check.sh" "$tmp/layout" "$seed" "$stage/checked"
 for mode in tests replay-tests plan-tests search-tests; do
-    sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/$mode" "$mode"
+    sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/$mode" "$mode" "$stage"
     "$tmp/$mode"
 done
 sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/inspect" inspect
 sh "$here/inspect-check.sh" "$tmp/inspect"
-sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/search" search
+sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/search" search "$stage"
 sh "$here/checkpoint-check.sh" "$tmp/search" "$tmp/inspect"
 sh "$here/typed-check.sh" "$tmp/search" "$tmp/inspect"
+sh "$here/machine-check.sh" "$tmp/search" "$tmp/inspect"
+sh "$here/model-check.sh" "$tmp/search"
 sh "$here/aggregate-check.sh" "$tmp/search" "$tmp/inspect"
+sh "$here/sequence-check.sh" "$tmp/search" "$tmp/inspect"
+sh "$here/window-check.sh" "$tmp/search" "$tmp/inspect"
+sh "$here/history-check.sh" "$tmp/search" "$tmp/inspect"
+sh "$here/graph-check.sh" "$tmp/search" "$tmp/inspect"
+sh "$here/guide-check.sh" "$tmp/search" "$tmp/inspect"
 sh "$here/archive.sh"
 
 # Keep these samples in the same order as the published study. Include

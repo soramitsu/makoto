@@ -153,8 +153,12 @@ no minimum. It is not a proof.
 search. On resume, `--probes N` allows N additional calls. Name the same
 file twice to extend it. The [self-hosted example](../examples/learn-minimize/search.sh)
 links [`cost::loss` and `cost::distance`](../examples/learn-bigint/src/cost.mkt),
-[`calibration::alignment` and `calibration::level`](../examples/learn-minimize/src/calibration.mkt)
-and [three record and array examples](../examples/learn-minimize/README.md#search-records-and-arrays).
+[`calibration::alignment` and `calibration::level`](../examples/learn-minimize/src/calibration.mkt),
+[three record and array examples](../examples/learn-minimize/README.md#search-records-and-arrays),
+[`samples::energy`](../examples/learn-minimize/README.md#search-byte-sequences),
+[`window::drift`](../examples/learn-minimize/README.md#search-signed-readings),
+[`history::score`](../examples/learn-minimize/README.md#search-reading-histories)
+and [`network::influence`](../examples/learn-minimize/README.md#search-directed-graphs).
 Select one with `--item`. The default is `cost::loss`.
 It and the [inspector](../examples/learn-minimize/inspect.sh) use a
 [bootstrapped seed](../selfhost/README.md) and a C11 compiler on a
@@ -176,7 +180,7 @@ The default budget is 64 and the maximum is 1,024.
 
 Supply one inclusive pair per coordinate in `--bounds`. Each `null`
 restores that side of the type's range. Omitting the option on resume
-keeps the saved bounds. For a finite pool, use `--inputs FILE` with 2 to
+keeps the saved bounds. For a numeric pool, use `--inputs FILE` with 2 to
 4,096 distinct numeric rows in at most 16 MiB. Give one entry per scalar
 in parameter, field and array index order. Quote integers outside the range
 from `i64::MIN` through `u64::MAX`. The [argument reader](../selfhost/learn/big/exact.mkt)
@@ -184,17 +188,74 @@ checks every coordinate and the target against the declared types before
 search. The JSON summary reports the effective span of each axis, including
 the full range of each candidate column. An open box side gives a null span.
 
-The example uses the arbitrary-precision solver even for the machine
-types. For `calibration::level --at-most 0`, it measures 2¹²⁷, 2¹²⁷ − 1
-and the exact setpoint. The package command's fixed-width solver takes
-four calls and follows a different sequence.
+For `samples::energy`, pass `--inputs FILE` with 2 to 4,096 byte arrays
+in at most 16 MiB. The [sequence reader](../selfhost/learn/big/sequence.mkt)
+accepts up to 4,096 bytes per row and 262,144 in total. The solver ranks
+rows by length, first and last byte, minimum, maximum, nonzero count and
+sum. Empty rows have seven zero features. The reported spans cover those
+seven columns. The objective receives the original bytes on every probe
+and recheck. Read the winning row at `best.index` in the source array.
+Checkpoints store indices and costs. The pool digest covers the original
+ordered rows with JSON whitespace removed, so swapping distinct rows
+with identical features still invalidates a resume.
+
+For `window::drift`, pass sequences of signed bytes from −128 to 127
+with the same input limits. The ranking uses the same seven reductions.
+The declared minima for first, last, minimum and maximum are −128 and
+the minimum sum is −524,288. The objective receives the original row as
+`&Vec<i8>` and returns a signed 16-bit difference. Its checkpoint records
+the signed vector type, feature minima and ordered input digest. This
+example stages a development compiler from the pinned sources. It does
+not qualify signed vector parameters for package proofs or releases.
+
+For `history::score`, supply 2 to 4,096 histories in at most 16 MiB.
+The [reader](../selfhost/learn/big/recursive.mkt) accepts one to eight
+nodes per history. Each node has a `value` from 0 to 255 and a `tail`
+containing the next node or `null`. The deepest row determines the
+number of features. The root contributes its value and each additional
+level contributes a presence bit and a value. Both are zero when absent.
+Reordering object keys preserves the digest. Changing a reading anywhere
+in the chain invalidates a saved search, even if the score stays the same.
+
+For `network::influence`, supply 2 to 4,096 graphs in at most 16 MiB.
+Each object must contain exactly `nodes`, `edges` and `root`. Use 1 to
+4,096 byte values, at most 4,096 ordered pairs of node indices and a
+valid root index. The total number of nodes plus twice the number of
+edges must fit within 262,144 across all graphs. The [graph reader](../selfhost/learn/big/graph.mkt)
+counts nodes, edges, the root value, outgoing edges, incoming edges and
+self-loops. The final two features sum the values at outgoing destinations
+and incoming sources. Calls and rechecks use the original graph. The
+digest ignores object key order and preserves every array's order.
+
+The linked example follows the package command's solver selection.
+Machine types use the [fixed-width solver](../selfhost/learn/big/fixed.mkt)
+unless you supply `--guide`, `--save` or `--resume`. Those options and
+arbitrary-precision types select the exact solver, even with narrow bounds.
+For `calibration::level --at-most 0`, the fixed-width solver measures
+2¹²⁷, both endpoints and the setpoint. Adding `--save` measures 2¹²⁷,
+2¹²⁷ − 1 and the setpoint. A small pool budget can also produce different
+winners. To compare split and uninterrupted searches, save both runs.
 
 The example identifies the objective by the SHA-256 of its implementation,
 specification and any proof companion, in that order, under the prefix
 `selfhost-source-sha256:`. Kamotsu identifies
 the checked model instead. Each runner resumes only its own histories.
-Inspection works with either. To search an arbitrary package, use a guide,
-or resume an existing Kamotsu history, continue to use `kamotsu learn`.
+Inspection works with either. Use `kamotsu learn` for arbitrary checked
+packages and for resuming a Kamotsu history.
+
+The self-hosted runner accepts [three linked guides](../examples/learn-minimize/README.md#try-a-guide).
+The build checks each parameter type, array length and borrowing mode.
+It walks local calls through helpers and excludes any guide that can call
+its objective. For example, `samples::preview` calls `samples::energy`
+and cannot guide that search. The guide can have a different integer
+return type. A guide name in a checkpoint records the previous choice.
+It never authorizes an executable or selects one on resume.
+
+For a box, `guide.minimizer` reports the guide's proposed coordinates
+or null if it supplied no starting point. For a pool, it reports the
+highest-ranked row's coordinates or sequence features. Only `best` reports
+the winning measurement. The linked runner counts guide calls, proposals
+and improvements separately. It has no interpreter step count.
 
 Inspection needs only the saved file. It reads up to 1 GiB and checks the
 schema, decimal strings, domain membership and uniqueness of observations
@@ -225,6 +286,109 @@ domain.
 * `--save` refuses to replace a file unless `--resume` names it too.
 * With any of these flags or `--guide`, machine integers also use the
   arbitrary-precision search. Its calls differ from those of a plain run.
+
+### Linked search reports
+
+Use [`search.sh --json`](../examples/learn-minimize/README.md#inspect-the-search-order)
+to inspect the search without changing the probe order. The default
+command prints a compact JSON summary. The detailed form wraps
+`report` in an object with `kind` set to `learn`. Its schema is
+`makoto.learn.linked-minimize.v1`. The linked runner identifies the
+objective by source digest. It omits package review information and
+interpreter step counts, which require the checked package command.
+
+| Search | Box | Candidate list |
+| --- | --- | --- |
+| Fixed-width | `nearest-lines-v1` | `nearest-pool-v1` |
+| Arbitrary precision | `big-models-v2` | `big-pool-v2` |
+
+`report.model` contains the family, spans and ordered observations.
+Each observation gives its measured cost as a decimal string. Numeric
+inputs retain their signed coordinates. Encoded candidates report
+feature offsets from `report.domain.feature_min` and the index in the
+original pool. Equal feature rows keep distinct indices. An open box
+side produces a `null` span.
+
+On resume, the observation count equals `evaluations` plus
+`resumed.observations`. Excluded rows and winner rechecks have separate
+counts under `resumed`. A rejected recheck produces no report.
+`unbounded_evidence` lists the zero-based coordinates still improving
+toward an open side and the largest count of qualifying improvements
+on one coordinate. This is a search heuristic. A detailed report cannot
+be used as a checkpoint or as package proof evidence.
+
+### Frozen package admission
+
+The [self-hosted check](../examples/learn-minimize/README.md#check-an-objective-in-a-frozen-package)
+asks `makoto-package locked` for one resolved source stream. The seed
+compiles those bytes before the [admission code](../selfhost/learn/big/admission.mkt)
+reads the same bytes. A source lock alone says nothing about whether
+the package compiles. The generated C is discarded. No package code runs.
+
+The first supported case is a module function with 1 to 256 integer
+parameters passed by value and one integer result. The function can be
+private. The optional guide must take exactly the same parameter types
+in order and may return a different integer type. Both must resolve to
+executable declarations. The check follows local, imported and qualified
+calls in every branch. It refuses a guide that reaches the objective,
+even in a branch that runs only for some inputs or never runs at all.
+
+The check accepts half-open `for` ranges with two unsigned integer
+literals and a body immediately after the upper endpoint. For example,
+`for i in 0usize..4 { y = offset(y); }` visits the helper four times.
+The static limit is 65,536 iterations per invocation of the objective
+or guide. A loop of 256 iterations containing a loop of 255 reaches
+the limit exactly. The check counts both arms of a branch and charges
+each call for its helper's loops. Even a zero-trip loop must pass the
+call checks. This limit measures loop iterations only.
+
+The check excludes tests, partial functions, declared effects,
+preconditions, host calls, methods, other loops and recursion. It considers
+both implementation and companion declarations. Each traversal allows
+64 active functions and 256 distinct functions including its root.
+The source stream is limited to 16 MiB. Passing this check establishes
+eligibility for the supported subset only. Package execution, checked
+model identity, proof replay and release verification remain separate.
+
+### Evaluating a frozen library
+
+[`search.sh --locked`](../examples/learn-minimize/README.md#search-a-frozen-library)
+repeats admission for the exact stream it compiles. The
+[linker](../selfhost/learn/big/frozen.mkt) accepts flat modules with the
+resolver's empty library entry point. It places a typed forwarding function
+inside each selected module, so private functions keep their visibility.
+The search supplies the entry point. Module names must be distinct from
+the search runner's modules. The linker reserves `learn_probe_0` and
+`learn_probe_1` for the generated calls.
+
+The checked compiler enforces supported contracts at runtime. A failed
+check while measuring the objective, including inside a helper, ends the
+search with status 101 and no final report. A checkpoint can retain earlier
+successful observations. It never records the failing return value.
+
+With `--guide`, the runner evaluates predictions in a local child process.
+A failed prediction counts toward `guide.evaluations` and spends no
+objective probes. For a candidate list, only successful predictions can
+rank rows. If every prediction fails, the solver can still measure the
+rows. For a box, failure at the origin ends the initial guide search.
+The measured search continues.
+
+The [worker](../selfhost/learn/big/isolated.mkt) handles one request at a
+time over an anonymous socket pair. Each request and reply is limited to
+16 MiB of decimal JSON. A failed check, an unavailable worker or an
+incomplete or oversized message leaves that prediction unavailable. The
+next request can start a fresh worker. Guided builds require the seed's
+single-threaded entry point. A record with an inline array of 16,384 or
+more elements can select a threaded entry point even in an unused module.
+Use trusted sources and a trusted toolchain. The worker inherits the
+runner's permissions.
+
+The linked report and checkpoint use the SHA-256 of the entire resolved
+source stream before adding the search code. This includes helpers,
+companions and proof files in the stream. A change to any of them can
+invalidate a checkpoint even when the selected function is unchanged.
+Keep the matching source lock. Runtime checks do not replay proofs or
+establish a checked Core identity.
 
 ### Let an approximation propose inputs
 
@@ -1713,8 +1877,28 @@ reclassification under new bounds and refusal of unrelated outputs.
 The [scalar examples](../examples/learn-minimize/scaling/big/typed-check.sh)
 check a missed target followed by a successful
 resume, full-width endpoints and changes to the saved types or source identity.
+The [dispatch checks](../examples/learn-minimize/scaling/big/machine-check.sh)
+compare the fixed-width and exact probe order on boxes, signed pairs
+and linked histories. They also check when a target takes precedence
+over the type minimum and budget.
 The [aggregate tests](../examples/learn-minimize/scaling/big/aggregate-check.sh)
 verify field order, byte order, shared arrays and incompatible histories.
+The [sequence tests](../examples/learn-minimize/scaling/big/sequence-check.sh)
+cover equal features, duplicate rows, original indices, input limits and
+the saved identity after a split run.
+The [signed reading tests](../examples/learn-minimize/scaling/big/window-check.sh)
+check both extremes, the feature minima, type bounds and a resumed search.
+The [history tests](../examples/learn-minimize/scaling/big/history-check.sh)
+check the pool digest, presence bits, depth limit, repeated rows,
+checkpoint changes and byte-for-byte replay.
+The full search build below needs `patch` to prepare its
+[development compiler](../selfhost/maintainer/signed-bytes/README.md).
+The [graph checks](../examples/learn-minimize/scaling/big/graph-check.sh)
+cover edge direction, parallel edges, self-loops, reordered keys, changed
+edges, invalid vertex indices and size limits.
+The [guide checks](../examples/learn-minimize/scaling/big/guide-check.sh)
+exercise all three guides, tied predictions, a missed target, changing
+the guide on resume and rejection of a prediction saved as a measurement.
 
 ```sh
 work=$(mktemp -d)
@@ -1723,7 +1907,14 @@ sh selfhost/learn/big/build.sh "$seed" "$work/search" search
 sh selfhost/learn/big/build.sh "$seed" "$work/inspect" inspect
 sh examples/learn-minimize/scaling/big/checkpoint-check.sh "$work/search" "$work/inspect"
 sh examples/learn-minimize/scaling/big/typed-check.sh "$work/search" "$work/inspect"
+sh examples/learn-minimize/scaling/big/machine-check.sh "$work/search" "$work/inspect"
+sh examples/learn-minimize/scaling/big/model-check.sh "$work/search"
 sh examples/learn-minimize/scaling/big/aggregate-check.sh "$work/search" "$work/inspect"
+sh examples/learn-minimize/scaling/big/sequence-check.sh "$work/search" "$work/inspect"
+sh examples/learn-minimize/scaling/big/window-check.sh "$work/search" "$work/inspect"
+sh examples/learn-minimize/scaling/big/history-check.sh "$work/search" "$work/inspect"
+sh examples/learn-minimize/scaling/big/graph-check.sh "$work/search" "$work/inspect"
+sh examples/learn-minimize/scaling/big/guide-check.sh "$work/search" "$work/inspect"
 ```
 
 The [layout tool](../selfhost/learn/big/layout.mkt) reads the same frozen
@@ -1733,6 +1924,18 @@ keeps the declared parameter types in `input_types` and derives a separate list
 of scalar types for bounds and numeric rows. For `pixels::opaque` that
 means one `[u8; 3]` parameter and three byte coordinates. The generated
 Makoto call passes the reconstructed array by shared reference.
+For a single `&[u8]` parameter the generated call borrows the selected
+row directly. The checkpoint records one `[u8]` input type.
+For the borrowed history, the [linker](../selfhost/learn/big/links.mkt)
+expands the closed module into eight record types. It preserves the
+[scoring expression](../examples/learn-recursive/src/history.mkt) and
+[companion](../examples/learn-recursive/src/history.spec.mkt). The checkpoint
+identifies the original sources before expansion. This specialization
+is limited to the linked search and does not qualify general recursive
+records for package proofs.
+The graph adapter passes a byte slice of node values, two `[u32]` slices
+of sources and destinations, and a `u32` root. It builds the two endpoint
+buffers only for the graph being measured.
 
 The linked examples require a public declaration with a postcondition,
 integer result and a self-contained module. The generator rejects

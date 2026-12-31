@@ -1,7 +1,7 @@
 # Benchmarking learned expression ranking
 
 The [follow-up comparison](learn-adaptive.md) adds adaptive scheduling,
-generated counterexamples and wider inputs. The Rust driver now also
+generated counterexamples and wider inputs. The Makoto study also
 runs nine more tasks and a third ranking. The results here use its
 original twelve tasks and the size and learned rows.
 
@@ -61,9 +61,10 @@ ranking can still miss a solution that size ordering finds.
 
 ## Equal-budget search
 
-The [Rust benchmark](../crates/makoto-learn/examples/induction_ranking.rs)
-fits each composition from 64 deterministic rows. It checks that both
-rankings issue exactly the same sequence of interventions, including
+The [Makoto study](../selfhost/learn/induction/study.mkt) builds its
+[operator table](../selfhost/learn/induction/corpus.mkt) from 46 separate
+size-ordered fits. It fits each composition from 64 deterministic rows
+and checks that all three rankings issue the same sequence of interventions, including
 on failed searches. For two byte inputs the test grid covers the entire
 domain. For three bytes it sweeps the final byte at 16 values of each
 of the first two. For a u16 and a u8 it uses the same 16 levels for
@@ -173,16 +174,25 @@ All twelve finished with the reported rejections when rerun with 30 seconds.
 
 ## Reproduction
 
-From the repository root, use a release build with Python 3 and Clang.
+Run the [standalone check](../selfhost/learn/induction/check.sh) with the
+[bootstrapped seed](../selfhost/README.md#start-without-rust). It runs
+the module tests and compares all twelve deterministic CSV columns with
+the [reference rows](../selfhost/learn/induction/expected.csv).
+The last column measures the median of three rotated fits in nanoseconds.
+The historical timings above belong to the earlier build.
+
+```sh
+sh selfhost/learn/induction/check.sh target/selfhost/makoto-seed > search.csv
+```
+
+For the separate CLI comparison, point `bin` at the directory containing
+the release builds of Kamotsu and Makotoc. Use Python 3 and Clang.
 The optional `--baseline` argument takes a separate Kamotsu binary built
 before this change. Omit it to run the comparison with the current binary
 alone. The measured previous build had fingerprint prefix `b87f111b`,
 and the ranked build had prefix `57cee1c8`.
 
 ```sh
-cargo build --release --locked -p kamotsu -p makotoc
-cargo run --release --locked -p makoto-learn --example induction_ranking > search.csv
-bin="${CARGO_TARGET_DIR:-target}/release"
 python3 -B examples/learn-general/induction_ranking.py \
   --kamotsu "$bin/kamotsu" --makotoc "$bin/makotoc" \
   --trials 3 --timeout 30 --report ranking.json

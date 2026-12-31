@@ -18,6 +18,47 @@ track coverage of the larger standard library. See the
 [pinned library kit](../libraries/standalone/README.md) for the source
 revisions and host libraries used by the separate library tests.
 
+## Stored Core compatibility
+
+After bootstrapping, run `PATH=/usr/bin:/bin sh selfhost/core/check.sh target/selfhost`.
+Both compilers build the [Core reader and writer](core/README.md).
+They decode the eight [stored 0.1 programs](../crates/makoto-core/tests/golden),
+rebuild the canonical bytes and compare both digests with the published
+list. The [0.2 checks](core/services-check.sh) exercise omitted defaults,
+payloads, effects, intrinsics and new executable and specification nodes.
+Both profiles must agree on all eight old images.
+The [source check](../crates/kamotsu/tests/core_golden.rs)
+is separate. A stored image cannot establish how a compiler lowered
+the source or whether its obligations hold.
+
+## Prime root counts
+
+The [native dependent checker](reciprocity/native.md) checks both root
+counts for every prime, Euler's pentagonal theorem and the complete
+unramified Artin proof graph. With the [pinned data](../examples/learn-reciprocity/README.md)
+present, run `PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native`.
+Replay uses Makoto and the system C11 compiler without Lean. Use
+`check.sh dependent` for the smaller archive-free checks, including
+the quadratic theorem, Euler's identity and the inert cubic case.
+
+Run `PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh metatheory`
+to check the [dependent calculus soundness proofs](reciprocity/metatheory.md)
+with a separate Makoto implementation of higher-order logic. The full
+proof of correspondence with the executable kernels remains open.
+
+The standalone [prime law checker](reciprocity/README.md) replays the
+quadratic and cubic root counts for every prime. To verify the archived
+certificate without training the learners, run
+
+```sh
+sh examples/learn-reciprocity/check.sh verify examples/learn-reciprocity/prime.proof
+```
+
+This runs the [native series checker](reciprocity/series.mkt) for
+Euler's pentagonal theorem. The [full profile](reciprocity/foundations.md)
+adds the Artin proof and checks every exported dependency using Lean's
+empty kernel.
+
 ## Integer search
 
 The [Learn example](../crates/makoto-learn/examples/minimize.mkt) runs
@@ -39,12 +80,263 @@ See the [regional study](../examples/learn-minimize/scaling/regions/README.md#re
 for both policies, the live callback comparison and archived results.
 
 The [calibration walkthrough](../examples/learn-minimize/README.md) uses
-the [arbitrary-precision search](learn/big/search.mkt) for seven linked
+the [search runner](learn/big/search.mkt) for eleven linked
 objectives. The [layout tool](learn/big/layout.mkt) uses the compiler's
-declarations to generate typed calls for scalars, arrays and Copy records.
-The runner accepts inclusive bounds, numeric candidate lists and
+declarations to generate typed calls for scalars, arrays, Copy records
+and borrowed inputs. The runner accepts inclusive bounds, numeric
+candidate lists, [byte sequences](learn/big/sequence.mkt),
+[reading histories](learn/big/recursive.mkt),
+[directed graphs](learn/big/graph.mkt),
+[three optional guides](../examples/learn-minimize/README.md#try-a-guide) and
 [resumable checkpoints](../docs/learn-minimize.md#save-inspect-and-resume-a-search).
-Run `sh examples/learn-minimize/scaling/big/check.sh` to check all seven.
+For machine types the [fixed-width adapter](learn/big/fixed.mkt) uses
+the same box and pool solvers as the integer studies. Guides, saved and
+resumed runs, and arbitrary-precision types use the exact solver.
+Add [`--json`](../examples/learn-minimize/README.md#inspect-the-search-order)
+for the ordered measurements, model family, effective domain and
+replay counts. The [report](learn/big/model.mkt) identifies the linked
+source files and does not certify a package.
+The [history linker](learn/big/links.mkt) expands up to eight immutable
+nodes for the pinned seed. This is specific to the linked history example.
+The [signed reading example](../examples/learn-minimize/README.md#search-signed-readings)
+builds a [development compiler](maintainer/signed-bytes/build.sh) in a
+private directory. Its `&Vec<i8>` support is outside the qualified seed
+and package proof profile. Run `sh examples/learn-minimize/scaling/big/check.sh`
+to check all eleven objectives and the signed vector compiler changes.
+
+The [frozen package check](../examples/learn-minimize/README.md#check-an-objective-in-a-frozen-package)
+uses the seed and package driver to check a scalar objective and an
+optional guide without running the package. The [admission tests](../examples/learn-minimize/scaling/big/layout/admit-check.sh)
+cover private functions, companion declarations, cross-module calls,
+literal range limits and changes to a locked package. To run a trusted library, use
+[`search.sh --locked`](../examples/learn-minimize/README.md#search-a-frozen-library).
+The checked compiler applies runtime contract checks to the linked
+program. A locked guide runs in a local worker so a failed prediction
+can be skipped. The [integration test](../examples/learn-minimize/scaling/big/layout/locked-check.sh)
+checks probe counts, resumed searches after failed predictions and the
+saved measurements after a failed objective call.
+
+## Hidden graph and tree benchmarks
+
+Run `sh selfhost/learn/hidden-check.sh target/selfhost/makoto-seed`
+to build the fitters and run their tests and full benchmarks. The
+[graph study](learn/hidden_graph/study.mkt) checks unseen paths and
+two independent senders. The [tree study](learn/hidden_fold/study.mkt)
+checks root and per-node predictions against independent subtree sums.
+The [root tests](learn/hidden_fold/root_tests.mkt) compare the circular
+state buffer with a full history for shared children, mixed channels
+and links up to 65 rows back.
+The [joint output study](learn/structured_outputs.mkt) fits three graph
+outputs from shared states and checks three widths of hidden tree state.
+The [learned length study](learn/length/study.mkt) learns when to omit
+or repeat rows on rings and alternating chains. It checks the predicted
+bytes against predecessor readings and running sums.
+These studies share the [signed readout search](learn/readout.mkt).
+The [structured study](learn/structured/study.mkt) measures scalar
+graph search, signed node and edge projections and an affine tree fold.
+The timings exclude compilation, comparisons and test data construction.
+To build just one study, choose `graph`, `fold`, `outputs`, `length`,
+`structured`, `sequence`, `stream`, `stop`, `predicate`, `function`,
+`generalize`, `tree_budget`, `boosted`, `induction_ranking`, `audit_labels`,
+`counterexamples` or `memory` and supply new output paths.
+
+```sh
+sh selfhost/learn/hidden-build.sh target/selfhost/makoto-seed structured target/study target/study-tests
+target/study-tests
+target/study
+```
+
+Run `sh selfhost/learn/sequence/check.sh target/selfhost/makoto-seed`
+for the separate [sequence study](learn/sequence/study.mkt). It checks
+both the text and `--jsonl` reports. Predictions must match an
+[independent dense loop](learn/sequence/dense.mkt) and the expected
+bytes for graph countdown, weighted switching and tree transfer.
+
+Run `sh selfhost/learn/stream/check.sh target/selfhost/makoto-seed` for
+the [stream study](learn/stream/study.mkt). It checks individual rows
+and bulk output against [teacher formulas](learn/stream/cases.mkt),
+seeks to the last row at `usize::MAX` length and checks both report
+formats. Set `SANITIZE=1` for address and undefined behavior checks.
+
+Run `sh selfhost/learn/stop/check.sh target/selfhost/makoto-seed` for
+the [stopping study](learn/stop/study.mkt). It compares row iteration
+and flat prediction against [independent formulas](learn/stop/teachers.mkt).
+The tests check the first crossing for all 65,536 pairs of input bytes.
+
+Run `sh selfhost/learn/predicate/check.sh target/selfhost/makoto-seed` for
+the [Boolean stopping study](learn/predicate/study.mkt). The
+[learner](learn/predicate/split.mkt) compares thresholds, equality and
+individual bits of the row, context and low position byte. The
+[supplied functions](learn/predicate/feedback.mkt) receive the full
+row index. The checks include parity, positions past 256, malformed trees,
+and paired timings for single rows and bulk prediction. To keep the raw
+samples, choose an unused executable path and run
+
+```sh
+sh selfhost/learn/hidden-build.sh target/selfhost/makoto-seed predicate target/predicate
+target/predicate --jsonl
+```
+
+Run `sh selfhost/learn/function/check.sh target/selfhost/makoto-seed` for
+the [full-position study](learn/function/study.mkt). Its
+[learner](learn/function/rules.mkt) can distinguish rows 256 steps apart
+even when their bytes match. It tries arithmetic expressions and bounded
+decision trees before storing exact combinations of position, row and
+context. The generalizing fits exclude that table. The checks cover
+capped runs, conflicting observations, both prediction paths and both
+report formats. To save the raw timings, use a new output path.
+
+```sh
+sh selfhost/learn/hidden-build.sh target/selfhost/makoto-seed function target/function
+target/function --jsonl
+```
+
+Run `sh selfhost/learn/function/generalize-check.sh target/selfhost/makoto-seed`
+for the [generalization study](learn/function/generalize.mkt). It trains
+on even inputs and checks every odd graph byte and all 16,384 pairs of
+odd tree bytes against [independent formulas](learn/function/holdouts.mkt).
+The benchmark includes an evolving counter alongside a fixed guard and
+tests decisions past position 65,535. Use the `generalize` build option
+and pass `--jsonl` to the executable for the raw timing batches.
+
+Run `sh selfhost/learn/trees/check.sh target/selfhost/makoto-seed` for the
+[shallow tree survey](learn/trees/survey.mkt). It checks all 66,027
+datasets against the [published counts](../docs/learn-ordered-trees.md#trees)
+and prints the CSV. An independent partition search checks every
+eight-point table. To build a standalone copy, use the `tree_budget`
+option. The comparison measures model cost and prediction error.
+
+Run `sh selfhost/learn/geometry/check.sh target/selfhost/makoto-seed`
+after changing the shared [tree nodes](learn/trees/nodes.mkt),
+[greedy fitter](learn/trees/greedy.mkt) or [bounded fitter](learn/trees/bounded.mkt).
+It checks the [geometry study](learn/geometry/study.mkt), including
+multi-output probe order, weights, projection ties and invalid answers.
+The [interpolation sampler](learn/geometry/views.mkt) also serves the
+conic study. Run `sh selfhost/learn/conic/check.sh target/selfhost/makoto-seed`
+and `sh selfhost/learn/plane/check.sh target/selfhost` to check the
+conic results and those three end-to-end learners.
+
+The [general learner](learn/general/learn.sh) fits the functions of
+`docs/learn.md` with up to 16 booleans or integers of at most 32 bits.
+It has [linear, ReLU](learn/general/fit.mkt) and [deep](learn/general/network.mkt)
+models, [greedy](learn/general/tree.mkt) and [bounded](learn/general/bounded.mkt)
+trees and [boosted](learn/general/boosted.mkt) trees. The
+[search](learn/general/search.mkt) ranks them, and the shared
+[launcher](learn/plane/learn.sh) runs the finished function on every input.
+Run `sh selfhost/learn/general/check.sh target/selfhost` after changing one
+of these files or the [arithmetic they share](learn/real.mkt). It compares 360 fits
+with pinned results and learns, checks and refuses functions end to end.
+
+Run `sh selfhost/learn/general/digest-check.sh target/selfhost` for
+independent row, label and file digest checks. Run
+`sh selfhost/learn/general/package-check.sh target/selfhost` for package
+tests, companion examples, candidate retries and publication refusals.
+The launcher builds a [private example checker](maintainer/learner-examples/README.md)
+on demand for proposals the pinned compiler cannot run.
+
+Use [saved function evaluation](learn/evaluate/README.md) to run a
+library on new inputs, including integers wider than 128 bits.
+Its [private compiler](learn/evaluate/meter/README.md) counts execution
+steps and active calls per row. Each check has its own specification
+budget. A later operand or binding can settle an unknown condition
+within that budget. Run
+`sh selfhost/learn/evaluate/meter/check.sh target/selfhost` to compare
+results with the checked compiler and exercise both sets of limits.
+`sh selfhost/learn/evaluate/saved-check.sh target/selfhost` trains and
+reopens two packages, tests a comparison across package directories and
+checks the three [wide objectives](../examples/learn-bigint/src/cost.mkt).
+The JSON reports identify the locked sources and measure the supplied
+rows. Add [`--package-review`](learn/review/README.md) to include the
+source inventory and candidate specification review digests for each
+library. These reports carry no release proof.
+
+For the default sampler, follow the [multi-output example](learn/geometry/study.mkt#L626).
+Use `views::start` and `views::observe` for one to eight outputs. The
+first accepted answer fixes the width. `state.order[k]` is the original
+pool index for measurement `k`. Its encoded labels occupy
+`state.outputs[k * width..(k + 1) * width]`. Keep typed arguments and
+execution costs aligned with that order. Stop at `forms::NONE`.
+The scalar cut-search adapter uses `views::resume` and `views::tell`.
+
+For reports, iterate `0..views::count(&state)`. The result of
+`views::kind(&state, i)` is `views::NEAREST` for the joint view,
+`views::DIRECTION` for the projection or a zero-based axis index.
+`views::weight(&state, i)` and `views::coefficient(&state, j)` return
+raw binary64 bits. The coefficient index `j` follows input feature order.
+
+Run `sh selfhost/learn/boosted/check.sh target/selfhost/makoto-seed` for
+the [six-sensor study](learn/boosted/study.mkt). It compares all 80
+size-ranked results, including signed targets, direct family requests
+and [held-out combinations](../docs/learn-boosted.md#held-out-combinations).
+The `boosted` build option produces the standalone CSV driver.
+
+Run `sh selfhost/learn/induction/check.sh target/selfhost/makoto-seed`
+for the [induction ranking study](learn/induction/study.mkt). It learns
+the cost table from 46 primitive tasks, then checks the three search
+orders on 21 held-out tasks at both work limits. The `induction_ranking`
+build option produces the same 126-row CSV with fresh median timings.
+
+Run `sh selfhost/learn/induction/labels-check.sh target/selfhost/makoto-seed`
+for the [paired teacher audit](learn/induction/labels.mkt). It compares
+the ordered requests, labels and emitted expressions of 32 teacher pairs
+at two query limits. The `audit_labels` build option produces the standalone
+64-row CSV. The check also runs module tests and compares the full
+[report](learn/induction/labels.csv).
+
+Run `sh selfhost/learn/induction/multiple-check.sh target/selfhost/makoto-seed`
+for the [wide and multiple-exception comparisons](learn/induction/multiple.mkt).
+The check verifies the [96 wide panels](learn/induction/wide.txt) and
+compares all 960 shared rows with and without parity. It also compares
+the 224 shared multiple-exception rows, replays the historical miss from
+512 additional teachers, tests argument refusals and checks the
+[four multiple-exception reports](learn/induction/multiple.txt).
+The default check includes five of the [archived sweeps](learn/induction/archive.txt).
+Append `--archive` after the seed path to run all 71 sweeps and compare
+both policy rows for each of 111 replays with the original panels.
+Use the `counterexamples` build option for the [standalone commands](../docs/learn-adaptive.md#reproduce).
+
+Run `sh selfhost/learn/memory/check.sh target/selfhost/makoto-seed`
+for the [response memory client](learn/memory/study.mkt). The check
+compares ten fits with the [reference counts](learn/memory/expected.txt)
+and checks every teacher call, serialized model and prediction. It
+compiles nine emitted functions and compares them with the fitted
+memories and teachers on two held-out panels. The twelve-input table
+tests both exhaustive prediction and refusal at the source size limit.
+Build with `memory` and pass `--calls`, `--parameters`, `--checks`
+or `--expressions` to the resulting executable. The [learner guide](../docs/learn.md#learn-a-memory-of-whole-responses)
+describes how to supply a teacher.
+
+Run `sh selfhost/learn/memory/wide/check.sh target/selfhost` for the
+[package adapter](learn/memory/learn.sh). It learns from checked library
+functions, rewrites a copy of the target and runs the package tests.
+The [wide record example](../docs/learn.md#fit-a-memory-in-a-library)
+uses an [isolated compiler build](maintainer/array-options/README.md)
+for an optional array field. The pinned compiler must still reject
+that fixture. These checks produce runtime observations only.
+
+Run `sh selfhost/learn/bit_tree/check.sh target/selfhost` to check
+[binary decisions on wide records](../docs/learn.md#fit-bit-trees-in-a-library).
+The [scalar reference](learn/bit_tree/reference.mkt) compares decisions
+and predictions with the packed fitter under both compilers. The
+[package command](learn/bit_tree/learn.sh) shares the memory learner's
+library checks. The suite compiles whole-word expressions, cross-bit
+tests and projections from optional arrays. Set `MEMORY_ARRAY_TOOLS`
+to reuse the same checked array experiment across both suites.
+
+Run `sh selfhost/learn/identity/check.sh target/selfhost` to compare
+the [Core model writer](learn/identity/README.md) with 11 reviewed
+Norito functions under both compilers. The same suite checks
+[`--measure-core`](../docs/learn.md#measure-a-record-reader) on a memory
+and a bit tree. It reuses `MEMORY_ARRAY_TOOLS` when set. The optional
+report fields describe the teacher and the emitted function on the
+validation panels. They do not certify the package.
+
+Run `sh selfhost/learn/action/check.sh target/selfhost/makoto-seed` for
+[byte-valued actions](../docs/learn.md#learn-one-discrete-action).
+The [client](learn/action/study.mkt) checks wide inputs, counter thresholds,
+short rows and refused fits. It prints all three-bit and four-bit trees
+in preorder. Compare the first 256 lines with the [independent table](learn/action/truth.txt)
+and the next 65,536 with the digest in the [check](learn/action/check.sh).
 
 ## Standard modules and imported types
 

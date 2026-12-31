@@ -1,4 +1,4 @@
-"""Exercise both original BLAKE3 tests, all stream examples and Rust XOF prefixes.
+"""Exercise both original BLAKE3 tests, all stream examples and pinned XOF prefixes.
 
 The default uses the pinned Git library and the retained Rust outputs.
 Supply a client or peer export to check its module in the same wide consumer.
@@ -56,23 +56,10 @@ CONTROLS = [
 ]
 
 
-def generate(deps, work):
-    candidates = sorted(deps.glob("libblake3-*.rlib"))
-    require(candidates, "No compiled Rust BLAKE3 library in --deps")
-    reference = work / "reference"
-    for library in candidates:
-        proc = subprocess.run(["rustc", "--edition=2021", "-Dwarnings", "-L", f"dependency={deps}",
-                               "--extern", f"blake3={library}", HERE / "blake3_reference.rs", "-o", reference],
-                              capture_output=True, text=True)
-        if proc.returncode == 0:
-            return subprocess.check_output([reference])
-    raise RuntimeError(f"Could not link the Rust BLAKE3 reference. {proc.stderr}")
-
-
 def reference_bytes(bundled, external=None):
     data = bundled.read_bytes()
     require(hashlib.sha256(data).hexdigest() == VECTORS, "Review the bundled Rust BLAKE3 vectors")
-    require(external is None or external == data, "Rust BLAKE3 outputs differ from the bundled vectors")
+    require(external is None or external == data, "BLAKE3 outputs differ from the bundled vectors")
     return data
 
 
@@ -105,12 +92,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path, nargs="?", help="complete iroha or iroha_p2p trial export")
     inputs = parser.add_mutually_exclusive_group()
-    inputs.add_argument("--deps", type=Path, help="Iroha target/debug/deps built with the active rustc")
+    inputs.add_argument("--seed", type=Path, help="Makoto seed to regenerate the independent reference vectors")
     inputs.add_argument("--vectors", type=Path, help="directory with previously generated reference.txt")
     parser.add_argument("--driver", type=Path, help="previously built blake3.rs")
     parser.add_argument("--controls", action="store_true", help="also check proof coverage and reject altered streams")
     parser.add_argument("--kamotsu", type=Path, default=HERE.parents[3] / "target/release/kamotsu")
     args = parser.parse_args()
+    external = None
+    if args.seed:
+        external = subprocess.check_output(["sh", HERE / "blake3-reference.sh", args.seed.resolve()])
+    elif args.vectors:
+        external = (args.vectors / "reference.txt").read_bytes()
+    data = reference_bytes(HERE / "blake3_vectors.txt", external)
     with tempfile.TemporaryDirectory(prefix="makoto-blake3-") as tmp:
         work = Path(tmp).resolve()
         if args.export:
@@ -124,12 +117,6 @@ def main():
             pins = checkout.load_export_sources(libraries)
             trial = checkout.release_patches(HERE.parent, pins)
             checkout.export_package(libraries, work, "blake3", pins["blake3"], trial["blake3"])
-        external = None
-        if args.deps:
-            external = generate(args.deps.resolve(), work)
-        elif args.vectors:
-            external = (args.vectors / "reference.txt").read_bytes()
-        data = reference_bytes(HERE / "blake3_vectors.txt", external)
         driver = args.driver.resolve() if args.driver else compile_driver(work, "blake3")
         env = isolated_env(work)
         env.setdefault("KAMOTSU_JOBS", "3")

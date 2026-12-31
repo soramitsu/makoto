@@ -1,0 +1,397 @@
+use geometry::Strip;
+use geometry::D;
+use geometry::W;
+use geometry::H;
+use geometry::SCALE;
+
+fn proposals(k: usize, plans: &mut Vec<Strip>) uses alloc {
+    // At most five values of j per i, two thicknesses, six alignments.
+    assert vec_try_reserve(&mut plans,k*60);
+    for i in 1usize..k+1 {
+        for j in 1usize..k+1 {
+            if i+2 < j || j+2 < i { continue; }
+            let a = i as u64;
+            let b = j as u64;
+            let width = ((2*k-i-j) as u64)*W;
+            for delta in 0usize..2 {
+                let t = width/(2*D)+1+(delta as u64);
+                for option in 0usize..6 {
+                    let p = geometry::plan(k as u64,a,b,t,option);
+                    if p.side == 0 { continue; }
+                    vec_push(&mut plans,p);
+                }
+            }
+        }
+    }
+}
+
+// A single layout can cover every smaller n by dropping cells. Rank by
+// aggregate unweighted side saved in this band. The CSV keeps the best
+// layout for each n independently, regardless of proposal order.
+fn measure(p: Strip, k: usize, winners: &mut [Strip]) -> u128 {
+    let mut cap = geometry::capacity(p) as usize;
+    if cap > 1000 { cap = 1000; }
+    let grid = ((k+1) as u64)*SCALE;
+    let mut saved = 0u128;
+    for n in k*k+1..cap+1 {
+        let r = n-k*k-1;
+        if winners[r].side == 0 || p.side < winners[r].side { winners[r] = p; }
+        saved += (grid-p.side) as u128;
+    }
+    100000000-saved
+}
+
+fn gains(k: usize, winners: &[Strip]) -> u64 {
+    let mut sum = 0u64;
+    for i in 0usize..winners.len() {
+        if winners[i].side > 0 { sum += ((k+1) as u64)*SCALE-winners[i].side; }
+    }
+    sum
+}
+
+// Check whether the near-symmetric family omits useful packings. A and B
+// are interchangeable by a half-turn. Test both directions for rounding.
+fn expand(k: usize, winners: &mut [Strip]) -> u64 {
+    let mut tested = 0u64;
+    for i in 1usize..k+2 {
+        for j in 1usize..k+2 {
+            if i+j > 2*k || (i <= k && j <= k && i+2 >= j && j+2 >= i) { continue; }
+            let width = ((2*k-i-j) as u64)*W;
+            for delta in 0u64..2 {
+                let t = width/(2*D)+1+delta;
+                for option in 0usize..6 {
+                    let p = geometry::plan(k as u64,i as u64,j as u64,t,option);
+                    if p.side == 0 { continue; }
+                    let ignored = measure(p,k,&mut winners);
+                    tested += 1;
+                }
+            }
+        }
+    }
+    tested
+}
+
+fn centers(k: usize, top: u64, winners: &mut [Strip]) -> u64 {
+    let mut tested = 0u64;
+    let m = k as u64;
+    for a in 2u64..m+2-top {
+        for b in 1u64..a+1 {
+            if a+b+top > 2*m || (top > 0 && a > b+top+2) { continue; }
+            let width = (2*m-a-b-top)*W;
+            for delta in 0u64..2 {
+                let t = width/(2*D)+1+delta;
+                for option in 0usize..6 {
+                    let mut p = geometry::plan(m,a,b+top,t,option);
+                    if p.side < m*W { continue; }
+                    p.top = top;
+                    p.b = b;
+                    // Give both diagonal projections the same parity.
+                    p.side += (p.first+p.side+D)%2;
+                    if p.side >= (m+1)*SCALE { continue; }
+                    for c in 2u64..m+3-a {
+                        if c+b+top > m+2 || (top > 0 && (c > a+2 || a > c+2)) { continue; }
+                        p.c = c;
+                        let max_d = if top == 0 { c } else { m+2-top-a };
+                        for d in 1u64..max_d+1 {
+                            if top > 0 && (d > b+2 || b > d+2) { continue; }
+                            p.d = d;
+                            let ignored = measure(p,k,&mut winners);
+                            tested += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    tested
+}
+
+// At side kW, first-row contact can be forced by a corner, a wall
+// or the opposite pair of corner cuts. The latter two cuts give
+// u >= max(c,d+top)*W + (2r+1)*D - side for r cells in one row.
+fn contacts(k: u64, span: u64, cut: u64) -> [u64;5] {
+    let base = span*W+D;
+    let wall = ((base+D-1)/D)*D;
+    let phase = (cut*W+D+128*D-k*W)%(2*D);
+    let cross = base+(phase+128*D-base)%(2*D);
+    [base,wall,wall+D,cross,cross+2*D]
+}
+
+fn events(k: usize, winners: &mut [Strip]) -> u64 {
+    let m = k as u64;
+    let mut tested = 0u64;
+    for q in 0u64..4 {
+        if q+2 > m { break; }
+        for a in 2u64..m+2-q {
+            for b in 2u64..a+1 {
+                if a+b+q > 2*m || a > b+q+2 { continue; }
+                for c in 2u64..m+3-a {
+                    if a+c+1 < m || c+b+q > m+2 { continue; }
+                    for d in 2u64..m+3-q-a {
+                        if a+d+q+1 < m || b+d > m+2 || c+d+q > 2*m { continue; }
+                        let cut = if c > d+q { c } else { d+q };
+                        let left = contacts(m,a,cut);
+                        let right = contacts(m,b,cut);
+                        let width = (2*m-a-b-q)*W;
+                        let t = width/(2*D)+1;
+                        for ix in 0usize..5 {
+                            for iy in 0usize..5 {
+                                if ix < 3 && iy < 3 { continue; }
+                                let slope = 2u64+(if ix >= 3 { 1u64 } else { 0u64 })
+                                    +(if iy >= 3 { 1u64 } else { 0u64 });
+                                for extra in 0u64..3 {
+                                    if t+extra == 1 { continue; }
+                                    let lines = t+extra-1;
+                                    let both = left[ix]+right[iy]+(lines-1)*2*D+q*W;
+                                    if both <= 2*m*W { continue; }
+                                    let shift = (both-2*m*W+slope-1)/slope;
+                                    let first = if ix >= 3 { left[ix]-shift } else { left[ix] };
+                                    if first < a*W+D { continue; }
+                                    let mut side = m*W+shift;
+                                    side += (side+first+D)%2;
+                                    if side >= (m+1)*SCALE { continue; }
+                                    let p = Strip { a: a, b: b, c: c, d: d, top: q,
+                                        first: first, lines: lines, side: side };
+                                    let ignored = measure(p,k,&mut winners);
+                                    tested += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    tested
+}
+
+fn search(k: usize, winners: &mut [Strip], totals: &mut [u64]) uses alloc {
+    let mut plans: Vec<Strip> = vec_new();
+    proposals(k,&mut plans);
+    let n = plans.len();
+    let mut features: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut features,4*n);
+    for i in 0usize..n {
+        let p = plans[i];
+        vec_push(&mut features,p.a as u128);
+        vec_push(&mut features,p.b as u128);
+        vec_push(&mut features,p.side as u128);
+        vec_push(&mut features,(p.first-p.a*W-D) as u128);
+    }
+    let mut learner = pool::new(&features,4);
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut costs,16);
+    let mut high = 0u128;
+    let mut best = 0usize;
+    let mut base: Vec<Strip> = vec_new();
+    assert vec_try_reserve(&mut base,2*k);
+    for i in 0usize..2*k { vec_push(&mut base,geometry::empty()); }
+    let mut order = [0usize;2048];
+    let mut rng = [9317u64+k as u64];
+    for i in 0usize..n {
+        let j = (history::word(&mut rng)%((i+1) as u64)) as usize;
+        order[i] = order[j];
+        order[j] = i;
+    }
+    for i in 0usize..16 {
+        if i >= n { break; }
+        let q = match pool::next(&mut learner,&features,&costs,best,high) {
+            Some(index) => index,
+            None => { assert false; 0usize },
+        };
+        let value = measure(plans[q],k,&mut winners);
+        vec_push(&mut costs,value);
+        if value > high { high = value; }
+        if value < costs[best] { best = i; }
+        let ignored = measure(plans[order[i]],k,&mut base);
+        totals[0] += 1;
+    }
+    totals[1] += gains(k,&winners);
+    totals[2] += gains(k,&base);
+    for i in 0usize..n { let ignored = measure(plans[i],k,&mut winners); }
+    totals[3] += gains(k,&winners);
+    totals[4] += n as u64;
+    totals[5] += expand(k,&mut winners);
+    totals[6] += gains(k,&winners);
+    totals[7] += centers(k,0,&mut winners);
+    totals[8] += gains(k,&winners);
+    for top in 1u64..k as u64 {
+        totals[9] += centers(k,top,&mut winners);
+    }
+    totals[10] += gains(k,&winners);
+    totals[11] += events(k,&mut winners);
+    totals[12] += gains(k,&winners);
+}
+
+pub fn fixed(x: u64) uses io {
+    print_uint(x/SCALE);
+    print_str(".");
+    let mut div = 100000u64;
+    for i in 0usize..6 {
+        print_uint((x/div)%10);
+        div /= 10;
+    }
+}
+
+fn rows(at: usize, n: usize, cells: &[u64]) uses io {
+    for i in 0usize..n {
+        print_uint((at+i) as u64); print_str(",");
+        print_uint(n as u64); print_str(","); print_uint(i as u64);
+        print_str(","); fixed(cells[3*i]); print_str(","); fixed(cells[3*i+1]);
+        if cells[3*i+2] == H { print_str(",0\n"); }
+        else if cells[3*i+2] == D { print_str(",0.7853981633974483\n"); }
+        else { print_str(","); fixed(cells[3*i+2]-angle::OFFSET); println(); }
+    }
+}
+
+pub fn study(csv: bool, combine: bool, rectangles: bool, tilted: bool, wide: bool, trim: bool) uses alloc, io {
+    let mut blocks: Vec<mosaic::Block> = vec_new();
+    let mut options: Vec<mosaic::Plan> = vec_new();
+    let mut wins = [0u64;16];
+    let mut chain: Vec<mosaic::Link> = vec_new();
+    let mut oblique: Vec<ladder::Layout> = vec_new();
+    if tilted { ladder::prepare(&mut oblique,wide,trim); }
+    if rectangles { mosaic::prepare(&oblique,&mut blocks,&mut chain,&mut options); }
+    let mut angles = 0u64;
+    let mut tiles: Vec<compose::Tile> = vec_new();
+    assert vec_try_reserve(&mut tiles,1001);
+    for i in 0usize..1001 {
+        vec_push(&mut tiles,compose::Tile { p: geometry::empty(), origin: 0, band: 0, n: 0 });
+    }
+    let mut counts = [0usize;5];
+    let mut totals = [0u64;13];
+    let mut cells = [0u64;3264];
+    let mut count = 0usize;
+    let mut lines = 0usize;
+    let mut owner = [0usize;64];
+    let mut carry: Vec<Strip> = vec_new();
+    assert vec_try_reserve(&mut carry,64);
+    for i in 0usize..64 { vec_push(&mut carry,geometry::empty()); }
+    owner[0] = 2;
+    let mut corner = geometry::empty();
+    corner.side = 2*W+D+1;
+    carry[0] = corner;
+    let mut grid_score = 0u64;
+    let mut score = 0u64;
+    if csv { print_str("id,n,square_id,x,y,angle\n"); }
+    for k in 1usize..32 {
+        let mut winners: Vec<Strip> = vec_new();
+        assert vec_try_reserve(&mut winners,2*k);
+        for i in 0usize..2*k { vec_push(&mut winners,geometry::empty()); }
+        if k >= 2 { search(k,&mut winners,&mut totals); }
+        for i in 0usize..2*k {
+            let n = k*k+1+i;
+            if n > 1000 { break; }
+            let root = real::sqrt(real::f(n));
+            let grid = real::sub(real::div(real::f(k+1),root),real::f(1));
+            grid_score = real::add(grid_score,grid);
+            if winners[i].side > 0 && (owner[i] == 0 ||
+                winners[i].side < carry[i].side+((k-owner[i]) as u64)*W) {
+                owner[i] = k;
+                carry[i] = winners[i];
+            }
+            let ceiling = ((k+1) as u64)*SCALE;
+            let mut side = ceiling;
+            if k >= 2 && owner[i] > 0 {
+                tiles[n] = compose::Tile { p: carry[i], origin: owner[i], band: k, n: n };
+                side = geometry::grow(carry[i],owner[i],k,&mut cells[0..3*n]);
+            }
+            if combine && k >= 4 { side = compose::improve(k,i+1,&tiles,&mut cells[0..3*n],side,&mut counts); }
+            if rectangles {
+                let value = mosaic::improve(&oblique,k,options[n],&blocks,&chain,&mut cells[0..3*n],side);
+                if value < side { wins[options[n].count] += 1; side = value; }
+            }
+            if tilted {
+                let value = ladder::improve(&oblique,k,i+1,&mut cells,side);
+                if value < side { angles += 1; side = value; }
+            }
+            if side == ceiling { score = real::add(score,grid); continue; }
+            assert side < ((k+1) as u64)*SCALE;
+            assert geometry::valid(&cells[0..3*n],n,side);
+            let length = real::frac(side as usize,SCALE as usize);
+            score = real::add(score,real::sub(real::div(length,root),real::f(1)));
+            if csv { rows(lines,n,&cells[0..3*n]); }
+            lines += n;
+            count += 1;
+        }
+    }
+    if !csv {
+        print_str("probes_per_policy="); print_uint(totals[0]);
+        print_str(" side_saved_learn="); fixed(totals[1]);
+        print_str(" side_saved_shuffle="); fixed(totals[2]);
+        print_str(" sweep="); print_uint(totals[4]);
+        print_str(" side_saved_sweep="); fixed(totals[3]); println();
+        print_str("extra_plans="); print_uint(totals[5]);
+        print_str(" side_saved_expanded="); fixed(totals[6]); println();
+        print_str("four_corner_plans="); print_uint(totals[7]);
+        print_str(" side_saved_four="); fixed(totals[8]); println();
+        print_str("rectangular_plans="); print_uint(totals[9]);
+        print_str(" side_saved_rectangle="); fixed(totals[10]); println();
+        print_str("contact_plans="); print_uint(totals[11]);
+        print_str(" side_saved_contacts="); fixed(totals[12]); println();
+        print_str("seam_trials="); print_uint(counts[0] as u64);
+        print_str(" one_drop_trials="); print_uint(counts[1] as u64);
+        print_str(" seam_wins="); print_uint(counts[2] as u64);
+        print_str(" one_drop_wins="); print_uint(counts[3] as u64);
+        print_str(" shift_wins="); print_uint(counts[4] as u64); println();
+        print_str("blocks="); print_uint(blocks.len() as u64); print_str(" states="); print_uint((chain.len()-1) as u64); println();
+        for m in 1usize..16 {
+            if wins[m] > 0 { print_str("patches="); print_uint(m as u64); print_str(" wins="); print_uint(wins[m]); println(); }
+        }
+        print_str("single_patch_followup_wins="); print_uint(angles); println();
+        print_str("improved_over_grid="); print_uint(count as u64);
+        print_str(" checked_squares="); print_uint(lines as u64); println();
+        print_str("grid_score="); fixed(real::trunc(real::mul(grid_score,real::f(1000000))) as u64);
+        print_str(" estimated_score="); fixed(real::trunc(real::mul(score,real::f(1000000))) as u64);
+        println();
+    }
+}
+
+#[test]
+fn rectangular_seam() {
+    let mut p = geometry::empty();
+    p.a = 2; p.b = 2; p.c = 2; p.d = 2; p.top = 1;
+    p.first = 2*W+D; p.lines = 1; p.side = 3*W+D+1;
+    assert geometry::capacity(p) == 8;
+    let mut cells = [0u64;24];
+    geometry::construct(p,&mut cells);
+    assert geometry::valid(&cells,8,p.side);
+    cells[7] -= 1;
+    assert !geometry::valid(&cells,8,p.side);
+}
+
+#[test]
+fn four_corners() {
+    let mut p = geometry::plan(2,2,2,1,0);
+    p.c = 2; p.d = 2;
+    assert geometry::capacity(p) == 4;
+    p.side += 1;
+    assert geometry::capacity(p) == 5;
+    let mut cells = [0u64;15];
+    geometry::construct(p,&mut cells);
+    assert geometry::valid(&cells,5,p.side);
+    cells[12] -= 1;
+    assert !geometry::valid(&cells,5,p.side);
+    p.c += 1;
+    assert geometry::capacity(p) == 0;
+}
+
+#[test]
+fn corner_and_border() {
+    let mut p = geometry::empty();
+    p.side = 2*W+D+1;
+    let mut cells = [0u64;51];
+    let side = geometry::grow(p,2,4,&mut cells);
+    assert side == 4*W+D+1 && geometry::valid(&cells,17,side);
+}
+
+#[test]
+fn known_ten() {
+    let p = geometry::plan(3,3,3,1,0);
+    assert geometry::capacity(p) == 10;
+    let mut cells = [0u64;30];
+    geometry::construct(p,&mut cells);
+    assert geometry::valid(&cells,10,p.side);
+    cells[3] = cells[0]; cells[4] = cells[1];
+    assert !geometry::valid(&cells,10,p.side);
+}

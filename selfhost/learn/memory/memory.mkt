@@ -1,0 +1,181 @@
+// The caller supplies a module oracle with a Teacher and a fallible
+// query(&mut teacher, &row). No paths, labels for unasked rows, or code
+// generation are visible to the search.
+use model::Axis;
+use model::Model;
+use model::Block;
+use model::Offset;
+use oracle::Teacher;
+
+pub const INVALID: usize = 5;
+pub const FIELD_LIMIT: usize = 6;
+pub const INCONSISTENT: usize = 7;
+pub const TRAINING: usize = 8;
+pub const REGION: usize = 9;
+pub const INTERVENTION: usize = 10;
+pub const REPLAY: usize = 11;
+pub const BUILD: usize = 12;
+
+pub struct Report {
+    pub status: usize,
+    pub calls: usize,
+}
+
+pub fn report() -> Report { Report { status: cache::OK, calls: 0 } }
+
+fn valid(rows: &[u64], widths: &[usize], labels: &[u64], output: usize) -> bool {
+    let n = widths.len();
+    if n == 0 || output == 0 || output > 64 || labels.len() < 2
+        || rows.len()%n != 0 || rows.len()/n != labels.len() { return false; }
+    for j in 0usize..n {
+        if widths[j] == 0 || widths[j] > 64 { return false; }
+        let bound = model::limit(widths[j]);
+        for i in 0usize..labels.len() {
+            if rows[i*n+j] > bound { return false; }
+        }
+    }
+    let high = model::limit(output);
+    for i in 0usize..labels.len() { if labels[i] > high { return false; } }
+    true
+}
+
+struct Tape {
+    answers: Vec<u64>,
+    replay: bool,
+    index: usize,
+    work: Vec<u64>,
+}
+
+// Replay the exact same bisections against the frozen model. Regenerate
+// the input rows from the tape instead of retaining a matrix of queries.
+fn ask(t: &mut Teacher, info: &mut Report, tape: &mut Tape, m: &Model,
+       row: &[u64]) -> Option<u64> uses alloc {
+    if tape.replay {
+        if tape.index >= tape.answers.len() { info.status = REPLAY; return None; }
+        let y = tape.answers[tape.index];
+        tape.index += 1;
+        match model::evaluate(&m, &row, false, &mut tape.work) {
+            Some(value) => { if value == y { return Some(y); } },
+            None => {},
+        }
+        info.status = INTERVENTION;
+        return None;
+    }
+    if info.calls >= cache::QUERIES || !vec_try_reserve(&mut tape.answers, 1) {
+        info.status = FIELD_LIMIT;
+        return None;
+    }
+    info.calls += 1;
+    let y = match oracle::query(&mut t, &row) {
+        Some(value) => value,
+        None => { info.status = cache::TEACHER; return None; },
+    };
+    if y > model::limit(m.output) { info.status = cache::RANGE; return None; }
+    vec_push(&mut tape.answers, y);
+    Some(y)
+}
+
+// If a training row disagrees with its projection, bisect the change to
+// find one contributing field. Revisit earlier rows after adding fields
+// because two independent effects may have cancelled on the first pass.
+fn support(rows: &[u64], labels: &[u64], n: usize, t: &mut Teacher, info: &mut Report,
+           tape: &mut Tape, m: &Model) -> Option<Vec<u8>> uses alloc {
+    let mut active: Vec<u8> = vec_new();
+    let mut row: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut active, n) && vec_try_reserve(&mut row, n);
+    for j in 0usize..n {
+        vec_push(&mut active, 0u8);
+        vec_push(&mut row, 0u64);
+    }
+    let origin = ask(&mut t, &mut info, &mut tape, &m, &row)?;
+    let mut count = 0usize;
+    while true {
+        let before = count;
+        for i in 0usize..labels.len() {
+            let start = i*n;
+            while true {
+                let mut same = true;
+                for j in 0usize..n {
+                    let x = rows[start+j];
+                    row[j] = if active[j] == 0 { 0u64 } else { x };
+                    if row[j] != x { same = false; }
+                }
+                if same { break; }
+                let mut left = origin;
+                if count != 0 {
+                    let answer = ask(&mut t, &mut info, &mut tape, &m, &row)?;
+                    left = answer;
+                }
+                if left == labels[i] { break; }
+                let mut lo = 0usize;
+                let mut hi = n;
+                while hi-lo > 1 {
+                    let mid = lo + (hi-lo)/2;
+                    for j in lo..mid { row[j] = rows[start+j]; }
+                    let y = ask(&mut t, &mut info, &mut tape, &m, &row)?;
+                    if y == left { lo = mid; }
+                    else {
+                        for j in lo..mid { if active[j] == 0 { row[j] = 0; } }
+                        hi = mid;
+                    }
+                }
+                if active[lo] != 0 || rows[start+lo] == 0 {
+                    info.status = INCONSISTENT;
+                    return None;
+                }
+                active[lo] = 1;
+                count += 1;
+            }
+        }
+        if count == before || count == n { break; }
+    }
+    Some(active)
+}
+
+pub fn learn(rows: &[u64], widths: &[usize], labels: &[u64], output: usize,
+             t: &mut Teacher, info: &mut Report) -> Option<Model> uses alloc {
+    info.calls = 0;
+    info.status = INVALID;
+    if !valid(&rows, &widths, &labels, output) { return None; }
+    info.status = cache::OK;
+    let n = widths.len();
+    let mut tape = Tape { answers: vec_new(), replay: false, index: 0, work: vec_new() };
+    let empty = model::empty(output);
+    let selected = support(&rows, &labels, n, &mut t, &mut info, &mut tape, &empty)?;
+    let mut axes: Vec<Axis> = vec_new();
+    for j in 0usize..n {
+        if selected[j] != 0 {
+            assert vec_try_reserve(&mut axes, 1);
+            vec_push(&mut axes, Axis { column: j, width: widths[j] });
+        }
+    }
+    let base = tape.answers[0];
+    let mut c = cache::begin(&axes, n, output, base, info.calls);
+    let mut blocks: Vec<Block> = vec_new();
+    let mut entries: Vec<Offset> = vec_new();
+    let mut ids = [0usize; 2];
+    let built = regions::build(&axes, &mut blocks, &mut entries, &mut ids, &mut c, &mut t);
+    info.calls = c.calls;
+    if !built || c.status != cache::OK {
+        info.status = if c.status == cache::OK { BUILD } else { c.status };
+        return None;
+    }
+    let m = Model { axes: axes, output: output, blocks: blocks, entries: entries,
+        root: ids[0], base: base as i128, queries: c.calls, reused: ids[1] };
+    let work = model::workspace(&m);
+    tape.work = work;
+    info.status = TRAINING;
+    for i in 0usize..labels.len() {
+        let y = model::evaluate(&m, &rows[i*n..(i+1)*n], false, &mut tape.work)?;
+        if y != labels[i] { return None; }
+    }
+    info.status = REGION;
+    if !cache::agrees(&c, &m, &mut tape.work) { return None; }
+    info.status = REPLAY;
+    tape.replay = true;
+    let replayed = support(&rows, &labels, n, &mut t, &mut info, &mut tape, &m)?;
+    if tape.index != tape.answers.len() { return None; }
+    for j in 0usize..n { if selected[j] != replayed[j] { return None; } }
+    info.status = cache::OK;
+    Some(m)
+}

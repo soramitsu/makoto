@@ -1,0 +1,3799 @@
+(def CbR (Pi x Nat (CbEq x x)) (refl Nat))
+(def CbS (Pi x Nat y Nat (-> (CbEq x y) (CbEq y x))) (symm Nat))
+(def CbT (Pi x Nat y Nat z Nat (-> (CbEq x y) (CbEq y z) (CbEq x z))) (trans Nat))
+(def CbC (Pi f (-> Nat Nat) x Nat y Nat (-> (CbEq x y) (CbEq (f x) (f y))))
+  (cong Nat Nat))
+
+; Cancel the multiplicity four by induction on both sides. The predecessor
+; and the discriminator are primitive recursions with different result types.
+(def CbDrop (-> Nat Nat)
+  (fn n Nat (CbPred (CbPred (CbPred (CbPred n))))))
+(def CbPositive (-> Nat Prop)
+  (fn n Nat (rec (fn k Nat Prop) False (fn k Nat ih Prop (CbEq 0 0)) n)))
+(thm CbNoZero (Pi n Nat (-> (CbEq (succ n) 0) False))
+  (fn n Nat h (CbEq (succ n) 0)
+    (subst Nat (succ n) 0 CbPositive h (CbR 0))))
+(def CbFour (-> Nat Nat) (mul 4))
+(def CbCancelAt (-> Nat Nat Prop)
+  (fn m Nat n Nat (-> (CbEq (CbFour m) (CbFour n)) (CbEq m n))))
+(thm CbCancel (Pi m Nat n Nat (CbCancelAt m n))
+  (fn m Nat
+    (ind (fn x Nat (Pi y Nat (CbCancelAt x y)))
+      (fn y Nat
+        (ind (CbCancelAt 0)
+          (fn h (CbEq 0 0) h)
+          (fn k Nat ih (CbCancelAt 0 k) h (CbEq 0 (CbFour (succ k)))
+            (absurd (CbEq 0 (succ k))
+              (CbNoZero (succ (succ (succ (CbFour k)))) (CbS 0 (CbFour (succ k)) h))))
+          y))
+      (fn x Nat step (Pi y Nat (CbCancelAt x y)) y Nat
+        (ind (CbCancelAt (succ x))
+          (fn h (CbEq (CbFour (succ x)) 0)
+            (absurd (CbEq (succ x) 0) (CbNoZero (succ (succ (succ (CbFour x)))) h)))
+          (fn k Nat ih (CbCancelAt (succ x) k)
+              h (CbEq (CbFour (succ x)) (CbFour (succ k)))
+            (CbC succ x k
+              (step k (CbC CbDrop (CbFour (succ x)) (CbFour (succ k)) h))))
+          y))
+      m)))
+
+; Three labels. Membership supplies case elimination for any predicate.
+(def CbTri (-> Nat Prop)
+  (fn t Nat (Pi P (-> Nat Prop) (-> (P 0) (P 1) (P 2) (P t)))))
+(thm CbTri0 (CbTri 0) (fn P (-> Nat Prop) a (P 0) b (P 1) c (P 2) a))
+(thm CbTri1 (CbTri 1) (fn P (-> Nat Prop) a (P 0) b (P 1) c (P 2) b))
+(thm CbTri2 (CbTri 2) (fn P (-> Nat Prop) a (P 0) b (P 1) c (P 2) c))
+(def CbInv (-> Nat Nat) (CbSelect 0 2 1))
+(def CbPlus (-> Nat Nat Nat)
+  (fn x Nat y Nat (CbSelect x (CbSelect 1 2 0 x) (CbSelect 2 0 1 x) y)))
+(def CbZero (-> Nat Nat) (CbSelect 1 0 0))
+(def CbEqual (-> Nat Nat Nat)
+  (fn x Nat y Nat (CbZero (CbPlus x (CbInv y)))))
+(def CbFixed (-> (-> Nat Nat) Nat)
+  (fn f (-> Nat Nat)
+    (add (add (CbEqual (f 0) 0) (CbEqual (f 1) 1)) (CbEqual (f 2) 2))))
+(def CbRot (-> Nat Nat) (fn t Nat (CbFixed (CbPlus t))))
+(def CbRef (-> Nat Nat)
+  (fn t Nat (CbFixed (fn i Nat (CbPlus t (CbInv i))))))
+
+; Cancellation in the rotation group and uniqueness of inverse.
+(def CbUndo (-> Nat Nat Prop)
+  (fn a Nat b Nat (CbEq (CbPlus (CbInv a) (CbPlus a b)) b)))
+(thm CbUndoAdd (Pi a Nat b Nat (-> (CbTri a) (CbTri b) (CbUndo a b)))
+  (fn a Nat b Nat ha (CbTri a) hb (CbTri b)
+    (ha (fn x Nat (CbUndo x b))
+      (hb (CbUndo 0) (CbR 0) (CbR 1) (CbR 2))
+      (hb (CbUndo 1) (CbR 0) (CbR 1) (CbR 2))
+      (hb (CbUndo 2) (CbR 0) (CbR 1) (CbR 2)))))
+(thm CbInverse (Pi a Nat b Nat
+    (-> (CbTri a) (CbTri b) (CbEq (CbPlus a b) 0) (CbEq b (CbInv a))))
+  (fn a Nat b Nat ha (CbTri a) hb (CbTri b) h (CbEq (CbPlus a b) 0)
+    (CbT b (CbPlus (CbInv a) (CbPlus a b)) (CbInv a)
+      (CbS (CbPlus (CbInv a) (CbPlus a b)) b (CbUndoAdd a b ha hb))
+      (CbC (CbPlus (CbInv a)) (CbPlus a b) 0 h))))
+(def CbNontrivial (-> Nat Prop)
+  (fn a Nat (Pi P (-> Nat Prop) (-> (P 1) (P 2) (P a)))))
+(thm CbGenerator (Pi a Nat (-> (CbTri a) (CbEq (CbRot a) 0) (CbNontrivial a)))
+  (fn a Nat ha (CbTri a)
+    (ha (fn x Nat (-> (CbEq (CbRot x) 0) (CbNontrivial x)))
+      (fn h (CbEq 3 0) (absurd (CbNontrivial 0) (CbNoZero 2 h)))
+      (fn h (CbEq 0 0) P (-> Nat Prop) u (P 1) v (P 2) u)
+      (fn h (CbEq 0 0) P (-> Nat Prop) u (P 1) v (P 2) v))))
+
+; Count ideals before canceling their two generators. The four terms
+; with equal choices over 2 and 3 contribute positively, the four mixed
+; choices negatively. Even a zero symbol above p occurs twice.
+(def CbTriple (-> Nat Nat Nat Nat)
+  (fn a Nat b Nat t Nat (CbZero (CbPlus (CbPlus a b) t))))
+(def CbSum (-> Nat Nat Nat Nat Nat)
+  (fn a Nat b Nat c Nat d Nat (add (add a b) (add c d))))
+(def CbFourIdeals (-> Nat Nat Nat Nat Nat Nat Nat)
+  (fn a Nat i Nat b Nat j Nat t Nat k Nat
+    (CbSum (CbTriple a b t) (CbTriple a b k) (CbTriple i j t) (CbTriple i j k))))
+(def CbPlusIdeals (-> Nat Nat Nat Nat)
+  (fn a Nat b Nat t Nat (CbFourIdeals a (CbInv a) b (CbInv b) t (CbInv t))))
+(def CbMinusIdeals (-> Nat Nat Nat Nat)
+  (fn a Nat b Nat t Nat (CbFourIdeals a (CbInv a) (CbInv b) b t (CbInv t))))
+(def CbBalance (-> Nat Nat Nat Nat Prop)
+  (fn positive Nat negative Nat ip Nat im Nat
+    (CbEq (add (CbFour positive) (mul 2 im)) (add (CbFour negative) (mul 2 ip)))))
+(def CbResult (-> Nat Nat Nat Prop)
+  (fn r Nat ip Nat im Nat
+    (Pi p Nat m Nat (-> (CbBalance p m ip im) (CbLaw r p m)))))
+(thm CbIdentity (CbResult 3 4 0)
+  (fn p Nat m Nat h (CbBalance p m 4 0)
+    (CbC succ p (succ (succ m)) (CbCancel p (succ (succ m)) h))))
+(thm CbCycle (CbResult 0 0 2)
+  (fn p Nat m Nat h (CbBalance p m 0 2) (CbCancel (succ p) m h)))
+(thm CbFlip (CbResult 1 0 0)
+  (fn p Nat m Nat h (CbBalance p m 0 0)
+    (CbC succ p m (CbCancel p m h))))
+(def CbRotationCase (-> Nat Nat Nat Prop)
+  (fn a Nat b Nat t Nat
+    (CbResult (CbRot t) (CbPlusIdeals a b t) (CbMinusIdeals a b t))))
+(thm CbRotations (Pi a Nat b Nat t Nat
+    (-> (CbNontrivial a) (CbEq b (CbInv a)) (CbTri t) (CbRotationCase a b t)))
+  (fn a Nat b Nat t Nat gen (CbNontrivial a) rev (CbEq b (CbInv a)) ht (CbTri t)
+    (subst Nat (CbInv a) b (fn y Nat (CbRotationCase a y t))
+      (CbS b (CbInv a) rev)
+      (gen (fn x Nat (CbRotationCase x (CbInv x) t))
+        (ht (CbRotationCase 1 2) CbIdentity CbCycle CbCycle)
+        (ht (CbRotationCase 2 1) CbIdentity CbCycle CbCycle)))))
+(thm CbReflections (Pi t Nat (-> (CbTri t) (CbResult (CbRef t) 0 0)))
+  (fn t Nat ht (CbTri t) (ht (fn k Nat (CbResult (CbRef k) 0 0)) CbFlip CbFlip CbFlip)))
+
+; T is an arbitrary carrier of classes. Nothing here postulates that
+; Q(sqrt(-23)) has three classes or that its Artin map is injective.
+; Identity, a prime over 2 and its conjugate cover the carrier.
+(def CbCover (Pi T Type (-> T T T Prop))
+  (fn T Type e T x T y T
+    (Pi P (-> T Prop) z T (-> (P e) (P x) (P y) (P z)))))
+(def CbHom (Pi T Type (-> (-> T T T) (-> T Nat) Prop))
+  (fn T Type op (-> T T T) sigma (-> T Nat)
+    (Pi x T y T (CbEq (sigma (op x y)) (CbPlus (sigma x) (sigma y))))))
+(def CbIndicator (Pi T Type (-> T (-> T Nat) Prop))
+  (fn T Type e T test (-> T Nat)
+    (And (CbEq (test e) 1)
+         (Pi x T (-> (Not (Eq T x e)) (CbEq (test x) 0))))))
+(def CbCompatible (Pi T Type (-> (-> T Nat) (-> T Nat) T Prop))
+  (fn T Type sigma (-> T Nat) test (-> T Nat) x T
+    (CbEq (test x) (CbZero (sigma x)))))
+(thm CbNonprincipal
+  (Pi T Type e T sigma (-> T Nat) test (-> T Nat) x T
+    (-> (CbEq (sigma e) 0) (CbIndicator T e test) (CbNontrivial (sigma x))
+        (CbCompatible T sigma test x)))
+  (fn T Type e T sigma (-> T Nat) test (-> T Nat) x T
+      he (CbEq (sigma e) 0) hi (CbIndicator T e test) hx (CbNontrivial (sigma x))
+    (let nz (hx (fn a Nat (Not (CbEq a 0))) (CbNoZero 0) (CbNoZero 1))
+      (let ne (fn h (Eq T x e)
+                (nz (CbT (sigma x) (sigma e) 0 (cong T Nat sigma x e h) he)))
+        (CbT (test x) 0 (CbZero (sigma x))
+          (right (CbEq (test e) 1) (Pi u T (-> (Not (Eq T u e)) (CbEq (test u) 0)))
+            hi x ne)
+          (hx (fn i Nat (CbEq 0 (CbZero i))) (CbR 0) (CbR 0)))))))
+(thm CbKernel
+  (Pi T Type e T sigma (-> T Nat) test (-> T Nat) x T y T
+      cover (CbCover T e x y) he (CbEq (sigma e) 0) hi (CbIndicator T e test)
+      gen (CbNontrivial (sigma x)) reverse (CbEq (sigma y) (CbInv (sigma x)))
+      z T (CbCompatible T sigma test z))
+  (fn T Type e T sigma (-> T Nat) test (-> T Nat) x T y T
+      cover (CbCover T e x y) he (CbEq (sigma e) 0) hi (CbIndicator T e test)
+      gen (CbNontrivial (sigma x)) reverse (CbEq (sigma y) (CbInv (sigma x)))
+      z T
+    (cover (CbCompatible T sigma test) z
+      (CbT (test e) 1 (CbZero (sigma e))
+        (left (CbEq (test e) 1) (Pi u T (-> (Not (Eq T u e)) (CbEq (test u) 0))) hi)
+        (CbC CbZero 0 (sigma e) (CbS (sigma e) 0 he)))
+      (CbNonprincipal T e sigma test x he hi gen)
+      (CbNonprincipal T e sigma test y he hi
+        (subst Nat (CbInv (sigma x)) (sigma y) CbNontrivial
+          (CbS (sigma y) (CbInv (sigma x)) reverse)
+          (gen (fn v Nat (CbNontrivial (CbInv v)))
+            (fn P (-> Nat Prop) a (P 1) b (P 2) b)
+            (fn P (-> Nat Prop) a (P 1) b (P 2) a)))))))
+
+; A principal product gives inverse symbols by multiplicativity.
+(thm CbPrincipalPair
+  (Pi T Type op (-> T T T) e T sigma (-> T Nat)
+      hom (CbHom T op sigma) he (CbEq (sigma e) 0) tri (Pi u T (CbTri (sigma u)))
+      x T y T
+    (-> (Eq T (op x y) e) (CbEq (sigma y) (CbInv (sigma x)))))
+  (fn T Type op (-> T T T) e T sigma (-> T Nat)
+      hom (CbHom T op sigma) he (CbEq (sigma e) 0) tri (Pi u T (CbTri (sigma u)))
+      x T y T h (Eq T (op x y) e)
+    (CbInverse (sigma x) (sigma y) (tri x) (tri y)
+      (CbT (CbPlus (sigma x) (sigma y)) (sigma (op x y)) 0
+        (CbS (sigma (op x y)) (CbPlus (sigma x) (sigma y)) (hom x y))
+        (CbT (sigma (op x y)) (sigma e) 0 (cong T Nat sigma (op x y) e h) he)))))
+
+; Transfer the sum over actual products to the rotation group.
+(def CbIdeals (Pi T Type (-> (-> T T T) (-> T Nat) T T T T T T Nat))
+  (fn T Type op (-> T T T) test (-> T Nat) a T i T b T j T t T k T
+    (CbSum (test (op (op a b) t)) (test (op (op a b) k))
+           (test (op (op i j) t)) (test (op (op i j) k)))))
+(thm CbSumPair
+  (Pi a Nat b Nat c Nat d Nat
+    (-> (CbEq a c) (CbEq b d) (CbEq (add a b) (add c d))))
+  (fn a Nat b Nat c Nat d Nat h (CbEq a c) k (CbEq b d)
+    (CbT (add a b) (add c b) (add c d)
+      (CbC (fn x Nat (add x b)) a c h) (CbC (add c) b d k))))
+(thm CbSumFour
+  (Pi a Nat b Nat c Nat d Nat w Nat x Nat y Nat z Nat
+    (-> (CbEq a w) (CbEq b x) (CbEq c y) (CbEq d z)
+        (CbEq (CbSum a b c d) (CbSum w x y z))))
+  (fn a Nat b Nat c Nat d Nat w Nat x Nat y Nat z Nat
+      e (CbEq a w) f (CbEq b x) g (CbEq c y) h (CbEq d z)
+    (CbSumPair (add a b) (add c d) (add w x) (add y z)
+      (CbSumPair a b w x e f) (CbSumPair c d y z g h))))
+(thm CbProduct
+  (Pi T Type op (-> T T T) sigma (-> T Nat) test (-> T Nat)
+      hom (CbHom T op sigma) agree (Pi u T (CbCompatible T sigma test u))
+      a T b T t T
+    (CbEq (test (op (op a b) t)) (CbTriple (sigma a) (sigma b) (sigma t))))
+  (fn T Type op (-> T T T) sigma (-> T Nat) test (-> T Nat)
+      hom (CbHom T op sigma) agree (Pi u T (CbCompatible T sigma test u))
+      a T b T t T
+    (let ab (op a b)
+      (CbT (test (op ab t)) (CbZero (sigma (op ab t)))
+        (CbTriple (sigma a) (sigma b) (sigma t))
+        (agree (op ab t))
+        (CbC CbZero (sigma (op ab t)) (CbPlus (CbPlus (sigma a) (sigma b)) (sigma t))
+          (CbT (sigma (op ab t)) (CbPlus (sigma ab) (sigma t))
+            (CbPlus (CbPlus (sigma a) (sigma b)) (sigma t))
+            (hom ab t)
+            (CbC (fn v Nat (CbPlus v (sigma t))) (sigma ab)
+              (CbPlus (sigma a) (sigma b)) (hom a b))))))))
+(thm CbCountProducts
+  (Pi T Type op (-> T T T) sigma (-> T Nat) test (-> T Nat)
+      hom (CbHom T op sigma) agree (Pi u T (CbCompatible T sigma test u))
+      a T i T b T j T t T k T
+    (CbEq (CbIdeals T op test a i b j t k)
+      (CbFourIdeals (sigma a) (sigma i) (sigma b) (sigma j) (sigma t) (sigma k))))
+  (fn T Type op (-> T T T) sigma (-> T Nat) test (-> T Nat)
+      hom (CbHom T op sigma) agree (Pi u T (CbCompatible T sigma test u))
+      a T i T b T j T t T k T
+    (let step (CbProduct T op sigma test hom agree)
+      (CbSumFour
+        (test (op (op a b) t)) (test (op (op a b) k))
+        (test (op (op i j) t)) (test (op (op i j) k))
+        (CbTriple (sigma a) (sigma b) (sigma t)) (CbTriple (sigma a) (sigma b) (sigma k))
+        (CbTriple (sigma i) (sigma j) (sigma t)) (CbTriple (sigma i) (sigma j) (sigma k))
+        (step a b t) (step a b k) (step i j t) (step i j k)))))
+
+; Replace all three conjugate labels by their inverses.
+(def CbLabelResult (-> Nat Nat Nat Nat Nat Nat Prop)
+  (fn a Nat b Nat t Nat i Nat j Nat k Nat
+    (CbResult (CbRot t) (CbFourIdeals a i b j t k) (CbFourIdeals a i j b t k))))
+(thm CbLabelTransfer
+  (Pi a Nat b Nat t Nat i Nat j Nat k Nat
+    (-> (CbEq i (CbInv a)) (CbEq j (CbInv b)) (CbEq k (CbInv t))
+        (CbRotationCase a b t) (CbLabelResult a b t i j k)))
+  (fn a Nat b Nat t Nat i Nat j Nat k Nat
+      hi (CbEq i (CbInv a)) hj (CbEq j (CbInv b)) hk (CbEq k (CbInv t))
+      h (CbRotationCase a b t)
+    (subst Nat (CbInv t) k (CbLabelResult a b t i j) (CbS k (CbInv t) hk)
+      (subst Nat (CbInv b) j (fn v Nat (CbLabelResult a b t i v (CbInv t)))
+        (CbS j (CbInv b) hj)
+        (subst Nat (CbInv a) i (fn u Nat (CbLabelResult a b t u (CbInv b) (CbInv t)))
+          (CbS i (CbInv a) hi) h)))))
+(thm CbCountTransfer
+  (Pi r Nat x Nat y Nat s Nat a Nat b Nat
+    (-> (CbEq r s) (CbEq x a) (CbEq y b) (CbResult s a b) (CbResult r x y)))
+  (fn r Nat x Nat y Nat s Nat a Nat b Nat
+      hr (CbEq r s) hx (CbEq x a) hy (CbEq y b) h (CbResult s a b)
+    (subst Nat b y (CbResult r x) (CbS y b hy)
+      (subst Nat a x (fn z Nat (CbResult r z b)) (CbS x a hx)
+        (subst Nat s r (fn z Nat (CbResult z a b)) (CbS r s hr) h)))))
+
+; a,i lie above 2, b,j above 3 and t,k above the variable prime.
+; ai, bj, tk are rational principal products. ab is generated by w.
+; The only local root count used at 2 is zero. There is no assumption
+; about the assignment of the two nonidentity labels to a and b.
+(thm CbSplit
+  (Pi T Type op (-> T T T) e T sigma (-> T Nat) test (-> T Nat)
+      a T i T b T j T t T k T roots Nat
+    (-> (CbHom T op sigma) (CbEq (sigma e) 0) (Pi u T (CbTri (sigma u)))
+        (CbCover T e a i) (CbIndicator T e test)
+        (Eq T (op a i) e) (Eq T (op b j) e) (Eq T (op t k) e) (Eq T (op a b) e)
+        (CbEq (CbRot (sigma a)) 0) (CbEq roots (CbRot (sigma t)))
+        (CbResult roots (CbIdeals T op test a i b j t k) (CbIdeals T op test a i j b t k))))
+  (fn T Type op (-> T T T) e T sigma (-> T Nat) test (-> T Nat)
+      a T i T b T j T t T k T roots Nat
+      hom (CbHom T op sigma) he (CbEq (sigma e) 0) tri (Pi u T (CbTri (sigma u)))
+      cover (CbCover T e a i) indicator (CbIndicator T e test)
+      ai (Eq T (op a i) e) bj (Eq T (op b j) e) tk (Eq T (op t k) e) ab (Eq T (op a b) e)
+      local (CbEq (CbRot (sigma a)) 0) frob (CbEq roots (CbRot (sigma t)))
+    (let inverse (CbPrincipalPair T op e sigma hom he tri)
+      (let gen (CbGenerator (sigma a) (tri a) local)
+        (let agree (CbKernel T e sigma test a i cover he indicator gen (inverse a i ai))
+          (let counts (CbCountProducts T op sigma test hom agree)
+            (CbCountTransfer roots (CbIdeals T op test a i b j t k) (CbIdeals T op test a i j b t k)
+              (CbRot (sigma t))
+              (CbFourIdeals (sigma a) (sigma i) (sigma b) (sigma j) (sigma t) (sigma k))
+              (CbFourIdeals (sigma a) (sigma i) (sigma j) (sigma b) (sigma t) (sigma k))
+              frob (counts a i b j t k) (counts a i j b t k)
+              (CbLabelTransfer (sigma a) (sigma b) (sigma t) (sigma i) (sigma j) (sigma k)
+                (inverse a i ai) (inverse b j bj) (inverse t k tk)
+                (CbRotations (sigma a) (sigma b) (sigma t)
+                  gen (inverse a b ab) (tri t))))))))))
+(thm CbInert
+  (Pi t Nat roots Nat
+    (-> (CbTri t) (CbEq roots (CbRef t)) (CbResult roots 0 0)))
+  (fn t Nat roots Nat tri (CbTri t) frob (CbEq roots (CbRef t))
+    (CbCountTransfer roots 0 0 (CbRef t) 0 0 frob (CbR 0) (CbR 0) (CbReflections t tri))))
+
+(thm CbAtTwo (CbExact 2) (CbR 1))
+(thm CbAtThree (CbExact 3) (CbR 1))
+(thm CbAtTwentyThree (CbExact 23) (CbR 46))
+
+; Constructive equality decision for the three exceptional cases.
+(def CbChoice (-> Nat Nat Prop)
+  (fn x Nat y Nat
+    (Pi P Prop (-> (-> (CbEq x y) P) (-> (Not (CbEq x y)) P) P))))
+(thm CbYes (Pi x Nat (CbChoice x x))
+  (fn x Nat P Prop yes (-> (CbEq x x) P) no (-> (Not (CbEq x x)) P) (yes (CbR x))))
+(thm CbNo (Pi x Nat y Nat (-> (Not (CbEq x y)) (CbChoice x y)))
+  (fn x Nat y Nat h (Not (CbEq x y))
+      P Prop yes (-> (CbEq x y) P) no (-> (Not (CbEq x y)) P) (no h)))
+(thm CbDecide (Pi x Nat y Nat (CbChoice x y))
+  (fn x Nat
+    (ind (fn m Nat (Pi n Nat (CbChoice m n)))
+      (fn n Nat
+        (ind (CbChoice 0)
+          (CbYes 0)
+          (fn k Nat ih (CbChoice 0 k)
+            (CbNo 0 (succ k)
+              (fn h (CbEq 0 (succ k)) (CbNoZero k (CbS 0 (succ k) h)))))
+          n))
+      (fn m Nat step (Pi j Nat (CbChoice m j)) n Nat
+        (ind (CbChoice (succ m))
+          (CbNo (succ m) 0 (CbNoZero m))
+          (fn k Nat ih (CbChoice (succ m) k)
+              P Prop yes (-> (CbEq (succ m) (succ k)) P)
+              no (-> (Not (CbEq (succ m) (succ k))) P)
+            (step k P
+              (fn h (CbEq m k) (yes (CbC succ m k h)))
+              (fn hn (Not (CbEq m k))
+                (no (fn e (CbEq (succ m) (succ k)) (hn (CbC CbPred (succ m) (succ k) e)))))))
+          n))
+      x)))
+
+
+; Finite incidence counting from primitive recursion. These lemmas apply
+; to any rectangular table over the natural numbers.
+(thm CbAddZero (Pi n Nat (CbEq (add 0 n) n))
+  (ind (fn n Nat (CbEq (add 0 n) n)) (CbR 0)
+    (fn k Nat h (CbEq (add 0 k) k) (CbC succ (add 0 k) k h))))
+(thm CbAddSucc (Pi a Nat b Nat (CbEq (add (succ a) b) (succ (add a b))))
+  (fn a Nat (ind (fn b Nat (CbEq (add (succ a) b) (succ (add a b))))
+    (CbR (succ a))
+    (fn k Nat h (CbEq (add (succ a) k) (succ (add a k)))
+      (CbC succ (add (succ a) k) (succ (add a k)) h)))))
+(thm CbComm (Pi a Nat b Nat (CbEq (add a b) (add b a)))
+  (fn a Nat
+    (ind (fn b Nat (CbEq (add a b) (add b a))) (CbS (add 0 a) a (CbAddZero a))
+      (fn k Nat h (CbEq (add a k) (add k a))
+        (CbT (add a (succ k)) (succ (add k a)) (add (succ k) a)
+          (CbC succ (add a k) (add k a) h)
+          (CbS (add (succ k) a) (succ (add k a)) (CbAddSucc k a)))))))
+(thm CbAssoc (Pi a Nat b Nat c Nat (CbEq (add (add a b) c) (add a (add b c))))
+  (fn a Nat b Nat
+    (ind (fn c Nat (CbEq (add (add a b) c) (add a (add b c)))) (CbR (add a b))
+      (fn k Nat h (CbEq (add (add a b) k) (add a (add b k)))
+        (CbC succ (add (add a b) k) (add a (add b k)) h)))))
+(thm CbRotate (Pi a Nat b Nat c Nat (CbEq (add (add a b) c) (add (add a c) b)))
+  (fn a Nat b Nat c Nat
+    (CbT (add (add a b) c) (add a (add b c)) (add (add a c) b)
+      (CbAssoc a b c)
+      (CbT (add a (add b c)) (add a (add c b)) (add (add a c) b)
+        (CbC (add a) (add b c) (add c b) (CbComm b c))
+        (CbS (add (add a c) b) (add a (add c b)) (CbAssoc a c b))))))
+(thm CbInterchange (Pi a Nat b Nat c Nat d Nat
+    (CbEq (CbSum a b c d) (CbSum a c b d)))
+  (fn a Nat b Nat c Nat d Nat
+    (CbT (CbSum a b c d) (add (add (add a b) c) d) (CbSum a c b d)
+      (CbS (add (add (add a b) c) d) (CbSum a b c d) (CbAssoc (add a b) c d))
+      (CbT (add (add (add a b) c) d) (add (add (add a c) b) d) (CbSum a c b d)
+        (CbSumPair (add (add a b) c) d (add (add a c) b) d (CbRotate a b c) (CbR d))
+        (CbAssoc (add a c) b d)))))
+
+(def CbAll (-> Nat (-> Nat Prop) Prop)
+  (fn n Nat P (-> Nat Prop)
+    (rec (fn k Nat Prop) (CbEq 0 0) (fn k Nat h Prop (And h (P k))) n)))
+(def CbSome (-> Nat (-> Nat Prop) Prop)
+  (fn n Nat P (-> Nat Prop)
+    (rec (fn k Nat Prop) False (fn k Nat h Prop (Or h (P k))) n)))
+(thm CbCountAgree (Pi n Nat f (-> Nat Nat) g (-> Nat Nat)
+    (-> (CbAll n (fn i Nat (CbEq (f i) (g i)))) (CbEq (CbCount n f) (CbCount n g))))
+  (fn n Nat f (-> Nat Nat) g (-> Nat Nat)
+    (let P (fn i Nat (CbEq (f i) (g i)))
+    (ind (fn k Nat (-> (CbAll k P) (CbEq (CbCount k f) (CbCount k g))))
+      (fn h (CbAll 0 P) (CbR 0))
+      (fn k Nat ih (-> (CbAll k P) (CbEq (CbCount k f) (CbCount k g)))
+          h (CbAll (succ k) P)
+        (CbSumPair (CbCount k f) (f k) (CbCount k g) (g k)
+          (ih (left (CbAll k P) (P k) h)) (right (CbAll k P) (P k) h)))
+      n))))
+(thm CbAllMap (Pi n Nat P (-> Nat Prop) Q (-> Nat Prop)
+    (-> (Pi i Nat (-> (P i) (Q i))) (CbAll n P) (CbAll n Q)))
+  (fn n Nat P (-> Nat Prop) Q (-> Nat Prop) f (Pi i Nat (-> (P i) (Q i)))
+    (ind (fn k Nat (-> (CbAll k P) (CbAll k Q))) (fn h (CbAll 0 P) (CbR 0))
+      (fn k Nat ih (-> (CbAll k P) (CbAll k Q)) h (CbAll (succ k) P)
+        (pair (CbAll k Q) (Q k)
+          (ih (left (CbAll k P) (P k) h)) (f k (right (CbAll k P) (P k) h))))
+      n)))
+(thm CbTriAll (Pi P (-> Nat Prop) (-> (Pi i Nat (-> (CbTri i) (P i))) (CbAll 3 P)))
+  (fn P (-> Nat Prop) f (Pi i Nat (-> (CbTri i) (P i)))
+    (pair (CbAll 2 P) (P 2) (pair (CbAll 1 P) (P 1)
+      (pair (CbAll 0 P) (P 0) (CbR 0) (f 0 CbTri0)) (f 1 CbTri1)) (f 2 CbTri2))))
+(def CbAddFn (-> (-> Nat Nat) (-> Nat Nat) (-> Nat Nat))
+  (fn f (-> Nat Nat) g (-> Nat Nat) i Nat (add (f i) (g i))))
+(thm CbCountAdd (Pi f (-> Nat Nat) g (-> Nat Nat) n Nat
+    (CbEq (CbCount n (CbAddFn f g)) (add (CbCount n f) (CbCount n g))))
+  (fn f (-> Nat Nat) g (-> Nat Nat)
+    (let F (CbAddFn f g)
+      (ind (fn k Nat (CbEq (CbCount k F) (add (CbCount k f) (CbCount k g)))) (CbR 0)
+        (fn k Nat h (CbEq (CbCount k F) (add (CbCount k f) (CbCount k g)))
+          (CbT (CbCount (succ k) F) (CbSum (CbCount k f) (CbCount k g) (f k) (g k))
+            (add (CbCount (succ k) f) (CbCount (succ k) g))
+            (CbSumPair (CbCount k F) (F k) (add (CbCount k f) (CbCount k g)) (F k)
+              h (CbR (F k)))
+            (CbInterchange (CbCount k f) (CbCount k g) (f k) (g k))))))))
+(def CbRows (-> CbSeries Nat Nat Nat)
+  (fn M CbSeries m Nat i Nat (CbCount m (M i))))
+(def CbColumn (-> CbSeries Nat Nat Nat)
+  (fn M CbSeries j Nat i Nat (M i j)))
+(def CbCols (-> CbSeries Nat Nat Nat)
+  (fn M CbSeries n Nat j Nat (CbCount n (CbColumn M j))))
+(thm CbCountZero (Pi n Nat (CbEq (CbCount n (fn i Nat 0)) 0))
+  (ind (fn n Nat (CbEq (CbCount n (fn i Nat 0)) 0))
+    (CbR 0) (fn k Nat h (CbEq (CbCount k (fn i Nat 0)) 0) h)))
+(thm CbTranspose (Pi M CbSeries n Nat m Nat
+    (CbEq (CbCount n (CbRows M m)) (CbCount m (CbCols M n))))
+  (fn M CbSeries n Nat
+    (let C (CbCols M n)
+    (ind (fn j Nat (CbEq (CbCount n (CbRows M j)) (CbCount j C))) (CbCountZero n)
+      (fn j Nat h (CbEq (CbCount n (CbRows M j)) (CbCount j C))
+        (CbT (CbCount n (CbRows M (succ j))) (add (CbCount n (CbRows M j)) (C j))
+          (CbCount (succ j) C) (CbCountAdd (CbRows M j) (CbColumn M j) n)
+          (CbSumPair (CbCount n (CbRows M j)) (C j) (CbCount j C) (C j) h (CbR (C j)))))))))
+
+
+; A bit describes a proposition if either the bit is zero and we have a
+; refutation, or it is one and we have a proof. This is a disjunction,
+; not a decidability axiom.
+(def CbShows (-> Nat Prop Prop)
+  (fn b Nat P Prop
+    (Pi R Prop (-> (-> (CbEq b 0) (Not P) R) (-> (CbEq b 1) P R) R))))
+(thm CbOff (Pi b Nat P Prop (-> (CbEq b 0) (Not P) (CbShows b P)))
+  (fn b Nat P Prop h (CbEq b 0) np (Not P) R Prop
+      no (-> (CbEq b 0) (Not P) R) yes (-> (CbEq b 1) P R)
+    (no h np)))
+(thm CbOn (Pi b Nat P Prop (-> (CbEq b 1) P (CbShows b P)))
+  (fn b Nat P Prop h (CbEq b 1) p P R Prop
+      no (-> (CbEq b 0) (Not P) R) yes (-> (CbEq b 1) P R)
+    (yes h p)))
+(thm CbChange (Pi b Nat P Prop Q Prop
+    (-> (CbShows b P) (-> P Q) (-> Q P) (CbShows b Q)))
+  (fn b Nat P Prop Q Prop hp (CbShows b P) f (-> P Q) g (-> Q P)
+    (hp (CbShows b Q)
+      (fn e (CbEq b 0) n (Not P) (CbOff b Q e (fn q Q (n (g q)))))
+      (fn e (CbEq b 1) y P (CbOn b Q e (f y))))))
+(thm CbSameBit (Pi P Prop x Nat y Nat (-> (CbShows x P) (CbShows y P) (CbEq x y)))
+  (fn P Prop x Nat y Nat hx (CbShows x P) hy (CbShows y P)
+    (hx (CbEq x y)
+      (fn ex (CbEq x 0) n (Not P)
+        (hy (CbEq x y)
+          (fn ey (CbEq y 0) k (Not P) (CbT x 0 y ex (CbS y 0 ey)))
+          (fn ey (CbEq y 1) p P (absurd (CbEq x y) (n p)))))
+      (fn ex (CbEq x 1) p P
+        (hy (CbEq x y)
+          (fn ey (CbEq y 0) n (Not P) (absurd (CbEq x y) (n p)))
+          (fn ey (CbEq y 1) q P (CbT x 1 y ex (CbS y 1 ey))))))))
+(thm CbDisjoint (Pi a Nat b Nat P Prop Q Prop
+    (-> (CbShows a P) (CbShows b Q) (-> P Q False) (CbShows (add a b) (Or P Q))))
+  (fn a Nat b Nat P Prop Q Prop hp (CbShows a P) hq (CbShows b Q) bad (-> P Q False)
+    (let R (CbShows (add a b) (Or P Q))
+      (hp R
+        (fn ea (CbEq a 0) np (Not P)
+          (hq R
+            (fn eb (CbEq b 0) nq (Not Q)
+              (CbOff (add a b) (Or P Q) (CbSumPair a b 0 0 ea eb)
+                (fn h (Or P Q) (h False np nq))))
+            (fn eb (CbEq b 1) q Q
+              (CbOn (add a b) (Or P Q) (CbSumPair a b 0 1 ea eb) (inr P Q q)))))
+        (fn ea (CbEq a 1) p P
+          (hq R
+            (fn eb (CbEq b 0) nq (Not Q)
+              (CbOn (add a b) (Or P Q) (CbSumPair a b 1 0 ea eb) (inl P Q p)))
+            (fn eb (CbEq b 1) q Q (absurd R (bad p q)))))))))
+
+; A list f(0)..f(n-1) with distinct entries contains each y at most
+; once. With decidable equality the sum of its match bits is exactly
+; the indicator for membership.
+(def CbIn (Pi T Type (-> (-> Nat T) Nat T Prop))
+  (fn T Type f (-> Nat T) n Nat y T (CbSome n (fn i Nat (Eq T (f i) y)))))
+(def CbFresh (Pi T Type (-> (-> Nat T) Nat Prop))
+  (fn T Type f (-> Nat T) n Nat (CbAll n (fn i Nat (Not (CbIn T f i (f i)))))))
+(def CbCompare (Pi T Type (-> (-> T T Nat) Prop))
+  (fn T Type cmp (-> T T Nat) (Pi x T y T (CbShows (cmp x y) (Eq T x y)))))
+(def CbHit (Pi T Type (-> (-> T T Nat) (-> Nat T) T Nat Nat))
+  (fn T Type cmp (-> T T Nat) f (-> Nat T) y T i Nat (cmp (f i) y)))
+(thm CbCountBit
+  (Pi T Type cmp (-> T T Nat) dec (CbCompare T cmp) f (-> Nat T) y T n Nat
+    (-> (CbFresh T f n) (CbShows (CbCount n (CbHit T cmp f y)) (CbIn T f n y))))
+  (fn T Type cmp (-> T T Nat) dec (CbCompare T cmp) f (-> Nat T) y T
+    (let hit (CbHit T cmp f y)
+    (let P (CbIn T f)
+    (let fresh (CbFresh T f)
+    (ind (fn n Nat (-> (fresh n) (CbShows (CbCount n hit) (P n y))))
+      (fn h (fresh 0) (CbOff 0 False (CbR 0) (fn z False z)))
+      (fn k Nat ih (-> (fresh k) (CbShows (CbCount k hit) (P k y))) h (fresh (succ k))
+        (let unique (Not (P k (f k)))
+          (CbDisjoint (CbCount k hit) (hit k) (P k y) (Eq T (f k) y)
+            (ih (left (fresh k) unique h))
+            (dec (f k) y)
+            (fn member (P k y) eq (Eq T (f k) y)
+              (right (fresh k) unique h
+                (subst T y (f k) (P k) (symm T (f k) y eq) member))))))))))))
+(thm CbReverseCompare
+  (Pi T Type cmp (-> T T Nat) (-> (CbCompare T cmp) (CbCompare T (fn x T y T (cmp y x)))))
+  (fn T Type cmp (-> T T Nat) dec (CbCompare T cmp) x T y T
+    (CbChange (cmp y x) (Eq T y x) (Eq T x y) (dec y x) (symm T y x) (symm T x y))))
+
+
+; Natural equality tests on residues and on the three labels.
+(thm CbCutSucc (Pi x Nat y Nat (CbEq (CbSub (succ x) (succ y)) (CbSub x y)))
+  (fn x Nat
+    (ind (fn y Nat (CbEq (CbSub (succ x) (succ y)) (CbSub x y))) (CbR x)
+      (fn k Nat h (CbEq (CbSub (succ x) (succ k)) (CbSub x k))
+        (CbC CbPred (CbSub (succ x) (succ k)) (CbSub x k) h)))))
+(def CbTestPair (-> Nat Nat Nat)
+  (fn x Nat y Nat (CbIfZero x (CbIfZero y 1 0) 0)))
+(thm CbTestSucc (Pi x Nat y Nat (CbEq (CbMatches (succ x) (succ y)) (CbMatches x y)))
+  (fn x Nat y Nat
+    (let u (CbSub (succ x) (succ y))
+    (let v (CbSub (succ y) (succ x))
+    (CbT (CbTestPair u v) (CbTestPair (CbSub x y) v) (CbMatches x y)
+      (CbC (fn k Nat (CbTestPair k v)) u (CbSub x y) (CbCutSucc x y))
+      (CbC (CbTestPair (CbSub x y)) v (CbSub y x) (CbCutSucc y x)))))))
+(thm CbCutZero (Pi y Nat (CbEq (CbSub 0 y) 0))
+  (ind (fn y Nat (CbEq (CbSub 0 y) 0)) (CbR 0)
+    (fn k Nat h (CbEq (CbSub 0 k) 0) (CbC CbPred (CbSub 0 k) 0 h))))
+(thm CbNatCompare (CbCompare Nat CbMatches)
+  (ind (fn x Nat (Pi y Nat (CbShows (CbMatches x y) (CbEq x y))))
+    (ind (fn y Nat (CbShows (CbMatches 0 y) (CbEq 0 y)))
+      (CbOn 1 (CbEq 0 0) (CbR 1) (CbR 0))
+      (fn y Nat h (CbShows (CbMatches 0 y) (CbEq 0 y))
+        (CbOff (CbMatches 0 (succ y)) (CbEq 0 (succ y))
+          (CbC (fn z Nat (CbIfZero z 0 0)) (CbSub 0 (succ y)) 0 (CbCutZero (succ y)))
+          (fn eq (CbEq 0 (succ y)) (CbNoZero y (CbS 0 (succ y) eq))))))
+    (fn x Nat step (Pi y Nat (CbShows (CbMatches x y) (CbEq x y)))
+      (ind (fn k Nat (CbShows (CbMatches (succ x) k) (CbEq (succ x) k)))
+        (CbOff 0 (CbEq (succ x) 0) (CbR 0) (CbNoZero x))
+        (fn y Nat h (CbShows (CbMatches (succ x) y) (CbEq (succ x) y))
+          (subst Nat (CbMatches x y) (CbMatches (succ x) (succ y))
+            (fn j Nat (CbShows j (CbEq (succ x) (succ y))))
+            (CbS (CbMatches (succ x) (succ y)) (CbMatches x y) (CbTestSucc x y))
+            (CbChange (CbMatches x y) (CbEq x y) (CbEq (succ x) (succ y))
+              (step y) (CbC succ x y) (CbC CbPred (succ x) (succ y)))))))))
+(def CbSameTest (-> Nat Nat Prop)
+  (fn x Nat y Nat (CbEq (CbMatches x y) (CbEqual x y))))
+(thm CbTriTest (Pi x Nat y Nat
+    (-> (CbTri x) (CbTri y) (CbShows (CbEqual x y) (CbEq x y))))
+  (fn x Nat y Nat hx (CbTri x) hy (CbTri y)
+    (subst Nat (CbMatches x y) (CbEqual x y) (fn k Nat (CbShows k (CbEq x y)))
+      (hx (fn u Nat (CbSameTest u y))
+        (hy (CbSameTest 0) (CbR 1) (CbR 0) (CbR 0))
+        (hy (CbSameTest 1) (CbR 0) (CbR 1) (CbR 0))
+        (hy (CbSameTest 2) (CbR 0) (CbR 0) (CbR 1)))
+      (CbNatCompare x y))))
+
+(def CbIff (-> Prop Prop Prop)
+  (fn P Prop Q Prop (And (-> P Q) (-> Q P))))
+(def CbFwd (Pi P Prop Q Prop (-> (CbIff P Q) P Q))
+  (fn P Prop Q Prop (left (-> P Q) (-> Q P))))
+(def CbBack (Pi P Prop Q Prop (-> (CbIff P Q) Q P))
+  (fn P Prop Q Prop (right (-> P Q) (-> Q P))))
+(def CbBoth (Pi P Prop Q Prop (-> (-> P Q) (-> Q P) (CbIff P Q)))
+  (fn P Prop Q Prop (pair (-> P Q) (-> Q P))))
+(thm CbIffOr (Pi P Prop Q Prop R Prop (-> (CbIff P Q) (CbIff (Or P R) (Or Q R))))
+  (fn P Prop Q Prop R Prop h (CbIff P Q)
+    (CbBoth (Or P R) (Or Q R)
+      (fn v (Or P R)
+        (v (Or Q R) (fn p P (inl Q R (CbFwd P Q h p))) (inr Q R)))
+      (fn w (Or Q R)
+        (w (Or P R) (fn q Q (inl P R (CbBack P Q h q))) (inr P R))))))
+(thm CbLink (Pi P Prop Q Prop R Prop (-> (CbIff P Q) (CbIff Q R) (CbIff P R)))
+  (fn P Prop Q Prop R Prop h (CbIff P Q) k (CbIff Q R)
+    (CbBoth P R (fn p P (CbFwd Q R k (CbFwd P Q h p)))
+                (fn r R (CbBack P Q h (CbBack Q R k r))))))
+(thm CbReverse (Pi P Prop Q Prop (-> (CbIff P Q) (CbIff Q P)))
+  (fn P Prop Q Prop h (CbIff P Q) (CbBoth Q P (CbBack P Q h) (CbFwd P Q h))))
+
+; Factoring a polynomial over any extension without zero divisors. We
+; multiply (root-x) for every label, so the cubic gives x+1-x^3.
+(def CbFactors
+  (Pi F Type (-> F (-> F F F) (-> F F F) (-> Nat F) F Nat F))
+  (fn F Type I F M (-> F F F) D (-> F F F) r (-> Nat F) x F
+    (rec (fn k Nat F) I (fn k Nat v F (M v (D (r k) x))))))
+(def CbDomain (Pi F Type (-> F (-> F F F) (-> F F F) Prop))
+  (fn F Type Z F M (-> F F F) D (-> F F F)
+    (Pi x F y F z F
+      (CbIff (Eq F (M z (D x y)) Z) (Or (Eq F z Z) (Eq F x y))))))
+(thm CbVanishing
+  (Pi F Type Z F I F M (-> F F F) D (-> F F F) r (-> Nat F) x F
+      nz (Not (Eq F I Z)) domain (CbDomain F Z M D) n Nat
+    (CbIff (Eq F (CbFactors F I M D r x n) Z) (CbIn F r n x)))
+  (fn F Type Z F I F M (-> F F F) D (-> F F F) r (-> Nat F) x F
+      nz (Not (Eq F I Z)) domain (CbDomain F Z M D)
+    (let prod (CbFactors F I M D r x)
+    (ind (fn k Nat (CbIff (Eq F (prod k) Z) (CbIn F r k x)))
+      (CbBoth (Eq F I Z) False nz (absurd (Eq F I Z)))
+      (fn k Nat ih (CbIff (Eq F (prod k) Z) (CbIn F r k x))
+        (CbLink (Eq F (prod (succ k)) Z) (Or (Eq F (prod k) Z) (Eq F (r k) x))
+          (CbIn F r (succ k) x) (domain (r k) x (prod k))
+          (CbIffOr (Eq F (prod k) Z) (CbIn F r k x) (Eq F (r k) x) ih)))))))
+(def CbCube (-> Nat Nat Nat) (fn n Nat i Nat (mul (CbMod n (mul i i)) i)))
+(def CbCubeMod (-> Nat Nat Nat) (fn n Nat i Nat (CbMod n (CbCube n i))))
+(def CbNextMod (-> Nat Nat Nat) (fn n Nat i Nat (CbMod n (succ i))))
+(def CbPolyIdentity
+  (Pi F Type (-> F (-> F F F) (-> F F F) (-> Nat F) (-> Nat F) Nat Nat Prop))
+  (fn F Type I F M (-> F F F) D (-> F F F) cast (-> Nat F) r (-> Nat F) n Nat i Nat
+    (Eq F (CbFactors F I M D r (cast i) 3)
+      (D (cast (CbNextMod n i)) (cast (CbCubeMod n i))))))
+(def CbSubZero (Pi F Type (-> F (-> F F F) Prop))
+  (fn F Type Z F D (-> F F F)
+    (Pi x F y F (CbIff (Eq F (D x y) Z) (Eq F x y)))))
+(def CbFaithful (Pi F Type (-> Nat (-> Nat F) Prop))
+  (fn F Type n Nat cast (-> Nat F)
+    (Pi a Nat b Nat
+      (-> (Eq F (cast (CbMod n a)) (cast (CbMod n b))) (CbEq (CbMod n a) (CbMod n b))))))
+(def CbRow (Pi F Type (-> (-> Nat F) (-> Nat F) Nat Nat Prop))
+  (fn F Type cast (-> Nat F) r (-> Nat F) n Nat i Nat
+    (CbShows (CbRoot n i) (CbIn F r 3 (cast i)))))
+(thm CbRecognize
+  (Pi F Type Z F I F M (-> F F F) D (-> F F F) cast (-> Nat F) r (-> Nat F) n Nat
+      nz (Not (Eq F I Z)) dom (CbDomain F Z M D) sub (CbSubZero F Z D)
+      faithful (CbFaithful F n cast) i Nat
+    (-> (CbPolyIdentity F I M D cast r n i) (CbRow F cast r n i)))
+  (fn F Type Z F I F M (-> F F F) D (-> F F F) cast (-> Nat F) r (-> Nat F) n Nat
+      nz (Not (Eq F I Z)) dom (CbDomain F Z M D) sub (CbSubZero F Z D)
+      faithful (CbFaithful F n cast) i Nat h (CbPolyIdentity F I M D cast r n i)
+    (let a (CbCubeMod n i)
+    (let b (CbNextMod n i)
+    (let z (CbFactors F I M D r (cast i) 3)
+    (let u (D (cast b) (cast a))
+    (let C (CbIn F r 3 (cast i))
+    (let split (CbVanishing F Z I M D r (cast i) nz dom 3)
+    (let van (CbFwd (Eq F u Z) (Eq F (cast b) (cast a)) (sub (cast b) (cast a)))
+    (let diff (CbBack (Eq F u Z) (Eq F (cast b) (cast a)) (sub (cast b) (cast a)))
+    (CbChange (CbRoot n i) (CbEq a b) C (CbNatCompare a b)
+      (fn e (CbEq a b)
+        (CbFwd (Eq F z Z) C split
+          (trans F z u Z h (diff (cong Nat F cast b a (CbS a b e))))))
+      (fn hit C
+        (CbS b a (faithful (succ i) (CbCube n i)
+          (van (trans F u z Z (symm F z u h) (CbBack (Eq F z Z) C split hit)))))))))))))))))
+
+; Distinct labels over a splitting field. The map on labels is either
+; a translation or a reflection. Verify both stay among the three labels.
+(def CbLabels (Pi F Type (-> (-> Nat F) Prop))
+  (fn F Type r (-> Nat F)
+    (Pi i Nat j Nat (-> (CbTri i) (CbTri j) (Eq F (r i) (r j)) (CbEq i j)))))
+(thm CbFreshThree (Pi F Type r (-> Nat F) (-> (CbLabels F r) (CbFresh F r 3)))
+  (fn F Type r (-> Nat F) labels (CbLabels F r)
+    (let P (fn i Nat (Not (CbIn F r i (r i))))
+    (let E (fn i Nat j Nat (Eq F (r i) (r j)))
+    (let no (fn i Nat j Nat hi (CbTri i) hj (CbTri j) e (E i j)
+              (CbS i j (labels i j hi hj e)))
+    (let impossible (fn z False z)
+    (let first (fn h (CbIn F r 1 (r 1))
+      (h False impossible (fn e (E 0 1) (CbNoZero 0 (no 0 1 CbTri0 CbTri1 e)))))
+    (let second (fn h (CbIn F r 2 (r 2))
+      (h False
+        (fn k (CbIn F r 1 (r 2))
+          (k False impossible (fn e (E 0 2) (CbNoZero 1 (no 0 2 CbTri0 CbTri2 e)))))
+        (fn e (E 1 2) (CbNoZero 0 (CbC CbPred 2 1 (no 1 2 CbTri1 CbTri2 e))))))
+      (pair (CbAll 2 P) (P 2) (pair (CbAll 1 P) (P 1)
+        (pair (CbAll 0 P) (P 0) (CbR 0) impossible) first) second)))))))))
+(def CbAction (-> (-> Nat Nat) Prop)
+  (fn g (-> Nat Nat) (Pi i Nat (-> (CbTri i) (CbTri (g i))))))
+(def CbMirror (-> Nat Nat Nat) (fn t Nat i Nat (CbPlus t (CbInv i))))
+(thm CbTranslation (Pi t Nat (-> (CbTri t) (CbAction (CbPlus t))))
+  (fn t Nat ht (CbTri t) i Nat hi (CbTri i)
+    (ht (fn u Nat (CbTri (CbPlus u i)))
+      (hi (fn v Nat (CbTri (CbPlus 0 v))) CbTri0 CbTri1 CbTri2)
+      (hi (fn v Nat (CbTri (CbPlus 1 v))) CbTri1 CbTri2 CbTri0)
+      (hi (fn v Nat (CbTri (CbPlus 2 v))) CbTri2 CbTri0 CbTri1))))
+(thm CbReflection (Pi t Nat (-> (CbTri t) (CbAction (CbMirror t))))
+  (fn t Nat ht (CbTri t) i Nat hi (CbTri i)
+    (CbTranslation t ht (CbInv i) (hi (fn u Nat (CbTri (CbInv u))) CbTri0 CbTri2 CbTri1))))
+
+(def CbFixedField (Pi F Type (-> Nat (-> Nat F) (-> F F) Prop))
+  (fn F Type n Nat cast (-> Nat F) phi (-> F F)
+    (Pi y F (CbIff (Eq F (phi y) y) (CbIn F cast n y)))))
+(def CbActs (Pi F Type (-> (-> Nat F) (-> F F) (-> Nat Nat) Prop))
+  (fn F Type r (-> Nat F) phi (-> F F) g (-> Nat Nat)
+    (Pi i Nat (-> (CbTri i) (Eq F (phi (r i)) (r (g i)))))))
+(def CbFixedBit (-> (-> Nat Nat) Nat Nat) (fn g (-> Nat Nat) i Nat (CbEqual (g i) i)))
+(def CbFibre (Pi F Type (-> (-> Nat F) (-> Nat F) Nat (-> Nat Nat) Nat Prop))
+  (fn F Type cast (-> Nat F) r (-> Nat F) n Nat g (-> Nat Nat) i Nat
+    (CbShows (CbFixedBit g i) (CbIn F cast n (r i)))))
+(thm CbRecognizeFixed
+  (Pi F Type cast (-> Nat F) r (-> Nat F) n Nat phi (-> F F) g (-> Nat Nat)
+      labels (CbLabels F r) action (CbAction g) fixed (CbFixedField F n cast phi)
+      acts (CbActs F r phi g) i Nat
+    (-> (CbTri i) (CbFibre F cast r n g i)))
+  (fn F Type cast (-> Nat F) r (-> Nat F) n Nat phi (-> F F) g (-> Nat Nat)
+      labels (CbLabels F r) action (CbAction g) fixed (CbFixedField F n cast phi)
+      acts (CbActs F r phi g) i Nat hi (CbTri i)
+    (let x (r i)
+    (let y (r (g i))
+    (let forward (CbFwd (Eq F (phi x) x) (CbIn F cast n x) (fixed x))
+    (let back (CbBack (Eq F (phi x) x) (CbIn F cast n x) (fixed x))
+    (let hg (action i hi)
+    (CbChange (CbFixedBit g i) (CbEq (g i) i) (CbIn F cast n x) (CbTriTest (g i) i hg hi)
+      (fn e (CbEq (g i) i) (forward (trans F (phi x) y x (acts i hi) (cong Nat F r (g i) i e))))
+      (fn h (CbIn F cast n x)
+        (labels (g i) i hg hi
+          (trans F y (phi x) x (symm F (phi x) y (acts i hi)) (back h))))))))))))
+(thm CbCountThree (Pi g (-> Nat Nat) (CbEq (CbCount 3 (CbFixedBit g)) (CbFixed g)))
+  (fn g (-> Nat Nat)
+    (let f (CbFixedBit g)
+      (CbC (fn v Nat (add (add v (f 1)) (f 2))) (add 0 (f 0)) (f 0) (CbAddZero (f 0))))))
+(thm CbIncidence
+  (Pi F Type cmp (-> F F Nat) cast (-> Nat F) r (-> Nat F) n Nat g (-> Nat Nat)
+      dec (CbCompare F cmp) field (CbFresh F cast n) labels (CbLabels F r)
+      rows (CbAll n (CbRow F cast r n)) cols (CbAll 3 (CbFibre F cast r n g))
+    (CbEq (CbRoots n) (CbFixed g)))
+  (fn F Type cmp (-> F F Nat) cast (-> Nat F) r (-> Nat F) n Nat g (-> Nat Nat)
+      dec (CbCompare F cmp) field (CbFresh F cast n) labels (CbLabels F r)
+      rows (CbAll n (CbRow F cast r n)) cols (CbAll 3 (CbFibre F cast r n g))
+    (let M (fn i Nat j Nat (cmp (r j) (cast i)))
+    (let R (CbRows M 3)
+    (let C (CbCols M n)
+    (let fresh (CbFreshThree F r labels)
+    (let cmp2 (fn x F y F (cmp y x))
+    (let sumrows
+      (CbCountAgree n (CbRoot n) R
+        (CbAllMap n (CbRow F cast r n) (fn i Nat (CbEq (CbRoot n i) (R i)))
+          (fn i Nat hi (CbRow F cast r n i)
+            (CbSameBit (CbIn F r 3 (cast i)) (CbRoot n i) (R i)
+              hi (CbCountBit F cmp dec r (cast i) 3 fresh)))
+          rows))
+    (let sumcols
+      (CbCountAgree 3 C (CbFixedBit g)
+        (CbAllMap 3 (CbFibre F cast r n g) (fn j Nat (CbEq (C j) (CbFixedBit g j)))
+          (fn j Nat hj (CbFibre F cast r n g j)
+            (CbSameBit (CbIn F cast n (r j)) (C j) (CbFixedBit g j)
+              (CbCountBit F cmp2 (CbReverseCompare F cmp dec) cast (r j) n field) hj))
+          cols))
+    (CbT (CbRoots n) (CbCount n R) (CbFixed g) sumrows
+      (CbT (CbCount n R) (CbCount 3 C) (CbFixed g) (CbTranspose M n 3)
+        (CbT (CbCount 3 C) (CbCount 3 (CbFixedBit g)) (CbFixed g)
+          sumcols (CbCountThree g)))))))))))))
+
+; Extension-field data. These local premises concern individual elements,
+; polynomial evaluation and the maps on roots, never a root count.
+(def CbExtension (-> Nat (-> Nat Nat) Prop)
+  (fn n Nat g (-> Nat Nat) (Pi G Prop
+    (-> (Pi F Type Z F I F M (-> F F F) D (-> F F F) cmp (-> F F Nat)
+            cast (-> Nat F) r (-> Nat F) phi (-> F F)
+          (-> (Not (Eq F I Z)) (CbDomain F Z M D) (CbSubZero F Z D)
+              (CbCompare F cmp) (CbFresh F cast n) (CbFaithful F n cast)
+              (CbLabels F r) (CbAll n (CbPolyIdentity F I M D cast r n))
+              (CbFixedField F n cast phi) (CbActs F r phi g) G))
+        G))))
+(thm CbFrobenius
+  (Pi n Nat g (-> Nat Nat)
+    (-> (CbAction g) (CbExtension n g) (CbEq (CbRoots n) (CbFixed g))))
+  (fn n Nat g (-> Nat Nat) action (CbAction g) ext (CbExtension n g)
+    (ext (CbEq (CbRoots n) (CbFixed g))
+      (fn F Type Z F I F M (-> F F F) D (-> F F F) cmp (-> F F Nat)
+          cast (-> Nat F) r (-> Nat F) phi (-> F F)
+          nz (Not (Eq F I Z)) dom (CbDomain F Z M D) sub (CbSubZero F Z D)
+          dec (CbCompare F cmp) field (CbFresh F cast n) faithful (CbFaithful F n cast)
+          labels (CbLabels F r) factors (CbAll n (CbPolyIdentity F I M D cast r n))
+          fixed (CbFixedField F n cast phi) acts (CbActs F r phi g)
+        (CbIncidence F cmp cast r n g dec field labels
+          (CbAllMap n (CbPolyIdentity F I M D cast r n) (CbRow F cast r n)
+            (CbRecognize F Z I M D cast r n nz dom sub faithful) factors)
+          (CbTriAll (CbFibre F cast r n g)
+            (CbRecognizeFixed F cast r n phi g labels action fixed acts)))))))
+
+
+; Natural order by a nonnegative additive difference.
+(def CbLe (-> Nat Nat Prop)
+  (fn a Nat b Nat (Exists Nat (fn d Nat (CbEq (add a d) b)))))
+(thm CbLeRefl (Pi a Nat (CbLe a a))
+  (fn a Nat (witness Nat (fn d Nat (CbEq (add a d) a)) 0 (CbR a))))
+(thm CbLeSucc (Pi a Nat (CbLe a (succ a)))
+  (fn a Nat (witness Nat (fn d Nat (CbEq (add a d) (succ a))) 1 (CbR (succ a)))))
+(thm CbLeTrans (Pi a Nat b Nat c Nat (-> (CbLe a b) (CbLe b c) (CbLe a c)))
+  (fn a Nat b Nat c Nat ab (CbLe a b) bc (CbLe b c)
+    (ab (CbLe a c) (fn x Nat ax (CbEq (add a x) b)
+    (bc (CbLe a c) (fn y Nat by (CbEq (add b y) c)
+      (witness Nat (fn d Nat (CbEq (add a d) c)) (add x y)
+        (CbT (add a (add x y)) (add (add a x) y) c
+          (CbS (add (add a x) y) (add a (add x y)) (CbAssoc a x y))
+          (CbT (add (add a x) y) (add b y) c
+            (CbSumPair (add a x) y b y ax (CbR y)) by)))))))))
+(thm CbLeAdd (Pi a Nat b Nat z Nat
+    (-> (CbLe a b) (CbLe (add z a) (add z b))))
+  (fn a Nat b Nat z Nat h (CbLe a b)
+    (h (CbLe (add z a) (add z b)) (fn d Nat e (CbEq (add a d) b)
+      (witness Nat (fn k Nat (CbEq (add (add z a) k) (add z b))) d
+        (CbT (add (add z a) d) (add z (add a d)) (add z b)
+          (CbAssoc z a d) (CbC (add z) (add a d) b e)))))))
+(thm CbAddCancel (Pi a Nat b Nat k Nat
+    (-> (CbEq (add a k) (add b k)) (CbEq a b)))
+  (fn a Nat b Nat
+    (ind (fn k Nat (-> (CbEq (add a k) (add b k)) (CbEq a b)))
+      (fn h (CbEq a b) h)
+      (fn j Nat ih (-> (CbEq (add a j) (add b j)) (CbEq a b))
+          h (CbEq (add a (succ j)) (add b (succ j)))
+        (ih (CbC CbPred (add a (succ j)) (add b (succ j)) h))))))
+(thm CbLeCancel (Pi a Nat b Nat z Nat
+    (-> (CbLe (add a z) (add b z)) (CbLe a b)))
+  (fn a Nat b Nat z Nat h (CbLe (add a z) (add b z))
+    (h (CbLe a b) (fn d Nat e (CbEq (add (add a z) d) (add b z))
+      (witness Nat (fn k Nat (CbEq (add a k) b)) d
+        (CbAddCancel (add a d) b z
+          (CbT (add (add a d) z) (add (add a z) d) (add b z) (CbRotate a d z) e)))))))
+(thm CbLeSum (Pi a Nat b Nat c Nat d Nat
+    (-> (CbLe a b) (CbLe c d) (CbLe (add a c) (add b d))))
+  (fn a Nat b Nat c Nat d Nat ab (CbLe a b) cd (CbLe c d)
+    (CbLeTrans (add a c) (add b c) (add b d)
+      (subst Nat (add c a) (add a c) (fn x Nat (CbLe x (add b c))) (CbComm c a)
+        (subst Nat (add c b) (add b c) (CbLe (add c a)) (CbComm c b) (CbLeAdd a b c ab)))
+      (CbLeAdd c d b cd))))
+(thm CbLeMulLeft (Pi a Nat b Nat (-> (CbLe a b)
+    (Pi z Nat (CbLe (mul a z) (mul b z)))))
+  (fn a Nat b Nat h (CbLe a b)
+    (ind (fn i Nat (CbLe (mul a i) (mul b i))) (CbLeRefl 0)
+      (fn k Nat ih (CbLe (mul a k) (mul b k))
+        (CbLeSum (mul a k) (mul b k) a b ih h)))))
+(thm CbLeMulRight (Pi a Nat b Nat z Nat (-> (CbLe a b) (CbLe (mul z a) (mul z b))))
+  (fn a Nat b Nat z Nat h (CbLe a b)
+    (h (CbLe (mul z a) (mul z b))
+      (fn d Nat e (CbEq (add a d) b)
+        (subst Nat (add a d) b (fn x Nat (CbLe (mul z a) (mul z x))) e
+          (ind (fn j Nat (CbLe (mul z a) (mul z (add a j))))
+            (CbLeRefl (mul z a))
+            (fn j Nat ih (CbLe (mul z a) (mul z (add a j)))
+              (let m (mul z (add a j))
+                (CbLeTrans (mul z a) m (add m z) ih
+                  (witness Nat (fn k Nat (CbEq (add m k) (add m z))) z (CbR (add m z))))))
+            d))))))
+(thm CbLeSquare (Pi a Nat b Nat (-> (CbLe a b) (CbLe (mul a a) (mul b b))))
+  (fn a Nat b Nat h (CbLe a b)
+    (CbLeTrans (mul a a) (mul b a) (mul b b)
+      (CbLeMulLeft a b h a) (CbLeMulRight a b b h))))
+
+; For a reduced form with a positive, |b| <= a <= c and 4ac = b^2+23,
+; subtract a^2 from 4a^2 <= 23+a^2 to prove 3a^2 <= 23.
+(def CbDisc (-> Nat Nat Nat Prop)
+  (fn a Nat b Nat c Nat (CbEq (mul (mul a c) 4) (add 23 (mul b b)))))
+(thm CbBound (Pi a Nat b Nat c Nat
+    (-> (CbLe b a) (CbLe a c) (CbDisc a b c) (CbLe (mul (mul a a) 3) 23)))
+  (fn a Nat b Nat c Nat ba (CbLe b a) ac (CbLe a c) disc (CbDisc a b c)
+    (let aa (mul a a)
+    (let bb (mul b b)
+    (let prod (mul a c)
+    (CbLeCancel (mul aa 3) 23 aa
+      (CbLeTrans (mul aa 4) (add 23 bb) (add 23 aa)
+        (subst Nat (mul prod 4) (add 23 bb) (CbLe (mul aa 4)) disc
+          (CbLeMulLeft aa prod (CbLeMulRight a c a ac) 4))
+        (CbLeAdd bb aa 23 (CbLeSquare b a ba)))))))))
+(thm CbGap (Not (CbLe 27 23))
+  (fn h (CbLe 27 23)
+    (h False (fn d Nat e (CbEq (add 27 d) 23)
+      (let cut (CbSub 27)
+        (CbNoZero 3 (CbT 4 (cut (add 27 d)) 0
+          (CbS (cut (add 27 d)) 4 (CbC cut (add 27 d) 23 e))
+          (ind (fn k Nat (CbEq (cut (add 27 k)) 0)) (CbR 0)
+            (fn k Nat ih (CbEq (cut (add 27 k)) 0)
+              (CbC CbPred (cut (add 27 k)) 0 ih))
+            d))))))))
+(def CbSmall (-> Nat Prop)
+  (fn n Nat (Pi P Prop (-> (-> (CbEq 0 n) P) (-> (CbEq 1 n) P)
+                          (-> (CbEq 2 n) P) (-> (CbLe 3 n) P) P))))
+(thm CbClassify (Pi n Nat (CbSmall n))
+  (ind CbSmall
+    (fn P Prop a (-> (CbEq 0 0) P) b (-> (CbEq 1 0) P)
+        c (-> (CbEq 2 0) P) d (-> (CbLe 3 0) P) (a (CbR 0)))
+    (fn n Nat ih (CbSmall n)
+        P Prop a (-> (CbEq 0 (succ n)) P) b (-> (CbEq 1 (succ n)) P)
+        c (-> (CbEq 2 (succ n)) P) d (-> (CbLe 3 (succ n)) P)
+      (ih P (fn e (CbEq 0 n) (b (CbC succ 0 n e)))
+            (fn e (CbEq 1 n) (c (CbC succ 1 n e)))
+            (fn e (CbEq 2 n) (d (subst Nat 3 (succ n) (CbLe 3) (CbC succ 2 n e) (CbLeRefl 3))))
+            (fn h (CbLe 3 n) (d (CbLeTrans 3 n (succ n) h (CbLeSucc n))))))))
+(thm CbAtMostTwo (Pi a Nat
+    (-> (Not (CbEq 0 a)) (CbLe (mul (mul a a) 3) 23) (Or (CbEq 1 a) (CbEq 2 a))))
+  (fn a Nat positive (Not (CbEq 0 a)) bound (CbLe (mul (mul a a) 3) 23)
+    (let P (Or (CbEq 1 a) (CbEq 2 a))
+      (CbClassify a P
+        (fn h (CbEq 0 a) (absurd P (positive h)))
+        (inl (CbEq 1 a) (CbEq 2 a)) (inr (CbEq 1 a) (CbEq 2 a))
+        (fn h (CbLe 3 a)
+          (absurd P (CbGap (CbLeTrans 27 (mul (mul a a) 3) 23
+            (CbLeMulLeft 9 (mul a a) (CbLeSquare 3 a h) 3) bound))))))))
+
+
+; Every class z admits a reduced norm form. Its leading coefficient
+; is the norm of an integral representative. Norm one means identity,
+; while norm two has the two evaluation kernels at residues 0 and 1.
+(def CbReduced (Pi T Type (-> (-> T Nat Prop) Prop))
+  (fn T Type has (-> T Nat Prop) (Pi z T P Prop
+    (-> (Pi a Nat b Nat c Nat
+        (-> (has z a) (Not (CbEq 0 a)) (CbLe b a) (CbLe a c) (CbDisc a b c) P)) P))))
+(def CbUnit (Pi T Type (-> (-> T Nat Prop) T Prop))
+  (fn T Type has (-> T Nat Prop) e T (Pi z T (-> (has z 1) (Eq T e z)))))
+(def CbPairOfPrimes (Pi T Type (-> (-> T Nat Prop) T T Prop))
+  (fn T Type has (-> T Nat Prop) u T v T
+    (Pi z T (-> (has z 2) (Or (Eq T u z) (Eq T v z))))))
+(thm CbClassBound
+  (Pi T Type has (-> T Nat Prop) e T u T v T
+    (-> (CbReduced T has) (CbUnit T has e) (CbPairOfPrimes T has u v) (CbCover T e u v)))
+  (fn T Type has (-> T Nat Prop) e T u T v T
+      forms (CbReduced T has) unit (CbUnit T has e) two (CbPairOfPrimes T has u v)
+      Q (-> T Prop) z T he (Q e) hu (Q u) hv (Q v)
+    (forms z (Q z)
+      (fn a Nat b Nat c Nat ideal (has z a) pos (Not (CbEq 0 a))
+          ba (CbLe b a) ac (CbLe a c) disc (CbDisc a b c)
+        (CbAtMostTwo a pos (CbBound a b c ba ac disc) (Q z)
+          (fn one (CbEq 1 a)
+            (subst T e z Q (unit z (subst Nat a 1 (has z) (CbS 1 a one) ideal)) he))
+          (fn pairnorm (CbEq 2 a)
+            (two z (subst Nat a 2 (has z) (CbS 2 a pairnorm) ideal) (Q z)
+              (fn h (Eq T u z) (subst T u z Q h hu))
+              (fn h (Eq T v z) (subst T v z Q h hv)))))))))
+
+
+; Strong induction for the two leading norm coefficients of a basis.
+(def CbStrict (-> Nat Nat Prop) (fn a Nat b Nat (CbLe (succ a) b)))
+(thm CbLeZero (Pi n Nat (CbLe 0 n))
+  (fn n Nat (witness Nat (fn d Nat (CbEq (add 0 d) n)) n (CbAddZero n))))
+(thm CbLeLift (Pi a Nat b Nat (-> (CbLe a b) (CbLe (succ a) (succ b))))
+  (fn a Nat b Nat h (CbLe a b)
+    (h (CbLe (succ a) (succ b))
+      (fn d Nat e (CbEq (add a d) b)
+        (witness Nat (fn k Nat (CbEq (add (succ a) k) (succ b))) d
+          (CbT (add (succ a) d) (succ (add a d)) (succ b)
+            (CbAddSucc a d) (CbC succ (add a d) b e)))))))
+(thm CbOrder (Pi x Nat y Nat (Or (CbLe x y) (CbStrict y x)))
+  (ind (fn a Nat (Pi b Nat (Or (CbLe a b) (CbStrict b a))))
+    (fn y Nat (inl (CbLe 0 y) (CbStrict y 0) (CbLeZero y)))
+    (fn a Nat compare (Pi b Nat (Or (CbLe a b) (CbStrict b a)))
+      (ind (fn b Nat (Or (CbLe (succ a) b) (CbStrict b (succ a))))
+        (inr (CbLe (succ a) 0) (CbStrict 0 (succ a)) (CbLeLift 0 a (CbLeZero a)))
+        (fn b Nat ih (Or (CbLe (succ a) b) (CbStrict b (succ a)))
+          (let L (CbLe (succ a) (succ b))
+          (let R (CbStrict (succ b) (succ a))
+            (compare b (Or L R)
+              (fn le (CbLe a b) (inl L R (CbLeLift a b le)))
+              (fn lt (CbStrict b a) (inr L R (CbLeLift (succ b) a lt)))))))))))
+(thm CbNoSmaller (Pi i Nat (Not (CbStrict i 0)))
+  (fn i Nat h (CbStrict i 0)
+    (h False (fn d Nat e (CbEq (add (succ i) d) 0)
+      (CbNoZero (add i d)
+        (CbT (succ (add i d)) (add (succ i) d) 0
+          (CbS (add (succ i) d) (succ (add i d)) (CbAddSucc i d)) e))))))
+(def CbBefore (-> (-> Nat Prop) Nat Prop)
+  (fn P (-> Nat Prop) n Nat (Pi k Nat (-> (CbStrict k n) (P k)))))
+(thm CbStrong (Pi P (-> Nat Prop)
+    (-> (Pi n Nat (-> (CbBefore P n) (P n))) (Pi n Nat (P n))))
+  (fn P (-> Nat Prop) step (Pi n Nat (-> (CbBefore P n) (P n))) n Nat
+    (let up (fn k Nat (Pi i Nat (-> (CbLe i k) (P i))))
+    (let recursor
+      (ind up
+        (fn i Nat h (CbLe i 0)
+          (step i (fn j Nat le (CbStrict j i)
+            (absurd (P j) (CbNoSmaller j (CbLeTrans (succ j) i 0 le h))))))
+        (fn k Nat ih (up k) i Nat h (CbLe i (succ k))
+          (step i (fn j Nat lt (CbStrict j i)
+            (ih j (CbLeCancel j k 1 (CbLeTrans (succ j) i (succ k) lt h))))))
+        n)
+      (recursor n (CbLeRefl n))))))
+
+; In a basis (alpha,beta) with coefficients a, |b|, c, exchange
+; alpha and beta if c<a. When a<|b| replace beta by beta +/- alpha.
+; The new last coefficient d satisfies d+|b|=c+a, hence d<c,
+; independently of the new middle coefficient.
+(def CbForm Type (-> Nat Nat Nat Prop))
+(def CbExchange (-> CbForm Prop)
+  (fn F CbForm (Pi a Nat b Nat c Nat (-> (F a b c) (F c b a)))))
+(def CbShear (-> CbForm Prop)
+  (fn F CbForm (Pi a Nat b Nat c Nat
+    (-> (F a b c) (CbStrict a b)
+        (Pi P Prop (-> (Pi j Nat d Nat (-> (F a j d) (CbEq (add d b) (add c a)) P)) P))))))
+(thm CbShorten (Pi a Nat b Nat c Nat d Nat
+    (-> (CbStrict a b) (CbEq (add d b) (add c a)) (CbStrict d c)))
+  (fn a Nat b Nat c Nat d Nat lt (CbStrict a b) h (CbEq (add d b) (add c a))
+    (CbLeCancel (succ d) c a
+      (subst Nat (succ (add d a)) (add (succ d) a) (fn x Nat (CbLe x (add c a)))
+        (CbS (add (succ d) a) (succ (add d a)) (CbAddSucc d a))
+        (subst Nat (add d b) (add c a) (CbLe (add d (succ a))) h
+          (CbLeAdd (succ a) b d lt))))))
+(def CbReducedCase (-> CbForm Prop Prop)
+  (fn F CbForm P Prop (Pi a Nat b Nat c Nat
+    (-> (F a b c) (CbLe b a) (CbLe a c) P))))
+(def CbLast (-> CbForm Prop Nat Nat Prop)
+  (fn F CbForm P Prop a Nat c Nat (Pi b Nat (-> (F a b c) P))))
+(def CbFirst (-> CbForm Prop Nat Prop)
+  (fn F CbForm P Prop a Nat (Pi c Nat (CbLast F P a c))))
+(thm CbReduceForm
+  (Pi F CbForm P Prop
+      (-> (CbExchange F) (CbShear F) (CbReducedCase F P) (Pi a Nat (CbFirst F P a))))
+  (fn F CbForm P Prop exchange (CbExchange F) shear (CbShear F) done (CbReducedCase F P)
+    (CbStrong (CbFirst F P)
+      (fn a Nat smaller (CbBefore (CbFirst F P) a)
+        (CbStrong (CbLast F P a)
+          (fn c Nat shorter (CbBefore (CbLast F P a) c) b Nat q (F a b c)
+            (CbOrder a c P
+              (fn ac (CbLe a c)
+                (CbOrder b a P
+                  (fn ba (CbLe b a) (done a b c q ba ac))
+                  (fn ab (CbStrict a b)
+                    (shear a b c q ab P
+                      (fn j Nat d Nat q2 (F a j d) e (CbEq (add d b) (add c a))
+                        (shorter d (CbShorten a b c d ab e) j q2))))))
+              (fn ca (CbStrict c a) (smaller c ca a b (exchange a b c q))))))))))
+
+
+; A class has some ideal basis. Every displayed form has discriminant
+; -23 and has an integral representative of norm its first coefficient.
+(def CbBasis (-> (-> Nat Prop) CbForm Prop)
+  (fn has (-> Nat Prop) F CbForm (Pi a Nat b Nat c Nat
+    (-> (F a b c)
+        (And (has a) (And (Not (CbEq 0 a)) (CbDisc a b c)))))))
+(def CbGeometry (Pi T Type (-> (-> T Nat Prop) Prop))
+  (fn T Type has (-> T Nat Prop)
+    (Pi z T P Prop
+      (-> (Pi F CbForm a Nat b Nat c Nat
+            (-> (F a b c) (CbBasis (has z) F) (CbExchange F) (CbShear F) P)) P))))
+(thm CbGauss (Pi T Type has (-> T Nat Prop)
+    (-> (CbGeometry T has) (CbReduced T has)))
+  (fn T Type has (-> T Nat Prop) geometry (CbGeometry T has) z T P Prop
+      use (Pi a Nat b Nat c Nat
+        (-> (has z a) (Not (CbEq 0 a)) (CbLe b a) (CbLe a c) (CbDisc a b c) P))
+    (geometry z P
+      (fn F CbForm x Nat y Nat w Nat form (F x y w) basis (CbBasis (has z) F)
+          exchange (CbExchange F) shear (CbShear F)
+        (CbReduceForm F P exchange shear
+          (fn a Nat b Nat c Nat f (F a b c) ba (CbLe b a) ac (CbLe a c)
+            (let n (Not (CbEq 0 a))
+            (let d (CbDisc a b c)
+            (let h (basis a b c f)
+            (let both (right (has z a) (And n d) h)
+              (use a b c (left (has z a) (And n d) h)
+                (left n d both) ba ac (right n d both)))))))
+          x w y form)))))
+
+
+; At quartic phase i, u = 12q + r_i. Prove u²=24P+1 before
+; using the coordinate interpretation in the norm equation.
+(def CbQuart (-> Nat Prop)
+  (fn i Nat (Pi P (-> Nat Prop) (-> (P 0) (P 1) (P 2) (P 3) (P i)))))
+(thm CbQuart0 (CbQuart 0) (fn P (-> Nat Prop) a (P 0) b (P 1) c (P 2) d (P 3) a))
+(thm CbQuart1 (CbQuart 1) (fn P (-> Nat Prop) a (P 0) b (P 1) c (P 2) d (P 3) b))
+(thm CbQuart2 (CbQuart 2) (fn P (-> Nat Prop) a (P 0) b (P 1) c (P 2) d (P 3) c))
+(thm CbQuart3 (CbQuart 3) (fn P (-> Nat Prop) a (P 0) b (P 1) c (P 2) d (P 3) d))
+(thm CbPhaseRange (Pi n Nat (CbQuart (CbPhase n)))
+  (ind (fn n Nat (CbQuart (CbPhase n))) CbQuart0
+    (fn k Nat ih (CbQuart (CbPhase k))
+      (ih (fn i Nat (CbQuart (CbPick4 1 2 3 0 i))) CbQuart1 CbQuart2 CbQuart3 CbQuart0))))
+(thm CbRank (Pi n Nat (CbEq (add (mul 4 (CbBlock n)) (CbPhase n)) n))
+  (ind (fn n Nat (CbEq (add (mul 4 (CbBlock n)) (CbPhase n)) n)) (CbR 0)
+    (fn k Nat ih (CbEq (add (mul 4 (CbBlock k)) (CbPhase k)) k)
+      (let q (CbBlock k)
+      (let x (mul 4 q)
+      (CbT (add (mul 4 (CbBlock (succ k))) (CbPhase (succ k)))
+        (succ (add x (CbPhase k))) (succ k)
+        (CbPhaseRange k
+          (fn i Nat (CbEq
+            (add (mul 4 (CbPick4 q q q (succ q) i)) (CbPick4 1 2 3 0 i))
+            (succ (add x i))))
+          (CbR (add x 1)) (CbR (add x 2)) (CbR (add x 3)) (CbR (add x 4)))
+        (CbC succ (add x (CbPhase k)) k ih)))))))
+(def CbSq (-> Nat Nat) (fn x Nat (mul x x)))
+(thm CbPolyStart (Pi i Nat (-> (CbQuart i)
+    (CbEq (CbSq (CbOffset i)) (succ (mul 24 (CbStart i))))))
+  (fn i Nat h (CbQuart i)
+    (h (fn j Nat (CbEq (CbSq (CbOffset j)) (succ (mul 24 (CbStart j)))))
+      (CbR 1) (CbR 25) (CbR 49) (CbR 121))))
+(thm CbTimesSwap (Pi a Nat b Nat c Nat (CbEq (mul a (mul b c)) (mul b (mul a c))))
+  (fn a Nat b Nat c Nat
+    (CbT (mul a (mul b c)) (mul (mul a b) c) (mul b (mul a c))
+      (CbS (mul (mul a b) c) (mul a (mul b c)) (timesAssoc a b c))
+      (CbT (mul (mul a b) c) (mul (mul b a) c) (mul b (mul a c))
+        (CbC (fn z Nat (mul z c)) (mul a b) (mul b a) (timesComm a b))
+        (timesAssoc b a c)))))
+(thm CbSquareProduct (Pi a Nat b Nat
+    (CbEq (CbSq (mul a b)) (mul (CbSq a) (CbSq b))))
+  (fn a Nat b Nat
+    (CbT (CbSq (mul a b)) (mul a (mul b (mul a b))) (mul (CbSq a) (CbSq b))
+      (timesAssoc a b (mul a b))
+      (CbT (mul a (mul b (mul a b))) (mul a (mul a (CbSq b))) (mul (CbSq a) (CbSq b))
+        (CbC (mul a) (mul b (mul a b)) (mul a (CbSq b)) (CbTimesSwap b a b))
+        (CbS (mul (CbSq a) (CbSq b)) (mul a (mul a (CbSq b))) (timesAssoc a a (CbSq b)))))))
+(thm CbSquareSum (Pi x Nat y Nat
+    (CbEq (CbSq (add x y))
+      (add (CbSq x) (add (add (mul x y) (mul x y)) (CbSq y)))))
+  (fn x Nat y Nat
+    (let xy (mul x y)
+    (let xx (CbSq x)
+    (let yy (CbSq y)
+    (let goal (add xx (add (add xy xy) yy))
+    (CbT (CbSq (add x y)) (add (mul x (add x y)) (mul y (add x y))) goal
+      (addTimes x y (add x y))
+      (CbT (add (mul x (add x y)) (mul y (add x y))) (CbSum xx xy xy yy) goal
+        (CbSumPair (mul x (add x y)) (mul y (add x y)) (add xx xy) (add xy yy)
+          (timesAdd x x y)
+          (CbT (mul y (add x y)) (add (mul y x) yy) (add xy yy)
+            (timesAdd y x y) (CbSumPair (mul y x) yy xy yy (timesComm y x) (CbR yy))))
+        (CbT (CbSum xx xy xy yy) (add xx (add xy (add xy yy))) goal
+          (CbAssoc xx xy (add xy yy))
+          (CbC (add xx) (add xy (add xy yy)) (add (add xy xy) yy)
+            (CbS (add (add xy xy) yy) (add xy (add xy yy)) (CbAssoc xy xy yy))))))))))))
+(thm CbCross (Pi q Nat r Nat
+    (CbEq (add (mul (mul 12 q) r) (mul (mul 12 q) r)) (mul 24 (mul r q))))
+  (fn q Nat r Nat
+    (let x (mul (mul 12 q) r)
+    (let y (mul 12 (mul r q))
+    (let h (CbT x (mul 12 (mul q r)) y (timesAssoc 12 q r)
+             (CbC (mul 12) (mul q r) (mul r q) (timesComm q r)))
+      (CbT (add x x) (add y y) (mul 24 (mul r q))
+        (CbSumPair x x y y h h)
+        (CbS (mul 24 (mul r q)) (add y y) (addTimes 12 12 (mul r q)))))))))
+(thm CbShift24 (Pi a Nat b Nat
+    (CbEq (add (mul 24 a) (succ (mul 24 b))) (succ (mul 24 (add a b)))))
+  (fn a Nat b Nat (CbC succ (add (mul 24 a) (mul 24 b)) (mul 24 (add a b))
+    (CbS (mul 24 (add a b)) (add (mul 24 a) (mul 24 b)) (timesAdd 24 a b)))))
+(thm CbCoordinateSquare (Pi k Nat
+    (CbEq (CbSq (CbCoordinate k)) (succ (mul 24 (CbPentagon k)))))
+  (fn k Nat
+    (let q (CbBlock k)
+    (let i (CbPhase k)
+    (let x (mul 12 q)
+    (let y (CbOffset i)
+    (let xy (mul x y)
+    (let a (mul 6 (CbSq q))
+    (let b (mul y q)
+    (let c (CbStart i)
+    (let middle (add (add xy xy) (CbSq y))
+    (let right (succ (mul 24 (add b c)))
+    (let goal (succ (mul 24 (CbPentagon k)))
+      (CbT (CbSq (CbCoordinate k)) (add (CbSq x) middle) goal
+        (CbSquareSum x y)
+        (CbT (add (CbSq x) middle) (add (mul 24 a) right) goal
+          (CbSumPair (CbSq x) middle (mul 24 a) right
+            (CbT (CbSq x) (mul 144 (CbSq q)) (mul 24 a)
+              (CbSquareProduct 12 q) (timesAssoc 24 6 (CbSq q)))
+            (CbT middle (add (mul 24 b) (succ (mul 24 c))) right
+              (CbSumPair (add xy xy) (CbSq y) (mul 24 b) (succ (mul 24 c))
+                (CbCross q y) (CbPolyStart i (CbPhaseRange k)))
+              (CbShift24 b c)))
+          (CbShift24 a (add b c))))))))))))))))
+)
+
+(def CbNorm (-> Nat Nat Nat)
+  (fn k Nat l Nat (add (CbSq (CbCoordinate k)) (mul 23 (CbSq (CbCoordinate l))))))
+(thm CbNormSquare (Pi k Nat l Nat
+    (CbEq (CbNorm k l) (mul 24 (CbDegree k l))))
+  (fn k Nat l Nat
+    (let x (CbPentagon k)
+    (let y (CbPentagon l)
+    (let y23 (mul 23 y)
+    (let a (mul 24 x)
+    (let b (mul 24 y23)
+    (let v (CbSq (CbCoordinate l))
+    (let goal (mul 24 (CbDegree k l))
+      (CbT (CbNorm k l) (CbSum a 1 b 23) goal
+        (CbSumPair (CbSq (CbCoordinate k)) (mul 23 v) (succ a) (add b 23)
+          (CbCoordinateSquare k)
+          (CbT (mul 23 v) (mul 23 (succ (mul 24 y))) (add b 23)
+            (CbC (mul 23) v (succ (mul 24 y)) (CbCoordinateSquare l))
+            (CbSumPair (mul 23 (mul 24 y)) 23 b 23 (CbTimesSwap 23 24 y) (CbR 23))))
+        (CbT (CbSum a 1 b 23) (CbSum a b 1 23) goal
+          (CbInterchange a 1 b 23)
+          (CbSumPair (add a b) 24 (mul 24 (add x y23)) 24
+            (CbS (mul 24 (add x y23)) (add a b) (timesAdd 24 x y23)) (CbR 24)))))))))))))
+(thm CbMulCancel (Pi k Nat a Nat b Nat
+    (-> (CbEq (mul (succ k) a) (mul (succ k) b)) (CbEq a b)))
+  (fn k Nat
+    (let f (mul (succ k))
+    (let P (fn x Nat y Nat (-> (CbEq (f x) (f y)) (CbEq x y)))
+    (let bad (fn z Nat h (CbEq (f (succ z)) 0) (CbNoZero (add (f z) k) h))
+    (ind (fn a Nat (Pi b Nat (P a b)))
+      (ind (P 0)
+        (fn h (CbEq 0 0) h)
+        (fn b Nat ih (P 0 b) h (CbEq 0 (f (succ b)))
+          (absurd (CbEq 0 (succ b)) (bad b (CbS 0 (f (succ b)) h)))))
+      (fn a Nat step (Pi x Nat (P a x))
+        (ind (P (succ a))
+          (fn h (CbEq (f (succ a)) 0) (absurd (CbEq (succ a) 0) (bad a h)))
+          (fn b Nat ih (P (succ a) b) h (CbEq (f (succ a)) (f (succ b)))
+            (CbC succ a b (step b (CbAddCancel (f a) (f b) (succ k) h))))))))))))
+(def CbRep (-> Nat Nat Nat Prop)
+  (fn n Nat k Nat l Nat (CbEq (CbNorm k l) (mul 24 n))))
+(thm CbNormIff (Pi n Nat k Nat l Nat (CbIff (CbEq (CbDegree k l) n) (CbRep n k l)))
+  (fn n Nat k Nat l Nat
+    (let d (CbDegree k l)
+    (let norm (CbNorm k l)
+    (let h (CbNormSquare k l)
+      (CbBoth (CbEq d n) (CbRep n k l)
+        (fn e (CbEq d n) (CbT norm (mul 24 d) (mul 24 n) h (CbC (mul 24) d n e)))
+        (fn r (CbRep n k l) (CbMulCancel 23 d n
+          (CbT (mul 24 d) norm (mul 24 n) (CbS norm (mul 24 d) h) r)))))))))
+
+; To orient a representative at the prime over 2, choose the sign of
+; u that gives u=v modulo 4. The chosen u then agrees with v modulo 3
+; precisely when the original residues agreed at both moduli or neither.
+(def CbSameRem (-> Nat Nat Nat Nat)
+  (fn m Nat x Nat y Nat (CbMatches (CbMod m x) (CbMod m y))))
+(def CbSide (-> Nat Nat Nat)
+  (fn x Nat y Nat (CbDifferent (CbSameRem 4 x y) (CbSameRem 3 x y))))
+(def CbWeight (-> Nat Nat Nat)
+  (fn k Nat l Nat (CbSide (CbCoordinate k) (CbCoordinate l))))
+(thm CbCoordMod (Pi p Nat (-> (ModEq p 12 0) (Pi k Nat
+    (ModEq p (CbCoordinate k) (CbOffset (CbPhase k))))))
+  (fn p Nat h (ModEq p 12 0) k Nat
+    (let q (CbBlock k)
+    (let y (CbOffset (CbPhase k))
+    (let z (mul 0 q)
+    (let M (CbMod p)
+      (CbT (M (CbCoordinate k)) (M (add z y)) (M y)
+        (modAddRight p (mul 12 q) z y (modMulRight p 12 0 q h))
+        (modMap p (add z y) y
+          (CbT (add z y) (add 0 y) y
+            (CbSumPair z y 0 y (timesLeft q) (CbR y)) (CbAddZero y))))))))))
+(thm CbRemReduce (Pi p Nat (-> (ModEq p 12 0)
+    (Pi k Nat l Nat (CbEq (CbSameRem p (CbCoordinate k) (CbCoordinate l))
+      (CbSameRem p (CbOffset (CbPhase k)) (CbOffset (CbPhase l)))))))
+  (fn p Nat h (ModEq p 12 0) k Nat l Nat
+    (let a (CbMod p (CbCoordinate k))
+    (let b (CbMod p (CbCoordinate l))
+    (let c (CbMod p (CbOffset (CbPhase k)))
+    (let d (CbMod p (CbOffset (CbPhase l)))
+      (CbT (CbMatches a b) (CbMatches c b) (CbMatches c d)
+        (CbC (fn x Nat (CbMatches x b)) a c (CbCoordMod p h k))
+        (CbC (CbMatches c) b d (CbCoordMod p h l)))))))))
+(def CbResidueLaw (-> Nat Nat Prop)
+  (fn i Nat j Nat
+    (CbEq (CbSide (CbOffset i) (CbOffset j)) (CbDifferent (CbParity i) (CbParity j)))))
+(thm CbResidueSign (Pi i Nat j Nat (-> (CbQuart i) (CbQuart j) (CbResidueLaw i j)))
+  (fn i Nat j Nat hi (CbQuart i) hj (CbQuart j)
+    (hi (fn u Nat (CbResidueLaw u j))
+      (hj (CbResidueLaw 0) (CbR 0) (CbR 1) (CbR 1) (CbR 0))
+      (hj (CbResidueLaw 1) (CbR 1) (CbR 0) (CbR 0) (CbR 1))
+      (hj (CbResidueLaw 2) (CbR 1) (CbR 0) (CbR 0) (CbR 1))
+      (hj (CbResidueLaw 3) (CbR 0) (CbR 1) (CbR 1) (CbR 0)))))
+(thm CbWeightSign (Pi k Nat l Nat (CbEq (CbWeight k l) (CbSign k l)))
+  (fn k Nat l Nat
+    (let i (CbPhase k)
+    (let j (CbPhase l)
+    (let a (CbSameRem 4 (CbCoordinate k) (CbCoordinate l))
+    (let b (CbSameRem 3 (CbCoordinate k) (CbCoordinate l))
+    (let c (CbSameRem 4 (CbOffset i) (CbOffset j))
+    (let d (CbSameRem 3 (CbOffset i) (CbOffset j))
+      (CbT (CbWeight k l) (CbDifferent c d) (CbSign k l)
+        (CbT (CbDifferent a b) (CbDifferent c b) (CbDifferent c d)
+          (CbC (fn x Nat (CbDifferent x b)) a c (CbRemReduce 4 (CbR 0) k l))
+          (CbC (CbDifferent c) b d (CbRemReduce 3 (CbR 0) k l)))
+        (CbResidueSign i j (CbPhaseRange k) (CbPhaseRange l)))))))))))
+
+
+; Count sparse fibres in a rectangular table. No term assumes the
+; number of elements. In a sparse table at most one row can be hit,
+; and at most one entry per row.
+(def CbSparse (-> Nat (-> Nat Prop) Prop)
+  (fn n Nat P (-> Nat Prop)
+    (CbAll n (fn i Nat (-> (CbSome i P) (P i) False)))))
+(thm CbTabulate (Pi n Nat P (-> Nat Prop)
+    (-> (Pi i Nat (P i)) (CbAll n P)))
+  (fn n Nat P (-> Nat Prop) h (Pi i Nat (P i))
+    (ind (fn i Nat (CbAll i P)) (CbR 0)
+      (fn i Nat ih (CbAll i P) (pair (CbAll i P) (P i) ih (h i))) n)))
+(thm CbSparseCount
+  (Pi P (-> Nat Prop) f (-> Nat Nat)
+      bits (Pi i Nat (CbShows (f i) (P i))) n Nat
+    (-> (CbSparse n P) (CbShows (CbCount n f) (CbSome n P))))
+  (fn P (-> Nat Prop) f (-> Nat Nat) bits (Pi i Nat (CbShows (f i) (P i)))
+    (ind (fn n Nat (-> (CbSparse n P) (CbShows (CbCount n f) (CbSome n P))))
+      (fn h (CbSparse 0 P) (CbOff 0 False (CbR 0) (fn z False z)))
+      (fn i Nat ih (-> (CbSparse i P) (CbShows (CbCount i f) (CbSome i P)))
+          h (CbSparse (succ i) P)
+        (let excl (-> (CbSome i P) (P i) False)
+          (CbDisjoint (CbCount i f) (f i) (CbSome i P) (P i)
+            (ih (left (CbSparse i P) excl h)) (bits i) (right (CbSparse i P) excl h)))))))
+(def CbTable Type (-> Nat Nat Prop))
+(def CbSomeRow (-> Nat CbTable Nat Prop)
+  (fn w Nat P CbTable i Nat (CbSome w (P i))))
+(def CbNonempty (-> Nat CbTable Prop)
+  (fn w Nat P CbTable (CbSome w (CbSomeRow w P))))
+(def CbUnique (-> Nat CbTable Prop)
+  (fn w Nat P CbTable
+    (And (CbSparse w (CbSomeRow w P)) (Pi i Nat (CbSparse w (P i))))))
+(thm CbCountTable
+  (Pi w Nat P CbTable M CbSeries
+    (-> (Pi i Nat j Nat (CbShows (M i j) (P i j)))
+        (CbUnique w P) (CbShows (CbDoubleSum w M) (CbNonempty w P))))
+  (fn w Nat P CbTable M CbSeries
+      bits (Pi i Nat j Nat (CbShows (M i j) (P i j))) unique (CbUnique w P)
+    (let rows (CbSparse w (CbSomeRow w P))
+    (let cols (Pi i Nat (CbSparse w (P i)))
+      (CbSparseCount (CbSomeRow w P) (CbRows M w)
+        (fn i Nat (CbSparseCount (P i) (M i) (bits i) w (right rows cols unique i)))
+        w (left rows cols unique))))))
+
+; A cell represents a choice of k,l, hence one unsigned pair u,v.
+; Select the generator with y>0 and u=v mod 4, i.e. the prime a over 2.
+; CbWeight picks b or j over 3. The turn function picks t or k over p.
+(def CbRepr (-> Nat Nat CbTable)
+  (fn n Nat s Nat k Nat l Nat (And (CbRep n k l) (CbEq (CbWeight k l) s))))
+(def CbSlot (-> Nat Nat CbSeries Nat CbTable)
+  (fn n Nat s Nat turn CbSeries b Nat k Nat l Nat
+    (And (CbRepr n s k l) (CbEq (turn k l) b))))
+(def CbMatrix (-> Nat Nat CbSeries Nat CbSeries)
+  (fn n Nat s Nat turn CbSeries b Nat k Nat l Nat
+    (mul (CbEntry n s k l) (CbMatches (turn k l) b))))
+(thm CbBothBit (Pi a Nat b Nat P Prop Q Prop
+    (-> (CbShows a P) (CbShows b Q) (CbShows (mul a b) (And P Q))))
+  (fn a Nat b Nat P Prop Q Prop ha (CbShows a P) hb (CbShows b Q)
+    (let G (CbShows (mul a b) (And P Q))
+      (ha G
+        (fn ea (CbEq a 0) np (Not P)
+          (CbOff (mul a b) (And P Q)
+            (CbT (mul a b) (mul 0 b) 0
+              (CbC (fn x Nat (mul x b)) a 0 ea) (timesLeft b))
+            (fn h (And P Q) (np (left P Q h)))))
+        (fn ea (CbEq a 1) p P
+          (hb G
+            (fn eb (CbEq b 0) nq (Not Q)
+              (CbOff (mul a b) (And P Q) (CbC (mul a) b 0 eb)
+                (fn h (And P Q) (nq (right P Q h)))))
+            (fn eb (CbEq b 1) q Q
+              (CbOn (mul a b) (And P Q)
+                (CbT (mul a b) (mul a 1) 1 (CbC (mul a) b 1 eb)
+                  (CbC (fn x Nat (mul x 1)) a 1 ea))
+                (pair P Q p q)))))))))
+(thm CbEntryBit
+  (Pi n Nat s Nat k Nat l Nat (CbShows (CbEntry n s k l) (CbRepr n s k l)))
+  (fn n Nat s Nat k Nat l Nat
+    (let d (CbDegree k l)
+    (let t (CbSign k l)
+    (let w (CbWeight k l)
+    (let h (CbNormIff n k l)
+      (CbBothBit (CbMatches d n) (CbMatches t s) (CbRep n k l) (CbEq w s)
+        (CbChange (CbMatches d n) (CbEq d n) (CbRep n k l) (CbNatCompare d n)
+          (CbFwd (CbEq d n) (CbRep n k l) h) (CbBack (CbEq d n) (CbRep n k l) h))
+        (subst Nat t w (fn v Nat (CbShows (CbMatches t s) (CbEq v s)))
+          (CbS w t (CbWeightSign k l)) (CbNatCompare t s)))))))))
+(thm CbSlotBit
+  (Pi n Nat s Nat turn CbSeries b Nat k Nat l Nat
+    (CbShows (CbMatrix n s turn b k l) (CbSlot n s turn b k l)))
+  (fn n Nat s Nat turn CbSeries b Nat k Nat l Nat
+    (CbBothBit (CbEntry n s k l) (CbMatches (turn k l) b)
+      (CbRepr n s k l) (CbEq (turn k l) b)
+      (CbEntryBit n s k l) (CbNatCompare (turn k l) b))))
+(def CbOrientation (-> CbSeries Prop)
+  (fn turn CbSeries (Pi i Nat j Nat (Or (CbEq (turn i j) 0) (CbEq (turn i j) 1)))))
+(def CbClassFibre (Pi T Type (-> T T Nat Nat CbSeries Nat Prop))
+  (fn T Type e T z T n Nat s Nat turn CbSeries b Nat
+    (let P (CbSlot n s turn b)
+      (And (CbUnique (CbWidth n) P) (CbIff (CbNonempty (CbWidth n) P) (Eq T z e))))))
+(thm CbPrincipalCount
+  (Pi T Type e T test (-> T Nat) z T b Nat
+    (-> (CbIndicator T e test) (CbShows b (Eq T z e)) (CbEq b (test z))))
+  (fn T Type e T test (-> T Nat) z T b Nat h (CbIndicator T e test) bit (CbShows b (Eq T z e))
+    (let U (CbEq (test e) 1)
+    (let N (Pi x T (-> (Not (Eq T x e)) (CbEq (test x) 0)))
+      (bit (CbEq b (test z))
+        (fn zero (CbEq b 0) ne (Not (Eq T z e))
+          (CbT b 0 (test z) zero (CbS (test z) 0 (right U N h z ne))))
+        (fn one (CbEq b 1) same (Eq T z e)
+          (CbT b 1 (test z) one
+            (CbT 1 (test e) (test z) (CbS (test e) 1 (left U N h))
+              (cong T Nat test e z (symm T z e same))))))))))
+(thm CbSlotCount
+  (Pi T Type e T test (-> T Nat) z T n Nat s Nat turn CbSeries b Nat
+    (-> (CbIndicator T e test) (CbClassFibre T e z n s turn b)
+        (CbEq (CbDoubleSum (CbWidth n) (CbMatrix n s turn b)) (test z))))
+  (fn T Type e T test (-> T Nat) z T n Nat s Nat turn CbSeries b Nat
+      h (CbIndicator T e test) fibre (CbClassFibre T e z n s turn b)
+    (let w (CbWidth n)
+    (let P (CbSlot n s turn b)
+    (let M (CbMatrix n s turn b)
+    (let U (CbUnique w P)
+    (let H (CbNonempty w P)
+    (let Q (Eq T z e)
+    (let spec (right U (CbIff H Q) fibre)
+      (CbPrincipalCount T e test z (CbDoubleSum w M) h
+        (CbChange (CbDoubleSum w M) H Q
+          (CbCountTable w P M (CbSlotBit n s turn b) (left U (CbIff H Q) fibre))
+          (CbFwd H Q spec) (CbBack H Q spec))))))))))))
+
+; The two indices of the prime over p form a disjoint partition.
+(thm CbSumAgree
+  (Pi n Nat f (-> Nat Nat) g (-> Nat Nat)
+    (-> (Pi i Nat (CbEq (f i) (g i))) (CbEq (CbCount n f) (CbCount n g))))
+  (fn n Nat f (-> Nat Nat) g (-> Nat Nat) h (Pi i Nat (CbEq (f i) (g i)))
+    (CbCountAgree n f g (CbTabulate n (fn i Nat (CbEq (f i) (g i))) h))))
+(thm CbDecompose
+  (Pi n Nat f (-> Nat Nat) g (-> Nat Nat) h (-> Nat Nat)
+    (-> (Pi i Nat (CbEq (f i) (add (g i) (h i))))
+        (CbEq (CbCount n f) (add (CbCount n g) (CbCount n h)))))
+  (fn n Nat f (-> Nat Nat) g (-> Nat Nat) h (-> Nat Nat)
+      same (Pi i Nat (CbEq (f i) (add (g i) (h i))))
+    (CbT (CbCount n f) (CbCount n (CbAddFn g h)) (add (CbCount n g) (CbCount n h))
+      (CbSumAgree n f (CbAddFn g h) same) (CbCountAdd g h n))))
+(thm CbOneTurn
+  (Pi x Nat t Nat (-> (Or (CbEq t 0) (CbEq t 1))
+    (CbEq x (add (mul x (CbMatches t 0)) (mul x (CbMatches t 1))))))
+  (fn x Nat t Nat bit (Or (CbEq t 0) (CbEq t 1))
+    (let Q (fn u Nat (CbEq x (add (mul x (CbMatches u 0)) (mul x (CbMatches u 1)))))
+    (let h (CbS (add 0 x) x (CbAddZero x))
+      (bit (Q t)
+        (fn e (CbEq t 0) (subst Nat 0 t Q (CbS t 0 e) h))
+        (fn e (CbEq t 1) (subst Nat 1 t Q (CbS t 1 e)
+          (CbT x (add 0 x) (add 0 (add 0 x)) h (CbC (add 0) x (add 0 x) h)))))))))
+(thm CbSeparate (Pi n Nat s Nat turn CbSeries
+    (-> (CbOrientation turn)
+      (CbEq (CbLattice n s)
+        (add (CbDoubleSum (CbWidth n) (CbMatrix n s turn 0))
+             (CbDoubleSum (CbWidth n) (CbMatrix n s turn 1))))))
+  (fn n Nat s Nat turn CbSeries h (CbOrientation turn)
+    (let w (CbWidth n)
+    (let M (CbEntry n s)
+    (let A (CbMatrix n s turn 0)
+    (let B (CbMatrix n s turn 1)
+      (CbDecompose w (CbRows M w) (CbRows A w) (CbRows B w)
+        (fn i Nat (CbDecompose w (M i) (A i) (B i)
+          (fn j Nat (CbOneTurn (M i j) (turn i j) (h i j))))))))))))
+(thm CbTwoFibres
+  (Pi T Type e T test (-> T Nat) x T y T n Nat s Nat turn CbSeries
+    (-> (CbIndicator T e test) (CbOrientation turn)
+        (CbClassFibre T e x n s turn 0) (CbClassFibre T e y n s turn 1)
+        (CbEq (CbLattice n s) (add (test x) (test y)))))
+  (fn T Type e T test (-> T Nat) x T y T n Nat s Nat turn CbSeries
+      h (CbIndicator T e test) ori (CbOrientation turn)
+      a (CbClassFibre T e x n s turn 0) b (CbClassFibre T e y n s turn 1)
+    (let A (CbDoubleSum (CbWidth n) (CbMatrix n s turn 0))
+    (let B (CbDoubleSum (CbWidth n) (CbMatrix n s turn 1))
+      (CbT (CbLattice n s) (add A B) (add (test x) (test y))
+        (CbSeparate n s turn ori)
+        (CbSumPair A B (test x) (test y)
+          (CbSlotCount T e test x n s turn 0 h a) (CbSlotCount T e test y n s turn 1 h b)))))))
+
+; For an inert p the valuation argument excludes every representation.
+; Turn cellwise impossibility into a zero coefficient on both sides.
+(def CbEmpty (-> Nat Prop)
+  (fn n Nat
+    (let w (CbWidth n)
+      (CbAll w (fn i Nat (CbAll w (fn j Nat (Not (CbRep n i j)))))))))
+(thm CbZeroEntries
+  (Pi n Nat f (-> Nat Nat)
+    (-> (CbAll n (fn i Nat (CbEq (f i) 0))) (CbEq (CbCount n f) 0)))
+  (fn n Nat f (-> Nat Nat) h (CbAll n (fn i Nat (CbEq (f i) 0)))
+    (CbT (CbCount n f) (CbCount n (fn i Nat 0)) 0
+      (CbCountAgree n f (fn i Nat 0) h) (CbCountZero n))))
+(thm CbNoEntry
+  (Pi n Nat s Nat i Nat j Nat
+    (-> (Not (CbRep n i j)) (CbEq (CbEntry n s i j) 0)))
+  (fn n Nat s Nat i Nat j Nat ne (Not (CbRep n i j))
+    (let A (CbEntry n s i j)
+    (let P (CbRepr n s i j)
+      (CbEntryBit n s i j (CbEq A 0)
+        (fn e (CbEq A 0) np (Not P) e)
+        (fn e (CbEq A 1) p P
+          (absurd (CbEq A 0) (ne (left (CbRep n i j) (CbEq (CbWeight i j) s) p)))))))))
+(thm CbNoRepresentatives
+  (Pi n Nat s Nat (-> (CbEmpty n) (CbEq (CbLattice n s) 0)))
+  (fn n Nat s Nat empty (CbEmpty n)
+    (let w (CbWidth n)
+    (let M (CbEntry n s)
+    (let N (fn i Nat j Nat (Not (CbRep n i j)))
+    (let R (CbRows M w)
+      (CbZeroEntries w R
+        (CbAllMap w (fn i Nat (CbAll w (N i))) (fn i Nat (CbEq (R i) 0))
+          (fn i Nat row (CbAll w (N i))
+            (CbZeroEntries w (M i)
+              (CbAllMap w (N i) (fn j Nat (CbEq (M i j) 0)) (CbNoEntry n s i) row)))
+          empty))))))))
+
+; Conjugation interchanges the two choices over 2, 3 and p at once.
+; In rotation labels this doubles the count with a fixed prime over 2.
+(def CbDoubleLabel (-> Nat Nat Nat Nat Nat Nat Prop)
+  (fn a Nat b Nat t Nat i Nat j Nat k Nat
+    (CbEq (CbFourIdeals a i b j t k) (mul 2 (add (CbTriple a b t) (CbTriple a b k))))))
+(def CbDoubleAt (-> Nat Nat Nat Prop)
+  (fn a Nat b Nat t Nat (CbDoubleLabel a b t (CbInv a) (CbInv b) (CbInv t))))
+(thm CbDoubleThree
+  (Pi a Nat b Nat t Nat (-> (CbTri a) (CbTri b) (CbTri t) (CbDoubleAt a b t)))
+  (fn a Nat b Nat t Nat ha (CbTri a) hb (CbTri b) ht (CbTri t)
+    (ha (fn x Nat (CbDoubleAt x b t))
+      (hb (fn y Nat (CbDoubleAt 0 y t))
+        (ht (CbDoubleAt 0 0) (CbR 4) (CbR 0) (CbR 0))
+        (ht (CbDoubleAt 0 1) (CbR 0) (CbR 2) (CbR 2))
+        (ht (CbDoubleAt 0 2) (CbR 0) (CbR 2) (CbR 2)))
+      (hb (fn y Nat (CbDoubleAt 1 y t))
+        (ht (CbDoubleAt 1 0) (CbR 0) (CbR 2) (CbR 2))
+        (ht (CbDoubleAt 1 1) (CbR 0) (CbR 2) (CbR 2))
+        (ht (CbDoubleAt 1 2) (CbR 4) (CbR 0) (CbR 0)))
+      (hb (fn y Nat (CbDoubleAt 2 y t))
+        (ht (CbDoubleAt 2 0) (CbR 0) (CbR 2) (CbR 2))
+        (ht (CbDoubleAt 2 1) (CbR 4) (CbR 0) (CbR 0))
+        (ht (CbDoubleAt 2 2) (CbR 0) (CbR 2) (CbR 2))))))
+(thm CbDoublePair
+  (Pi a Nat b Nat t Nat i Nat j Nat k Nat
+    (-> (CbTri a) (CbTri b) (CbTri t)
+        (CbEq i (CbInv a)) (CbEq j (CbInv b)) (CbEq k (CbInv t))
+        (CbDoubleLabel a b t i j k)))
+  (fn a Nat b Nat t Nat i Nat j Nat k Nat ha (CbTri a) hb (CbTri b) ht (CbTri t)
+      hi (CbEq i (CbInv a)) hj (CbEq j (CbInv b)) hk (CbEq k (CbInv t))
+    (subst Nat (CbInv t) k (CbDoubleLabel a b t i j) (CbS k (CbInv t) hk)
+      (subst Nat (CbInv b) j (fn v Nat (CbDoubleLabel a b t i v (CbInv t)))
+        (CbS j (CbInv b) hj)
+        (subst Nat (CbInv a) i (fn u Nat (CbDoubleLabel a b t u (CbInv b) (CbInv t)))
+          (CbS i (CbInv a) hi) (CbDoubleThree a b t ha hb ht))))))
+(thm CbReversePair
+  (Pi b Nat j Nat (-> (CbTri b) (CbEq j (CbInv b)) (CbEq b (CbInv j))))
+  (fn b Nat j Nat hb (CbTri b) hj (CbEq j (CbInv b))
+    (CbT b (CbInv (CbInv b)) (CbInv j)
+      (hb (fn x Nat (CbEq x (CbInv (CbInv x)))) (CbR 0) (CbR 1) (CbR 2))
+      (CbC CbInv (CbInv b) j (CbS j (CbInv b) hj)))))
+(thm CbDoubleClass
+  (Pi T Type op (-> T T T) sigma (-> T Nat) test (-> T Nat)
+      hom (CbHom T op sigma) agree (Pi u T (CbCompatible T sigma test u))
+      tri (Pi u T (CbTri (sigma u))) a T i T b T j T t T k T
+    (-> (CbEq (sigma i) (CbInv (sigma a))) (CbEq (sigma j) (CbInv (sigma b)))
+        (CbEq (sigma k) (CbInv (sigma t)))
+        (CbEq (CbIdeals T op test a i b j t k)
+          (mul 2 (add (test (op (op a b) t)) (test (op (op a b) k)))))))
+  (fn T Type op (-> T T T) sigma (-> T Nat) test (-> T Nat)
+      hom (CbHom T op sigma) agree (Pi u T (CbCompatible T sigma test u))
+      tri (Pi u T (CbTri (sigma u))) a T i T b T j T t T k T
+      ai (CbEq (sigma i) (CbInv (sigma a))) bj (CbEq (sigma j) (CbInv (sigma b)))
+      tk (CbEq (sigma k) (CbInv (sigma t)))
+    (let X (test (op (op a b) t))
+    (let Y (test (op (op a b) k))
+    (let Z (CbFourIdeals (sigma a) (sigma i) (sigma b) (sigma j) (sigma t) (sigma k))
+    (let U (CbTriple (sigma a) (sigma b) (sigma t))
+    (let V (CbTriple (sigma a) (sigma b) (sigma k))
+    (let pairTest (CbProduct T op sigma test hom agree a b)
+      (CbT (CbIdeals T op test a i b j t k) Z (mul 2 (add X Y))
+        (CbCountProducts T op sigma test hom agree a i b j t k)
+        (CbT Z (mul 2 (add U V)) (mul 2 (add X Y))
+          (CbDoublePair (sigma a) (sigma b) (sigma t) (sigma i) (sigma j) (sigma k)
+            (tri a) (tri b) (tri t) ai bj tk)
+          (CbC (mul 2) (add U V) (add X Y)
+            (CbS (add X Y) (add U V) (CbSumPair X Y U V (pairTest t) (pairTest k))))))))))))))
+(thm CbDoubleFibre
+  (Pi T Type e T test (-> T Nat) x T y T z Nat n Nat s Nat turn CbSeries
+    (-> (CbIndicator T e test) (CbOrientation turn)
+        (CbClassFibre T e x n s turn 0) (CbClassFibre T e y n s turn 1)
+        (CbEq z (mul 2 (add (test x) (test y)))) (CbEq z (mul 2 (CbLattice n s)))))
+  (fn T Type e T test (-> T Nat) x T y T z Nat n Nat s Nat turn CbSeries
+      h (CbIndicator T e test) ori (CbOrientation turn)
+      a (CbClassFibre T e x n s turn 0) b (CbClassFibre T e y n s turn 1)
+      dbl (CbEq z (mul 2 (add (test x) (test y))))
+    (let r (add (test x) (test y))
+      (CbT z (mul 2 r) (mul 2 (CbLattice n s)) dbl
+        (CbC (mul 2) r (CbLattice n s)
+          (CbS (CbLattice n s) r (CbTwoFibres T e test x y n s turn h ori a b)))))))
+(thm CbScaleSide
+  (Pi p Nat m Nat x Nat
+    (-> (CbEq x (mul 2 m)) (CbEq (add (CbFour p) (mul 2 x)) (CbFour (add p m)))))
+  (fn p Nat m Nat x Nat h (CbEq x (mul 2 m))
+    (CbT (add (CbFour p) (mul 2 x)) (add (CbFour p) (CbFour m)) (CbFour (add p m))
+      (CbC (add (CbFour p)) (mul 2 x) (CbFour m)
+        (CbT (mul 2 x) (mul 2 (mul 2 m)) (CbFour m)
+          (CbC (mul 2) x (mul 2 m) h)
+          (CbS (CbFour m) (mul 2 (mul 2 m)) (timesAssoc 2 2 m))))
+      (CbS (CbFour (add p m)) (add (CbFour p) (CbFour m)) (timesAdd 4 p m)))))
+(thm CbScalePent
+  (Pi n Nat a Nat b Nat
+    (-> (CbPent n) (CbEq a (mul 2 (CbLattice n 0))) (CbEq b (mul 2 (CbLattice n 1)))
+        (CbBalance (CbEta n 0) (CbEta n 1) a b)))
+  (fn n Nat a Nat b Nat h (CbPent n)
+      pos (CbEq a (mul 2 (CbLattice n 0))) neg (CbEq b (mul 2 (CbLattice n 1)))
+    (let P (CbEta n 0)
+    (let M (CbEta n 1)
+    (let X (CbLattice n 0)
+    (let Y (CbLattice n 1)
+      (CbT (add (CbFour P) (mul 2 b)) (CbFour (add P Y)) (add (CbFour M) (mul 2 a))
+        (CbScaleSide P Y b neg)
+        (CbT (CbFour (add P Y)) (CbFour (add M X)) (add (CbFour M) (mul 2 a))
+          (CbC CbFour (add P Y) (add M X) h)
+          (CbS (add (CbFour M) (mul 2 a)) (CbFour (add M X)) (CbScaleSide M X a pos))))))))))
+
+; Splitting of X^2 + 23 modulo n for the nonexceptional primes.
+(def CbRootD (-> Nat Nat Prop)
+  (fn n Nat d Nat (ModEq n (add (mul d d) 23) 0)))
+(def CbAnisotropic (-> Nat Prop)
+  (fn n Nat (Pi d Nat (Not (CbRootD n d)))))
+
+; Every enumerated coordinate is a positive unit residue, and the
+; coordinate determines its index. Recover the phase modulo twelve.
+(thm CbCoordinateUnit (Pi k Nat (UnitResidue (CbCoordinate k)))
+  (fn k Nat
+    (let q (CbBlock k)
+    (let x (fn r Nat (add (mul 12 q) r))
+    (let same (fn r Nat (witness Nat (fn n Nat (CbEq (x r) (add (mul 12 n) r))) q (CbR (x r))))
+    (let last (fn u Nat (Or (Residue u 7) (Residue u 11)))
+    (let other (fn u Nat (Or (Residue u 5) (last u)))
+    (let skip (fn u Nat (inr (Residue u 1) (other u)))
+    (let skip2 (fn u Nat z (last u) (skip u (inr (Residue u 5) (last u) z)))
+      (CbPhaseRange k (fn i Nat (UnitResidue (x (CbOffset i))))
+        (inl (Residue (x 1) 1) (other (x 1)) (same 1))
+        (skip (x 5) (inl (Residue (x 5) 5) (last (x 5)) (same 5)))
+        (skip2 (x 7) (inl (Residue (x 7) 7) (Residue (x 7) 11) (same 7)))
+        (skip2 (x 11) (inr (Residue (x 11) 7) (Residue (x 11) 11) (same 11)))))))))))))
+(def CbDecode (-> Nat Nat)
+  (fn x Nat (CbIfZero (CbMatches x 1)
+    (CbIfZero (CbMatches x 5) (CbIfZero (CbMatches x 7) 3 2) 1) 0)))
+(thm CbReadPhase
+  (Pi k Nat (CbEq (CbDecode (CbMod 12 (CbCoordinate k))) (CbPhase k)))
+  (fn k Nat
+    (let i (CbPhase k)
+    (let x (CbMod 12 (CbCoordinate k))
+    (let y (CbMod 12 (CbOffset i))
+      (CbT (CbDecode x) (CbDecode y) i
+        (CbC CbDecode x y (CbCoordMod 12 (modPeriod 12) k))
+        (CbPhaseRange k (fn j Nat (CbEq (CbDecode (CbMod 12 (CbOffset j))) j))
+          (CbR 0) (CbR 1) (CbR 2) (CbR 3))))))))
+(thm CbCoordinateInjective
+  (Pi k Nat l Nat (-> (CbEq (CbCoordinate k) (CbCoordinate l)) (CbEq k l)))
+  (fn k Nat l Nat h (CbEq (CbCoordinate k) (CbCoordinate l))
+    (let q (CbBlock k)
+    (let r (CbBlock l)
+    (let i (CbPhase k)
+    (let j (CbPhase l)
+    (let x (CbCoordinate k)
+    (let y (CbCoordinate l)
+    (let f (fn u Nat (CbDecode (CbMod 12 u)))
+    (let phase (CbT i (f x) j
+          (CbS (f x) i (CbReadPhase k))
+          (CbT (f x) (f y) j (CbC f x y h) (CbReadPhase l)))
+    (let block (CbMulCancel 11 q r
+          (CbAddCancel (mul 12 q) (mul 12 r) (CbOffset j)
+            (CbT (add (mul 12 q) (CbOffset j)) x y
+              (CbC (fn z Nat (add (mul 12 q) (CbOffset z))) j i (CbS i j phase)) h)))
+    (let a (add (mul 4 q) i)
+    (let b (add (mul 4 r) j)
+      (CbT k a l (CbS a k (CbRank k))
+        (CbT a b l
+          (CbSumPair (mul 4 q) i (mul 4 r) j (CbC (mul 4) q r block) phase)
+          (CbRank l))))))))))))))))
+(def CbEnumerated (-> Nat Prop)
+  (fn u Nat (Exists Nat (fn k Nat (CbEq (CbCoordinate k) u)))))
+(thm CbIndexWitness
+  (Pi u Nat i Nat
+    (-> (Pi q Nat (EuSlot (add (EuIndex q) i) q i)) (Residue u (CbOffset i))
+        (CbEnumerated u)))
+  (fn u Nat i Nat slot (Pi q Nat (EuSlot (add (EuIndex q) i) q i))
+      h (Residue u (CbOffset i))
+    (h (CbEnumerated u) (fn q Nat e (CbEq u (add (mul 12 q) (CbOffset i)))
+      (let k (add (EuIndex q) i)
+      (let b (CbBlock k)
+      (let j (CbPhase k)
+      (let v (add (mul 12 q) (CbOffset i))
+        (witness Nat (fn k Nat (CbEq (CbCoordinate k) u)) k
+          (CbT (CbCoordinate k) v u
+            (slot q (CbEq (CbCoordinate k) v)
+              (fn a (CbEq b q) r (CbEq j i)
+                (CbSumPair (mul 12 b) (CbOffset j) (mul 12 q) (CbOffset i)
+                  (CbC (mul 12) b q a) (CbC CbOffset j i r))))
+            (CbS u v e)))))))))))
+(thm CbEnumerate (Pi u Nat (-> (UnitResidue u) (CbEnumerated u)))
+  (fn u Nat h (UnitResidue u)
+    (let G (CbEnumerated u)
+    (let end (Or (Residue u 7) (Residue u 11))
+      (h G (CbIndexWitness u 0 EuPhaseZero)
+        (fn rest (Or (Residue u 5) end)
+          (rest G (CbIndexWitness u 1 EuOne)
+            (fn last end (last G (CbIndexWitness u 2 EuTwo)
+                                  (CbIndexWitness u 3 EuThree))))))))))
+
+; k <= 2 P(k), hence the finite support bound includes every solution.
+(thm CbLeInSum (Pi x Nat y Nat (CbLe x (add x y)))
+  (fn x Nat y Nat (witness Nat (fn d Nat (CbEq (add x d) (add x y))) y (CbR (add x y)))))
+(thm CbLeInSumR (Pi x Nat y Nat (CbLe y (add x y)))
+  (fn x Nat y Nat (subst Nat (add y x) (add x y) (CbLe y) (CbComm y x) (CbLeInSum y x))))
+(thm CbLeScale (Pi a Nat x Nat (CbLe x (mul (succ a) x)))
+  (fn a Nat x Nat
+    (subst Nat (add (mul a x) x) (mul (succ a) x) (CbLe x)
+      (CbS (mul (succ a) x) (add (mul a x) x) (timesSucc a x))
+      (CbLeInSumR (mul a x) x))))
+(thm CbLeSq (Pi q Nat (CbLe q (CbSq q)))
+  (cases (fn n Nat (CbLe n (CbSq n))) (CbLeRefl 0) (fn i Nat (CbLeScale i (succ i)))))
+(thm CbBlockBound (Pi q Nat (CbLe (mul 4 q) (mul 2 (mul 6 (CbSq q)))))
+  (fn q Nat
+    (subst Nat (mul 12 (CbSq q)) (mul 2 (mul 6 (CbSq q))) (CbLe (mul 4 q))
+      (timesAssoc 2 6 (CbSq q))
+      (CbLeTrans (mul 4 q) (mul 12 q) (mul 12 (CbSq q))
+        (CbLeMulLeft 4 12 (CbLeInSum 4 8) q)
+        (CbLeMulRight q (CbSq q) 12 (CbLeSq q))))))
+(thm CbPhaseBound (Pi i Nat (-> (CbQuart i) (CbLe i (mul 2 (CbStart i)))))
+  (fn i Nat h (CbQuart i)
+    (h (fn j Nat (CbLe j (mul 2 (CbStart j))))
+       (CbLeRefl 0) (CbLeSucc 1) (CbLeInSum 2 2) (CbLeInSum 3 7))))
+(thm CbIndexBound (Pi k Nat (CbLe k (mul 2 (CbPentagon k))))
+  (fn k Nat
+    (let q (CbBlock k)
+    (let i (CbPhase k)
+    (let X (mul 6 (CbSq q))
+    (let Y (mul (CbOffset i) q)
+    (let Z (CbStart i)
+    (let V (add Y Z)
+    (let W (mul 2 (CbPentagon k))
+      (subst Nat (add (mul 4 q) i) k (fn t Nat (CbLe t W)) (CbRank k)
+        (subst Nat (add (mul 2 X) (mul 2 V)) W (CbLe (add (mul 4 q) i))
+          (CbS W (add (mul 2 X) (mul 2 V)) (timesAdd 2 X V))
+          (CbLeSum (mul 4 q) (mul 2 X) i (mul 2 V)
+            (CbBlockBound q)
+            (CbLeTrans i (mul 2 Z) (mul 2 V) (CbPhaseBound i (CbPhaseRange k))
+              (CbLeMulRight Z V 2 (CbLeInSumR Y Z)))))))))))))))
+(thm CbIndexLimit (Pi k Nat n Nat (-> (CbLe (CbPentagon k) n) (CbLe k (mul 2 n))))
+  (fn k Nat n Nat h (CbLe (CbPentagon k) n)
+    (CbLeTrans k (mul 2 (CbPentagon k)) (mul 2 n)
+      (CbIndexBound k) (CbLeMulRight (CbPentagon k) n 2 h))))
+(thm CbVisit
+  (Pi P (-> Nat Prop) k Nat n Nat (-> (CbLe k n) (P k) (CbSome (succ n) P)))
+  (fn P (-> Nat Prop) k Nat n Nat h (CbLe k n) p (P k)
+    (let G (fn x Nat (CbSome (succ x) P))
+      (h (G n) (fn d Nat e (CbEq (add k d) n)
+        (subst Nat (add k d) n G e
+          (ind (fn i Nat (G (add k i))) (inr (CbSome k P) (P k) p)
+            (fn i Nat ih (G (add k i)) (inl (G (add k i)) (P (add k (succ i))) ih))
+            d)))))))
+(thm CbVisitPair
+  (Pi n Nat P CbTable k Nat l Nat (-> (CbRep n k l) (P k l) (CbNonempty (CbWidth n) P)))
+  (fn n Nat P CbTable k Nat l Nat r (CbRep n k l) p (P k l)
+    (let x (CbPentagon k)
+    (let y (CbPentagon l)
+    (let z (mul 23 y)
+    (let s (add x z)
+    (let e (CbBack (CbEq (CbDegree k l) n) (CbRep n k l) (CbNormIff n k l) r)
+    (let h (subst Nat (succ s) n (CbLe s) e (CbLeSucc s))
+    (let boundX (CbLeTrans x s n (CbLeInSum x z) h)
+    (let boundY (CbLeTrans y z n (CbLeScale 22 y)
+                  (CbLeTrans z s n (CbLeInSumR x z) h))
+      (CbVisit (CbSomeRow (CbWidth n) P) k (mul 2 n) (CbIndexLimit k n boundX)
+        (CbVisit (P k) l (mul 2 n) (CbIndexLimit l n boundY) p))))))))))))
+(thm CbSomeElim
+  (Pi P (-> Nat Prop) n Nat G Prop
+    (-> (CbSome n P) (Pi i Nat (-> (Lt i n) (P i) G)) G))
+  (fn P (-> Nat Prop)
+    (ind (fn n Nat (Pi G Prop (-> (CbSome n P) (Pi i Nat (-> (Lt i n) (P i) G)) G)))
+      (fn G Prop h False f (Pi i Nat (-> (Lt i 0) (P i) G)) (h G))
+      (fn n Nat ih (Pi G Prop (-> (CbSome n P) (Pi i Nat (-> (Lt i n) (P i) G)) G))
+          G Prop h (CbSome (succ n) P) f (Pi i Nat (-> (Lt i (succ n)) (P i) G))
+        (h G
+          (fn u (CbSome n P)
+            (ih G u (fn i Nat e (Lt i n) (f i (ltMore i n e)))))
+          (f n (gap n (succ n) 0 (CbC succ n (add 0 n) (CbS (add 0 n) n (CbAddZero n))))))))))
+(thm CbChoose
+  (Pi n Nat P (-> Nat Prop) G Prop (-> (CbSome n P) (Pi i Nat (-> (P i) G)) G))
+  (fn n Nat P (-> Nat Prop) G Prop h (CbSome n P) f (Pi i Nat (-> (P i) G))
+    (CbSomeElim P n G h (fn i Nat e (Lt i n) (f i)))))
+(thm CbSparseFromUnique
+  (Pi n Nat P (-> Nat Prop)
+    (-> (Pi i Nat j Nat (-> (P i) (P j) (CbEq i j))) (CbSparse n P)))
+  (fn n Nat P (-> Nat Prop) unique (Pi i Nat j Nat (-> (P i) (P j) (CbEq i j)))
+    (CbTabulate n (fn j Nat (-> (CbSome j P) (P j) False))
+      (fn j Nat h (CbSome j P) q (P j)
+        (CbSomeElim P j False h (fn i Nat lt (Lt i j) p (P i)
+          (ltSelf j (subst Nat i j (fn u Nat (Lt u j)) (unique i j p q) lt))))))))
+(def CbSingle (-> CbTable Prop)
+  (fn P CbTable
+    (Pi i Nat j Nat k Nat l Nat (-> (P i j) (P k l) (And (CbEq i k) (CbEq j l))))))
+(thm CbUniqueFromSingle
+  (Pi n Nat P CbTable (-> (CbSingle P) (CbUnique n P)))
+  (fn n Nat P CbTable single (CbSingle P)
+    (let rows (CbSomeRow n P)
+      (pair (CbSparse n rows) (Pi i Nat (CbSparse n (P i)))
+        (CbSparseFromUnique n rows (fn i Nat k Nat a (rows i) b (rows k)
+          (CbChoose n (P i) (CbEq i k) a (fn j Nat x (P i j)
+            (CbChoose n (P k) (CbEq i k) b (fn l Nat y (P k l)
+              (left (CbEq i k) (CbEq j l) (single i j k l x y))))))))
+        (fn i Nat (CbSparseFromUnique n (P i) (fn j Nat l Nat x (P i j) y (P i l)
+          (right (CbEq i i) (CbEq j l) (single i j i l x y)))))))))
+
+; Given a root d of X^2 + 23, distinguish the prime indexed by d
+; from its conjugate. The sign of u is the one giving U=v modulo 4.
+; The ideal indexed by d has U=dv modulo n in this convention.
+(def CbBranch (-> Nat Nat CbSeries)
+  (fn n Nat d Nat u Nat v Nat
+    (let z (mul d v)
+    (let match (CbIfZero (CbSameRem 4 u v) (CbSameRem n (add u z) 0) (CbSameRem n u z))
+      (CbIfZero match 1 0)))))
+(def CbTurn (-> Nat Nat CbSeries)
+  (fn n Nat d Nat k Nat l Nat
+    (CbBranch n d (CbCoordinate k) (CbCoordinate l))))
+(thm CbOrientationBit
+  (Pi x Nat (Or (CbEq (CbIfZero x 1 0) 0) (CbEq (CbIfZero x 1 0) 1)))
+  (cases (fn x Nat (Or (CbEq (CbIfZero x 1 0) 0) (CbEq (CbIfZero x 1 0) 1)))
+    (inr (CbEq 1 0) (CbEq 1 1) (CbR 1))
+    (fn k Nat (inl (CbEq 0 0) (CbEq 0 1) (CbR 0)))))
+(thm CbOrientationTurn (Pi n Nat d Nat (CbOrientation (CbTurn n d)))
+  (fn n Nat d Nat k Nat l Nat
+    (let u (CbCoordinate k)
+    (let v (CbCoordinate l)
+    (let z (mul d v)
+      (CbOrientationBit
+        (CbIfZero (CbSameRem 4 u v) (CbSameRem n (add u z) 0) (CbSameRem n u z))))))))
+
+; These predicates on raw integer coordinates contain neither power
+; series nor pentagonal indices. UnitResidue means 1, 5, 7 or 11 mod 12.
+(def CbNormEq (-> Nat CbTable)
+  (fn n Nat u Nat v Nat (CbEq (add (CbSq u) (mul 23 (CbSq v))) (mul 24 n))))
+(def CbLocation (-> Nat Nat Nat Nat CbTable)
+  (fn n Nat d Nat s Nat b Nat u Nat v Nat
+    (And (And (CbNormEq n u v) (CbEq (CbSide u v) s)) (CbEq (CbBranch n d u v) b))))
+(def CbGeneratorAt (-> Nat Nat Nat Nat CbTable)
+  (fn n Nat d Nat s Nat b Nat u Nat v Nat
+    (And (And (UnitResidue u) (UnitResidue v)) (CbLocation n d s b u v))))
+(def CbThere (-> CbTable Prop)
+  (fn P CbTable (Exists Nat (fn u Nat (Exists Nat (P u))))))
+(def CbClassNorm (Pi T Type (-> T T Nat Nat Nat Nat Prop))
+  (fn T Type e T z T n Nat d Nat s Nat b Nat
+    (let P (CbGeneratorAt n d s b)
+      (And (CbSingle P) (CbIff (CbThere P) (Eq T z e))))))
+(thm CbSlotGenerator
+  (Pi n Nat d Nat s Nat b Nat k Nat l Nat
+    (-> (CbSlot n s (CbTurn n d) b k l)
+        (CbGeneratorAt n d s b (CbCoordinate k) (CbCoordinate l))))
+  (fn n Nat d Nat s Nat b Nat k Nat l Nat
+    (let u (CbCoordinate k)
+    (let v (CbCoordinate l)
+      (pair (And (UnitResidue u) (UnitResidue v)) (CbLocation n d s b u v)
+        (pair (UnitResidue u) (UnitResidue v) (CbCoordinateUnit k) (CbCoordinateUnit l)))))))
+(thm CbSlotSingle
+  (Pi n Nat d Nat s Nat b Nat
+    (-> (CbSingle (CbGeneratorAt n d s b)) (CbSingle (CbSlot n s (CbTurn n d) b))))
+  (fn n Nat d Nat s Nat b Nat h (CbSingle (CbGeneratorAt n d s b))
+      i Nat j Nat k Nat l Nat x (CbSlot n s (CbTurn n d) b i j) y (CbSlot n s (CbTurn n d) b k l)
+    (let F CbCoordinate
+    (let f (CbSlotGenerator n d s b)
+      (h (F i) (F j) (F k) (F l) (f i j x) (f k l y)
+        (And (CbEq i k) (CbEq j l))
+        (fn a (CbEq (F i) (F k)) b (CbEq (F j) (F l))
+          (pair (CbEq i k) (CbEq j l) (CbCoordinateInjective i k a)
+                                      (CbCoordinateInjective j l b))))))))
+(thm CbIndexThere
+  (Pi n Nat d Nat s Nat b Nat
+    (-> (CbNonempty (CbWidth n) (CbSlot n s (CbTurn n d) b)) (CbThere (CbGeneratorAt n d s b))))
+  (fn n Nat d Nat s Nat b Nat
+    (let w (CbWidth n)
+    (let Q (CbSlot n s (CbTurn n d) b)
+    (let P (CbGeneratorAt n d s b)
+    (let G (CbThere P)
+      (fn h (CbNonempty w Q)
+        (CbChoose w (CbSomeRow w Q) G h (fn k Nat row (CbSome w (Q k))
+          (CbChoose w (Q k) G row (fn l Nat p (Q k l)
+            (witness Nat (fn u Nat (Exists Nat (P u))) (CbCoordinate k)
+              (witness Nat (P (CbCoordinate k)) (CbCoordinate l)
+                (CbSlotGenerator n d s b k l p))))))))))))))
+(thm CbReachSlot
+  (Pi n Nat d Nat s Nat b Nat k Nat l Nat
+    (-> (CbSlot n s (CbTurn n d) b k l)
+        (CbNonempty (CbWidth n) (CbSlot n s (CbTurn n d) b))))
+  (fn n Nat d Nat s Nat b Nat k Nat l Nat h (CbSlot n s (CbTurn n d) b k l)
+    (let entry (left (CbRepr n s k l) (CbEq (CbTurn n d k l) b) h)
+      (CbVisitPair n (CbSlot n s (CbTurn n d) b) k l
+        (left (CbRep n k l) (CbEq (CbWeight k l) s) entry) h))))
+(thm CbThereIndex
+  (Pi n Nat d Nat s Nat b Nat
+    (-> (CbThere (CbGeneratorAt n d s b)) (CbNonempty (CbWidth n) (CbSlot n s (CbTurn n d) b))))
+  (fn n Nat d Nat s Nat b Nat
+    (let P (CbGeneratorAt n d s b)
+    (let L (CbLocation n d s b)
+    (let G (CbNonempty (CbWidth n) (CbSlot n s (CbTurn n d) b))
+    (let F CbCoordinate
+      (fn h (CbThere P)
+        (h G (fn u Nat row (Exists Nat (P u))
+        (row G (fn v Nat q (P u v)
+        (q G (fn both (And (UnitResidue u) (UnitResidue v)) r (L u v)
+        (both G (fn x (UnitResidue u) y (UnitResidue v)
+        (CbEnumerate u x G (fn k Nat e (CbEq (F k) u)
+        (CbEnumerate v y G (fn l Nat f (CbEq (F l) v)
+          (CbReachSlot n d s b k l
+            (subst Nat v (F l) (L (F k)) (CbS (F l) v f)
+              (subst Nat u (F k) (fn z Nat (L z v)) (CbS (F k) u e) r))))))))))))))))))))))
+(thm CbGeometricFibre
+  (Pi T Type e T z T n Nat d Nat s Nat b Nat
+    (-> (CbClassNorm T e z n d s b) (CbClassFibre T e z n s (CbTurn n d) b)))
+  (fn T Type e T z T n Nat d Nat s Nat b Nat h (CbClassNorm T e z n d s b)
+    (let P (CbGeneratorAt n d s b)
+    (let Q (CbSlot n s (CbTurn n d) b)
+    (let w (CbWidth n)
+    (let A (CbThere P)
+    (let B (CbNonempty w Q)
+    (let U (Eq T z e)
+    (let spec (right (CbSingle P) (CbIff A U) h)
+      (pair (CbUnique w Q) (CbIff B U)
+        (CbUniqueFromSingle w Q (CbSlotSingle n d s b (left (CbSingle P) (CbIff A U) h)))
+        (CbBoth B U
+          (fn x B (CbFwd A U spec (CbIndexThere n d s b x)))
+          (fn x U (CbThereIndex n d s b (CbBack A U spec x))))))))))))))
+
+; At a prime away from 2 and 3 the form cannot vanish on a
+; solution with both coordinates divisible by p. Otherwise p^2 divides 24p.
+(thm CbStrictStep (Pi r Nat p Nat (-> (Lt r p) (Not (CbEq (succ r) p)) (Lt (succ r) p)))
+  (fn r Nat p Nat h (Lt r p) ne (Not (CbEq (succ r) p))
+    (ltSplit r p h (Lt (succ r) p)
+      (fn e (CbEq p (succ r)) (absurd (Lt (succ r) p) (ne (CbS p (succ r) e))))
+      (fn lt (Lt (succ r) p) lt))))
+(thm CbNonzeroSmall (Pi p Nat k Nat (-> (Lt (succ k) p) (Not (ModEq p (succ k) 0))))
+  (fn p Nat k Nat small (Lt (succ k) p) e (ModEq p (succ k) 0)
+    (CbNoZero k (CbT (succ k) (CbMod p (succ k)) 0
+      (CbS (CbMod p (succ k)) (succ k) (modSmall p (succ k) small)) e))))
+(thm CbNonzeroProduct
+  (Pi p Nat x Nat y Nat
+    (-> (Prime p) (Not (ModEq p x 0)) (Not (ModEq p y 0)) (Not (ModEq p (mul x y) 0))))
+  (fn p Nat x Nat y Nat prime (Prime p)
+      a (Not (ModEq p x 0)) b (Not (ModEq p y 0)) h (ModEq p (mul x y) 0)
+    (modDomain p x y prime h False a b)))
+(thm CbNonzero24
+  (Pi p Nat (-> (Prime p) (Not (CbEq 2 p)) (Not (CbEq 3 p)) (Not (ModEq p 24 0))))
+  (fn p Nat prime (Prime p) ne2 (Not (CbEq 2 p)) ne3 (Not (CbEq 3 p))
+    (let h (CbStrictStep 1 p (primeLarge p prime) ne2)
+    (let x (CbNonzeroSmall p 1 h)
+    (let y (CbNonzeroSmall p 2 (CbStrictStep 2 p h ne3))
+      (CbNonzeroProduct p 2 12 prime x
+        (CbNonzeroProduct p 2 6 prime x
+          (CbNonzeroProduct p 2 3 prime x y))))))))
+(def CbBinary (-> Nat Nat Nat)
+  (fn u Nat v Nat (add (CbSq u) (mul 23 (CbSq v)))))
+(thm CbScaleBinary (Pi m Nat u Nat v Nat
+    (CbEq (CbBinary (mul m u) (mul m v)) (mul (CbSq m) (CbBinary u v))))
+  (fn m Nat u Nat v Nat
+    (let r (CbSq m)
+    (let x (CbSq u)
+    (let y (CbSq v)
+    (let z (mul 23 y)
+    (let s (add (mul r x) (mul r z))
+      (CbT (CbBinary (mul m u) (mul m v)) s (mul r (CbBinary u v))
+        (CbSumPair (CbSq (mul m u)) (mul 23 (CbSq (mul m v))) (mul r x) (mul r z)
+          (CbSquareProduct m u)
+          (CbT (mul 23 (CbSq (mul m v))) (mul 23 (mul r y)) (mul r z)
+            (CbC (mul 23) (CbSq (mul m v)) (mul r y) (CbSquareProduct m v))
+            (CbTimesSwap 23 r y)))
+        (CbS (mul r (CbBinary u v)) s (timesAdd r x z))))))))))
+(thm CbCancelPrime
+  (Pi p Nat (-> (Lt 0 p) (Pi x Nat y Nat (-> (CbEq (mul p x) (mul p y)) (CbEq x y)))))
+  (cases (fn p Nat (-> (Lt 0 p) (Pi x Nat y Nat (-> (CbEq (mul p x) (mul p y)) (CbEq x y)))))
+    (fn lt (Lt 0 0) x Nat y Nat h (CbEq (mul 0 x) (mul 0 y)) (absurd (CbEq x y) (ltSelf 0 lt)))
+    (fn k Nat lt (Lt 0 (succ k)) (CbMulCancel k))))
+(thm CbTwice
+  (Pi p Nat a Nat b Nat
+    (-> (Lt 0 p) (CbNormEq p (mul p a) (mul p b)) (ModEq p 24 0)))
+  (fn p Nat a Nat b Nat pos (Lt 0 p) h (CbNormEq p (mul p a) (mul p b))
+    (let c (CbBinary a b)
+    (let R (CbBinary (mul p a) (mul p b))
+    (let v (mul p c)
+    (let w (mul (CbSq p) c)
+    (let eq (CbT (mul p 24) R (mul p v)
+          (CbT (mul p 24) (mul 24 p) R (timesComm p 24) (CbS R (mul 24 p) h))
+          (CbT R w (mul p v) (CbScaleBinary p a b) (timesAssoc p p c)))
+      (CbT (CbMod p 24) (CbMod p v) 0
+        (modMap p 24 v (CbCancelPrime p pos 24 v eq))
+        (CbT (CbMod p v) (CbMod p (mul c p)) 0 (modMap p v (mul c p) (timesComm p c))
+          (modMultiple p c))))))))))
+(thm CbNoCommon
+  (Pi p Nat u Nat v Nat
+    (-> (Lt 0 p) (Not (ModEq p 24 0)) (CbNormEq p u v) (ModEq p u 0) (ModEq p v 0) False))
+  (fn p Nat u Nat v Nat pos (Lt 0 p) nz (Not (ModEq p 24 0))
+      h (CbNormEq p u v) x (ModEq p u 0) y (ModEq p v 0)
+    (divMod p u pos x False (fn a Nat e (CbEq (mul a p) u)
+    (divMod p v pos y False (fn b Nat f (CbEq (mul b p) v)
+      (nz (CbTwice p a b pos
+        (subst Nat v (mul p b) (CbNormEq p (mul p a))
+          (CbT v (mul b p) (mul p b) (CbS (mul b p) v f) (timesComm b p))
+          (subst Nat u (mul p a) (fn t Nat (CbNormEq p t v))
+            (CbT u (mul a p) (mul p a) (CbS (mul a p) u e) (timesComm a p)) h))))))))))
+(thm CbNormDiv (Pi p Nat u Nat v Nat (-> (CbNormEq p u v) (ModEq p (CbBinary u v) 0)))
+  (fn p Nat u Nat v Nat h (CbNormEq p u v)
+    (CbT (CbMod p (CbBinary u v)) (CbMod p (mul 24 p)) 0
+      (modMap p (CbBinary u v) (mul 24 p) h) (modMultiple p 24))))
+(thm CbSecondUnit
+  (Pi p Nat u Nat v Nat
+    (-> (Prime p) (Not (ModEq p 24 0)) (CbNormEq p u v) (Not (ModEq p v 0))))
+  (fn p Nat u Nat v Nat prime (Prime p) nz (Not (ModEq p 24 0))
+      h (CbNormEq p u v) z (ModEq p v 0)
+    (let x (CbSq u)
+    (let y (mul 23 (CbSq v))
+    (let m (CbMod p)
+    (let b (modMulLeft p (CbSq v) 0 23 (modMulLeft p v 0 v z))
+    (let a (CbT (m x) (m (add x y)) 0
+               (CbS (m (add x y)) (m x) (modAddLeft p y 0 x b)) (CbNormDiv p u v h))
+    (let id (fn w (ModEq p u 0) w)
+      (CbNoCommon p u v (primePos p prime) nz h
+        (modDomain p u u prime a (ModEq p u 0) id id) z)))))))))
+(thm CbRescaleNorm
+  (Pi p Nat u Nat v Nat m Nat (-> (CbNormEq p u v)
+    (ModEq p (CbBinary (mul m u) (mul m v)) 0)))
+  (fn p Nat u Nat v Nat m Nat h (CbNormEq p u v)
+    (let x (CbBinary (mul m u) (mul m v))
+    (let y (mul (CbSq m) (CbBinary u v))
+      (CbT (CbMod p x) (CbMod p y) 0
+        (modMap p x y (CbScaleBinary m u v))
+        (modMulLeft p (CbBinary u v) 0 (CbSq m) (CbNormDiv p u v h)))))))
+(thm CbRatio
+  (Pi p Nat u Nat v Nat m Nat
+    (-> (CbNormEq p u v) (ModEq p (mul m v) 1) (CbRootD p (mul m u))))
+  (fn p Nat u Nat v Nat m Nat h (CbNormEq p u v) unit (ModEq p (mul m v) 1)
+    (let x (mul m u)
+    (let y (mul m v)
+    (let r (CbBinary x y)
+    (let s (add (CbSq x) 23)
+      (CbT (CbMod p s) (CbMod p r) 0
+        (CbS (CbMod p r) (CbMod p s)
+          (modAddLeft p (mul 23 (CbSq y)) 23 (CbSq x)
+            (modMulLeft p (CbSq y) 1 23 (modMul p y y 1 1 unit unit))))
+        (CbRescaleNorm p u v m h))))))))
+(thm CbNormSplits
+  (Pi p Nat u Nat v Nat
+    (-> (Prime p) (Not (ModEq p 24 0)) (CbNormEq p u v) (Exists Nat (CbRootD p))))
+  (fn p Nat u Nat v Nat prime (Prime p) nz (Not (ModEq p 24 0)) h (CbNormEq p u v)
+    (let ne (CbSecondUnit p u v prime nz h)
+    (let unit (primeUnit p v prime (fn d (Divides p v) (ne (modDiv p v d))))
+      (modUnit p v unit (Exists Nat (CbRootD p))
+        (fn m Nat z (ModEq p (mul m v) 1)
+          (witness Nat (CbRootD p) (mul m u) (CbRatio p u v m h z))))))))
+(thm CbInertEmpty
+  (Pi p Nat (-> (Prime p) (Not (CbEq 2 p)) (Not (CbEq 3 p)) (CbAnisotropic p) (CbEmpty p)))
+  (fn p Nat prime (Prime p) ne2 (Not (CbEq 2 p)) ne3 (Not (CbEq 3 p)) inert (CbAnisotropic p)
+    (let w (CbWidth p)
+    (let nz (CbNonzero24 p prime ne2 ne3)
+    (let N (fn i Nat j Nat (Not (CbRep p i j)))
+      (CbTabulate w (fn i Nat (CbAll w (N i)))
+        (fn i Nat (CbTabulate w (N i) (fn j Nat h (CbRep p i j)
+          (CbNormSplits p (CbCoordinate i) (CbCoordinate j) prime nz h False inert))))))))))
+
+; Constructive case split. Searching representatives 0,...,p-1
+; decides the existence of any square root of the discriminant.
+(def CbNoRootBelow (-> Nat Nat Prop)
+  (fn p Nat n Nat (Pi d Nat (-> (Lt d n) (Not (CbRootD p d))))))
+(thm CbTryD
+  (Pi p Nat n Nat (Or (Exists Nat (CbRootD p)) (CbNoRootBelow p n)))
+  (fn p Nat
+    (let P (Exists Nat (CbRootD p))
+    (let N (CbNoRootBelow p)
+    (let B (fn n Nat (Or P (N n)))
+      (ind B
+        (inr P (N 0)
+          (fn d Nat h (Lt d 0) r (CbRootD p d)
+            (h False (fn k Nat e (CbEq 0 (succ (add k d)))
+              (zeroNotPos (add k d) e)))))
+        (fn n Nat ih (B n)
+          (let G (B (succ n))
+            (ih G (inl P (N (succ n)))
+              (fn below (N n)
+                (CbDecide (CbMod p (add (mul n n) 23)) 0 G
+                  (fn yes (CbRootD p n) (inl P (N (succ n)) (witness Nat (CbRootD p) n yes)))
+                  (fn no (Not (CbRootD p n))
+                    (inr P (N (succ n))
+                      (fn d Nat h (Lt d (succ n)) r (CbRootD p d)
+                        (ltSplit d (succ n) h False
+                          (fn e (CbEq (succ n) (succ d))
+                            (no (subst Nat d n (CbRootD p)
+                                  (CbS n d (injectSucc n d e)) r)))
+                          (fn lt (Lt (succ d) (succ n))
+                            (below d
+                              (lt (Lt d n) (fn j Nat eq (CbEq (succ n) (succ (add j (succ d))))
+                                (gap d n j (injectSucc n (succ (add j d)) eq))))
+                              r)))))))))))))))))
+(thm CbSplitOrInert
+  (Pi p Nat (-> (Prime p) (Or (Exists Nat (CbRootD p)) (CbAnisotropic p))))
+  (fn p Nat prime (Prime p)
+    (let pos (primePos p prime)
+    (let P (Exists Nat (CbRootD p))
+      (CbTryD p p (Or P (CbAnisotropic p))
+        (inl P (CbAnisotropic p))
+        (fn h (CbNoRootBelow p p)
+          (inr P (CbAnisotropic p)
+            (fn d Nat r (CbRootD p d)
+              (let u (CbMod p d)
+              (let i (modIdem p pos d)
+                (h u (modBound p pos d)
+                  (CbT (CbMod p (add (mul u u) 23)) (CbMod p (add (mul d d) 23)) 0
+                    (modAddRight p (mul u u) (mul d d) 23 (modMul p u u d d i i))
+                    r))))))))))))
+
+; Products of opposite coordinates are strictly smaller than 6p.
+; In fact 23 (uy)^2 <= (24p)^2 = 16 (6p)^2.
+(thm CbStrictToLt (Pi x Nat y Nat (-> (CbStrict x y) (Lt x y)))
+  (fn x Nat y Nat h (CbStrict x y)
+    (h (Lt x y) (fn d Nat e (CbEq (add (succ x) d) y)
+      (gap x y d (CbT y (add (succ x) d) (succ (add d x))
+        (CbS (add (succ x) d) y e) (CbComm (succ x) d)))))))
+(thm CbLtToStrict (Pi x Nat y Nat (-> (Lt x y) (CbStrict x y)))
+  (fn x Nat y Nat h (Lt x y)
+    (h (CbStrict x y) (fn d Nat e (CbEq y (succ (add d x)))
+      (witness Nat (fn k Nat (CbEq (add (succ x) k) y)) d
+        (CbT (add (succ x) d) (succ (add d x)) y
+          (CbComm (succ x) d) (CbS y (succ (add d x)) e)))))))
+(thm CbConflict (Pi x Nat y Nat (-> (CbStrict x y) (CbLe y x) False))
+  (fn x Nat y Nat h (CbStrict x y) e (CbLe y x)
+    (ltSelf x (CbStrictToLt x x (CbLeTrans (succ x) y x h e)))))
+(thm CbLeFactor (Pi a Nat b Nat x Nat y Nat
+    (-> (CbLe a b) (CbLe x y) (CbLe (mul a x) (mul b y))))
+  (fn a Nat b Nat x Nat y Nat h (CbLe a b) e (CbLe x y)
+    (CbLeTrans (mul a x) (mul b x) (mul b y)
+      (CbLeMulLeft a b h x) (CbLeMulRight x y b e))))
+(thm CbEqLe (Pi x Nat y Nat (-> (CbEq x y) (CbLe x y)))
+  (fn x Nat y Nat h (CbEq x y) (subst Nat x y (CbLe x) h (CbLeRefl x))))
+(thm CbStrictFactor
+  (Pi a Nat b Nat z Nat
+    (-> (CbStrict a b) (CbStrict 0 z) (CbStrict (mul a z) (mul b z))))
+  (fn a Nat b Nat z Nat h (CbStrict a b) pos (CbStrict 0 z)
+    (let x (mul a z)
+    (let y (mul (succ a) z)
+      (CbLeTrans (succ x) y (mul b z)
+        (subst Nat (add x z) y (CbLe (succ x)) (CbS y (add x z) (timesSucc a z))
+          (CbLeAdd 1 z x pos))
+        (CbLeMulLeft (succ a) b h z))))))
+(thm CbSquarePositive (Pi a Nat (-> (CbStrict 0 a) (CbStrict 0 (CbSq a))))
+  (fn a Nat h (CbStrict 0 a) (CbLeFactor 1 a 1 a h h)))
+(thm CbStrictSquare (Pi x Nat y Nat (-> (CbStrict x y) (CbStrict (CbSq x) (CbSq y))))
+  (fn x Nat y Nat h (CbStrict x y)
+    (let pos (CbLeTrans 1 (succ x) y (CbLeLift 0 x (CbLeZero x)) h)
+    (let weak (CbLeTrans x (succ x) y (CbLeSucc x) h)
+      (CbLeTrans (succ (CbSq x)) (succ (mul x y)) (CbSq y)
+        (CbLeLift (CbSq x) (mul x y) (CbLeMulRight x y x weak))
+        (CbStrictFactor x y y h pos))))))
+(thm CbSquareOrder
+  (Pi x Nat y Nat (-> (CbLe (CbSq x) (CbSq y)) (CbLe x y)))
+  (fn x Nat y Nat h (CbLe (CbSq x) (CbSq y))
+    (CbOrder x y (CbLe x y) (fn e (CbLe x y) e)
+      (fn e (CbStrict y x)
+        (absurd (CbLe x y) (CbConflict (CbSq y) (CbSq x) (CbStrictSquare y x e) h))))))
+(thm CbLeSymmetric (Pi x Nat y Nat (-> (CbLe x y) (CbLe y x) (CbEq x y)))
+  (fn x Nat y Nat a (CbLe x y) b (CbLe y x)
+    (a (CbEq x y) (fn d Nat h (CbEq (add x d) y)
+      (cases (fn k Nat (-> (CbEq (add x k) y) (CbEq x y)))
+        (fn e (CbEq x y) e)
+        (fn k Nat e (CbEq (succ (add x k)) y)
+          (absurd (CbEq x y) (CbConflict x y
+            (subst Nat (succ (add x k)) y (CbLe (succ x)) e
+              (CbLeLift x (add x k) (CbLeInSum x k))) b)))
+        d h)))))
+(thm CbSquareInjective (Pi x Nat y Nat (-> (CbEq (CbSq x) (CbSq y)) (CbEq x y)))
+  (fn x Nat y Nat h (CbEq (CbSq x) (CbSq y))
+    (let a (CbSq x)
+    (let b (CbSq y)
+      (CbLeSymmetric x y (CbSquareOrder x y (CbEqLe a b h))
+        (CbSquareOrder y x (CbEqLe b a (CbS a b h))))))))
+(thm CbCrossLimit (Pi p Nat u Nat v Nat x Nat y Nat
+    (-> (CbNormEq p u v) (CbNormEq p x y)
+        (CbLe (mul 23 (CbSq (mul u y))) (mul 16 (CbSq (mul 6 p))))))
+  (fn p Nat u Nat v Nat x Nat y Nat h (CbNormEq p u v) r (CbNormEq p x y)
+    (let a (CbSq u)
+    (let b (CbSq y)
+    (let c (mul 23 b)
+    (let m (mul 24 p)
+    (let n (mul 6 p)
+    (let f (mul 23 (CbSq (mul u y)))
+    (let g (mul 16 (CbSq n))
+    (let leftEq (CbT f (mul 23 (mul a b)) (mul a c)
+                   (CbC (mul 23) (CbSq (mul u y)) (mul a b) (CbSquareProduct u y))
+                   (CbTimesSwap 23 a b))
+    (let rightEq (CbT (CbSq m) (CbSq (mul 4 n)) g
+                   (CbC CbSq m (mul 4 n) (timesAssoc 4 6 p))
+                   (CbSquareProduct 4 n))
+      (subst Nat (mul a c) f (fn z Nat (CbLe z g)) (CbS f (mul a c) leftEq)
+        (subst Nat (CbSq m) g (CbLe (mul a c)) rightEq
+          (CbLeFactor a m c m
+            (subst Nat (CbBinary u v) m (CbLe a) h (CbLeInSum a (mul 23 (CbSq v))))
+            (subst Nat (CbBinary x y) m (CbLe c) r (CbLeInSumR (CbSq x) c))))))))))))))))
+(thm CbCrossBound (Pi p Nat u Nat v Nat x Nat y Nat
+    (-> (Lt 0 p) (CbNormEq p u v) (CbNormEq p x y) (CbStrict (mul u y) (mul 6 p))))
+  (fn p Nat u Nat v Nat x Nat y Nat pos (Lt 0 p) a (CbNormEq p u v) b (CbNormEq p x y)
+    (let m (mul 6 p)
+    (let z (mul u y)
+    (let t (CbSq m)
+    (let w (CbSq z)
+    (let small (CbCrossLimit p u v x y a b)
+    (let positive (CbSquarePositive m (CbLeTrans 1 p m (CbLtToStrict 0 p pos) (CbLeScale 5 p)))
+      (CbOrder m z (CbStrict z m)
+        (fn h (CbLe m z)
+          (absurd (CbStrict z m)
+            (CbConflict (mul 16 t) (mul 23 t)
+              (CbStrictFactor 16 23 t (CbLeInSum 17 6) positive)
+              (CbLeTrans (mul 23 t) (mul 23 w) (mul 16 t)
+                (CbLeMulRight t w 23 (CbLeSquare m z h)) small))))
+        (fn h (CbStrict z m) h))))))))))
+
+; Equal cross products imply equal coordinates by homogeneity and
+; injectivity of the square on naturals. Both sides have norm 24p.
+(thm CbScaleSolution (Pi p Nat u Nat v Nat m Nat
+    (-> (CbNormEq p u v) (CbEq (CbBinary (mul m u) (mul m v)) (mul (mul 24 p) (CbSq m)))))
+  (fn p Nat u Nat v Nat m Nat h (CbNormEq p u v)
+    (let s (CbSq m)
+    (let c (CbBinary u v)
+    (let N (mul 24 p)
+      (CbT (CbBinary (mul m u) (mul m v)) (mul s c) (mul N s)
+        (CbScaleBinary m u v)
+        (CbT (mul s c) (mul s N) (mul N s) (CbC (mul s) c N h) (timesComm s N))))))))
+(thm CbCompareScale
+  (Pi p Nat u Nat v Nat x Nat y Nat m Nat n Nat
+    (-> (Lt 0 p) (CbNormEq p u v) (CbNormEq p x y)
+        (CbEq (mul m u) (mul n x)) (CbEq (mul m v) (mul n y)) (CbEq m n)))
+  (fn p Nat u Nat v Nat x Nat y Nat m Nat n Nat pos (Lt 0 p)
+      h (CbNormEq p u v) r (CbNormEq p x y)
+      same (CbEq (mul m u) (mul n x)) also (CbEq (mul m v) (mul n y))
+    (let N (mul 24 p)
+    (let U (mul m u)
+    (let V (mul m v)
+    (let X (mul n x)
+    (let Y (mul n y)
+    (let A (CbBinary U V)
+    (let B (CbBinary X Y)
+    (let nz (CbStrictToLt 0 N (CbLeTrans 1 p N (CbLtToStrict 0 p pos) (CbLeScale 23 p)))
+      (CbSquareInjective m n
+        (CbCancelPrime N nz (CbSq m) (CbSq n)
+          (CbT (mul N (CbSq m)) A (mul N (CbSq n))
+            (CbS A (mul N (CbSq m)) (CbScaleSolution p u v m h))
+            (CbT A B (mul N (CbSq n))
+              (CbT A (CbBinary X V) B
+                (CbC (fn t Nat (CbBinary t V)) U X same)
+                (CbC (CbBinary X) V Y also))
+              (CbScaleSolution p x y n r)))))))))))))))
+(thm CbProportional
+  (Pi p Nat u Nat v Nat x Nat y Nat
+    (-> (Lt 0 p) (CbNormEq p u v) (CbNormEq p x y) (CbEq (mul u y) (mul x v))
+        (And (CbEq u x) (CbEq v y))))
+  (fn p Nat u Nat v Nat x Nat y Nat pos (Lt 0 p) h (CbNormEq p u v) r (CbNormEq p x y)
+      e (CbEq (mul u y) (mul x v))
+    (let scale (CbCompareScale p x y u v)
+      (pair (CbEq u x) (CbEq v y)
+        (scale u x pos r h (timesComm u x) e)
+        (scale v y pos r h
+          (CbT (mul v x) (mul x v) (mul y u) (timesComm v x)
+            (CbT (mul x v) (mul u y) (mul y u)
+              (CbS (mul u y) (mul x v) e) (timesComm u y)))
+          (timesComm v y))))))
+
+; Cancel a common addend by adding its additive inverse modulo m.
+(def CbNeg (-> Nat Nat Nat) (fn m Nat a Nat (mul a (CbPred m))))
+(thm CbUndoMod
+  (Pi m Nat x Nat y Nat (-> (Lt 0 m) (ModEq m (add (add x y) (CbNeg m y)) x)))
+  (fn m Nat x Nat y Nat pos (Lt 0 m)
+    (let z (CbNeg m y)
+    (let r (CbMod m)
+      (CbT (r (add (add x y) z)) (r (add x (add y z))) (r x)
+        (modMap m (add (add x y) z) (add x (add y z)) (CbAssoc x y z))
+        (modAddLeft m (add y z) 0 x (modNegative m pos y)))))))
+(thm CbModCancel
+  (Pi m Nat x Nat y Nat z Nat
+    (-> (Lt 0 m) (ModEq m (add x z) (add y z)) (ModEq m x y)))
+  (fn m Nat x Nat y Nat z Nat pos (Lt 0 m) h (ModEq m (add x z) (add y z))
+    (let w (CbNeg m z)
+    (let r (CbMod m)
+    (let a (r (add (add x z) w))
+    (let b (r (add (add y z) w))
+      (CbT (r x) a (r y) (CbS a (r x) (CbUndoMod m x z pos))
+        (CbT a b (r y)
+          (modAddRight m (add x z) (add y z) w h) (CbUndoMod m y z pos)))))))))
+(thm CbModDiff
+  (Pi m Nat a Nat b Nat c Nat (-> (Lt 0 m) (CbEq a (add c b)) (ModEq m a b) (ModEq m c 0)))
+  (fn m Nat a Nat b Nat c Nat pos (Lt 0 m) e (CbEq a (add c b)) h (ModEq m a b)
+    (let r (CbMod m)
+      (CbModCancel m c 0 b pos
+        (CbT (r (add c b)) (r a) (r (add 0 b))
+          (modMap m (add c b) a (CbS a (add c b) e))
+          (CbT (r a) (r b) (r (add 0 b)) h
+            (modMap m b (add 0 b) (CbS (add 0 b) b (CbAddZero b)))))))))
+(thm CbTwelveUnit
+  (Pi p Nat (-> (Prime p) (Not (ModEq p 24 0)) (UnitMod p 12)))
+  (fn p Nat prime (Prime p) nz (Not (ModEq p 24 0))
+    (primeUnit p 12 prime
+      (fn h (Divides p 12) (nz (modMulLeft p 12 0 2 (modDiv p 12 h)))))))
+(thm CbJoinMod
+  (Pi p Nat c Nat
+    (-> (Lt 0 p) (UnitMod p 12) (ModEq 12 c 0) (ModEq p c 0) (ModEq (mul 12 p) c 0)))
+  (fn p Nat c Nat pos (Lt 0 p) unit (UnitMod p 12) a (ModEq 12 c 0) b (ModEq p c 0)
+    (let w (mul 12 p)
+      (divMod 12 c (ltZero 11) a (ModEq w c 0) (fn i Nat h (CbEq (mul i 12) c)
+        (let ix (CbT (mul 12 i) (mul i 12) c (timesComm 12 i) h)
+        (let z (modCancel p 12 i unit
+                 (CbT (CbMod p (mul 12 i)) (CbMod p c) 0 (modMap p (mul 12 i) c ix) b))
+          (divMod p i pos z (ModEq w c 0) (fn j Nat e (CbEq (mul j p) i)
+            (let eq (CbT (mul j w) (mul 12 (mul j p)) c
+                        (CbTimesSwap j 12 p)
+                        (CbT (mul 12 (mul j p)) (mul 12 i) c
+                          (CbC (mul 12) (mul j p) i e) ix))
+              (subst Nat (mul j w) c (fn x Nat (ModEq w x 0)) eq
+                (modMultiple w j))))))))))))
+(thm CbJoinSmall
+  (Pi p Nat c Nat
+    (-> (Lt 0 p) (UnitMod p 12) (CbStrict c (mul 12 p))
+        (ModEq 12 c 0) (ModEq p c 0) (CbEq c 0)))
+  (fn p Nat c Nat pos (Lt 0 p) unit (UnitMod p 12) small (CbStrict c (mul 12 p))
+      a (ModEq 12 c 0) b (ModEq p c 0)
+    (let w (mul 12 p)
+      (CbT c (CbMod w c) 0
+        (CbS (CbMod w c) c (modSmall w c (CbStrictToLt c w small)))
+        (CbJoinMod p c pos unit a b)))))
+(thm CbJoinLe
+  (Pi p Nat a Nat b Nat c Nat
+    (-> (Lt 0 p) (UnitMod p 12) (CbStrict a (mul 6 p)) (CbEq a (add c b))
+        (ModEq 12 a b) (ModEq p a b) (CbEq a b)))
+  (fn p Nat a Nat b Nat c Nat pos (Lt 0 p) unit (UnitMod p 12)
+      small (CbStrict a (mul 6 p)) h (CbEq a (add c b)) x (ModEq 12 a b) y (ModEq p a b)
+    (let le (subst Nat (add c b) a (CbLe c) (CbS a (add c b) h) (CbLeInSum c b))
+    (let lt (CbLeTrans (succ c) (succ a) (mul 6 p) (CbLeLift c a le) small)
+    (let bound (CbLeTrans (succ c) (mul 6 p) (mul 12 p) lt (CbLeMulLeft 6 12 (CbLeInSum 6 6) p))
+    (let zero (CbJoinSmall p c pos unit bound
+          (CbModDiff 12 a b c (ltZero 11) h x) (CbModDiff p a b c pos h y))
+      (CbT a (add c b) b h
+        (CbT (add c b) (add 0 b) b (CbSumPair c b 0 b zero (CbR b)) (CbAddZero b)))))))))
+(thm CbJoinEq
+  (Pi p Nat a Nat b Nat
+    (-> (Lt 0 p) (UnitMod p 12) (CbStrict a (mul 6 p)) (CbStrict b (mul 6 p))
+        (ModEq 12 a b) (ModEq p a b) (CbEq a b)))
+  (fn p Nat a Nat b Nat pos (Lt 0 p) unit (UnitMod p 12)
+      small (CbStrict a (mul 6 p)) little (CbStrict b (mul 6 p)) x (ModEq 12 a b) y (ModEq p a b)
+    (diffCases a b (CbEq a b)
+      (fn c Nat h (CbEq a (add c b)) (CbJoinLe p a b c pos unit small h x y))
+      (fn c Nat h (CbEq b (add c a))
+        (CbS b a (CbJoinLe p b a c pos unit little h
+          (CbS (CbMod 12 a) (CbMod 12 b) x) (CbS (CbMod p a) (CbMod p b) y)))))))
+(thm CbSumZeroEq (Pi a Nat b Nat (-> (CbEq (add a b) 0) (CbEq a b)))
+  (fn a Nat
+    (cases (fn b Nat (-> (CbEq (add a b) 0) (CbEq a b))) (fn h (CbEq a 0) h)
+      (fn b Nat h (CbEq (succ (add a b)) 0)
+        (absurd (CbEq a (succ b)) (CbNoZero (add a b) h))))))
+(thm CbJoinOpposite
+  (Pi p Nat a Nat b Nat
+    (-> (Lt 0 p) (UnitMod p 12) (CbStrict a (mul 6 p)) (CbStrict b (mul 6 p))
+        (ModEq 12 (add a b) 0) (ModEq p (add a b) 0) (CbEq a b)))
+  (fn p Nat a Nat b Nat pos (Lt 0 p) unit (UnitMod p 12)
+      small (CbStrict a (mul 6 p)) little (CbStrict b (mul 6 p))
+      x (ModEq 12 (add a b) 0) y (ModEq p (add a b) 0)
+    (let r (mul 6 p)
+    (let le (CbLeTrans b (succ b) r (CbLeSucc b) little)
+    (let bound (subst Nat (add r r) (mul 12 p) (CbLe (succ (add a b)))
+          (CbS (mul 12 p) (add r r) (addTimes 6 6 p))
+          (subst Nat (add (succ a) b) (succ (add a b)) (fn t Nat (CbLe t (add r r)))
+            (CbAddSucc a b) (CbLeSum (succ a) r b r small le)))
+      (CbSumZeroEq a b (CbJoinSmall p (add a b) pos unit bound x y)))))))
+
+; Use the same orientation bit at both moduli. A zero bit keeps
+; the positive coordinate u. A nonzero bit replaces it by -u.
+(def CbAdjust (-> Nat Nat Nat Nat)
+  (fn m Nat i Nat u Nat (CbIfZero i u (CbNeg m u))))
+(def CbAlign (-> Nat Nat Nat Nat Nat Prop)
+  (fn m Nat i Nat u Nat v Nat r Nat (ModEq m (CbAdjust m i u) (mul r v))))
+(def CbParallel (-> Nat Nat Nat Nat Nat Prop)
+  (fn m Nat i Nat j Nat a Nat b Nat (ModEq m (CbAdjust m i a) (CbAdjust m j b))))
+(thm CbNegReflect
+  (Pi m Nat a Nat b Nat (-> (Lt 0 m)
+    (ModEq m (CbNeg m a) (CbNeg m b)) (ModEq m a b)))
+  (fn m Nat a Nat b Nat pos (Lt 0 m) h (ModEq m (CbNeg m a) (CbNeg m b))
+    (let x (CbNeg m a)
+    (let y (CbNeg m b)
+    (let r (CbMod m)
+      (CbModCancel m a b y pos
+        (CbT (r (add a y)) 0 (r (add b y))
+          (CbT (r (add a y)) (r (add a x)) 0
+            (modAddLeft m y x a (CbS (r x) (r y) h)) (modNegative m pos a))
+          (CbS (r (add b y)) 0 (modNegative m pos b)))))))))
+(thm CbOpposite
+  (Pi m Nat a Nat b Nat
+    (-> (Lt 0 m) (ModEq m a (CbNeg m b)) (ModEq m (add a b) 0)))
+  (fn m Nat a Nat b Nat pos (Lt 0 m) h (ModEq m a (CbNeg m b))
+    (let x (CbNeg m b)
+    (let r (CbMod m)
+      (CbT (r (add a b)) (r (add b a)) 0
+        (modMap m (add a b) (add b a) (CbComm a b))
+        (CbT (r (add b a)) (r (add b x)) 0
+          (modAddLeft m a x b h) (modNegative m pos b)))))))
+(thm CbNegMatch
+  (Pi m Nat a Nat b Nat
+    (-> (Lt 0 m) (ModEq m (add a b) 0) (ModEq m a (CbNeg m b))))
+  (fn m Nat a Nat b Nat pos (Lt 0 m) h (ModEq m (add a b) 0)
+    (let x (CbNeg m b)
+    (let r (CbMod m)
+      (CbModCancel m a x b pos
+        (CbT (r (add a b)) 0 (r (add x b)) h
+          (CbS (r (add x b)) 0
+            (CbT (r (add x b)) (r (add b x)) 0
+              (modMap m (add x b) (add b x) (CbComm x b))
+              (modNegative m pos b)))))))))
+(thm CbNegMul (Pi m Nat a Nat b Nat
+    (CbEq (CbNeg m (mul a b)) (mul (CbNeg m a) b)))
+  (fn m Nat a Nat b Nat
+    (let k (CbPred m)
+      (CbT (mul (mul a b) k) (mul a (mul b k)) (mul (mul a k) b)
+        (timesAssoc a b k)
+        (CbT (mul a (mul b k)) (mul a (mul k b)) (mul (mul a k) b)
+          (CbC (mul a) (mul b k) (mul k b) (timesComm b k))
+          (CbS (mul (mul a k) b) (mul a (mul k b)) (timesAssoc a k b)))))))
+(thm CbAdjustMul (Pi m Nat i Nat a Nat b Nat
+    (CbEq (CbAdjust m i (mul a b)) (mul (CbAdjust m i a) b)))
+  (fn m Nat
+    (cases (fn i Nat (Pi a Nat b Nat
+              (CbEq (CbAdjust m i (mul a b)) (mul (CbAdjust m i a) b))))
+      (fn a Nat b Nat (CbR (mul a b)))
+      (fn i Nat (CbNegMul m)))))
+(thm CbCrossAlign
+  (Pi m Nat i Nat u Nat v Nat r Nat y Nat
+    (-> (CbAlign m i u v r) (ModEq m (CbAdjust m i (mul u y)) (mul r (mul v y)))))
+  (fn m Nat i Nat u Nat v Nat r Nat y Nat h (CbAlign m i u v r)
+    (let a (CbAdjust m i (mul u y))
+    (let b (mul (CbAdjust m i u) y)
+    (let c (mul (mul r v) y)
+    (let d (mul r (mul v y))
+    (let t (CbMod m)
+      (CbT (t a) (t b) (t d) (modMap m a b (CbAdjustMul m i u y))
+        (CbT (t b) (t c) (t d)
+          (modMulRight m (CbAdjust m i u) (mul r v) y h)
+          (modMap m c d (timesAssoc r v y)))))))))))
+(thm CbCrossParallel
+  (Pi m Nat i Nat j Nat u Nat v Nat x Nat y Nat r Nat
+    (-> (CbAlign m i u v r) (CbAlign m j x y r)
+        (CbParallel m i j (mul u y) (mul x v))))
+  (fn m Nat i Nat j Nat u Nat v Nat x Nat y Nat r Nat h (CbAlign m i u v r) e (CbAlign m j x y r)
+    (let A (CbAdjust m i (mul u y))
+    (let B (CbAdjust m j (mul x v))
+    (let C (mul r (mul v y))
+    (let D (mul r (mul y v))
+    (let t (CbMod m)
+      (CbT (t A) (t C) (t B) (CbCrossAlign m i u v r y h)
+        (CbT (t C) (t D) (t B)
+          (modMap m C D (CbC (mul r) (mul v y) (mul y v) (timesComm v y)))
+          (CbS (t B) (t D) (CbCrossAlign m j x y r v e)))))))))))
+(thm CbJoinParallel
+  (Pi p Nat a Nat b Nat
+    (-> (Lt 0 p) (UnitMod p 12) (CbStrict a (mul 6 p)) (CbStrict b (mul 6 p))
+        (Pi i Nat j Nat
+          (-> (CbParallel 12 i j a b) (CbParallel p i j a b) (CbEq a b)))))
+  (fn p Nat a Nat b Nat pos (Lt 0 p) unit (UnitMod p 12)
+      small (CbStrict a (mul 6 p)) little (CbStrict b (mul 6 p))
+    (let G (fn i Nat j Nat (-> (CbParallel 12 i j a b) (CbParallel p i j a b) (CbEq a b)))
+    (let direct (CbJoinEq p a b pos unit small little)
+    (let opposite (CbJoinOpposite p a b pos unit small little)
+    (let rev (CbJoinOpposite p b a pos unit little small)
+    (let t (ltZero 11)
+      (cases (fn i Nat (Pi j Nat (G i j)))
+        (cases (G 0) direct
+          (fn j Nat u (ModEq 12 a (CbNeg 12 b)) v (ModEq p a (CbNeg p b))
+            (opposite (CbOpposite 12 a b t u) (CbOpposite p a b pos v))))
+        (fn i Nat
+          (cases (G (succ i))
+            (fn u (ModEq 12 (CbNeg 12 a) b) v (ModEq p (CbNeg p a) b)
+              (CbS b a (rev
+                (CbOpposite 12 b a t (CbS (CbMod 12 (CbNeg 12 a)) (CbMod 12 b) u))
+                (CbOpposite p b a pos (CbS (CbMod p (CbNeg p a)) (CbMod p b) v)))))
+            (fn j Nat u (CbParallel 12 1 1 a b) v (CbParallel p 1 1 a b)
+              (direct (CbNegReflect 12 a b t u) (CbNegReflect p a b pos v)))))))))))))
+(def CbSlope (-> Nat Nat Nat Nat Nat Nat Prop)
+  (fn p Nat u Nat v Nat i Nat r Nat t Nat
+    (And (CbAlign 12 i u v r) (CbAlign p i u v t))))
+(thm CbSlopeUnique
+  (Pi p Nat u Nat v Nat x Nat y Nat i Nat j Nat r Nat t Nat
+    (-> (Prime p) (Not (ModEq p 24 0)) (CbNormEq p u v) (CbNormEq p x y)
+        (CbSlope p u v i r t) (CbSlope p x y j r t)
+        (And (CbEq u x) (CbEq v y))))
+  (fn p Nat u Nat v Nat x Nat y Nat i Nat j Nat r Nat t Nat prime (Prime p)
+      nz (Not (ModEq p 24 0)) h (CbNormEq p u v) e (CbNormEq p x y)
+      a (CbSlope p u v i r t) b (CbSlope p x y j r t)
+    (let pos (primePos p prime)
+    (let A (CbAlign 12 i u v r)
+    (let B (CbAlign p i u v t)
+    (let C (CbAlign 12 j x y r)
+    (let D (CbAlign p j x y t)
+      (CbProportional p u v x y pos h e
+        (CbJoinParallel p (mul u y) (mul x v) pos (CbTwelveUnit p prime nz)
+          (CbCrossBound p u v x y pos h e) (CbCrossBound p x y u v pos e h) i j
+          (CbCrossParallel 12 i j u v x y r (left A B a) (left C D b))
+          (CbCrossParallel p i j u v x y t (right A B a) (right C D b)))))))))))
+
+; For a primitive coordinate pair (u,v), choose U=u or U=-u so
+; U=v mod 4. The two signs correspond to U=v or U=5v mod 12.
+(def CbFlipped (-> Nat Nat Nat)
+  (fn u Nat v Nat (CbIfZero (CbSameRem 4 u v) 1 0)))
+(def CbSlope12 (-> Nat Nat) (fn s Nat (CbIfZero s 1 5)))
+(def CbWeighted (-> Nat Nat Prop)
+  (fn u Nat v Nat
+    (CbAlign 12 (CbFlipped u v) u v (CbSlope12 (CbSide u v)))))
+(def CbSmallWeight (-> Nat Nat Prop)
+  (fn i Nat j Nat (CbWeighted (CbOffset i) (CbOffset j))))
+(thm CbSmallSlope
+  (Pi i Nat j Nat (-> (CbQuart i) (CbQuart j) (CbSmallWeight i j)))
+  (fn i Nat j Nat hi (CbQuart i) hj (CbQuart j)
+    (hi (fn a Nat (CbSmallWeight a j))
+      (hj (CbSmallWeight 0) (CbR 1) (CbR 1) (CbR 11) (CbR 11))
+      (hj (CbSmallWeight 1) (CbR 5) (CbR 5) (CbR 7) (CbR 7))
+      (hj (CbSmallWeight 2) (CbR 5) (CbR 5) (CbR 7) (CbR 7))
+      (hj (CbSmallWeight 3) (CbR 1) (CbR 1) (CbR 11) (CbR 11)))))
+(thm CbAdjustCong
+  (Pi m Nat i Nat u Nat v Nat (-> (ModEq m u v) (ModEq m (CbAdjust m i u) (CbAdjust m i v))))
+  (fn m Nat
+    (cases (fn i Nat (Pi u Nat v Nat
+             (-> (ModEq m u v) (ModEq m (CbAdjust m i u) (CbAdjust m i v)))))
+      (fn u Nat v Nat h (ModEq m u v) h)
+      (fn i Nat u Nat v Nat (modMulRight m u v (CbPred m))))))
+(thm CbAlignCong
+  (Pi m Nat i Nat u Nat v Nat r Nat x Nat y Nat
+    (-> (ModEq m u x) (ModEq m v y) (CbAlign m i x y r) (CbAlign m i u v r)))
+  (fn m Nat i Nat u Nat v Nat r Nat x Nat y Nat
+      h (ModEq m u x) g (ModEq m v y) e (CbAlign m i x y r)
+    (let A (CbAdjust m i)
+    (let M (CbMod m)
+      (CbT (M (A u)) (M (A x)) (M (mul r v))
+        (CbAdjustCong m i u x h)
+        (CbT (M (A x)) (M (mul r y)) (M (mul r v)) e
+          (modMulLeft m y v r (CbS (M v) (M y) g))))))))
+(thm CbWeightedPair
+  (Pi k Nat l Nat (CbWeighted (CbCoordinate k) (CbCoordinate l)))
+  (fn k Nat l Nat
+    (let u (CbCoordinate k)
+    (let v (CbCoordinate l)
+    (let x (CbOffset (CbPhase k))
+    (let y (CbOffset (CbPhase l))
+    (let F (fn a Nat b Nat (CbDifferent a b))
+    (let flip (CbC (fn t Nat (CbIfZero t 1 0)) (CbSameRem 4 u v) (CbSameRem 4 x y)
+                (CbRemReduce 4 (CbR 0) k l))
+    (let side (CbT (CbSide u v) (F (CbSameRem 4 x y) (CbSameRem 3 u v)) (CbSide x y)
+                (CbC (fn t Nat (F t (CbSameRem 3 u v))) (CbSameRem 4 u v) (CbSameRem 4 x y)
+                  (CbRemReduce 4 (CbR 0) k l))
+                (CbC (F (CbSameRem 4 x y)) (CbSameRem 3 u v) (CbSameRem 3 x y)
+                  (CbRemReduce 3 (CbR 0) k l)))
+    (let G (fn i Nat s Nat (CbAlign 12 i u v (CbSlope12 s)))
+      (subst Nat (CbSide x y) (CbSide u v) (G (CbFlipped u v))
+        (CbS (CbSide u v) (CbSide x y) side)
+        (subst Nat (CbFlipped x y) (CbFlipped u v) (fn i Nat (G i (CbSide x y)))
+          (CbS (CbFlipped u v) (CbFlipped x y) flip)
+          (CbAlignCong 12 (CbFlipped x y) u v (CbSlope12 (CbSide x y)) x y
+            (CbCoordMod 12 (modPeriod 12) k) (CbCoordMod 12 (modPeriod 12) l)
+            (CbSmallSlope (CbPhase k) (CbPhase l) (CbPhaseRange k) (CbPhaseRange l)))))))))))))))
+(thm CbWeightAlign
+  (Pi u Nat v Nat (-> (UnitResidue u) (UnitResidue v) (CbWeighted u v)))
+  (fn u Nat v Nat h (UnitResidue u) g (UnitResidue v)
+    (let T (CbWeighted u v)
+      (CbEnumerate u h T (fn k Nat e (CbEq (CbCoordinate k) u)
+      (CbEnumerate v g T (fn l Nat f (CbEq (CbCoordinate l) v)
+        (subst Nat (CbCoordinate l) v (CbWeighted u) f
+          (subst Nat (CbCoordinate k) u (fn t Nat (CbWeighted t (CbCoordinate l))) e
+            (CbWeightedPair k l))))))))))
+
+; A point on u^2+23v^2=24p has u=dv or u=-dv modulo p.
+; Factor the difference of squares without integer subtraction.
+(thm CbModSame
+  (Pi m Nat x Nat y Nat (-> (Lt 0 m) (ModEq m (add x (CbNeg m y)) 0) (ModEq m x y)))
+  (fn m Nat x Nat y Nat pos (Lt 0 m) h (ModEq m (add x (CbNeg m y)) 0)
+    (CbModCancel m x y (CbNeg m y) pos
+      (CbT (CbMod m (add x (CbNeg m y))) 0 (CbMod m (add y (CbNeg m y))) h
+        (CbS (CbMod m (add y (CbNeg m y))) 0 (modNegative m pos y))))))
+(thm CbDifferenceProduct
+  (Pi m Nat a Nat x Nat y Nat
+    (-> (Lt 0 m) (ModEq m (mul a x) (mul a y)) (ModEq m (mul a (add x (CbNeg m y))) 0)))
+  (fn m Nat a Nat x Nat y Nat pos (Lt 0 m) h (ModEq m (mul a x) (mul a y))
+    (let z (CbNeg m y)
+    (let A (mul a (add x z))
+    (let B (add (mul a x) (mul a z))
+    (let C (add (mul a y) (mul a z))
+    (let D (mul a (add y z))
+    (let r (CbMod m)
+      (CbT (r A) (r B) 0 (modMap m A B (timesAdd a x z))
+        (CbT (r B) (r C) 0 (modAddRight m (mul a x) (mul a y) (mul a z) h)
+          (CbT (r C) (r D) 0 (modMap m C D (CbS D C (timesAdd a y z)))
+            (modMulLeft m (add y z) 0 a (modNegative m pos y)))))))))))))
+(thm CbMultiplyConjugate
+  (Pi m Nat x Nat y Nat (-> (ModEq m (CbSq x) (CbSq y))
+    (ModEq m (mul (add x y) x) (mul (add x y) y))))
+  (fn m Nat x Nat y Nat h (ModEq m (CbSq x) (CbSq y))
+    (let A (mul (add x y) x)
+    (let B (add (CbSq x) (mul y x))
+    (let C (add (CbSq y) (mul x y))
+    (let D (mul (add x y) y)
+    (let r (CbMod m)
+      (CbT (r A) (r B) (r D) (modMap m A B (addTimes x y x))
+        (CbT (r B) (r C) (r D)
+          (modAdd m (CbSq x) (mul y x) (CbSq y) (mul x y)
+            h (modMap m (mul y x) (mul x y) (timesComm y x)))
+          (modMap m C D
+            (CbT C (add (mul x y) (CbSq y)) D (CbComm (CbSq y) (mul x y))
+              (CbS D (add (mul x y) (CbSq y)) (addTimes x y y)))))))))))))
+(def CbSigns (-> Nat Nat Nat Prop)
+  (fn p Nat x Nat y Nat (Or (ModEq p x y) (ModEq p (add x y) 0))))
+(thm CbSquareSigns
+  (Pi p Nat x Nat y Nat
+    (-> (Prime p) (ModEq p (CbSq x) (CbSq y)) (CbSigns p x y)))
+  (fn p Nat x Nat y Nat prime (Prime p) h (ModEq p (CbSq x) (CbSq y))
+    (let pos (primePos p prime)
+    (let a (add x y)
+    (let b (add x (CbNeg p y))
+    (let A (ModEq p x y)
+    (let B (ModEq p a 0)
+      (modDomain p a b prime
+        (CbDifferenceProduct p a x y pos (CbMultiplyConjugate p x y h))
+        (CbSigns p x y) (inr A B)
+        (fn t (ModEq p b 0) (inl A B (CbModSame p x y pos t)))))))))))
+(thm CbOtherNorm
+  (Pi p Nat d Nat v Nat (-> (CbRootD p d) (ModEq p (CbBinary (mul d v) v) 0)))
+  (fn p Nat d Nat v Nat root (CbRootD p d)
+    (let x (add (CbSq d) 23)
+    (let y (CbSq v)
+    (let s (CbBinary (mul d v) v)
+    (let t (add (mul (CbSq d) y) (mul 23 y))
+    (let r (CbMod p)
+      (CbT (r s) (r (mul y x)) 0
+        (modMap p s (mul y x)
+          (CbT s t (mul y x)
+            (CbSumPair (CbSq (mul d v)) (mul 23 y) (mul (CbSq d) y) (mul 23 y)
+              (CbSquareProduct d v) (CbR (mul 23 y)))
+            (CbT t (mul x y) (mul y x)
+              (CbS (mul x y) t (addTimes (CbSq d) 23 y)) (timesComm x y))))
+        (modMulLeft p x 0 y root)))))))))
+(thm CbNormSigns
+  (Pi p Nat d Nat u Nat v Nat
+    (-> (Prime p) (CbRootD p d) (CbNormEq p u v) (CbSigns p u (mul d v))))
+  (fn p Nat d Nat u Nat v Nat prime (Prime p) root (CbRootD p d) h (CbNormEq p u v)
+    (let z (mul d v)
+      (CbSquareSigns p u z prime
+        (CbModCancel p (CbSq u) (CbSq z) (mul 23 (CbSq v)) (primePos p prime)
+          (CbT (CbMod p (CbBinary u v)) 0 (CbMod p (CbBinary z v)) (CbNormDiv p u v h)
+            (CbS (CbMod p (CbBinary z v)) 0 (CbOtherNorm p d v root))))))))
+(thm CbChooseSlope
+  (Pi p Nat u Nat z Nat x Nat P Prop
+    (-> (CbShows x P) (-> P (ModEq p u z)) (-> (Not P) (ModEq p u (CbNeg p z)))
+        (ModEq p u (CbAdjust p (CbIfZero x 1 0) z))))
+  (fn p Nat u Nat z Nat x Nat P Prop h (CbShows x P)
+      same (-> P (ModEq p u z)) other (-> (Not P) (ModEq p u (CbNeg p z)))
+    (let G (fn i Nat (ModEq p u (CbAdjust p (CbIfZero i 1 0) z)))
+      (h (G x)
+        (fn e (CbEq x 0) ne (Not P) (subst Nat 0 x G (CbS x 0 e) (other ne)))
+        (fn e (CbEq x 1) yes P (subst Nat 1 x G (CbS x 1 e) (same yes)))))))
+(def CbMatchSide (-> Nat Nat Nat Nat Nat)
+  (fn p Nat t Nat u Nat z Nat
+    (CbIfZero t (CbSameRem p (add u z) 0) (CbSameRem p u z))))
+(def CbSideAgrees (-> Nat Nat Nat Nat Prop)
+  (fn p Nat u Nat z Nat t Nat
+    (ModEq p (CbAdjust p (CbIfZero t 1 0) u)
+             (CbAdjust p (CbIfZero (CbMatchSide p t u z) 1 0) z))))
+(thm CbOrientSigns
+  (Pi p Nat u Nat z Nat (-> (Lt 0 p) (CbSigns p u z) (Pi t Nat (CbSideAgrees p u z t))))
+  (fn p Nat u Nat z Nat pos (Lt 0 p) h (CbSigns p u z)
+    (let P (ModEq p u z)
+    (let Q (ModEq p (add u z) 0)
+    (let m (CbMod p)
+    (let U (CbNeg p u)
+    (let Z (CbNeg p z)
+      (cases (CbSideAgrees p u z)
+        (CbChooseSlope p U z (CbSameRem p (add u z) 0) Q
+          (CbNatCompare (m (add u z)) 0)
+          (fn q Q (CbS (m z) (m U)
+            (CbNegMatch p z u pos
+              (CbT (m (add z u)) (m (add u z)) 0
+                (modMap p (add z u) (add u z) (CbComm z u)) q))))
+          (fn ne (Not Q)
+            (h (ModEq p U Z)
+              (modMulRight p u z (CbPred p))
+              (fn q Q (absurd (ModEq p U Z) (ne q))))))
+        (fn t Nat
+          (CbChooseSlope p u z (CbSameRem p u z) P
+            (CbNatCompare (m u) (m z))
+            (fn a P a)
+            (fn ne (Not P)
+              (h (ModEq p u Z)
+                (fn a P (absurd (ModEq p u Z) (ne a)))
+                (CbNegMatch p u z pos)))))))))))))
+(thm CbBranchAlign
+  (Pi p Nat d Nat u Nat v Nat
+    (-> (Prime p) (CbRootD p d) (CbNormEq p u v)
+        (CbAlign p (CbFlipped u v) u v (CbAdjust p (CbBranch p d u v) d))))
+  (fn p Nat d Nat u Nat v Nat prime (Prime p) root (CbRootD p d) h (CbNormEq p u v)
+    (let X (CbAdjust p (CbFlipped u v) u)
+    (let B (CbBranch p d u v)
+    (let Y (CbAdjust p B (mul d v))
+    (let Z (mul (CbAdjust p B d) v)
+      (CbT (CbMod p X) (CbMod p Y) (CbMod p Z)
+        (CbOrientSigns p u (mul d v) (primePos p prime)
+          (CbNormSigns p d u v prime root h) (CbSameRem 4 u v))
+        (modMap p Y Z (CbAdjustMul p B d v)))))))))
+(thm CbGeneratorSlope
+  (Pi p Nat d Nat s Nat b Nat u Nat v Nat
+    (-> (Prime p) (CbRootD p d) (CbGeneratorAt p d s b u v)
+        (And (CbNormEq p u v) (CbSlope p u v (CbFlipped u v) (CbSlope12 s) (CbAdjust p b d)))))
+  (fn p Nat d Nat s Nat b Nat u Nat v Nat prime (Prime p) root (CbRootD p d)
+      h (CbGeneratorAt p d s b u v)
+    (let i (CbFlipped u v)
+    (let N (CbNormEq p u v)
+    (let A (fn r Nat (CbAlign 12 i u v (CbSlope12 r)))
+    (let B (fn t Nat (CbAlign p i u v (CbAdjust p t d)))
+    (let U (And (UnitResidue u) (UnitResidue v))
+    (let G (And N (And (A s) (B b)))
+      (h G (fn unit U point (CbLocation p d s b u v)
+        (point G (fn loc (And N (CbEq (CbSide u v) s)) q (CbEq (CbBranch p d u v) b)
+          (loc G (fn norm N e (CbEq (CbSide u v) s)
+            (pair N (And (A s) (B b)) norm
+              (pair (A s) (B b)
+                (subst Nat (CbSide u v) s A e (unit (A (CbSide u v)) (CbWeightAlign u v)))
+                (subst Nat (CbBranch p d u v) b B q
+                  (CbBranchAlign p d u v prime root norm))))))))))))))))))
+(thm CbSingleGenerator
+  (Pi p Nat d Nat s Nat b Nat
+    (-> (Prime p) (Not (ModEq p 24 0)) (CbRootD p d) (CbSingle (CbGeneratorAt p d s b))))
+  (fn p Nat d Nat s Nat b Nat prime (Prime p) nz (Not (ModEq p 24 0)) root (CbRootD p d)
+      u Nat v Nat x Nat y Nat h (CbGeneratorAt p d s b u v) e (CbGeneratorAt p d s b x y)
+    (let i (CbFlipped u v)
+    (let j (CbFlipped x y)
+    (let r (CbSlope12 s)
+    (let t (CbAdjust p b d)
+    (let G (And (CbEq u x) (CbEq v y))
+      (CbGeneratorSlope p d s b u v prime root h G
+        (fn a (CbNormEq p u v) m (CbSlope p u v i r t)
+          (CbGeneratorSlope p d s b x y prime root e G
+            (fn c (CbNormEq p x y) n (CbSlope p x y j r t)
+              (CbSlopeUnique p u v x y i j r t prime nz a c m n))))))))))))
+(def CbPrincipalAt (Pi T Type (-> T T Nat Nat Nat Nat Prop))
+  (fn T Type e T z T p Nat d Nat s Nat b Nat
+    (CbIff (CbThere (CbGeneratorAt p d s b)) (Eq T z e))))
+(thm CbPrimeFibre
+  (Pi p Nat d Nat
+    (-> (Prime p) (Not (ModEq p 24 0)) (CbRootD p d)
+      (Pi T Type e T z T s Nat b Nat
+        (-> (CbPrincipalAt T e z p d s b) (CbClassFibre T e z p s (CbTurn p d) b)))))
+  (fn p Nat d Nat prime (Prime p) nz (Not (ModEq p 24 0)) root (CbRootD p d)
+      T Type e T z T s Nat b Nat h (CbPrincipalAt T e z p d s b)
+    (CbGeometricFibre T e z p d s b
+      (pair (CbSingle (CbGeneratorAt p d s b)) (CbPrincipalAt T e z p d s b)
+        (CbSingleGenerator p d s b prime nz root) h))))
+
+; Primitive coordinates follow from the norm, without any side conditions.
+; For x=12q+r, x^2=144q^2+24rq+r^2. If r is even, the first two terms
+; vanish modulo 16. If r is a multiple of 3, they vanish modulo 9.
+(thm CbKillMultiple (Pi m Nat a Nat b Nat (-> (ModEq m a 0) (ModEq m (mul a b) 0)))
+  (fn m Nat a Nat b Nat h (ModEq m a 0)
+    (CbT (CbMod m (mul a b)) (CbMod m (mul b a)) 0
+      (modMap m (mul a b) (mul b a) (timesComm a b)) (modMulLeft m a 0 b h))))
+(thm CbForget (Pi m Nat a Nat b Nat (-> (ModEq m a 0) (ModEq m (add a b) b)))
+  (fn m Nat a Nat b Nat h (ModEq m a 0)
+    (CbT (CbMod m (add a b)) (CbMod m (add 0 b)) (CbMod m b)
+      (modAddRight m a 0 b h) (modMap m (add 0 b) b (CbAddZero b)))))
+(thm CbResidueSquare
+  (Pi m Nat x Nat i Nat
+    (-> (ModEq m 144 0) (ModEq m (mul 24 i) 0) (Residue x i) (ModEq m (CbSq x) (CbSq i))))
+  (fn m Nat x Nat i Nat h (ModEq m 144 0) g (ModEq m (mul 24 i) 0) residue (Residue x i)
+    (residue (ModEq m (CbSq x) (CbSq i)) (fn q Nat e (CbEq x (add (mul 12 q) i))
+      (let w (mul 12 q)
+      (let A (CbSq w)
+      (let B (add (mul w i) (mul w i))
+      (let C (CbSq i)
+      (let D (add A (add B C))
+      (let r (CbMod m)
+      (let first (CbT (r A) (r (mul 144 (CbSq q))) 0
+             (modMap m A (mul 144 (CbSq q)) (CbSquareProduct 12 q))
+             (CbKillMultiple m 144 (CbSq q) h))
+      (let next (CbT (r B) (r (mul (mul 24 i) q)) 0
+             (modMap m B (mul (mul 24 i) q)
+               (CbT B (mul 24 (mul i q)) (mul (mul 24 i) q) (CbCross q i)
+                 (CbS (mul (mul 24 i) q) (mul 24 (mul i q)) (timesAssoc 24 i q))))
+             (CbKillMultiple m (mul 24 i) q g))
+        (CbT (r (CbSq x)) (r D) (r C)
+          (modMap m (CbSq x) D
+            (CbT (CbSq x) (CbSq (add w i)) D (CbC CbSq x (add w i) e) (CbSquareSum w i)))
+          (CbT (r D) (r (add B C)) (r C)
+            (CbForget m A (add B C) first) (CbForget m B C next)))))))))))))))
+(def CbEvenCase (-> Nat Prop)
+  (fn x Nat (Pi G Prop
+    (-> (-> (ModEq 4 (CbSq x) 1) G)
+        (-> (ModEq 4 (CbSq x) 0) (ModEq 16 (CbSq x) 0) G)
+        (-> (ModEq 4 (CbSq x) 0) (ModEq 16 (CbSq x) 4) G) G))))
+(def CbTripleCase (-> Nat Prop)
+  (fn x Nat (Pi G Prop
+    (-> (-> (ModEq 3 (CbSq x) 1) G)
+        (-> (ModEq 3 (CbSq x) 0) (ModEq 9 (CbSq x) 0) G) G))))
+(thm CbResidueCase
+  (Pi x Nat r Nat m Nat v Nat
+    (-> (ModEq m 144 0) (ModEq m (mul 24 r) 0) (ModEq m (CbSq r) v)
+        (Residue x r) (ModEq m (CbSq x) v)))
+  (fn x Nat r Nat m Nat v Nat h (ModEq m 144 0) g (ModEq m (mul 24 r) 0)
+      s (ModEq m (CbSq r) v) e (Residue x r)
+    (CbT (CbMod m (CbSq x)) (CbMod m (CbSq r)) (CbMod m v)
+      (CbResidueSquare m x r h g e) s)))
+(thm CbParityCase (Pi x Nat (CbEvenCase x))
+  (fn x Nat G Prop odd (-> (ModEq 4 (CbSq x) 1) G)
+      zero (-> (ModEq 4 (CbSq x) 0) (ModEq 16 (CbSq x) 0) G)
+      two (-> (ModEq 4 (CbSq x) 0) (ModEq 16 (CbSq x) 4) G)
+    (let a (fn i Nat sum (ModEq 4 (mul 24 i) 0) h (ModEq 4 (CbSq i) 1) e (Residue x i)
+             (odd (CbResidueCase x i 4 1 (CbR 0) sum h e)))
+    (let b (fn i Nat t Nat
+             use (-> (ModEq 4 (CbSq x) 0) (ModEq 16 (CbSq x) t) G)
+             sm (ModEq 4 (mul 24 i) 0) bg (ModEq 16 (mul 24 i) 0)
+             sq (ModEq 4 (CbSq i) 0) tail (ModEq 16 (CbSq i) t) e (Residue x i)
+             (use (CbResidueCase x i 4 0 (CbR 0) sm sq e)
+                  (CbResidueCase x i 16 t (CbR 0) bg tail e)))
+    (let z (CbR 0)
+      (reduceTwelve x G (fn i Nat cases (Twelve i)
+        (cases (fn j Nat (-> (Residue x j) G))
+          (b 0 0 zero z z z z) (a 1 z (CbR 1)) (b 2 4 two z z z (CbR 4)) (a 3 z (CbR 1))
+          (b 4 0 zero z z z z) (a 5 z (CbR 1)) (b 6 4 two z z z (CbR 4)) (a 7 z (CbR 1))
+          (b 8 0 zero z z z z) (a 9 z (CbR 1)) (b 10 4 two z z z (CbR 4)) (a 11 z (CbR 1))))))))))
+(thm CbDivisibilityThree (Pi x Nat (CbTripleCase x))
+  (fn x Nat G Prop unit (-> (ModEq 3 (CbSq x) 1) G)
+      zero (-> (ModEq 3 (CbSq x) 0) (ModEq 9 (CbSq x) 0) G)
+    (let a (fn i Nat sum (ModEq 3 (mul 24 i) 0) h (ModEq 3 (CbSq i) 1) e (Residue x i)
+             (unit (CbResidueCase x i 3 1 (CbR 0) sum h e)))
+    (let b (fn i Nat sm (ModEq 3 (mul 24 i) 0) bg (ModEq 9 (mul 24 i) 0)
+             sq (ModEq 3 (CbSq i) 0) tail (ModEq 9 (CbSq i) 0) e (Residue x i)
+             (zero (CbResidueCase x i 3 0 (CbR 0) sm sq e)
+                   (CbResidueCase x i 9 0 (CbR 0) bg tail e)))
+    (let z (CbR 0)
+      (reduceTwelve x G (fn i Nat cases (Twelve i)
+        (cases (fn j Nat (-> (Residue x j) G))
+          (b 0 z z z z) (a 1 z (CbR 1)) (a 2 z (CbR 1))
+          (b 3 z z z z) (a 4 z (CbR 1)) (a 5 z (CbR 1))
+          (b 6 z z z z) (a 7 z (CbR 1)) (a 8 z (CbR 1))
+          (b 9 z z z z) (a 10 z (CbR 1)) (a 11 z (CbR 1))))))))))
+(thm CbScaleResidue (Pi p Nat i Nat m Nat
+    (-> (ModEq m 288 0) (Residue p i) (ModEq m (mul 24 p) (mul 24 i))))
+  (fn p Nat i Nat m Nat h (ModEq m 288 0) r (Residue p i)
+    (r (ModEq m (mul 24 p) (mul 24 i)) (fn q Nat e (CbEq p (add (mul 12 q) i))
+      (let y (mul 12 q)
+      (let z (mul 24 i)
+      (let A (add (mul 24 y) z)
+      (let f (CbMod m)
+        (CbT (f (mul 24 p)) (f A) (f z)
+          (modMap m (mul 24 p) A
+            (CbT (mul 24 p) (mul 24 (add y i)) A
+              (CbC (mul 24) p (add y i) e) (timesAdd 24 y i)))
+          (CbForget m (mul 24 y) z
+            (subst Nat (mul 288 q) (mul 24 y) (fn t Nat (ModEq m t 0)) (timesAssoc 24 12 q)
+              (CbKillMultiple m 288 q h))))))))))))
+(def CbPrimeNorm (-> Nat Prop)
+  (fn p Nat (And (ModEq 16 (mul 24 p) 8) (Not (ModEq 9 (mul 24 p) 0)))))
+(thm CbPrimeCase
+  (Pi p Nat i Nat j Nat
+    (-> (ModEq 16 (mul 24 i) 8) (CbEq (CbMod 9 (mul 24 i)) (succ j))
+        (Residue p i) (CbPrimeNorm p)))
+  (fn p Nat i Nat j Nat h (ModEq 16 (mul 24 i) 8) k (CbEq (CbMod 9 (mul 24 i)) (succ j))
+      r (Residue p i)
+    (let x (mul 24 p)
+    (let y (mul 24 i)
+      (pair (ModEq 16 x 8) (Not (ModEq 9 x 0))
+        (CbT (CbMod 16 x) (CbMod 16 y) 8 (CbScaleResidue p i 16 (CbR 0) r) h)
+        (fn eq (ModEq 9 x 0)
+          (CbNoZero j (CbT (succ j) (CbMod 9 x) 0
+            (CbS (CbMod 9 x) (succ j)
+              (CbT (CbMod 9 x) (CbMod 9 y) (succ j) (CbScaleResidue p i 9 (CbR 0) r) k))
+            eq))))))))
+(thm CbAtPrime
+  (Pi p Nat (-> (UnitResidue p) (CbPrimeNorm p)))
+  (fn p Nat h (UnitResidue p)
+    (let G (CbPrimeNorm p)
+    (let end (Or (Residue p 7) (Residue p 11))
+      (h G (CbPrimeCase p 1 5 (CbR 8) (CbR 6))
+        (fn rest (Or (Residue p 5) end)
+          (rest G (CbPrimeCase p 5 2 (CbR 8) (CbR 3))
+            (fn tail end
+              (tail G (CbPrimeCase p 7 5 (CbR 8) (CbR 6))
+                      (CbPrimeCase p 11 2 (CbR 8) (CbR 3)))))))))))
+(thm CbNormResidues
+  (Pi p Nat u Nat v Nat m Nat a Nat b Nat
+    (-> (CbNormEq p u v) (ModEq m (CbSq u) a) (ModEq m (CbSq v) b)
+        (ModEq m (mul 24 p) (add a (mul 23 b)))))
+  (fn p Nat u Nat v Nat m Nat a Nat b Nat
+      h (CbNormEq p u v) x (ModEq m (CbSq u) a) y (ModEq m (CbSq v) b)
+    (let f (CbMod m)
+    (let z (CbBinary u v)
+    (let t (mul 24 p)
+      (CbT (f t) (f z) (f (add a (mul 23 b))) (modMap m t z (CbS z t h))
+        (modAdd m (CbSq u) (mul 23 (CbSq v)) a (mul 23 b)
+          x (modMulLeft m (CbSq v) b 23 y))))))))
+(thm CbNoSmallNorm
+  (Pi p Nat u Nat v Nat m Nat a Nat b Nat j Nat
+    (-> (CbNormEq p u v) (ModEq m 24 0)
+        (CbEq (CbMod m (add a (mul 23 b))) (succ j))
+        (ModEq m (CbSq u) a) (ModEq m (CbSq v) b) False))
+  (fn p Nat u Nat v Nat m Nat a Nat b Nat j Nat
+      h (CbNormEq p u v) m24 (ModEq m 24 0) e (CbEq (CbMod m (add a (mul 23 b))) (succ j))
+      x (ModEq m (CbSq u) a) y (ModEq m (CbSq v) b)
+    (let f (CbMod m)
+    (let g (f (mul 24 p))
+    (let z (f (add a (mul 23 b)))
+      (CbNoZero j (CbT (succ j) g 0
+        (CbS g (succ j) (CbT g z (succ j) (CbNormResidues p u v m a b h x y) e))
+        (CbKillMultiple m 24 p m24))))))))
+(thm CbNoEvenPair
+  (Pi p Nat u Nat v Nat a Nat b Nat
+    (-> (CbNormEq p u v) (ModEq 16 (mul 24 p) 8)
+        (Not (CbEq 8 (CbMod 16 (add a (mul 23 b)))))
+        (ModEq 16 (CbSq u) a) (ModEq 16 (CbSq v) b) False))
+  (fn p Nat u Nat v Nat a Nat b Nat
+      h (CbNormEq p u v) e (ModEq 16 (mul 24 p) 8)
+      ne (Not (CbEq 8 (CbMod 16 (add a (mul 23 b)))))
+      x (ModEq 16 (CbSq u) a) y (ModEq 16 (CbSq v) b)
+    (let g (CbMod 16 (mul 24 p))
+      (ne (CbT 8 g (CbMod 16 (add a (mul 23 b))) (CbS g 8 e)
+        (CbNormResidues p u v 16 a b h x y))))))
+(def CbPrimitiveAt (-> Nat Nat Nat Prop)
+  (fn m Nat u Nat v Nat (And (ModEq m (CbSq u) 1) (ModEq m (CbSq v) 1))))
+(thm CbPrimitiveFour
+  (Pi p Nat u Nat v Nat
+    (-> (CbNormEq p u v) (ModEq 16 (mul 24 p) 8) (CbPrimitiveAt 4 u v)))
+  (fn p Nat u Nat v Nat h (CbNormEq p u v) e (ModEq 16 (mul 24 p) 8)
+    (let G (CbPrimitiveAt 4 u v)
+    (let U (CbSq u)
+    (let V (CbSq v)
+    (let reject (absurd G)
+    (let mixed (CbNoSmallNorm p u v 4 1 0 0 h (CbR 0) (CbR 1))
+    (let other (CbNoSmallNorm p u v 4 0 1 2 h (CbR 0) (CbR 3))
+    (let n4 (fn r (CbEq 8 4) (CbNoZero 3 (CbC (fn k Nat (CbSub k 4)) 8 4 r)))
+    (let n12 (fn r (CbEq 8 12) (CbNoZero 3 (CbC (fn k Nat (CbSub k 8)) 12 8 (CbS 8 12 r))))
+      (CbParityCase u G
+        (fn a (ModEq 4 U 1)
+          (CbParityCase v G (pair (ModEq 4 U 1) (ModEq 4 V 1) a)
+            (fn b (ModEq 4 V 0) d (ModEq 16 V 0) (reject (mixed a b)))
+            (fn b (ModEq 4 V 0) d (ModEq 16 V 4) (reject (mixed a b)))))
+        (fn a (ModEq 4 U 0) c (ModEq 16 U 0)
+          (CbParityCase v G
+            (fn b (ModEq 4 V 1) (reject (other a b)))
+            (fn b (ModEq 4 V 0) d (ModEq 16 V 0)
+              (reject (CbNoEvenPair p u v 0 0 h e (CbNoZero 7) c d)))
+            (fn b (ModEq 4 V 0) d (ModEq 16 V 4)
+              (reject (CbNoEvenPair p u v 0 4 h e n12 c d)))))
+        (fn a (ModEq 4 U 0) c (ModEq 16 U 4)
+          (CbParityCase v G
+            (fn b (ModEq 4 V 1) (reject (other a b)))
+            (fn b (ModEq 4 V 0) d (ModEq 16 V 0)
+              (reject (CbNoEvenPair p u v 4 0 h e n4 c d)))
+            (fn b (ModEq 4 V 0) d (ModEq 16 V 4)
+              (reject (CbNoEvenPair p u v 4 4 h e (CbNoZero 7) c d))))))))))))))))
+(thm CbPrimitiveThree
+  (Pi p Nat u Nat v Nat
+    (-> (CbNormEq p u v) (Not (ModEq 9 (mul 24 p) 0)) (CbPrimitiveAt 3 u v)))
+  (fn p Nat u Nat v Nat h (CbNormEq p u v) e (Not (ModEq 9 (mul 24 p) 0))
+    (let G (CbPrimitiveAt 3 u v)
+    (let U (CbSq u)
+    (let V (CbSq v)
+      (CbDivisibilityThree u G
+        (fn a (ModEq 3 U 1)
+          (CbDivisibilityThree v G (pair (ModEq 3 U 1) (ModEq 3 V 1) a)
+            (fn b (ModEq 3 V 0) d (ModEq 9 V 0)
+              (absurd G (CbNoSmallNorm p u v 3 1 0 0 h (CbR 0) (CbR 1) a b)))))
+        (fn a (ModEq 3 U 0) c (ModEq 9 U 0)
+          (CbDivisibilityThree v G
+            (fn b (ModEq 3 V 1)
+              (absurd G (CbNoSmallNorm p u v 3 0 1 1 h (CbR 0) (CbR 2) a b)))
+            (fn b (ModEq 3 V 0) d (ModEq 9 V 0)
+              (absurd G (e (CbNormResidues p u v 9 0 0 h c d))))))))))))
+(thm CbSquareUnit (Pi x Nat (-> (ModEq 4 (CbSq x) 1) (ModEq 3 (CbSq x) 1) (UnitResidue x)))
+  (fn x Nat h (ModEq 4 (CbSq x) 1) e (ModEq 3 (CbSq x) 1)
+    (let G (UnitResidue x)
+    (let A (CbSq x)
+    (let bad (fn m Nat i Nat one (CbEq (CbMod m A) 1)
+                big (ModEq m 144 0) sm (ModEq m (mul 24 i) 0) sq (ModEq m (CbSq i) 0)
+                r (Residue x i)
+              (absurd G (CbNoZero 0 (CbT 1 (CbMod m A) 0
+                (CbS (CbMod m A) 1 one) (CbResidueCase x i m 0 big sm sq r)))))
+    (let last (Or (Residue x 7) (Residue x 11))
+    (let tail (Or (Residue x 5) last)
+    (let skip (inr (Residue x 1) tail)
+    (let back (fn a last (skip (inr (Residue x 5) last a)))
+    (let zero (CbR 0)
+      (reduceTwelve x G (fn i Nat cases (Twelve i)
+        (cases (fn j Nat (-> (Residue x j) G))
+          (bad 4 0 h zero zero zero)
+          (inl (Residue x 1) tail)
+          (bad 4 2 h zero zero zero)
+          (bad 3 3 e zero zero zero)
+          (bad 4 4 h zero zero zero)
+          (fn a (Residue x 5) (skip (inl (Residue x 5) last a)))
+          (bad 4 6 h zero zero zero)
+          (fn a (Residue x 7) (back (inl (Residue x 7) (Residue x 11) a)))
+          (bad 4 8 h zero zero zero)
+          (bad 3 9 e zero zero zero)
+          (bad 4 10 h zero zero zero)
+          (fn a (Residue x 11) (back (inr (Residue x 7) (Residue x 11) a))))))))))))))))
+(thm CbPrimitive
+  (Pi p Nat u Nat v Nat
+    (-> (UnitResidue p) (CbNormEq p u v) (And (UnitResidue u) (UnitResidue v))))
+  (fn p Nat u Nat v Nat prime (UnitResidue p) h (CbNormEq p u v)
+    (let A (ModEq 16 (mul 24 p) 8)
+    (let B (Not (ModEq 9 (mul 24 p) 0))
+    (let P (CbAtPrime p prime)
+    (let G (And (UnitResidue u) (UnitResidue v))
+      (CbPrimitiveFour p u v h (left A B P) G
+        (fn u4 (ModEq 4 (CbSq u) 1) v4 (ModEq 4 (CbSq v) 1)
+          (CbPrimitiveThree p u v h (right A B P) G
+            (fn u3 (ModEq 3 (CbSq u) 1) v3 (ModEq 3 (CbSq v) 1)
+              (pair (UnitResidue u) (UnitResidue v)
+                (CbSquareUnit u u4 u3) (CbSquareUnit v v4 v3))))))))))))
+
+; The two slopes at p are distinct away from 2, 3 and 23.
+(thm CbLargeFactor23
+  (Pi a Nat b Nat (-> (CbEq (mul a b) 23) (Or (CbEq a 1) (CbLe 5 a))))
+  (fn a Nat b Nat
+    (let F (fn x Nat (Or (CbEq x 1) (CbLe 5 x)))
+    (let P (fn x Nat (-> (CbEq (mul x b) 23) (F x)))
+    (let no (fn x Nat j Nat h (CbEq (CbMod x 23) (succ j)) e (CbEq (mul x b) 23)
+              (absurd (F x)
+                (CbNoZero j (CbT (succ j) (CbMod x 23) 0
+                  (CbS (CbMod x 23) (succ j) h)
+                  (modDiv x 23 (witness Nat (fn m Nat (CbEq (mul m x) 23)) b
+                    (CbT (mul b x) (mul x b) 23 (timesComm b x) e)))))))
+      (cases P
+        (fn e (CbEq (mul 0 b) 23)
+          (absurd (F 0) (CbNoZero 22
+            (CbT 23 (mul 0 b) 0 (CbS (mul 0 b) 23 e) (timesLeft b)))))
+        (cases (fn i Nat (P (succ i)))
+          (fn e (CbEq (mul 1 b) 23) (inl (CbEq 1 1) (CbLe 5 1) (CbR 1)))
+          (cases (fn i Nat (P (add i 2))) (no 2 0 (CbR 1))
+            (cases (fn i Nat (P (add i 3))) (no 3 1 (CbR 2))
+              (cases (fn i Nat (P (add i 4))) (no 4 2 (CbR 3))
+                (fn i Nat e (CbEq (mul (add i 5) b) 23)
+                  (inr (CbEq (add i 5) 1) (CbLe 5 (add i 5)) (CbLeInSumR i 5)))))))
+        a))))))
+(thm CbTwentyThreePrime (Prime 23)
+  (let Z (Not (CbEq 0 23))
+  (let U (Not (CbEq 1 23))
+  (let F (Pi a Nat b Nat (-> (CbEq (mul a b) 23) (Or (CbEq a 1) (CbEq b 1))))
+    (pair Z (And U F) (zeroNotPos 22)
+      (pair U F
+        (fn h (CbEq 1 23) (zeroNotPos 21 (injectSucc 0 22 h)))
+        (fn a Nat b Nat e (CbEq (mul a b) 23)
+          (let G (Or (CbEq a 1) (CbEq b 1))
+            (CbLargeFactor23 a b e G (inl (CbEq a 1) (CbEq b 1))
+              (fn x (CbLe 5 a)
+                (CbLargeFactor23 b a (CbT (mul b a) (mul a b) 23 (timesComm b a) e)
+                  G (inr (CbEq a 1) (CbEq b 1))
+                  (fn y (CbLe 5 b)
+                    (absurd G (CbConflict 23 25 (CbLeSucc 24)
+                      (subst Nat (mul a b) 23 (CbLe 25) e
+                        (CbLeFactor 5 a 5 b x y))))))))))))))))
+(thm CbDNonzero
+  (Pi p Nat d Nat (-> (Prime p) (Not (CbEq 23 p)) (CbRootD p d) (Not (ModEq p d 0))))
+  (fn p Nat d Nat prime (Prime p) ne (Not (CbEq 23 p)) root (CbRootD p d) h (ModEq p d 0)
+    (let small (primeLarge p prime)
+    (let nonunit (fn e (CbEq p 1) (ltSelf 1 (subst Nat p 1 (Lt 1) e small)))
+    (let div (CbT (CbMod p 23) (CbMod p (add (CbSq d) 23)) 0
+          (CbS (CbMod p (add (CbSq d) 23)) (CbMod p 23)
+            (CbForget p (CbSq d) 23 (modMulLeft p d 0 d h)))
+          root)
+      (noFactor 23 p CbTwentyThreePrime nonunit ne (divMod p 23 (primePos p prime) div)))))))
+(def CbBit (-> Nat Prop)
+  (fn t Nat (Pi P (-> Nat Prop) (-> (P 0) (P 1) (P t)))))
+(thm CbBit0 (CbBit 0) (fn P (-> Nat Prop) a (P 0) b (P 1) a))
+(thm CbBit1 (CbBit 1) (fn P (-> Nat Prop) a (P 0) b (P 1) b))
+(thm CbBitIf (Pi x Nat (CbBit (CbIfZero x 1 0)))
+  (cases (fn x Nat (CbBit (CbIfZero x 1 0))) CbBit1 (fn x Nat CbBit0)))
+(thm CbBranchBit (Pi p Nat d Nat u Nat v Nat (CbBit (CbBranch p d u v)))
+  (fn p Nat d Nat u Nat v Nat
+    (CbBitIf (CbMatchSide p (CbSameRem 4 u v) u (mul d v)))))
+(thm CbSideBit (Pi u Nat v Nat (CbBit (CbSide u v)))
+  (fn u Nat v Nat (CbBitIf (CbMatches (CbSameRem 4 u v) (CbSameRem 3 u v)))))
+(thm CbModCross
+  (Pi m Nat x Nat y Nat z Nat (-> (ModEq m x y) (ModEq m x z) (ModEq m y z)))
+  (fn m Nat x Nat y Nat z Nat h (ModEq m x y) e (ModEq m x z)
+    (let f (CbMod m)
+      (CbT (f y) (f x) (f z) (CbS (f x) (f y) h) e))))
+(thm CbOppositeDistinct
+  (Pi p Nat z Nat (-> (Prime p) (Not (CbEq 2 p)) (Not (ModEq p z 0))
+    (Not (ModEq p z (CbNeg p z)))))
+  (fn p Nat z Nat prime (Prime p) ne (Not (CbEq 2 p)) nz (Not (ModEq p z 0))
+      same (ModEq p z (CbNeg p z))
+    (let n2 (CbNonzeroSmall p 1 (CbStrictStep 1 p (primeLarge p prime) ne))
+    (let twice (CbT (mul 2 z) (add (mul 1 z) z) (add z z) (timesSucc 1 z)
+          (CbSumPair (mul 1 z) z z z (oneTimes z) (CbR z)))
+      (CbNonzeroProduct p 2 z prime n2 nz
+        (CbT (CbMod p (mul 2 z)) (CbMod p (add z z)) 0
+          (modMap p (mul 2 z) (add z z) twice)
+          (CbOpposite p z z (primePos p prime) same)))))))
+(thm CbBranchDistinct
+  (Pi p Nat d Nat v Nat
+    (-> (Prime p) (Not (CbEq 2 p)) (Not (CbEq 23 p)) (CbRootD p d) (Not (ModEq p v 0))
+        (Not (ModEq p (mul d v) (mul (CbNeg p d) v)))))
+  (fn p Nat d Nat v Nat prime (Prime p) ne (Not (CbEq 2 p)) ne23 (Not (CbEq 23 p))
+      root (CbRootD p d) nz (Not (ModEq p v 0))
+      h (ModEq p (mul d v) (mul (CbNeg p d) v))
+    (let N (CbNonzeroProduct p d v prime (CbDNonzero p d prime ne23 root) nz)
+    (let z (mul d v)
+    (let w (mul (CbNeg p d) v)
+      (CbOppositeDistinct p z prime ne N
+        (subst Nat w (CbNeg p z) (ModEq p z)
+          (CbS (CbNeg p z) w (CbNegMul p d v)) h)))))))
+(thm CbDistinguish
+  (Pi f (-> Nat Nat) x Nat y Nat
+    (-> (Not (CbEq (f 0) (f 1))) (CbBit x) (CbBit y) (CbEq (f x) (f y)) (CbEq x y)))
+  (fn f (-> Nat Nat) x Nat y Nat ne (Not (CbEq (f 0) (f 1))) hx (CbBit x) hy (CbBit y)
+    (let G (fn i Nat j Nat (-> (CbEq (f i) (f j)) (CbEq i j)))
+      (hx (fn i Nat (G i y))
+        (hy (G 0) (fn e (CbEq (f 0) (f 0)) (CbR 0))
+          (fn e (CbEq (f 0) (f 1)) (absurd (CbEq 0 1) (ne e))))
+        (hy (G 1)
+          (fn e (CbEq (f 1) (f 0)) (absurd (CbEq 1 0) (ne (CbS (f 1) (f 0) e))))
+          (fn e (CbEq (f 1) (f 1)) (CbR 1)))))))
+(thm CbReadBranch
+  (Pi p Nat d Nat u Nat v Nat b Nat
+    (-> (Prime p) (Not (CbEq 2 p)) (Not (CbEq 23 p)) (Not (ModEq p 24 0))
+        (CbRootD p d) (CbNormEq p u v) (CbBit b)
+        (CbAlign p (CbFlipped u v) u v (CbAdjust p b d))
+        (CbEq (CbBranch p d u v) b)))
+  (fn p Nat d Nat u Nat v Nat b Nat prime (Prime p) ne2 (Not (CbEq 2 p)) ne23 (Not (CbEq 23 p))
+      nz (Not (ModEq p 24 0)) root (CbRootD p d) norm (CbNormEq p u v) bit (CbBit b)
+      h (CbAlign p (CbFlipped u v) u v (CbAdjust p b d))
+    (let a (CbBranch p d u v)
+    (let f (fn i Nat (mul (CbAdjust p i d) v))
+      (CbDistinguish (fn i Nat (CbMod p (f i))) a b
+        (CbBranchDistinct p d v prime ne2 ne23 root (CbSecondUnit p u v prime nz norm))
+        (CbBranchBit p d u v) bit
+        (CbModCross p (CbAdjust p (CbFlipped u v) u) (f a) (f b)
+          (CbBranchAlign p d u v prime root norm) h))))))
+; Recover both the orientation and the side over 3 from uv mod 12.
+(thm CbUnitSquareTwelve (Pi v Nat (-> (UnitResidue v) (ModEq 12 (CbSq v) 1)))
+  (fn v Nat h (UnitResidue v)
+    (let G (ModEq 12 (CbSq v) 1)
+    (let end (Or (Residue v 7) (Residue v 11))
+    (let f (fn i Nat t (ModEq 12 (mul 24 i) 0) e (ModEq 12 (CbSq i) 1)
+             (CbResidueCase v i 12 1 (CbR 0) t e))
+      (h G (f 1 (CbR 0) (CbR 1))
+        (fn rest (Or (Residue v 5) end)
+          (rest G (f 5 (CbR 0) (CbR 1))
+            (fn last end
+              (last G (f 7 (CbR 0) (CbR 1)) (f 11 (CbR 0) (CbR 1))))))))))))
+(thm CbReverseSign
+  (Pi m Nat x Nat y Nat i Nat
+    (-> (Lt 0 m) (CbBit i) (ModEq m (CbAdjust m i x) y) (ModEq m x (CbAdjust m i y))))
+  (fn m Nat x Nat y Nat i Nat pos (Lt 0 m) bit (CbBit i)
+    (bit (fn j Nat (-> (ModEq m (CbAdjust m j x) y) (ModEq m x (CbAdjust m j y))))
+      (fn e (ModEq m x y) e)
+      (fn e (ModEq m (CbNeg m x) y)
+        (CbNegMatch m x y pos
+          (CbT (CbMod m (add x y)) (CbMod m (add x (CbNeg m x))) 0
+            (modAddLeft m y (CbNeg m x) x (CbS (CbMod m (CbNeg m x)) (CbMod m y) e))
+            (modNegative m pos x)))))))
+(def CbReadI (-> Nat Nat)
+  (fn x Nat (CbIfZero (CbSub x 5) 0 1)))
+(def CbReadS (-> Nat Nat)
+  (fn x Nat (CbIfZero (CbMatches x 1) (CbIfZero (CbMatches x 11) 1 0) 0)))
+(def CbRead (-> Nat Nat Nat Prop)
+  (fn z Nat i Nat s Nat (And (CbEq (CbReadI z) i) (CbEq (CbReadS z) s))))
+(def CbDecoded (-> Nat Nat Prop)
+  (fn i Nat s Nat (CbRead (CbMod 12 (CbAdjust 12 i (CbSlope12 s))) i s)))
+(thm CbDecodedSlope (Pi i Nat s Nat (-> (CbBit i) (CbBit s) (CbDecoded i s)))
+  (fn i Nat s Nat a (CbBit i) b (CbBit s)
+    (let ok (fn j Nat k Nat (pair (CbEq j j) (CbEq k k) (CbR j) (CbR k)))
+      (a (fn j Nat (CbDecoded j s))
+        (b (CbDecoded 0) (ok 0 0) (ok 0 1))
+        (b (CbDecoded 1) (ok 1 0) (ok 1 1))))))
+(thm CbReadAlign
+  (Pi i Nat u Nat v Nat s Nat
+    (-> (UnitResidue v) (CbBit i) (CbBit s) (CbAlign 12 i u v (CbSlope12 s))
+        (CbRead (CbMod 12 (mul u v)) i s)))
+  (fn i Nat u Nat v Nat s Nat unit (UnitResidue v) bi (CbBit i) bs (CbBit s)
+      h (CbAlign 12 i u v (CbSlope12 s))
+    (let r (CbSlope12 s)
+    (let A (CbAdjust 12 i (mul u v))
+    (let B (mul r (CbSq v))
+    (let M (CbMod 12)
+    (let t (CbT (M A) (M B) (M r) (CbCrossAlign 12 i u v r v h)
+          (CbT (M B) (M (mul r 1)) (M r)
+            (modMulLeft 12 (CbSq v) 1 r (CbUnitSquareTwelve v unit))
+            (modMap 12 (mul r 1) r (CbAddZero r))))
+    (let z (M (CbAdjust 12 i r))
+    (let w (M (mul u v))
+      (subst Nat z w (fn x Nat (CbRead x i s))
+        (CbS w z (CbReverseSign 12 (mul u v) r i (ltZero 11) bi t))
+        (CbDecodedSlope i s bi bs)))))))))))
+(thm CbReadWeight
+  (Pi i Nat u Nat v Nat s Nat
+    (-> (UnitResidue u) (UnitResidue v) (CbBit i) (CbBit s) (CbAlign 12 i u v (CbSlope12 s))
+        (And (CbEq i (CbFlipped u v)) (CbEq (CbSide u v) s))))
+  (fn i Nat u Nat v Nat s Nat x (UnitResidue u) y (UnitResidue v) bi (CbBit i) bs (CbBit s)
+      h (CbAlign 12 i u v (CbSlope12 s))
+    (let j (CbFlipped u v)
+    (let t (CbSide u v)
+    (let z (CbMod 12 (mul u v))
+    (let a (CbReadI z)
+    (let b (CbReadS z)
+    (let G (And (CbEq i j) (CbEq t s))
+      (CbReadAlign i u v s y bi bs h G
+        (fn ai (CbEq a i) bs (CbEq b s)
+          (CbReadAlign j u v t y (CbBitIf (CbSameRem 4 u v)) (CbSideBit u v)
+            (CbWeightAlign u v x y) G
+            (fn aj (CbEq a j) bt (CbEq b t)
+              (pair (CbEq i j) (CbEq t s)
+                (CbT i a j (CbS a i ai) aj) (CbT t b s (CbS b t bt) bs))))))))))))))
+
+; The lattice of a product ideal has no hidden primitivity condition.
+; Its variables represent all integers U,V by fixing V>=0 and allowing
+; either sign for U. Multiplication by -1 preserves the two congruences.
+(def CbBinaryAt (-> Nat Nat Nat Nat Prop)
+  (fn p Nat m Nat u Nat v Nat (CbEq (CbBinary u v) (mul m (mul 24 p)))))
+(def CbLatticeValue (-> Nat Nat Nat Nat Prop)
+  (fn p Nat r Nat t Nat m Nat
+    (Exists Nat (fn u Nat (Exists Nat (fn v Nat (Exists Nat (fn i Nat
+      (And (CbBit i)
+           (And (CbBinaryAt p m u v) (CbSlope p u v i r t)))))))))))
+(def CbRegular (-> Nat Nat Prop)
+  (fn p Nat d Nat (Pi G Prop
+    (-> (-> (Prime p) (Not (CbEq 2 p)) (Not (CbEq 23 p))
+            (Not (ModEq p 24 0)) (UnitResidue p) (CbRootD p d) G) G))))
+(thm CbRegularAt
+  (Pi p Nat d Nat
+    (-> (Prime p) (Not (CbEq 2 p)) (Not (CbEq 3 p)) (Not (CbEq 23 p))
+        (CbRootD p d) (CbRegular p d)))
+  (fn p Nat d Nat h (Prime p) a (Not (CbEq 2 p)) b (Not (CbEq 3 p)) c (Not (CbEq 23 p))
+      root (CbRootD p d) G Prop
+      f (-> (Prime p) (Not (CbEq 2 p)) (Not (CbEq 23 p))
+            (Not (ModEq p 24 0)) (UnitResidue p) (CbRootD p d) G)
+    (f h a c (CbNonzero24 p h a b)
+      (primeResidues p h (fn e (CbEq p 2) (a (CbS p 2 e))) (fn e (CbEq p 3) (b (CbS p 3 e))))
+      root)))
+(thm CbReadPoint
+  (Pi p Nat d Nat s Nat b Nat u Nat v Nat i Nat
+    (-> (CbRegular p d) (CbBit s) (CbBit b) (CbBit i) (CbNormEq p u v)
+        (CbSlope p u v i (CbSlope12 s) (CbAdjust p b d)) (CbGeneratorAt p d s b u v)))
+  (fn p Nat d Nat s Nat b Nat u Nat v Nat i Nat
+      reg (CbRegular p d) bs (CbBit s) bb (CbBit b) bi (CbBit i)
+      norm (CbNormEq p u v) slopes (CbSlope p u v i (CbSlope12 s) (CbAdjust p b d))
+    (let G (CbGeneratorAt p d s b u v)
+    (let U (And (UnitResidue u) (UnitResidue v))
+    (let N (CbNormEq p u v)
+    (let S (CbEq (CbSide u v) s)
+    (let B (CbEq (CbBranch p d u v) b)
+    (let A (fn j Nat (CbAlign p j u v (CbAdjust p b d)))
+      (reg G (fn prime (Prime p) ne2 (Not (CbEq 2 p)) ne23 (Not (CbEq 23 p))
+                 nz (Not (ModEq p 24 0)) pu (UnitResidue p) root (CbRootD p d)
+        (let unit (CbPrimitive p u v pu norm)
+        (unit G (fn x (UnitResidue u) y (UnitResidue v)
+        (slopes G (fn r (CbAlign 12 i u v (CbSlope12 s)) t (A i)
+        (CbReadWeight i u v s x y bi bs r G (fn flip (CbEq i (CbFlipped u v)) side S
+          (pair U (CbLocation p d s b u v) unit
+            (pair (And N S) B (pair N S norm side)
+              (CbReadBranch p d u v b prime ne2 ne23 nz root norm bb
+                (subst Nat i (CbFlipped u v) A flip t)))))))))))))))))))))
+(def CbIntegralPoint (-> Nat Nat Nat Nat Nat Nat Prop)
+  (fn p Nat r Nat t Nat u Nat v Nat i Nat
+    (And (CbBit i) (And (CbBinaryAt p 1 u v) (CbSlope p u v i r t)))))
+(thm CbReadLattice
+  (Pi p Nat d Nat s Nat b Nat
+    (-> (CbRegular p d) (CbBit s) (CbBit b)
+        (CbLatticeValue p (CbSlope12 s) (CbAdjust p b d) 1)
+        (CbThere (CbGeneratorAt p d s b))))
+  (fn p Nat d Nat s Nat b Nat reg (CbRegular p d) bs (CbBit s) bb (CbBit b)
+    (let r (CbSlope12 s)
+    (let t (CbAdjust p b d)
+    (let P (CbGeneratorAt p d s b)
+    (let G (CbThere P)
+    (let Q (CbIntegralPoint p r t)
+    (let N (mul 24 p)
+      (fn h (CbLatticeValue p r t 1)
+        (h G (fn u Nat row (Exists Nat (fn v Nat (Exists Nat (Q u v))))
+        (row G (fn v Nat col (Exists Nat (Q u v))
+        (col G (fn i Nat point (Q u v i)
+        (point G (fn bi (CbBit i) data (And (CbBinaryAt p 1 u v) (CbSlope p u v i r t))
+        (data G (fn eq (CbBinaryAt p 1 u v) slopes (CbSlope p u v i r t)
+          (witness Nat (fn u Nat (Exists Nat (P u))) u
+            (witness Nat (P u) v
+              (CbReadPoint p d s b u v i reg bs bb bi
+                (CbT (CbBinary u v) (mul 1 N) N eq (oneTimes N)) slopes))))))))))))))))))))))
+(thm CbWriteLattice
+  (Pi p Nat d Nat s Nat b Nat
+    (-> (CbRegular p d) (CbThere (CbGeneratorAt p d s b))
+        (CbLatticeValue p (CbSlope12 s) (CbAdjust p b d) 1)))
+  (fn p Nat d Nat s Nat b Nat reg (CbRegular p d)
+    (let r (CbSlope12 s)
+    (let t (CbAdjust p b d)
+    (let P (CbGeneratorAt p d s b)
+    (let G (CbLatticeValue p r t 1)
+    (let Q (CbIntegralPoint p r t)
+    (let N (mul 24 p)
+      (fn h (CbThere P)
+        (reg G (fn prime (Prime p) ne2 (Not (CbEq 2 p)) ne23 (Not (CbEq 23 p))
+                   nz (Not (ModEq p 24 0)) pu (UnitResidue p) root (CbRootD p d)
+        (h G (fn u Nat row (Exists Nat (P u))
+        (row G (fn v Nat point (P u v)
+          (let i (CbFlipped u v)
+          (let S (CbSlope p u v i r t)
+          (let A (CbBinaryAt p 1 u v)
+          (CbGeneratorSlope p d s b u v prime root point G
+            (fn eq (CbNormEq p u v) slopes S
+              (witness Nat (fn u Nat (Exists Nat (fn v Nat (Exists Nat (Q u v))))) u
+                (witness Nat (fn v Nat (Exists Nat (Q u v))) v
+                  (witness Nat (Q u v) i
+                    (pair (CbBit i) (And A S) (CbBitIf (CbSameRem 4 u v))
+                      (pair A S (CbT (CbBinary u v) N (mul 1 N) eq
+                        (CbS (mul 1 N) N (oneTimes N))) slopes)))))))))))))))))))))))))
+
+; An unoriented norm form records |b|. The two choices of the sign
+; of b are conjugate classes. F z is the collection of bases of class z.
+(def CbLeading (-> CbForm Nat Prop)
+  (fn F CbForm a Nat (Exists Nat (fn b Nat (Exists Nat (F a b))))))
+(thm CbLead (Pi F CbForm a Nat b Nat c Nat (-> (F a b c) (CbLeading F a)))
+  (fn F CbForm a Nat b Nat c Nat h (F a b c)
+    (witness Nat (fn j Nat (Exists Nat (F a j))) b (witness Nat (F a b) c h))))
+(def CbPresent (-> CbForm Prop)
+  (fn F CbForm (Exists Nat (CbLeading F))))
+(def CbDefinite (-> CbForm Prop)
+  (fn F CbForm (Pi a Nat b Nat c Nat
+    (-> (F a b c) (And (Not (CbEq 0 a)) (CbDisc a b c))))))
+(def CbAtlas (Pi T Type (-> (-> T CbForm) Prop))
+  (fn T Type F (-> T CbForm)
+    (Pi z T G Prop
+      (-> (-> (CbPresent (F z)) (CbDefinite (F z)) (CbExchange (F z)) (CbShear (F z)) G)
+          G))))
+(def CbLeads (Pi T Type (-> (-> T CbForm) T Nat Prop))
+  (fn T Type F (-> T CbForm) z T (CbLeading (F z))))
+(thm CbBuildGeometry
+  (Pi T Type F (-> T CbForm) (-> (CbAtlas T F) (CbGeometry T (CbLeads T F))))
+  (fn T Type F (-> T CbForm) atlas (CbAtlas T F) z T G Prop
+      use (Pi A CbForm a Nat b Nat c Nat
+            (-> (A a b c) (CbBasis (CbLeading (F z)) A) (CbExchange A) (CbShear A) G))
+    (let B (F z)
+      (atlas z G (fn present (CbPresent B) definite (CbDefinite B)
+                     swap (CbExchange B) shear (CbShear B)
+        (let basis (fn a Nat b Nat c Nat h (B a b c)
+              (pair (CbLeading B a) (And (Not (CbEq 0 a)) (CbDisc a b c))
+                (CbLead B a b c h) (definite a b c h)))
+          (present G (fn a Nat lead (CbLeading B a)
+            (lead G (fn b Nat tail (Exists Nat (B a b))
+              (tail G (fn c Nat h (B a b c) (use B a b c h basis swap shear)))))))))))))
+(thm CbReduceMiddle
+  (Pi F CbForm a Nat G Prop
+    (-> (CbShear F) (CbLeading F a)
+        (Pi b Nat c Nat (-> (F a b c) (CbLe b a) G)) G))
+  (fn F CbForm a Nat G Prop shear (CbShear F) lead (CbLeading F a)
+      done (Pi b Nat c Nat (-> (F a b c) (CbLe b a) G))
+    (let reduce
+      (CbStrong (CbLast F G a)
+        (fn c Nat smaller (CbBefore (CbLast F G a) c) b Nat h (F a b c)
+          (CbOrder b a G (done b c h)
+            (fn lt (CbStrict a b)
+              (shear a b c h lt G
+                (fn j Nat d Nat q (F a j d) eq (CbEq (add d b) (add c a))
+                  (smaller d (CbShorten a b c d lt eq) j q)))))))
+      (lead G (fn b Nat row (Exists Nat (F a b))
+        (row G (fn c Nat (reduce c b))))))))
+(thm CbMiddleOne
+  (Pi a Nat b Nat c Nat (-> (CbDisc a b c) (CbLe b 2) (CbEq 1 b)))
+  (fn a Nat b Nat c Nat disc (CbDisc a b c) bound (CbLe b 2)
+    (let w (mul a c)
+    (let x (add 23 (CbSq b))
+    (let h (CbT (CbMod 4 x) (CbMod 4 (mul w 4)) 0
+              (modMap 4 x (mul w 4) (CbS (mul w 4) x disc)) (modMultiple 4 w))
+    (let f (fn j Nat (CbMod 4 (add 23 (CbSq j))))
+    (let G (CbEq 1 b)
+    (let reject (fn i Nat e (CbEq i b) z (CbEq 3 (f i))
+                   (absurd G (CbNoZero 2
+                     (CbT 3 (f i) 0 z (CbT (f i) (f b) 0 (CbC f i b e) h)))))
+      (CbClassify b G
+        (fn e (CbEq 0 b) (reject 0 e (CbR 3)))
+        (fn e G e)
+        (fn e (CbEq 2 b) (reject 2 e (CbR 3)))
+        (fn le (CbLe 3 b) (absurd G (CbConflict 2 b le bound))))))))))))
+(thm CbLeadingDetermines
+  (Pi F CbForm a Nat z Nat
+    (-> (CbLe a 2) (CbEq (mul a z) 6) (Lt 0 a)
+        (CbDefinite F) (CbShear F) (CbLeading F a) (F a 1 z)))
+  (fn F CbForm a Nat z Nat le (CbLe a 2) known (CbEq (mul a z) 6) pos (Lt 0 a)
+      definite (CbDefinite F) shear (CbShear F) lead (CbLeading F a)
+    (CbReduceMiddle F a (F a 1 z) shear lead
+      (fn b Nat c Nat h (F a b c) ba (CbLe b a)
+        (let D (CbDisc a b c)
+        (let disc (right (Not (CbEq 0 a)) D (definite a b c h))
+        (let mid (CbMiddleOne a b c disc (CbLeTrans b a 2 ba le))
+        (let eq (subst Nat b 1 (fn j Nat (CbDisc a j c)) (CbS 1 b mid) disc)
+        (let x (mul a c)
+        (let last (CbMulCancel 3 x 6
+              (CbT (mul 4 x) (mul x 4) 24 (timesComm 4 x) eq))
+        (let same (CbCancelPrime a pos c z
+              (CbT x 6 (mul a z) last (CbS (mul a z) 6 known)))
+          (subst Nat c z (F a 1) same
+            (subst Nat b 1 (fn j Nat (F a j c)) (CbS 1 b mid) h)))))))))))))
+(def CbConjugacy (Pi T Type (-> (-> T CbForm) (-> T T) Prop))
+  (fn T Type F (-> T CbForm) bar (-> T T)
+    (Pi x T y T a Nat b Nat c Nat
+      (-> (F x a b c) (F y a b c) (Or (Eq T x y) (Eq T (bar x) y))))))
+(thm CbCompareForms
+  (Pi T Type F (-> T CbForm) bar (-> T T) x T y T a Nat c Nat
+    (-> (CbAtlas T F) (CbConjugacy T F bar)
+        (CbLe a 2) (CbEq (mul a c) 6) (Lt 0 a)
+        (F x a 1 c) (CbLeading (F y) a) (Or (Eq T x y) (Eq T (bar x) y))))
+  (fn T Type F (-> T CbForm) bar (-> T T) x T y T a Nat c Nat
+      atlas (CbAtlas T F) conjugate (CbConjugacy T F bar)
+      small (CbLe a 2) norm (CbEq (mul a c) 6) pos (Lt 0 a)
+      first (F x a 1 c) lead (CbLeading (F y) a)
+    (let B (F y)
+      (atlas y (Or (Eq T x y) (Eq T (bar x) y))
+        (fn present (CbPresent B) definite (CbDefinite B) swap (CbExchange B) shear (CbShear B)
+          (conjugate x y a 1 c first
+            (CbLeadingDetermines B a c small norm pos definite shear lead)))))))
+(thm CbClassOne
+  (Pi T Type F (-> T CbForm) bar (-> T T) e T
+    (-> (CbAtlas T F) (CbConjugacy T F bar)
+        (Eq T (bar e) e) (F e 1 1 6) (CbUnit T (CbLeads T F) e)))
+  (fn T Type F (-> T CbForm) bar (-> T T) e T
+      atlas (CbAtlas T F) conjugate (CbConjugacy T F bar)
+      self (Eq T (bar e) e) principal (F e 1 1 6) z T lead (CbLeading (F z) 1)
+    (CbCompareForms T F bar e z 1 6 atlas conjugate
+      (CbLeSucc 1) (CbR 6) (ltZero 0) principal lead (Eq T e z)
+      (fn h (Eq T e z) h)
+      (fn h (Eq T (bar e) z) (trans T e (bar e) z (symm T (bar e) e self) h)))))
+(thm CbClassTwo
+  (Pi T Type F (-> T CbForm) bar (-> T T) a T
+    (-> (CbAtlas T F) (CbConjugacy T F bar) (F a 2 1 3)
+        (CbPairOfPrimes T (CbLeads T F) a (bar a))))
+  (fn T Type F (-> T CbForm) bar (-> T T) a T
+      atlas (CbAtlas T F) conjugate (CbConjugacy T F bar) form (F a 2 1 3)
+      z T
+    (CbCompareForms T F bar a z 2 3 atlas conjugate
+      (CbLeRefl 2) (CbR 6) (ltZero 1) form)))
+
+; In a reduced positive form, every nonzero represented value m
+; is at least a. The sign of the cross term is arbitrary. The
+; following special case m=1 identifies the principal class.
+(def CbDiagonal (-> Nat Nat Nat Nat Nat)
+  (fn a Nat c Nat x Nat y Nat (add (mul a (CbSq x)) (mul c (CbSq y)))))
+(def CbMixed (-> Nat Nat Nat Nat)
+  (fn b Nat x Nat y Nat (mul b (mul x y))))
+(def CbValue (-> Nat Nat Nat Nat Nat Nat Prop)
+  (fn a Nat b Nat c Nat m Nat x Nat y Nat
+    (let D (CbDiagonal a c x y)
+    (let B (CbMixed b x y)
+      (Or (CbEq (add D B) m) (CbEq D (add m B)))))))
+(def CbRepresents (-> Nat Nat Nat Nat Prop)
+  (fn a Nat b Nat c Nat m Nat (CbThere (CbValue a b c m))))
+(thm CbFromBound (Pi a Nat D Nat B Nat
+    (-> (CbLe (add a B) D) (Or (CbEq (add D B) 1) (CbEq D (add 1 B))) (CbLe a 1)))
+  (fn a Nat D Nat B Nat h (CbLe (add a B) D) eq (Or (CbEq (add D B) 1) (CbEq D (add 1 B)))
+    (eq (CbLe a 1)
+      (fn e (CbEq (add D B) 1)
+        (subst Nat (add D B) 1 (CbLe a) e
+          (CbLeTrans a D (add D B)
+            (CbLeTrans a (add a B) D (CbLeInSum a B) h)
+            (CbLeInSum D B))))
+      (fn e (CbEq D (add 1 B))
+        (CbLeCancel a 1 B (subst Nat D (add 1 B) (CbLe (add a B)) e h))))))
+(thm CbTermLower (Pi a Nat x Nat
+    (-> (CbStrict 0 x) (CbLe a (mul a (CbSq x)))))
+  (fn a Nat x Nat pos (CbStrict 0 x)
+    (CbLeTrans a (mul a 1) (mul a (CbSq x))
+      (CbEqLe a (mul a 1) (CbS (mul a 1) a (CbAddZero a)))
+      (CbLeMulRight 1 (CbSq x) a (CbSquarePositive x pos)))))
+(thm CbDiagonalLower
+  (Pi a Nat b Nat c Nat x Nat y Nat
+    (-> (CbLe b a) (CbLe a c) (CbStrict 0 x) (CbStrict 0 y)
+        (CbLe (add a (CbMixed b x y)) (CbDiagonal a c x y))))
+  (fn a Nat b Nat c Nat x Nat y Nat ba (CbLe b a) ac (CbLe a c)
+      xp (CbStrict 0 x) yp (CbStrict 0 y)
+    (let G (CbLe (add a (CbMixed b x y)) (CbDiagonal a c x y))
+    (let A (mul a (CbSq x))
+    (let B (CbMixed b x y)
+    (let C (mul c (CbSq y))
+      (CbOrder x y G
+        (fn xy (CbLe x y)
+          (CbLeSum a A B C (CbTermLower a x xp)
+            (CbLeFactor b c (mul x y) (CbSq y)
+              (CbLeTrans b a c ba ac) (CbLeMulLeft x y xy y))))
+        (fn yx (CbStrict y x)
+          (subst Nat (add B a) (add a B) (fn z Nat (CbLe z (add A C))) (CbComm B a)
+            (CbLeSum B A a C
+              (CbLeFactor b a (mul x y) (CbSq x) ba
+                (CbLeMulRight y x x (CbLeTrans y (succ y) x (CbLeSucc y) yx)))
+              (CbLeTrans a c C ac (CbTermLower c y yp))))))))))))
+(thm CbValueLower
+  (Pi a Nat b Nat c Nat
+    (-> (CbLe b a) (CbLe a c) (Pi x Nat y Nat (-> (CbValue a b c 1 x y) (CbLe a 1)))))
+  (fn a Nat b Nat c Nat ba (CbLe b a) ac (CbLe a c)
+    (let P (fn x Nat y Nat (-> (CbValue a b c 1 x y) (CbLe a 1)))
+    (let pos (fn i Nat (CbLeLift 0 i (CbLeZero i)))
+      (cases (fn x Nat (Pi y Nat (P x y)))
+        (cases (P 0)
+          (fn h (CbValue a b c 1 0 0)
+            (absurd (CbLe a 1) (h False (zeroNotPos 0) (zeroNotPos 0))))
+          (fn j Nat
+            (let y (succ j)
+            (let B (CbMixed b 0 y)
+            (let C (mul c (CbSq y))
+              (CbFromBound a (add 0 C) B
+                (subst Nat 0 B (fn t Nat (CbLe (add a t) (add 0 C)))
+                  (CbC (mul b) 0 (mul 0 y) (CbS (mul 0 y) 0 (timesLeft y)))
+                  (CbLeTrans a C (add 0 C)
+                    (CbLeTrans a c C ac (CbTermLower c y (pos j))) (CbLeInSumR 0 C)))))))))
+        (fn i Nat
+          (let x (succ i)
+            (cases (P x)
+              (CbFromBound a (mul a (CbSq x)) 0 (CbTermLower a x (pos i)))
+              (fn j Nat
+                (let y (succ j)
+                  (CbFromBound a (CbDiagonal a c x y) (CbMixed b x y)
+                    (CbDiagonalLower a b c x y ba ac (pos i) (pos j)))))))))))))
+(thm CbRepresentedLower
+  (Pi a Nat b Nat c Nat
+    (-> (CbLe b a) (CbLe a c) (CbRepresents a b c 1) (CbLe a 1)))
+  (fn a Nat b Nat c Nat ba (CbLe b a) ac (CbLe a c) h (CbRepresents a b c 1)
+    (h (CbLe a 1) (fn x Nat y (Exists Nat (CbValue a b c 1 x))
+      (y (CbLe a 1) (CbValueLower a b c ba ac x))))))
+(thm CbTrivialVector (Pi a Nat b Nat c Nat (CbRepresents a b c a))
+  (fn a Nat b Nat c Nat
+    (let P (CbValue a b c a)
+      (witness Nat (fn x Nat (Exists Nat (P x))) 1
+        (witness Nat (P 1) 0
+          (inl (CbEq (add 0 a) a) (CbEq (add 0 a) a) (CbAddZero a)))))))
+; In an ideal basis all values of the normalized norm are integral.
+; This condition has no bounds and applies to every basis and every m.
+(def CbNormSpectrum (-> CbForm Nat Nat Nat Prop)
+  (fn F CbForm p Nat r Nat t Nat
+    (Pi a Nat b Nat c Nat (-> (F a b c)
+      (Pi m Nat (CbIff (CbLatticeValue p r t m) (CbRepresents a b c m)))))))
+(thm CbPositiveOne (Pi a Nat (-> (Not (CbEq 0 a)) (CbLe a 1) (CbEq a 1)))
+  (cases (fn a Nat (-> (Not (CbEq 0 a)) (CbLe a 1) (CbEq a 1)))
+    (fn ne (Not (CbEq 0 0)) h (CbLe 0 1) (absurd (CbEq 0 1) (ne (CbR 0))))
+    (fn x Nat ne (Not (CbEq 0 (succ x))) h (CbLe (succ x) 1)
+      (CbLeSymmetric (succ x) 1 h (CbLeLift 0 x (CbLeZero x))))))
+(thm CbMinimum
+  (Pi F CbForm p Nat r Nat t Nat
+    (-> (CbPresent F) (CbDefinite F) (CbExchange F) (CbShear F)
+        (CbNormSpectrum F p r t) (CbLatticeValue p r t 1) (CbLeading F 1)))
+  (fn F CbForm p Nat r Nat t Nat
+      present (CbPresent F) definite (CbDefinite F) swap (CbExchange F) shear (CbShear F)
+      spec (CbNormSpectrum F p r t) value (CbLatticeValue p r t 1)
+    (let G (CbLeading F 1)
+    (let reduced (fn a Nat b Nat c Nat f (F a b c) ba (CbLe b a) ac (CbLe a c)
+          (let rep (CbFwd (CbLatticeValue p r t 1) (CbRepresents a b c 1) (spec a b c f 1) value)
+          (let pos (left (Not (CbEq 0 a)) (CbDisc a b c) (definite a b c f))
+          (let one (CbPositiveOne a pos (CbRepresentedLower a b c ba ac rep))
+            (subst Nat a 1 (CbLeading F) one (CbLead F a b c f))))))
+    (let reduce (CbReduceForm F G swap shear reduced)
+      (present G (fn a Nat lead (CbLeading F a)
+        (lead G (fn b Nat row (Exists Nat (F a b))
+          (row G (fn c Nat (reduce a c b))))))))))))
+(thm CbValueOne
+  (Pi T Type F (-> T CbForm) z T p Nat r Nat t Nat
+    (-> (CbAtlas T F) (CbNormSpectrum (F z) p r t)
+        (CbIff (CbLatticeValue p r t 1) (CbLeading (F z) 1))))
+  (fn T Type F (-> T CbForm) z T p Nat r Nat t Nat
+      atlas (CbAtlas T F) spec (CbNormSpectrum (F z) p r t)
+    (let B (F z)
+    (let U (CbLatticeValue p r t 1)
+    (let V (CbLeading B 1)
+      (CbBoth U V
+        (atlas z (-> U V)
+          (fn h (CbPresent B) pos (CbDefinite B) swap (CbExchange B) shear (CbShear B)
+            (CbMinimum B p r t h pos swap shear spec)))
+        (fn lead V (lead U (fn b Nat row (Exists Nat (B 1 b))
+          (row U (fn c Nat f (B 1 b c)
+            (CbBack U (CbRepresents 1 b c 1) (spec 1 b c f 1) (CbTrivialVector 1 b c)))))))))))))
+(thm CbPrincipalFromForm
+  (Pi T Type F (-> T CbForm) e T z T p Nat d Nat s Nat b Nat
+    (-> (CbAtlas T F) (CbRegular p d) (CbBit s) (CbBit b)
+        (F e 1 1 6) (CbUnit T (CbLeads T F) e)
+        (CbNormSpectrum (F z) p (CbSlope12 s) (CbAdjust p b d))
+        (CbPrincipalAt T e z p d s b)))
+  (fn T Type F (-> T CbForm) e T z T p Nat d Nat s Nat b Nat
+      atlas (CbAtlas T F) reg (CbRegular p d) bs (CbBit s) bb (CbBit b)
+      principal (F e 1 1 6) unit (CbUnit T (CbLeads T F) e)
+      spec (CbNormSpectrum (F z) p (CbSlope12 s) (CbAdjust p b d))
+    (let A (CbThere (CbGeneratorAt p d s b))
+    (let B (CbLatticeValue p (CbSlope12 s) (CbAdjust p b d) 1)
+    (let C (CbLeading (F z) 1)
+    (let Q (Eq T z e)
+    (let corr (CbValueOne T F z p (CbSlope12 s) (CbAdjust p b d) atlas spec)
+      (CbBoth A Q
+        (fn h A (symm T e z
+          (unit z (CbFwd B C corr (CbWriteLattice p d s b reg h)))))
+        (fn h Q (CbReadLattice p d s b reg bs bb
+          (CbBack B C corr
+            (subst T e z (fn t T (CbLeading (F t) 1)) (symm T z e h)
+              (CbLead (F e) 1 1 6 principal)))))))))))))
+; With no third prime (p=1), the positive slope has (U,V)=(1,1).
+; This is the generator (1+sqrt(-23))/2 of the product over 2 and 3.
+(thm CbOmega (CbLatticeValue 1 1 0 1)
+  (let Q (CbIntegralPoint 1 1 0)
+    (witness Nat (fn u Nat (Exists Nat (fn v Nat (Exists Nat (Q u v))))) 1
+      (witness Nat (fn v Nat (Exists Nat (Q 1 v))) 1
+        (witness Nat (Q 1 1) 0
+          (pair (CbBit 0) (And (CbBinaryAt 1 1 1 1) (CbSlope 1 1 1 0 1 0)) CbBit0
+            (pair (CbBinaryAt 1 1 1 1) (CbSlope 1 1 1 0 1 0) (CbR 24)
+              (pair (CbAlign 12 0 1 1 1) (CbAlign 1 0 1 1 0) (CbR 1) (CbR 0)))))))))
+(thm CbOmegaPrincipal
+  (Pi T Type F (-> T CbForm) e T z T
+    (-> (CbAtlas T F) (CbUnit T (CbLeads T F) e) (CbNormSpectrum (F z) 1 1 0) (Eq T z e)))
+  (fn T Type F (-> T CbForm) e T z T
+      atlas (CbAtlas T F) unit (CbUnit T (CbLeads T F) e) spec (CbNormSpectrum (F z) 1 1 0)
+    (symm T e z
+      (unit z (CbFwd (CbLatticeValue 1 1 0 1) (CbLeading (F z) 1)
+        (CbValueOne T F z 1 1 0 atlas spec) CbOmega)))))
+
+; A multiplicative map takes the identity to an idempotent rotation.
+; Zero is the only idempotent. Its fibre supplies the principal test.
+(thm CbIdempotent
+  (Pi t Nat (-> (CbTri t) (CbEq t (CbPlus t t)) (CbEq t 0)))
+  (fn t Nat ht (CbTri t)
+    (ht (fn x Nat (-> (CbEq x (CbPlus x x)) (CbEq x 0)))
+      (fn h (CbEq 0 0) h)
+      (fn h (CbEq 1 2) (absurd (CbEq 1 0) (zeroNotPos 0 (injectSucc 0 1 h))))
+      (fn h (CbEq 2 1) (absurd (CbEq 2 0) (CbNoZero 0 (injectSucc 1 0 h)))))))
+(def CbInversePair (Pi T Type (-> (-> T T T) (-> T T) T Prop))
+  (fn T Type op (-> T T T) bar (-> T T) e T (Pi z T (Eq T (op z (bar z)) e))))
+(thm CbArtinIdentity
+  (Pi T Type op (-> T T T) bar (-> T T) e T sigma (-> T Nat)
+    (-> (CbHom T op sigma) (CbTri (sigma e)) (Eq T (bar e) e)
+        (CbInversePair T op bar e) (CbEq (sigma e) 0)))
+  (fn T Type op (-> T T T) bar (-> T T) e T sigma (-> T Nat)
+      hom (CbHom T op sigma) tri (CbTri (sigma e)) self (Eq T (bar e) e)
+      inv (CbInversePair T op bar e)
+    (let same (subst T (bar e) e (fn y T (Eq T (op e y) e)) self (inv e))
+      (CbIdempotent (sigma e) tri
+        (CbT (sigma e) (sigma (op e e)) (CbPlus (sigma e) (sigma e))
+          (cong T Nat sigma e (op e e) (symm T (op e e) e same)) (hom e e))))))
+(def CbTest (Pi T Type (-> (-> T Nat) T Nat))
+  (fn T Type sigma (-> T Nat) z T (CbZero (sigma z))))
+(thm CbArtinIndicator
+  (Pi T Type e T a T i T sigma (-> T Nat)
+    (-> (CbCover T e a i) (CbEq (sigma e) 0) (CbNontrivial (sigma a))
+        (CbEq (sigma i) (CbInv (sigma a))) (CbIndicator T e (CbTest T sigma))))
+  (fn T Type e T a T i T sigma (-> T Nat)
+      cover (CbCover T e a i) he (CbEq (sigma e) 0) gen (CbNontrivial (sigma a))
+      rev (CbEq (sigma i) (CbInv (sigma a)))
+    (let test (CbTest T sigma)
+    (let P (fn z T (-> (Not (Eq T z e)) (CbEq (test z) 0)))
+    (let az (gen (fn r Nat (CbEq (CbZero r) 0)) (CbR 0) (CbR 0))
+    (let iz (CbT (test i) (CbZero (CbInv (sigma a))) 0
+              (CbC CbZero (sigma i) (CbInv (sigma a)) rev)
+              (gen (fn r Nat (CbEq (CbZero (CbInv r)) 0)) (CbR 0) (CbR 0)))
+      (pair (CbEq (test e) 1) (Pi z T (P z)) (CbC CbZero (sigma e) 0 he)
+        (fn z T (cover P z
+          (fn ne (Not (Eq T e e)) (absurd (CbEq (test e) 0) (ne (refl T e))))
+          (fn ne (Not (Eq T a e)) az)
+          (fn ne (Not (Eq T i e)) iz))))))))))
+
+; Explicit interface to the arithmetic still needed for the general case.
+; This is constructive disjunction and existential elimination. G ranges
+; over propositions. Neither branch presupposes the desired root formula.
+(def CbSplitInput (-> Nat Nat Prop Prop)
+  (fn n Nat d Nat G Prop
+    (Pi T Type op (-> T T T) e T sigma (-> T Nat) test (-> T Nat)
+        a T i T b T j T t T k T has (-> T Nat Prop)
+      (-> (CbHom T op sigma) (CbEq (sigma e) 0) (Pi u T (CbTri (sigma u)))
+          (CbGeometry T has) (CbUnit T has e) (CbPairOfPrimes T has a i) (CbIndicator T e test)
+          (Eq T (op a i) e) (Eq T (op b j) e) (Eq T (op t k) e) (Eq T (op a b) e)
+          (CbExtension 2 (CbPlus (sigma a))) (CbExtension n (CbPlus (sigma t)))
+          (CbPrincipalAt T e (op (op a b) t) n d 0 0)
+          (CbPrincipalAt T e (op (op a b) k) n d 0 1)
+          (CbPrincipalAt T e (op (op a j) t) n d 1 0)
+          (CbPrincipalAt T e (op (op a j) k) n d 1 1)
+          G))))
+(def CbInertInput (-> Nat Prop Prop)
+  (fn n Nat G Prop
+    (Pi t Nat (-> (CbTri t) (CbExtension n (CbMirror t)) G))))
+(def CbCharacterTheory Prop
+  (Pi n Nat (-> (Prime n) (Not (CbEq 2 n)) (Not (CbEq 3 n)) (Not (CbEq 23 n))
+    (Pi d Nat (-> (CbRootD n d) (Pi G Prop (-> (CbSplitInput n d G) G)))))))
+; One class carrier and one homomorphism must work for every split prime.
+; A root d of the discriminant chooses the prime with sqrt(-23)=-d.
+(def CbSplitPrime
+  (Pi T Type (-> (-> T T T) (-> T T) (-> T Nat) (-> T CbForm) T T Nat Nat Prop Prop))
+  (fn T Type op (-> T T T) bar (-> T T) sigma (-> T Nat) F (-> T CbForm)
+      a T b T p Nat d Nat G Prop
+    (let A (op a b)
+    (let B (op a (bar b))
+      (Pi t T
+        (-> (CbExtension p (CbPlus (sigma t)))
+            (CbNormSpectrum (F (op A t)) p 1 d)
+            (CbNormSpectrum (F (op A (bar t))) p 1 (CbNeg p d))
+            (CbNormSpectrum (F (op B t)) p 5 d)
+            (CbNormSpectrum (F (op B (bar t))) p 5 (CbNeg p d))
+            G))))))
+(def CbAllSplit
+  (Pi T Type (-> (-> T T T) (-> T T) (-> T Nat) (-> T CbForm) T T Prop))
+  (fn T Type op (-> T T T) bar (-> T T) sigma (-> T Nat) F (-> T CbForm) a T b T
+    (Pi p Nat d Nat (-> (CbRegular p d)
+      (Pi G Prop (-> (CbSplitPrime T op bar sigma F a b p d G) G))))))
+(def CbClassModel (-> Prop Prop)
+  (fn G Prop
+    (Pi T Type op (-> T T T) bar (-> T T) e T sigma (-> T Nat) F (-> T CbForm) a T b T
+      (-> (CbAtlas T F) (CbConjugacy T F bar) (Eq T (bar e) e) (CbInversePair T op bar e)
+          (F e 1 1 6) (F a 2 1 3) (CbNormSpectrum (F (op a b)) 1 1 0)
+          (CbHom T op sigma) (Pi u T (CbTri (sigma u)))
+          (CbExtension 2 (CbPlus (sigma a))) (CbAllSplit T op bar sigma F a b) G))))
+(def CbSplitTheory Prop (Pi G Prop (-> (CbClassModel G) G)))
+(thm CbClassReduction (-> CbSplitTheory CbCharacterTheory)
+  (fn h CbSplitTheory
+    (h CbCharacterTheory
+      (fn T Type op (-> T T T) bar (-> T T) e T sigma (-> T Nat) F (-> T CbForm) a T b T
+          atlas (CbAtlas T F) conj (CbConjugacy T F bar)
+          self (Eq T (bar e) e) inv (CbInversePair T op bar e)
+          principal (F e 1 1 6) second (F a 2 1 3) omega (CbNormSpectrum (F (op a b)) 1 1 0)
+          hom (CbHom T op sigma) tri (Pi u T (CbTri (sigma u)))
+          local (CbExtension 2 (CbPlus (sigma a))) split (CbAllSplit T op bar sigma F a b)
+        (let has (CbLeads T F)
+        (let geometry (CbBuildGeometry T F atlas)
+        (let one (CbClassOne T F bar e atlas conj self principal)
+        (let two (CbClassTwo T F bar a atlas conj second)
+        (let A (op a b)
+        (let B (op a (bar b))
+        (let ab (CbOmegaPrincipal T F e A atlas one omega)
+        (let he (CbArtinIdentity T op bar e sigma hom (tri e) self inv)
+        (let cover (CbClassBound T has e a (bar a) (CbGauss T has geometry) one two)
+        (let rot (CbFrobenius 2 (CbPlus (sigma a)) (CbTranslation (sigma a) (tri a)) local)
+        (let gen (CbGenerator (sigma a) (tri a) (CbS (CbRoots 2) (CbRot (sigma a)) rot))
+        (let hi (CbPrincipalPair T op e sigma hom he tri a (bar a) (inv a))
+        (let indicator (CbArtinIndicator T e a (bar a) sigma cover he gen hi)
+          (fn p Nat prime (Prime p) ne2 (Not (CbEq 2 p)) ne3 (Not (CbEq 3 p))
+              ne23 (Not (CbEq 23 p)) d Nat root (CbRootD p d) G Prop use (CbSplitInput p d G)
+            (let reg (CbRegularAt p d prime ne2 ne3 ne23 root)
+            (let fibre (fn z T s Nat k Nat bs (CbBit s) bk (CbBit k)
+                  (CbPrincipalFromForm T F e z p d s k atlas reg bs bk principal one))
+              (split p d reg G
+                (fn t T frob (CbExtension p (CbPlus (sigma t)))
+                    x (CbNormSpectrum (F (op A t)) p 1 d)
+                    y (CbNormSpectrum (F (op A (bar t))) p 1 (CbNeg p d))
+                    u (CbNormSpectrum (F (op B t)) p 5 d)
+                    v (CbNormSpectrum (F (op B (bar t))) p 5 (CbNeg p d))
+                  (use T op e sigma (CbTest T sigma) a (bar a) b (bar b) t (bar t) has
+                    hom he tri geometry one two indicator (inv a) (inv b) (inv t) ab
+                    local frob
+                    (fibre (op A t) 0 0 CbBit0 CbBit0 x)
+                    (fibre (op A (bar t)) 0 1 CbBit0 CbBit1 y)
+                    (fibre (op B t) 1 0 CbBit1 CbBit0 u)
+                    (fibre (op B (bar t)) 1 1 CbBit1 CbBit1 v))))))))))))))))))))))))
+(def CbInertTheory Prop
+  (Pi n Nat (-> (Prime n) (Not (CbEq 2 n)) (Not (CbEq 3 n)) (Not (CbEq 23 n))
+    (CbAnisotropic n) (Pi G Prop (-> (CbInertInput n G) G)))))
+(def CbFieldTheory Prop (And CbSplitTheory CbInertTheory))
+(def CbArithmetic Prop (And (Pi n Nat (CbPent n)) CbFieldTheory))
+(thm CbUseSplit (Pi n Nat d Nat
+    (-> (Prime n) (Not (ModEq n 24 0)) (CbRootD n d) (CbPent n) (CbSplitInput n d (CbExact n))))
+  (fn n Nat d Nat prime (Prime n) nz (Not (ModEq n 24 0)) root (CbRootD n d)
+      pent (CbPent n) T Type op (-> T T T) e T sigma (-> T Nat) test (-> T Nat)
+      a T i T b T j T t T k T has (-> T Nat Prop)
+      hom (CbHom T op sigma) he (CbEq (sigma e) 0) tri (Pi u T (CbTri (sigma u)))
+      forms (CbGeometry T has) unit (CbUnit T has e)
+      two (CbPairOfPrimes T has a i) indicator (CbIndicator T e test)
+      ai (Eq T (op a i) e) bj (Eq T (op b j) e) tk (Eq T (op t k) e) ab (Eq T (op a b) e)
+      local (CbExtension 2 (CbPlus (sigma a))) frob (CbExtension n (CbPlus (sigma t)))
+      abt (CbPrincipalAt T e (op (op a b) t) n d 0 0)
+      abk (CbPrincipalAt T e (op (op a b) k) n d 0 1)
+      ajt (CbPrincipalAt T e (op (op a j) t) n d 1 0)
+      ajk (CbPrincipalAt T e (op (op a j) k) n d 1 1)
+    (let turn (CbTurn n d)
+    (let ori (CbOrientationTurn n d)
+    (let fibre (CbPrimeFibre n d prime nz root T e)
+    (let cover (CbClassBound T has e a i (CbGauss T has forms) unit two)
+    (let gen (CbS (CbRoots 2) (CbRot (sigma a))
+          (CbFrobenius 2 (CbPlus (sigma a)) (CbTranslation (sigma a) (tri a)) local))
+    (let pairInv (CbPrincipalPair T op e sigma hom he tri)
+    (let hi (pairInv a i ai)
+    (let hj (pairInv b j bj)
+    (let hk (pairInv t k tk)
+    (let hb (CbReversePair (sigma b) (sigma j) (tri b) hj)
+    (let agree (CbKernel T e sigma test a i cover he indicator (CbGenerator (sigma a) (tri a) gen) hi)
+    (let double (CbDoubleClass T op sigma test hom agree tri a i)
+    (let A (CbIdeals T op test a i b j t k)
+    (let B (CbIdeals T op test a i j b t k)
+      (CbSplit T op e sigma test a i b j t k (CbRoots n)
+        hom he tri cover indicator ai bj tk ab gen
+        (CbFrobenius n (CbPlus (sigma t)) (CbTranslation (sigma t) (tri t)) frob)
+        (CbEta n 0) (CbEta n 1)
+        (CbScalePent n A B pent
+          (CbDoubleFibre T e test (op (op a b) t) (op (op a b) k) A n 0 turn
+            indicator ori
+            (fibre (op (op a b) t) 0 0 abt)
+            (fibre (op (op a b) k) 0 1 abk)
+            (double b j t k hi hj hk))
+          (CbDoubleFibre T e test (op (op a j) t) (op (op a j) k) B n 1 turn
+            indicator ori
+            (fibre (op (op a j) t) 1 0 ajt)
+            (fibre (op (op a j) k) 1 1 ajk)
+            (double j b t k hi hb hk))))))))))))))))))))
+(thm CbUseInert (Pi n Nat (-> (CbPent n) (CbEmpty n) (CbInertInput n (CbExact n))))
+  (fn n Nat pent (CbPent n) empty (CbEmpty n) t Nat tri (CbTri t) frob (CbExtension n (CbMirror t))
+    (let zero (fn s Nat (CbC (mul 2) 0 (CbLattice n s)
+                 (CbS (CbLattice n s) 0 (CbNoRepresentatives n s empty))))
+      (CbInert t (CbRoots n) tri (CbFrobenius n (CbMirror t) (CbReflection t tri) frob)
+        (CbEta n 0) (CbEta n 1) (CbScalePent n 0 0 pent (zero 0) (zero 1))))))
+(thm CbFromArithmetic (-> (Pi n Nat (CbPent n)) CbFieldTheory CubicReciprocity)
+  (fn pent (Pi n Nat (CbPent n)) h CbFieldTheory p Nat prime (Prime p)
+    (CbDecide 2 p (CbExact p)
+      (fn x (CbEq 2 p) (subst Nat 2 p CbExact x CbAtTwo))
+      (fn ne2 (Not (CbEq 2 p))
+        (CbDecide 3 p (CbExact p)
+          (fn y (CbEq 3 p) (subst Nat 3 p CbExact y CbAtThree))
+          (fn ne3 (Not (CbEq 3 p))
+            (CbDecide 23 p (CbExact p)
+              (fn z (CbEq 23 p) (subst Nat 23 p CbExact z CbAtTwentyThree))
+              (fn ne23 (Not (CbEq 23 p))
+                (CbSplitOrInert p prime (CbExact p)
+                  (fn split (Exists Nat (CbRootD p))
+                    (split (CbExact p) (fn d Nat root (CbRootD p d)
+                      (CbClassReduction (left CbSplitTheory CbInertTheory h) p prime ne2 ne3 ne23
+                        d root (CbExact p)
+                        (CbUseSplit p d prime (CbNonzero24 p prime ne2 ne3) root (pent p))))))
+                  (fn inert (CbAnisotropic p)
+                    (right CbSplitTheory CbInertTheory h p prime ne2 ne3 ne23
+                      inert (CbExact p) (CbUseInert p (pent p) (CbInertEmpty p prime ne2 ne3 inert)))))))))))))
+(thm CbReduction (-> CbArithmetic (Pi p Nat (-> (Prime p) (CbExact p))))
+  (fn h CbArithmetic
+    (CbFromArithmetic (left (Pi n Nat (CbPent n)) CbFieldTheory h)
+                      (right (Pi n Nat (CbPent n)) CbFieldTheory h))))

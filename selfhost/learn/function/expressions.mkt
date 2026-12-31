@@ -1,0 +1,248 @@
+// Rank byte congruences by distinct supported values (descending),
+// modulus (ascending), then original enumeration order: row features,
+// context features, and increasing remainder. Keep only the first 32.
+fn offer(best: &mut [u64], hits: usize, modulus: usize, feature: u64, remainder: usize) {
+    let key = (((256-hits) as u64) << 24) | ((modulus as u64) << 16)
+        | (feature << 8) | (remainder as u64);
+    if key >= best[31] { return; }
+    let mut pos = 31usize;
+    while pos > 0 && key < best[pos-1] {
+        best[pos] = best[pos-1];
+        pos -= 1;
+    }
+    best[pos] = key;
+}
+
+fn periods(data: &[u64], feature: u64, best: &mut [u64]) {
+    // Bit zero marks continuation, bit one marks stopping. Even one
+    // continuation disqualifies its residue class, regardless of repeats.
+    let mut labels = [0u8;256];
+    for i in 0usize..(data.len()/4) {
+        let v = deadline::feature(feature,data[4*i+1],data[4*i+2]) as usize;
+        let flag = if data[4*i+3] == 0 { 1u8 } else { 2u8 };
+        labels[v] = labels[v] | flag;
+    }
+    let mut lo = 256usize;
+    let mut hi = 0usize;
+    let mut negatives = [0usize;257];
+    for i in 0usize..256 {
+        negatives[i+1] = negatives[i];
+        if (labels[i] & 1) != 0 { negatives[i+1] += 1; }
+        if labels[i] == 2 {
+            if i < lo { lo = i; }
+            hi = i;
+        }
+    }
+    if hi < lo+4 { return; }
+    for m in 2usize..((hi-lo)/2+1) {
+        for r in 0usize..m {
+            let mut hits = 0usize;
+            let mut first = 256usize;
+            let mut last = 0usize;
+            let mut j = r;
+            while j < 256 {
+                if (labels[j] & 1) != 0 { hits = 0; break; }
+                if labels[j] == 2 {
+                    if hits == 0 { first = j; }
+                    last = j;
+                    hits += 1;
+                }
+                j += m;
+            }
+            // Distinguish a repeating class from a flat positive range.
+            if hits >= 3 && negatives[last+1] > negatives[first] {
+                offer(&mut best,hits,m,feature,r);
+            }
+        }
+    }
+}
+
+fn reached(test: &[u64], index: u64, row: u64, x: u64, width: usize, channels: usize) -> bool {
+    if test[0] == 0 { return false; }
+    if test[0] == 7 { return index >= test[2]+deadline::feature(test[1],row,x); }
+    let mut value = test[1];
+    for j in 0usize..width { value += ordering::byte(test[4],j)*ordering::byte(x,j); }
+    for j in 0usize..channels { value += ordering::byte(test[2],j)*ordering::byte(row,j); }
+    index >= value
+}
+
+// Check every observation, including continuations on censored runs.
+fn exact(data: &[u64], width: usize, channels: usize, first: &[u64], tail: &[u64]) -> bool {
+    for i in 0usize..(data.len()/4) {
+        let index = data[4*i];
+        let row = data[4*i+1];
+        let x = data[4*i+2];
+        let stop = deadline::covered(&first,row,x) || reached(&tail,index,row,x,width,channels);
+        if stop != (data[4*i+3] == 1) { return false; }
+    }
+    true
+}
+
+fn write(test: &[u64], out: &mut [u64], node: usize) {
+    let at = 5*node;
+    for i in 0usize..5 { out[at+i] = test[i]; }
+    out[at+3] = (node+2) as u64;
+    out[at+5] = 1;
+    for i in 6usize..15 { out[at+i] = 0; }
+}
+
+// Input records are [full position, packed row, packed context, stop].
+// The caller supplies terminal offsets sorted by (context,row,position)
+// with exact duplicates removed. Zero nodes leaves later searches free
+// to try an unrestricted decision tree or a table.
+pub fn fit(data: &[u64], width: usize, channels: usize, out: &mut [u64], stops: &[usize]) -> usize {
+    if stops.len() < 3 { return 0; }
+    let mut continued = false;
+    for i in 0usize..(data.len()/4) {
+        if data[4*i+3] == 0 { continued = true; break; }
+    }
+    if !continued { return 0; }
+    let empty = [0u64;5];
+    let mut tail = [0u64;5];
+    if deadline::infer(&data,width,channels,&stops,&empty,&mut tail) == Some(())
+        && exact(&data,width,channels,&empty,&tail) {
+        write(&tail,&mut out,0);
+        return 3;
+    }
+    let mut best = [u64::MAX;32];
+    for j in 0usize..channels { periods(&data,j as u64,&mut best); }
+    for j in 0usize..width { periods(&data,(8+j) as u64,&mut best); }
+    for i in 0usize..32 {
+        let key = best[i];
+        if key == u64::MAX { break; }
+        let first = [5u64,(key >> 8) & 255,(key >> 16) & 255,0,key & 255];
+        if exact(&data,width,channels,&first,&empty) {
+            write(&first,&mut out,0);
+            return 3;
+        }
+        if deadline::infer(&data,width,channels,&stops,&first,&mut tail) == Some(())
+            && exact(&data,width,channels,&first,&tail) {
+            write(&first,&mut out,0);
+            write(&tail,&mut out,2);
+            return 5;
+        }
+    }
+    0
+}
+
+#[test]
+fn mixed_affine_full_positions() {
+    let a = [0u64,0,4,0,128,4];
+    let b = [0u64,1,0,0,10,5];
+    let x = [0u64,0,0,2,2,6];
+    let mut data = [0u64;48];
+    let mut stops = [0usize;6];
+    for i in 0usize..6 {
+        let end = 65539 + 17*a[i] + 41*b[i] + 251*x[i];
+        let row = (a[i] << 56) | (b[i] << 48);
+        let context = x[i] << 56;
+        let pair = [end-1,row,context,0, end,row,context,1];
+        for j in 0usize..8 { data[8*i+j] = pair[j]; }
+        stops[i] = 8*i+4;
+    }
+    let mut out = [0u64;315];
+    assert fit(&data,1,2,&mut out,&stops) == 3;
+    let weights = (17u64 << 56) | (41u64 << 48);
+    let expected = [6u64,65539,weights,2,251u64 << 56, 1,0,0,0,0, 0,0,0,0,0];
+    for j in 0usize..15 { assert out[j] == expected[j]; }
+    // A single censored continuation can invalidate a perfect fit on
+    // the stopping observations.
+    data[0] = 65539;
+    assert fit(&data,1,2,&mut out,&stops) == 0;
+}
+
+#[test]
+fn modulo_then_context_deadline() {
+    // Byte congruences prefer the current row. For the residual deadline
+    // identical context and row features resolve to the context column.
+    let values = [2u64,4,6,8,10,12,14,16,24,38,52,66,222];
+    let mut data = [0u64;104];
+    let mut stops = [0usize;13];
+    let mut n = 0usize;
+    for i in 0usize..values.len() {
+        let x = values[i];
+        let word = x << 56;
+        if x%7 != 3 {
+            data[n] = 256+2*x;
+            data[n+1] = word;
+            data[n+2] = word;
+            n += 4;
+            data[n] = 257+2*x;
+        }
+        stops[i] = n;
+        data[n+1] = word;
+        data[n+2] = word;
+        data[n+3] = 1;
+        n += 4;
+    }
+    let mut out = [u64::MAX;315];
+    assert fit(&data[0..n],1,1,&mut out,&stops) == 5;
+    let expected = [5u64,0,7,2,3, 1,0,0,0,0, 6,257,0,4,2u64 << 56, 1,0,0,0,0, 0,0,0,0,0];
+    for j in 0usize..25 { assert out[j] == expected[j]; }
+}
+
+#[test]
+fn distinct_residues_and_unseen_values() {
+    let mut data = [0u64;512];
+    let mut stops = [0usize;128];
+    let mut n = 0usize;
+    for i in 0usize..128 {
+        let x = 2*i;
+        data[4*i+2] = (x as u64) << 56;
+        if x%11 == 5 {
+            stops[n] = 4*i;
+            n += 1;
+            data[4*i+3] = 1;
+        }
+    }
+    let mut out = [0u64;315];
+    assert fit(&data,1,1,&mut out,&stops[0..n]) == 3;
+    assert out[0] == 5 && out[1] == 8 && out[2] == 11 && out[3] == 2 && out[4] == 5;
+    // Three stops but only two different supporting bytes.
+    let sparse = [0u64,0,16u64 << 56,1, 1,0,16u64 << 56,1,
+                  0,0,24u64 << 56,0, 0,0,38u64 << 56,1];
+    let few = [0usize,4,12];
+    assert fit(&sparse,1,1,&mut out,&few) == 0;
+}
+
+#[test]
+fn unsupported_and_nonintegral_deadlines() {
+    let mut out = [0u64;315];
+    let stops = [0usize,4,8];
+    // Varying unused row bytes cannot turn two distinct context
+    // observations into the three independent witnesses required.
+    let tie = [7u64,0,0,1, 7,1u64 << 56,0,1, 8,0,1u64 << 56,1, 0,0,0,0];
+    assert fit(&tie,1,1,&mut out,&stops) == 0;
+    let fractional = [7u64,0,0,1, 8,2u64 << 56,0,1, 9,4u64 << 56,0,1, 0,0,0,0];
+    assert fit(&fractional,0,1,&mut out,&stops) == 0;
+    let negative = [7u64,0,0,1, 6,1u64 << 56,0,1, 5,2u64 << 56,0,1, 0,0,0,0];
+    assert fit(&negative,0,1,&mut out,&stops) == 0;
+    let too_large = [7u64,0,0,1, 263,1u64 << 56,0,1, 519,2u64 << 56,0,1, 0,0,0,0];
+    assert fit(&too_large,0,1,&mut out,&stops) == 0;
+}
+
+#[test]
+fn full_machine_deadline_bound() {
+    let top = u64::MAX-255;
+    let mut data = [top,0,0,1, top+1,1u64 << 56,0,1, top+2,2u64 << 56,0,1, 0,0,0,0];
+    let stops = [0usize,4,8];
+    let mut out = [0u64;315];
+    assert fit(&data,0,1,&mut out,&stops) == 3;
+    assert out[0] == 7 && out[1] == 0 && out[2] == top && out[3] == 2 && out[4] == 0;
+    assert fit(&data[0..12],0,1,&mut out,&stops) == 0;
+    for i in 0usize..3 { data[4*i] += 1; }
+    assert fit(&data,0,1,&mut out,&stops) == 0;
+}
+
+#[test]
+fn stable_shortlist_boundary() {
+    let mut best = [u64::MAX;32];
+    for f in 0u64..12 {
+        for r in 0usize..4 { offer(&mut best,5,4,f,r); }
+    }
+    assert ((best[31] >> 8) & 255) == 7 && (best[31] & 255) == 3;
+    offer(&mut best,5,3,11,1);
+    offer(&mut best,6,8,11,7);
+    assert ((best[0] >> 16) & 255) == 8 && ((best[1] >> 16) & 255) == 3;
+    assert ((best[31] >> 8) & 255) == 7 && (best[31] & 255) == 1;
+}

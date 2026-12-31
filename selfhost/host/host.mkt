@@ -1,0 +1,414 @@
+// Run other programs and manage directories, on top of host_calls.
+// Errors are negative errno values.
+use std::bytes::append;
+use std::bytes::copy;
+use std::little_endian::load64;
+
+pub const RUNNING: i64 = -60000;
+pub const FOREVER: u64 = 18446744073709551615;
+
+// Command names, arguments and settings are byte strings without NUL. One
+// that has a NUL, or a second directory, marks the command as bad, and it
+// is then refused when it starts.
+pub struct Command {
+    pub program: Vec<u8>,
+    pub directory: Vec<u8>,
+    pub clear: bool,
+    pub arguments: Vec<u8>,
+    pub count: u64,
+    pub settings: Vec<u8>,
+    pub bad: bool,
+}
+
+pub struct Output {
+    // The exit code, 256 plus a signal number, RUNNING after a timeout or
+    // another negative value when the program could not run.
+    pub status: i64,
+    pub out: Vec<u8>,
+    pub err: Vec<u8>,
+}
+
+#[derive(Copy)]
+pub struct File {
+    pub kind: u64,
+    pub mode: u64,
+    pub device: u64,
+    pub inode: u64,
+    pub size: u64,
+}
+pub const REGULAR: u64 = 0o100000;
+pub const DIRECTORY: u64 = 0o040000;
+pub const LINK: u64 = 0o120000;
+
+fn clean(text: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < text.len() decreases text.len()-i {
+        if text[i] == 0 { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn decimal(out: &mut Vec<u8>, n: u64) -> bool uses alloc {
+    let mut digits = [0u8;20];
+    let mut at = 20usize;
+    let mut left = n;
+    while at > 0 && (at == 20 || left > 0) decreases at {
+        at -= 1;
+        digits[at] = 48+(left%10) as u8;
+        left /= 10;
+    }
+    append(&mut out,&digits[at..20])
+}
+
+fn field(out: &mut Vec<u8>, text: &[u8]) -> bool uses alloc {
+    if !clean(&text) { return false; }
+    let a = append(&mut out,&text);
+    if !a { return false; }
+    append(&mut out,b"\0")
+}
+
+// The child starts with an empty environment. `inherit` passes the
+// caller's on.
+pub fn command(program: &[u8]) -> Command uses alloc {
+    let mut c = Command { program: vec_new(), directory: vec_new(), clear: true,
+        arguments: vec_new(), count: 0, settings: vec_new(), bad: false };
+    let ok = field(&mut c.program,&program);
+    if !ok || program.len() == 0 { c.bad = true; }
+    c
+}
+
+pub fn inherit(c: &mut Command) { c.clear = false; }
+
+// The working directory. It can be given once.
+pub fn directory(c: &mut Command, path: &[u8]) uses alloc {
+    if c.directory.len() != 0 { c.bad = true; return; }
+    let ok = field(&mut c.directory,&path);
+    if !ok { c.bad = true; }
+}
+
+pub fn arg(c: &mut Command, text: &[u8]) uses alloc {
+    c.count += 1;
+    let ok = field(&mut c.arguments,&text);
+    if !ok { c.bad = true; }
+}
+
+// Several arguments separated by spaces.
+pub fn args(c: &mut Command, words: &[u8]) uses alloc {
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i <= words.len() decreases words.len()+1-i {
+        if i == words.len() || words[i] == 32 {
+            if i > start { arg(&mut c,&words[start..i]); }
+            start = i+1;
+        }
+        i += 1;
+    }
+}
+
+fn change(c: &mut Command, mark: &[u8], text: &[u8]) uses alloc {
+    let a = append(&mut c.settings,&mark);
+    let b = field(&mut c.settings,&text);
+    if !a || !b { c.bad = true; }
+}
+
+// NAME=VALUE.
+pub fn set(c: &mut Command, setting: &[u8]) uses alloc { change(&mut c,b"=",&setting); }
+
+// Remove every inherited variable whose name starts with `prefix`.
+pub fn remove(c: &mut Command, prefix: &[u8]) uses alloc { change(&mut c,b"-",&prefix); }
+
+fn request(c: &Command) -> Option<Vec<u8>> uses alloc {
+    if c.bad { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let mut ok = append(&mut out,&c.program);
+    if !ok { return None; }
+    if c.directory.len() == 0 { ok = append(&mut out,b"\0"); } else { ok = append(&mut out,&c.directory); }
+    if !ok { return None; }
+    if c.clear { ok = append(&mut out,b"c\0"); } else { ok = append(&mut out,b"i\0"); }
+    if !ok { return None; }
+    let a = decimal(&mut out,c.count);
+    let b = append(&mut out,b"\0");
+    let d = append(&mut out,&c.arguments);
+    let e = append(&mut out,&c.settings);
+    if a && b && d && e { Some(out) } else { None }
+}
+
+// Start a program with the given stream handles. See sys_spawn.
+pub fn start(c: &Command, input: i64, output: i64, errors: i64) -> i64 uses alloc,env {
+    let text = match request(&c) { Some(t) => t, None => { return -22; }, };
+    host_calls::sys_spawn(&text,input,output,errors)
+}
+
+// Run with the caller's own streams and wait for the end.
+pub fn pass(c: &Command) -> i64 uses alloc,env {
+    let pid = start(&c,-1,-1,-1);
+    if pid < 0 { return pid; }
+    host_calls::sys_wait(pid,FOREVER)
+}
+
+fn drain(h: i64, limit: usize) -> Result<Vec<u8>,i64> uses alloc,fs {
+    let mut out: Vec<u8> = vec_new();
+    let mut part = [0u8;32768];
+    while out.len() < limit decreases limit-out.len() {
+        let n = os_read_at(h,&mut part,0,32768,out.len());
+        if n < 0 { return Err(n); }
+        if n == 0 { return Ok(out); }
+        if n as usize >= limit-out.len() { return Err(-27); }
+        let ok = append(&mut out,&part[0..n as usize]);
+        if !ok { return Err(-12); }
+    }
+    Err(-27)
+}
+
+// A deleted temporary file that holds `data`, ready for a child to read.
+fn feed(data: &[u8]) -> i64 uses fs {
+    let h = os_tempfile();
+    if h < 0 { return h; }
+    let mut at = 0usize;
+    while at < data.len() decreases data.len()-at {
+        let n = os_write(h,&data,at,data.len()-at);
+        if n <= 0 { let _c = os_close(h); if n < 0 { return n; } return -5; }
+        at += n as usize;
+    }
+    let rc = host_calls::sys_rewind(h);
+    if rc < 0 { let _c = os_close(h); return rc; }
+    h
+}
+
+fn length(h: i64) -> u64 uses fs {
+    let mut words = [0u8;64];
+    let n = os_file_snapshot(h,&mut words);
+    if n != 64 { return FOREVER; }
+    load64(&words,24)
+}
+
+// Look at the output now and then, so that a program that never stops
+// printing cannot fill the disk.
+fn watch(pid: i64, out: i64, err: i64, timeout_ms: u64, limit: u64) -> i64 uses env,fs,time {
+    let start = os_steady_ms();
+    let mut status = RUNNING;
+    let mut left = timeout_ms;
+    while left > 0 decreases left {
+        let mut slice = 250u64;
+        if left < slice { slice = left; }
+        status = host_calls::sys_wait(pid,slice);
+        if status != RUNNING { return status; }
+        if length(out) >= limit || length(err) >= limit {
+            let _s = host_calls::sys_stop(pid);
+            return -27;
+        }
+        let now = os_steady_ms();
+        if now < start || timeout_ms <= (now-start) as u64 { left = 0; }
+        else if timeout_ms-((now-start) as u64) < left { left = timeout_ms-((now-start) as u64); }
+        else { left -= 1; }
+    }
+    let _s = host_calls::sys_stop(pid);
+    status
+}
+
+fn failed(status: i64) -> Output uses alloc { Output { status: status, out: vec_new(), err: vec_new() } }
+
+fn collect(c: &Command, input: i64, out: i64, err: i64, timeout_ms: u64, limit: usize) -> Output uses alloc,env,fs,time {
+    let pid = start(&c,input,out,err);
+    if pid < 0 { return failed(pid); }
+    let status = watch(pid,out,err,timeout_ms,limit as u64);
+    if status < 0 && status != RUNNING { return failed(status); }
+    let a = match drain(out,limit) { Ok(d) => d, Err(e) => { return failed(e); }, };
+    let b = match drain(err,limit) { Ok(d) => d, Err(e) => { return failed(e); }, };
+    Output { status: status, out: a, err: b }
+}
+
+fn shut(h: i64) uses fs { if h > 0 { let _c = os_close(h); } }
+
+// Run a program to its end and collect both outputs. The status is negative
+// when it could not run. Each output must be shorter than `limit`, or the
+// program is stopped and the status is -27. After `timeout_ms` the program
+// is stopped too. The status is then RUNNING and what it printed is kept.
+pub fn run(c: &Command, input: &[u8], timeout_ms: u64, limit: usize) -> Output uses alloc,env,fs,time {
+    let mut source = 0i64;
+    if input.len() > 0 {
+        source = feed(&input);
+        if source < 0 { return failed(source); }
+    }
+    let out = os_tempfile();
+    let err = os_tempfile();
+    if out <= 0 || err <= 0 {
+        shut(source);
+        shut(out);
+        shut(err);
+        return failed(-24);
+    }
+    let done = collect(&c,source,out,err,timeout_ms,limit);
+    shut(source);
+    shut(out);
+    shut(err);
+    done
+}
+
+// What a path names. The error is -2 when nothing is there.
+pub fn look(path: &[u8], follow: bool) -> Result<File,i64> uses fs {
+    let mut words = [0u8;80];
+    let n = host_calls::sys_stat(&path,follow,&mut words);
+    if n < 0 { return Err(n); }
+    if n != 80 { return Err(-5); }
+    let mode = load64(&words,0);
+    Ok(File { kind: mode & 0o170000, mode: mode & 0o7777, device: load64(&words,24),
+        inode: load64(&words,32), size: load64(&words,48) })
+}
+
+pub fn present(path: &[u8]) -> bool uses fs {
+    let mut words = [0u8;80];
+    let n = host_calls::sys_stat(&path,false,&mut words);
+    n == 80
+}
+
+pub fn canonical(path: &[u8]) -> Result<Vec<u8>,i64> uses alloc,fs {
+    let mut out = [0u8;4096];
+    let n = host_calls::sys_realpath(&path,&mut out);
+    if n < 0 { return Err(n); }
+    let whole = match copy(&out[0..n as usize]) { Some(p) => p, None => { return Err(-12); }, };
+    Ok(whole)
+}
+
+// Create a directory and every missing parent with the usual permissions.
+pub fn create_directories(path: &[u8]) -> i64 uses fs {
+    let mut i = 1usize;
+    while i <= path.len() decreases path.len()+1-i {
+        if (i == path.len() || path[i] == 47) && path[i-1] != 47 {
+            let rc = host_calls::sys_mkdir(&path[0..i],0o777);
+            if rc < 0 && rc != -17 && i == path.len() { return rc; }
+        }
+        i += 1;
+    }
+    let there = match look(&path,true) { Ok(f) => f, Err(e) => { return e; }, };
+    if there.kind == DIRECTORY { 0 } else { -17 }
+}
+
+// Remove a file, a link or a directory with everything below it. Links are
+// removed, never followed.
+pub fn remove_tree(path: &[u8], depth: usize) -> i64 uses alloc,fs decreases depth {
+    let kind = match look(&path,false) { Ok(f) => f.kind, Err(e) => { return e; }, };
+    if kind != DIRECTORY { return os_unlink(&path,path.len()); }
+    if depth == 0 { return -40; }
+    let names = match std::directory::names(&path,1048576) {
+        Ok(list) => list,
+        Err(e) => { return e; },
+    };
+    let mut i = 0usize;
+    while i < names.len() decreases names.len()-i {
+        let child = match std::path::join(&path,&names[i]) { Ok(p) => p, Err(e) => { return e; }, };
+        let rc = remove_tree(&child,depth-1);
+        if rc < 0 { return rc; }
+        i += 1;
+    }
+    host_calls::sys_rmdir(&path)
+}
+
+// A new private directory `prefix`PID-N inside `parent`, which is created
+// when missing. The caller removes it with remove_tree.
+pub fn work_directory(parent: &[u8], prefix: &[u8]) -> Result<Vec<u8>,i64> uses alloc,env,fs {
+    let made = create_directories(&parent);
+    if made < 0 { return Err(made); }
+    let mut n = 0u64;
+    while n < 1000000 decreases 1000000-n {
+        let mut name: Vec<u8> = vec_new();
+        let a = append(&mut name,&prefix);
+        let b = decimal(&mut name,host_calls::sys_process_id() as u64);
+        let c = append(&mut name,b"-");
+        let d = decimal(&mut name,n);
+        if !a || !b || !c || !d { return Err(-12); }
+        let path = match std::path::join(&parent,&name) { Ok(p) => p, Err(e) => { return Err(e); }, };
+        let rc = host_calls::sys_mkdir(&path,0o700);
+        if rc == 0 { return Ok(path); }
+        if rc != -17 { return Err(rc); }
+        n += 1;
+    }
+    Err(-17)
+}
+
+fn fill(h: i64, data: &[u8]) -> i64 uses fs {
+    let mut at = 0usize;
+    while at < data.len() decreases data.len()-at {
+        let n = os_write(h,&data,at,data.len()-at);
+        if n < 0 { return n; }
+        if n == 0 { return -5; }
+        at += n as usize;
+    }
+    0
+}
+
+// Create a file that must not exist yet.
+pub fn write_new(path: &[u8], data: &[u8], mode: u32) -> i64 uses fs {
+    let h = host_calls::sys_create(&path,mode);
+    if h < 0 { return h; }
+    let rc = fill(h,&data);
+    let closed = os_close(h);
+    if rc == 0 && closed == 0 { return 0; }
+    let _gone = os_unlink(&path,path.len());
+    if rc < 0 { rc } else { closed }
+}
+
+// The same with exactly these permission bits, whatever the umask is.
+pub fn write_mode(path: &[u8], data: &[u8], mode: u32) -> i64 uses fs {
+    let h = host_calls::sys_create(&path,mode);
+    if h < 0 { return h; }
+    let mut rc = fill(h,&data);
+    if rc == 0 { rc = host_calls::sys_chmod(h,mode); }
+    let closed = os_close(h);
+    if rc == 0 { rc = closed; }
+    if rc < 0 { let _gone = os_unlink(&path,path.len()); }
+    rc
+}
+
+// Replace `path` with one rename from a new sibling. An existing file must
+// be regular, and keeps its read and write permissions.
+pub fn publish(path: &[u8], data: &[u8]) -> i64 uses alloc,env,fs {
+    let mut cut = path.len();
+    while cut > 0 && path[cut-1] != 47 decreases cut { cut -= 1; }
+    let left = path.len()-cut;
+    if left == 0 || (left <= 2 && path[cut] == 46 && path[path.len()-1] == 46) { return -22; }
+    let mut mode = 0o666u32;
+    if present(&path) {
+        match look(&path,false) {
+            Ok(was) => {
+                if was.kind != REGULAR { return -22; }
+                mode = (was.mode & 0o666) as u32;
+            },
+            Err(code) => { return code; },
+        }
+    }
+    let mut n = 0u64;
+    while n < 64 decreases 64-n {
+        let mut stage: Vec<u8> = vec_new();
+        let a = append(&mut stage,&path[0..cut]);
+        let b = append(&mut stage,b".kamotsu-write-");
+        let c = decimal(&mut stage,host_calls::sys_process_id() as u64);
+        let d = append(&mut stage,b"-");
+        let last = decimal(&mut stage,n);
+        if !a || !b || !c || !d || !last { return -12; }
+        let rc = write_new(&stage,&data,mode);
+        if rc == 0 {
+            let moved = host_calls::sys_rename(&stage,&path,false);
+            if moved < 0 { let _gone = os_unlink(&stage,stage.len()); }
+            return moved;
+        }
+        if rc != -17 { return rc; }
+        n += 1;
+    }
+    -17
+}
+
+// `No such file or directory (os error 2)`.
+pub fn message(code: i64) -> Vec<u8> uses alloc,env {
+    let mut out: Vec<u8> = vec_new();
+    let mut words = [0u8;512];
+    let n = host_calls::sys_message(code,&mut words);
+    if n <= 0 { return out; }
+    let a = append(&mut out,&words[0..n as usize]);
+    let b = append(&mut out,b" (os error ");
+    let c = decimal(&mut out,(0-code) as u64);
+    let d = append(&mut out,b")");
+    assert a && b && c && d;
+    out
+}

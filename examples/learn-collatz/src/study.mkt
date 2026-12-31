@@ -1,0 +1,403 @@
+// Search integers n = 3 mod 4 below 2^15 for the lemma with the largest
+// first index j. Classes 0, 1 and 2 mod 4 already descend within two steps.
+const FIRST: usize = 32768;
+const POOL: usize = 512;
+const POOLS: usize = 16;
+const PARTITIONS: usize = 4;
+const BUDGET: usize = 32;
+const TOP: usize = 51;
+const DEEP: usize = 16;
+const WIDTH: usize = 3;
+
+// An integer without a lemma within the cap counts as one past the cap.
+pub fn depth(n: u64) -> usize {
+    let l = descent::find(n as u128,descent::CAP);
+    assert l.state != descent::WIDE;
+    if l.state == descent::FOUND { l.j } else { descent::CAP+1 }
+}
+
+pub fn ones(n: u64) -> usize {
+    let mut x = n;
+    let mut count = 0usize;
+    while x % 2 == 1 { x /= 2; count += 1; }
+    count
+}
+
+pub fn weight(n: u64) -> usize {
+    let mut x = n;
+    let mut count = 0usize;
+    while x > 0 { count += (x % 2) as usize; x /= 2; }
+    count
+}
+
+fn odd_prefix(n: u64) -> usize {
+    let mut x = n as u128;
+    let mut count = 0usize;
+    for i in 0usize..8 {
+        count += (x % 2) as usize;
+        x = descent::shortcut(x);
+    }
+    count
+}
+
+// All 8192 integers 3 mod 4 below 2^15 in a seeded order.
+pub fn shuffled(seed: u64) -> Vec<u64> uses alloc {
+    let mut values: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut values,POOL*POOLS);
+    for i in 0usize..(POOL*POOLS) { vec_push(&mut values,(4*i+3) as u64); }
+    let mut rng = [seed];
+    let mut n = values.len();
+    while n > 1 {
+        let i = (history::word(&mut rng)%(n as u64)) as usize;
+        n -= 1;
+        let t = values[i];
+        values[i] = values[n];
+        values[n] = t;
+    }
+    values
+}
+
+fn part(all: &[u64], q: usize) -> Vec<u64> uses alloc {
+    let mut values: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut values,POOL);
+    for i in q*POOL..(q+1)*POOL { vec_push(&mut values,all[i]); }
+    values
+}
+
+// Holdout for pool q. An integer n+2^15 shares its first 15 parities with n,
+// so lift the next pool of the partition and never pool q itself.
+fn lifted(all: &[u64], q: usize) -> Vec<u64> uses alloc {
+    let mut values = part(&all,(q+1)%POOLS);
+    for i in 0usize..values.len() { values[i] += FIRST as u64; }
+    values
+}
+
+fn features(values: &[u64]) -> Vec<u64> uses alloc {
+    let mut rows: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut rows,WIDTH*values.len());
+    for i in 0usize..values.len() {
+        vec_push(&mut rows,ones(values[i]) as u64);
+        vec_push(&mut rows,weight(values[i]) as u64);
+        vec_push(&mut rows,odd_prefix(values[i]) as u64);
+    }
+    rows
+}
+
+// One column as sort keys.
+fn column(rows: &[u64], j: usize) -> Vec<u64> uses alloc {
+    let mut keys: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut keys,rows.len()/WIDTH);
+    for i in 0usize..rows.len()/WIDTH { vec_push(&mut keys,rows[i*WIDTH+j]); }
+    keys
+}
+
+// Positions of the largest keys, earlier positions first on ties.
+fn largest(keys: &[u64], count: usize) -> Vec<usize> uses alloc {
+    let mut used: Vec<bool> = vec_new();
+    let mut picks: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut used,keys.len()) && vec_try_reserve(&mut picks,count);
+    for i in 0usize..keys.len() { vec_push(&mut used,false); }
+    for c in 0usize..count {
+        let mut at = keys.len();
+        for i in 0usize..keys.len() {
+            if !used[i] && (at == keys.len() || keys[i] > keys[at]) { at = i; }
+        }
+        used[at] = true;
+        vec_push(&mut picks,at);
+    }
+    picks
+}
+
+fn order(count: usize) -> Vec<usize> uses alloc {
+    let mut picks: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut picks,count);
+    for i in 0usize..count { vec_push(&mut picks,i); }
+    picks
+}
+
+// Learn proposes, this function measures. The cost falls as j grows.
+// Feature values are widened here because the pool takes u128 rows.
+fn learn(marks: &[u64], values: &[u64]) -> Vec<usize> uses alloc {
+    let mut rows: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    let mut picks: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut rows,marks.len()) && vec_try_reserve(&mut costs,BUDGET);
+    assert vec_try_reserve(&mut picks,BUDGET);
+    for i in 0usize..marks.len() { vec_push(&mut rows,marks[i] as u128); }
+    let mut p = pool::new(&rows,WIDTH);
+    let mut best = 0usize;
+    let mut high = 0u128;
+    for i in 0usize..BUDGET {
+        match pool::next(&mut p,&rows,&costs,best,high) {
+            Some(row) => {
+                let cost = (128-depth(values[row])) as u128;
+                vec_push(&mut picks,row);
+                vec_push(&mut costs,cost);
+                if cost < costs[best] { best = i; }
+                if cost > high { high = cost; }
+            }
+            None => { assert false; }
+        }
+    }
+    picks
+}
+
+// Learn's nearest measured row predicts j for each new feature row.
+fn predicted(marks: &[u64], values: &[u64], picks: &[usize], inputs: &[u64]) -> Vec<u64> uses alloc {
+    let mut rows: Vec<u128> = vec_new();
+    let mut spans: Vec<u128> = vec_new();
+    let mut points: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    let mut fresh: Vec<u128> = vec_new();
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut rows,marks.len()) && vec_try_reserve(&mut spans,WIDTH);
+    assert vec_try_reserve(&mut points,WIDTH*picks.len()) && vec_try_reserve(&mut costs,picks.len());
+    assert vec_try_reserve(&mut fresh,inputs.len()) && vec_try_reserve(&mut out,inputs.len()/WIDTH);
+    for i in 0usize..marks.len() { vec_push(&mut rows,marks[i] as u128); }
+    let p = pool::new(&rows,WIDTH);
+    for j in 0usize..WIDTH { vec_push(&mut spans,pool::span(&p,j)); }
+    for i in 0usize..picks.len() {
+        for j in 0usize..WIDTH { vec_push(&mut points,marks[picks[i]*WIDTH+j] as u128); }
+        vec_push(&mut costs,(128-depth(values[picks[i]])) as u128);
+    }
+    for i in 0usize..inputs.len() { vec_push(&mut fresh,inputs[i] as u128); }
+    for i in 0usize..inputs.len()/WIDTH {
+        match history::predict(&spans,&points,&costs,&fresh[i*WIDTH..(i+1)*WIDTH]) {
+            Some(cost) => { vec_push(&mut out,(128-cost) as u64); }
+            None => { assert false; }
+        }
+    }
+    out
+}
+
+// Position of the deepest pick, the first on ties.
+fn deepest(values: &[u64], picks: &[usize]) -> usize {
+    let mut at = picks[0];
+    for i in 1usize..picks.len() {
+        if depth(values[picks[i]]) > depth(values[at]) { at = picks[i]; }
+    }
+    at
+}
+
+fn deep(values: &[u64], picks: &[usize]) -> usize {
+    let mut count = 0usize;
+    for i in 0usize..picks.len() {
+        if depth(values[picks[i]]) > DEEP { count += 1; }
+    }
+    count
+}
+
+fn put(n: usize) uses io { print_str(","); print_uint(n as u64); }
+
+// Policies in report order: Learn, shuffled, trailing ones, odd prefix.
+const POLICIES: usize = 4;
+
+pub fn search() uses io, alloc {
+    print_str("# deepest first index j among 32 of 512 measured, and the pool maximum");
+    println();
+    print_str("partition,pool,learn,shuffled,ones,prefix,maximum,learn_n,learn_odd,learn_image");
+    println();
+    let mut sums = [0usize;5];
+    let mut hits = [0usize;4];
+    let mut wins = [0usize;4];
+    let mut losses = [0usize;4];
+    // Learn's model, the same model on shuffled rows, ones, prefix, first rows.
+    let mut held = [0usize;5];
+    let mut held_deep = 0usize;
+    let mut held_most = 0usize;
+    let mut replays = [0usize;3];
+    for s in 0usize..PARTITIONS {
+        let all = shuffled((s+1) as u64);
+        for q in 0usize..POOLS {
+            let values = part(&all,q);
+            let marks = features(&values);
+            let chosen = learn(&marks,&values);
+            let plain = order(BUDGET);
+            let every = order(POOL);
+            let winner = deepest(&values,&chosen);
+            let mut found = [0usize;5];
+            found[0] = depth(values[winner]);
+            found[1] = depth(values[deepest(&values,&plain)]);
+            let runs = column(&marks,0);
+            let ranked = largest(&runs,BUDGET);
+            found[2] = depth(values[deepest(&values,&ranked)]);
+            let prefixes = column(&marks,2);
+            let prefixed = largest(&prefixes,BUDGET);
+            found[3] = depth(values[deepest(&values,&prefixed)]);
+            found[4] = depth(values[deepest(&values,&every)]);
+            let l = descent::find(values[winner] as u128,descent::CAP);
+            assert descent::check(&l) && l.start == 0;
+            for m in 0usize..3 { replays[replay::member(&l,(m*m*m) as u128)] += 1; }
+            print_uint((s+1) as u64);
+            put(q);
+            for i in 0usize..5 { put(found[i]); sums[i] += found[i]; }
+            put(values[winner] as usize);
+            put(l.odd);
+            put(l.image as usize);
+            println();
+            for i in 0usize..POLICIES {
+                if found[i] == found[4] { hits[i] += 1; }
+                if found[0] > found[i] { wins[i] += 1; }
+                if found[0] < found[i] { losses[i] += 1; }
+            }
+
+            // Rank 512 integers from [2^15,2^16) with other residues mod 2^15.
+            let fresh = lifted(&all,q);
+            let inputs = features(&fresh);
+            let mine = predicted(&marks,&values,&chosen,&inputs);
+            let theirs = predicted(&marks,&values,&plain,&inputs);
+            let long = column(&inputs,0);
+            let odd = column(&inputs,2);
+            let by_learn = largest(&mine,TOP);
+            let by_plain = largest(&theirs,TOP);
+            let by_runs = largest(&long,TOP);
+            let by_prefix = largest(&odd,TOP);
+            let by_order = order(TOP);
+            held[0] += deep(&fresh,&by_learn);
+            held[1] += deep(&fresh,&by_plain);
+            held[2] += deep(&fresh,&by_runs);
+            held[3] += deep(&fresh,&by_prefix);
+            held[4] += deep(&fresh,&by_order);
+            let total = deep(&fresh,&every);
+            held_deep += total;
+            held_most += if total < TOP { total } else { TOP };
+        }
+    }
+    print_str("# policy sums of j: learn,shuffled,ones,prefix,maximum");
+    println();
+    for i in 0usize..5 { if i > 0 { print_str(","); } print_uint(sums[i] as u64); }
+    println();
+    print_str("# pools where the policy reached the maximum: learn,shuffled,ones,prefix");
+    println();
+    for i in 0usize..POLICIES { if i > 0 { print_str(","); } print_uint(hits[i] as u64); }
+    println();
+    print_str("# learn against,wins,ties,losses");
+    println();
+    for i in 1usize..POLICIES {
+        if i == 1 { print_str("shuffled"); } else if i == 2 { print_str("ones"); } else { print_str("prefix"); }
+        put(wins[i]);
+        put(PARTITIONS*POOLS-wins[i]-losses[i]);
+        put(losses[i]);
+        println();
+    }
+    print_str("# learn winners replayed at m = 0, 1, 8: passed,failed,too wide");
+    println();
+    print_uint(replays[0] as u64);
+    put(replays[1]);
+    put(replays[2]);
+    println();
+    assert replays[0] == 3*PARTITIONS*POOLS && replays[1] == 0 && replays[2] == 0;
+    print_str("# holdout: j > 16 among the top 51 of 512 by learn model,shuffled model,ones,prefix,first rows,best possible");
+    println();
+    for i in 0usize..5 { if i > 0 { print_str(","); } print_uint(held[i] as u64); }
+    put(held_most);
+    println();
+    print_str("# holdout picks per ranking,holdout rows,holdout rows with j > 16");
+    println();
+    print_uint((TOP*PARTITIONS*POOLS) as u64);
+    put(POOL*PARTITIONS*POOLS);
+    put(held_deep);
+    println();
+}
+
+struct Count { applies: usize, right: usize, other: usize, later: usize, unfinished: usize }
+
+// Compare the one-run lemma with a direct walk of the original map.
+fn compare(c: &mut Count, n: u128) {
+    let b = block::read(n);
+    let w = walk::first_descent(n,5000);
+    if w.end != walk::REACHED {
+        c.unfinished += 1;
+        return;
+    }
+    if b.applies && b.above {
+        c.applies += 1;
+        if w.steps == b.j+b.ones { c.right += 1; }
+    } else {
+        c.other += 1;
+        if w.steps > 2*b.ones+b.drop { c.later += 1; }
+    }
+}
+
+fn show(c: &Count) uses io {
+    put(c.applies);
+    put(c.right);
+    put(c.other);
+    put(c.later);
+    put(c.unfinished);
+    println();
+}
+
+pub fn blocks() uses io {
+    print_str("# one-run lemma on n = 3 mod 4");
+    println();
+    print_str("range,applies,exact,does not apply,later descent,unfinished");
+    println();
+    let mut near = Count { applies: 0, right: 0, other: 0, later: 0, unfinished: 0 };
+    for i in 0usize..(POOL*POOLS) { compare(&mut near,(FIRST+4*i+3) as u128); }
+    print_str("2^15 to 2^16");
+    show(&near);
+    let mut far = Count { applies: 0, right: 0, other: 0, later: 0, unfinished: 0 };
+    let mut rng = [2026u64];
+    for i in 0usize..8192 { compare(&mut far,((history::word(&mut rng) >> 4) | 3) as u128); }
+    print_str("seeded below 2^60");
+    show(&far);
+}
+
+#[test]
+fn features_of_small_integers() {
+    // 27 is 11011 in binary, with shortcut parities 1,1,0,1,1,1,1,1.
+    assert ones(27) == 2 && weight(27) == 4 && odd_prefix(27) == 7;
+    assert ones(7) == 3 && weight(7) == 3 && depth(7) == 7 && depth(3) == 4;
+    // 35655 needs more than the cap and must not look like a lemma.
+    assert descent::find(35655,descent::CAP).state == descent::OPEN;
+    assert depth(35655) == descent::CAP+1;
+}
+
+#[test]
+fn learn_measures_distinct_rows() uses alloc {
+    let all = shuffled(1);
+    let values = part(&all,0);
+    let marks = features(&values);
+    let picks = learn(&marks,&values);
+    assert picks.len() == BUDGET && picks[0] == 0;
+    for i in 0usize..BUDGET {
+        assert picks[i] < POOL;
+        for j in 0usize..i { assert picks[i] != picks[j]; }
+    }
+    // A measured row predicts itself unless an earlier one shares its features.
+    let again = predicted(&marks,&values,&picks,&marks);
+    assert again.len() == POOL && again[picks[0]] == (depth(values[picks[0]]) as u64);
+}
+
+#[test]
+fn pools_partition_the_range() uses alloc {
+    let values = shuffled(7);
+    let mut seen: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut seen,POOL*POOLS);
+    for i in 0usize..(POOL*POOLS) { vec_push(&mut seen,POOLS); }
+    for i in 0usize..values.len() {
+        let n = values[i] as usize;
+        assert n < FIRST && n % 4 == 3 && seen[n/4] == POOLS;
+        seen[n/4] = i/POOL;
+    }
+    // No holdout row shares a residue modulo 2^15 with the searched pool.
+    for q in 0usize..POOLS {
+        let fresh = lifted(&values,q);
+        assert fresh.len() == POOL;
+        for i in 0usize..POOL {
+            let n = fresh[i] as usize;
+            assert n >= FIRST && n < 2*FIRST && seen[(n-FIRST)/4] != q;
+        }
+    }
+}
+
+#[test]
+fn ranking_is_stable() uses alloc {
+    let mut keys: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut keys,5);
+    let given = [2u64,9,2,9,1];
+    for i in 0usize..5 { vec_push(&mut keys,given[i]); }
+    let picks = largest(&keys,4);
+    assert picks[0] == 1 && picks[1] == 3 && picks[2] == 0 && picks[3] == 2;
+}

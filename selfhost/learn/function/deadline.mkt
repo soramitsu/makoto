@@ -1,0 +1,238 @@
+// Exact elimination over signed 128-bit integers. Scratch buffers store
+// their two's-complement bit patterns. Every arithmetic operation below
+// uses signed values, including the position in the augmented column.
+fn load(words: &[u64], i: usize) -> i128 {
+    let bits = ((words[2*i+1] as u128) << 64) | (words[2*i] as u128);
+    bits as% i128
+}
+
+fn store(words: &mut [u64], i: usize, value: i128) {
+    let bits = value as% u128;
+    words[2*i] = (bits & (u64::MAX as u128)) as u64;
+    words[2*i+1] = (bits >> 64) as u64;
+}
+
+fn multiply(a: i128, b: i128) -> Option<i128> {
+    if a > 0 {
+        if b > i128::MAX/a || b < i128::MIN/a { return None; }
+    } else if a < 0 {
+        if b > 0 && a < i128::MIN/b { return None; }
+        if b < 0 && a < i128::MAX/b { return None; }
+    }
+    Some(a*b)
+}
+
+fn subtract(a: i128, b: i128) -> Option<i128> {
+    if b > 0 && a < i128::MIN+b { return None; }
+    if b < 0 && a > i128::MAX+b { return None; }
+    Some(a-b)
+}
+
+// Normalize the uneliminated suffix after every pivot. A unit gcd
+// already implies the whole row is primitive.
+fn reduce(row: &mut [u64]) -> bool {
+    let mut gcd = 0i128;
+    for i in 0usize..(row.len()/2) {
+        let mut b = load(&row,i);
+        if b == i128::MIN { return false; }
+        if b < 0 { b = -b; }
+        while b != 0 {
+            let remainder = gcd % b;
+            gcd = b;
+            b = remainder;
+        }
+        if gcd == 1 { return true; }
+    }
+    if gcd > 1 {
+        for i in 0usize..(row.len()/2) { let v = load(&row,i); store(&mut row,i,v/gcd); }
+    }
+    true
+}
+
+pub fn feature(id: u64, row: u64, context: u64) -> u64 {
+    if id < 8 { return ordering::byte(row,id as usize); }
+    ordering::byte(context,(id-8) as usize)
+}
+
+// The optional first test covers one byte congruence. The deadline
+// must explain only the remaining stops.
+pub fn covered(first: &[u64], row: u64, context: u64) -> bool {
+    first[0] == 5 && feature(first[1],row,context)%first[2] == first[4]
+}
+
+fn insert(basis: &mut [u64], row: &mut [u64], cols: usize) -> Option<()> {
+    for j in 0usize..cols {
+        let u = load(&row,j);
+        if u == 0 { continue; }
+        let at = 14*j;
+        let v = load(&basis,at+j);
+        if v == 0 {
+            for k in j..(cols+1) { store(&mut basis,at+k,load(&row,k)); }
+            return Some(());
+        }
+        // Check the cancelling products in column j as well. If either
+        // overflows, the proposed expression must be rejected.
+        for k in j..(cols+1) {
+            let a = multiply(load(&row,k),v)?;
+            let b = multiply(load(&basis,at+k),u)?;
+            let difference = subtract(a,b)?;
+            store(&mut row,k,difference);
+        }
+        if !reduce(&mut row[2*(j+1)..2*(cols+1)]) { return None; }
+    }
+    if load(&row,cols) != 0 { return None; }
+    Some(())
+}
+
+fn solve(basis: &[u64], cols: usize, coefficients: &mut [u64]) -> Option<()> {
+    let mut j = cols;
+    while j > 0 {
+        j -= 1;
+        let at = 14*j;
+        let pivot = load(&basis,at+j);
+        if pivot == 0 { continue; }
+        let mut rhs = load(&basis,at+cols);
+        for k in (j+1)..cols {
+            let term = multiply(load(&basis,at+k),load(&coefficients,k))?;
+            let next = subtract(rhs,term)?;
+            rhs = next;
+        }
+        if rhs == i128::MIN && pivot == -1 { return None; }
+        if rhs%pivot != 0 { return None; }
+        store(&mut coefficients,j,rhs/pivot);
+    }
+    Some(())
+}
+
+// Ignore unused nuisance columns when counting distinct evidence.
+// At most twelve active coefficients require fourteen witnesses.
+fn supported(data: &[u64], stops: &[usize], first: &[u64], mask_row: u64, mask_ctx: u64,
+             required: usize) -> bool {
+    let mut witnesses = [0u128;14];
+    let mut count = 0usize;
+    for i in 0usize..stops.len() {
+        let at = stops[i];
+        let row = data[at+1];
+        let x = data[at+2];
+        if covered(&first,row,x) { continue; }
+        let key = (((x & mask_ctx) as u128) << 64) | ((row & mask_row) as u128);
+        let mut seen = false;
+        for k in 0usize..count {
+            if witnesses[k] == key { seen = true; break; }
+        }
+        if !seen {
+            witnesses[count] = key;
+            count += 1;
+            if count == required { return true; }
+        }
+    }
+    false
+}
+
+// Stops are deduplicated word offsets sorted by (context, row, index).
+// Process context columns before row columns so dependent row features
+// keep coefficient zero. The numeric order also fixes the pivot choices.
+pub fn infer(data: &[u64], width: usize, channels: usize, stops: &[usize],
+             first: &[u64], test: &mut [u64]) -> Option<()> {
+    let cols = 1+width+channels;
+    let mut basis = [0u64;364];
+    let mut count = 0usize;
+    for i in 0usize..stops.len() {
+        let at = stops[i];
+        let row = data[at+1];
+        let x = data[at+2];
+        if covered(&first,row,x) { continue; }
+        count += 1;
+        let mut equation = [0u64;28];
+        equation[0] = 1;
+        for j in 0usize..width { equation[2*(1+j)] = ordering::byte(x,j); }
+        for j in 0usize..channels { equation[2*(1+width+j)] = ordering::byte(row,j); }
+        equation[2*cols] = data[at];
+        insert(&mut basis,&mut equation,cols)?;
+    }
+    if count < 3 { return None; }
+    let mut coefficients = [0u64;26];
+    solve(&basis,cols,&mut coefficients)?;
+    let constant = load(&coefficients,0);
+    if constant < 0 || constant > usize::MAX as i128 { return None; }
+    let offset = constant as u64;
+    let mut active = 0usize;
+    let mut weight = 0u64;
+    let mut row_weights = 0u64;
+    let mut context_weights = 0u64;
+    let mut row_mask = 0u64;
+    let mut context_mask = 0u64;
+    let mut only = 0u64;
+    for j in 0usize..(cols-1) {
+        let k = load(&coefficients,1+j);
+        if k == 0 { continue; }
+        if k < 0 || k > 255 { return None; }
+        active += 1;
+        weight += k as u64;
+        if j < width {
+            only = (8+j) as u64;
+            let shift = (56-8*j) as u32;
+            context_weights = context_weights | ((k as u64) << shift);
+            context_mask = context_mask | (255u64 << shift);
+        } else {
+            only = (j-width) as u64;
+            let shift = (56-8*(j-width)) as u32;
+            row_weights = row_weights | ((k as u64) << shift);
+            row_mask = row_mask | (255u64 << shift);
+        }
+    }
+    if active == 0 || offset > (usize::MAX as u64) - 255*weight
+        || !supported(&data,&stops,&first,row_mask,context_mask,active+2) { return None; }
+    test[3] = 0;
+    if active == 1 && weight == 1 {
+        test[0] = 7;
+        test[1] = only;
+        test[2] = offset;
+        test[4] = 0;
+    } else {
+        test[0] = 6;
+        test[1] = offset;
+        test[2] = row_weights;
+        test[4] = context_weights;
+    }
+    Some(())
+}
+
+#[test]
+fn checked_signed_intermediates() {
+    let min = i128::MIN;
+    let max = i128::MAX;
+    assert multiply(min,1) == Some(min) && multiply(1,min) == Some(min);
+    assert multiply(min,-1) == None && multiply(-1,min) == None;
+    assert multiply(max,2) == None && multiply(-2,max) == None;
+    assert multiply(min/2,2) == Some(min) && multiply(-1,-max) == Some(max);
+    assert subtract(min,1) == None && subtract(max,-1) == None;
+    assert subtract(-1,min) == Some(max) && subtract(min,min) == Some(0i128);
+    let mut row = [0u64;6];
+    store(&mut row,0,-18);
+    store(&mut row,1,12);
+    store(&mut row,2,-30);
+    assert reduce(&mut row);
+    assert load(&row,0) == -3 && load(&row,1) == 2 && load(&row,2) == -5;
+    store(&mut row,0,min);
+    assert !reduce(&mut row);
+    store(&mut row,0,1);
+    store(&mut row,1,min);
+    assert reduce(&mut row);
+}
+
+#[test]
+fn rejects_invalid_pivots_before_cancellation() {
+    let mut basis = [0u64;364];
+    let mut row = [0u64;28];
+    store(&mut basis,0,i128::MAX);
+    store(&mut row,0,2);
+    assert insert(&mut basis,&mut row,1) == None;
+    store(&mut basis,0,-1);
+    store(&mut basis,1,i128::MIN);
+    let mut weights = [0u64;26];
+    assert solve(&basis,1,&mut weights) == None;
+    store(&mut basis,0,-3);
+    store(&mut basis,1,7);
+    assert solve(&basis,1,&mut weights) == None;
+}

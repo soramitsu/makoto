@@ -1,0 +1,308 @@
+// Read package sources from Git and keep them in a store of digest-named
+// directories. A commit is read through `git cat-file`, so worktree edits,
+// filters, export attributes and the index do not matter.
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use src_object::Object;
+use src_object::Pin;
+use std::byte_index::compare;
+
+const HOUR: u64 = 3600000;
+const LIMIT: usize = 1073741824;
+
+fn say(problem: &mut Vec<u8>, template: &[u8], a: &[u8], b: &[u8], c: &[u8]) uses alloc {
+    if problem.len() != 0 { return; }
+    let text = fill(&template,&a,&b,&c);
+    put(&mut problem,&text);
+}
+
+// Inherited Git settings are dropped. A partial clone never contacts its
+// origin, and local replacement objects cannot change what a pin names.
+fn git(repo: &[u8], online: bool) -> host::Command uses alloc {
+    let mut c = host::command(b"git");
+    host::inherit(&mut c);
+    host::remove(&mut c,b"GIT_");
+    host::set(&mut c,b"GIT_CONFIG_NOSYSTEM=1");
+    host::set(&mut c,b"GIT_CONFIG_GLOBAL=/dev/null");
+    host::set(&mut c,b"GIT_NO_REPLACE_OBJECTS=1");
+    host::set(&mut c,b"GIT_NO_LAZY_FETCH=1");
+    host::set(&mut c,b"GIT_TERMINAL_PROMPT=0");
+    if online { host::set(&mut c,b"GIT_ALLOW_PROTOCOL=https"); } else { host::set(&mut c,b"GIT_ALLOW_PROTOCOL="); }
+    host::args(&mut c,b"--no-optional-locks -c http.followRedirects=false -c core.hooksPath=/dev/null -C");
+    host::arg(&mut c,&repo);
+    c
+}
+
+fn trimmed(text: &[u8]) -> Vec<u8> uses alloc {
+    let mut a = 0usize;
+    let mut b = text.len();
+    while a < b && (text[a] == 32 || (text[a] >= 9 && text[a] <= 13)) decreases b-a { a += 1; }
+    while b > a && (text[b-1] == 32 || (text[b-1] >= 9 && text[b-1] <= 13)) decreases b { b -= 1; }
+    copy(&text[a..b])
+}
+
+fn output(c: &host::Command, input: &[u8], problem: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs,time {
+    let o = host::run(&c,&input,HOUR,LIMIT);
+    if o.status == 0 {
+        let text = copy(&o.out);
+        return Some(text);
+    }
+    if o.status == host::RUNNING { say(&mut problem,b"git did not finish within an hour",b"",b"",b""); return None; }
+    if o.status < 0 {
+        let why = host::message(o.status);
+        say(&mut problem,b"cannot execute git: {}",&why,b"",b"");
+        return None;
+    }
+    let why = trimmed(&o.err);
+    say(&mut problem,b"git failed: {}",&why,b"",b"");
+    None
+}
+
+// One Git command with fixed words and up to two values after them.
+fn ask(repo: &[u8], online: bool, words: &[u8], a: &[u8], b: &[u8], problem: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs,time {
+    let mut c = git(&repo,online);
+    host::args(&mut c,&words);
+    if a.len() > 0 { host::arg(&mut c,&a); }
+    if b.len() > 0 { host::arg(&mut c,&b); }
+    output(&c,b"",&mut problem)
+}
+
+fn missing(name: &[u8], p: &Pin, why: &[u8], problem: &mut Vec<u8>) uses alloc {
+    say(&mut problem,b"pinned source {} ({}) must be acquired from a complete Git checkout or with --online: {}",
+        &name,&p.revision,&why);
+}
+
+// The commit's file list: `MODE blob ID<TAB>NAME<NUL>` for each entry.
+// Collect the ids, one per line, for one batch request.
+fn blob_ids(tree: &[u8], problem: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let mut ids: Vec<u8> = vec_new();
+    let mut at = 0usize;
+    while at < tree.len() decreases tree.len()-at {
+        let mut end = at;
+        let mut tab = tree.len();
+        while end < tree.len() && tree[end] != 0 decreases tree.len()-end {
+            if tree[end] == 9 && tab == tree.len() { tab = end; }
+            end += 1;
+        }
+        if tab >= end || end >= tree.len() { say(&mut problem,b"invalid Git tree record",b"",b"",b""); return None; }
+        let fine = src_object::tracked_path(&tree[tab+1..end],&mut problem);
+        if !fine { return None; }
+        let plain = tab-at > 12 && (compare(&tree[at..at+12],b"100644 blob ") == 0
+            || compare(&tree[at..at+12],b"100755 blob ") == 0);
+        if !plain {
+            let shown = src_object::quote(&tree[tab+1..end]);
+            say(&mut problem,b"expected a regular Git blob at {}",&shown,b"",b"");
+            return None;
+        }
+        if !src_object::hex_id(&tree[at+12..tab],40) {
+            say(&mut problem,b"invalid Git blob ID",b"",b"",b"");
+            return None;
+        }
+        put(&mut ids,&tree[at+12..tab]);
+        cert_text::byte(&mut ids,10);
+        at = end+1;
+    }
+    Some(ids)
+}
+
+// The range of the next blob in a batch reply that starts at `at`.
+fn blob(batch: &[u8], at: usize, id: &[u8], name: &[u8], p: &Pin, problem: &mut Vec<u8>) -> Option<[usize;2]> uses alloc {
+    match std::git_tree::blob_range(&batch,at,&id) {
+        Some(range) => { return Some(range); },
+        None => {},
+    }
+    let absent = fill(b"{} missing",&id,b"",b"");
+    if batch.len() >= at && batch.len()-at > absent.len() && compare(&batch[at..at+absent.len()],&absent) == 0 {
+        let why = fill(b"missing Git blob {}",&id,b"",b"");
+        missing(&name,&p,&why,&mut problem);
+    } else { say(&mut problem,b"invalid Git blob response",b"",b"",b""); }
+    None
+}
+
+fn from_tree(tree: &[u8], batch: &[u8], ids: &[u8], name: &[u8], p: &Pin, problem: &mut Vec<u8>) -> Object uses alloc {
+    let keys = match std::git_tree::regular_files(&tree) {
+        Some(k) => k,
+        None => { say(&mut problem,b"duplicate tracked Git path",b"",b"",b""); return src_object::refused(); },
+    };
+    // Git lists a tree in the order of its own paths, with a slash after a
+    // directory name. The replies follow the request, so locate them first.
+    let mut starts: Vec<usize> = vec_new();
+    let mut at = 0usize;
+    let mut i = 0usize;
+    while i < ids.len()/41 decreases ids.len()/41-i {
+        let range = match blob(&batch,at,&ids[i*41..i*41+40],&name,&p,&mut problem) {
+            Some(found) => found,
+            None => { return src_object::refused(); },
+        };
+        cert_text::cell(&mut starts,range[0]);
+        cert_text::cell(&mut starts,range[1]);
+        at = range[1]+1;
+        i += 1;
+    }
+    if at != batch.len() || keys.len() != ids.len()/41 {
+        say(&mut problem,b"invalid Git blob response",b"",b"",b"");
+        return src_object::refused();
+    }
+    let mut records: Vec<usize> = vec_new();
+    let mut start = 0usize;
+    let mut k = 0usize;
+    while k < tree.len() decreases tree.len()-k {
+        if tree[k] == 0 { cert_text::cell(&mut records,start); start = k+1; }
+        k += 1;
+    }
+    let mut o = src_object::empty();
+    let mut j = 0usize;
+    while j < keys.len() decreases keys.len()-j {
+        // keys[j].value is where the record starts. Find its number.
+        let row = keys[j].value;
+        let mut low = 0usize;
+        let mut high = records.len();
+        while low < high decreases high-low {
+            let mid = low+(high-low)/2;
+            if records[mid] < row { low = mid+1; } else { high = mid; }
+        }
+        let first = keys[j].start;
+        let last = keys[j].end;
+        src_object::add(&mut o,&tree[first..last],&batch[starts[low*2]..starts[low*2+1]],tree[row+3] == 55);
+        j += 1;
+    }
+    o
+}
+
+// The exact tracked files of the pinned commit in a local repository.
+pub fn from_git(repo: &[u8], name: &[u8], p: &Pin, problem: &mut Vec<u8>) -> Object uses alloc,env,fs,time {
+    let mut why: Vec<u8> = vec_new();
+    let kind = match ask(&repo,false,b"cat-file -t",&p.revision,b"",&mut why) {
+        Some(k) => k,
+        None => { missing(&name,&p,&why,&mut problem); return src_object::refused(); },
+    };
+    if compare(&kind,b"commit\n") != 0 { say(&mut problem,b"{} is not a Git commit",&p.revision,b"",b""); return src_object::refused(); }
+    let tree = match ask(&repo,false,b"ls-tree -r -z --full-tree",&p.revision,b"",&mut why) {
+        Some(t) => t,
+        None => { missing(&name,&p,&why,&mut problem); return src_object::refused(); },
+    };
+    let ids = match blob_ids(&tree,&mut problem) { Some(list) => list, None => { return src_object::refused(); }, };
+    let mut c = git(&repo,false);
+    host::args(&mut c,b"cat-file --batch");
+    let batch = match output(&c,&ids,&mut problem) { Some(text) => text, None => { return src_object::refused(); }, };
+    let o = from_tree(&tree,&batch,&ids,&name,&p,&mut problem);
+    if !o.good { return o; }
+    let same = src_object::verify(&o,&name,&p,&mut problem);
+    if same { o } else { src_object::refused() }
+}
+
+fn without_git(url: &[u8]) -> usize {
+    if url.len() >= 4 && compare(&url[url.len()-4..url.len()],b".git") == 0 { url.len()-4 } else { url.len() }
+}
+
+// Whether `repo` can supply the pin: 1 yes, 0 no such checkout, -1 refused.
+fn usable(repo: &[u8], name: &[u8], p: &Pin, online: bool, problem: &mut Vec<u8>) -> i64 uses alloc,env,fs,time {
+    if !host::present(&repo) { return 0; }
+    let inner = src_object::below(&repo,b".git");
+    let mut good = false;
+    match host::look(&repo,false) { Ok(f) => { good = f.kind == host::DIRECTORY; }, Err(_) => {}, }
+    if good {
+        good = false;
+        match host::look(&inner,false) {
+            Ok(f) => { good = f.kind == host::DIRECTORY || f.kind == host::REGULAR; },
+            Err(_) => {},
+        }
+    }
+    if !good { say(&mut problem,b"expected an independent Git checkout for {} at {}",&name,&repo,b""); return -1; }
+    let raw = match ask(&repo,false,b"config --local --get remote.origin.url",b"",b"",&mut problem) {
+        Some(text) => text,
+        None => { return -1; },
+    };
+    if !std::utf8::valid(&raw) { say(&mut problem,b"invalid Git origin",b"",b"",b""); return -1; }
+    let origin = trimmed(&raw);
+    if compare(&origin[0..without_git(&origin)],&p.url[0..without_git(&p.url)]) != 0 {
+        let a = src_object::quote(&origin);
+        let b = src_object::quote(&p.url);
+        say(&mut problem,b"local origin {} differs from pin {} for {}",&a,&b,&name);
+        return -1;
+    }
+    if online {
+        let mut c = git(&repo,false);
+        host::args(&mut c,b"cat-file -e");
+        host::arg(&mut c,&p.revision);
+        let o = host::run(&c,b"",HOUR,LIMIT);
+        if o.status != 0 { return 0; }
+    }
+    1
+}
+
+fn download(stage: &[u8], name: &[u8], p: &Pin, problem: &mut Vec<u8>) -> Object uses alloc,env,fs,time {
+    let repo = src_object::below(&stage,b"repo");
+    let _a = match ask(&stage,false,b"init --bare --object-format=sha1 --template=",&repo,b"",&mut problem) {
+        Some(text) => text,
+        None => { return src_object::refused(); },
+    };
+    let _b = match ask(&repo,true,b"fetch --no-tags --depth=1 --no-recurse-submodules",&p.url,&p.revision,&mut problem) {
+        Some(text) => text,
+        None => { return src_object::refused(); },
+    };
+    from_git(&repo,&name,&p,&mut problem)
+}
+
+fn publish(store: &[u8], stage: &[u8], o: &Object, name: &[u8], p: &Pin, problem: &mut Vec<u8>) -> Object uses alloc,env,fs {
+    let dest = src_object::below(&store,&p.sha256);
+    if host::present(&dest) { return src_object::load(&store,&name,&p,&mut problem); }
+    let staged = src_object::below(&stage,b"object");
+    let written = src_object::write_to(&o,&staged,&mut problem);
+    if !written { return src_object::refused(); }
+    // Some file systems normalize or fold names. Check the tree itself.
+    let checked = src_object::read_directory(&staged,&name,&p,&mut problem);
+    if !checked.good { return checked; }
+    let rc = host_calls::sys_rename(&staged,&dest,false);
+    if rc == 0 { return checked; }
+    if host::present(&dest) { return src_object::load(&store,&name,&p,&mut problem); }
+    let why = host::message(rc);
+    say(&mut problem,b"{}: {}",&dest,&why,b"");
+    src_object::refused()
+}
+
+fn acquire(store: &[u8], stage: &[u8], name: &[u8], p: &Pin, local: &[u8], online: bool, problem: &mut Vec<u8>) -> Object uses alloc,env,fs,time {
+    let mut have = 0i64;
+    if local.len() > 0 { have = usable(&local,&name,&p,online,&mut problem); }
+    if have < 0 { return src_object::refused(); }
+    if have == 1 {
+        let o = from_git(&local,&name,&p,&mut problem);
+        if !o.good { return o; }
+        return publish(&store,&stage,&o,&name,&p,&mut problem);
+    }
+    if !online {
+        say(&mut problem,b"pinned source {} ({}) is missing offline and must be acquired; provide its local Git checkout or pass --online",
+            &name,&p.revision,b"");
+        return src_object::refused();
+    }
+    let o = download(&stage,&name,&p,&mut problem);
+    if !o.good { return o; }
+    publish(&store,&stage,&o,&name,&p,&mut problem)
+}
+
+// Read the pinned commit even when the store already has these bytes, as a
+// new origin or revision requires. `local` is a checkout, or empty.
+pub fn fetch_new(store: &[u8], name: &[u8], p: &Pin, local: &[u8], online: bool, problem: &mut Vec<u8>) -> Object uses alloc,env,fs,time {
+    let good = src_object::valid_pin(&name,&p,&mut problem);
+    if !good { return src_object::refused(); }
+    let stage = match host::work_directory(&store,b"run-") {
+        Ok(path) => path,
+        Err(code) => {
+            let why = host::message(code);
+            say(&mut problem,b"{}: {}",&store,&why,b"");
+            return src_object::refused();
+        },
+    };
+    let o = acquire(&store,&stage,&name,&p,&local,online,&mut problem);
+    let _gone = host::remove_tree(&stage,64);
+    o
+}
+
+pub fn fetch(store: &[u8], name: &[u8], p: &Pin, local: &[u8], online: bool, problem: &mut Vec<u8>) -> Object uses alloc,env,fs,time {
+    let good = src_object::valid_pin(&name,&p,&mut problem);
+    if !good { return src_object::refused(); }
+    let dest = src_object::below(&store,&p.sha256);
+    if host::present(&dest) { return src_object::load(&store,&name,&p,&mut problem); }
+    fetch_new(&store,&name,&p,&local,online,&mut problem)
+}

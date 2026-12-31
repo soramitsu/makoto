@@ -1,0 +1,194 @@
+// One-bit search over two equal-width unsigned fields.
+use program::Step;
+use queries::Cache;
+
+pub const SPARSE: usize = 0;
+pub const MIDPOINTS: usize = 1;
+pub const FILL: usize = 2;
+pub const RETRY: usize = 3;
+pub const DEFERRED: usize = 4;
+
+pub struct Search {
+    pub w: usize,
+    pub axis: usize,
+    pub root: bool,
+    pub single: bool,
+    pub pass: usize,
+    pub depth: usize,
+    pub refined: bool,
+    pub edge_anchor: bool,
+    pub four_guards: bool,
+    pub left: usize,
+    pub extra: usize,
+    pub can_defer: bool,
+    pub pending: bool,
+    pub lo: u64,
+    pub hi: u64,
+    deferred_axis: usize,
+    pub hits: usize,
+    pub new_hit: bool,
+    pub changed: bool,
+    // Up to 32 distinct anchors. One deferred root and one resumed
+    // guard can be appended even when the ordinary queue is full.
+    pub count: usize,
+    current: usize,
+    xs: [u64;34],
+    ys: [u64;34],
+    fixed: [usize;34],
+}
+
+pub fn start(w: usize, limit: usize, early_hit: bool) -> Search {
+    assert w == 32 || w == 64;
+    let left = if limit < 4096 { limit } else { 4096usize };
+    let extra = if limit-left < 30720 { limit-left } else { 30720usize };
+    let origin = (u64::MAX >> ((64-w) as u32))/7;
+    let mut s = Search {
+        w: w, axis: 0, root: true, single: early_hit, pass: SPARSE, depth: 0,
+        refined: false, edge_anchor: false, four_guards: false, left: left, extra: extra,
+        can_defer: !early_hit && left == 4096, pending: false, lo: 0, hi: 0, deferred_axis: 0,
+        hits: 0, new_hit: false, changed: false, count: 1, current: 0,
+        xs: [0u64;34], ys: [0u64;34], fixed: [0usize;34],
+    };
+    s.xs[0] = origin;
+    s.ys[0] = origin;
+    s
+}
+
+// A root anchor leaves both fields free. At any inner anchor the
+// mask identifies the one field already fixed by an outer transition.
+pub fn anchor(s: &mut Search, index: usize) {
+    assert index < s.count;
+    s.current = index;
+    s.changed = false;
+    s.new_hit = false;
+    s.root = s.fixed[index] == 0;
+    let max = u64::MAX >> ((64-s.w) as u32);
+    let x = if s.fixed[index] == 1 { s.xs[index] } else { s.ys[index] };
+    s.edge_anchor = !s.root && (x <= 65 || max-x <= 65);
+}
+
+pub fn active(s: &Search, axis: usize) -> bool {
+    if s.root && s.pass == DEFERRED { return axis == s.deferred_axis; }
+    (s.fixed[s.current] & (1usize << (axis as u32))) == 0
+}
+
+// The ordinary allowance charges attempts, including cached rows.
+// The sweep has already reserved optional grid levels as whole blocks.
+// Only a fresh discrepancy advances the local hit count.
+pub fn sample(s: &mut Search, c: &mut Cache, code: &[Step], x: u64,
+              optional: bool) -> usize uses alloc {
+    if !optional {
+        if s.left == 0 { return 3; }
+        s.left -= 1;
+    }
+    let a = if s.axis == 0 { x } else { s.xs[s.current] };
+    let b = if s.axis == 0 { s.ys[s.current] } else { x };
+    let answer = queries::bit(&mut c,&code,a,b);
+    if answer < 4 { return answer; }
+    s.new_hit = true;
+    s.hits += 1;
+    answer-4
+}
+
+pub fn remember(s: &mut Search, x: u64) {
+    // A duplicate still indicates a transition, so it rules out the
+    // next flat pass. A fully fixed row has no field left to sweep.
+    s.changed = true;
+    if !s.root || s.count >= 32 { return; }
+    let a = if s.axis == 0 { x } else { s.xs[s.current] };
+    let b = if s.axis == 0 { s.ys[s.current] } else { x };
+    for i in 0usize..s.count {
+        if s.xs[i] == a && s.ys[i] == b { return; }
+    }
+    let at = s.count;
+    s.xs[at] = a;
+    s.ys[at] = b;
+    s.fixed[at] = 1usize << (s.axis as u32);
+    s.count += 1;
+}
+
+pub fn defer(s: &mut Search, lo: u64, hi: u64) {
+    assert s.root && s.can_defer && !s.pending && lo < hi;
+    s.pending = true;
+    s.can_defer = false;
+    s.deferred_axis = s.axis;
+    s.lo = lo;
+    s.hi = hi;
+}
+
+fn repeat(s: &mut Search, index: usize) {
+    let at = s.count;
+    s.xs[at] = s.xs[index];
+    s.ys[at] = s.ys[index];
+    s.fixed[at] = s.fixed[index];
+    s.count += 1;
+}
+
+// Check the rest of the deferred outer field before returning to a
+// partially swept guard. Pending anchors keep their prior queue order.
+pub fn resume(s: &mut Search, guard: bool) {
+    assert s.pending;
+    s.pending = false;
+    s.pass = DEFERRED;
+    repeat(&mut s,0);
+    if guard {
+        let index = s.current;
+        repeat(&mut s,index);
+    }
+}
+
+#[test]
+fn anchor_queue_and_deferred_order() {
+    let mut s = start(64,65536,false);
+    assert s.left == 4096 && s.extra == 30720 && s.can_defer;
+    let origin = u64::MAX/7;
+    remember(&mut s,origin);
+    assert s.changed && s.count == 1;
+    s.axis = 1;
+    defer(&mut s,100,200);
+    assert s.pending && !s.can_defer;
+    remember(&mut s,u64::MAX-65);
+    remember(&mut s,u64::MAX-65);
+    remember(&mut s,u64::MAX-66);
+    assert s.count == 3;
+    anchor(&mut s,1);
+    assert !s.root && !s.changed && s.edge_anchor;
+    assert active(&s,0) && !active(&s,1);
+    s.axis = 0;
+    remember(&mut s,4);
+    assert s.changed && s.count == 3;
+    resume(&mut s,true);
+    assert s.count == 5 && !s.pending && s.pass == DEFERRED;
+    anchor(&mut s,2);
+    assert !s.edge_anchor && s.ys[2] == u64::MAX-66;
+    anchor(&mut s,3);
+    assert s.root && !active(&s,0) && active(&s,1);
+    assert s.lo == 100 && s.hi == 200;
+    anchor(&mut s,4);
+    assert !s.root && s.edge_anchor && s.ys[4] == s.ys[1] && s.xs[4] == origin;
+}
+
+#[test]
+fn attempts_include_repeats_but_hits_do_not() uses alloc {
+    let mut c = queries::checked(pairs::fixture(0),queries::CONSTANT,70);
+    for i in 0usize..64 { assert queries::get(&mut c,i as u64,0) == i; }
+    let code = [Step { op: program::LITERAL, width: 32, a: 0, b: 0, c: 0 }];
+    let mut s = start(32,3,false);
+    let origin = 0xffffffffu64/7;
+    assert !s.can_defer && queries::get(&mut c,1,origin) == 64;
+    assert sample(&mut s,&mut c,&code,1,false) == 0;
+    assert s.left == 2 && !s.new_hit && s.hits == 0;
+    assert sample(&mut s,&mut c,&code,0,false) == 1;
+    assert s.new_hit && s.hits == 1 && c.bits == 1;
+    anchor(&mut s,0);
+    assert sample(&mut s,&mut c,&code,0,false) == 1;
+    assert !s.new_hit && s.hits == 1 && c.bits == 1 && s.left == 0;
+    assert sample(&mut s,&mut c,&code,2,false) == 3 && c.attempts == 3;
+    assert c.count == 2 && c.calls == 2;
+    let mut early = start(32,5120,true);
+    assert early.left == 4096 && early.extra == 1024 && !early.can_defer;
+    early.axis = 1;
+    assert sample(&mut early,&mut c,&code,2,true) == 1;
+    let point = queries::row(&c,66);
+    assert early.left == 4096 && point.x == origin && point.y == 2;
+}

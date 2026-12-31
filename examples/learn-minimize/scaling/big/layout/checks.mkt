@@ -43,3 +43,162 @@ fn reconstruct_nested_and_maximum_width_arguments() uses alloc {
     assert nested_values() == Some(6usize);
     assert largest_input() == Some(256usize);
 }
+
+// The two middle permutations have identical reductions. Only the
+// original sequence can distinguish the values returned by second().
+fn sequence_values() -> Option<usize> uses time, io, alloc {
+    let mut item = select(b"sample::second")?;
+    let mut axes: Vec<Axis> = vec_new();
+    let sig = signature(&item,&mut axes)?;
+    assert axes.len() == 0 && equal(&sig.inputs,b"[\"[u8]\"]");
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut table = inputs();
+    let digest = sequence::load(b"[[],[1,2,3,4],[1,3,2,4],[0,255,0]]",&mut table.sequences,&mut rows)?;
+    let want = [4u64,1,4,1,4,4,10];
+    let zeros = [3u64,0,0,0,255,1,255];
+    assert rows.len() == 28;
+    for i in 0usize..7 {
+        assert rows[i] == 0 && rows[i+7] == want[i] as BigInt;
+        assert rows[i+14] == rows[i+7] && rows[i+21] == zeros[i] as BigInt;
+    }
+    let empty: Vec<BigInt> = vec_new();
+    assert measure(&mut item,&axes,&empty,&rows[0..7],&table,0) == Some(0BigInt);
+    assert measure(&mut item,&axes,&empty,&rows[7..14],&table,1) == Some(2BigInt);
+    assert measure(&mut item,&axes,&empty,&rows[14..21],&table,2) == Some(3BigInt);
+    assert measure(&mut item,&axes,&empty,&rows[21..28],&table,3) == Some(255BigInt);
+    assert measure(&mut item,&axes,&empty,&rows[21..28],&table,4) == None;
+    Some(item.calls)
+}
+
+#[test]
+fn measure_original_bytes_by_index() uses time, io, alloc {
+    assert sequence_values() == Some(4usize);
+}
+
+fn guide_pairs() -> Option<bool> {
+    let mut item = select(b"sample::read")?;
+    assert item.guide == usize::MAX;
+    assert !attach(&mut item,b"sample::read");
+    assert !attach(&mut item,b"sample::owned");
+    assert !attach(&mut item,b"sample::length");
+    assert item.guide == usize::MAX;
+    assert attach(&mut item,b"sample::outline");
+    assert item.guide != usize::MAX;
+
+    let mut seq = select(b"sample::second")?;
+    assert !attach(&mut seq,b"sample::direct");
+    assert !attach(&mut seq,b"sample::hidden");
+    assert !attach(&mut seq,b"sample::last");
+    assert !attach(&mut seq,b"sample::missing");
+    assert seq.guide == usize::MAX;
+    assert attach(&mut seq,b"sample::length");
+    let kept = seq.guide;
+    assert kept != usize::MAX && kept != item.guide;
+    assert !attach(&mut seq,b"sample::second");
+    assert seq.guide == kept;
+    match select(b"sample::length") {
+        Some(_) => None,
+        None => Some(true),
+    }
+}
+
+#[test]
+fn guides_match_parameter_modes_and_exclude_objective_calls() {
+    assert guide_pairs() == Some(true);
+}
+
+fn graph_values() -> Option<bool> uses alloc {
+    let mut item = select(b"network::influence")?;
+    let mut axes: Vec<Axis> = vec_new();
+    let sig = signature(&item,&mut axes)?;
+    assert item.encoding == GRAPH && axes.len() == 0;
+    assert equal(&sig.inputs,b"[\"[u8]\",\"[u32]\",\"[u32]\",\"u32\"]");
+    assert equal(&sig.output_type,b"u32");
+    assert !attach(&mut item,b"network::preview");
+    assert !attach(&mut item,b"sample::length");
+    let nodes = [10u8,20,30];
+    let src = [1u32,2];
+    let dst = [0u32,0];
+    let row: Vec<BigInt> = vec_new();
+    assert evaluate(&item,&row) == None;
+    assert evaluate_bytes(&item,&nodes) == None;
+    assert evaluate_graph(&item,&nodes,&src,&dst,0) == Some(70BigInt);
+    assert evaluate_graph(&item,&nodes,&dst,&src,0) == Some(22BigInt);
+    assert evaluate_graph(&item,&nodes,&src,&dst,1) == Some(41BigInt);
+    Some(true)
+}
+
+#[test]
+fn graph_arguments_preserve_edge_direction_and_root() uses alloc {
+    assert graph_values() == Some(true);
+}
+
+fn signed_windows() -> Option<bool> uses alloc {
+    let mut item = select(b"window::drift")?;
+    let mut axes: Vec<Axis> = vec_new();
+    let sig = signature(&item,&mut axes)?;
+    assert equal(&sig.inputs,b"[\"Vec<i8>\"]") && equal(&sig.output_type,b"i16");
+    assert item.encoding == SIGNED && axes.len() == 0;
+    assert !attach(&mut item,b"window::preview");
+    assert !attach(&mut item,b"estimate::second");
+    let mut table = sequence::empty();
+    let mut rows: Vec<BigInt> = vec_new();
+    let digest = sequence::signed(b"[[],[-128,0,127],[127,-128]]",&mut table,&mut rows)?;
+    assert digest.len() > 0 && rows.len() == 21;
+    // Subtract the declared minima, including the empty row's zeroes.
+    let offsets = [0u64,128,128,128,128,0,524288,3,0,255,0,255,2,524287,2,255,0,0,255,2,524287];
+    for i in 0usize..rows.len() {
+        assert rows[i] == offsets[i] as BigInt;
+    }
+    assert sequence_value(&item,&table,0) == Some(0BigInt);
+    assert sequence_value(&item,&table,1) == Some(255BigInt);
+    assert sequence_value(&item,&table,2) == Some(-255BigInt);
+    assert sequence_value(&item,&table,3) == None;
+    // Rotate the unsigned index so 0..255 enumerates -128..127. The
+    // common bias cancels in the independent mathematical difference.
+    let mut pair = [0u8;2];
+    for first in 0usize..256 {
+        pair[0] = ((first+128)%256) as u8;
+        for last in 0usize..256 {
+            pair[1] = ((last+128)%256) as u8;
+            let expected = (last as BigInt)-(first as BigInt);
+            assert evaluate_bytes(&item,&pair) == Some(expected);
+        }
+    }
+    Some(true)
+}
+
+#[test]
+fn windows_measure_original_signed_values() uses alloc {
+    assert signed_windows() == Some(true);
+}
+
+fn linked_histories() -> Option<bool> uses alloc {
+    let mut item = select(b"history::score")?;
+    let mut axes: Vec<Axis> = vec_new();
+    let sig = signature(&item,&mut axes)?;
+    assert equal(&sig.inputs,b"[\"Node\"]") && equal(&sig.output_type,b"u16");
+    assert item.encoding == RECURSIVE && axes.len() == 0;
+    assert !attach(&mut item,b"history::preview");
+    assert evaluate_history(&item,b"") == None;
+    assert evaluate_history(&item,b"123456789") == None;
+    // Compare every possible head and first child with the mathematical
+    // score. Vary deeper links, which should never change that score.
+    let mut readings = [173u8;8];
+    for i in 0usize..256 {
+        readings[0] = i as u8;
+        assert evaluate_history(&item,&readings[0..1]) == Some((2usize*i) as BigInt);
+        for j in 0usize..256 {
+            readings[1] = j as u8;
+            let expected = (2usize*i+j) as BigInt;
+            let stop = 2usize+j%7;
+            assert evaluate_history(&item,&readings[0..stop]) == Some(expected);
+        }
+    }
+    Some(true)
+}
+
+#[test]
+fn histories_measure_the_linked_readings() uses alloc {
+    assert linked_histories() == Some(true);
+}

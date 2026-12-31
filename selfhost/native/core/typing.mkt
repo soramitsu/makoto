@@ -1,0 +1,283 @@
+// Types of expressions before any Core exists. An unannotated let needs
+// its type before its initializer is read. The builder accepts it only if
+// the type of the expression itself, found here, is also the one that the
+// seed infers from the tokens of the initializer.
+use core::Core;
+use core::NONE;
+use lex::at;
+use lex::digit;
+use lex::ident;
+use lex::next;
+use lex::same_token;
+use lex::ch;
+use scan::pivot;
+use scan::precedence;
+use scope::Scope;
+use scope::find_local;
+use scope::literal_type;
+use scope::shut;
+use scope::type_at;
+use tokens::boundary;
+use tokens::opener;
+
+// The first top-level semicolon at or after p, or limit.
+pub fn semicolon(b: &Scope, s: &[u8], p: usize, limit: usize) -> usize {
+    let mut q = p;
+    while q < limit && q < s.len()
+        decreases s.len() - q
+    {
+        if at(&s, q, b";") { return q; }
+        let mut last = q;
+        if opener(&s, q) { last = shut(&b, &s, q); }
+        let step = next(&s, last);
+        if step <= q { return limit; }
+        q = step;
+    }
+    return limit;
+}
+
+// A binding between root and p in a block that also contains p. The
+// initializer of a let may hold such blocks before they are built.
+fn inner_name(b: &Scope, s: &[u8], root: usize, p: usize) -> usize {
+    let mut found: usize = NONE;
+    let mut q = root;
+    while q < p
+        decreases p - q
+    {
+        if at(&s, q, b"let") {
+            let mut name = next(&s, q);
+            if at(&s, name, b"mut") { name = next(&s, name); }
+            if name < p && same_token(&s, name, p) && semicolon(&b, &s, name, s.len()) < p { found = name; }
+        }
+        let mut last = q;
+        if opener(&s, q) && shut(&b, &s, q) < p { last = shut(&b, &s, q); }
+        let step = next(&s, last);
+        if step <= q { return found; }
+        q = step;
+    }
+    return found;
+}
+
+// The type of the local or constant named at p, or zero.
+fn name_type(c: &mut Core, b: &mut Scope, s: &[u8], root: usize, p: usize, fuel: usize) -> usize uses alloc {
+    if fuel == 0 || !ident(&s, p) { return 0; }
+    let inner = inner_name(&b, &s, root, p);
+    if inner != NONE {
+        let mark = next(&s, inner);
+        if at(&s, mark, b":") { return items::value_type(&mut c, &b, &s, next(&s, mark)); }
+        if !at(&s, mark, b"=") { return 0; }
+        let init = next(&s, mark);
+        let stop = semicolon(&b, &s, init, s.len());
+        return natural(&mut c, &mut b, &s, root, init, stop, fuel - 1);
+    }
+    let l = find_local(&b, &s, p);
+    if l != NONE { return core::local_type(&c, b.owner, l); }
+    let decl = items::find_constant(&mut b, &s, p);
+    if decl == NONE { return 0; }
+    return items::constant_type(&s, decl);
+}
+
+// The index of the field of a struct named at p, or NONE.
+pub fn field_index(c: &Core, s: &[u8], ty: usize, p: usize) -> usize {
+    if core::shape(&c, ty) != core::STRUCT { return NONE; }
+    let d = core::definition(&c, ty);
+    let count = core::member_count(&c, d);
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        if same_token(&s, core::member_name_first(&c, d, i), p) { return i; }
+        i += 1;
+    }
+    return NONE;
+}
+
+// Whether a type has elements.
+pub fn indexed(c: &Core, ty: usize) -> bool {
+    let what = core::shape(&c, ty);
+    return what == core::ARRAY || what == core::SLICE || what == core::VEC;
+}
+
+// The type of a name followed by fields, elements or a length, or zero.
+pub fn place_type(c: &mut Core, b: &mut Scope, s: &[u8], root: usize, first: usize, limit: usize, fuel: usize) -> usize uses alloc {
+    let mut ty = name_type(&mut c, &mut b, &s, root, first, fuel);
+    let mut p = next(&s, first);
+    while p < limit && ty != 0
+        decreases limit - p
+    {
+        let prior = p;
+        let q = next(&s, p);
+        if at(&s, p, b"[") {
+            if !indexed(&c, ty) { return 0; }
+            ty = core::element(&c, ty);
+            p = next(&s, shut(&b, &s, p));
+        } else if at(&s, p, b".") && at(&s, q, b"len") && at(&s, next(&s, q), b"(") {
+            if !indexed(&c, ty) { return 0; }
+            ty = core::USIZE;
+            p = next(&s, next(&s, next(&s, q)));
+        } else if at(&s, p, b".") {
+            let i = field_index(&c, &s, ty, q);
+            if i == NONE { return 0; }
+            ty = core::field_type(&c, core::definition(&c, ty), i);
+            p = next(&s, q);
+        } else { return 0; }
+        if p <= prior { return 0; }
+    }
+    return ty;
+}
+
+// The value of a block, after its last statement and after any
+// conditionals without an else.
+fn block_tail(b: &Scope, s: &[u8], brace: usize) -> usize {
+    let close = shut(&b, &s, brace);
+    let mut p = next(&s, brace);
+    let mut value = p;
+    while p < close && p < s.len()
+        decreases s.len() - p
+    {
+        let prior = p;
+        if at(&s, p, b";") { value = next(&s, p); }
+        if opener(&s, p) { p = shut(&b, &s, p); }
+        p = next(&s, p);
+        if p <= prior { return s.len(); }
+    }
+    let mut q = value;
+    while q < close && at(&s, q, b"if")
+        decreases close - q
+    {
+        let body = boundary(&s, next(&s, q), close);
+        if !at(&s, body, b"{") { return q; }
+        let step = next(&s, shut(&b, &s, body));
+        if step <= q || step >= close || at(&s, step, b"else") { return q; }
+        q = step;
+    }
+    return q;
+}
+
+// The type of the vector lent at p as &mut place, or zero.
+pub fn lent_vector(c: &mut Core, b: &mut Scope, s: &[u8], root: usize, p: usize, fuel: usize) -> usize uses alloc {
+    let first = next(&s, next(&s, p));
+    if !at(&s, p, b"&") || !at(&s, next(&s, p), b"mut") { return 0; }
+    let ty = place_type(&mut c, &mut b, &s, root, first, boundary(&s, first, s.len()), fuel);
+    if ty == 0 || core::shape(&c, ty) != core::VEC { return 0; }
+    return ty;
+}
+
+// The type that the expression [first, limit) has on its own. Zero means
+// that only literals without a suffix determine it.
+pub fn natural(c: &mut Core, b: &mut Scope, s: &[u8], root: usize, first: usize, limit: usize, fuel: usize) -> usize uses alloc {
+    if first >= limit || fuel == 0 { return 0; }
+    let depth = fuel - 1;
+    if at(&s, first, b"if") {
+        let brace = boundary(&s, next(&s, first), limit);
+        if !at(&s, brace, b"{") { return 0; }
+        let close = shut(&b, &s, brace);
+        let tail = block_tail(&b, &s, brace);
+        let then = natural(&mut c, &mut b, &s, root, tail, close, depth);
+        if then != 0 { return then; }
+        let mark = next(&s, close);
+        if !at(&s, mark, b"else") { return 0; }
+        let other = next(&s, mark);
+        if at(&s, other, b"if") { return natural(&mut c, &mut b, &s, root, other, limit, depth); }
+        if !at(&s, other, b"{") { return 0; }
+        let last = block_tail(&b, &s, other);
+        let end = shut(&b, &s, other);
+        return natural(&mut c, &mut b, &s, root, last, end, depth);
+    }
+    let rest = next(&s, first);
+    if rest == limit {
+        if at(&s, first, b"true") || at(&s, first, b"false") { return core::BOOL; }
+        if digit(ch(&s, first)) {
+            let ty = literal_type(&s, first);
+            if ty == scope::OPEN { return 0; }
+            return ty;
+        }
+        if ch(&s, first) == 98 && ch(&s, first + 1) == 34 { return items::BYTES; }
+        return name_type(&mut c, &mut b, &s, root, first, depth);
+    }
+    let op = pivot(&s, first, limit);
+    if op == first { return 0; }
+    if op < limit {
+        let rank = precedence(&s, op);
+        if rank == 13 { return type_at(&s, next(&s, op)); }
+        if rank < 7 { return core::BOOL; }
+        let left = natural(&mut c, &mut b, &s, root, first, op, depth);
+        if left != 0 || rank == 10 { return left; }
+        return natural(&mut c, &mut b, &s, root, next(&s, op), limit, depth);
+    }
+    if at(&s, first, b"(") {
+        let close = shut(&b, &s, first);
+        return natural(&mut c, &mut b, &s, root, rest, close, depth);
+    }
+    if at(&s, first, b"-") || at(&s, first, b"!") { return natural(&mut c, &mut b, &s, root, rest, limit, depth); }
+    if at(&s, first, b"[") {
+        let close = shut(&b, &s, first);
+        if next(&s, close) != limit { return 0; }
+        return array_type(&mut c, &mut b, &s, root, first, close, depth);
+    }
+    if !ident(&s, first) { return 0; }
+    let post = items::after_path(&s, first);
+    if at(&s, post, b"(") {
+        let mut ty: usize = 0;
+        let f = items::find_func(&c, &mut b, &s, first);
+        if f == NONE { return 0; }
+        if f == core::VEC_NEW { ty = core::intern(&mut c, core::VEC, core::U8, NONE); }
+        else if f == core::VEC_TRY_RESERVE { ty = core::BOOL; }
+        else if f == core::VEC_REMOVE {
+            let v = lent_vector(&mut c, &mut b, &s, root, next(&s, post), depth);
+            if v == 0 { return 0; }
+            ty = core::element(&c, v);
+        } else { ty = core::func_ret(&c, f); }
+        let after = next(&s, shut(&b, &s, post));
+        if after == limit { return ty; }
+        if at(&s, after, b"?") && next(&s, after) == limit && core::shape(&c, ty) == core::OPTION { return core::element(&c, ty); }
+        return 0;
+    }
+    if at(&s, rest, b"::") {
+        if type_at(&s, first) != 0 { return type_at(&s, first); }
+        if post != limit { return 0; }
+        let decl = items::find_constant(&mut b, &s, first);
+        if decl == NONE { return 0; }
+        return items::constant_type(&s, decl);
+    }
+    if at(&s, rest, b".") || at(&s, rest, b"[") {
+        return place_type(&mut c, &mut b, &s, root, first, limit, depth);
+    }
+    return 0;
+}
+
+// The number of elements written at p as the length of an array, or NONE.
+pub fn extent(b: &mut Scope, s: &[u8], p: usize) -> usize uses alloc {
+    if digit(ch(&s, p)) {
+        let ty = literal_type(&s, p);
+        if ty != scope::OPEN && ty != core::USIZE { return NONE; }
+        return number::number_value(&s, p) as usize;
+    }
+    let decl = items::find_constant(&mut b, &s, p);
+    if decl == NONE || items::constant_type(&s, decl) != core::USIZE { return NONE; }
+    return items::constant_value(&s, decl, core::USIZE) as usize;
+}
+
+// The type of [x; n] or [a, b, c], or zero.
+fn array_type(c: &mut Core, b: &mut Scope, s: &[u8], root: usize, first: usize, close: usize, depth: usize) -> usize uses alloc {
+    let item = next(&s, first);
+    let sep = boundary(&s, item, close);
+    let e = natural(&mut c, &mut b, &s, root, item, sep, depth);
+    if e == 0 { return 0; }
+    let mut count: usize = 0;
+    if at(&s, sep, b";") {
+        count = extent(&mut b, &s, next(&s, sep));
+        if count == NONE { return 0; }
+    } else {
+        let mut p = item;
+        while p < close
+            decreases close - p
+        {
+            let after = next(&s, boundary(&s, p, close));
+            count += 1;
+            if after <= p { return 0; }
+            p = after;
+        }
+    }
+    return core::intern(&mut c, core::ARRAY, e, count);
+}

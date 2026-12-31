@@ -1,0 +1,162 @@
+// Build a checked call in the selected definition's own module. The first
+// two lines are the input and output coordinates, in declaration order.
+// The rest is a framed program. No data from input rows becomes source.
+mod shape;
+mod admission;
+mod frozen;
+mod links;
+mod modules;
+mod symbols;
+mod tokens;
+mod number;
+mod emit;
+mod lex;
+
+use lex::at;
+use lex::end;
+use lex::next;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+
+// Field positions are source offsets. Array indices are zero based.
+struct Path { fields: [u8;32], at: [usize;32] }
+
+fn output(s: &[u8], ty: usize, path: &mut Path, depth: usize, first: usize,
+          types: &mut Writer, body: &mut Writer) -> Option<usize> uses alloc {
+    if first >= 256 || depth > 32 || ty >= s.len() { return None; }
+    let flag = at(&s,ty,b"bool");
+    if flag || shape::integer(&s,ty) {
+        if first != 0 { put(&mut types,b" "); }
+        put(&mut types,&s[ty..end(&s,ty)]);
+        put(&mut body,b"    y[");
+        number(&mut body,first as u64);
+        put(&mut body,b"] = ");
+        if flag { put(&mut body,b"if "); }
+        put(&mut body,b"r");
+        for i in 0usize..depth {
+            let loc = path.at[i];
+            if path.fields[i] == 1 {
+                put(&mut body,b".");
+                put(&mut body,&s[loc..end(&s,loc)]);
+            } else {
+                put(&mut body,b"[");
+                number(&mut body,loc as u64);
+                put(&mut body,b"]");
+            }
+        }
+        if flag { put(&mut body,b" { 1BigInt } else { 0BigInt }"); }
+        else if !at(&s,ty,b"BigInt") { put(&mut body,b" as BigInt"); }
+        put(&mut body,b";\n");
+        return Some(first+1);
+    }
+    if depth == 32 { return None; }
+    let mut n = first;
+    if at(&s,ty,b"[") {
+        let count = symbols::array_len(&s,ty);
+        if count == 0 || count > (256usize-first) as u64 { return None; }
+        for i in 0usize..(count as usize) {
+            path.fields[depth] = 0;
+            path.at[depth] = i;
+            n = output(&s,next(&s,ty),&mut path,depth+1,n,&mut types,&mut body)?;
+        }
+    } else {
+        let decl = shape::record(&s,ty,true)?;
+        let mut p = next(&s,next(&s,decl));
+        while p < s.len() && !at(&s,p,b"}") {
+            let field = shape::field_name(&s,p,true)?;
+            path.fields[depth] = 1;
+            path.at[depth] = field;
+            let inner = symbols::param_annotation(&s,field);
+            n = output(&s,inner,&mut path,depth+1,n,&mut types,&mut body)?;
+            p = symbols::after_type(&s,inner);
+            if at(&s,p,b",") { p = next(&s,p); }
+            else if !at(&s,p,b"}") { return None; }
+        }
+    }
+    if n == first { return None; }
+    Some(n)
+}
+
+fn link(s: &[u8], item: &[u8], runner: &[u8], permitted: bool) -> Option<Vec<u8>> uses alloc {
+    let f = admission::metered_measurement(&s,&item)?;
+    let root = modules::root_items(&s);
+    if root >= s.len() { return None; }
+    let first = frozen::library(&s,root)?;
+    if f.module_name < first { return None; }
+    let stop = frozen::marker(&s,next(&s,f.module_name));
+    let mut pos = first;
+    while pos < s.len() {
+        if at(&s,pos,b"learn_saved_call") { return None; }
+        pos = next(&s,pos);
+    }
+    let mut params: Vec<shape::Parameter> = vec_new();
+    let call = shape::arguments(&s,&f,true,&mut params)?;
+    let mut body = writer();
+    put(&mut body,b"\npub fn learn_saved_call(x: &[BigInt], y: &mut [BigInt]) {\n");
+    put(&mut body,&call.bindings);
+    put(&mut body,b"    let r = ");
+    put(&mut body,&s[f.name..end(&s,f.name)]);
+    put(&mut body,b"(");
+    put(&mut body,&call.values);
+    put(&mut body,b");\n");
+    let mut columns = writer();
+    let mut path = Path { fields: [0u8;32], at: [0usize;32] };
+    let outputs = output(&s,f.output,&mut path,0,0,&mut columns,&mut body)?;
+    put(&mut body,b"}\n");
+    let adapter = finish(body)?;
+    let types = finish(columns)?;
+    let mut out = writer();
+    put(&mut out,&call.columns);
+    put(&mut out,b"\n");
+    put(&mut out,&types);
+    put(&mut out,b"\n");
+    if permitted { put(&mut out,b"#io01\n"); }
+    put(&mut out,&s[0..root]);
+    put(&mut out,b"\nconst saved_width: usize = ");
+    number(&mut out,call.width as u64);
+    put(&mut out,b";\nconst saved_outputs: usize = ");
+    number(&mut out,outputs as u64);
+    put(&mut out,b";\nfn saved_call(x: &[BigInt], y: &mut [BigInt]) {\n    ");
+    put(&mut out,&s[f.module_name..end(&s,f.module_name)]);
+    put(&mut out,b"::learn_saved_call(&x,&mut y);\n}\n");
+    put(&mut out,&runner);
+    put(&mut out,b"\n");
+    put(&mut out,&s[first..stop]);
+    put(&mut out,&adapter);
+    put(&mut out,&s[stop..s.len()]);
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mut item = [0u8;512];
+    let mut file = [0u8;4096];
+    let mut extra = [0u8;1];
+    let n = os_arg(1,&mut item);
+    let m = os_arg(2,&mut file);
+    if n <= 0 || m <= 0 || os_arg(3,&mut extra) != -2 { return None; }
+    let runner = match std::fs::read(&file[0..m as usize],16777216) {
+        Ok(text) => text, Err(_) => { return None; },
+    };
+    let mut data: Vec<u8> = vec_new();
+    while true {
+        let c = match read_byte() { Some(byte) => byte, None => { break; }, };
+        if data.len() == 16777216 || !vec_try_reserve(&mut data,1) { return None; }
+        vec_push(&mut data,c);
+    }
+    let permitted = data.len() >= 6 && std::bytes::equal(&data[0..6],b"#io01\n");
+    let start = if permitted { 6usize } else { 0usize };
+    link(&data[start..data.len()],&item[0..n as usize],&runner,permitted)
+}
+
+fn main() -> u8 uses io,env,fs,alloc {
+    match run() {
+        Some(frame) => { print_bytes(&frame); 0 },
+        None => {
+            eprint_bytes(b"evaluate: expected a supported pure library function with 1 to 256 input and output coordinates\n");
+            1
+        },
+    }
+}

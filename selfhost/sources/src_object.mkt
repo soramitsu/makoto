@@ -1,0 +1,365 @@
+// Exact package sources: a tree of tracked files with Git modes, read from
+// a directory or a commit and named by one digest. The digest is the one
+// libraries/checkout.py defines. Git runs only for an explicit fetch.
+//
+// After a failure `problem` holds one message, and the returned object is
+// not `good`. The seed can only unpack an optional record with `?`.
+use cert_text::byte;
+use cert_text::cell;
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use std::byte_index::Key;
+use std::byte_index::compare;
+
+pub struct Pin { pub url: Vec<u8>, pub revision: Vec<u8>, pub sha256: Vec<u8> }
+
+// Files in unsigned byte order of their names, five cells each: the name's
+// range in `names`, the contents' range in `data` and 1 when executable.
+pub struct Object { pub good: bool, pub names: Vec<u8>, pub data: Vec<u8>, pub rows: Vec<usize> }
+pub const ROW: usize = 5;
+
+const FILE_LIMIT: usize = 1073741824;
+const GIT_TIME: u64 = 3600000;
+const DEPTH: usize = 128;
+
+pub fn pin(url: &[u8], revision: &[u8], sha256: &[u8]) -> Pin uses alloc {
+    let a = copy(&url);
+    let b = copy(&revision);
+    let c = copy(&sha256);
+    Pin { url: a, revision: b, sha256: c }
+}
+
+pub fn hex_id(text: &[u8], size: usize) -> bool {
+    text.len() == size && std::hex::is_lowercase(&text)
+}
+
+fn letter(b: u8) -> bool { cert_text::is_letter(b) || cert_text::is_digit(b) }
+
+fn origin(url: &[u8]) -> bool {
+    let site = b"https://github.com/";
+    if url.len() <= site.len() || compare(&url[0..site.len()],&site) != 0 { return false; }
+    let mut i = site.len();
+    while i < url.len() && url[i] != 47 decreases url.len()-i {
+        if !letter(url[i]) && url[i] != 45 { return false; }
+        i += 1;
+    }
+    if i == site.len() || i+1 >= url.len() || url[i+1] == 46 { return false; }
+    i += 1;
+    while i < url.len() decreases url.len()-i {
+        if !letter(url[i]) && url[i] != 46 && url[i] != 45 && url[i] != 95 { return false; }
+        i += 1;
+    }
+    true
+}
+
+// A name in a message. Bytes that are not UTF-8 are spelled in hexadecimal.
+pub fn quoted(out: &mut Vec<u8>, name: &[u8]) uses alloc {
+    byte(&mut out,34);
+    let mut i = 0usize;
+    while i < name.len() decreases name.len()-i {
+        let mut n = 1usize;
+        if name[i] >= 128 { n = cert_text::scalar_size(&name,i); }
+        if n > 0 && n <= name.len()-i && std::utf8::valid(&name[i..i+n]) {
+            if name[i] == 39 { byte(&mut out,39); } else { cert_text::put_escaped(&mut out,&name[i..i+n]); }
+            i += n;
+        } else {
+            put(&mut out,b"\\x");
+            let digits = b"0123456789ABCDEF";
+            byte(&mut out,digits[(name[i]/16) as usize]);
+            byte(&mut out,digits[(name[i]%16) as usize]);
+            i += 1;
+        }
+    }
+    byte(&mut out,34);
+}
+
+pub fn quote(name: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    quoted(&mut out,&name);
+    out
+}
+
+fn say(problem: &mut Vec<u8>, template: &[u8], a: &[u8], b: &[u8], c: &[u8]) uses alloc {
+    if problem.len() != 0 { return; }
+    let text = fill(&template,&a,&b,&c);
+    put(&mut problem,&text);
+}
+
+fn system(problem: &mut Vec<u8>, path: &[u8], code: i64) uses alloc,env {
+    let why = host::message(code);
+    say(&mut problem,b"{}: {}",&path,&why,b"");
+}
+
+pub fn valid_pin(name: &[u8], p: &Pin, problem: &mut Vec<u8>) -> bool uses alloc {
+    if !cert_names::is_package_name(&name) {
+        let shown = quote(&name);
+        say(&mut problem,b"invalid pinned package name {}",&shown,b"",b"");
+        return false;
+    }
+    if !origin(&p.url) || !hex_id(&p.revision,40) || !hex_id(&p.sha256,64) {
+        say(&mut problem,b"{} needs an HTTPS GitHub origin, a full lowercase Git commit ID and a tracked-file SHA-256",&name,b"",b"");
+        return false;
+    }
+    true
+}
+
+fn is_git(part: &[u8]) -> bool {
+    part.len() == 4 && part[0] == 46 && (part[1]|32) == 103 && (part[2]|32) == 105 && (part[3]|32) == 116
+}
+
+// Relative, without `.`, `..`, `.git`, empty parts or backslashes.
+pub fn tracked_path(name: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut start = 0usize;
+    let mut good = true;
+    let mut i = 0usize;
+    while i <= name.len() decreases name.len()+1-i {
+        if i == name.len() || name[i] == 47 {
+            let n = i-start;
+            if n == 0 || (name[start] == 46 && (n == 1 || (n == 2 && name[start+1] == 46)))
+                || is_git(&name[start..i]) { good = false; }
+            start = i+1;
+        } else if name[i] == 92 { good = false; }
+        i += 1;
+    }
+    if !good {
+        let shown = quote(&name);
+        say(&mut problem,b"invalid tracked path {}",&shown,b"",b"");
+    }
+    good
+}
+
+pub fn files(o: &Object) -> usize { o.rows.len()/ROW }
+
+pub fn name(o: &Object, i: usize) -> Vec<u8> uses alloc {
+    copy(&o.names[o.rows[i*ROW]..o.rows[i*ROW+1]])
+}
+
+pub fn contents(o: &Object, i: usize) -> Vec<u8> uses alloc {
+    copy(&o.data[o.rows[i*ROW+2]..o.rows[i*ROW+3]])
+}
+
+pub fn executable(o: &Object, i: usize) -> bool { o.rows[i*ROW+4] == 1 }
+
+pub fn find(o: &Object, path: &[u8]) -> Option<usize> {
+    let mut low = 0usize;
+    let mut high = files(&o);
+    while low < high decreases high-low {
+        let mid = low+(high-low)/2;
+        let order = compare(&o.names[o.rows[mid*ROW]..o.rows[mid*ROW+1]],&path);
+        if order == 0 { return Some(mid); }
+        if order < 0 { low = mid+1; } else { high = mid; }
+    }
+    None
+}
+
+pub fn digest(o: &Object) -> Option<[u8;64]> {
+    let mut hash = std::sha256::stream();
+    let mut i = 0usize;
+    while i < o.rows.len()/ROW decreases o.rows.len()/ROW-i {
+        let mut ok = true;
+        if o.rows[i*ROW+4] == 1 { ok = std::sha256::update(&mut hash,b"100755 "); }
+        else { ok = std::sha256::update(&mut hash,b"100644 "); }
+        if !ok { return None; }
+        ok = std::sha256::update(&mut hash,&o.names[o.rows[i*ROW]..o.rows[i*ROW+1]]);
+        if !ok { return None; }
+        ok = std::sha256::update(&mut hash,b"\0");
+        if !ok { return None; }
+        let part = std::sha256::digest(&o.data[o.rows[i*ROW+2]..o.rows[i*ROW+3]])?;
+        ok = std::sha256::update(&mut hash,&part);
+        if !ok { return None; }
+        i += 1;
+    }
+    std::sha256::finalize(&hash)
+}
+
+// The caller also checks the package name in the object's manifest.
+pub fn verify(o: &Object, name: &[u8], p: &Pin, problem: &mut Vec<u8>) -> bool uses alloc {
+    let actual = match digest(&o) {
+        Some(d) => d,
+        None => { say(&mut problem,b"{} has too many tracked bytes",&name,b"",b""); return false; },
+    };
+    if compare(&actual,&p.sha256) == 0 { return true; }
+    let head = fill(b"tracked-file SHA-256 mismatch for {} at {}: ",&name,&p.revision,b"");
+    say(&mut problem,b"{}expected {}, found {}",&head,&p.sha256,&actual);
+    false
+}
+
+pub fn empty() -> Object uses alloc { Object { good: true, names: vec_new(), data: vec_new(), rows: vec_new() } }
+
+pub fn refused() -> Object uses alloc { Object { good: false, names: vec_new(), data: vec_new(), rows: vec_new() } }
+
+pub fn add(o: &mut Object, name: &[u8], data: &[u8], run: bool) uses alloc {
+    let a = o.names.len();
+    put(&mut o.names,&name);
+    let b = o.names.len();
+    let c = o.data.len();
+    put(&mut o.data,&data);
+    let d = o.data.len();
+    cell(&mut o.rows,a);
+    cell(&mut o.rows,b);
+    cell(&mut o.rows,c);
+    cell(&mut o.rows,d);
+    if run { cell(&mut o.rows,1); } else { cell(&mut o.rows,0); }
+}
+
+pub fn below(dir: &[u8], name: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,&dir);
+    if dir.len() > 0 && dir[dir.len()-1] != 47 { byte(&mut out,47); }
+    put(&mut out,&name);
+    out
+}
+
+// Append the relative names of all files below root/part to `found`, each
+// ended by a NUL.
+fn scan(root: &[u8], part: &[u8], depth: usize, found: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc,env,fs decreases depth {
+    let mut dir = copy(&root);
+    if part.len() > 0 { byte(&mut dir,47); put(&mut dir,&part); }
+    let kind = match host::look(&dir,false) {
+        Ok(f) => f.kind,
+        Err(code) => { system(&mut problem,&dir,code); return false; },
+    };
+    if kind != host::DIRECTORY || depth == 0 {
+        say(&mut problem,b"expected directory at {}",&dir,b"",b"");
+        return false;
+    }
+    let names = match std::directory::names(&dir,1048576) {
+        Ok(list) => list,
+        Err(code) => { system(&mut problem,&dir,code); return false; },
+    };
+    let mut i = 0usize;
+    while i < names.len() decreases names.len()-i {
+        let path = below(&part,&names[i]);
+        let fine = tracked_path(&path,&mut problem);
+        if !fine { return false; }
+        let whole = below(&dir,&names[i]);
+        let entry = match host::look(&whole,false) {
+            Ok(f) => f.kind,
+            Err(code) => { system(&mut problem,&whole,code); return false; },
+        };
+        if entry == host::DIRECTORY {
+            let ok = scan(&root,&path,depth-1,&mut found,&mut problem);
+            if !ok { return false; }
+        } else {
+            if entry != host::REGULAR {
+                say(&mut problem,b"expected a regular file at {}",&whole,b"",b"");
+                return false;
+            }
+            put(&mut found,&path);
+            byte(&mut found,0);
+        }
+        i += 1;
+    }
+    true
+}
+
+// Ranges of the NUL-ended names in `found`, in byte order.
+fn order(found: &[u8]) -> Option<Vec<Key>> uses alloc {
+    let mut keys: Vec<Key> = vec_new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < found.len() decreases found.len()-i {
+        if found[i] == 0 {
+            let room = vec_try_reserve(&mut keys,1);
+            if !room { return None; }
+            vec_push(&mut keys,Key { start: start, end: i, value: start });
+            start = i+1;
+        }
+        i += 1;
+    }
+    let ok = std::byte_index::sort_unique(&found,&mut keys);
+    if ok { Some(keys) } else { None }
+}
+
+// Append the bytes of a regular file to `data`. The result is 1 when its
+// owner may execute it, 0 when not and -1 after a refusal.
+pub fn regular(path: &[u8], data: &mut Vec<u8>, problem: &mut Vec<u8>) -> i64 uses alloc,env,fs {
+    let before = match host::look(&path,false) {
+        Ok(f) => f,
+        Err(code) => { system(&mut problem,&path,code); return -1; },
+    };
+    if before.kind != host::REGULAR {
+        say(&mut problem,b"expected a regular file at {}",&path,b"",b"");
+        return -1;
+    }
+    let bytes = match std::file_snapshot::read(&path,FILE_LIMIT) {
+        Ok(all) => all,
+        Err(code) => { system(&mut problem,&path,code); return -1; },
+    };
+    let after = match host::look(&path,false) {
+        Ok(f) => f,
+        Err(code) => { system(&mut problem,&path,code); return -1; },
+    };
+    if after.inode != before.inode || after.device != before.device || after.mode != before.mode
+        || bytes.len() as u64 != before.size {
+        say(&mut problem,b"{} changed while opening the source",&path,b"",b"");
+        return -1;
+    }
+    put(&mut data,&bytes);
+    if before.mode & 0o100 != 0 { 1 } else { 0 }
+}
+
+fn read_files(root: &[u8], found: &[u8], problem: &mut Vec<u8>) -> Object uses alloc,env,fs {
+    let keys = match order(&found) { Some(k) => k, None => { return refused(); }, };
+    let mut o = empty();
+    let mut i = 0usize;
+    while i < keys.len() decreases keys.len()-i {
+        let start = keys[i].start;
+        let end = keys[i].end;
+        let path = below(&root,&found[start..end]);
+        let mut data: Vec<u8> = vec_new();
+        let run = regular(&path,&mut data,&mut problem);
+        if run < 0 { return refused(); }
+        add(&mut o,&found[start..end],&data,run == 1);
+        i += 1;
+    }
+    o
+}
+
+// Every file below `root`, checked against the pin's digest.
+pub fn read_directory(root: &[u8], name: &[u8], p: &Pin, problem: &mut Vec<u8>) -> Object uses alloc,env,fs {
+    let good = valid_pin(&name,&p,&mut problem);
+    if !good { return refused(); }
+    let mut found: Vec<u8> = vec_new();
+    let read = scan(&root,b"",DEPTH,&mut found,&mut problem);
+    if !read { return refused(); }
+    let o = read_files(&root,&found,&mut problem);
+    if !o.good { return o; }
+    let same = verify(&o,&name,&p,&mut problem);
+    if same { o } else { refused() }
+}
+
+pub fn load(store: &[u8], name: &[u8], p: &Pin, problem: &mut Vec<u8>) -> Object uses alloc,env,fs {
+    let good = valid_pin(&name,&p,&mut problem);
+    if !good { return refused(); }
+    let path = below(&store,&p.sha256);
+    let mut why: Vec<u8> = vec_new();
+    let o = read_directory(&path,&name,&p,&mut why);
+    if !o.good { say(&mut problem,b"cannot load pinned {} ({}): {}",&name,&p.sha256,&why); }
+    o
+}
+
+// Write every tracked byte and mode to a directory that must not exist.
+pub fn write_to(o: &Object, root: &[u8], problem: &mut Vec<u8>) -> bool uses alloc,env,fs {
+    let made = host_calls::sys_mkdir(&root,0o777);
+    if made < 0 { system(&mut problem,&root,made); return false; }
+    let mut i = 0usize;
+    while i < o.rows.len()/ROW decreases o.rows.len()/ROW-i {
+        let path = below(&root,&o.names[o.rows[i*ROW]..o.rows[i*ROW+1]]);
+        let mut cut = path.len();
+        while cut > 0 && path[cut-1] != 47 decreases cut { cut -= 1; }
+        let mut rc = host::create_directories(&path[0..cut-1]);
+        if rc == 0 {
+            let mode = if o.rows[i*ROW+4] == 1 { 0o755u32 } else { 0o644u32 };
+            rc = host::write_mode(&path,&o.data[o.rows[i*ROW+2]..o.rows[i*ROW+3]],mode);
+        }
+        if rc < 0 {
+            system(&mut problem,&path,rc);
+            let _gone = host::remove_tree(&root,DEPTH);
+            return false;
+        }
+        i += 1;
+    }
+    true
+}

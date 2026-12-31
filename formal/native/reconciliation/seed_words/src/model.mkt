@@ -1,5 +1,5 @@
 // Independent arithmetic model. Use ordinary remainders.
-// The Rust interpreter executes multiply-high and rotate sequences.
+// The instruction interpreter executes multiply-high and rotate sequences.
 use changes::edits;
 use std::byte_writer::writer;
 use std::byte_writer::put;
@@ -105,7 +105,8 @@ fn check(stream: &[u8], start: usize, wanted: &[u8]) -> bool {
 
 fn fail(label: &[u8], row: usize) uses alloc,io {
     eprint_bytes(&label);
-    match digits(row as u64) { Some(n) => eprint_bytes(&n), None => {}, }
+    let text = digits(row as u64);
+    match text { Some(n) => { eprint_bytes(&n); }, None => {}, }
     eprint_bytes(b"\n");
 }
 
@@ -153,7 +154,13 @@ fn report(s: &State, stack: &[u8], receipts: &[u8], states: &[u8], stream: &[u8]
     number(&mut out,0x1000039b4);
     put(&mut out,b",\"image_sha256\":\"cea9b2c584fb741a0e71c08842b9c76380147afa6ac92c78cbd01bd8e2e50561\"");
     put(&mut out,b",\"code_sha256\":\"03fd273a68ceb8f55df839a23fbb7cea2c958537d94222c6106a8ad505f75d72\"");
-    put(&mut out,b",\"interpreter_sha256\":\"0e2483350ba033c5651563c2900ce9aa8276f2f07e96c3cba189510b2e1f2885\"");
+    // A replay identifies the interpreter that produced its trace.
+    // Reference-only regeneration preserves the historical report.
+    if verify {
+        put(&mut out,b",\"interpreter_sha256\":\"dbd9e555c9f23d36dd84efdba4e04aa6719a35d9b1fb3899237227f1f01a471b\"");
+    } else {
+        put(&mut out,b",\"interpreter_sha256\":\"0e2483350ba033c5651563c2900ce9aa8276f2f07e96c3cba189510b2e1f2885\"");
+    }
     let stack_digest = hex(&stack);
     put(&mut out,b",\"receipts_sha256\":\"");
     put(&mut out,&receipts);
@@ -183,8 +190,7 @@ fn report(s: &State, stack: &[u8], receipts: &[u8], states: &[u8], stream: &[u8]
     put(&mut out,b"],\"execution_edits\":");
     put(&mut out,&expected);
     put(&mut out,b"}");
-    let output = take(&mut out);
-    let doc = output?;
+    let doc = take(&mut out)?;
     let sorted = sorted_ascii(&doc)?;
     let text = indented(&sorted,2)?;
     concat(&text,b"\n")

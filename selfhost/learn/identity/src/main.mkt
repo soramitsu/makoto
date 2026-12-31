@@ -1,0 +1,63 @@
+mod ids;
+mod layout;
+mod literals;
+mod values;
+mod blocks;
+mod graph;
+mod catalog;
+mod steps;
+mod validation;
+
+use std::bytes::equal;
+use std::file_args::path_argument;
+
+fn run() -> Option<()> uses alloc, env, fs, io {
+    let mode = path_argument(1)?;
+    let mut tail = [0u8;1];
+    if equal(&mode,b"account") {
+        if os_arg(5,&mut tail) != -2 { return None; }
+        let fields = validation::fields()?;
+        print_bytes(&fields);
+        return Some(());
+    }
+    let cost = equal(&mode,b"measure");
+    let bytes = equal(&mode,b"model");
+    let review = equal(&mode,b"review");
+    if !cost && !bytes && !review && !equal(&mode,b"digest") { return None; }
+    if os_arg(4,&mut tail) != -2 { return None; }
+    let d = validation::document(2)?;
+    let mut g = graph::tables(&d)?;
+    if review {
+        let mut dir = [0u8;4096];
+        let size = os_arg(3,&mut dir);
+        if size != -2 && (size <= 0 || size > dir.len() as i64) { return None; }
+        let n = if size == -2 { 0usize } else { size as usize };
+        let rows = catalog::review(&d,&mut g,&dir[0..n])?;
+        print_bytes(&rows);
+        return Some(());
+    }
+    let root = std::decimal::argument(3,4294967295)?;
+    let model = graph::model(&d,root as usize,cost,&mut g)?;
+    if bytes { print_bytes(&model); return Some(()); }
+    let hash = graph::digest(&model)?;
+    if cost {
+        let n = steps::count(&model)?;
+        let digits = std::decimal::digits(n)?;
+        print_bytes(b"sha256:");
+        print_bytes(&hash);
+        print_bytes(b" ");
+        print_bytes(&digits);
+    } else {
+        print_bytes(b"sha256:");
+        print_bytes(&hash);
+    }
+    println();
+    Some(())
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"unavailable model or cost for this Core entry\n"); 1 },
+    }
+}

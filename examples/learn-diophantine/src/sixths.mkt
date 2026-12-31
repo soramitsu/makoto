@@ -1,0 +1,300 @@
+// Croatian olive, Appendix B: substitute z for a sixth value in P6.
+// Setting one or two anchors to zero gives P5 and P4.
+pub fn get(row: &[BigInt], i: usize) -> interpolate::Ratio {
+    interpolate::Ratio { n: row[2*i], d: row[2*i+1] }
+}
+
+pub fn member(row: &[BigInt], x: interpolate::Ratio) -> bool {
+    for i in 0usize..row.len()/2 {
+        if row[2*i]*x.d == x.n*row[2*i+1] { return true; }
+    }
+    false
+}
+
+fn offer(seed: &[BigInt], pool: &mut Vec<BigInt>, n: BigInt, d: BigInt) uses alloc {
+    let x = interpolate::Ratio { n: n, d: d };
+    if n == 0 || member(&seed,x) || member(&pool,x) { return; }
+    parabola::put(&mut pool,n,d);
+}
+
+pub fn propose(seed: &[BigInt], width: usize, pool: &mut Vec<BigInt>) uses alloc {
+    let size = seed.len()/2;
+    assert seed.len() == 2*size && size >= 3 && size <= 6;
+    let stop = 1u64 << (size as u32);
+    for mask in 1u64..stop {
+        let mut count = 0usize;
+        for j in 0usize..size { if (mask >> (j as u32)) & 1 == 1 { count += 1; } }
+        if count != width { continue; }
+        // Product of d_i+n_i*t. The s_j are elementary symmetric
+        // polynomials scaled by the common denominator s0.
+        let mut s0 = 1BigInt;
+        let mut s1 = 0BigInt;
+        let mut s2 = 0BigInt;
+        let mut s3 = 0BigInt;
+        let mut s4 = 0BigInt;
+        let mut s5 = 0BigInt;
+        for i in 0usize..size {
+            if (mask >> (i as u32)) & 1 == 0 { continue; }
+            let x = get(&seed,i);
+            s5 = s5*x.d+s4*x.n;
+            s4 = s4*x.d+s3*x.n;
+            s3 = s3*x.d+s2*x.n;
+            s2 = s2*x.d+s1*x.n;
+            s1 = s1*x.d+s0*x.n;
+            s0 *= x.d;
+        }
+        // (u+v*z)^2 - 4*(s0+s5*z)*(w+y*z) = a*z^2 + 2*b*z + c
+        let u = s1-s5;
+        let v = s0-s4;
+        let w = s0+s2+s4;
+        let y = s1+s3+s5;
+        let a = v*v-4*s5*y;
+        let b = u*v-2*(s5*w+s0*y);
+        let c = u*u-4*s0*w;
+        if a == 0 {
+            assert b != 0 || c != 0;
+            if b != 0 { offer(&seed,&mut pool,-c,2*b); }
+            continue;
+        }
+        let r = interpolate::root(b*b-a*c);
+        if r < 0 { continue; }
+        offer(&seed,&mut pool,-b-r,a);
+        offer(&seed,&mut pool,-b+r,a);
+    }
+}
+
+pub fn edge(x: interpolate::Ratio, y: interpolate::Ratio) -> bool {
+    let d = x.d*y.d;
+    let product = (x.n*y.n+d)*d;
+    if product < 0 { return false; }
+    // Squares modulo 16 can only be 0, 1, 4 or 9.
+    let r = product%16;
+    if r != 0 && r != 1 && r != 4 && r != 9 { return false; }
+    interpolate::square(product)
+}
+
+fn degree(seed: &[BigInt], z: interpolate::Ratio) -> usize {
+    let mut score = 0usize;
+    for i in 0usize..6 { if edge(get(&seed,i),z) { score += 1; } }
+    score
+}
+
+// Independent replay: cancel the full fraction for each product plus
+// one, then test numerator and denominator separately by binary search.
+pub fn audit(seed: &[BigInt], z: interpolate::Ratio) -> usize {
+    let size = seed.len()/2;
+    assert seed.len() == 2*size && size >= 4 && size <= 6;
+    let mut score = 0usize;
+    for i in 0usize..(size+1) {
+        let mut x = z;
+        if i < size { x = get(&seed,i); }
+        assert x.n != 0 && x.d > 0;
+        for j in 0usize..i {
+            let y = get(&seed,j);
+            assert x.n*y.d != y.n*x.d;
+            let d = x.d*y.d;
+            let p = interpolate::reduced(interpolate::Ratio { n: d+x.n*y.n, d: d });
+            if interpolate::binary_square(p.n) && interpolate::binary_square(p.d) { score += 1; }
+        }
+    }
+    score
+}
+
+pub fn show(x: interpolate::Ratio) uses io {
+    triples::decimal(x.n); print_str("/"); triples::decimal(x.d);
+}
+
+pub fn witness(seed: &[BigInt], z: interpolate::Ratio, score: usize) uses io {
+    assert audit(&seed,z) == score;
+    print_uint(score as u64);
+    for i in 0usize..6 { print_str(","); show(get(&seed,i)); }
+    print_str(","); show(z); print_str(",");
+    for i in 0usize..6 {
+        if !edge(get(&seed,i),z) { print_uint((i+1) as u64); }
+    }
+    println();
+}
+
+pub fn convert(s: &[u64], row: &mut Vec<BigInt>) uses alloc {
+    for j in 0usize..6 {
+        let a = fraction::read(&s,j);
+        parabola::put(&mut row,a.n as BigInt,a.d as BigInt);
+    }
+}
+
+// Reverse the failed pair after discovery, then try every regular sixth
+// of each five members of this other sextuple. The original sixth is a
+// positive control. Other candidates can yield distinct near misses.
+fn reverse(row: &[BigInt], z: interpolate::Ratio, totals: &mut [usize]) -> bool uses alloc, io {
+    let mut other: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut other,12);
+    for i in 0usize..6 {
+        let x = get(&row,i);
+        if edge(x,z) {
+            vec_push(&mut other,x.n);
+            vec_push(&mut other,x.d);
+        }
+    }
+    assert other.len() == 10;
+    vec_push(&mut other,z.n);
+    vec_push(&mut other,z.d);
+    let mut values: Vec<BigInt> = vec_new();
+    propose(&other,5,&mut values);
+    for i in 0usize..values.len()/2 {
+        let x = get(&values,i);
+        let d = degree(&other,x);
+        if member(&row,x) {
+            assert d == 5;
+            totals[5] += 1;
+        } else {
+            totals[6] += 1;
+            if d >= 5 { print_str("reverse,"); witness(&other,x,d+15); }
+            if d == 6 { return true; }
+        }
+    }
+    false
+}
+
+fn big_rows() -> bool uses alloc, io {
+    let mut t = fifths::empty();
+    let mut rng = [42u64];
+    let mut totals = [0usize;7];
+    print_str("parameter,score,a,b,c,d,e,f,g,failed_with_g");
+    println();
+    for sign in 0usize..2 {
+        let mut p = parabola::start(sign == 1);
+        let limit = if sign == 0 { 4usize } else { 6usize };
+        for i in 0usize..limit {
+            p = parabola::step(p);
+            if p.y <= 64 && p.x >= -64 && p.x <= 64 { continue; }
+            let mut row: Vec<BigInt> = vec_new();
+            parabola::seed(p,&mut row);
+            for j in 0usize..6 {
+                for l in 0usize..j { assert edge(get(&row,j),get(&row,l)); }
+            }
+            let mut values: Vec<BigInt> = vec_new();
+            propose(&row,4,&mut values);
+            let first = values.len()/2;
+            propose(&row,3,&mut values);
+            let second = values.len()/2;
+            propose(&row,5,&mut values);
+            let count = values.len()/2;
+            totals[0] += 1;
+            totals[1] += first;
+            totals[2] += second-first;
+            totals[3] += count-second;
+            let mut order = [0usize;82];
+            for j in 0usize..count { order[j] = j; }
+            let mut n = count;
+            while n > 1 {
+                let j = (history::word(&mut rng)%(n as u64)) as usize;
+                n -= 1;
+                let v = order[n];
+                order[n] = order[j];
+                order[j] = v;
+            }
+            let mut scores: Vec<usize> = vec_new();
+            let mut features: Vec<u128> = vec_new();
+            assert vec_try_reserve(&mut scores,count);
+            assert vec_try_reserve(&mut features,4*count);
+            for j in 0usize..count {
+                let index = order[j];
+                let z = get(&values,index);
+                let score = degree(&row,z);
+                if index < first { assert score >= 4; }
+                if index < second { assert score >= 3; }
+                vec_push(&mut scores,score);
+                vec_push(&mut features,fifths::bits(z.n));
+                vec_push(&mut features,fifths::bits(z.d));
+                vec_push(&mut features,if z.n < 0 { 1u128 } else { 0u128 });
+                vec_push(&mut features,if index < first { 1u128 } else { 0u128 });
+                if score >= 5 {
+                    totals[4] += 1;
+                    show(interpolate::Ratio { n: p.x, d: p.y });
+                    print_str(",");
+                    witness(&row,z,15+score);
+                    if score == 6 { return true; }
+                    if reverse(&row,z,&mut totals) { return true; }
+                }
+            }
+            fifths::policies(&features,&scores,&mut t);
+        }
+    }
+    print_str("# rows,fifths,other_fourths,other_sixths,twenty,recovered,other_reverse,learn20,shuffle20,fifths20");
+    println(); print_str("# "); print_uint(totals[0] as u64);
+    for j in 1usize..7 { print_str(","); print_uint(totals[j] as u64); }
+    fifths::hits(&t); println();
+    false
+}
+
+pub fn run() uses alloc, io {
+    if big_rows() { return; }
+    let rows = additional::prior();
+    let mut hist = [0usize;7];
+    for i in 0usize..698 {
+        let mut row: Vec<BigInt> = vec_new();
+        convert(&rows[12*i..12*i+12],&mut row);
+        let mut pool: Vec<BigInt> = vec_new();
+        propose(&row,5,&mut pool);
+        for j in 0usize..pool.len()/2 {
+            let z = get(&pool,j);
+            let d = degree(&row,z);
+            hist[d] += 1;
+            if d >= 5 { print_str("earlier,"); witness(&row,z,15+d); }
+            if d == 6 { return; }
+        }
+    }
+    print_str("# P6 on earlier rows, candidates with 0..6 new edges");
+    for j in 0usize..7 { print_str(","); print_uint(hist[j] as u64); }
+    println();
+}
+
+#[test]
+fn reverse_the_missing_edge() uses alloc {
+    // With the other end of Gibbs's failed pair held out, P6 is now
+    // productive: the valid sixth for the first five is 100/333.
+    let s = [216u64,185,7344,185,518,45,25900,690561,4004,1665,166600,37];
+    assert fraction::replay(&s) == 15;
+    let mut row: Vec<BigInt> = vec_new();
+    convert(&s,&mut row);
+    let mut pool: Vec<BigInt> = vec_new();
+    propose(&row,5,&mut pool);
+    let target = interpolate::Ratio { n: 100, d: 333 };
+    assert member(&pool,target) && degree(&row,target) == 5 && audit(&row,target) == 20;
+    let wrong = interpolate::Ratio { n: 101, d: 333 };
+    assert audit(&row,wrong) < 20 && degree(&row,wrong) < 5;
+}
+
+#[test]
+fn parabola_and_direct_substitution() uses alloc {
+    let p = parabola::start(false);
+    let q = parabola::step(p);
+    assert q.x == -1252 && q.y == 447;
+    let mut s = [0u64;12];
+    assert families::olive(-4,3,&mut s);
+    let mut row: Vec<BigInt> = vec_new();
+    parabola::seed(p,&mut row);
+    for i in 0usize..6 {
+        assert interpolate::member(get(&row,i),fraction::read(&s,i));
+    }
+    let mut pool: Vec<BigInt> = vec_new();
+    propose(&row,3,&mut pool);
+    assert member(&pool,interpolate::Ratio { n: 166600, d: 37 });
+}
+
+#[test]
+fn independent_sixth_rejections() uses alloc {
+    let mut s = [0u64;12];
+    families::piezas(3,2,&mut s);
+    assert fraction::replay(&s) == 15;
+    let mut row: Vec<BigInt> = vec_new();
+    convert(&s,&mut row);
+    let mut candidates: Vec<BigInt> = vec_new();
+    propose(&row,5,&mut candidates);
+    assert candidates.len() > 0;
+    for i in 0usize..candidates.len()/2 {
+        let x = get(&candidates,i);
+        assert degree(&row,x) == 0;
+        for j in 0usize..6 { assert !interpolate::confirm(x,fraction::read(&s,j)); }
+    }
+}

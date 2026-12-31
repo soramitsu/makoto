@@ -1,0 +1,209 @@
+// Exact statements about a finite prefix x[0..n].
+
+// Smallest m such that x[t] == x[t+p] for every m <= t < n-p. A sequence
+// that extends x and satisfies x[t] == x[t+p] for all t >= m' has m' >= m.
+// Refuse p == 0 and p >= n, for which the prefix contains no comparison.
+pub fn preperiod(x: &[u8], p: usize) -> Option<usize> {
+    if p == 0 || p >= x.len() { return None; }
+    let mut m = x.len()-p;
+    while m > 0 && x[m-1] == x[m-1+p] { m -= 1; }
+    Some(m)
+}
+
+pub struct Bound {
+    pub value: usize,
+    pub period: usize,
+}
+
+// The weakest lower bound on the preperiod over all periods 1..=high.
+pub fn weakest(x: &[u8], high: usize) -> Bound {
+    assert high > 0 && high < x.len();
+    let mut low = Bound { value: x.len(), period: 0 };
+    for p in 1usize..high+1 {
+        match preperiod(&x, p) {
+            Some(m) => { if m < low.value { low = Bound { value: m, period: p }; } }
+            None => { assert false; }
+        }
+    }
+    low
+}
+
+// Longest run of agreements that reaches the end of the prefix.
+pub fn longest_tail(x: &[u8], high: usize) -> Bound {
+    assert high > 0 && high < x.len();
+    let mut top = Bound { value: 0, period: 1 };
+    for p in 1usize..high+1 {
+        match preperiod(&x, p) {
+            Some(m) => {
+                let tail = x.len()-p-m;
+                if tail > top.value { top = Bound { value: tail, period: p }; }
+            }
+            None => { assert false; }
+        }
+    }
+    top
+}
+
+// First p <= high that agrees on at least support consecutive comparisons up
+// to the end. value is its preperiod. Period 0 means that none qualifies.
+pub fn detect(x: &[u8], high: usize, support: usize) -> Bound {
+    if high == 0 || high >= x.len() || support == 0 { return Bound { value: 0, period: 0 }; }
+    for p in 1usize..high+1 {
+        match preperiod(&x, p) {
+            Some(m) => {
+                if x.len()-p-m >= support { return Bound { value: m, period: p }; }
+            }
+            None => { assert false; }
+        }
+    }
+    Bound { value: 0, period: 0 }
+}
+
+// Let e_k(t) be the Rule 30 cell at position k-t. Its update reads only
+// e_(k-2), e_(k-1) and e_k, so the first width diagonals counted from the
+// left edge form a deterministic system with at most 2^width states. They
+// are eventually periodic, which gives a provable control in Rule 30 itself.
+pub fn edge(state: u64) -> u64 {
+    (state <<% 2) ^ ((state <<% 1) | state)
+}
+
+const STATES: usize = 1048576;
+
+// Exact preperiod and least period of the state by Brent's method. Period 0
+// reports an exhausted bound.
+pub fn edge_cycle(width: usize) -> Bound {
+    assert width > 0 && width < 64;
+    let mask = (1u64 << (width as u32))-1;
+    let mut power = 1usize;
+    let mut length = 1usize;
+    let mut slow = 1u64;
+    let mut fast = edge(1) & mask;
+    let mut used = 1usize;
+    while slow != fast {
+        if used == STATES { return Bound { value: 0, period: 0 }; }
+        if power == length {
+            slow = fast;
+            power *= 2;
+            length = 0;
+        }
+        fast = edge(fast) & mask;
+        length += 1;
+        used += 1;
+    }
+    slow = 1;
+    fast = 1;
+    for i in 0usize..length { fast = edge(fast) & mask; }
+    let mut m = 0usize;
+    while slow != fast {
+        slow = edge(slow) & mask;
+        fast = edge(fast) & mask;
+        m += 1;
+    }
+    Bound { value: m, period: length }
+}
+
+// Diagonal k at times 0..count.
+pub fn diagonal(k: usize, count: usize) -> Vec<u8> uses alloc {
+    assert k < 64;
+    let mut out: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut out, count);
+    let mut state = 1u64;
+    for t in 0usize..count {
+        vec_push(&mut out, ((state >> (k as u32)) & 1) as u8);
+        state = edge(state);
+    }
+    out
+}
+
+// Preperiod 137, then a period 23 word. Cell 136 breaks the period.
+fn planted(count: usize) -> Vec<u8> uses alloc {
+    let mut x: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut x, count);
+    for t in 0usize..count {
+        let place = t%23;
+        let value = if (place*place)%23 < 7 { 1u8 } else { 0u8 };
+        vec_push(&mut x, if t == 136 { 1-value } else { value });
+    }
+    x
+}
+
+#[test]
+fn planted_period_is_recovered_exactly() uses alloc {
+    let x = planted(1000);
+    let found = detect(&x, 400, 300);
+    assert found.period == 23 && found.value == 137;
+    assert preperiod(&x, 46) == Some(137usize);
+    let all = weakest(&x, 400);
+    assert all.value <= 137;
+}
+
+#[test]
+fn one_flipped_cell_is_refused() uses alloc {
+    let mut x = planted(1000);
+    x[900] = 1-x[900];
+    // The last bad comparison with lag 23 starts at the flipped cell.
+    assert preperiod(&x, 23) == Some(901usize);
+    assert detect(&x, 400, 300).period == 0;
+    x[900] = 1-x[900];
+    x[999] = 1-x[999];
+    assert preperiod(&x, 23) == Some(977usize);
+    assert detect(&x, 400, 300).period == 0;
+}
+
+#[test]
+fn periods_outside_the_prefix_are_refused() uses alloc {
+    let x = planted(200);
+    assert preperiod(&x, 0) == None;
+    assert preperiod(&x, 200) == None;
+    assert preperiod(&x, 201) == None;
+    assert preperiod(&x, 199) != None;
+    assert detect(&x, 200, 10).period == 0;
+    assert detect(&x, 0, 10).period == 0;
+    assert detect(&x, 50, 0).period == 0;
+}
+
+#[test]
+fn control_rules_have_periodic_centers() uses alloc {
+    // From one cell the Rule 90 center is 1,0,0,..., Rule 150 gives all
+    // ones and Rule 54 repeats 1,1,0,0.
+    let rules = [90usize,150,54];
+    let periods = [1usize,1,4];
+    let starts = [1usize,0,0];
+    for j in 0usize..3 {
+        let x = evolve::reference(rules[j], 255);
+        let found = detect(&x.column, 100, 100);
+        assert found.period == periods[j] && found.value == starts[j];
+    }
+    let x = evolve::column(256);
+    assert detect(&x, 100, 100).period == 0;
+}
+
+#[test]
+fn left_diagonals_match_the_packed_rows() uses alloc {
+    let mut p = evolve::start(300);
+    let mut state = 1u64;
+    for t in 0usize..301 {
+        for k in 0usize..64 {
+            let cell = evolve::bit(&p, p.center-t+k) as u64;
+            assert cell == ((state >> (k as u32)) & 1);
+        }
+        state = edge(state);
+        if t < 300 { assert evolve::step(&mut p); }
+    }
+}
+
+#[test]
+fn provable_edge_cycles_are_detected() uses alloc {
+    for k in 0usize..16 {
+        let cycle = edge_cycle(k+1);
+        assert cycle.period > 0;
+        let x = diagonal(k, 4096);
+        let found = detect(&x, 1024, 1024);
+        assert found.period > 0 && cycle.period%found.period == 0;
+        assert found.value <= cycle.value;
+        match preperiod(&x, cycle.period) {
+            Some(m) => { assert m <= cycle.value; }
+            None => { assert false; }
+        }
+    }
+}

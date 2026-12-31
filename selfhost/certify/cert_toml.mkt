@@ -1,0 +1,1146 @@
+// TOML 1.0 reader with source ranges and the diagnostics of the reader that
+// the manifest, lock and policy formats were defined with. Nothing is
+// skipped: a document that breaks a grammar rule, repeats a key, extends a
+// closed table or holds an integer outside i64 is refused as a whole.
+//
+// Interface
+//   read(source, doc) -> Parsed    parse valid UTF-8 text into an arena
+//   Parsed { root, lo, hi, problem }
+//
+// On success root is the document's table and problem is empty. On refusal
+// root is cert_value::NONE, lo..hi is the character where parsing stopped
+// and problem says why. Members appear in document order. Every key has a
+// range. A value has one unless a dotted key or a longer header created it.
+//
+// The parser backtracks in the few places where the grammar needs it. Each
+// step returns OK, BACK (try the next alternative) or CUT (refuse the
+// document). The last failing step leaves p.at at the reported position and
+// p.marks holds what was being read and what would have been accepted there.
+
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::ORIGIN;
+use cert_text::cell;
+use cert_text::put;
+use cert_text::byte;
+use cert_text::is_digit;
+
+pub struct Parsed { pub root: usize, pub lo: usize, pub hi: usize, pub problem: Vec<u8> }
+
+// How a table was introduced: by a dotted key or longer header, by a dotted
+// key, and outside an inline value.
+const IMPLICIT: usize = 1;
+const DOTTED: usize = 2;
+const FROM_HEADER: usize = 4;
+
+const OK: u8 = 0;
+const BACK: u8 = 1;
+const CUT: u8 = 2;
+// Nesting of arrays and inline tables, and the length of a dotted key.
+const LIMIT: usize = 80;
+// Cells of one key in a path: its text in the pool, then its source range.
+const CELLS: usize = 4;
+
+struct Parser {
+    at: usize, nesting: usize,
+    // Result of the last value or string.
+    node: usize, text: usize, text_end: usize,
+    marks: Vec<u8>, cause: Vec<u8>,
+}
+
+// The header being filled is attached to the root when the next one starts.
+struct State { root: usize, current: usize, is_array: bool, path: Vec<usize> }
+
+// Marks below EXPECTED are labels.
+const EXPECTED: u8 = 32;
+const LABELS: [u8; 290] = b"key\ntable header\narray\ninline table\nstring\nbasic string\nunicode 4-digit hex code\nunicode 8-digit hex code\nescape sequence\nmultiline basic string\nliteral string\nmultiline literal string\ninteger\nhexadecimal integer\noctal integer\nbinary integer\nfloating-point number\ndate-time\ntime\ntime offset";
+const TOKENS: [u8; 96] = b"`.`\n`=`\nnewline\n`#`\n`]`\n`]]`\n`\"`\n`'`\n`}`\ndigit\nleading digit\n`b`\n`f`\n`n`\n`r`\n`t`\n`u`\n`U`\n`\\`\n`\"`";
+const KEY: u8 = 0;
+const HEADER: u8 = 1;
+const ARRAY: u8 = 2;
+const INLINE: u8 = 3;
+const TEXT: u8 = 4;
+const BASIC: u8 = 5;
+const HEX4: u8 = 6;
+const HEX8: u8 = 7;
+const ESCAPE: u8 = 8;
+const LONG_BASIC: u8 = 9;
+const LITERAL: u8 = 10;
+const LONG_LITERAL: u8 = 11;
+const WHOLE: u8 = 12;
+const HEXADECIMAL: u8 = 13;
+const OCTAL: u8 = 14;
+const BINARY: u8 = 15;
+const REAL: u8 = 16;
+const DATE: u8 = 17;
+const TIME: u8 = 18;
+const OFFSET: u8 = 19;
+const DOT: u8 = 32;
+const EQUALS: u8 = 33;
+const LINE: u8 = 34;
+const HASH: u8 = 35;
+const CLOSE: u8 = 36;
+const CLOSE2: u8 = 37;
+const QUOTE: u8 = 38;
+const APOSTROPHE: u8 = 39;
+const BRACE: u8 = 40;
+const DIGIT: u8 = 41;
+const LEADING: u8 = 42;
+
+fn fail(p: &mut Parser) -> u8 {
+    let marks = mem_replace(&mut p.marks,vec_new());
+    let cause = mem_replace(&mut p.cause,vec_new());
+    BACK
+}
+
+fn because(p: &mut Parser, words: &[u8]) -> u8 uses alloc {
+    fail(&mut p);
+    let copy = cert_text::copy(&words);
+    let cause = mem_replace(&mut p.cause,copy);
+    BACK
+}
+
+fn mark(p: &mut Parser, status: u8, id: u8) -> u8 uses alloc {
+    if status != OK { byte(&mut p.marks,id); }
+    status
+}
+
+fn firm(status: u8) -> u8 { if status == BACK { CUT } else { status } }
+
+fn one(s: &[u8], p: &mut Parser, b: u8) -> u8 {
+    if p.at < s.len() && s[p.at] == b { p.at += 1; return OK; }
+    fail(&mut p)
+}
+
+fn holds(s: &[u8], at: usize, words: &[u8]) -> bool {
+    if at > s.len() || words.len() > s.len()-at { return false; }
+    std::bytes::equal(&s[at..at+words.len()],&words)
+}
+
+fn spaces(s: &[u8], p: &mut Parser) {
+    while p.at < s.len() && (s[p.at] == 32 || s[p.at] == 9) { p.at += 1; }
+}
+
+fn newline(s: &[u8], p: &mut Parser) -> u8 {
+    if p.at >= s.len() { return fail(&mut p); }
+    let b = s[p.at];
+    p.at += 1;
+    if b == 10 { return OK; }
+    if b == 13 { return one(&s,&mut p,10); }
+    fail(&mut p)
+}
+
+fn comment(s: &[u8], p: &mut Parser) {
+    while p.at < s.len() && (s[p.at] == 9 || (s[p.at] >= 32 && s[p.at] != 127)) { p.at += 1; }
+}
+
+fn line_ending(s: &[u8], p: &mut Parser) -> u8 {
+    let start = p.at;
+    if newline(&s,&mut p) == OK { return OK; }
+    p.at = start;
+    if start == s.len() { return OK; }
+    fail(&mut p)
+}
+
+fn line_trailing(s: &[u8], p: &mut Parser) -> u8 uses alloc {
+    spaces(&s,&mut p);
+    if p.at < s.len() && s[p.at] == 35 { comment(&s,&mut p); }
+    let r = firm(line_ending(&s,&mut p));
+    mark(&mut p,r,LINE);
+    mark(&mut p,r,HASH)
+}
+
+fn blank_lines(s: &[u8], p: &mut Parser) -> u8 {
+    while true {
+        spaces(&s,&mut p);
+        if p.at >= s.len() { return OK; }
+        let b = s[p.at];
+        if b == 35 { comment(&s,&mut p); }
+        else if b != 10 && b != 13 { return OK; }
+        if newline(&s,&mut p) != OK { return BACK; }
+    }
+    OK
+}
+
+fn hex_value(b: u8) -> u32 {
+    if is_digit(b) { return (b-48) as u32; }
+    if b >= 97 && b <= 102 { return (b-87) as u32; }
+    if b >= 65 && b <= 70 { return (b-55) as u32; }
+    16
+}
+
+fn code_point(s: &[u8], p: &mut Parser, d: &mut Doc, digits: usize) -> u8 uses alloc {
+    let start = p.at;
+    let mut v = 0u32;
+    while p.at < s.len() && p.at-start < digits && hex_value(s[p.at]) < 16 {
+        v = (v << 4) | hex_value(s[p.at]);
+        p.at += 1;
+    }
+    let complete = p.at-start == digits;
+    if !complete { p.at = start; return fail(&mut p); }
+    if v > 0x10ffff || (v >= 0xd800 && v < 0xe000) {
+        p.at = start;
+        return because(&mut p,b"value is out of range");
+    }
+    cert_text::put_scalar(&mut d.pool,v);
+    OK
+}
+
+fn escape(s: &[u8], p: &mut Parser, d: &mut Doc) -> u8 uses alloc {
+    if one(&s,&mut p,92) != OK { return BACK; }
+    if p.at >= s.len() { return fail(&mut p); }
+    let b = s[p.at];
+    p.at += 1;
+    if b == 117 || b == 85 {
+        let r = code_point(&s,&mut p,&mut d,if b == 117 { 4usize } else { 8usize });
+        return mark(&mut p,firm(r),if b == 117 { HEX4 } else { HEX8 });
+    }
+    let v = if b == 98 { 8u8 } else if b == 102 { 12u8 } else if b == 110 { 10u8 }
+        else if b == 114 { 13u8 } else if b == 116 { 9u8 }
+        else if b == 92 || b == 34 { b } else { 0u8 };
+    if v == 0 {
+        fail(&mut p);
+        mark(&mut p,CUT,ESCAPE);
+        for id in 43u8..52 { mark(&mut p,CUT,id); }
+        return CUT;
+    }
+    byte(&mut d.pool,v);
+    OK
+}
+
+fn plain(b: u8) -> bool { b == 9 || (b >= 32 && b != 34 && b != 92 && b != 127) }
+
+fn run(s: &[u8], p: &mut Parser, d: &mut Doc) -> bool uses alloc {
+    let start = p.at;
+    while p.at < s.len() && plain(s[p.at]) { p.at += 1; }
+    if p.at == start { return false; }
+    put(&mut d.pool,&s[start..p.at]);
+    true
+}
+
+fn basic(s: &[u8], p: &mut Parser, d: &mut Doc) -> u8 uses alloc {
+    if one(&s,&mut p,34) != OK { return BACK; }
+    let start = d.pool.len();
+    while true {
+        let some = run(&s,&mut p,&mut d);
+        if some { continue; }
+        let from = p.at;
+        let r = escape(&s,&mut p,&mut d);
+        if r == CUT { return CUT; }
+        if r == BACK { p.at = from; break; }
+    }
+    if one(&s,&mut p,34) != OK { return mark(&mut p,CUT,BASIC); }
+    p.text = start;
+    p.text_end = d.pool.len();
+    OK
+}
+
+// One or two quotes directly before the closing three, or before any other
+// character. Return how many were read.
+fn quotes(s: &[u8], p: &mut Parser, b: u8, closing: bool) -> usize {
+    let mut n = 0usize;
+    while p.at+n < s.len() && n < 6 && s[p.at+n] == b { n += 1; }
+    let mut take = 0usize;
+    if closing { if n >= 5 { take = 2; } else if n == 4 { take = 1; } }
+    else if (n == 1 || n == 2) && p.at+n < s.len() { take = n; }
+    p.at += take;
+    take
+}
+
+fn put_quotes(d: &mut Doc, b: u8, count: usize) uses alloc {
+    for i in 0usize..count { byte(&mut d.pool,b); }
+}
+
+// A backslash at the end of a line joins it to the next nonblank text.
+fn joined_lines(s: &[u8], p: &mut Parser) -> bool {
+    let mut any = false;
+    while true {
+        let start = p.at;
+        if one(&s,&mut p,92) != OK { return any; }
+        spaces(&s,&mut p);
+        if newline(&s,&mut p) != OK { p.at = start; return any; }
+        any = true;
+        while true {
+            spaces(&s,&mut p);
+            let from = p.at;
+            if newline(&s,&mut p) != OK { p.at = from; break; }
+        }
+    }
+    any
+}
+
+fn long_content(s: &[u8], p: &mut Parser, d: &mut Doc) -> u8 uses alloc {
+    let some = run(&s,&mut p,&mut d);
+    if some || joined_lines(&s,&mut p) { return OK; }
+    let from = p.at;
+    let r = escape(&s,&mut p,&mut d);
+    if r != BACK { return r; }
+    p.at = from;
+    if newline(&s,&mut p) == OK { byte(&mut d.pool,10); return OK; }
+    p.at = from;
+    BACK
+}
+
+fn long_basic(s: &[u8], p: &mut Parser, d: &mut Doc) -> u8 uses alloc {
+    p.at += 3;
+    let from = p.at;
+    if newline(&s,&mut p) != OK { p.at = from; }
+    let start = d.pool.len();
+    let mut more = true;
+    while more {
+        let mut r = OK;
+        while r == OK {
+            let step = long_content(&s,&mut p,&mut d);
+            r = step;
+        }
+        if r == CUT { return mark(&mut p,CUT,LONG_BASIC); }
+        let n = quotes(&s,&mut p,34,false);
+        put_quotes(&mut d,34,n);
+        // Text always follows. Without it the closing check below refuses.
+        more = n > 0 && (plain(s[p.at]) || s[p.at] == 92 || holds(&s,p.at,b"\n") || holds(&s,p.at,b"\r\n"));
+    }
+    let n = quotes(&s,&mut p,34,true);
+    put_quotes(&mut d,34,n);
+    if !holds(&s,p.at,b"\"\"\"") { fail(&mut p); return mark(&mut p,CUT,LONG_BASIC); }
+    p.at += 3;
+    p.text = start;
+    p.text_end = d.pool.len();
+    OK
+}
+
+fn verbatim(b: u8) -> bool { b == 9 || (b >= 32 && b != 39 && b != 127) }
+
+fn long_verbatim(s: &[u8], p: &mut Parser) -> bool {
+    let start = p.at;
+    while p.at < s.len() {
+        if verbatim(s[p.at]) || s[p.at] == 10 { p.at += 1; }
+        else if holds(&s,p.at,b"\r\n") { p.at += 2; }
+        else { break; }
+    }
+    p.at > start
+}
+
+fn long_literal(s: &[u8], p: &mut Parser, d: &mut Doc) -> u8 uses alloc {
+    p.at += 3;
+    let from = p.at;
+    if newline(&s,&mut p) != OK { p.at = from; }
+    let first = p.at;
+    long_verbatim(&s,&mut p);
+    while true {
+        let start = p.at;
+        if quotes(&s,&mut p,39,false) == 0 { break; }
+        if !long_verbatim(&s,&mut p) { p.at = start; break; }
+    }
+    quotes(&s,&mut p,39,true);
+    let end = p.at;
+    if !holds(&s,p.at,b"'''") { fail(&mut p); return mark(&mut p,CUT,LONG_LITERAL); }
+    p.at += 3;
+    p.text = d.pool.len();
+    let mut start = first;
+    for i in first..end {
+        // A CRLF line ending reads as LF. No other CR is accepted.
+        if s[i] == 13 { put(&mut d.pool,&s[start..i]); start = i+1; }
+    }
+    put(&mut d.pool,&s[start..end]);
+    p.text_end = d.pool.len();
+    OK
+}
+
+fn literal(s: &[u8], p: &mut Parser, d: &mut Doc) -> u8 uses alloc {
+    p.at += 1;
+    let start = p.at;
+    while p.at < s.len() && verbatim(s[p.at]) { p.at += 1; }
+    let end = p.at;
+    if one(&s,&mut p,39) != OK { return mark(&mut p,CUT,LITERAL); }
+    p.text = d.pool.len();
+    put(&mut d.pool,&s[start..end]);
+    p.text_end = d.pool.len();
+    OK
+}
+
+fn bare(b: u8) -> bool { is_digit(b) || cert_text::is_letter(b) || b == 45 || b == 95 }
+
+fn key_part(s: &[u8], p: &mut Parser, d: &mut Doc, path: &mut Vec<usize>) -> u8 uses alloc {
+    spaces(&s,&mut p);
+    if p.at >= s.len() { return fail(&mut p); }
+    let lo = p.at;
+    if s[lo] == 34 || s[lo] == 39 {
+        let r = if s[lo] == 34 { basic(&s,&mut p,&mut d) } else { literal(&s,&mut p,&mut d) };
+        if r != OK { return r; }
+    } else {
+        while p.at < s.len() && bare(s[p.at]) { p.at += 1; }
+        if p.at == lo { return fail(&mut p); }
+        p.text = d.pool.len();
+        put(&mut d.pool,&s[lo..p.at]);
+        p.text_end = d.pool.len();
+    }
+    cell(&mut path,p.text);
+    cell(&mut path,p.text_end);
+    cell(&mut path,lo);
+    cell(&mut path,p.at);
+    spaces(&s,&mut p);
+    OK
+}
+
+// Append the cells of a dotted key to path.
+fn dotted(s: &[u8], p: &mut Parser, d: &mut Doc, path: &mut Vec<usize>) -> u8 uses alloc {
+    let start = p.at;
+    let before = path.len();
+    let r = key_part(&s,&mut p,&mut d,&mut path);
+    if r != OK { return mark(&mut p,r,KEY); }
+    while p.at < s.len() && s[p.at] == 46 {
+        let from = p.at;
+        p.at += 1;
+        let q = key_part(&s,&mut p,&mut d,&mut path);
+        if q == CUT { return mark(&mut p,CUT,KEY); }
+        if q == BACK { p.at = from; break; }
+    }
+    if (path.len()-before)/CELLS >= LIMIT {
+        p.at = start;
+        return because(&mut p,b"recursion limit exceeded");
+    }
+    OK
+}
+
+// Digits with single underscores between them. first is false when the
+// leading digit has been read.
+fn digits(s: &[u8], p: &mut Parser, base: u32, first: bool) -> u8 uses alloc {
+    if first {
+        if p.at >= s.len() || hex_value(s[p.at]) >= base { return fail(&mut p); }
+        p.at += 1;
+    }
+    while p.at < s.len() {
+        if hex_value(s[p.at]) < base { p.at += 1; continue; }
+        if s[p.at] != 95 { break; }
+        p.at += 1;
+        if p.at >= s.len() || hex_value(s[p.at]) >= base { fail(&mut p); return mark(&mut p,CUT,DIGIT); }
+        p.at += 1;
+    }
+    OK
+}
+
+fn sign(s: &[u8], p: &mut Parser) {
+    if p.at < s.len() && (s[p.at] == 43 || s[p.at] == 45) { p.at += 1; }
+}
+
+fn whole(s: &[u8], p: &mut Parser) -> u8 uses alloc {
+    sign(&s,&mut p);
+    if p.at >= s.len() || !is_digit(s[p.at]) { fail(&mut p); return mark(&mut p,BACK,WHOLE); }
+    p.at += 1;
+    // A leading zero stands alone.
+    if s[p.at-1] == 48 { return OK; }
+    let r = digits(&s,&mut p,10,false);
+    mark(&mut p,r,WHOLE)
+}
+
+fn number(s: &[u8], start: usize, end: usize, base: u128, negative: bool) -> Option<i64> {
+    let mut v = 0u128;
+    for i in start..end {
+        if s[i] == 95 { continue; }
+        v = v*base + (hex_value(s[i]) as u128);
+        if v > 9223372036854775808 { return None; }
+    }
+    if negative {
+        if v == 9223372036854775808 { return Some(i64::MIN); }
+        return Some(0-(v as i64));
+    }
+    if v == 9223372036854775808 { return None; }
+    Some(v as i64)
+}
+
+fn based(s: &[u8], p: &mut Parser, base: u32, label: u8) -> u8 uses alloc {
+    p.at += 2;
+    let r = digits(&s,&mut p,base,true);
+    mark(&mut p,firm(r),label)
+}
+
+fn integer(s: &[u8], p: &mut Parser, d: &mut Doc) -> u8 uses alloc {
+    let start = p.at;
+    let mut base = 10u32;
+    if holds(&s,start,b"0x") { base = 16; }
+    if holds(&s,start,b"0o") { base = 8; }
+    if holds(&s,start,b"0b") { base = 2; }
+    let r = if base == 10 { whole(&s,&mut p) }
+        else { based(&s,&mut p,base,if base == 16 { HEXADECIMAL } else if base == 8 { OCTAL } else { BINARY }) };
+    if r != OK { return r; }
+    let mut first = start;
+    if base != 10 { first += 2; } else if s[start] == 43 || s[start] == 45 { first += 1; }
+    let negative = s[start] == 45;
+    match number(&s,first,p.at,base as u128,negative) {
+        Some(v) => { let n = cert_value::integer(&mut d,v); p.node = n; return OK; },
+        None => {},
+    }
+    p.at = start;
+    if negative { because(&mut p,b"number too small to fit in target type"); }
+    else { because(&mut p,b"number too large to fit in target type"); }
+    CUT
+}
+
+// The smallest value that rounds to infinity, 2^1024 - 2^970.
+const HUGE: [u8; 309] = b"179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792";
+
+// Whether an unsigned decimal token rounds to infinity in binary64.
+fn overflows(s: &[u8], start: usize, end: usize) -> bool {
+    let mut stop = start;
+    while stop < end && s[stop] != 101 && s[stop] != 69 { stop += 1; }
+    let mut exponent = 0i64;
+    if stop < end {
+        let mut i = stop+1;
+        let negative = s[i] == 45;
+        if s[i] == 43 || s[i] == 45 { i += 1; }
+        while i < end {
+            // Larger exponents decide the result whatever the digits are.
+            if s[i] != 95 && exponent < 1000000000000 { exponent = exponent*10 + ((s[i]-48) as i64); }
+            i += 1;
+        }
+        if negative { exponent = 0-exponent; }
+    }
+    // Position of the decimal point after the first nonzero digit.
+    let mut point = 0i64;
+    let mut seen = false;
+    let mut fraction = false;
+    for i in start..stop {
+        if s[i] == 95 { continue; }
+        if s[i] == 46 { fraction = true; continue; }
+        if s[i] != 48 { seen = true; }
+        if seen && !fraction { point += 1; }
+        if !seen && fraction { point -= 1; }
+    }
+    if !seen { return false; }
+    let size = point+exponent;
+    if size != 309 { return size > 309; }
+    let mut k = 0usize;
+    seen = false;
+    for i in start..stop {
+        if s[i] == 95 || s[i] == 46 { continue; }
+        if s[i] != 48 { seen = true; }
+        if !seen { continue; }
+        if k == 309 { return true; }
+        if s[i] != HUGE[k] { return s[i] > HUGE[k]; }
+        k += 1;
+    }
+    // A shorter token has zeros where the bound may still have digits.
+    while k < 309 { if HUGE[k] != 48 { return false; } k += 1; }
+    true
+}
+
+fn exponent_part(s: &[u8], p: &mut Parser) -> u8 uses alloc {
+    if p.at >= s.len() || (s[p.at] != 101 && s[p.at] != 69) { return fail(&mut p); }
+    p.at += 1;
+    sign(&s,&mut p);
+    let r = digits(&s,&mut p,10,true);
+    firm(r)
+}
+
+fn decimal_float(s: &[u8], p: &mut Parser) -> u8 uses alloc {
+    let start = p.at;
+    let r = whole(&s,&mut p);
+    if r != OK { return r; }
+    let from = p.at;
+    let e = exponent_part(&s,&mut p);
+    if e == CUT { return CUT; }
+    if e == BACK {
+        p.at = from;
+        if one(&s,&mut p,46) != OK { return BACK; }
+        let f = digits(&s,&mut p,10,true);
+        if f != OK { return mark(&mut p,CUT,DIGIT); }
+        let after = p.at;
+        let g = exponent_part(&s,&mut p);
+        if g == CUT { return CUT; }
+        if g == BACK { p.at = after; }
+    }
+    if s[start] == 45 { return OK; }
+    let first = if s[start] == 43 { start+1 } else { start };
+    if overflows(&s,first,p.at) { p.at = start; fail(&mut p); return CUT; }
+    OK
+}
+
+fn float(s: &[u8], p: &mut Parser, d: &mut Doc) -> u8 uses alloc {
+    let start = p.at;
+    let mut r = decimal_float(&s,&mut p);
+    if r == BACK {
+        p.at = start;
+        sign(&s,&mut p);
+        if holds(&s,p.at,b"inf") || holds(&s,p.at,b"nan") { p.at += 3; r = OK; } else { fail(&mut p); }
+    }
+    if r == OK { let n = cert_value::other(&mut d,cert_value::FLOAT,0); p.node = n; }
+    mark(&mut p,r,REAL)
+}
+
+fn counted(s: &[u8], p: &mut Parser, count: usize) -> u8 {
+    let start = p.at;
+    while p.at < s.len() && p.at-start < count && is_digit(s[p.at]) { p.at += 1; }
+    if p.at-start == count { return OK; }
+    p.at = start;
+    fail(&mut p)
+}
+
+fn pair(s: &[u8], p: &mut Parser, low: usize, high: usize) -> u8 uses alloc {
+    let start = p.at;
+    if counted(&s,&mut p,2) != OK { return BACK; }
+    let v = two(&s,start);
+    if v < low || v > high { p.at = start; return because(&mut p,b"value is out of range"); }
+    OK
+}
+
+fn two(s: &[u8], at: usize) -> usize { ((s[at]-48) as usize)*10 + ((s[at+1]-48) as usize) }
+
+fn full_date(s: &[u8], p: &mut Parser) -> u8 uses alloc {
+    let start = p.at;
+    if counted(&s,&mut p,4) != OK || one(&s,&mut p,45) != OK { return BACK; }
+    let r = pair(&s,&mut p,1,12);
+    if r != OK { return CUT; }
+    if one(&s,&mut p,45) != OK { return CUT; }
+    let from = p.at;
+    let q = pair(&s,&mut p,1,31);
+    if q != OK { return CUT; }
+    let year = two(&s,start)*100 + two(&s,start+2);
+    let month = two(&s,start+5);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = if month == 2 && leap { 29usize } else if month == 2 { 28usize }
+        else if month == 4 || month == 6 || month == 9 || month == 11 { 30usize } else { 31usize };
+    if two(&s,from) > days {
+        p.at = from;
+        because(&mut p,b"value is out of range");
+        return CUT;
+    }
+    OK
+}
+
+fn clock(s: &[u8], p: &mut Parser) -> u8 uses alloc {
+    let h = pair(&s,&mut p,0,23);
+    if h != OK { return h; }
+    if one(&s,&mut p,58) != OK { return BACK; }
+    let m = pair(&s,&mut p,0,59);
+    if m != OK { return CUT; }
+    if one(&s,&mut p,58) != OK { return CUT; }
+    let c = pair(&s,&mut p,0,60);
+    if c != OK { return CUT; }
+    if p.at+1 < s.len() && s[p.at] == 46 && is_digit(s[p.at+1]) {
+        p.at += 1;
+        while p.at < s.len() && is_digit(s[p.at]) { p.at += 1; }
+    }
+    OK
+}
+
+fn offset(s: &[u8], p: &mut Parser) -> u8 uses alloc {
+    if p.at >= s.len() { return fail(&mut p); }
+    let b = s[p.at];
+    if b == 90 || b == 122 { p.at += 1; return OK; }
+    if b != 43 && b != 45 { return fail(&mut p); }
+    p.at += 1;
+    let h = pair(&s,&mut p,0,23);
+    if h != OK { return mark(&mut p,CUT,OFFSET); }
+    if one(&s,&mut p,58) != OK { return mark(&mut p,CUT,OFFSET); }
+    let m = pair(&s,&mut p,0,59);
+    if m != OK { return mark(&mut p,CUT,OFFSET); }
+    OK
+}
+
+fn date_and_time(s: &[u8], p: &mut Parser) -> u8 uses alloc {
+    let r = full_date(&s,&mut p);
+    if r != OK { return r; }
+    let from = p.at;
+    if from >= s.len() || (s[from] != 84 && s[from] != 116 && s[from] != 32) { return OK; }
+    p.at += 1;
+    let t = clock(&s,&mut p);
+    if t == CUT { return CUT; }
+    if t == BACK { p.at = from; return OK; }
+    let after = p.at;
+    let o = offset(&s,&mut p);
+    if o == BACK { p.at = after; return OK; }
+    o
+}
+
+fn date_time(s: &[u8], p: &mut Parser, d: &mut Doc) -> u8 uses alloc {
+    let start = p.at;
+    let mut r = date_and_time(&s,&mut p);
+    if r == CUT { return mark(&mut p,CUT,DATE); }
+    if r == BACK {
+        p.at = start;
+        let t = clock(&s,&mut p);
+        if t != OK { return mark(&mut p,t,TIME); }
+        r = OK;
+    }
+    let n = cert_value::other(&mut d,cert_value::DATETIME,0);
+    p.node = n;
+    r
+}
+
+fn quoted_hint(p: &mut Parser, status: u8) -> u8 uses alloc {
+    mark(&mut p,status,TEXT);
+    mark(&mut p,status,QUOTE);
+    mark(&mut p,status,APOSTROPHE)
+}
+
+fn string(s: &[u8], p: &mut Parser, d: &mut Doc) -> u8 uses alloc {
+    let at = p.at;
+    let r = if holds(&s,at,b"\"\"\"") { long_basic(&s,&mut p,&mut d) }
+        else if holds(&s,at,b"'''") { long_literal(&s,&mut p,&mut d) }
+        else if s[at] == 34 { basic(&s,&mut p,&mut d) }
+        else { literal(&s,&mut p,&mut d) };
+    if r != OK { return r; }
+    // The decoded text is already in the pool.
+    let n = cert_value::other(&mut d,cert_value::STRING,0);
+    cert_value::put(&mut d,n,cert_value::TEXT,p.text);
+    cert_value::put(&mut d,n,cert_value::TEXT_END,p.text_end);
+    p.node = n;
+    OK
+}
+
+fn value(s: &[u8], p: &mut Parser, d: &mut Doc, fuel: usize) -> u8 uses alloc decreases fuel {
+    assert fuel > 0;
+    if p.at >= s.len() { return fail(&mut p); }
+    let start = p.at;
+    let b = s[start];
+    let mut r = OK;
+    if b == 34 || b == 39 { let q = string(&s,&mut p,&mut d); r = q; }
+    else if b == 91 || b == 123 {
+        p.nesting += 1;
+        if p.nesting >= LIMIT { because(&mut p,b"recursion limit exceeded"); return CUT; }
+        let q = if b == 91 { array(&s,&mut p,&mut d,fuel-1) } else { inline(&s,&mut p,&mut d,fuel-1) };
+        p.nesting -= 1;
+        r = q;
+    } else if b == 43 || b == 45 || is_digit(b) {
+        let t = date_time(&s,&mut p,&mut d);
+        r = t;
+        if r == BACK { p.at = start; let f = float(&s,&mut p,&mut d); r = f; }
+        if r == BACK { p.at = start; let i = integer(&s,&mut p,&mut d); r = i; }
+    } else if b == 95 {
+        let i = integer(&s,&mut p,&mut d);
+        r = i;
+        mark(&mut p,r,LEADING);
+    } else if b == 46 {
+        let f = float(&s,&mut p,&mut d);
+        r = f;
+        mark(&mut p,r,LEADING);
+    } else if holds(&s,start,b"true") || holds(&s,start,b"false") {
+        p.at += if b == 116 { 4usize } else { 5usize };
+        let n = cert_value::boolean(&mut d,b == 116);
+        p.node = n;
+    } else if holds(&s,start,b"inf") || holds(&s,start,b"nan") {
+        p.at += 3;
+        let n = cert_value::other(&mut d,cert_value::FLOAT,0);
+        p.node = n;
+    } else {
+        fail(&mut p);
+        return quoted_hint(&mut p,if b == 116 || b == 102 { CUT } else { BACK });
+    }
+    if r == OK {
+        let n = p.node;
+        cert_value::put(&mut d,n,cert_value::LO,start);
+        cert_value::put(&mut d,n,cert_value::HI,p.at);
+    }
+    r
+}
+
+fn element(s: &[u8], p: &mut Parser, d: &mut Doc, list: usize, fuel: usize) -> u8 uses alloc decreases fuel {
+    assert fuel > 0;
+    if blank_lines(&s,&mut p) != OK { return BACK; }
+    let r = value(&s,&mut p,&mut d,fuel-1);
+    if r != OK { return r; }
+    let n = p.node;
+    if blank_lines(&s,&mut p) != OK { return BACK; }
+    cert_value::push(&mut d,list,n);
+    OK
+}
+
+fn array(s: &[u8], p: &mut Parser, d: &mut Doc, fuel: usize) -> u8 uses alloc decreases fuel {
+    assert fuel > 0;
+    p.at += 1;
+    let list = cert_value::array(&mut d);
+    if p.at < s.len() && s[p.at] != 93 {
+        while true {
+            // A failed element gives back the comma before it.
+            let from = p.at;
+            let count = cert_value::size(&d,list);
+            if count > 0 { if s[p.at] != 44 { break; } p.at += 1; }
+            let r = element(&s,&mut p,&mut d,list,fuel-1);
+            if r == CUT { return CUT; }
+            if r == BACK { p.at = from; break; }
+            if p.at >= s.len() { break; }
+        }
+        if cert_value::size(&d,list) > 0 && p.at < s.len() && s[p.at] == 44 { p.at += 1; }
+        if blank_lines(&s,&mut p) != OK { return CUT; }
+    }
+    if one(&s,&mut p,93) != OK { mark(&mut p,CUT,ARRAY); return mark(&mut p,CUT,CLOSE); }
+    p.node = list;
+    OK
+}
+
+// The text after a key: an equals sign, then a value.
+fn assigned(s: &[u8], p: &mut Parser, d: &mut Doc, fuel: usize) -> u8 uses alloc decreases fuel {
+    assert fuel > 0;
+    if one(&s,&mut p,61) != OK { mark(&mut p,CUT,DOT); return mark(&mut p,CUT,EQUALS); }
+    spaces(&s,&mut p);
+    let r = value(&s,&mut p,&mut d,fuel-1);
+    firm(r)
+}
+
+fn inline(s: &[u8], p: &mut Parser, d: &mut Doc, fuel: usize) -> u8 uses alloc decreases fuel {
+    assert fuel > 0;
+    p.at += 1;
+    let start = p.at;
+    // Keys are only inserted once the whole table has been read.
+    let mut path: Vec<usize> = vec_new();
+    let mut rows: Vec<usize> = vec_new();
+    while true {
+        let from = p.at;
+        if rows.len() > 0 { if p.at >= s.len() || s[p.at] != 44 { break; } p.at += 1; }
+        let r = dotted(&s,&mut p,&mut d,&mut path);
+        if r == CUT { return CUT; }
+        if r == BACK { p.at = from; break; }
+        let q = assigned(&s,&mut p,&mut d,fuel-1);
+        if q != OK { return q; }
+        spaces(&s,&mut p);
+        cell(&mut rows,path.len());
+        cell(&mut rows,p.node);
+    }
+    spaces(&s,&mut p);
+    let made = cert_value::table(&mut d);
+    let mut first = 0usize;
+    for i in 0usize..rows.len()/2 {
+        let ok = insert(&mut p,&mut d,made,&path[first..rows[2*i]],rows[2*i+1],false,&path[0..0]);
+        if !ok { p.at = start; return CUT; }
+        first = rows[2*i];
+    }
+    if one(&s,&mut p,125) != OK { mark(&mut p,CUT,INLINE); return mark(&mut p,CUT,BRACE); }
+    p.node = made;
+    OK
+}
+
+fn is(d: &Doc, n: usize, flag: usize) -> bool { cert_value::get(&d,n,ORIGIN) & flag != 0 }
+
+fn find(d: &Doc, table: usize, path: &[usize], i: usize) -> usize {
+    cert_value::find(&d,table,&d.pool[path[i]..path[i+1]])
+}
+
+fn attach(d: &mut Doc, table: usize, path: &[usize], i: usize, child: usize) {
+    cert_value::put(&mut d,child,cert_value::KEY,path[i]);
+    cert_value::put(&mut d,child,cert_value::KEY_END,path[i+1]);
+    cert_value::put(&mut d,child,cert_value::KEY_LO,path[i+2]);
+    cert_value::put(&mut d,child,cert_value::KEY_HI,path[i+3]);
+    cert_value::push(&mut d,table,child);
+}
+
+fn joined(d: &Doc, path: &[usize]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while i < path.len() {
+        if i > 0 { put(&mut out,b"."); }
+        put(&mut out,&d.pool[path[i]..path[i+1]]);
+        i += CELLS;
+    }
+    out
+}
+
+fn repeated(p: &mut Parser, name: &[u8]) -> u8 uses alloc {
+    let words = cert_text::fill(b"duplicate key `{}`",&name,b"",b"");
+    because(&mut p,&words)
+}
+
+fn repeated_in(p: &mut Parser, d: &Doc, name: &[u8], table: &[usize]) -> u8 uses alloc {
+    if table.len() == 0 {
+        let words = cert_text::fill(b"duplicate key `{}` in document root",&name,b"",b"");
+        return because(&mut p,&words);
+    }
+    let place = joined(&d,&table);
+    let words = cert_text::fill(b"duplicate key `{}` in table `{}`",&name,&place,b"");
+    because(&mut p,&words)
+}
+
+fn kind_name(d: &Doc, n: usize) -> Vec<u8> uses alloc {
+    let k = cert_value::kind(&d,n);
+    if k == cert_value::TABLE { return cert_text::copy(b"inline table"); }
+    cert_text::word(b"null boolean integer string array table float datetime",k as usize)
+}
+
+// The table named by a path, creating the missing part. NONE after a
+// refusal, which is then in p.cause.
+fn descend(p: &mut Parser, d: &mut Doc, from: usize, path: &[usize], is_dotted: bool, header: bool) -> usize
+    uses alloc
+{
+    let mut t = from;
+    let mut i = 0usize;
+    while i < path.len() {
+        let c = find(&d,t,&path,i);
+        if c == NONE {
+            let made = cert_value::table(&mut d);
+            let mut flags = IMPLICIT;
+            if is_dotted { flags += DOTTED; }
+            if header { flags += FROM_HEADER; }
+            cert_value::put(&mut d,made,ORIGIN,flags);
+            attach(&mut d,t,&path,i,made);
+            t = made;
+        } else {
+            let kind = cert_value::kind(&d,c);
+            if kind == cert_value::ARRAY && is(&d,c,FROM_HEADER) { t = cert_value::last(&d,c); }
+            else if kind == cert_value::TABLE && is(&d,c,FROM_HEADER) == header {
+                if is_dotted && !is(&d,c,IMPLICIT) {
+                    let name = cert_text::copy(&d.pool[path[i]..path[i+1]]);
+                    repeated(&mut p,&name);
+                    return NONE;
+                }
+                t = c;
+            } else {
+                let place = joined(&d,&path[0..i+CELLS]);
+                let named = kind_name(&d,c);
+                let words = cert_text::fill(b"dotted key `{}` attempted to extend non-table type ({})",&place,&named,b"");
+                because(&mut p,&words);
+                return NONE;
+            }
+        }
+        i += CELLS;
+    }
+    t
+}
+
+// Add one assignment below a table. where_at names the table in messages
+// about a header table. False after a refusal.
+fn insert(p: &mut Parser, d: &mut Doc, table: usize, path: &[usize], child: usize, header: bool, where_at: &[usize])
+    -> bool uses alloc
+{
+    let last = path.len()-CELLS;
+    let t = descend(&mut p,&mut d,table,&path[0..last],true,header);
+    if t == NONE { return false; }
+    let name = cert_text::copy(&d.pool[path[last]..path[last+1]]);
+    if is(&d,t,DOTTED) == (last == 0) { repeated(&mut p,&name); return false; }
+    if find(&d,t,&path,last) != NONE {
+        if header { repeated_in(&mut p,&d,&name,&where_at); } else { repeated(&mut p,&name); }
+        return false;
+    }
+    attach(&mut d,t,&path,last,child);
+    true
+}
+
+// The spelling of a key in a message about a repeated header.
+fn spelled(name: &[u8]) -> Vec<u8> uses alloc {
+    let mut simple = name.len() > 0;
+    let mut quote = false;
+    let mut apostrophe = false;
+    let mut slash = false;
+    let mut control = false;
+    for i in 0usize..name.len() {
+        let b = name[i];
+        if !bare(b) { simple = false; }
+        if b == 34 { quote = true; }
+        if b == 39 { apostrophe = true; }
+        if b == 92 { slash = true; }
+        if (b < 32 && b != 9) || b == 127 { control = true; }
+    }
+    if simple { return cert_text::copy(&name); }
+    if !control && !slash && !quote { return cert_text::fill(b"\"{}\"",&name,b"",b""); }
+    if !control && !apostrophe { return cert_text::fill(b"'{}'",&name,b"",b""); }
+    let mut out = cert_text::copy(b"\"");
+    put_toml(&mut out,&name);
+    put(&mut out,b"\"");
+    out
+}
+
+/// The inside of a TOML basic string.
+pub fn put_toml(out: &mut Vec<u8>, words: &[u8]) uses alloc {
+    let mut start = 0usize;
+    for i in 0usize..words.len() {
+        let b = words[i];
+        if b >= 32 && b != 34 && b != 92 && b != 127 { continue; }
+        put(&mut out,&words[start..i]);
+        start = i+1;
+        if b == 34 { put(&mut out,b"\\\""); }
+        else if b == 92 { put(&mut out,b"\\\\"); }
+        else if b == 8 { put(&mut out,b"\\b"); }
+        else if b == 9 { put(&mut out,b"\\t"); }
+        else if b == 10 { put(&mut out,b"\\n"); }
+        else if b == 12 { put(&mut out,b"\\f"); }
+        else if b == 13 { put(&mut out,b"\\r"); }
+        else {
+            put(&mut out,b"\\u00");
+            byte(&mut out,48 + (b >> 4));
+            let low = b & 15;
+            byte(&mut out,if low < 10 { 48+low } else { 55+low });
+        }
+    }
+    put(&mut out,&words[start..words.len()])
+}
+
+fn finish_table(p: &mut Parser, d: &mut Doc, st: &mut State) -> bool uses alloc {
+    let table = st.current;
+    if st.path.len() == 0 { st.root = table; return true; }
+    let last = st.path.len()-CELLS;
+    let t = descend(&mut p,&mut d,st.root,&st.path[0..last],false,true);
+    if t == NONE { return false; }
+    if !st.is_array { attach(&mut d,t,&st.path,last,table); return true; }
+    // The first [[header]] created the list.
+    let list = find(&d,t,&st.path,last);
+    assert list != NONE;
+    cert_value::push(&mut d,list,table);
+    let edge = cert_value::get(&d,cert_value::first(&d,list),cert_value::LO);
+    cert_value::put(&mut d,list,cert_value::LO,edge);
+    let edge = cert_value::get(&d,table,cert_value::HI);
+    cert_value::put(&mut d,list,cert_value::HI,edge);
+    true
+}
+
+fn start_table(p: &mut Parser, d: &mut Doc, st: &mut State, path: &[usize], is_array: bool, lo: usize) -> bool
+    uses alloc
+{
+    let finished = finish_table(&mut p,&mut d,&mut st);
+    if !finished { return false; }
+    let last = path.len()-CELLS;
+    let t = descend(&mut p,&mut d,st.root,&path[0..last],false,true);
+    if t == NONE { return false; }
+    let was = find(&d,t,&path,last);
+    let mut current = NONE;
+    let mut fits = was == NONE;
+    if was != NONE {
+        let kind = cert_value::kind(&d,was);
+        if is_array { fits = kind == cert_value::ARRAY && is(&d,was,FROM_HEADER); }
+        else if kind == cert_value::TABLE && cert_value::get(&d,was,ORIGIN) == IMPLICIT+FROM_HEADER {
+            // A longer header introduced this table. It takes its place here.
+            cert_value::remove(&mut d,t,was);
+            current = was;
+            fits = true;
+        }
+    } else if is_array {
+        let list = cert_value::array(&mut d);
+        cert_value::put(&mut d,list,ORIGIN,FROM_HEADER);
+        attach(&mut d,t,&path,last,list);
+    }
+    if !fits {
+        let name = spelled(&d.pool[path[last]..path[last+1]]);
+        repeated_in(&mut p,&d,&name,&path[0..last]);
+        return false;
+    }
+    if current == NONE { let made = cert_value::table(&mut d); current = made; }
+    cert_value::put(&mut d,current,ORIGIN,FROM_HEADER);
+    cert_value::put(&mut d,current,cert_value::LO,lo);
+    cert_value::put(&mut d,current,cert_value::HI,p.node);
+    st.current = current;
+    st.is_array = is_array;
+    let mut kept: Vec<usize> = vec_new();
+    for i in 0usize..path.len() { cell(&mut kept,path[i]); }
+    let before = mem_replace(&mut st.path,kept);
+    true
+}
+
+fn header(s: &[u8], p: &mut Parser, d: &mut Doc, st: &mut State) -> u8 uses alloc {
+    let start = p.at;
+    if s.len()-start < 2 { fail(&mut p); return CUT; }
+    let is_array = s[start+1] == 91;
+    p.at += if is_array { 2usize } else { 1usize };
+    let mut path: Vec<usize> = vec_new();
+    let r = dotted(&s,&mut p,&mut d,&mut path);
+    if r != OK { return CUT; }
+    let closed = if is_array { holds(&s,p.at,b"]]") } else { holds(&s,p.at,b"]") };
+    if !closed {
+        fail(&mut p);
+        mark(&mut p,CUT,DOT);
+        return mark(&mut p,CUT,if is_array { CLOSE2 } else { CLOSE });
+    }
+    p.at += if is_array { 2usize } else { 1usize };
+    let end = p.at;
+    let q = line_trailing(&s,&mut p);
+    if q != OK { return CUT; }
+    p.node = end;
+    let ok = start_table(&mut p,&mut d,&mut st,&path,is_array,start);
+    if !ok { p.at = start; return CUT; }
+    OK
+}
+
+fn assignment(s: &[u8], p: &mut Parser, d: &mut Doc, st: &mut State) -> u8 uses alloc {
+    let start = p.at;
+    let mut path: Vec<usize> = vec_new();
+    let r = dotted(&s,&mut p,&mut d,&mut path);
+    if r != OK { return CUT; }
+    let q = assigned(&s,&mut p,&mut d,512);
+    if q != OK { return CUT; }
+    let child = p.node;
+    let t = line_trailing(&s,&mut p);
+    if t != OK { return CUT; }
+    let table = st.current;
+    let edge = cert_value::get(&d,child,cert_value::HI);
+    cert_value::put(&mut d,table,cert_value::HI,edge);
+    let ok = insert(&mut p,&mut d,table,&path,child,true,&st.path);
+    if !ok { p.at = start; return CUT; }
+    OK
+}
+
+fn document(s: &[u8], p: &mut Parser, d: &mut Doc, st: &mut State) -> u8 uses alloc {
+    if holds(&s,0,b"\xef\xbb\xbf") { p.at = 3; }
+    spaces(&s,&mut p);
+    while p.at < s.len() {
+        let start = p.at;
+        let b = s[start];
+        let mut r = OK;
+        if b == 35 { comment(&s,&mut p); r = line_ending(&s,&mut p); }
+        else if b == 91 {
+            let h = header(&s,&mut p,&mut d,&mut st);
+            let labelled = mark(&mut p,h,HEADER);
+            r = labelled;
+        } else if b == 10 || b == 13 {
+            r = newline(&s,&mut p);
+            if r != OK { p.at = start; }
+        } else { let a = assignment(&s,&mut p,&mut d,&mut st); r = a; }
+        if r != OK { return r; }
+        spaces(&s,&mut p);
+    }
+    let done = finish_table(&mut p,&mut d,&mut st);
+    if !done { p.at = 0; return CUT; }
+    OK
+}
+
+// What was being read, what could have followed, and why it was refused.
+fn describe(p: &Parser) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..p.marks.len() {
+        if p.marks[i] < EXPECTED {
+            let name = cert_text::line(&LABELS,p.marks[i] as usize);
+            put(&mut out,b"invalid ");
+            put(&mut out,&name);
+            break;
+        }
+    }
+    let mut listed = false;
+    for i in 0usize..p.marks.len() {
+        if p.marks[i] < EXPECTED { continue; }
+        if listed { put(&mut out,b", "); }
+        else {
+            if out.len() > 0 { put(&mut out,b"\n"); }
+            put(&mut out,b"expected ");
+        }
+        listed = true;
+        let name = cert_text::line(&TOKENS,(p.marks[i]-EXPECTED) as usize);
+        put(&mut out,&name);
+    }
+    if p.cause.len() > 0 {
+        if out.len() > 0 { put(&mut out,b"\n"); }
+        put(&mut out,&p.cause);
+    }
+    out
+}
+
+pub fn read(source: &[u8], d: &mut Doc) -> Parsed uses alloc {
+    let root = cert_value::table(&mut d);
+    cert_value::put(&mut d,root,ORIGIN,FROM_HEADER);
+    cert_value::put(&mut d,root,cert_value::LO,0);
+    cert_value::put(&mut d,root,cert_value::HI,0);
+    let mut p = Parser {
+        at: 0, nesting: 0, node: NONE, text: 0, text_end: 0, marks: vec_new(), cause: vec_new(),
+    };
+    let mut st = State { root: root, current: root, is_array: false, path: vec_new() };
+    let r = document(&source,&mut p,&mut d,&mut st);
+    if r == OK {
+        let good = Parsed { root: st.root, lo: 0, hi: 0, problem: vec_new() };
+        return good;
+    }
+    // Report the whole character at the position.
+    let mut lo = p.at;
+    let mut hi = p.at;
+    if lo < source.len() {
+        while lo > 0 && source[lo] >= 128 && source[lo] < 192 { lo -= 1; }
+        hi += 1;
+        while hi < source.len() && source[hi] >= 128 && source[hi] < 192 { hi += 1; }
+    }
+    let words = describe(&p);
+    let bad = Parsed { root: NONE, lo: lo, hi: hi, problem: words };
+    bad
+}

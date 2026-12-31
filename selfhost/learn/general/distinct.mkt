@@ -1,0 +1,43 @@
+// Notice repeated rows. A set keeps the numbers of the rows in slots that
+// their contents choose.
+pub const MOST: usize = 65536;
+const NONE: usize = 18446744073709551615;
+const SLOTS: usize = 262144;
+
+pub fn scrambled(value: u64) -> u64 {
+    let mut z = value;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    z ^ (z >> 31)
+}
+
+pub fn slots() -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut out, SLOTS);
+    for i in 0usize..SLOTS { vec_push(&mut out, NONE); }
+    out
+}
+
+// Add row `i` unless an equal one is there.
+pub fn fresh(seen: &mut [usize], x: &[u64], features: usize, i: usize) -> bool {
+    let mut hash = 42u64;
+    for j in 0usize..features { hash = scrambled(hash ^ x[i * features + j]); }
+    let mut at = (hash as usize) % SLOTS;
+    for tries in 0usize..SLOTS {
+        if seen[at] == NONE { seen[at] = i; return true; }
+        let mut equal = true;
+        for j in 0usize..features { if x[seen[at] * features + j] != x[i * features + j] { equal = false; } }
+        if equal { return false; }
+        at = (at + 1) % SLOTS;
+    }
+    false
+}
+
+// The first row that repeats an earlier one, or the number of rows.
+pub fn repeated(x: &[u64], features: usize) -> usize uses alloc {
+    let rows = x.len() / features;
+    assert rows <= MOST;
+    let mut seen = slots();
+    for i in 0usize..rows { if !fresh(&mut seen, &x, features, i) { return i; } }
+    rows
+}

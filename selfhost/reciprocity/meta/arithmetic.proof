@@ -1,0 +1,831 @@
+; Mathematical justification for the numeric shortcuts of terms.mkt.
+; Numbers are finite von Neumann ordinals. Compute the reference operations
+; from the least graph of iteration on omega, independently of the candidate
+; declarations in the archive. In a qualification equation VNext denotes a
+; successor on a natural input, as justified by VNSuccBeta. We do not assume
+; the candidate maps numbers to numbers, even in its recursive step.
+(type ANFn (-> V V))
+(def ANClosed (-> ANFn Prop)
+  (fn f ANFn (Pi x V (-> (mem x VNat) (mem (f x) VNat)))))
+(def ANCode (-> ANFn V)
+  (fn f ANFn (VFn2 VNat (fn i V VNat) (fn i V x V (f x)))))
+(def ANIter (-> V ANFn V V)
+  (fn z V f ANFn n V (VUnion (VSep VNat (VNGraph z (ANCode f) n)))))
+(def ANGood (-> V ANFn V Prop)
+  (fn z V f ANFn n V
+    (And (mem (ANIter z f n) VNat) (VNGraph z (ANCode f) n (ANIter z f n)))))
+(thm ANRead
+  (-> VTheory VInfinity (Pi z V f ANFn n V x V
+    (-> (mem x VNat) (VNGraph z (ANCode f) n x) (VEq (ANIter z f n) x))))
+  (fn t VTheory inf VInfinity z V f ANFn n V x V hx (mem x VNat) g (VNGraph z (ANCode f) n x)
+    (VSelect t VNat x (VNGraph z (ANCode f) n) hx g
+      (fn y V gy (VNGraph z (ANCode f) n y) (VNUnique t inf z (ANCode f) n y x gy g)))))
+(thm ANWitness
+  (-> VTheory VInfinity (Pi z V f ANFn n V x V
+    (-> (mem x VNat) (VNGraph z (ANCode f) n x) (ANGood z f n))))
+  (fn t VTheory inf VInfinity z V f ANFn n V x V hx (mem x VNat) g (VNGraph z (ANCode f) n x)
+    (VSym (ANIter z f n) x (ANRead t inf z f n x hx g)
+      (fn y V (And (mem y VNat) (VNGraph z (ANCode f) n y)))
+      (pair (mem x VNat) (VNGraph z (ANCode f) n x) hx g))))
+(thm ANPush
+  (-> VTheory (Pi z V f ANFn n V
+    (-> (mem n VNat) (ANGood z f n) (VNGraph z (ANCode f) (VNext n) (f (ANIter z f n))))))
+  (fn t VTheory z V f ANFn n V hn (mem n VNat) h (ANGood z f n)
+    (let x (ANIter z f n)
+      (h (VNGraph z (ANCode f) (VNext n) (f x))
+        (fn hx (mem x VNat) g (VNGraph z (ANCode f) n x)
+          (VBeta2 t VNat (fn i V VNat) (fn i V a V (f a)) n x hn hx
+            (VNGraph z (ANCode f) (VNext n)) (VNPush z (ANCode f) n x hn g)))))))
+(thm ANTotal
+  (-> VTheory VInfinity (Pi z V f ANFn
+    (-> (mem z VNat) (ANClosed f) (Pi n V (-> (mem n VNat) (ANGood z f n))))))
+  (fn t VTheory inf VInfinity z V f ANFn hz (mem z VNat) hf (ANClosed f)
+    (VNInduct t inf (ANGood z f)
+      (ANWitness t inf z f VEmpty z hz (VNStart z (ANCode f)))
+      (fn n V hn (mem n VNat) h (ANGood z f n)
+        (let x (ANIter z f n)
+          (ANWitness t inf z f (VNext n) (f x)
+            (hf x (left (mem x VNat) (VNGraph z (ANCode f) n x) h)) (ANPush t z f n hn h)))))))
+(thm ANIterClosed
+  (-> VTheory VInfinity (Pi z V f ANFn (-> (mem z VNat) (ANClosed f) (ANClosed (ANIter z f)))))
+  (fn t VTheory inf VInfinity z V f ANFn hz (mem z VNat) hf (ANClosed f) n V hn (mem n VNat)
+    (left (mem (ANIter z f n) VNat) (VNGraph z (ANCode f) n (ANIter z f n))
+      (ANTotal t inf z f hz hf n hn))))
+(thm ANZero
+  (-> VTheory VInfinity (Pi z V f ANFn (-> (mem z VNat) (VEq (ANIter z f VEmpty) z))))
+  (fn t VTheory inf VInfinity z V f ANFn hz (mem z VNat)
+    (ANRead t inf z f VEmpty z hz (VNStart z (ANCode f)))))
+(thm ANNext
+  (-> VTheory VInfinity (Pi z V f ANFn n V
+    (-> (mem z VNat) (ANClosed f) (mem n VNat)
+        (VEq (ANIter z f (VNext n)) (f (ANIter z f n))))))
+  (fn t VTheory inf VInfinity z V f ANFn n V hz (mem z VNat) hf (ANClosed f) hn (mem n VNat)
+    (ANRead t inf z f (VNext n) (f (ANIter z f n))
+      (hf (ANIter z f n) (ANIterClosed t inf z f hz hf n hn))
+      (ANPush t z f n hn (ANTotal t inf z f hz hf n hn)))))
+
+; Simulation of a qualified operation g on its second argument. The
+; candidate step k need only agree with the reference f on naturals.
+(def ANEq (-> ANFn ANFn Prop)
+  (fn f ANFn g ANFn (Pi n V (-> (mem n VNat) (VEq (f n) (g n))))))
+(def ANEquations (-> ANFn V ANFn Prop)
+  (fn g ANFn z V k ANFn
+    (And (VEq (g VEmpty) z) (Pi n V (-> (mem n VNat) (VEq (g (VNext n)) (k (g n))))))))
+(thm ANSim
+  (-> VTheory VInfinity (Pi g ANFn z V k ANFn f ANFn
+    (-> (ANEquations g z k) (mem z VNat) (ANClosed f) (ANEq k f) (ANEq g (ANIter z f)))))
+  (fn t VTheory inf VInfinity g ANFn z V k ANFn f ANFn
+      q (ANEquations g z k) hz (mem z VNat) hf (ANClosed f) e (ANEq k f)
+    (q (ANEq g (ANIter z f))
+      (fn b (VEq (g VEmpty) z) s (Pi n V (-> (mem n VNat) (VEq (g (VNext n)) (k (g n)))))
+        (VNInduct t inf (fn i V (VEq (g i) (ANIter z f i)))
+          (VTrans (g VEmpty) z (ANIter z f VEmpty) b
+            (VSym (ANIter z f VEmpty) z (ANZero t inf z f hz)))
+          (fn n V hn (mem n VNat) ih (VEq (g n) (ANIter z f n))
+            (let x (ANIter z f n) (let y (ANIter z f (VNext n))
+              (VTrans (g (VNext n)) (k (g n)) y (s n hn)
+                (VTrans (k (g n)) (k x) y (VCong k (g n) x ih)
+                  (VTrans (k x) (f x) y (e x (ANIterClosed t inf z f hz hf n hn))
+                    (VSym y (f x) (ANNext t inf z f n hz hf hn)))))))))))))
+
+; Canonical addition, multiplication, power and truncated difference.
+(def ANOne V (VNext VEmpty))
+(def ANAdd (-> V ANFn) (fn x V (ANIter x VNext)))
+(def ANPlus (-> V ANFn) (fn x V y V (ANAdd y x)))
+(def ANMul (-> V ANFn) (fn x V (ANIter VEmpty (ANPlus x))))
+(def ANTimes (-> V ANFn) (fn x V y V (ANMul y x)))
+(def ANPow (-> V ANFn) (fn x V (ANIter ANOne (ANTimes x))))
+(def ANSub (-> V ANFn) (fn x V (ANIter x VUnion)))
+(thm ANOneNat (-> VTheory VInfinity (mem ANOne VNat))
+  (fn t VTheory inf VInfinity (VNNext t inf VEmpty (VNBase t inf))))
+(thm ANPredZero (-> VTheory (VEq (VUnion VEmpty) VEmpty))
+  (fn t VTheory
+    (VExt t (VUnion VEmpty) VEmpty
+      (fn x V h (mem x (VUnion VEmpty))
+        (VUnionOut t VEmpty x h (mem x VEmpty)
+          (fn y V hy (mem y VEmpty) hx (mem x y) (VVoid t y hy (mem x VEmpty)))))
+      (fn x V h (mem x VEmpty) (VVoid t x h (mem x (VUnion VEmpty)))))))
+(thm ANPredNat (-> VTheory VInfinity (ANClosed VUnion))
+  (fn t VTheory inf VInfinity
+    (VNInduct t inf (fn x V (mem (VUnion x) VNat))
+      (VMove VEmpty (VUnion VEmpty) VNat
+        (VSym (VUnion VEmpty) VEmpty (ANPredZero t)) (VNBase t inf))
+      (fn x V hx (mem x VNat) h (mem (VUnion x) VNat)
+        (VMove x (VUnion (VNext x)) VNat
+          (VSym (VUnion (VNext x)) x (VNPredecessor t inf x hx)) hx)))))
+(thm ANAddNat
+  (-> VTheory VInfinity (Pi x V (-> (mem x VNat) (ANClosed (ANAdd x)))))
+  (fn t VTheory inf VInfinity x V hx (mem x VNat)
+    (ANIterClosed t inf x VNext hx (VNNext t inf))))
+(thm ANPlusNat
+  (-> VTheory VInfinity (Pi x V (-> (mem x VNat) (ANClosed (ANPlus x)))))
+  (fn t VTheory inf VInfinity x V hx (mem x VNat) y V hy (mem y VNat) (ANAddNat t inf y hy x hx)))
+(thm ANMulNat
+  (-> VTheory VInfinity (Pi x V (-> (mem x VNat) (ANClosed (ANMul x)))))
+  (fn t VTheory inf VInfinity x V hx (mem x VNat)
+    (ANIterClosed t inf VEmpty (ANPlus x) (VNBase t inf) (ANPlusNat t inf x hx))))
+(thm ANTimesNat
+  (-> VTheory VInfinity (Pi x V (-> (mem x VNat) (ANClosed (ANTimes x)))))
+  (fn t VTheory inf VInfinity x V hx (mem x VNat) y V hy (mem y VNat) (ANMulNat t inf y hy x hx)))
+(thm ANPowNat
+  (-> VTheory VInfinity (Pi x V (-> (mem x VNat) (ANClosed (ANPow x)))))
+  (fn t VTheory inf VInfinity x V hx (mem x VNat)
+    (ANIterClosed t inf ANOne (ANTimes x) (ANOneNat t inf) (ANTimesNat t inf x hx))))
+(thm ANSubNat
+  (-> VTheory VInfinity (Pi x V (-> (mem x VNat) (ANClosed (ANSub x)))))
+  (fn t VTheory inf VInfinity x V hx (mem x VNat)
+    (ANIterClosed t inf x VUnion hx (ANPredNat t inf))))
+
+; These are the open equalities tested by qualify for k=0,1,2,5.
+; The equalities on previous operations are required explicitly.
+(def ANQual (-> V ANFn (-> V ANFn) Prop)
+  (fn op V base ANFn step (-> V ANFn)
+    (Pi x V (-> (mem x VNat)
+      (And (VEq (VApply2 op x VEmpty) (base x))
+        (Pi y V (-> (mem y VNat)
+          (VEq (VApply2 op x (VApp VSucc y)) (step x (VApply2 op x y))))))))))
+(def ANId ANFn (fn x V x))
+(def ANChain (-> V V ANFn) (fn op V x V y V (VApply2 op y x)))
+(def ANQualAdd (-> V Prop) (fn a V (ANQual a ANId (fn x V (VApp VSucc)))))
+(def ANQualMul (-> V V Prop) (fn m V a V (ANQual m (fn x V VEmpty) (ANChain a))))
+(def ANQualPow (-> V V Prop) (fn p V m V (ANQual p (fn x V ANOne) (ANChain m))))
+(def ANQualPred (-> V Prop)
+  (fn p V (And (VEq (VApp p VEmpty) VEmpty)
+    (Pi x V (-> (mem x VNat) (VEq (VApp p (VApp VSucc x)) x))))))
+(def ANQualSub (-> V V Prop) (fn d V p V (ANQual d ANId (fn x V (VApp p)))))
+(thm ANNormalize
+  (-> VTheory (Pi op V b ANFn k (-> V ANFn) x V
+    (-> (ANQual op b k) (mem x VNat) (ANEquations (VApp (VApp op x)) (b x) (k x)))))
+  (fn t VTheory op V b ANFn k (-> V ANFn) x V h (ANQual op b k) hx (mem x VNat)
+    (let g (VApp (VApp op x))
+      (let S (fn y V (fn i V (VEq (g i) (k x (g y)))))
+        (h x hx (ANEquations g (b x) (k x))
+          (fn z (VEq (g VEmpty) (b x)) s (Pi y V (-> (mem y VNat) (S y (VApp VSucc y))))
+            (pair (VEq (g VEmpty) (b x)) (Pi y V (-> (mem y VNat) (S y (VNext y)))) z
+              (fn y V hy (mem y VNat) (VNSuccBeta t y hy (S y) (s y hy))))))))))
+(thm ANEvalAdd
+  (-> VTheory VInfinity (Pi a V (-> (ANQualAdd a) (Pi x V y V
+    (-> (mem x VNat) (mem y VNat) (VEq (VApply2 a x y) (ANAdd x y)))))))
+  (fn t VTheory inf VInfinity a V h (ANQualAdd a) x V y V hx (mem x VNat) hy (mem y VNat)
+    (ANSim t inf (VApp (VApp a x)) x (VApp VSucc) VNext
+      (ANNormalize t a ANId (fn i V (VApp VSucc)) x h hx)
+      hx (VNNext t inf) (VNSuccBeta t) y hy)))
+(thm ANEvalMul
+  (-> VTheory VInfinity (Pi m V a V (-> (ANQualAdd a) (ANQualMul m a) (Pi x V y V
+    (-> (mem x VNat) (mem y VNat) (VEq (VApply2 m x y) (ANMul x y)))))))
+  (fn t VTheory inf VInfinity m V a V ha (ANQualAdd a) h (ANQualMul m a)
+      x V y V hx (mem x VNat) hy (mem y VNat)
+    (ANSim t inf (VApp (VApp m x)) VEmpty (ANChain a x) (ANPlus x)
+      (ANNormalize t m (fn i V VEmpty) (ANChain a) x h hx)
+      (VNBase t inf) (ANPlusNat t inf x hx)
+      (fn i V hi (mem i VNat) (ANEvalAdd t inf a ha i x hi hx)) y hy)))
+(thm ANEvalPow
+  (-> VTheory VInfinity (Pi p V m V a V (-> (ANQualAdd a) (ANQualMul m a) (ANQualPow p m)
+    (Pi x V y V (-> (mem x VNat) (mem y VNat) (VEq (VApply2 p x y) (ANPow x y)))))))
+  (fn t VTheory inf VInfinity p V m V a V ha (ANQualAdd a) hm (ANQualMul m a) h (ANQualPow p m)
+      x V y V hx (mem x VNat) hy (mem y VNat)
+    (ANSim t inf (VApp (VApp p x)) ANOne (ANChain m x) (ANTimes x)
+      (ANNormalize t p (fn i V ANOne) (ANChain m) x h hx)
+      (ANOneNat t inf) (ANTimesNat t inf x hx)
+      (fn i V hi (mem i VNat) (ANEvalMul t inf m a ha hm i x hi hx)) y hy)))
+(thm ANEvalPred
+  (-> VTheory VInfinity (Pi p V (-> (ANQualPred p) (ANEq (VApp p) VUnion))))
+  (fn t VTheory inf VInfinity p V h (ANQualPred p)
+    (h (ANEq (VApp p) VUnion)
+      (fn b (VEq (VApp p VEmpty) VEmpty)
+          s (Pi x V (-> (mem x VNat) (VEq (VApp p (VApp VSucc x)) x)))
+        (VNInduct t inf (fn x V (VEq (VApp p x) (VUnion x)))
+          (VTrans (VApp p VEmpty) VEmpty (VUnion VEmpty) b
+            (VSym (VUnion VEmpty) VEmpty (ANPredZero t)))
+          (fn x V hx (mem x VNat) ih (VEq (VApp p x) (VUnion x))
+            (VTrans (VApp p (VNext x)) x (VUnion (VNext x))
+              (VNSuccBeta t x hx (fn i V (VEq (VApp p i) x)) (s x hx))
+              (VSym (VUnion (VNext x)) x (VNPredecessor t inf x hx)))))))))
+(thm ANEvalSub
+  (-> VTheory VInfinity (Pi d V p V (-> (ANQualPred p) (ANQualSub d p)
+    (Pi x V y V (-> (mem x VNat) (mem y VNat) (VEq (VApply2 d x y) (ANSub x y)))))))
+  (fn t VTheory inf VInfinity d V p V hp (ANQualPred p) h (ANQualSub d p)
+      x V y V hx (mem x VNat) hy (mem y VNat)
+    (ANSim t inf (VApp (VApp d x)) x (VApp p) VUnion
+      (ANNormalize t d ANId (fn i V (VApp p)) x h hx)
+      hx (ANPredNat t inf) (ANEvalPred t inf p hp) y hy)))
+
+; Simultaneous cancellation on two arbitrary naturals. The first row and
+; column supply the base cases, and the step moves both coordinates.
+(thm ANBoth
+  (-> VTheory VInfinity (Pi P VNRel
+    (-> (Pi y V (-> (mem y VNat) (P VEmpty y)))
+        (Pi x V (-> (mem x VNat) (P (VNext x) VEmpty)))
+        (Pi x V y V (-> (mem x VNat) (mem y VNat) (P x y) (P (VNext x) (VNext y))))
+        (Pi x V y V (-> (mem x VNat) (mem y VNat) (P x y))))))
+  (fn t VTheory inf VInfinity P VNRel r (Pi y V (-> (mem y VNat) (P VEmpty y)))
+      c (Pi x V (-> (mem x VNat) (P (VNext x) VEmpty)))
+      s (Pi x V y V (-> (mem x VNat) (mem y VNat) (P x y) (P (VNext x) (VNext y))))
+      x V y V hx (mem x VNat) hy (mem y VNat)
+    (let Q (fn i V (Pi j V (-> (mem j VNat) (P i j))))
+      (VNInduct t inf Q r (fn i V hi (mem i VNat) ih (Q i)
+        (VNInduct t inf (P (VNext i)) (c i hi)
+          (fn j V hj (mem j VNat) h (P (VNext i) j) (s i j hi hj (ih j hj)))))
+        x hx y hy))))
+(def ANLe VNRel (fn x V y V (Or (VEq x y) (mem x y))))
+(thm ANLeRefl (Pi x V (ANLe x x))
+  (fn x V (inl (VEq x x) (mem x x) (VRefl x))))
+(thm ANLeLt (Pi x V y V (-> (mem x y) (ANLe x y)))
+  (fn x V y V (inr (VEq x y) (mem x y))))
+(thm ANLeExtend (-> VTheory (Pi x V y V (-> (ANLe x y) (mem x (VNext y)))))
+  (fn t VTheory x V y V le (ANLe x y)
+    (le (mem x (VNext y))
+      (fn e (VEq x y) (VSym x y e (fn i V (mem i (VNext y))) (VNLess t y)))
+      (VNExtend t y x))))
+(thm ANZeroLeast (-> VTheory VInfinity (Pi y V (-> (mem y VNat) (ANLe VEmpty y))))
+  (fn t VTheory inf VInfinity
+    (VNInduct t inf (ANLe VEmpty) (ANLeRefl VEmpty)
+      (fn y V hy (mem y VNat) ih (ANLe VEmpty y)
+        (ANLeLt VEmpty (VNext y) (ANLeExtend t VEmpty y ih))))))
+(thm ANZeroStrict (-> VTheory VInfinity (Pi y V (-> (mem y VNat) (mem VEmpty (VNext y)))))
+  (fn t VTheory inf VInfinity y V hy (mem y VNat)
+    (ANLeExtend t VEmpty y (ANZeroLeast t inf y hy))))
+(thm ANLtUp
+  (-> VTheory VInfinity (Pi x V y V (-> (mem y VNat) (mem x y) (mem (VNext x) (VNext y)))))
+  (fn t VTheory inf VInfinity x V
+    (VNInduct t inf (fn i V (-> (mem x i) (mem (VNext x) (VNext i))))
+      (fn h (mem x VEmpty) (VVoid t x h (mem (VNext x) ANOne)))
+      (fn y V hy (mem y VNat) ih (-> (mem x y) (mem (VNext x) (VNext y))) h (mem x (VNext y))
+        (VNMember t y x h (mem (VNext x) (VNext (VNext y)))
+          (fn a (mem x y) (VNExtend t (VNext y) (VNext x) (ih a)))
+          (fn e (VEq x y) (VSym x y e
+            (fn i V (mem (VNext i) (VNext (VNext y)))) (VNLess t (VNext y)))))))))
+(thm ANLtDown
+  (-> VTheory VInfinity (Pi x V y V (-> (mem y VNat) (mem (VNext x) (VNext y)) (mem x y))))
+  (fn t VTheory inf VInfinity x V y V hy (mem y VNat) h (mem (VNext x) (VNext y))
+    (VNMember t y (VNext x) h (mem x y)
+      (fn a (mem (VNext x) y) (VNTransitive t inf y hy (VNext x) a x (VNLess t x)))
+      (fn e (VEq (VNext x) y) (e (mem x) (VNLess t x))))))
+(thm ANIrrefl (-> VTheory VInfinity (Pi x V (-> (mem x VNat) (Not (mem x x)))))
+  (fn t VTheory inf VInfinity
+    (VNInduct t inf (fn x V (Not (mem x x))) (VVoid t VEmpty)
+      (fn x V hx (mem x VNat) ih (Not (mem x x)) h (mem (VNext x) (VNext x))
+        (ih (ANLtDown t inf x x hx h))))))
+(thm ANLeUp
+  (-> VTheory VInfinity (Pi x V y V (-> (mem y VNat) (ANLe x y) (ANLe (VNext x) (VNext y)))))
+  (fn t VTheory inf VInfinity x V y V hy (mem y VNat) h (ANLe x y)
+    (h (ANLe (VNext x) (VNext y))
+      (fn e (VEq x y) (e (fn i V (ANLe (VNext x) (VNext i))) (ANLeRefl (VNext x))))
+      (fn a (mem x y) (ANLeLt (VNext x) (VNext y) (ANLtUp t inf x y hy a))))))
+(thm ANLeDown
+  (-> VTheory VInfinity (Pi x V y V
+    (-> (mem x VNat) (mem y VNat) (ANLe (VNext x) (VNext y)) (ANLe x y))))
+  (fn t VTheory inf VInfinity x V y V hx (mem x VNat) hy (mem y VNat)
+      h (ANLe (VNext x) (VNext y))
+    (h (ANLe x y)
+      (fn e (VEq (VNext x) (VNext y))
+        (VNInjective t inf x y hx hy e (ANLe x) (ANLeRefl x)))
+      (fn a (mem (VNext x) (VNext y)) (ANLeLt x y (ANLtDown t inf x y hy a))))))
+(thm ANLeTrans
+  (-> VTheory VInfinity (Pi x V y V z V
+    (-> (mem z VNat) (ANLe x y) (ANLe y z) (ANLe x z))))
+  (fn t VTheory inf VInfinity x V y V z V hz (mem z VNat) a (ANLe x y) b (ANLe y z)
+    (b (ANLe x z) (fn e (VEq y z) (e (ANLe x) a))
+      (fn h (mem y z) (ANLeLt x z
+        (a (mem x z)
+          (fn e (VEq x y) (VSym x y e (fn i V (mem i z)) h))
+          (fn d (mem x y) (VNTransitive t inf z hz y h x d))))))))
+(thm ANTrichotomy
+  (-> VTheory VInfinity (Pi x V y V
+    (-> (mem x VNat) (mem y VNat) (Or (ANLe x y) (mem y x)))))
+  (fn t VTheory inf VInfinity
+    (ANBoth t inf (fn x V y V (Or (ANLe x y) (mem y x)))
+      (fn y V hy (mem y VNat) (inl (ANLe VEmpty y) (mem y VEmpty) (ANZeroLeast t inf y hy)))
+      (fn x V hx (mem x VNat)
+        (inr (ANLe (VNext x) VEmpty) (mem VEmpty (VNext x)) (ANZeroStrict t inf x hx)))
+      (fn x V y V hx (mem x VNat) hy (mem y VNat) ih (Or (ANLe x y) (mem y x))
+        (let P (ANLe (VNext x) (VNext y)) (let Q (mem (VNext y) (VNext x))
+          (ih (Or P Q)
+            (fn h (ANLe x y) (inl P Q (ANLeUp t inf x y hy h)))
+            (fn h (mem y x) (inr P Q (ANLtUp t inf y x hx h))))))))))
+
+; Both Boolean branches are justified, without assuming distinctness or
+; even a particular encoding of the archive's two Boolean constants.
+(def ANBranch (-> Prop V V V Prop)
+  (fn p Prop r V yes V no V
+    (Or (And p (VEq r yes)) (And (Not p) (VEq r no)))))
+(thm ANTrue (Pi p Prop r V yes V no V (-> p (VEq r yes) (ANBranch p r yes no)))
+  (fn p Prop r V yes V no V hp p e (VEq r yes)
+    (inl (And p (VEq r yes)) (And (Not p) (VEq r no)) (pair p (VEq r yes) hp e))))
+(thm ANFalse (Pi p Prop r V yes V no V (-> (Not p) (VEq r no) (ANBranch p r yes no)))
+  (fn p Prop r V yes V no V hp (Not p) e (VEq r no)
+    (inr (And p (VEq r yes)) (And (Not p) (VEq r no)) (pair (Not p) (VEq r no) hp e))))
+(thm ANBranchStep
+  (Pi p Prop q Prop r V s V yes V no V
+    (-> (ANBranch p r yes no) (-> p q) (-> q p) (VEq s r) (ANBranch q s yes no)))
+  (fn p Prop q Prop r V s V yes V no V
+      h (ANBranch p r yes no) f (-> p q) g (-> q p) e (VEq s r)
+    (let G (ANBranch q s yes no)
+      (h G
+        (fn a (And p (VEq r yes)) (a G (fn hp p d (VEq r yes)
+          (ANTrue q s yes no (f hp) (VTrans s r yes e d)))))
+        (fn a (And (Not p) (VEq r no)) (a G (fn hn (Not p) d (VEq r no)
+          (ANFalse q s yes no (fn hq q (hn (g hq))) (VTrans s r no e d)))))))))
+(def ANQualCompare (-> V V Prop)
+  (fn c V no V
+    (And (Pi x V (-> (mem x VNat) (VEq (VApply2 c (VApp VSucc x) VEmpty) no)))
+         (Pi x V y V (-> (mem x VNat) (mem y VNat)
+           (VEq (VApply2 c (VApp VSucc x) (VApp VSucc y)) (VApply2 c x y)))))))
+(def ANQualLe (-> V V V Prop)
+  (fn c V yes V no V (And (ANQualCompare c no)
+    (Pi y V (-> (mem y VNat) (VEq (VApply2 c VEmpty y) yes))))))
+(def ANQualEq (-> V V V Prop)
+  (fn c V yes V no V (And (ANQualCompare c no)
+    (And (VEq (VApply2 c VEmpty VEmpty) yes)
+      (Pi y V (-> (mem y VNat) (VEq (VApply2 c VEmpty (VApp VSucc y)) no)))))))
+(def ANTest (-> VNRel V V V VNRel)
+  (fn P VNRel c V yes V no V x V y V (ANBranch (P x y) (VApply2 c x y) yes no)))
+(thm ANCompare
+  (-> VTheory VInfinity (Pi P VNRel c V yes V no V
+    (-> (ANQualCompare c no)
+        (Pi y V (-> (mem y VNat) (ANTest P c yes no VEmpty y)))
+        (Pi x V (-> (mem x VNat) (Not (P (VNext x) VEmpty))))
+        (Pi x V y V (-> (mem x VNat) (mem y VNat) (P x y) (P (VNext x) (VNext y))))
+        (Pi x V y V (-> (mem x VNat) (mem y VNat) (P (VNext x) (VNext y)) (P x y)))
+        (Pi x V y V (-> (mem x VNat) (mem y VNat) (ANTest P c yes no x y))))))
+  (fn t VTheory inf VInfinity P VNRel c V yes V no V h (ANQualCompare c no)
+      z (Pi y V (-> (mem y VNat) (ANTest P c yes no VEmpty y)))
+      nz (Pi x V (-> (mem x VNat) (Not (P (VNext x) VEmpty))))
+      up (Pi x V y V (-> (mem x VNat) (mem y VNat) (P x y) (P (VNext x) (VNext y))))
+      down (Pi x V y V (-> (mem x VNat) (mem y VNat) (P (VNext x) (VNext y)) (P x y)))
+    (h (Pi x V y V (-> (mem x VNat) (mem y VNat) (ANTest P c yes no x y)))
+      (fn zero (Pi x V (-> (mem x VNat) (VEq (VApply2 c (VApp VSucc x) VEmpty) no)))
+          step (Pi x V y V (-> (mem x VNat) (mem y VNat)
+            (VEq (VApply2 c (VApp VSucc x) (VApp VSucc y)) (VApply2 c x y))))
+        (ANBoth t inf (ANTest P c yes no) z
+          (fn x V hx (mem x VNat)
+            (ANFalse (P (VNext x) VEmpty) (VApply2 c (VNext x) VEmpty) yes no (nz x hx)
+              (VNSuccBeta t x hx (fn i V (VEq (VApply2 c i VEmpty) no)) (zero x hx))))
+          (fn x V y V hx (mem x VNat) hy (mem y VNat) ih (ANTest P c yes no x y)
+            (ANBranchStep (P x y) (P (VNext x) (VNext y))
+              (VApply2 c x y) (VApply2 c (VNext x) (VNext y)) yes no ih
+              (up x y hx hy) (down x y hx hy)
+              (VNSuccBeta t y hy (fn j V (VEq (VApply2 c (VNext x) j) (VApply2 c x y)))
+                (VNSuccBeta t x hx (fn i V (VEq (VApply2 c i (VApp VSucc y)) (VApply2 c x y)))
+                  (step x y hx hy))))))))))
+(thm ANEvalLe
+  (-> VTheory VInfinity (Pi c V yes V no V (-> (ANQualLe c yes no)
+    (Pi x V y V (-> (mem x VNat) (mem y VNat)
+      (ANBranch (Or (VEq x y) (mem x y)) (VApply2 c x y) yes no))))))
+  (fn t VTheory inf VInfinity c V yes V no V h (ANQualLe c yes no)
+    (let Z (Pi y V (-> (mem y VNat) (VEq (VApply2 c VEmpty y) yes)))
+      (ANCompare t inf ANLe c yes no (left (ANQualCompare c no) Z h)
+        (fn y V hy (mem y VNat)
+          (ANTrue (ANLe VEmpty y) (VApply2 c VEmpty y) yes no
+            (ANZeroLeast t inf y hy) (right (ANQualCompare c no) Z h y hy)))
+        (fn x V hx (mem x VNat) e (ANLe (VNext x) VEmpty)
+          (e False (VNDisjoint t x) (VVoid t (VNext x))))
+        (fn x V y V hx (mem x VNat) hy (mem y VNat) (ANLeUp t inf x y hy))
+        (ANLeDown t inf)))))
+(thm ANEvalEq
+  (-> VTheory VInfinity (Pi c V yes V no V (-> (ANQualEq c yes no)
+    (Pi x V y V (-> (mem x VNat) (mem y VNat)
+      (ANBranch (VEq x y) (VApply2 c x y) yes no))))))
+  (fn t VTheory inf VInfinity c V yes V no V h (ANQualEq c yes no)
+    (let Z (VEq (VApply2 c VEmpty VEmpty) yes)
+      (let S (Pi y V (-> (mem y VNat) (VEq (VApply2 c VEmpty (VApp VSucc y)) no)))
+        (let b (right (ANQualCompare c no) (And Z S) h)
+          (ANCompare t inf VEq c yes no (left (ANQualCompare c no) (And Z S) h)
+            (VNInduct t inf (ANTest VEq c yes no VEmpty)
+              (ANTrue (VEq VEmpty VEmpty) (VApply2 c VEmpty VEmpty) yes no
+                (VRefl VEmpty) (left Z S b))
+              (fn y V hy (mem y VNat) ih (ANTest VEq c yes no VEmpty y)
+                (ANFalse (VEq VEmpty (VNext y)) (VApply2 c VEmpty (VNext y)) yes no
+                  (fn e (VEq VEmpty (VNext y)) (VNDisjoint t y (VSym VEmpty (VNext y) e)))
+                  (VNSuccBeta t y hy (fn i V (VEq (VApply2 c VEmpty i) no)) (right Z S b y hy)))))
+            (fn x V hx (mem x VNat) (VNDisjoint t x))
+            (fn x V y V hx (mem x VNat) hy (mem y VNat) (VCong VNext x y))
+            (VNInjective t inf)))))))
+
+; Subtraction in evaluate does not iterate predecessor. It takes the
+; ordinary difference only when y < x, and returns zero otherwise.
+(thm ANAddZero
+  (-> VTheory VInfinity (Pi x V (-> (mem x VNat) (VEq (ANAdd x VEmpty) x))))
+  (fn t VTheory inf VInfinity x V (ANZero t inf x VNext)))
+(thm ANAddNext
+  (-> VTheory VInfinity (Pi x V y V (-> (mem x VNat) (mem y VNat)
+    (VEq (ANAdd x (VNext y)) (VNext (ANAdd x y))))))
+  (fn t VTheory inf VInfinity x V y V hx (mem x VNat)
+    (ANNext t inf x VNext y hx (VNNext t inf))))
+(thm ANSubZero
+  (-> VTheory VInfinity (Pi x V (-> (mem x VNat) (VEq (ANSub x VEmpty) x))))
+  (fn t VTheory inf VInfinity x V (ANZero t inf x VUnion)))
+(thm ANSubNext
+  (-> VTheory VInfinity (Pi x V y V (-> (mem x VNat) (mem y VNat)
+    (VEq (ANSub x (VNext y)) (VUnion (ANSub x y))))))
+  (fn t VTheory inf VInfinity x V y V hx (mem x VNat)
+    (ANNext t inf x VUnion y hx (ANPredNat t inf))))
+(thm ANSubLeftZero
+  (-> VTheory VInfinity (Pi y V (-> (mem y VNat) (VEq (ANSub VEmpty y) VEmpty))))
+  (fn t VTheory inf VInfinity
+    (VNInduct t inf (fn i V (VEq (ANSub VEmpty i) VEmpty))
+      (ANSubZero t inf VEmpty (VNBase t inf))
+      (fn y V hy (mem y VNat) ih (VEq (ANSub VEmpty y) VEmpty)
+        (VTrans (ANSub VEmpty (VNext y)) (VUnion (ANSub VEmpty y)) VEmpty
+          (ANSubNext t inf VEmpty y (VNBase t inf) hy)
+          (VTrans (VUnion (ANSub VEmpty y)) (VUnion VEmpty) VEmpty
+            (VCong VUnion (ANSub VEmpty y) VEmpty ih) (ANPredZero t)))))))
+(thm ANSubCancel
+  (-> VTheory VInfinity (Pi x V y V (-> (mem x VNat) (mem y VNat)
+    (VEq (ANSub (VNext x) (VNext y)) (ANSub x y)))))
+  (fn t VTheory inf VInfinity x V y V hx (mem x VNat) hy (mem y VNat)
+    (let u (VNext x) (let hu (VNNext t inf x hx)
+      (VNInduct t inf (fn i V (VEq (ANSub u (VNext i)) (ANSub x i)))
+        (VTrans (ANSub u ANOne) (VUnion (ANSub u VEmpty)) (ANSub x VEmpty)
+          (ANSubNext t inf u VEmpty hu (VNBase t inf))
+          (VTrans (VUnion (ANSub u VEmpty)) (VUnion u) (ANSub x VEmpty)
+            (VCong VUnion (ANSub u VEmpty) u (ANSubZero t inf u hu))
+            (VTrans (VUnion u) x (ANSub x VEmpty)
+              (VNPredecessor t inf x hx) (VSym (ANSub x VEmpty) x (ANSubZero t inf x hx)))))
+        (fn i V hi (mem i VNat) ih (VEq (ANSub u (VNext i)) (ANSub x i))
+          (VTrans (ANSub u (VNext (VNext i))) (VUnion (ANSub u (VNext i))) (ANSub x (VNext i))
+            (ANSubNext t inf u (VNext i) hu (VNNext t inf i hi))
+            (VTrans (VUnion (ANSub u (VNext i))) (VUnion (ANSub x i)) (ANSub x (VNext i))
+              (VCong VUnion (ANSub u (VNext i)) (ANSub x i) ih)
+              (VSym (ANSub x (VNext i)) (VUnion (ANSub x i)) (ANSubNext t inf x i hx hi)))))
+        y hy)))))
+(thm ANSubSaturate
+  (-> VTheory VInfinity (Pi x V y V
+    (-> (mem x VNat) (mem y VNat) (ANLe x y) (VEq (ANSub x y) VEmpty))))
+  (fn t VTheory inf VInfinity
+    (ANBoth t inf (fn x V y V (-> (ANLe x y) (VEq (ANSub x y) VEmpty)))
+      (fn y V hy (mem y VNat) h (ANLe VEmpty y) (ANSubLeftZero t inf y hy))
+      (fn x V hx (mem x VNat) h (ANLe (VNext x) VEmpty)
+        (h False (VNDisjoint t x) (VVoid t (VNext x)) (VEq (ANSub (VNext x) VEmpty) VEmpty)))
+      (fn x V y V hx (mem x VNat) hy (mem y VNat)
+          ih (-> (ANLe x y) (VEq (ANSub x y) VEmpty)) h (ANLe (VNext x) (VNext y))
+        (VTrans (ANSub (VNext x) (VNext y)) (ANSub x y) VEmpty
+          (ANSubCancel t inf x y hx hy) (ih (ANLeDown t inf x y hx hy h)))))))
+(thm ANRestore
+  (-> VTheory VInfinity (Pi x V y V
+    (-> (mem x VNat) (mem y VNat) (ANLe y x) (VEq (ANAdd (ANSub x y) y) x))))
+  (fn t VTheory inf VInfinity
+    (ANBoth t inf (fn x V y V (-> (ANLe y x) (VEq (ANAdd (ANSub x y) y) x)))
+      (fn y V hy (mem y VNat) h (ANLe y VEmpty)
+        (let P (fn i V (VEq (ANAdd (ANSub VEmpty i) i) VEmpty))
+          (h (P y)
+            (fn e (VEq y VEmpty)
+              (VSym y VEmpty e P
+                (VTrans (ANAdd (ANSub VEmpty VEmpty) VEmpty) (ANSub VEmpty VEmpty) VEmpty
+                  (ANAddZero t inf (ANSub VEmpty VEmpty)
+                    (ANSubNat t inf VEmpty (VNBase t inf) VEmpty (VNBase t inf)))
+                  (ANSubZero t inf VEmpty (VNBase t inf)))))
+            (fn a (mem y VEmpty) (VVoid t y a (P y))))))
+      (fn x V hx (mem x VNat) h (ANLe VEmpty (VNext x))
+        (let u (VNext x) (let hu (VNNext t inf x hx)
+          (VTrans (ANAdd (ANSub u VEmpty) VEmpty) (ANSub u VEmpty) u
+            (ANAddZero t inf (ANSub u VEmpty) (ANSubNat t inf u hu VEmpty (VNBase t inf)))
+            (ANSubZero t inf u hu)))))
+      (fn x V y V hx (mem x VNat) hy (mem y VNat)
+          ih (-> (ANLe y x) (VEq (ANAdd (ANSub x y) y) x)) h (ANLe (VNext y) (VNext x))
+        (let d (ANSub x y) (let e (ANSub (VNext x) (VNext y))
+          (VTrans (ANAdd e (VNext y)) (ANAdd d (VNext y)) (VNext x)
+            (VCong (ANPlus (VNext y)) e d (ANSubCancel t inf x y hx hy))
+            (VTrans (ANAdd d (VNext y)) (VNext (ANAdd d y)) (VNext x)
+              (ANAddNext t inf d y (ANSubNat t inf x hx y hy) hy)
+              (VCong VNext (ANAdd d y) x (ih (ANLeDown t inf y x hy hx h)))))))))))
+(thm ANUndo
+  (-> VTheory VInfinity (Pi r V y V
+    (-> (mem r VNat) (mem y VNat) (VEq (ANSub (ANAdd r y) y) r))))
+  (fn t VTheory inf VInfinity r V y V hr (mem r VNat) hy (mem y VNat)
+    (VNInduct t inf (fn i V (VEq (ANSub (ANAdd r i) i) r))
+      (VTrans (ANSub (ANAdd r VEmpty) VEmpty) (ANAdd r VEmpty) r
+        (ANSubZero t inf (ANAdd r VEmpty) (ANAddNat t inf r hr VEmpty (VNBase t inf)))
+        (ANAddZero t inf r hr))
+      (fn i V hi (mem i VNat) ih (VEq (ANSub (ANAdd r i) i) r)
+        (let x (ANAdd r i)
+          (VSym (ANAdd r (VNext i)) (VNext x) (ANAddNext t inf r i hr hi)
+            (fn a V (VEq (ANSub a (VNext i)) r))
+            (VTrans (ANSub (VNext x) (VNext i)) (ANSub x i) r
+              (ANSubCancel t inf x i (ANAddNat t inf r hr i hi) hi) ih))))
+      y hy)))
+(def ANDifference (-> V V V Prop)
+  (fn x V y V r V
+    (Or (And (mem y x) (VEq (ANAdd r y) x)) (And (ANLe x y) (VEq r VEmpty)))))
+(thm ANDifferenceTotal
+  (-> VTheory VInfinity (Pi x V y V
+    (-> (mem x VNat) (mem y VNat) (ANDifference x y (ANSub x y)))))
+  (fn t VTheory inf VInfinity x V y V hx (mem x VNat) hy (mem y VNat)
+    (let A (And (mem y x) (VEq (ANAdd (ANSub x y) y) x))
+      (let B (And (ANLe x y) (VEq (ANSub x y) VEmpty))
+        (ANTrichotomy t inf x y hx hy (Or A B)
+          (fn h (ANLe x y) (inr A B
+            (pair (ANLe x y) (VEq (ANSub x y) VEmpty) h (ANSubSaturate t inf x y hx hy h))))
+          (fn h (mem y x) (inl A B
+            (pair (mem y x) (VEq (ANAdd (ANSub x y) y) x)
+              h (ANRestore t inf x y hx hy (ANLeLt y x h))))))))))
+(thm ANEvalDifference
+  (-> VTheory VInfinity (Pi d V p V (-> (ANQualPred p) (ANQualSub d p)
+    (Pi x V y V r V
+      (-> (mem x VNat) (mem y VNat) (mem r VNat) (ANDifference x y r) (VEq (VApply2 d x y) r))))))
+  (fn t VTheory inf VInfinity d V p V hp (ANQualPred p) hd (ANQualSub d p)
+      x V y V r V hx (mem x VNat) hy (mem y VNat) hr (mem r VNat) h (ANDifference x y r)
+    (let P (VEq (ANSub x y) r)
+      (VTrans (VApply2 d x y) (ANSub x y) r (ANEvalSub t inf d p hp hd x y hx hy)
+        (h P
+          (fn a (And (mem y x) (VEq (ANAdd r y) x))
+            (a P (fn lt (mem y x) e (VEq (ANAdd r y) x)
+              (e (fn i V (VEq (ANSub i y) r)) (ANUndo t inf r y hr hy)))))
+          (fn a (And (ANLe x y) (VEq r VEmpty))
+            (a P (fn le (ANLe x y) e (VEq r VEmpty)
+              (VTrans (ANSub x y) VEmpty r
+                (ANSubSaturate t inf x y hx hy le) (VSym r VEmpty e))))))))))
+
+; Word bounds. K stands for MAX_NUM. This section proves arithmetic guard
+; implications over omega, for any K. It does not model the representation
+; or instruction semantics of usize. In particular a division result q
+; must satisfy the lower half of the division specification (m*q <= K).
+(thm ANSuccBound
+  (-> VTheory VInfinity (Pi x V K V
+    (-> (mem K VNat) (mem x K) (ANLe (VNext x) K))))
+  (fn t VTheory inf VInfinity x V K V hK (mem K VNat) h (mem x K)
+    (VNMember t K (VNext x) (ANLtUp t inf x K hK h) (ANLe (VNext x) K)
+      (ANLeLt (VNext x) K)
+      (fn e (VEq (VNext x) K) (e (ANLe (VNext x)) (ANLeRefl (VNext x)))))))
+(thm ANAddLeftMono
+  (-> VTheory VInfinity (Pi x V y V z V
+    (-> (mem x VNat) (mem y VNat) (mem z VNat) (ANLe x y)
+      (ANLe (ANAdd x z) (ANAdd y z)))))
+  (fn t VTheory inf VInfinity x V y V z V hx (mem x VNat) hy (mem y VNat) hz (mem z VNat) h (ANLe x y)
+    (VNInduct t inf (fn i V (ANLe (ANAdd x i) (ANAdd y i)))
+      (VSym (ANAdd x VEmpty) x (ANAddZero t inf x hx) (fn i V (ANLe i (ANAdd y VEmpty)))
+        (VSym (ANAdd y VEmpty) y (ANAddZero t inf y hy) (ANLe x) h))
+      (fn i V hi (mem i VNat) ih (ANLe (ANAdd x i) (ANAdd y i))
+        (let u (ANAdd x i) (let v (ANAdd y i)
+          (VSym (ANAdd x (VNext i)) (VNext u) (ANAddNext t inf x i hx hi)
+            (fn j V (ANLe j (ANAdd y (VNext i))))
+            (VSym (ANAdd y (VNext i)) (VNext v) (ANAddNext t inf y i hy hi)
+              (ANLe (VNext u)) (ANLeUp t inf u v (ANAddNat t inf y hy i hi) ih))))))
+      z hz)))
+(thm ANAddBound
+  (-> VTheory VInfinity (Pi K V m V n V
+    (-> (mem K VNat) (mem m VNat) (mem n VNat) (ANLe n K) (ANLe m (ANSub K n))
+        (ANLe (ANAdd m n) K))))
+  (fn t VTheory inf VInfinity K V m V n V hK (mem K VNat) hm (mem m VNat) hn (mem n VNat)
+      h (ANLe n K) test (ANLe m (ANSub K n))
+    (ANRestore t inf K n hK hn h (ANLe (ANAdd m n))
+      (ANAddLeftMono t inf m (ANSub K n) n hm (ANSubNat t inf K hK n hn) hn test))))
+(def ANMono (-> ANFn Prop)
+  (fn f ANFn (Pi x V y V (-> (mem x VNat) (mem y VNat) (ANLe x y) (ANLe (f x) (f y))))))
+(thm ANMonoFromSteps
+  (-> VTheory VInfinity (Pi f ANFn
+    (-> (ANClosed f) (Pi i V (-> (mem i VNat) (ANLe (f i) (f (VNext i))))) (ANMono f))))
+  (fn t VTheory inf VInfinity f ANFn hf (ANClosed f)
+      s (Pi i V (-> (mem i VNat) (ANLe (f i) (f (VNext i)))))
+      x V y V hx (mem x VNat) hy (mem y VNat) h (ANLe x y)
+    (VNInduct t inf (fn i V (-> (ANLe x i) (ANLe (f x) (f i))))
+      (fn a (ANLe x VEmpty)
+        (a (ANLe (f x) (f VEmpty))
+          (fn e (VEq x VEmpty) (e (fn j V (ANLe (f x) (f j))) (ANLeRefl (f x))))
+          (fn d (mem x VEmpty) (VVoid t x d (ANLe (f x) (f VEmpty))))))
+      (fn i V hi (mem i VNat) ih (-> (ANLe x i) (ANLe (f x) (f i))) a (ANLe x (VNext i))
+        (a (ANLe (f x) (f (VNext i)))
+          (fn e (VEq x (VNext i)) (e (fn j V (ANLe (f x) (f j))) (ANLeRefl (f x))))
+          (fn d (mem x (VNext i))
+            (ANLeTrans t inf (f x) (f i) (f (VNext i)) (hf (VNext i) (VNNext t inf i hi))
+              (ih (VNMember t i x d (ANLe x i) (ANLeLt x i)
+                (fn e (VEq x i) (e (ANLe x) (ANLeRefl x)))))
+              (s i hi)))))
+      y hy h)))
+(thm ANAddRightMono
+  (-> VTheory VInfinity (Pi x V (-> (mem x VNat) (ANMono (ANAdd x)))))
+  (fn t VTheory inf VInfinity x V hx (mem x VNat)
+    (ANMonoFromSteps t inf (ANAdd x) (ANAddNat t inf x hx)
+      (fn i V hi (mem i VNat)
+        (let y (ANAdd x i)
+          (VSym (ANAdd x (VNext i)) (VNext y) (ANAddNext t inf x i hx hi)
+            (ANLe y) (ANLeLt y (VNext y) (VNLess t y))))))))
+(thm ANMulZero
+  (-> VTheory VInfinity (Pi x V (VEq (ANMul x VEmpty) VEmpty)))
+  (fn t VTheory inf VInfinity x V (ANZero t inf VEmpty (ANPlus x) (VNBase t inf))))
+(thm ANMulNext
+  (-> VTheory VInfinity (Pi x V y V (-> (mem x VNat) (mem y VNat)
+    (VEq (ANMul x (VNext y)) (ANAdd (ANMul x y) x)))))
+  (fn t VTheory inf VInfinity x V y V hx (mem x VNat)
+    (ANNext t inf VEmpty (ANPlus x) y (VNBase t inf) (ANPlusNat t inf x hx))))
+(thm ANMulLeftZero
+  (-> VTheory VInfinity (Pi y V (-> (mem y VNat) (VEq (ANMul VEmpty y) VEmpty))))
+  (fn t VTheory inf VInfinity
+    (VNInduct t inf (fn i V (VEq (ANMul VEmpty i) VEmpty)) (ANMulZero t inf VEmpty)
+      (fn i V hi (mem i VNat) ih (VEq (ANMul VEmpty i) VEmpty)
+        (let x (ANMul VEmpty i)
+          (VTrans (ANMul VEmpty (VNext i)) (ANAdd x VEmpty) VEmpty
+            (ANMulNext t inf VEmpty i (VNBase t inf) hi)
+            (VTrans (ANAdd x VEmpty) x VEmpty
+              (ANAddZero t inf x (ANMulNat t inf VEmpty (VNBase t inf) i hi)) ih)))))))
+(thm ANMulRightMono
+  (-> VTheory VInfinity (Pi x V (-> (mem x VNat) (ANMono (ANMul x)))))
+  (fn t VTheory inf VInfinity x V hx (mem x VNat)
+    (ANMonoFromSteps t inf (ANMul x) (ANMulNat t inf x hx)
+      (fn i V hi (mem i VNat)
+        (let y (ANMul x i) (let hy (ANMulNat t inf x hx i hi)
+          (VSym (ANMul x (VNext i)) (ANAdd y x) (ANMulNext t inf x i hx hi)
+            (ANLe y)
+            (ANAddZero t inf y hy (fn j V (ANLe j (ANAdd y x)))
+              (ANAddRightMono t inf y hy VEmpty x (VNBase t inf) hx (ANZeroLeast t inf x hx))))))))))
+(thm ANMulLeftMono
+  (-> VTheory VInfinity (Pi z V (-> (mem z VNat) (ANMono (ANTimes z)))))
+  (fn t VTheory inf VInfinity z V hz (mem z VNat)
+      x V y V hx (mem x VNat) hy (mem y VNat) h (ANLe x y)
+    (VNInduct t inf (fn i V (ANLe (ANMul x i) (ANMul y i)))
+      (VSym (ANMul x VEmpty) VEmpty (ANMulZero t inf x) (fn i V (ANLe i (ANMul y VEmpty)))
+        (VSym (ANMul y VEmpty) VEmpty (ANMulZero t inf y) (ANLe VEmpty) (ANLeRefl VEmpty)))
+      (fn i V hi (mem i VNat) ih (ANLe (ANMul x i) (ANMul y i))
+        (let a (ANMul x i) (let b (ANMul y i) (let hb (ANMulNat t inf y hy i hi)
+          (VSym (ANMul x (VNext i)) (ANAdd a x) (ANMulNext t inf x i hx hi)
+            (fn j V (ANLe j (ANMul y (VNext i))))
+            (VSym (ANMul y (VNext i)) (ANAdd b y) (ANMulNext t inf y i hy hi)
+              (ANLe (ANAdd a x))
+              (ANLeTrans t inf (ANAdd a x) (ANAdd b x) (ANAdd b y)
+                (ANAddNat t inf b hb y hy)
+                (ANAddLeftMono t inf a b x (ANMulNat t inf x hx i hi) hb hx ih)
+                (ANAddRightMono t inf b hb x y hx hy h))))))))
+      z hz)))
+
+; The division may be skipped only for m=0. Otherwise q is the result
+; of K/m and the check permits n<=q. The remainder identity is enough
+; for soundness, without having to assume a bound on the remainder.
+; The multiplier is on the left in m*n, and on the right in r*=m.
+(def ANMulGuard (-> V V V ANFn Prop)
+  (fn K V m V n V f ANFn
+    (Or (VEq m VEmpty)
+      (Pi p Prop (-> (Pi q V r V (-> (mem q VNat) (mem r VNat)
+        (VEq (ANAdd (f q) r) K) (ANLe n q) p)) p)))))
+(thm ANGuardBound
+  (-> VTheory VInfinity (Pi K V m V n V f ANFn
+    (-> (mem K VNat) (mem n VNat) (ANClosed f) (ANMono f)
+        (-> (VEq m VEmpty) (VEq (f n) VEmpty)) (ANMulGuard K m n f)
+        (ANLe (f n) K))))
+  (fn t VTheory inf VInfinity K V m V n V f ANFn hK (mem K VNat) hn (mem n VNat)
+      hf (ANClosed f) mono (ANMono f) zero (-> (VEq m VEmpty) (VEq (f n) VEmpty))
+      test (ANMulGuard K m n f)
+    (test (ANLe (f n) K)
+      (fn e (VEq m VEmpty)
+        (VSym (f n) VEmpty (zero e) (fn i V (ANLe i K)) (ANZeroLeast t inf K hK)))
+      (fn h (Pi p Prop (-> (Pi q V r V (-> (mem q VNat) (mem r VNat)
+              (VEq (ANAdd (f q) r) K) (ANLe n q) p)) p))
+        (h (ANLe (f n) K)
+          (fn q V r V hq (mem q VNat) hr (mem r VNat) eq (VEq (ANAdd (f q) r) K) le (ANLe n q)
+            (let x (f q) (let hx (hf q hq)
+              (ANLeTrans t inf (f n) x K hK (mono n q hn hq le)
+                (eq (ANLe x)
+                  (ANAddZero t inf x hx (fn i V (ANLe i (ANAdd x r)))
+                    (ANAddRightMono t inf x hx VEmpty r (VNBase t inf) hr
+                      (ANZeroLeast t inf r hr)))))))))))))
+(thm ANMulBound
+  (-> VTheory VInfinity (Pi K V m V n V
+    (-> (mem K VNat) (mem m VNat) (mem n VNat) (ANMulGuard K m n (ANMul m))
+        (ANLe (ANMul m n) K))))
+  (fn t VTheory inf VInfinity K V m V n V hK (mem K VNat) hm (mem m VNat) hn (mem n VNat)
+    (ANGuardBound t inf K m n (ANMul m) hK hn (ANMulNat t inf m hm) (ANMulRightMono t inf m hm)
+      (fn e (VEq m VEmpty)
+        (VSym m VEmpty e (fn i V (VEq (ANMul i n) VEmpty)) (ANMulLeftZero t inf n hn))))))
+(thm ANTimesBound
+  (-> VTheory VInfinity (Pi K V m V r V
+    (-> (mem K VNat) (mem m VNat) (mem r VNat) (ANMulGuard K m r (ANTimes m))
+        (ANLe (ANMul r m) K))))
+  (fn t VTheory inf VInfinity K V m V r V hK (mem K VNat) hm (mem m VNat) hr (mem r VNat)
+    (ANGuardBound t inf K m r (ANTimes m) hK hr (ANTimesNat t inf m hm) (ANMulLeftMono t inf m hm)
+      (fn e (VEq m VEmpty)
+        (VSym m VEmpty e (fn i V (VEq (ANMul r i) VEmpty)) (ANMulZero t inf r))))))
+
+; Each successful iteration is checked at the old accumulator. The bound
+; n<=64 only restricts which traces evaluate can take, so the argument
+; works for arbitrary loop lengths. A failed guard is not a transition.
+(def ANLoopStep (-> V V VNRel Prop)
+  (fn K V m V P VNRel (Pi i V r V (-> (P i r) (ANMulGuard K m r (ANTimes m))
+    (P (VNext i) (ANMul r m))))))
+(def ANLoop (-> V V VNRel)
+  (fn K V m V n V r V (Pi P VNRel (-> (P VEmpty ANOne) (ANLoopStep K m P) (P n r)))))
+(thm ANLoopInit (Pi K V m V (ANLoop K m VEmpty ANOne))
+  (fn K V m V P VNRel b (P VEmpty ANOne) s (ANLoopStep K m P) b))
+(thm ANLoopAdvance (Pi K V m V (ANLoopStep K m (ANLoop K m)))
+  (fn K V m V n V r V g (ANLoop K m n r) test (ANMulGuard K m r (ANTimes m))
+      P VNRel b (P VEmpty ANOne) s (ANLoopStep K m P) (s n r (g P b s) test)))
+(def ANInvariant (-> V V VNRel)
+  (fn K V m V i V r V
+    (And (mem i VNat) (And (mem r VNat) (And (ANLe r K) (VEq (ANPow m i) r))))))
+(thm ANLoopInvariant
+  (-> VTheory VInfinity (Pi K V m V
+    (-> (mem K VNat) (mem m VNat) (ANLe ANOne K)
+      (Pi n V r V (-> (ANLoop K m n r) (ANInvariant K m n r))))))
+  (fn t VTheory inf VInfinity K V m V hK (mem K VNat) hm (mem m VNat) h1 (ANLe ANOne K)
+      n V r V run (ANLoop K m n r)
+    (let P (ANInvariant K m) (let Q (fn i V a V (And (ANLe a K) (VEq (ANPow m i) a)))
+      (run P
+        (pair (mem VEmpty VNat) (And (mem ANOne VNat) (Q VEmpty ANOne)) (VNBase t inf)
+          (pair (mem ANOne VNat) (Q VEmpty ANOne) (ANOneNat t inf)
+            (pair (ANLe ANOne K) (VEq (ANPow m VEmpty) ANOne) h1
+              (ANZero t inf ANOne (ANTimes m) (ANOneNat t inf)))))
+        (fn i V a V h (P i a) test (ANMulGuard K m a (ANTimes m))
+          (let j (VNext i) (let b (ANMul a m)
+            (h (P j b) (fn hi (mem i VNat) rest (And (mem a VNat) (Q i a))
+              (rest (P j b) (fn ha (mem a VNat) good (Q i a)
+                (pair (mem j VNat) (And (mem b VNat) (Q j b)) (VNNext t inf i hi)
+                  (pair (mem b VNat) (Q j b) (ANMulNat t inf a ha m hm)
+                    (pair (ANLe b K) (VEq (ANPow m j) b) (ANTimesBound t inf K m a hK hm ha test)
+                      (VTrans (ANPow m j) (ANMul (ANPow m i) m) b
+                        (ANNext t inf ANOne (ANTimes m) i (ANOneNat t inf) (ANTimesNat t inf m hm) hi)
+                        (VCong (ANTimes m) (ANPow m i) a
+                          (right (ANLe a K) (VEq (ANPow m i) a) good))))))))))))))))))
+(thm ANEvalLoop
+  (-> VTheory VInfinity (Pi p V u V a V K V m V n V r V
+    (-> (ANQualAdd a) (ANQualMul u a) (ANQualPow p u) (mem K VNat) (mem m VNat)
+      (ANLe ANOne K) (ANLoop K m n r)
+      (And (mem r VNat) (And (ANLe r K) (VEq (VApply2 p m n) r))))))
+  (fn t VTheory inf VInfinity p V u V a V K V m V n V r V
+      ha (ANQualAdd a) hu (ANQualMul u a) hp (ANQualPow p u) hK (mem K VNat) hm (mem m VNat)
+      h1 (ANLe ANOne K) run (ANLoop K m n r)
+    (let Q (And (ANLe r K) (VEq (ANPow m n) r))
+      (let G (And (ANLe r K) (VEq (VApply2 p m n) r))
+        (ANLoopInvariant t inf K m hK hm h1 n r run (And (mem r VNat) G)
+          (fn hn (mem n VNat) rest (And (mem r VNat) Q)
+            (rest (And (mem r VNat) G) (fn hr (mem r VNat) good Q
+              (pair (mem r VNat) G hr
+                (pair (ANLe r K) (VEq (VApply2 p m n) r)
+                  (left (ANLe r K) (VEq (ANPow m n) r) good)
+                  (VTrans (VApply2 p m n) (ANPow m n) r
+                    (ANEvalPow t inf p u a ha hu hp m n hm hn)
+                    (right (ANLe r K) (VEq (ANPow m n) r) good))))))))))))
+(thm ANSubBound
+  (-> VTheory VInfinity (Pi K V x V y V r V
+    (-> (mem K VNat) (mem x VNat) (mem y VNat) (mem r VNat) (ANLe x K)
+      (ANDifference x y r) (ANLe r K))))
+  (fn t VTheory inf VInfinity K V x V y V r V hK (mem K VNat) hx (mem x VNat)
+      hy (mem y VNat) hr (mem r VNat) bound (ANLe x K) h (ANDifference x y r)
+    (h (ANLe r K)
+      (fn a (And (mem y x) (VEq (ANAdd r y) x))
+        (a (ANLe r K) (fn lt (mem y x) e (VEq (ANAdd r y) x)
+          (ANLeTrans t inf r x K hK
+            (e (ANLe r)
+              (ANAddZero t inf r hr (fn i V (ANLe i (ANAdd r y)))
+                (ANAddRightMono t inf r hr VEmpty y (VNBase t inf) hy (ANZeroLeast t inf y hy))))
+            bound))))
+      (fn a (And (ANLe x y) (VEq r VEmpty))
+        (VSym r VEmpty (right (ANLe x y) (VEq r VEmpty) a)
+          (fn i V (ANLe i K)) (ANZeroLeast t inf K hK))))))
+
+; The six possible successful binary reductions. This is a semantic
+; relation, with a single denotation op of the selected constant. It
+; still requires that the actual successful open comparisons imply the
+; stated equalities and that the machine primitives implement the
+; mathematical operations. Head reductions of both operands are explicit.
+(thm ANBranchUnique
+  (Pi P Prop r V s V yes V no V
+    (-> (ANBranch P r yes no) (ANBranch P s yes no) (VEq r s)))
+  (fn P Prop r V s V yes V no V h (ANBranch P r yes no) k (ANBranch P s yes no)
+    (let G (VEq r s)
+      (h G
+        (fn a (And P (VEq r yes))
+          (a G (fn p P e (VEq r yes)
+            (k G
+              (fn b (And P (VEq s yes))
+                (VTrans r yes s e (VSym s yes (right P (VEq s yes) b))))
+              (fn b (And (Not P) (VEq s no)) (left (Not P) (VEq s no) b p G))))))
+        (fn a (And (Not P) (VEq r no))
+          (a G (fn n (Not P) e (VEq r no)
+            (k G
+              (fn b (And P (VEq s yes)) (n (left P (VEq s yes) b) G))
+              (fn b (And (Not P) (VEq s no))
+                (VTrans r no s e (VSym s no (right (Not P) (VEq s no) b))))))))))))
+(def ANReturns (-> V V V V Prop)
+  (fn op V m V n V r V
+    (Pi G Prop
+      (-> (-> (ANQualAdd op) (VEq (ANAdd m n) r) G)
+          (Pi a V (-> (ANQualAdd a) (ANQualMul op a) (VEq (ANMul m n) r) G))
+          (Pi a V u V K V (-> (ANQualAdd a) (ANQualMul u a) (ANQualPow op u)
+            (mem K VNat) (ANLe ANOne K) (ANLoop K m n r) G))
+          (Pi yes V no V (-> (ANQualLe op yes no) (ANBranch (ANLe m n) r yes no) G))
+          (Pi yes V no V (-> (ANQualEq op yes no) (ANBranch (VEq m n) r yes no) G))
+          (Pi p V (-> (ANQualPred p) (ANQualSub op p) (mem r VNat) (ANDifference m n r) G))
+          G))))
+(thm ANEvaluate
+  (-> VTheory VInfinity (Pi op V x V y V m V n V r V
+    (-> (VEq x m) (VEq y n) (mem m VNat) (mem n VNat) (ANReturns op m n r)
+      (VEq (VApply2 op x y) r))))
+  (fn t VTheory inf VInfinity op V x V y V m V n V r V
+      hx (VEq x m) hy (VEq y n) hm (mem m VNat) hn (mem n VNat) result (ANReturns op m n r)
+    (let v (VApply2 op m n)
+      (VTrans (VApply2 op x y) v r
+        (VAppCong (VApp op x) (VApp op m) y n (VCong (VApp op) x m hx) hy)
+        (result (VEq v r)
+          (fn h (ANQualAdd op) e (VEq (ANAdd m n) r)
+            (VTrans v (ANAdd m n) r (ANEvalAdd t inf op h m n hm hn) e))
+          (fn a V ha (ANQualAdd a) h (ANQualMul op a) e (VEq (ANMul m n) r)
+            (VTrans v (ANMul m n) r (ANEvalMul t inf op a ha h m n hm hn) e))
+          (fn a V u V K V ha (ANQualAdd a) hu (ANQualMul u a) h (ANQualPow op u)
+              hK (mem K VNat) h1 (ANLe ANOne K) run (ANLoop K m n r)
+            (right (ANLe r K) (VEq v r)
+              (right (mem r VNat) (And (ANLe r K) (VEq v r))
+                (ANEvalLoop t inf op u a K m n r ha hu h hK hm h1 run))))
+          (fn yes V no V h (ANQualLe op yes no) b (ANBranch (ANLe m n) r yes no)
+            (ANBranchUnique (ANLe m n) v r yes no (ANEvalLe t inf op yes no h m n hm hn) b))
+          (fn yes V no V h (ANQualEq op yes no) b (ANBranch (VEq m n) r yes no)
+            (ANBranchUnique (VEq m n) v r yes no (ANEvalEq t inf op yes no h m n hm hn) b))
+          (fn p V hp (ANQualPred p) h (ANQualSub op p) hr (mem r VNat) d (ANDifference m n r)
+            (ANEvalDifference t inf op p hp h m n r hm hn hr d)))))))

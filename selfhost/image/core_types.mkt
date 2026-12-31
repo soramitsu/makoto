@@ -1,0 +1,1037 @@
+// Types, operation tables and canonical names of one Core program in an
+// image. Every function takes the image first. `ty` is the address of a
+// Ty block, `at` the address of the named record, and an operation is its
+// ordinal in core_ids. A malformed identity stops the program: check the
+// identities first (the validator does) or decode only validated Core.
+//
+//   Text        put, put_text, put_number, put_name append to a buffer.
+//               is_word compares a string identity with a table entry.
+//   Integers    int_bits, int_signed, int_wide, int_name, int_named,
+//               int_min, int_max, int_contains, canonical_decimal
+//   Types       ty_tag, ty_child, ty_ordinal, ty_unit, ty_one, ty_int, ty_array, same_type,
+//               is_spec_only, is_02_head, mentions_02, spec_field_base,
+//               base, int_base, is_scalar, display, canonical_type
+//   Items       type_name, payload_list, payload_count, has_origin
+//   Outcomes    outcomes, single_outcome: whether a call can only have
+//               one result (ch. 02 section 10.2)
+//   Effects     effect_name, effect_set, effects_canonical. A set is a
+//               u64 with bit e for effect ordinal e.
+//   Operations  host_name, host_params, host_effects, host_02, host_crypto,
+//               heap_name, heap_arity, sync_name, sync_arity, sync_atomic,
+//               intrinsic_name, intrinsic_effects, intrinsic_02,
+//               signature (formals, modes and result at type arguments)
+//   Kinds       stmt_name, stmt_02, rvalue_02, spec_02, is_shift,
+//               is_comparison, can_fault
+//   Trees       spec_children, spec_nodes, spec_calls, spec_binders, pattern_binders
+//   Names       instance_name, closure_name, fn_type_name, impl_method_name,
+//               inherent_method_name
+//
+// Types that no declaration contains are appended to the image by ty_unit,
+// ty_one, ty_int and ty_array. Compare types with same_type, never by address.
+use image::Image;
+use image::node;
+use image::list;
+use image::get;
+use image::len;
+use image::item;
+use image::tag;
+use image::payload;
+use core_ids::PROGRAM_TYPES;
+use core_ids::QNAME_MODULE;
+use core_ids::QNAME_NAME;
+use core_ids::INTTY_U8;
+use core_ids::INTTY_U16;
+use core_ids::INTTY_U32;
+use core_ids::INTTY_U64;
+use core_ids::INTTY_USIZE;
+use core_ids::INTTY_I8;
+use core_ids::INTTY_I16;
+use core_ids::INTTY_I32;
+use core_ids::INTTY_I64;
+use core_ids::INTTY_U128;
+use core_ids::INTTY_I128;
+use core_ids::TY_UNIT;
+use core_ids::TY_BOOL;
+use core_ids::TY_INT;
+use core_ids::TY_ARRAY;
+use core_ids::TY_SLICE;
+use core_ids::TY_OPTION;
+use core_ids::TY_STRUCT;
+use core_ids::TY_ENUM;
+use core_ids::TY_REFINED;
+use core_ids::TY_MATHINT;
+use core_ids::TY_MATHNAT;
+use core_ids::TY_SEQ;
+use core_ids::TY_BOX;
+use core_ids::TY_VEC;
+use core_ids::TY_SHARED;
+use core_ids::TY_MUTEX;
+use core_ids::TY_ATOMIC;
+use core_ids::TY_TASK;
+use core_ids::TY_MATHMAP;
+use core_ids::TY_MATHSET;
+use core_ids::TY_BIGINT;
+use core_ids::TY_BIGUINT;
+use core_ids::MAPTY_1;
+use core_ids::TYPEDEF_STRUCT;
+use core_ids::TYPEDEF_ENUM;
+use core_ids::TYPEDEF_REFINE;
+use core_ids::REFINEDEF_BASE;
+use core_ids::REFINEDEF_NAME;
+use core_ids::TYPEORIGIN_TUPLE;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::STRUCTDEF_NAME;
+use core_ids::STRUCTDEF_ORIGIN;
+use core_ids::ENUMDEF_NAME;
+use core_ids::ENUMDEF_PAYLOADS;
+use core_ids::ENUMDEF_VARIANTS;
+use core_ids::ARRAYTY_1;
+use core_ids::FIELDDEF_TY;
+use core_ids::LOCALDECL_TY;
+use core_ids::SPEC_KIND;
+use core_ids::SPECKIND_BIGBITS;
+use core_ids::SPECKIND_CALL;
+use core_ids::SPECKIND_MATCH;
+use core_ids::SPECKIND_LET;
+use core_ids::SPECKIND_FORALL;
+use core_ids::SPECKIND_EXISTS;
+use core_ids::SPECKIND_VARIANT;
+use core_ids::SPECKIND_MAPEMPTY;
+use core_ids::SPECVARIANT_2;
+use core_ids::SPECBIND_BINDERS;
+use core_ids::SPECPATTERN_SOME;
+use core_ids::SPECPATTERN_BIND;
+use core_ids::SPECPAIR_0;
+use core_ids::SPECPAIR_1;
+use core_ids::SPECCALL_0;
+use core_ids::SPECMATCH_0;
+use core_ids::SPECMATCH_1;
+use core_ids::SPECLET_0;
+use core_ids::QUANTIFIER_0;
+use core_ids::QUANTIFIER_1;
+use core_ids::BINDER_RANGE;
+use core_ids::SPECARM_BODY;
+use core_ids::SPECARM_PATTERN;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_RET;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::EFFECT_IO;
+use core_ids::EFFECT_ALLOC;
+use core_ids::EFFECT_ENV;
+use core_ids::EFFECT_THREAD;
+use core_ids::INTRINSIC_READBYTE;
+use core_ids::INTRINSIC_HOST;
+use core_ids::INTRINSIC_HEAP;
+use core_ids::INTRINSIC_SYNC;
+use core_ids::HEAPOP_VECTRYRESERVE;
+use core_ids::HEAPOP_BOXTRYNEW;
+use core_ids::HEAPOP_SHAREDTRYNEW;
+use core_ids::HEAPOP_VECENVCOPY;
+use core_ids::HEAPOP_ENVLOOKUP;
+use core_ids::SYNCOP_TASKYIELD;
+use core_ids::SYNCOP_TASKCURRENT;
+use core_ids::SYNCOP_RUNTIMEWORKERS;
+use core_ids::SYNCOP_MUTEXNEW;
+use core_ids::SYNCOP_MUTEXINTOINNER;
+use core_ids::SYNCOP_ATOMICNEW;
+use core_ids::HOSTOP_X25519PUBLIC;
+use core_ids::HOSTOP_BLSSIGN;
+use core_ids::HOSTOP_ENVGET;
+use core_ids::STMTKIND_BREAK;
+use core_ids::RVALUE_VARIANT;
+use core_ids::RVALUE_TAG;
+use core_ids::RVVARIANT_FIELDS;
+use core_ids::BINOP_MUL;
+use core_ids::BINOP_DIV;
+use core_ids::BINOP_REM;
+use core_ids::BINOP_SHL;
+use core_ids::BINOP_SHR;
+use core_ids::BINOP_EQ;
+use core_ids::PROJ_DEREF;
+
+// ---- Text ------------------------------------------------------------------
+
+pub fn put(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    let ok = vec_try_reserve(&mut out,text.len());
+    assert ok;
+    vec_extend_from_slice(&mut out,&text);
+}
+
+pub fn put_text(p: &Image, id: u64, out: &mut Vec<u8>) uses alloc {
+    let k = id as usize;
+    put(&mut out,&p.bytes[p.starts[k]..p.starts[k+1]]);
+}
+
+pub fn put_number(n: u64, out: &mut Vec<u8>) uses alloc {
+    let mut digits = [0u8; 20];
+    let mut at = 20usize;
+    let mut left = n;
+    while at > 0 {
+        at -= 1;
+        digits[at] = 48 + (left%10) as u8;
+        left = left/10;
+        if left == 0 { break; }
+    }
+    put(&mut out,&digits[at..20]);
+}
+
+// `module::name` of a QName record.
+pub fn put_name(p: &Image, name: u64, out: &mut Vec<u8>) uses alloc {
+    put_text(&p,get(&p,name,QNAME_MODULE),&mut out);
+    put(&mut out,b"::");
+    put_text(&p,get(&p,name,QNAME_NAME),&mut out);
+}
+
+// The tables below hold one entry per ordinal, separated by spaces.
+fn word_start(table: &[u8], k: u64) -> usize {
+    let mut at = 0usize;
+    let mut left = k;
+    while left > 0 {
+        while table[at] != 32 { at += 1; }
+        at += 1;
+        left -= 1;
+    }
+    at
+}
+
+fn word_end(table: &[u8], start: usize) -> usize {
+    let mut at = start;
+    while at < table.len() && table[at] != 32 { at += 1; }
+    at
+}
+
+pub fn put_word(table: &[u8], k: u64, out: &mut Vec<u8>) uses alloc {
+    let a = word_start(&table,k);
+    let b = word_end(&table,a);
+    put(&mut out,&table[a..b]);
+}
+
+// The ordinal of a string in a table, or None.
+pub fn find_word(p: &Image, table: &[u8], id: u64) -> Option<u64> {
+    let mut at = 0usize;
+    let mut k = 0u64;
+    while at < table.len() {
+        let end = word_end(&table,at);
+        if image::is_text(&p,id,&table[at..end]) { return Some(k); }
+        at = end+1;
+        k += 1;
+    }
+    None
+}
+
+// ---- Integers --------------------------------------------------------------
+
+pub fn int_bits(k: u64) -> u32 {
+    if k == INTTY_U8 || k == INTTY_I8 { return 8; }
+    if k == INTTY_U16 || k == INTTY_I16 { return 16; }
+    if k == INTTY_U32 || k == INTTY_I32 { return 32; }
+    if k == INTTY_U128 || k == INTTY_I128 { return 128; }
+    64
+}
+
+pub fn int_signed(k: u64) -> bool { (k >= INTTY_I8 && k <= INTTY_I64) || k == INTTY_I128 }
+pub fn int_wide(k: u64) -> bool { k == INTTY_U128 || k == INTTY_I128 }
+
+pub fn int_name(k: u64, out: &mut Vec<u8>) uses alloc {
+    put_word(b"u8 u16 u32 u64 usize i8 i16 i32 i64 u128 i128",k,&mut out);
+}
+
+// Any integer keyword of the 0.2 profile. Test int_wide for 0.1.
+pub fn int_named(p: &Image, id: u64) -> Option<u64> {
+    find_word(&p,b"u8 u16 u32 u64 usize i8 i16 i32 i64 u128 i128",id)
+}
+
+pub fn int_min(k: u64) -> i128 {
+    if !int_signed(k) { return 0; }
+    if k == INTTY_I128 { return i128::MIN; }
+    let one = 1i128;
+    0-(one << (int_bits(k)-1))
+}
+
+// The largest value. That of u128 does not fit an i128, so callers test
+// int_wide or use int_contains.
+pub fn int_max(k: u64) -> u128 {
+    if k == INTTY_U128 { return u128::MAX; }
+    let one = 1u128;
+    let bits = if int_signed(k) { int_bits(k)-1 } else { int_bits(k) };
+    (one << bits)-1
+}
+
+// -?(0 | [1-9][0-9]*), without -0. The length is not bounded.
+pub fn canonical_decimal(text: &[u8]) -> bool {
+    let mut at = 0usize;
+    if text.len() > 0 && text[0] == 45 { at = 1; }
+    if at == text.len() { return false; }
+    if text[at] == 48 { return text.len() == 1; }
+    while at < text.len() {
+        if text[at] < 48 || text[at] > 57 { return false; }
+        at += 1;
+    }
+    true
+}
+
+// Whether canonical decimal text names a value of the integer type.
+pub fn int_contains(k: u64, text: &[u8]) -> bool {
+    if !canonical_decimal(&text) { return false; }
+    if text[0] == 45 {
+        let low = match std::decimal::canonical_i128(&text) { Some(v) => v, None => { return false; }, };
+        return int_signed(k) && low >= int_min(k);
+    }
+    let high = match std::decimal::parse_u128(&text) { Some(v) => v, None => { return false; }, };
+    high <= int_max(k)
+}
+
+// ---- Types -----------------------------------------------------------------
+
+pub fn ty_tag(p: &Image, ty: u64) -> u64 { p.cells[ty as usize] }
+
+// The inner type of a one-argument constructor or an array, the key of a
+// map. Zero for every other type.
+pub fn ty_child(p: &Image, ty: u64) -> u64 {
+    let k = tag(&p,ty);
+    let v = payload(&p,ty);
+    if k == TY_ARRAY || k == TY_MATHMAP { return p.cells[v as usize]; }
+    if k == TY_SLICE || k == TY_OPTION || k == TY_SEQ || (k >= TY_BOX && k <= TY_TASK) || k == TY_MATHSET { return v; }
+    0
+}
+
+// The number a type carries: an integer type, a definition's index or an
+// array length. Zero for the others.
+pub fn ty_ordinal(p: &Image, ty: u64) -> u64 {
+    let k = tag(&p,ty);
+    if k == TY_ARRAY { return get(&p,payload(&p,ty),ARRAYTY_1); }
+    if k == TY_INT || (k >= TY_STRUCT && k <= TY_REFINED) { return payload(&p,ty); }
+    0
+}
+
+// A type without arguments, such as TY_BOOL.
+pub fn ty_unit(p: &mut Image, kind: u64) -> u64 uses alloc { ty_one(&mut p,kind,0) }
+
+// A type with one argument: an inner type, an integer type or a definition.
+pub fn ty_one(p: &mut Image, kind: u64, inner: u64) -> u64 uses alloc {
+    let fields = [kind,inner];
+    match image::node(&mut p,&fields) { Some(at) => at, None => { assert false; 0 }, }
+}
+
+pub fn ty_int(p: &mut Image, k: u64) -> u64 uses alloc { ty_one(&mut p,TY_INT,k) }
+
+pub fn ty_array(p: &mut Image, inner: u64, length: u64) -> u64 uses alloc {
+    let fields = [inner,length];
+    let pair = match image::node(&mut p,&fields) { Some(at) => at, None => { assert false; 0 }, };
+    ty_one(&mut p,TY_ARRAY,pair)
+}
+
+pub fn same_type(p: &Image, a: u64, b: u64) -> bool {
+    let mut x = a;
+    let mut y = b;
+    while x != y {
+        let k = tag(&p,x);
+        if k != tag(&p,y) { return false; }
+        if k == TY_MATHMAP {
+            if !same_key(&p,x,y,256) { return false; }
+            x = get(&p,payload(&p,x),MAPTY_1);
+            y = get(&p,payload(&p,y),MAPTY_1);
+            continue;
+        }
+        if ty_ordinal(&p,x) != ty_ordinal(&p,y) { return false; }
+        x = ty_child(&p,x);
+        y = ty_child(&p,y);
+    }
+    true
+}
+
+// Keys nest, so they need recursion. The decoder's depth bound is lower
+// than the fuel.
+fn same_key(p: &Image, a: u64, b: u64, fuel: usize) -> bool
+    decreases fuel
+{
+    assert fuel > 0;
+    let mut x = ty_child(&p,a);
+    let mut y = ty_child(&p,b);
+    while x != y {
+        let k = tag(&p,x);
+        if k != tag(&p,y) { return false; }
+        if k == TY_MATHMAP {
+            if !same_key(&p,x,y,fuel-1) { return false; }
+            x = get(&p,payload(&p,x),MAPTY_1);
+            y = get(&p,payload(&p,y),MAPTY_1);
+            continue;
+        }
+        if ty_ordinal(&p,x) != ty_ordinal(&p,y) { return false; }
+        x = ty_child(&p,x);
+        y = ty_child(&p,y);
+    }
+    true
+}
+
+pub fn is_int(p: &Image, ty: u64, k: u64) -> bool { tag(&p,ty) == TY_INT && payload(&p,ty) == k }
+pub fn is_big(p: &Image, ty: u64) -> bool { tag(&p,ty) == TY_BIGINT || tag(&p,ty) == TY_BIGUINT }
+
+// Whether the type exists only in specifications.
+pub fn is_spec_only(p: &Image, ty: u64) -> bool {
+    let mut at = ty;
+    while at != 0 {
+        let k = tag(&p,at);
+        if k == TY_MATHINT || k == TY_MATHNAT || k == TY_SEQ || k == TY_MATHMAP || k == TY_MATHSET { return true; }
+        at = ty_child(&p,at);
+    }
+    false
+}
+
+// The 0.2 additions at the head: wide and big integers, Box and the other
+// heap, cell and task types, Map and Set.
+pub fn is_02_head(p: &Image, ty: u64) -> bool {
+    let k = tag(&p,ty);
+    if k == TY_INT { return int_wide(payload(&p,ty)); }
+    k >= TY_BOX
+}
+
+// The same anywhere in the type expression. Definitions are checked where
+// they are declared.
+pub fn mentions_02(p: &Image, ty: u64) -> bool {
+    let mut at = ty;
+    while at != 0 {
+        if is_02_head(&p,at) { return true; }
+        at = ty_child(&p,at);
+    }
+    false
+}
+
+// Specification fields look through Box and Shared (ch. 02 section 11.1).
+pub fn spec_field_base(p: &Image, ty: u64) -> u64 {
+    let mut at = ty;
+    while tag(&p,at) == TY_BOX || tag(&p,at) == TY_SHARED { at = payload(&p,at); }
+    at
+}
+
+// Named refinements removed. Aliases must be acyclic. `nat` stays, so
+// compare the result with ty_tag through `base_tag`.
+pub fn base(p: &Image, ty: u64) -> u64 {
+    let mut at = ty;
+    let mut left = len(&p,get(&p,p.root,PROGRAM_TYPES));
+    while tag(&p,at) == TY_REFINED {
+        let def = item(&p,get(&p,p.root,PROGRAM_TYPES),payload(&p,at) as usize);
+        if tag(&p,def) != TYPEDEF_REFINE { return at; }
+        assert left > 0;
+        left -= 1;
+        at = get(&p,payload(&p,def),REFINEDEF_BASE);
+    }
+    at
+}
+
+// The tag of the erased base. `nat` is a refinement of `int`.
+pub fn base_tag(p: &Image, ty: u64) -> u64 {
+    let k = tag(&p,base(&p,ty));
+    if k == TY_MATHNAT { TY_MATHINT } else { k }
+}
+
+// The machine integer underneath, through refinements.
+pub fn int_base(p: &Image, ty: u64) -> Option<u64> {
+    let at = base(&p,ty);
+    if tag(&p,at) == TY_INT { return Some(payload(&p,at)); }
+    None
+}
+
+// bool, executable integers, enums, and refinements of those.
+pub fn is_scalar(p: &Image, ty: u64) -> bool {
+    let k = tag(&p,base(&p,ty));
+    k == TY_BOOL || k == TY_INT || k == TY_ENUM || k == TY_BIGINT || k == TY_BIGUINT
+}
+
+fn heads(out: &mut Vec<u8>, k: u64) uses alloc {
+    put_word(b"() bool ? [ [ Option< ? ? ? int nat Seq< Box< Vec< Shared< Mutex< Atomic< Task< Map< Set< BigInt BigUint",k,&mut out);
+}
+
+const SHORT: usize = 0;
+const QUALIFIED: usize = 1;
+const CANONICAL: usize = 2;
+
+// A type is given by its tag and content, so that a type the program does
+// not contain can be shown without building it.
+fn write_type(p: &Image, k: u64, at: u64, form: usize, out: &mut Vec<u8>, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    if k == TY_INT { int_name(at,&mut out); return; }
+    if k >= TY_STRUCT && k <= TY_REFINED {
+        if at >= type_count(&p) as u64 {
+            put(&mut out,b"?type#");
+            put_number(at,&mut out);
+            return;
+        }
+        let def = type_def(&p,at);
+        let body = payload(&p,def);
+        if form == CANONICAL && tag(&p,def) == TYPEDEF_STRUCT && get(&p,body,STRUCTDEF_ORIGIN) == TYPEORIGIN_TUPLE+1 {
+            put(&mut out,b"(");
+            let fields = get(&p,body,STRUCTDEF_FIELDS);
+            for i in 0usize..len(&p,fields) {
+                if i > 0 { put(&mut out,b","); }
+                write_type(&p,tag(&p,get(&p,item(&p,fields,i),FIELDDEF_TY)),payload(&p,get(&p,item(&p,fields,i),FIELDDEF_TY)),form,&mut out,fuel-1);
+            }
+            put(&mut out,b")");
+            return;
+        }
+        let name = type_name(&p,at);
+        if form == SHORT { put_text(&p,get(&p,name,QNAME_NAME),&mut out); } else { put_name(&p,name,&mut out); }
+        return;
+    }
+    heads(&mut out,k);
+    if k == TY_UNIT || k == TY_BOOL || k == TY_MATHINT || k == TY_MATHNAT || k == TY_BIGINT || k == TY_BIGUINT { return; }
+    let pair = k == TY_ARRAY || k == TY_MATHMAP;
+    let inner = if pair { get(&p,at,0) } else { at };
+    write_type(&p,tag(&p,inner),payload(&p,inner),form,&mut out,fuel-1);
+    if k == TY_ARRAY {
+        if form == CANONICAL { put(&mut out,b";"); } else { put(&mut out,b"; "); }
+        put_number(get(&p,at,ARRAYTY_1),&mut out);
+    }
+    if k == TY_MATHMAP {
+        if form == CANONICAL { put(&mut out,b","); } else { put(&mut out,b", "); }
+        write_type(&p,tag(&p,get(&p,at,MAPTY_1)),payload(&p,get(&p,at,MAPTY_1)),form,&mut out,fuel-1);
+    }
+    if k == TY_ARRAY || k == TY_SLICE { put(&mut out,b"]"); } else { put(&mut out,b">"); }
+}
+
+// The text of diagnostics: definitions by their short names.
+pub fn display(p: &Image, ty: u64, out: &mut Vec<u8>) uses alloc { write_type(&p,tag(&p,ty),payload(&p,ty),SHORT,&mut out,1024); }
+
+// The text of the printer: definitions as module::Name.
+pub fn display_qualified(p: &Image, ty: u64, out: &mut Vec<u8>) uses alloc {
+    write_type(&p,tag(&p,ty),payload(&p,ty),QUALIFIED,&mut out,1024);
+}
+
+// The same for a type given by its tag and content.
+pub fn display_form(p: &Image, kind: u64, at: u64, out: &mut Vec<u8>) uses alloc {
+    write_type(&p,kind,at,QUALIFIED,&mut out,1024);
+}
+
+// The text used inside instance names: no spaces, tuples as (A,B).
+pub fn canonical_type(p: &Image, ty: u64, out: &mut Vec<u8>) uses alloc {
+    write_type(&p,tag(&p,ty),payload(&p,ty),CANONICAL,&mut out,1024);
+}
+
+// ---- Definitions -----------------------------------------------------------
+
+pub fn type_count(p: &Image) -> usize { len(&p,get(&p,p.root,PROGRAM_TYPES)) }
+
+// The TypeDef block of a type identity.
+pub fn type_def(p: &Image, id: u64) -> u64 { item(&p,get(&p,p.root,PROGRAM_TYPES),id as usize) }
+
+// The QName of a type identity.
+pub fn type_name(p: &Image, id: u64) -> u64 { def_name(&p,type_def(&p,id)) }
+
+pub fn def_name(p: &Image, def: u64) -> u64 {
+    let k = tag(&p,def);
+    if k == TYPEDEF_STRUCT { return get(&p,payload(&p,def),STRUCTDEF_NAME); }
+    if k == TYPEDEF_ENUM { return get(&p,payload(&p,def),ENUMDEF_NAME); }
+    get(&p,payload(&p,def),REFINEDEF_NAME)
+}
+
+// The payload types of one variant, empty when the enum has no table.
+pub fn payload_list(p: &Image, body: u64, variant: u64) -> u64 {
+    let rows = get(&p,body,ENUMDEF_PAYLOADS);
+    if variant >= len(&p,rows) as u64 { return 0; }
+    item(&p,rows,variant as usize)
+}
+
+// Whether a call can have only one outcome: the result and every mutable
+// referent have a single value. `known` keeps the answers of one program
+// per definition: 0 unknown, 1 no, 2 yes.
+pub struct Outcomes { known: Vec<u8> }
+
+pub fn outcomes(p: &Image) -> Outcomes uses alloc {
+    let mut o = Outcomes { known: vec_new() };
+    let size = type_count(&p);
+    let ok = vec_try_reserve(&mut o.known,size);
+    assert ok;
+    for i in 0usize..size { vec_push(&mut o.known,0u8); }
+    o
+}
+
+pub fn single_outcome(p: &Image, o: &mut Outcomes, func: u64) -> bool uses alloc {
+    if !single_value(&p,&mut o,get(&p,func,FUNC_RET)) { return false; }
+    let params = get(&p,func,FUNC_PARAMS);
+    let locals = get(&p,func,FUNC_LOCALS);
+    for i in 0usize..len(&p,params) {
+        let q = item(&p,params,i);
+        if get(&p,q,PARAM_MODE) != PARAMMODE_REFMUT { continue; }
+        let local = get(&p,q,PARAM_LOCAL);
+        if local >= len(&p,locals) as u64 { return false; }
+        if !single_value(&p,&mut o,get(&p,item(&p,locals,local as usize),LOCALDECL_TY)) { return false; }
+    }
+    true
+}
+
+pub fn single_value(p: &Image, o: &mut Outcomes, ty: u64) -> bool uses alloc {
+    // A failed child makes every pending ancestor fail, and so does a cycle.
+    let mut ids: Vec<u64> = vec_new();
+    let mut steps: Vec<usize> = vec_new();
+    let mut next = ty;
+    let mut depth = 0usize;
+    while true {
+        if next != 0 {
+            let k = tag(&p,next);
+            if k == TY_STRUCT || k == TY_ENUM {
+                let id = payload(&p,next);
+                if id >= type_count(&p) as u64 { return false; }
+                let def = type_def(&p,id);
+                if k == TY_STRUCT && tag(&p,def) != TYPEDEF_STRUCT { return false; }
+                if k == TY_ENUM && (tag(&p,def) != TYPEDEF_ENUM
+                    || len(&p,get(&p,payload(&p,def),ENUMDEF_VARIANTS)) != 1) { return false; }
+                let seen = o.known[id as usize];
+                if seen == 1 { return false; }
+                if seen == 0 {
+                    o.known[id as usize] = 1;
+                    if depth == ids.len() {
+                        let ok = vec_try_reserve(&mut ids,1) && vec_try_reserve(&mut steps,1);
+                        assert ok;
+                        vec_push(&mut ids,id);
+                        vec_push(&mut steps,0usize);
+                    }
+                    ids[depth] = id;
+                    steps[depth] = 0;
+                    depth += 1;
+                }
+            } else if k != TY_UNIT && (k != TY_ARRAY || ty_ordinal(&p,next) != 0) { return false; }
+        }
+        if depth == 0 { return true; }
+        let top = depth-1;
+        let def = type_def(&p,ids[top]);
+        let body = payload(&p,def);
+        let step = steps[top];
+        next = 0;
+        if tag(&p,def) == TYPEDEF_STRUCT {
+            let fields = get(&p,body,STRUCTDEF_FIELDS);
+            if step < len(&p,fields) { next = get(&p,item(&p,fields,step),FIELDDEF_TY); }
+        } else {
+            let fields = payload_list(&p,body,0);
+            if step < len(&p,fields) { next = item(&p,fields,step); }
+        }
+        if next != 0 { steps[top] = step+1; } else {
+            o.known[ids[top] as usize] = 2;
+            depth = top;
+        }
+    }
+    false
+}
+
+// ---- Effects ---------------------------------------------------------------
+
+pub const NO_EFFECTS: u64 = 0;
+
+pub fn effect_name(e: u64, out: &mut Vec<u8>) uses alloc { put_word(b"io alloc fs net time rand env thread",e,&mut out); }
+
+pub fn effect_bit(e: u64) -> u64 { let one = 1u64; one << (e as u32) }
+
+pub fn effect_set(p: &Image, list: u64) -> u64 {
+    let mut out = 0u64;
+    for i in 0usize..len(&p,list) { out = out | effect_bit(item(&p,list,i)); }
+    out
+}
+
+// Sorted in declaration order without repetition.
+pub fn effects_canonical(p: &Image, list: u64) -> bool {
+    let mut last = 0u64;
+    for i in 0usize..len(&p,list) {
+        let e = item(&p,list,i)+1;
+        if e <= last { return false; }
+        last = e;
+    }
+    true
+}
+
+// ---- Host operations -------------------------------------------------------
+
+fn host_table(k: u64, out: &mut Vec<u8>) uses alloc {
+    put_word(b"os_arg os_open os_read os_read_at os_write os_sync os_close os_tempfile os_mkdir os_link os_unlink os_dir_next os_sleep_ms os_steady_ms os_unix_seconds os_wipe os_random os_connect os_tls_verified os_tls_connect os_tls_peer_der os_x25519_public os_x25519_shared os_mlkem768_public os_mlkem768_decap os_mldsa65_verify os_chacha_seal os_chacha_open os_argon2id os_bls_sign os_file_snapshot os_env_get os_unix_ms os_sleep_until os_listen os_local_port os_accept os_recv os_send os_shutdown os_net_close os_tls_client os_tls_alpn os_tls_server os_harden_process os_file_stat os_tls_server_no_client_auth os_tcp_nodelay os_unix_connect os_path_stat os_signal_wait os_steady_ns",k,&mut out);
+}
+
+pub fn host_name(k: u64, out: &mut Vec<u8>) uses alloc { host_table(k,&mut out); }
+
+// One letter per parameter, `-` for none. Y u8, P port u16, D u32, W usize,
+// H handle i64 and Q u64 by value. R reads bytes and M writes them.
+pub fn host_params(k: u64, out: &mut Vec<u8>) uses alloc {
+    put_word(b"WM RWY HMWW HMWWW HRWW H H - RW RWRW RW HM D - - M MW RWPD HRWRW HRWRW HM RM RRM RM RRM RRRRW RRRWRWM RRRWRWM RWRDDDM RRWRRM HM RM - Q RWPD H HQ HMWWQ HRWWQ HY H HRWRRRRQ HM HRRRRQ - HM HRRRQ HY RWD RWM D -",k,&mut out);
+}
+
+// The effect set of ch. 01 section 8.11. Wiping and cryptography are pure.
+// The 0.1 records charge every operation to io instead.
+pub fn host_effects(k: u64) -> u64 {
+    let row = b"6222222222224449533339999999992644333333333362333264";
+    let e = row[k as usize];
+    if e == 57 { return 0; }
+    effect_bit((e-48) as u64)
+}
+
+pub fn host_02(k: u64) -> bool { k >= HOSTOP_ENVGET }
+pub fn host_crypto(k: u64) -> bool { k >= HOSTOP_X25519PUBLIC && k <= HOSTOP_BLSSIGN }
+
+// ---- Heap, task, lock and atomic operations --------------------------------
+
+pub fn heap_name(k: u64, out: &mut Vec<u8>) uses alloc {
+    put_word(b"vec_new vec_try_reserve vec_push vec_pop vec_insert vec_remove vec_swap_remove vec_truncate vec_extend_from_slice vec_reverse vec_capacity slice_swap box_try_new shared_try_new shared_clone mem_replace mem_swap vec_env_copy env_lookup",k,&mut out);
+}
+
+pub fn heap_arity(k: u64) -> usize { if k == HEAPOP_VECENVCOPY || k == HEAPOP_ENVLOOKUP { 0 } else { 1 } }
+
+pub fn heap_effects(k: u64) -> u64 {
+    if k == HEAPOP_VECTRYRESERVE || k == HEAPOP_BOXTRYNEW || k == HEAPOP_SHAREDTRYNEW { return effect_bit(EFFECT_ALLOC); }
+    if k == HEAPOP_VECENVCOPY { return effect_bit(EFFECT_ENV); }
+    0
+}
+
+pub fn sync_name(k: u64, out: &mut Vec<u8>) uses alloc {
+    put_word(b"task_join task_detach task_cancel task_yield task_park task_unpark task_current task_id runtime_workers mutex_new mutex_into_inner atomic_new atomic_load atomic_store atomic_swap atomic_compare_exchange atomic_fetch_add_wrap atomic_into_inner",k,&mut out);
+}
+
+pub fn sync_arity(k: u64) -> usize {
+    if (k >= SYNCOP_TASKYIELD && k <= SYNCOP_TASKCURRENT) || k == SYNCOP_RUNTIMEWORKERS { 0 } else { 1 }
+}
+
+// The content of an atomic cell is an integer or a refinement of one.
+pub fn sync_atomic(k: u64) -> bool { k >= SYNCOP_ATOMICNEW }
+
+pub fn sync_effects(k: u64) -> u64 {
+    if k == SYNCOP_MUTEXNEW || k == SYNCOP_MUTEXINTOINNER { return 0; }
+    effect_bit(EFFECT_THREAD)
+}
+
+// A formal is NAME, its mode (. by value, & shared, * exclusive) and a type
+// letter. The result follows `>`. With T the type argument, V is Vec<T>,
+// S [T], O Option<T>, X Shared<T>, K Task<T>, M Mutex<T>, A Atomic<T>,
+// P Option<Box<T>>, N Option<Shared<T>>. The rest are fixed: U unit, B bool,
+// I BigInt, J BigUint, L Option<u8>, b [u8], y Vec<u8>, u usize, h i64,
+// and the host letters.
+fn heap_signature(k: u64, out: &mut Vec<u8>) uses alloc {
+    put_word(b">V v*V,n.u>B v*V,x.T>U v*V>O v*V,i.u,x.T>U v*V,i.u>T v*V,i.u>T v*V,n.u>U v*V,s&S>U v*S>U v&V>u s*S,i.u,j.u>U x.T>P x.T>N s&X>X p*T,x.T>T a*T,b*T>U data*y>h data&b,name&b,out*b>h",k,&mut out);
+}
+
+fn sync_signature(k: u64, out: &mut Vec<u8>) uses alloc {
+    put_word(b"t.K>T t.K>U t&K>U >U deadline_ms.Q>h id.Q>U >Q t&K>Q >D x.T>M m.M>T x.T>A a&A>T a&A,x.T>U a&A,x.T>T a&A,expected.T,new.T>T a&A,x.T>T a.A>T",k,&mut out);
+}
+
+fn letter_type(p: &mut Image, letter: u8, arg: u64) -> u64 uses alloc {
+    if letter == 84 { return arg; }
+    if letter == 86 { return ty_one(&mut p,TY_VEC,arg); }
+    if letter == 83 { return ty_one(&mut p,TY_SLICE,arg); }
+    if letter == 79 { return ty_one(&mut p,TY_OPTION,arg); }
+    if letter == 88 { return ty_one(&mut p,TY_SHARED,arg); }
+    if letter == 75 { return ty_one(&mut p,TY_TASK,arg); }
+    if letter == 77 { return ty_one(&mut p,TY_MUTEX,arg); }
+    if letter == 65 { return ty_one(&mut p,TY_ATOMIC,arg); }
+    if letter == 80 { let t = ty_one(&mut p,TY_BOX,arg); return ty_one(&mut p,TY_OPTION,t); }
+    if letter == 78 { let t = ty_one(&mut p,TY_SHARED,arg); return ty_one(&mut p,TY_OPTION,t); }
+    if letter == 85 { return ty_unit(&mut p,TY_UNIT); }
+    if letter == 66 { return ty_unit(&mut p,TY_BOOL); }
+    if letter == 73 { return ty_unit(&mut p,TY_BIGINT); }
+    if letter == 74 { return ty_unit(&mut p,TY_BIGUINT); }
+    if letter == 76 { let t = ty_int(&mut p,INTTY_U8); return ty_one(&mut p,TY_OPTION,t); }
+    if letter == 98 { let t = ty_int(&mut p,INTTY_U8); return ty_one(&mut p,TY_SLICE,t); }
+    if letter == 121 { let t = ty_int(&mut p,INTTY_U8); return ty_one(&mut p,TY_VEC,t); }
+    if letter == 117 { return ty_int(&mut p,INTTY_USIZE); }
+    if letter == 104 { return ty_int(&mut p,INTTY_I64); }
+    if letter == 81 { return ty_int(&mut p,INTTY_U64); }
+    if letter == 68 { return ty_int(&mut p,INTTY_U32); }
+    assert false;
+    0
+}
+
+// ---- Intrinsics ------------------------------------------------------------
+// `op` is an Intrinsic block.
+
+pub fn intrinsic_name(p: &Image, op: u64, out: &mut Vec<u8>) uses alloc {
+    let k = tag(&p,op);
+    if k == INTRINSIC_HOST { host_name(payload(&p,op),&mut out); return; }
+    if k == INTRINSIC_HEAP { heap_name(payload(&p,op),&mut out); return; }
+    if k == INTRINSIC_SYNC { sync_name(payload(&p,op),&mut out); return; }
+    put_word(b"print_int print_uint print_bool print_str println read_byte print_bytes eprint_bytes ? ? ? print_bigint print_biguint",k,&mut out);
+}
+
+// The variant names, as the compiler's messages show them.
+pub fn intrinsic_label(p: &Image, op: u64, out: &mut Vec<u8>) uses alloc {
+    let k = tag(&p,op);
+    put_word(b"PrintInt PrintUint PrintBool PrintStr Println ReadByte PrintBytes EprintBytes Host( Heap( Sync( PrintBigInt PrintBigUint",k,&mut out);
+    let v = payload(&p,op);
+    if k == INTRINSIC_HOST {
+        put_word(b"Arg Open Read ReadAt Write Sync Close Temporary Mkdir Link Unlink DirNext Sleep SteadyMs UnixSeconds Wipe Random Connect TlsVerified TlsConnect TlsPeerDer X25519Public X25519Shared MlKem768Public MlKem768Decap MlDsa65Verify ChachaSeal ChachaOpen Argon2id BlsSign FileSnapshot EnvGet UnixMs SleepUntil Listen LocalPort Accept Recv Send Shutdown NetClose TlsClient TlsAlpn TlsServer HardenProcess FileStat TlsServerNoClientAuth TcpNodelay UnixConnect PathStat SignalWait SteadyNs",v,&mut out);
+    } else if k == INTRINSIC_HEAP {
+        put_word(b"VecNew VecTryReserve VecPush VecPop VecInsert VecRemove VecSwapRemove VecTruncate VecExtendFromSlice VecReverse VecCapacity SliceSwap BoxTryNew SharedTryNew SharedClone MemReplace MemSwap VecEnvCopy EnvLookup",v,&mut out);
+    } else if k == INTRINSIC_SYNC {
+        put_word(b"TaskJoin TaskDetach TaskCancel TaskYield TaskPark TaskUnpark TaskCurrent TaskId RuntimeWorkers MutexNew MutexIntoInner AtomicNew AtomicLoad AtomicStore AtomicSwap AtomicCompareExchange AtomicFetchAddWrap AtomicIntoInner",v,&mut out);
+    } else { return; }
+    put(&mut out,b")");
+}
+
+// The effects of the 0.2 profile. In 0.1 every record is charged to io.
+pub fn intrinsic_effects(p: &Image, op: u64) -> u64 {
+    let k = tag(&p,op);
+    if k == INTRINSIC_HOST { return host_effects(payload(&p,op)); }
+    if k == INTRINSIC_HEAP { return heap_effects(payload(&p,op)); }
+    if k == INTRINSIC_SYNC { return sync_effects(payload(&p,op)); }
+    effect_bit(EFFECT_IO)
+}
+
+pub fn intrinsic_02(p: &Image, op: u64) -> bool {
+    let k = tag(&p,op);
+    if k == INTRINSIC_HOST { return host_02(payload(&p,op)); }
+    k > INTRINSIC_READBYTE
+}
+
+pub fn intrinsic_arity(p: &Image, op: u64) -> usize {
+    let k = tag(&p,op);
+    if k == INTRINSIC_HEAP { return heap_arity(payload(&p,op)); }
+    if k == INTRINSIC_SYNC { return sync_arity(payload(&p,op)); }
+    0
+}
+
+// Formal parameters and result of one record. Names are string identities.
+pub struct Signature { pub names: Vec<u64>, pub modes: Vec<u64>, pub types: Vec<u64>, pub ret: u64 }
+
+// The signature at type argument `arg`, zero when the operation takes none.
+// None when the argument does not fit the operation's arity.
+pub fn signature(p: &mut Image, op: u64, arg: u64) -> Option<Signature> uses alloc {
+    if (intrinsic_arity(&p,op) == 1) != (arg != 0) { return None; }
+    let k = tag(&p,op);
+    let v = payload(&p,op);
+    let mut row: Vec<u8> = vec_new();
+    let mut host = false;
+    if k == INTRINSIC_HEAP { heap_signature(v,&mut row); }
+    else if k == INTRINSIC_SYNC { sync_signature(v,&mut row); }
+    else if k == INTRINSIC_HOST { host_params(v,&mut row); host = true; }
+    else { put_word(b"x.h>U x.Q>U x.B>U >U >U >L x&b>U x&b>U ? ? ? x.I>U x.J>U",k,&mut row); }
+    let mut out = Signature { names: vec_new(), modes: vec_new(), types: vec_new(), ret: 0 };
+    if host {
+        if row[0] != 45 {
+            for i in 0usize..row.len() {
+                let mut name: Vec<u8> = vec_new();
+                put(&mut name,b"arg");
+                put_number(i as u64,&mut name);
+                formal(&mut p,&mut out,&name,row[i],0);
+            }
+        }
+        out.ret = ty_int(&mut p,INTTY_I64);
+        return Some(out);
+    }
+    let mut at = 0usize;
+    while row[at] != 62 {
+        if row[at] == 44 { at += 1; }
+        let start = at;
+        while row[at] != 46 && row[at] != 38 && row[at] != 42 { at += 1; }
+        let first = out.types.len();
+        formal(&mut p,&mut out,&row[start..at],row[at+1],arg);
+        out.modes[first] = if row[at] == 46 { PARAMMODE_VALUE } else if row[at] == 38 { PARAMMODE_REF } else { PARAMMODE_REFMUT };
+        at += 2;
+    }
+    out.ret = letter_type(&mut p,row[at+1],arg);
+    Some(out)
+}
+
+fn formal(p: &mut Image, out: &mut Signature, name: &[u8], letter: u8, arg: u64) uses alloc {
+    let ok = vec_try_reserve(&mut out.names,1) && vec_try_reserve(&mut out.modes,1) && vec_try_reserve(&mut out.types,1);
+    assert ok;
+    let id = match image::intern(&mut p,&name) { Some(at) => at, None => { assert false; 0 }, };
+    let mut mode = PARAMMODE_VALUE;
+    let mut ty = 0u64;
+    if letter == 82 && arg == 0 { mode = PARAMMODE_REF; ty = letter_type(&mut p,98,0); }
+    else if letter == 77 && arg == 0 { mode = PARAMMODE_REFMUT; ty = letter_type(&mut p,98,0); }
+    else if letter == 89 { ty = ty_int(&mut p,INTTY_U8); }
+    else if letter == 80 && arg == 0 { ty = ty_int(&mut p,INTTY_U16); }
+    else if letter == 87 { ty = ty_int(&mut p,INTTY_USIZE); }
+    else if letter == 72 { ty = ty_int(&mut p,INTTY_I64); }
+    else { ty = letter_type(&mut p,letter,arg); }
+    vec_push(&mut out.names,id);
+    vec_push(&mut out.modes,mode);
+    vec_push(&mut out.types,ty);
+}
+
+// ---- Kinds -----------------------------------------------------------------
+
+pub fn stmt_name(k: u64, out: &mut Vec<u8>) uses alloc {
+    put_word(b"Let BoundsCheck Assign Call If Switch While Return Unreachable Ghost Break Continue VariantCheck RangeCheck Drop Spawn WithLock",k,&mut out);
+}
+
+pub fn stmt_02(k: u64) -> bool { k >= STMTKIND_BREAK }
+
+// `rv` is an Rvalue block. A variant is new only with a payload.
+pub fn rvalue_02(p: &Image, rv: u64) -> bool {
+    let k = tag(&p,rv);
+    if k == RVALUE_VARIANT { return get(&p,payload(&p,rv),RVVARIANT_FIELDS) != 0; }
+    k >= RVALUE_TAG
+}
+
+pub fn proj_02(p: &Image, proj: u64) -> bool { tag(&p,proj) >= PROJ_DEREF }
+
+// `kind` is a SpecKind block.
+pub fn spec_02(p: &Image, kind: u64) -> bool {
+    let k = tag(&p,kind);
+    if k == SPECKIND_VARIANT { return get(&p,payload(&p,kind),SPECVARIANT_2) != 0; }
+    k == SPECKIND_BIGBITS || k >= SPECKIND_MAPEMPTY
+}
+
+pub fn is_comparison(op: u64) -> bool { op >= BINOP_EQ }
+pub fn is_shift(op: u64) -> bool { op >= BINOP_SHL && op <= BINOP_SHR }
+
+pub fn can_fault(op: u64) -> bool {
+    op <= BINOP_MUL || op == BINOP_DIV || op == BINOP_REM || is_shift(op)
+}
+
+// ---- Names of instances and synthetic items (ch. 03 section 6.1) -----------
+
+// `source<A,B>` with the canonical texts of a list of types.
+pub fn instance_name(p: &Image, source: &[u8], args: &[u64], out: &mut Vec<u8>) uses alloc {
+    put(&mut out,&source);
+    if args.len() == 0 { return; }
+    put(&mut out,b"<");
+    for i in 0usize..args.len() {
+        if i > 0 { put(&mut out,b","); }
+        canonical_type(&p,args[i],&mut out);
+    }
+    put(&mut out,b">");
+}
+
+pub fn impl_method_name(self_ty: &[u8], trait_path: &[u8], method: &[u8], out: &mut Vec<u8>) uses alloc {
+    put(&mut out,b"<");
+    put(&mut out,&self_ty);
+    put(&mut out,b" as ");
+    put(&mut out,&trait_path);
+    put(&mut out,b">::");
+    put(&mut out,&method);
+}
+
+pub fn inherent_method_name(self_ty: &[u8], method: &[u8], out: &mut Vec<u8>) uses alloc {
+    put(&mut out,&self_ty);
+    put(&mut out,b"::");
+    put(&mut out,&method);
+}
+
+pub fn closure_name(enclosing: &[u8], k: u64, out: &mut Vec<u8>) uses alloc {
+    put(&mut out,&enclosing);
+    put(&mut out,b"::{closure#");
+    put_number(k,&mut out);
+    put(&mut out,b"}");
+}
+
+// `{fn#d}` for the first 16 digits of a lower-case hexadecimal digest. The
+// dispatch function of the enum adds `::call`.
+pub fn fn_type_name(digest: &[u8], out: &mut Vec<u8>) uses alloc {
+    assert digest.len() >= 16;
+    for i in 0usize..16 {
+        assert (digest[i] >= 48 && digest[i] <= 57) || (digest[i] >= 97 && digest[i] <= 102);
+    }
+    put(&mut out,b"{fn#");
+    put(&mut out,&digest[0..16]);
+    put(&mut out,b"}");
+}
+
+// ---- Specification trees ---------------------------------------------------
+
+fn append(out: &mut Vec<u64>, value: u64) uses alloc {
+    let ok = vec_try_reserve(&mut out,1);
+    assert ok;
+    vec_push(&mut out,value);
+}
+
+fn append_list(p: &Image, list: u64, out: &mut Vec<u64>) uses alloc {
+    for i in 0usize..len(&p,list) { append(&mut out,item(&p,list,i)); }
+}
+
+fn append_range(p: &Image, binder: u64, out: &mut Vec<u64>) uses alloc {
+    let range = get(&p,binder,BINDER_RANGE);
+    if range == 0 { return; }
+    append(&mut out,get(&p,range-1,SPECPAIR_0));
+    append(&mut out,get(&p,range-1,SPECPAIR_1));
+}
+
+// The direct subexpressions of a Spec in evaluation order. Binder ranges
+// come before the expression they scope over.
+pub fn spec_children(p: &Image, e: u64, out: &mut Vec<u64>) uses alloc {
+    let kind = get(&p,e,SPEC_KIND);
+    // How the payload of each kind holds its children: 1 one, p two, t three,
+    // l a list, 0 one before a number, L a list after one field, M after
+    // two, b two after an operator, m match, e let, q a quantifier.
+    let shapes = b".....1pL1....111bM011pttp.lLtmeqqLl01.M.tpp1.ppp111";
+    let shape = shapes[tag(&p,kind) as usize];
+    if shape == 46 { return; }
+    let v = payload(&p,kind);
+    if shape == 49 { append(&mut out,v); return; }
+    if shape == 108 { append_list(&p,v,&mut out); return; }
+    if shape == 48 { append(&mut out,get(&p,v,0)); return; }
+    if shape == 76 { append_list(&p,get(&p,v,1),&mut out); return; }
+    if shape == 77 { append_list(&p,get(&p,v,2),&mut out); return; }
+    if shape == 109 {
+        append(&mut out,get(&p,v,SPECMATCH_0));
+        let arms = get(&p,v,SPECMATCH_1);
+        for i in 0usize..len(&p,arms) { append(&mut out,get(&p,item(&p,arms,i),SPECARM_BODY)); }
+        return;
+    }
+    if shape == 113 {
+        let binders = get(&p,v,QUANTIFIER_0);
+        for i in 0usize..len(&p,binders) { append_range(&p,item(&p,binders,i),&mut out); }
+        append(&mut out,get(&p,v,QUANTIFIER_1));
+        return;
+    }
+    if shape == 101 { append_range(&p,get(&p,v,SPECLET_0),&mut out); }
+    if shape == 112 || shape == 116 { append(&mut out,get(&p,v,0)); }
+    append(&mut out,get(&p,v,1));
+    if shape != 112 { append(&mut out,get(&p,v,2)); }
+}
+
+// Every node of an expression in pre-order.
+pub fn spec_nodes(p: &Image, e: u64, out: &mut Vec<u64>) uses alloc {
+    let mut stack: Vec<u64> = vec_new();
+    append(&mut stack,e);
+    let mut depth = 1usize;
+    while depth > 0 {
+        depth -= 1;
+        let node = stack[depth];
+        append(&mut out,node);
+        let mut fresh: Vec<u64> = vec_new();
+        spec_children(&p,node,&mut fresh);
+        let mut left = fresh.len();
+        while left > 0 {
+            left -= 1;
+            if depth == stack.len() { append(&mut stack,0); }
+            stack[depth] = fresh[left];
+            depth += 1;
+        }
+    }
+}
+
+// Whether the expression calls one specification function.
+pub fn spec_calls(p: &Image, e: u64, f: u64) -> bool uses alloc {
+    let mut nodes: Vec<u64> = vec_new();
+    spec_nodes(&p,e,&mut nodes);
+    for i in 0usize..nodes.len() {
+        let kind = get(&p,nodes[i],SPEC_KIND);
+        if tag(&p,kind) == SPECKIND_CALL && get(&p,payload(&p,kind),SPECCALL_0) == f { return true; }
+    }
+    false
+}
+
+// The binders a node introduces: those of let and quantifiers, and of the
+// patterns of a match.
+pub fn spec_binders(p: &Image, e: u64, out: &mut Vec<u64>) uses alloc {
+    let kind = get(&p,e,SPEC_KIND);
+    let k = tag(&p,kind);
+    let v = payload(&p,kind);
+    if k == SPECKIND_LET { append(&mut out,get(&p,v,SPECLET_0)); }
+    if k == SPECKIND_FORALL || k == SPECKIND_EXISTS { append_list(&p,get(&p,v,QUANTIFIER_0),&mut out); }
+    if k == SPECKIND_MATCH {
+        let arms = get(&p,v,SPECMATCH_1);
+        for i in 0usize..len(&p,arms) { pattern_binders(&p,get(&p,item(&p,arms,i),SPECARM_PATTERN),&mut out); }
+    }
+}
+
+pub fn pattern_binders(p: &Image, pattern: u64, out: &mut Vec<u64>) uses alloc {
+    let k = tag(&p,pattern);
+    let v = payload(&p,pattern);
+    if k == SPECPATTERN_SOME && v != 0 { append(&mut out,v-1); }
+    if k == SPECPATTERN_BIND {
+        let slots = get(&p,v,SPECBIND_BINDERS);
+        for i in 0usize..len(&p,slots) { if item(&p,slots,i) != 0 { append(&mut out,item(&p,slots,i)-1); } }
+    }
+}

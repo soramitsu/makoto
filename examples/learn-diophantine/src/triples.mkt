@@ -1,0 +1,154 @@
+// For each verified sextuple, choose three anchors and use the remaining
+// three values and zero as interpolation nodes.
+pub struct Count {
+    rows: usize,
+    tried: usize,
+    singular: usize,
+    duplicate: usize,
+    large: usize,
+    osculating: usize,
+    near: usize,
+    solved: usize,
+    witness: interpolate::Ratio,
+    multiple: bool,
+}
+
+pub fn empty() -> Count {
+    Count { rows: 0, tried: 0, singular: 0, duplicate: 0, large: 0, osculating: 0, near: 0, solved: 0,
+            witness: interpolate::Ratio { n: 0, d: 0 }, multiple: false }
+}
+
+fn item(n: usize) uses io { print_str(","); print_uint(n as u64); }
+
+pub fn report(t: &Count) uses io {
+    print_str("# rows,tried,singular,zero_or_existing,above_million,osculating_above_million,twenty,solved");
+    println();
+    print_str("# "); print_uint(t.rows as u64); item(t.tried); item(t.singular); item(t.duplicate);
+    item(t.large); item(t.osculating); item(t.near); item(t.solved);
+    println();
+}
+
+pub fn decimal(n: BigInt) uses io {
+    let mut x = n;
+    if x < 0 { print_str("-"); x = -n; }
+    let mut place = 1BigInt;
+    while place*10 <= x { place *= 10; }
+    while place > 0 {
+        print_uint((x/place) as u64);
+        x = x%place;
+        place = place/10;
+    }
+}
+
+fn score(seed: &[u64], rest: &[u64], z: interpolate::Ratio, masks: &[u64],
+         t: &mut Count, sample: bool) -> usize {
+    t.tried += 1;
+    if z.d == 0 { t.singular += 1; return 0; }
+    if z.n == 0 { t.duplicate += 1; return 0; }
+    for i in 0usize..6 {
+        if interpolate::member(z,fraction::read(&seed,i)) { t.duplicate += 1; return 0; }
+    }
+    let large = interpolate::large(z);
+    if large { t.large += 1; }
+    let mut missed = 0usize;
+    for j in 1usize..4 {
+        if !interpolate::edge(z,fraction::read(&rest,j),&masks) { missed += 1; }
+        if missed >= 2 && !sample { return 0; }
+    }
+    // The anchor edges follow by evaluating the quartic at -1/a, -1/b,
+    // -1/c. Recompute all six without filters for finalists and samples.
+    let reduced = interpolate::reduced(z);
+    assert large == (reduced.n > 1000000 || reduced.n < -1000000 || reduced.d > 1000000);
+    let mut exact = 0usize;
+    for i in 0usize..6 {
+        if interpolate::edge(reduced,fraction::read(&seed,i),&masks[0..0]) { exact += 1; }
+    }
+    assert exact+missed == 6;
+    if exact >= 5 {
+        for i in 0usize..6 {
+            let a = fraction::read(&seed,i);
+            assert interpolate::confirm(reduced,a) == interpolate::edge(reduced,a,&masks);
+        }
+    }
+    if exact == 5 {
+        t.near += 1;
+        if t.witness.d != 0 && (t.witness.n != reduced.n || t.witness.d != reduced.d) { t.multiple = true; }
+        t.witness = reduced;
+    }
+    if exact == 6 { t.solved += 1; }
+    exact
+}
+
+pub fn show(seed: &[u64], point: interpolate::Ratio) uses io {
+    let hit = interpolate::reduced(point);
+    print_str("# solution");
+    for n in 0usize..6 { print_str(","); fraction::show(fraction::read(&seed,n)); }
+    print_str(","); decimal(hit.n); print_str("/"); decimal(hit.d); println();
+}
+
+fn examine(seed: &[u64], triple: &[u64], rest: &[u64], masks: &[u64], t: &mut Count,
+           sample: bool) -> bool uses io {
+    let abc = interpolate::cubic(&triple);
+    for i in 0usize..4 {
+        let a = interpolate::node(&triple,fraction::read(&rest,i));
+        let contact = interpolate::osculate(&triple,fraction::read(&rest,i));
+        let before = t.large;
+        let hit = score(&seed,&rest,contact,&masks,&mut t,sample);
+        if t.large > before { t.osculating += 1; }
+        if hit == 6 { show(&seed,contact); return true; }
+        for j in (i+1)..4 {
+            let b = interpolate::node(&triple,fraction::read(&rest,j));
+            for k in (j+1)..4 {
+                let c = interpolate::node(&triple,fraction::read(&rest,k));
+                for s in 0usize..4 {
+                    let point = interpolate::fourth(abc,a,interpolate::signed(b,s%2 == 1),interpolate::signed(c,s >= 2));
+                    let degree = score(&seed,&rest,point,&masks,&mut t,sample && i == 0 && j == 1 && k == 2);
+                    if degree == 6 { show(&seed,point); return true; }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn run(seed: &[u64], parameter: fraction::Q, olive: bool, t: &mut Count) -> bool uses io, alloc {
+    assert fraction::replay(&seed) == 15;
+    let masks = interpolate::filters();
+    let mut triple = [0u64;6];
+    let mut rest = [0u64;8];
+    fraction::write(&mut rest,0,fraction::zero());
+    let start = t.tried;
+    let skipped = t.singular+t.duplicate;
+    let high = t.large;
+    let near = t.near;
+    t.witness = interpolate::Ratio { n: 0, d: 0 };
+    t.multiple = false;
+    t.rows += 1;
+    for i in 0usize..4 {
+        for j in (i+1)..5 {
+            for k in (j+1)..6 {
+                let mut a = 0usize;
+                let mut b = 1usize;
+                for n in 0usize..6 {
+                    let x = fraction::read(&seed,n);
+                    if n == i || n == j || n == k { fraction::write(&mut triple,a,x); a += 1; }
+                    else { fraction::write(&mut rest,b,x); b += 1; }
+                }
+                assert a == 3 && b == 4;
+                if examine(&seed,&triple,&rest,&masks,&mut t,k == 2) { return true; }
+            }
+        }
+    }
+    assert t.tried-start == 400;
+    if olive { print_str("olive,"); } else { print_str("piezas,"); }
+    fraction::show(parameter);
+    item(t.tried-start);
+    item(t.tried-start+skipped-t.singular-t.duplicate);
+    item(t.large-high);
+    item(t.near-near);
+    print_str(",");
+    if t.multiple { print_str("multiple"); }
+    else if t.witness.d != 0 { decimal(t.witness.n); print_str("/"); decimal(t.witness.d); }
+    println();
+    false
+}

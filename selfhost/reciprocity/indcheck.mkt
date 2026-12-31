@@ -1,0 +1,705 @@
+// Structural admission of inductive blocks in an already scoped graph.
+// Require independent type and universe checks of all signatures and
+// field sizes, and justification of large elimination from Prop.
+// Declared recursor types and reductions are checked, never trusted.
+use graph::Graph;
+use graph::Term;
+use graph::Decl;
+use graph::Block;
+use graph::term;
+use graph::decl;
+use universe::Levels;
+
+#[derive(Copy)]
+struct Work {
+    left: usize,
+    first: usize,
+}
+
+fn spend(w: &mut Work) -> bool {
+    if w.left == 0 { return false; }
+    w.left -= 1;
+    true
+}
+
+// An ordinary field and every negative position must be defined before
+// this block. Traverse lets, projections and binder types as well as bodies.
+fn earlier(g: &Graph, w: &mut Work, id: usize, fuel: usize) -> bool {
+    if fuel == 0 || !spend(&mut w) { return false; }
+    let t = term(&g,id);
+    if t.tag == 1 || t.tag == 2 || t.tag == 9 || t.tag == 10 { return true; }
+    if t.tag == 3 || t.tag == 8 {
+        let key = if t.tag == 3 { t.x } else { t.y };
+        let n = graph::name(&g,key);
+        if n.decl == 0 || n.decl >= w.first { return false; }
+        return t.tag == 3 || earlier(&g,&mut w,t.x,fuel-1);
+    }
+    if t.tag < 4 || t.tag > 7 { return false; }
+    if !earlier(&g,&mut w,t.x,fuel-1) || !earlier(&g,&mut w,t.y,fuel-1) { return false; }
+    t.tag != 7 || earlier(&g,&mut w,t.z,fuel-1)
+}
+
+// A subterm originally lives under parameters, some constructor fields,
+// and local binders. Insert gap binders immediately after parameters and
+// extra binders immediately after fields. Locals are never shifted.
+#[derive(Copy)]
+struct Lift {
+    fields: usize,
+    gap: usize,
+    extra: usize,
+}
+
+// The recursor generator removes certain transparent parameter wrappers.
+// Accept this only by reducing a preceding definition whose body is a
+// telescope of lambdas returning one of its arguments, independent of
+// universe instantiation. No identifier is privileged.
+fn projected(g: &Graph, id: usize, first: usize) -> usize {
+    let mut t = term(&g,id);
+    let mut n = 0usize;
+    let mut args = [0usize; 4];
+    while t.tag == 6 {
+        if n == args.len() { return id; }
+        args[n] = t.y;
+        n += 1;
+        t = term(&g,t.x);
+    }
+    if n == 0 || t.tag != 3 { return id; }
+    let key = graph::name(&g,t.x);
+    if key.decl == 0 || key.decl >= first { return id; }
+    let d = decl(&g,key.decl);
+    if d.tag != 3 || t.z != d.count { return id; }
+    let mut value = term(&g,d.value);
+    for i in 0usize..n {
+        if value.tag != 5 { return id; }
+        value = term(&g,value.y);
+    }
+    if value.tag != 2 || value.x >= n { return id; }
+    args[value.x]
+}
+
+fn matches(g: &Graph, w: &mut Work, a: usize, b: usize, lift: &Lift, local: usize, fuel: usize) -> bool {
+    if fuel == 0 || !spend(&mut w) { return false; }
+    if a == b && lift.gap == 0 && lift.extra == 0 { return true; }
+    let x = term(&g,a);
+    let y = term(&g,b);
+    if x.tag == 6 {
+        // Only reduce the typed source. In particular, never erase
+        // extra material inserted into a rule's lambda annotations.
+        let v = projected(&g,a,w.first);
+        if v != a && matches(&g,&mut w,v,b,&lift,local,fuel-1) { return true; }
+    }
+    if x.tag != y.tag { return false; }
+    if x.tag == 1 { return x.x == y.x; }
+    if x.tag == 2 {
+        if x.x < local { return y.x == x.x; }
+        if x.x < local+lift.fields { return y.x == x.x+lift.extra; }
+        return y.x == x.x+lift.extra+lift.gap;
+    }
+    if x.tag == 3 {
+        if x.x != y.x || x.z != y.z { return false; }
+        for i in 0usize..x.z {
+            if g.levels[x.y+i] != g.levels[y.y+i] { return false; }
+        }
+        return true;
+    }
+    if x.tag == 9 || x.tag == 10 {
+        return x.y == y.y && graph::same_bytes(&g,x.x,y.x,x.y);
+    }
+    if x.tag == 8 {
+        return x.y == y.y && x.z == y.z && matches(&g,&mut w,x.x,y.x,&lift,local,fuel-1);
+    }
+    if x.tag < 4 || x.tag > 7 || !matches(&g,&mut w,x.x,y.x,&lift,local,fuel-1) { return false; }
+    let inner = if x.tag == 4 || x.tag == 5 { local+1 } else { local };
+    if !matches(&g,&mut w,x.y,y.y,&lift,inner,fuel-1) { return false; }
+    x.tag != 7 || matches(&g,&mut w,x.z,y.z,&lift,local+1,fuel-1)
+}
+
+fn variable(g: &Graph, id: usize, index: usize) -> bool {
+    let t = term(&g,id);
+    t.tag == 2 && t.x == index
+}
+
+// Peel a spine of n bound variables. Its rightmost argument is #base.
+fn peel(g: &Graph, id: usize, n: usize, base: usize) -> Option<usize> {
+    let mut head = id;
+    for j in 0usize..n {
+        let t = term(&g,head);
+        if t.tag != 6 || !variable(&g,t.y,base+j) { return None; }
+        head = t.x;
+    }
+    Some(head)
+}
+
+fn params(g: &Graph, a: &Decl, b: &Decl, skip: usize) -> bool {
+    if a.count+skip != b.count { return false; }
+    for j in 0usize..a.count {
+        if g.params[a.first+j] != g.params[b.first+skip+j] { return false; }
+    }
+    true
+}
+
+fn constant(g: &Graph, l: &mut Levels, id: usize, d: &Decl) -> bool {
+    let t = term(&g,id);
+    if t.tag != 3 || t.x != d.name || t.z != d.count { return false; }
+    for j in 0usize..d.count {
+        let key = g.params[d.first+j];
+        if universe::parameter(&mut l,key) != Some(g.levels[t.y+j]) { return false; }
+    }
+    true
+}
+
+fn binders(g: &Graph, w: &mut Work, a: usize, b: usize, n: usize, kind: usize, gap: usize) -> Option<usize> {
+    let mut x = a;
+    let mut y = b;
+    for j in 0usize..n {
+        let s = term(&g,x);
+        let t = term(&g,y);
+        let lift = Lift { fields: j, gap: gap, extra: 0 };
+        if s.tag != 4 || t.tag != kind || !matches(&g,&mut w,s.x,t.x,&lift,0,384) { return None; }
+        x = s.y;
+        y = t.y;
+    }
+    Some(y)
+}
+
+// Check F params indices, where both groups of arguments are variables.
+fn applied(g: &Graph, l: &mut Levels, f: &Decl, id: usize, gap: usize) -> Option<()> {
+    let x = peel(&g,id,f.nindices,0)?;
+    let y = peel(&g,x,f.nparams,gap+f.nindices)?;
+    if !constant(&g,&mut l,y,&f) { return None; }
+    Some(())
+}
+
+// Constructor target and recursive field result. Only uniform parameters
+// are permitted. Index terms must contain no references to this block.
+fn target(g: &Graph, l: &mut Levels, w: &mut Work, f: &Decl, id: usize, below: usize) -> Option<()> {
+    let mut v = id;
+    for i in 0usize..f.nindices {
+        let t = term(&g,v);
+        if t.tag != 6 || !earlier(&g,&mut w,t.y,384) { return None; }
+        v = t.x;
+    }
+    let head = peel(&g,v,f.nparams,below)?;
+    if !constant(&g,&mut l,head,&f) { return None; }
+    Some(())
+}
+
+// Peel the same index arguments from a constructor or recursive field
+// target, relocating them to the context of the elimination principle.
+fn indices(g: &Graph, w: &mut Work, f: &Decl, source: usize, actual: usize,
+           lift: &Lift, local: usize) -> Option<usize> {
+    let mut x = source;
+    let mut y = actual;
+    for j in 0usize..f.nindices {
+        let a = term(&g,x);
+        let b = term(&g,y);
+        if a.tag != 6 || b.tag != 6 || !matches(&g,&mut w,a.y,b.y,&lift,local,384) { return None; }
+        x = a.x;
+        y = b.x;
+    }
+    Some(y)
+}
+
+// A recursive argument can be a function ending in the family. Its
+// argument domains must themselves be independent of this block.
+#[derive(Copy)]
+struct CtorShape {
+    start: usize,
+    conclusion: usize,
+    recursive: [u8; 64],
+    count: usize,
+    reflexive: bool,
+}
+
+fn inspect(g: &Graph, l: &mut Levels, w: &mut Work, f: &Decl, c: &Decl) -> Option<CtorShape> {
+    let start = binders(&g,&mut w,f.ty,c.ty,f.nparams,4,0)?;
+    let mut s = CtorShape { start: start, conclusion: start, recursive: [0u8; 64], count: 0, reflexive: false };
+    if c.nfields > s.recursive.len() { return None; }
+    for j in 0usize..c.nfields {
+        let field = term(&g,s.conclusion);
+        if field.tag != 4 { return None; }
+        let mut body = field.x;
+        let mut n = 0usize;
+        while true {
+            let a = term(&g,body);
+            if a.tag != 4 { break; }
+            if n >= 64 || !earlier(&g,&mut w,a.x,384) { return None; }
+            body = a.y;
+            n += 1;
+        }
+        let mut head = term(&g,body);
+        while head.tag == 6 {
+            if !spend(&mut w) { return None; }
+            head = term(&g,head.x);
+        }
+        if head.tag == 3 && head.x == f.name {
+            target(&g,&mut l,&mut w,&f,body,j+n)?;
+            s.recursive[j] = 1;
+            s.count += 1;
+            if n > 0 { s.reflexive = true; }
+        } else if !earlier(&g,&mut w,body,384) { return None; }
+        s.conclusion = field.y;
+    }
+    target(&g,&mut l,&mut w,&f,s.conclusion,c.nfields)?;
+    Some(s)
+}
+
+// For a recursive field r : Pi xs, F params is, the minor premise
+// gets an induction hypothesis Pi xs, motive is (r xs). The reduction
+// rule instead supplies lambda xs, rec params motive minors is (r xs).
+fn induction(g: &Graph, l: &mut Levels, w: &mut Work, f: &Decl, rec: &Decl,
+             origin: usize, actual: usize, lift: &Lift, rule: bool) -> Option<()> {
+    let mut x = origin;
+    let mut y = actual;
+    let mut n = 0usize;
+    let kind = if rule { 5usize } else { 4usize };
+    while true {
+        let a = term(&g,x);
+        if a.tag != 4 { break; }
+        let b = term(&g,y);
+        if b.tag != kind || !matches(&g,&mut w,a.x,b.x,&lift,n,384) { return None; }
+        x = a.y;
+        y = b.y;
+        n += 1;
+    }
+    let t = term(&g,y);
+    if t.tag != 6 || lift.extra == 0 { return None; }
+    let field = peel(&g,t.y,n,0)?;
+    if !variable(&g,field,n+lift.extra-1) { return None; }
+    let head = indices(&g,&mut w,&f,x,t.x,&lift,n)?;
+    let below = n+lift.fields+lift.extra;
+    if rule {
+        let h = peel(&g,head,f.nparams+lift.gap,below)?;
+        if !constant(&g,&mut l,h,&rec) { return None; }
+    } else if !variable(&g,head,below+lift.gap-1) { return None; }
+    Some(())
+}
+
+fn minor(g: &Graph, l: &mut Levels, w: &mut Work, f: &Decl, rec: &Decl, c: &Decl,
+         s: &CtorShape, id: usize) -> Option<()> {
+    let gap = 1+c.order;
+    let mut y = binders(&g,&mut w,s.start,id,c.nfields,4,gap)?;
+    let mut x = s.start;
+    let mut ih = 0usize;
+    for j in 0usize..c.nfields {
+        let field = term(&g,x);
+        if s.recursive[j] == 1 {
+            let a = term(&g,y);
+            if a.tag != 4 { return None; }
+            let lift = Lift { fields: j, gap: gap, extra: c.nfields-j+ih };
+            induction(&g,&mut l,&mut w,&f,&rec,field.x,a.x,&lift,false)?;
+            y = a.y;
+            ih += 1;
+        }
+        x = field.y;
+    }
+    let t = term(&g,y);
+    if t.tag != 6 { return None; }
+    let ctor_args = peel(&g,t.y,c.nfields,ih)?;
+    let ctor = peel(&g,ctor_args,f.nparams,ih+c.nfields+gap)?;
+    if !constant(&g,&mut l,ctor,&c) { return None; }
+    let lift = Lift { fields: c.nfields, gap: gap, extra: ih };
+    let motive = indices(&g,&mut w,&f,s.conclusion,t.x,&lift,0)?;
+    if !variable(&g,motive,c.nfields+ih+c.order) { return None; }
+    Some(())
+}
+
+// The rule lambda takes exactly the prefix of the recursor through
+// all minors, then the constructor's fields. The head is the minor
+// corresponding to the constructor, applied to fields and IHs in order.
+fn iota(g: &Graph, l: &mut Levels, w: &mut Work, f: &Decl, rec: &Decl, c: &Decl,
+        s: &CtorShape, id: usize) -> Option<()> {
+    let gap = 1+f.nctors;
+    let fields = binders(&g,&mut w,rec.ty,id,f.nparams+gap,5,0)?;
+    let mut y = binders(&g,&mut w,s.start,fields,c.nfields,5,gap)?;
+    let mut args = [0usize; 64];
+    for j in 0usize..s.count {
+        let t = term(&g,y);
+        if t.tag != 6 { return None; }
+        args[s.count-1-j] = t.y;
+        y = t.x;
+    }
+    let branch = peel(&g,y,c.nfields,0)?;
+    if !variable(&g,branch,c.nfields+f.nctors-1-c.order) { return None; }
+    let mut x = s.start;
+    let mut ih = 0usize;
+    for j in 0usize..c.nfields {
+        let field = term(&g,x);
+        if s.recursive[j] == 1 {
+            let lift = Lift { fields: j, gap: gap, extra: c.nfields-j };
+            induction(&g,&mut l,&mut w,&f,&rec,field.x,args[ih],&lift,true)?;
+            ih += 1;
+        }
+        x = field.y;
+    }
+    Some(())
+}
+
+// Check the motive at its own index telescope and the matching major
+// premise after all methods. The conclusion applies that motive to
+// exactly those indices and the major premise.
+fn signature(g: &Graph, l: &mut Levels, w: &mut Work, f: &Decl, rec: &Decl, convert: bool) -> Option<usize> {
+    if !earlier(&g,&mut w,f.ty,384) { return None; }
+    let mut index = f.ty;
+    for j in 0usize..f.nparams {
+        let t = term(&g,index);
+        if t.tag != 4 { return None; }
+        index = t.y;
+    }
+    let prefix = binders(&g,&mut w,f.ty,rec.ty,f.nparams,4,0)?;
+    let motive = term(&g,prefix);
+    if motive.tag != 4 { return None; }
+    let mut prop = true;
+    if convert {
+        // External conversion obligation. The ordinary checker must
+        // compare the residual family signature with the motive index
+        // telescope ending in Prop. Check independence here as usual.
+        if rec.count != f.count { return None; }
+        index = motive.x;
+        let mut body = index;
+        for j in 0usize..f.nindices {
+            let t = term(&g,body);
+            if t.tag != 4 || !earlier(&g,&mut w,t.x,384) { return None; }
+            body = t.y;
+        }
+    } else {
+        let mut family = index;
+        for j in 0usize..f.nindices {
+            let t = term(&g,family);
+            if t.tag != 4 { return None; }
+            family = t.y;
+        }
+        let sort = term(&g,family);
+        if sort.tag != 1 { return None; }
+        prop = universe::equal(&l,sort.x,0)?;
+    }
+    let mut level = 0usize;
+    if rec.count == f.count {
+        if !prop || !params(&g,&f,&rec,0) { return None; }
+    } else {
+        if !params(&g,&f,&rec,1) || (prop && f.nctors > 1) { return None; }
+        level = universe::parameter(&mut l,g.params[rec.first])?;
+    }
+    let mut singleton = false;
+    if prop && f.nctors == 1 {
+        let c = decl(&g,w.first);
+        singleton = c.nfields == 0;
+    }
+    if rec.k != singleton { return None; }
+    let end = binders(&g,&mut w,index,motive.x,f.nindices,4,0)?;
+    let arg = term(&g,end);
+    if arg.tag != 4 { return None; }
+    applied(&g,&mut l,&f,arg.x,0)?;
+    let result_sort = term(&g,arg.y);
+    if result_sort.tag != 1 || result_sort.x != level { return None; }
+    let mut tail = motive.y;
+    for j in 0usize..f.nctors {
+        let t = term(&g,tail);
+        if t.tag != 4 { return None; }
+        tail = t.y;
+    }
+    let final_arg = binders(&g,&mut w,index,tail,f.nindices,4,f.nctors+1)?;
+    let major = term(&g,final_arg);
+    if major.tag != 4 { return None; }
+    applied(&g,&mut l,&f,major.x,f.nctors+1)?;
+    let head = peel(&g,major.y,f.nindices+1,0)?;
+    if !variable(&g,head,f.nindices+1+f.nctors) { return None; }
+    Some(motive.y)
+}
+
+// Return zero only for a completely validated shape. Nonzero values
+// identify the first unmet obligation, including unsupported input.
+fn ordinary(g: &Graph, l: &mut Levels, id: usize, convert: bool) -> usize {
+    if id == 0 || id >= graph::blocks(&g) { return 1; }
+    let b = graph::block(&g,id);
+    if b.ntypes != 1 || b.nrecs != 1 || b.nctors > 64 { return 1; }
+    let rec = decl(&g,b.first+b.nctors);
+    let f = decl(&g,b.first+b.nctors+1);
+    if f.nested != 0 || f.nparams > 64 || f.nindices > 64 { return 1; }
+    if f.tag != 8 || rec.tag != 7 || f.nall != 1 || rec.nall != 1
+        || g.members[f.all] != f.name || g.members[rec.all] != f.name
+        || f.nctors != b.nctors || rec.nrules != b.nctors || rec.nminors != f.nctors
+        || rec.nmotives != 1 || rec.nparams != f.nparams || rec.nindices != f.nindices { return 2; }
+    let mut w = Work { left: 4000000, first: b.first };
+    let mut rest = 0usize;
+    match signature(&g,&mut l,&mut w,&f,&rec,convert) {
+        None => { return 3; },
+        Some(x) => { rest = x; },
+    }
+    let mut recursive = false;
+    let mut reflexive = false;
+    for j in 0usize..b.nctors {
+        let c = decl(&g,b.first+j);
+        let rule = graph::rule(&g,rec.rules+j);
+        if c.tag != 6 || c.parent != f.name || c.order != j || c.nparams != f.nparams
+            || c.name != g.members[f.ctors+j] || !params(&g,&f,&c,0)
+            || rule.ctor != c.name || rule.nfields != c.nfields { return 4; }
+        match inspect(&g,&mut l,&mut w,&f,&c) {
+            None => { return 5; },
+            Some(s) => {
+                if s.count > 0 { recursive = true; }
+                if s.reflexive { reflexive = true; }
+                let arg = term(&g,rest);
+                if arg.tag != 4 || minor(&g,&mut l,&mut w,&f,&rec,&c,&s,arg.x) == None { return 6; }
+                if iota(&g,&mut l,&mut w,&f,&rec,&c,&s,rule.rhs) == None { return 7; }
+                rest = arg.y;
+            },
+        }
+    }
+    if recursive != f.recursive || reflexive != f.reflexive { return 8; }
+    0
+}
+
+// Return 9 only if all structural checks except one specific family
+// telescope conversion have succeeded. A caller must not accept 9
+// without separately proving that conversion. No partial admission.
+pub fn validate(g: &Graph, l: &mut Levels, id: usize) -> usize {
+    if id == 0 || id >= graph::blocks(&g) { return 1; }
+    let b = graph::block(&g,id);
+    if b.nrecs == 3 { return nested(&g,&mut l,id); }
+    let code = ordinary(&g,&mut l,id,false);
+    if code == 3 && ordinary(&g,&mut l,id,true) == 0 { return 9; }
+    code
+}
+
+// Nested list and one-field list wrapper, at Type 0, with no indices
+// or parameters on the outer datatype. Reconstruct the three mutually
+// recursive motives and their shared methods. Recognize the containers
+// from previously checked declarations, including the exact field types.
+// No name, serial number or precomputed digest selects this schema.
+#[derive(Copy)]
+struct Nest {
+    // Domains of the motives F, Wrapper F, List F and their recursors.
+    domains: [usize; 3],
+    recs: [usize; 3],
+    // Constructor declarations in shared minor order.
+    constructors: [usize; 64],
+    total: usize,
+    methods: usize,
+}
+
+fn within(g: &Graph, w: &mut Work, a: usize, b: usize) -> bool {
+    let l = Lift { fields: 0, gap: 0, extra: 0 };
+    matches(&g,&mut w,a,b,&l,0,384)
+}
+
+fn specialization(g: &Graph, id: usize) -> Option<usize> {
+    let t = term(&g,id);
+    if t.tag != 3 || t.z != 1 || g.levels[t.y] != 0 { return None; }
+    let n = graph::name(&g,t.x);
+    if n.decl == 0 { return None; }
+    Some(n.decl)
+}
+
+fn container(g: &Graph, l: &mut Levels, w: &mut Work, s: &mut Nest, role: usize) -> Option<usize> {
+    let t = term(&g,s.domains[role]);
+    if t.tag != 6 || !within(&g,&mut w,t.y,s.domains[0]) { return None; }
+    let id = specialization(&g,t.x)?;
+    if id >= w.first { return None; }
+    let f = decl(&g,id);
+    if f.tag != 8 || f.nctors != role || f.nparams != 1 || f.nindices != 0
+        || f.count != 1 || ordinary(&g,&mut l,f.group,false) != 0 { return None; }
+    // Both containers have kind Type u -> Type u.
+    let u = universe::parameter(&mut l,g.params[f.first])?;
+    let v = universe::successor(&mut l,u)?;
+    let ty = term(&g,f.ty);
+    if ty.tag != 4 { return None; }
+    let dom = term(&g,ty.x);
+    let cod = term(&g,ty.y);
+    if dom.tag != 1 || dom.x != v || cod.tag != 1 || cod.x != v { return None; }
+    for j in 0usize..role {
+        let n = graph::name(&g,g.members[f.ctors+j]);
+        s.constructors[s.total-3+(role-1)+j] = n.decl;
+    }
+    Some(id)
+}
+
+fn at_param(g: &Graph, id: usize, family: usize, u: usize, index: usize) -> bool {
+    let t = term(&g,id);
+    if t.tag != 6 || !variable(&g,t.y,index) { return false; }
+    let h = term(&g,t.x);
+    h.tag == 3 && h.x == family && h.z == 1 && g.levels[h.y] == u
+}
+
+fn containers(g: &Graph, l: &mut Levels, w: &mut Work, s: &mut Nest) -> Option<()> {
+    let wrapper = container(&g,&mut l,&mut w,&mut s,1)?;
+    let list = container(&g,&mut l,&mut w,&mut s,2)?;
+    if list >= wrapper { return None; }
+    let seq = decl(&g,list);
+    let mk = decl(&g,s.constructors[s.total-3]);
+    let nil = decl(&g,s.constructors[s.total-2]);
+    let cons = decl(&g,s.constructors[s.total-1]);
+    if mk.nfields != 1 || nil.nfields != 0 || cons.nfields != 2 { return None; }
+    // Wrapper.mk : (a : Type u) -> List a -> Wrapper a
+    let v = universe::parameter(&mut l,g.params[mk.first])?;
+    let a = term(&g,mk.ty);
+    let b = term(&g,a.y);
+    if b.tag != 4 || !at_param(&g,b.x,seq.name,v,0) { return None; }
+    // List.cons : (a : Type u) -> a -> List a -> List a
+    let u = universe::parameter(&mut l,g.params[cons.first])?;
+    let p = term(&g,cons.ty);
+    let x = term(&g,p.y);
+    let y = term(&g,x.y);
+    if x.tag != 4 || !variable(&g,x.x,0) || y.tag != 4 || !at_param(&g,y.x,seq.name,u,1) { return None; }
+    Some(())
+}
+
+// Check each recursor prefix and major. Recs may be serialized in an
+// arbitrary order. Role is identified by its major domain.
+fn nested_prefix(g: &Graph, l: &mut Levels, w: &mut Work, s: &mut Nest,
+                 f: &Decl, id: usize, base: usize) -> Option<()> {
+    let rec = decl(&g,id);
+    if rec.tag != 7 || rec.k || rec.nparams != 0 || rec.nindices != 0
+        || rec.nmotives != 3 || rec.nminors != s.total || rec.count != 1
+        || rec.nall != 1 || g.members[rec.all] != f.name { return None; }
+    let level = universe::parameter(&mut l,g.params[rec.first])?;
+    let mut t = rec.ty;
+    if id == base {
+        for i in 0usize..3 {
+            let m = term(&g,t);
+            if m.tag != 4 { return None; }
+            let a = term(&g,m.x);
+            if a.tag != 4 { return None; }
+            let v = term(&g,a.y);
+            if v.tag != 1 || v.x != level { return None; }
+            s.domains[i] = a.x;
+            t = m.y;
+        }
+        if !constant(&g,&mut l,s.domains[0],&f) { return None; }
+        containers(&g,&mut l,&mut w,&mut s)?;
+        s.methods = t;
+        for i in 0usize..s.total {
+            let m = term(&g,t);
+            if m.tag != 4 { return None; }
+            t = m.y;
+        }
+    } else {
+        let first = decl(&g,base);
+        if !params(&g,&rec,&first,0) { return None; }
+        t = binders(&g,&mut w,first.ty,t,3+s.total,4,0)?;
+    }
+    let major = term(&g,t);
+    if major.tag != 4 { return None; }
+    let head = peel(&g,major.y,1,0)?;
+    for i in 0usize..3 {
+        if within(&g,&mut w,major.x,s.domains[i]) {
+            if s.recs[i] != 0 || !variable(&g,head,s.total+3-i) { return None; }
+            let n = if i == 0 { f.nctors } else { i };
+            if rec.nrules != n { return None; }
+            s.recs[i] = id;
+            return Some(());
+        }
+    }
+    None
+}
+
+// Check one method and its iota rule against the same field layout.
+// After the specialized parameter, a wrapper field denotes a list,
+// and list cons has one outer element and one further list.
+fn nested_method(g: &Graph, l: &mut Levels, w: &mut Work, s: &Nest, role: usize,
+                 j: usize, minor_id: usize) -> Option<()> {
+    let c = decl(&g,s.constructors[j]);
+    let rec = decl(&g,s.recs[role]);
+    let rule = graph::rule(&g,rec.rules+c.order);
+    if c.nfields > 64 || c.name != rule.ctor || c.nfields != rule.nfields { return None; }
+    let prefix = 3+s.total;
+    let mut y = binders(&g,&mut w,rec.ty,rule.rhs,prefix,5,0)?;
+    let mut x = minor_id;
+    let mut orig = c.ty;
+    let mut children = [0usize; 64];
+    let mut positions = [0usize; 64];
+    let mut count = 0usize;
+    for i in 0usize..c.nfields {
+        let a = term(&g,x);
+        let b = term(&g,y);
+        if a.tag != 4 || b.tag != 5 { return None; }
+        let mut child = 3usize;
+        if role == 0 {
+            let field = term(&g,orig);
+            if field.tag != 4 { return None; }
+            for h in 0usize..3 {
+                if field.x == s.domains[h] { child = h; }
+            }
+            if child == 3 && !earlier(&g,&mut w,field.x,384) { return None; }
+            let p = Lift { fields: i, gap: 3+j, extra: 0 };
+            let q = Lift { fields: i, gap: prefix, extra: 0 };
+            if !matches(&g,&mut w,field.x,a.x,&p,0,384)
+                || !matches(&g,&mut w,field.x,b.x,&q,0,384) { return None; }
+            orig = field.y;
+        } else {
+            child = if role == 2 && i == 0 { 0usize } else { 2usize };
+            if !within(&g,&mut w,s.domains[child],a.x) || !within(&g,&mut w,s.domains[child],b.x) { return None; }
+        }
+        if child < 3 {
+            children[count] = child;
+            positions[count] = i;
+            count += 1;
+        }
+        x = a.y;
+        y = b.y;
+    }
+    if role == 0 && orig != s.domains[0] { return None; }
+    // Induction hypotheses in field order. The application spine of
+    // the method in the reduction term is consumed in reverse order.
+    for i in 0usize..count {
+        let ih = term(&g,x);
+        if ih.tag != 4 { return None; }
+        let t = term(&g,ih.x);
+        if t.tag != 6 || !variable(&g,t.x,c.nfields+i+j+2-children[i])
+            || !variable(&g,t.y,c.nfields+i-1-positions[i]) { return None; }
+        x = ih.y;
+        let a = term(&g,y);
+        if a.tag != 6 { return None; }
+        let last = count-1-i;
+        let value = term(&g,a.y);
+        if value.tag != 6 || !variable(&g,value.y,c.nfields-1-positions[last]) { return None; }
+        let call = peel(&g,value.x,prefix,c.nfields)?;
+        let next = decl(&g,s.recs[children[last]]);
+        if !constant(&g,&mut l,call,&next) { return None; }
+        y = a.x;
+    }
+    let conclusion = term(&g,x);
+    if conclusion.tag != 6 || !variable(&g,conclusion.x,c.nfields+count+j+2-role) { return None; }
+    let inst = peel(&g,conclusion.y,c.nfields,count)?;
+    if role == 0 {
+        if !constant(&g,&mut l,inst,&c) { return None; }
+    } else {
+        let app = term(&g,inst);
+        if app.tag != 6 || app.y != s.domains[0] || specialization(&g,app.x) != Some(s.constructors[j]) { return None; }
+    }
+    let method = peel(&g,y,c.nfields,0)?;
+    if !variable(&g,method,c.nfields+s.total-1-j) { return None; }
+    Some(())
+}
+
+fn nested(g: &Graph, l: &mut Levels, id: usize) -> usize {
+    let b = graph::block(&g,id);
+    if b.ntypes != 1 || b.nrecs != 3 || b.nctors == 0 || b.nctors > 61 { return 1; }
+    let base = b.first+b.nctors;
+    let f = decl(&g,base+3);
+    let ty = term(&g,f.ty);
+    if f.tag != 8 || f.nested != 2 || !f.recursive || f.reflexive || f.count != 0
+        || f.nparams != 0 || f.nindices != 0 || f.nctors != b.nctors
+        || f.nall != 1 || g.members[f.all] != f.name || ty.tag != 1
+        || universe::successor(&mut l,0) != Some(ty.x) { return 10; }
+    let mut w = Work { left: 4000000, first: b.first };
+    let mut s = Nest { domains: [0usize; 3], recs: [0usize; 3], constructors: [0usize; 64],
+                       total: b.nctors+3, methods: 0 };
+    for i in 0usize..b.nctors {
+        let c = decl(&g,b.first+i);
+        if c.tag != 6 || c.parent != f.name || c.order != i || c.name != g.members[f.ctors+i]
+            || c.nparams != 0 || c.count != 0 { return 11; }
+        s.constructors[i] = b.first+i;
+    }
+    for i in 0usize..3 {
+        if nested_prefix(&g,&mut l,&mut w,&mut s,&f,base+i,base) == None { return 12+i; }
+    }
+    let mut x = s.methods;
+    for j in 0usize..s.total {
+        let m = term(&g,x);
+        let role = if j < b.nctors { 0usize } else if j == b.nctors { 1usize } else { 2usize };
+        if m.tag != 4 || nested_method(&g,&mut l,&mut w,&s,role,j,m.x) == None { return 20+j; }
+        x = m.y;
+    }
+    0
+}

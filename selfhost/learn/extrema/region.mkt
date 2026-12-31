@@ -2,7 +2,7 @@
 // equal fractions of its duration and remainders modulo a fixed period.
 use draws::Draws;
 
-const FEATURES: usize = 6;
+pub const FEATURES: usize = 6;
 const BINS: [usize; 6] = [16, 64, 16, 64, 256, 1024];
 const TOTAL: usize = 1440;
 pub const MOST: usize = 1024;
@@ -114,6 +114,41 @@ fn profile(minimum: bool, row: &[u64], out: &mut [u64]) uses alloc {
     }
 }
 
+// The excess of every listed recording in every bin of every feature.
+pub fn excesses(minimum: bool, codes: &[u64], starts: &[usize], rows: &[usize]) -> Vec<u64> uses alloc {
+    let count = rows.len();
+    let mut excess = zeros(count * TOTAL);
+    for r in 0usize..count {
+        let row = rows[r];
+        profile(minimum, &codes[starts[row]..starts[row + 1]], &mut excess[r * TOTAL..(r + 1) * TOTAL]);
+    }
+    excess
+}
+
+// Prefer a quarter of one feature's bins without the recording at index
+// held. Pass the number of recordings to use them all.
+pub fn prefer(excess: &[u64], feature: usize, held: usize, mask: &mut [u64]) uses alloc {
+    let count = excess.len() / TOTAL;
+    assert held <= count && count >= 2 && mask.len() == MOST;
+    let n = BINS[feature];
+    let mut base = 0usize;
+    for f in 0usize..feature { base += BINS[f]; }
+    let later = if held < count { count - held } else { 1 };
+    let mut sums = zeros(n);
+    let mut taken = zeros(n);
+    for i in 0usize..n {
+        // Sums on either side leave the recording out exactly.
+        let mut before = 0u64;
+        let mut after = 0u64;
+        for j in 0usize..held { before = real::add(before, excess[j * TOTAL + base + i]); }
+        for back in 1usize..later { after = real::add(after, excess[(count - back) * TOTAL + base + i]); }
+        sums[i] = real::add(before, after);
+    }
+    top_quarter(&sums, &mut taken);
+    for i in 0usize..MOST { mask[i] = 0; }
+    for i in 0usize..n { mask[i] = taken[i]; }
+}
+
 // Fit each feature's preferred quarter of bins on all but one recording at
 // a time. Choose the feature with the highest mean excess on the omitted
 // recordings, then refit it on all of them into mask. Row r of codes covers
@@ -121,11 +156,7 @@ fn profile(minimum: bool, row: &[u64], out: &mut [u64]) uses alloc {
 pub fn fit(minimum: bool, codes: &[u64], starts: &[usize], rows: &[usize], mask: &mut [u64]) -> usize uses alloc {
     let count = rows.len();
     assert count >= 2 && mask.len() == MOST;
-    let mut excess = zeros(count * TOTAL);
-    for r in 0usize..count {
-        let row = rows[r];
-        profile(minimum, &codes[starts[row]..starts[row + 1]], &mut excess[r * TOTAL..(r + 1) * TOTAL]);
-    }
+    let excess = excesses(minimum, &codes, &starts, &rows);
     let mut best = 0usize;
     let mut best_gain = 0u64;
     let mut base = 0usize;
@@ -172,13 +203,28 @@ pub fn fit(minimum: bool, codes: &[u64], starts: &[usize], rows: &[usize], mask:
 // Draw the first `cap` times of a regional search. Half go to the preferred
 // bins and half to the rest, unless either runs out.
 pub fn draw(feature: usize, mask: &[u64], len: usize, cap: usize, seed: u64, out: &mut [usize]) uses alloc {
-    let n = BINS[feature];
-    let mut inside = 0usize;
-    for i in 0usize..n { if mask[i] != 0 { inside += size(feature, i, len); } }
-    let outside = len - inside;
-    let mut preferred = (cap + 1) / 2;
+    split(feature, &mask, len, cap, 4, seed, &mut out);
+}
+
+pub fn inside(feature: usize, mask: &[u64], len: usize) -> usize {
+    let mut total = 0usize;
+    for i in 0usize..BINS[feature] { if mask[i] != 0 { total += size(feature, i, len); } }
+    total
+}
+
+// Calls for the preferred bins out of cap, given their share in eighths and
+// the number of times inside and outside them.
+pub fn allocation(cap: usize, inside: usize, outside: usize, eighths: usize) -> usize {
+    let mut preferred = (cap * eighths + 7) / 8;
     if preferred > inside { preferred = inside; }
     if cap > outside && preferred < cap - outside { preferred = cap - outside; }
+    preferred
+}
+
+pub fn split(feature: usize, mask: &[u64], len: usize, cap: usize, eighths: usize, seed: u64, out: &mut [usize]) uses alloc {
+    let n = BINS[feature];
+    let within = inside(feature, &mask, len);
+    let preferred = allocation(cap, within, len - within, eighths);
     let mut firsts = zeros(n);
     let mut from = zeros(n);
     let mut made = 0usize;

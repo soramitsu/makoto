@@ -1,0 +1,415 @@
+// Read the *type* of the final theorem from a canonical Lean 4.36 export.
+// This is independent of the proof producer, pretty printer and elaborator.
+// The pinned file still needs a full kernel check. Only the name, level
+// and expression nodes reachable from the type are decoded here.
+mod backward;
+
+const NAME: usize = 1;
+const LEVEL: usize = 2;
+const EXPR: usize = 3;
+const THEOREM: u8 = 1;
+const PART: u8 = 2;
+const PARAM: u8 = 3;
+const SUCC: u8 = 4;
+const MAXIMUM: u8 = 5;
+const IMAX: u8 = 6;
+const SORT: u8 = 7;
+const BVAR: u8 = 8;
+const CONST: u8 = 9;
+const APPLY: u8 = 10;
+const PI: u8 = 11;
+const LAMBDA: u8 = 12;
+const NAT: u8 = 13;
+
+#[derive(Copy)]
+struct Node {
+    kind: usize,
+    id: usize,
+    op: u8,
+    refs: usize,
+    label: usize,
+    n: usize,
+    args: [usize; 10],
+}
+
+#[derive(Copy)]
+struct Graph {
+    count: usize,
+    // Store columns separately. A type can exceed the bootstrap limit of
+    // 1024 elements in an array of records. Node zero is the empty name
+    // or level zero. Node one holds the declaration.
+    // In each of the three streams the largest pending id occurs first
+    // when reading backwards. Ignore everything else in constant space.
+    pending: [usize; 4],
+    shared: [usize; 2048],
+    kinds: [usize; 2048],
+    ids: [usize; 2048],
+    refs: [usize; 2048],
+    ops: [u8; 2048],
+    labels_by_node: [usize; 2048],
+    widths: [usize; 2048],
+    children: [usize; 20480],
+    labels: usize,
+    text: [u8; 32768],
+    end: usize,
+}
+
+fn blank() -> Node {
+    Node { kind: 0, id: 0, op: 0, refs: 0, label: 0, n: 0, args: [0usize; 10] }
+}
+
+fn store(g: &mut Graph, i: usize, row: &Node) {
+    g.ops[i] = row.op;
+    g.labels_by_node[i] = row.label;
+    g.widths[i] = row.n;
+    for j in 0usize..10 { g.children[10*i+j] = row.args[j]; }
+}
+
+fn load(g: &Graph, i: usize) -> Node {
+    let mut row = blank();
+    row.id = g.ids[i];
+    row.kind = g.kinds[i];
+    row.refs = g.refs[i];
+    row.op = g.ops[i];
+    row.label = g.labels_by_node[i];
+    row.n = g.widths[i];
+    for j in 0usize..10 { row.args[j] = g.children[10*i+j]; }
+    row
+}
+
+fn request(g: &mut Graph, kind: usize, id: usize) -> Option<usize> {
+    if id == 0 && kind != EXPR { return Some(0usize); }
+    for i in 2usize..g.count {
+        if g.ids[i] == id && g.kinds[i] == kind {
+            if g.ops[i] != 0 { return None; }
+            g.refs[i] += 1;
+            return Some(i);
+        }
+    }
+    let i = g.count;
+    if i >= g.ids.len() { return None; }
+    g.count += 1;
+    g.ids[i] = id;
+    g.kinds[i] = kind;
+    g.refs[i] = 1;
+    let j = g.pending[kind];
+    if j == 0 || id > g.ids[j] { g.pending[kind] = i; }
+    Some(i)
+}
+
+#[derive(Copy)]
+struct Cursor { at: usize }
+
+fn take(s: &[u8], p: &mut Cursor, token: &[u8]) -> bool {
+    if p.at+token.len() > s.len() { return false; }
+    for i in 0usize..token.len() {
+        if s[p.at+i] != token[i] { return false; }
+    }
+    p.at += token.len();
+    true
+}
+
+fn seek(s: &[u8], p: &mut Cursor, token: &[u8]) -> bool {
+    while p.at < s.len() {
+        if take(&s, &mut p, &token) { return true; }
+        p.at += 1;
+    }
+    false
+}
+
+fn number(s: &[u8], p: &mut Cursor) -> Option<usize> {
+    let start = p.at;
+    let mut v = 0usize;
+    while p.at < s.len() && s[p.at] >= 48 && s[p.at] <= 57 {
+        if p.at-start >= 12 { return None; }
+        v = 10*v+((s[p.at]-48) as usize);
+        p.at += 1;
+    }
+    if start == p.at { return None; }
+    Some(v)
+}
+
+fn edge(g: &mut Graph, row: &mut Node, kind: usize, s: &[u8], p: &mut Cursor) -> Option<()> {
+    if row.n >= row.args.len() { return None; }
+    let id = number(&s, &mut p)?;
+    if row.kind == kind && id >= row.id { return None; }
+    let child = request(&mut g, kind, id)?;
+    row.args[row.n] = child;
+    row.n += 1;
+    Some(())
+}
+
+fn list(g: &mut Graph, row: &mut Node, kind: usize, s: &[u8], p: &mut Cursor) -> Option<()> {
+    if take(&s, &mut p, b"]") { return Some(()); }
+    while p.at < s.len() {
+        edge(&mut g, &mut row, kind, &s, &mut p)?;
+        if take(&s, &mut p, b"]") { return Some(()); }
+        if !take(&s, &mut p, b",") { return None; }
+    }
+    None
+}
+
+fn theorem(g: &mut Graph, s: &[u8]) -> Option<()> {
+    let mut p = Cursor { at: 0 };
+    let mut row = blank();
+    row.op = THEOREM;
+    if !take(&s, &mut p, b"{\"thm\":{\"all\":[") { return None; }
+    let id = number(&s, &mut p)?;
+    if id == 0 { return None; }
+    let name = request(&mut g, NAME, id)?;
+    row.args[0] = name;
+    row.n = 1;
+    if !take(&s, &mut p, b"],\"levelParams\":[") { return None; }
+    list(&mut g, &mut row, NAME, &s, &mut p)?;
+    if !take(&s, &mut p, b",\"name\":") || number(&s, &mut p)? != id { return None; }
+    if !take(&s, &mut p, b",\"type\":") { return None; }
+    edge(&mut g, &mut row, EXPR, &s, &mut p)?;
+    if !take(&s, &mut p, b",\"value\":") { return None; }
+    let value = number(&s, &mut p)?;
+    if !take(&s, &mut p, b"}}") || p.at != s.len() { return None; }
+    store(&mut g, 1, &row);
+    Some(())
+}
+
+fn component(g: &mut Graph, row: &mut Node, s: &[u8], p: &mut Cursor) -> Option<()> {
+    if !take(&s, &mut p, b",\"str\":{\"pre\":") { return None; }
+    edge(&mut g, &mut row, NAME, &s, &mut p)?;
+    if !take(&s, &mut p, b",\"str\":\"") { return None; }
+    row.op = PART;
+    row.args[1] = g.end;
+    while p.at < s.len() && s[p.at] != 34 {
+        let c = s[p.at];
+        let letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+        if !letter && (c < 48 || c > 57 || row.args[1] == g.end) { return None; }
+        if g.end >= g.text.len() { return None; }
+        g.text[g.end] = c;
+        g.end += 1;
+        p.at += 1;
+    }
+    if row.args[1] == g.end || !take(&s, &mut p, b"\"}}") { return None; }
+    row.args[2] = g.end;
+    Some(())
+}
+
+fn level(g: &mut Graph, row: &mut Node, s: &[u8], p: &mut Cursor) -> Option<()> {
+    if take(&s, &mut p, b",\"param\":") {
+        row.op = PARAM;
+        return edge(&mut g, &mut row, NAME, &s, &mut p);
+    }
+    if take(&s, &mut p, b",\"succ\":") {
+        row.op = SUCC;
+        return edge(&mut g, &mut row, LEVEL, &s, &mut p);
+    }
+    if take(&s, &mut p, b",\"max\":[") { row.op = MAXIMUM; }
+    else if take(&s, &mut p, b",\"imax\":[") { row.op = IMAX; }
+    else { return None; }
+    list(&mut g, &mut row, LEVEL, &s, &mut p)?;
+    if row.n != 2 { return None; }
+    Some(())
+}
+
+fn expression(g: &mut Graph, row: &mut Node, s: &[u8]) -> Option<()> {
+    let mut p = Cursor { at: 0 };
+    if take(&s, &mut p, b"{\"app\":{\"arg\":") {
+        row.op = APPLY;
+        edge(&mut g, &mut row, EXPR, &s, &mut p)?;
+        if !take(&s, &mut p, b",\"fn\":") { return None; }
+        return edge(&mut g, &mut row, EXPR, &s, &mut p);
+    }
+    if take(&s, &mut p, b"{\"bvar\":") {
+        row.op = BVAR;
+        let literal = number(&s, &mut p)?;
+        row.args[0] = literal;
+        return Some(());
+    }
+    if take(&s, &mut p, b"{\"const\":{\"name\":") {
+        row.op = CONST;
+        edge(&mut g, &mut row, NAME, &s, &mut p)?;
+        if !take(&s, &mut p, b",\"us\":[") { return None; }
+        return list(&mut g, &mut row, LEVEL, &s, &mut p);
+    }
+    if take(&s, &mut p, b"{\"forallE\":{") { row.op = PI; }
+    else {
+        if !take(&s, &mut p, b"{\"ie\":") || number(&s, &mut p)? != row.id { return None; }
+        if take(&s, &mut p, b",\"sort\":") {
+            row.op = SORT;
+            return edge(&mut g, &mut row, LEVEL, &s, &mut p);
+        }
+        if take(&s, &mut p, b",\"natVal\":\"") {
+            row.op = NAT;
+            let literal = number(&s, &mut p)?;
+            row.args[0] = literal;
+            return Some(());
+        }
+        if !take(&s, &mut p, b",\"lam\":{") { return None; }
+        row.op = LAMBDA;
+    }
+    // Binder names and implicit-argument hints do not affect the term.
+    if !seek(&s, &mut p, b",\"body\":") { return None; }
+    edge(&mut g, &mut row, EXPR, &s, &mut p)?;
+    if !seek(&s, &mut p, b",\"type\":") { return None; }
+    edge(&mut g, &mut row, EXPR, &s, &mut p)
+}
+
+fn visit(g: &mut Graph, s: &[u8]) -> Option<()> {
+    if s.len() < 8 || s[0] != 123 || s[1] != 34 { return None; }
+    let mut kind = EXPR;
+    let mut p = Cursor { at: 6 };
+    if s[2] == 105 {
+        if s[4] != 34 { return Some(()); }
+        if s[3] == 110 { kind = NAME; }
+        else if s[3] == 108 { kind = LEVEL; }
+        else if s[3] != 101 { return Some(()); }
+    } else if s[2] == 97 || s[2] == 98 || s[2] == 99 || s[2] == 102 {
+        // Here the expression id is the last key. A long literal or
+        // unsupported record cannot be used as evidence for a type.
+        if s[s.len()-1] != 125 { return Some(()); }
+        p.at = s.len()-1;
+        while p.at > 0 && s[p.at-1] >= 48 && s[p.at-1] <= 57 { p.at -= 1; }
+        if p.at < 5 || s[p.at-4] != 105 || s[p.at-3] != 101 { return Some(()); }
+    } else { return Some(()); }
+    let i = g.pending[kind];
+    if i == 0 { return Some(()); }
+    let id = number(&s, &mut p)?;
+    if id != g.ids[i] { return Some(()); }
+    let mut row = load(&g, i);
+    if kind == NAME { component(&mut g, &mut row, &s, &mut p)?; }
+    else if kind == LEVEL { level(&mut g, &mut row, &s, &mut p)?; }
+    else { expression(&mut g, &mut row, &s)?; }
+    if row.refs > 1 && (row.op == APPLY || row.op == PI || row.op == LAMBDA
+        || row.op == MAXIMUM || row.op == IMAX) {
+        g.labels += 1;
+        row.label = g.labels;
+        g.shared[g.labels] = i;
+    }
+    store(&mut g, i, &row);
+    let mut best = 0usize;
+    for j in 2usize..g.count {
+        if g.ops[j] == 0 && g.kinds[j] == kind
+            && (best == 0 || g.ids[j] > g.ids[best]) { best = j; }
+    }
+    g.pending[kind] = best;
+    Some(())
+}
+
+// Backreferences abbreviate repeated syntax with the same de Bruijn
+// indices, not closed terms. Print them in dependency order.
+fn show(g: &Graph, i: usize, root: usize, head: bool, fuel: usize) -> Option<()> uses io {
+    if fuel == 0 { return None; }
+    let v = load(&g, i);
+    let a = v.args[0];
+    let b = v.args[1];
+    if i == 0 { print_str("0"); }
+    else if v.label > 0 && i != root { print_str("@"); print_uint(v.label as u64); }
+    else if v.op == PART {
+        if a != 0 { show(&g, a, root, false, fuel-1)?; print_str("."); }
+        print_bytes(&g.text[b..v.args[2]]);
+    } else if v.op == PARAM { show(&g, a, root, false, fuel-1)?; }
+    else if v.op == SUCC || v.op == SORT || v.op == IMAX || v.op == MAXIMUM {
+        if v.op == SUCC { print_str("succ("); }
+        if v.op == SORT { print_str("Sort("); }
+        if v.op == IMAX { print_str("imax("); }
+        if v.op == MAXIMUM { print_str("max("); }
+        show(&g, a, root, false, fuel-1)?;
+        if v.n == 2 { print_str(","); show(&g, b, root, false, fuel-1)?; }
+        print_str(")");
+    } else if v.op == NAT || v.op == BVAR {
+        if v.op == BVAR { print_str("#"); }
+        print_uint(a as u64);
+    } else if v.op == THEOREM || v.op == CONST {
+        let mut end = v.n;
+        if v.op == THEOREM { print_str("theorem "); end -= 1; }
+        show(&g, a, root, false, fuel-1)?;
+        if end > 1 {
+            print_str(".{");
+            for j in 1usize..end {
+                if j > 1 { print_str(","); }
+                show(&g, v.args[j], root, false, fuel-1)?;
+            }
+            print_str("}");
+        }
+        if v.op == THEOREM {
+            println();
+            show(&g, v.args[end], root, true, fuel-1)?;
+        }
+    } else if v.op == APPLY {
+        if !head { print_str("("); }
+        show(&g, b, root, true, fuel-1)?;
+        print_str(" ");
+        show(&g, a, root, false, fuel-1)?;
+        if !head { print_str(")"); }
+    } else if v.op == PI || v.op == LAMBDA {
+        if v.op == PI { print_str("(forall "); } else { print_str("(fun "); }
+        show(&g, b, root, false, fuel-1)?;
+        println();
+        show(&g, a, root, true, fuel-1)?;
+        print_str(")");
+    } else { return None; }
+    Some(())
+}
+
+fn empty_graph() -> Graph {
+    Graph { count: 2, pending: [0usize; 4],
+        shared: [0usize; 2048], kinds: [0usize; 2048], ids: [0usize; 2048],
+        refs: [0usize; 2048], ops: [0u8; 2048], labels_by_node: [0usize; 2048],
+        widths: [0usize; 2048], children: [0usize; 20480], labels: 0, text: [0u8; 32768], end: 0 }
+}
+
+fn read_type(fd: i64) -> Option<()> uses fs, io {
+    let mut g = empty_graph();
+    let mut r = backward::open(fd)?;
+    let mut buf = [0u8; 512];
+    if !backward::next(fd, &mut r, &mut buf)? { return None; }
+    theorem(&mut g, &buf[0..r.n])?;
+    while true {
+        let next = backward::next(fd, &mut r, &mut buf)?;
+        if !next { break; }
+        visit(&mut g, &buf[0..r.n])?;
+    }
+    for i in 1usize..4 {
+        if g.pending[i] != 0 { return None; }
+    }
+    let mut j = g.labels;
+    while j > 0 {
+        let slot = g.shared[j];
+        print_str("@"); print_uint(j as u64); print_str(" = ");
+        show(&g, slot, slot, true, 128)?;
+        println();
+        j -= 1;
+    }
+    show(&g, 1, 1, true, 128)?;
+    println();
+    Some(())
+}
+
+fn main() -> u8 uses env, fs, io {
+    let mut path = [0u8; 4096];
+    let mut extra = [0u8; 1];
+    let n = os_arg(1, &mut path);
+    if n <= 0 || os_arg(2, &mut extra) != -2 { return 2; }
+    let fd = os_open(&path, n as usize, 0);
+    if fd < 0 { return 1; }
+    let ok = read_type(fd);
+    if os_close(fd) != 0 || ok == None {
+        eprint_bytes(b"Cannot reconstruct the exported theorem type\n");
+        return 1;
+    }
+    0
+}
+
+#[test]
+fn streams_and_sharing() {
+    let mut g = empty_graph();
+    assert request(&mut g, LEVEL, 0) == Some(0usize);
+    assert request(&mut g, NAME, 0) == Some(0usize);
+    assert request(&mut g, EXPR, 0) == Some(2usize);
+    assert request(&mut g, EXPR, 1) == Some(3usize);
+    assert request(&mut g, NAME, 1) == Some(4usize);
+    assert request(&mut g, EXPR, 1) == Some(3usize);
+    assert visit(&mut g, b"{\"app\":{\"arg\":0,\"fn\":0},\"ie\":1}") == Some(());
+    assert g.shared[1] == 3 && g.pending[EXPR] == 2 && g.pending[NAME] == 4;
+    assert visit(&mut g, b"{\"ie\":0,\"sort\":0}") == Some(());
+    assert g.pending[EXPR] == 0 && g.refs[2] == 3;
+    assert request(&mut g, EXPR, 1) == None;
+    assert visit(&mut g, b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Fake.Path\"}}") == None;
+}

@@ -1,0 +1,84 @@
+fn rejected(tree: &[u64], full: bool, names: &[Vec<u8>], index: &[u8]) -> bool uses alloc {
+    let expr = source::expression(&tree,1,1,full,&names,&index);
+    match expr {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+fn refused(tree: &[u64], model: &[u64], full: bool, names: &[Vec<u8>], cap: &[u8]) -> bool uses alloc {
+    let body = source::count(&tree,&model,full,&names,&cap);
+    match body {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+fn malformed() -> Option<()> uses alloc {
+    let names = probes::fields(false)?;
+    let extra = probes::fields(true)?;
+    let mut model = [255u64;240];
+    model[0] = 1;
+    model[1] = 1;
+    model[129] = 256;
+    model[141] = 254;
+    let eq = [3u64,0,19,2, 1,0,0,0, 0,0,0,0];
+    assert !rejected(&eq,false,&names,b"k");
+    assert rejected(&eq,false,&extra,b"k");
+    assert rejected(&eq,false,&names,b"k + 1");
+    assert rejected(&eq,false,&names,b"k\n");
+    assert rejected(&eq,false,&names,b"let");
+    assert rejected(&eq,false,&names,b"a");
+    assert rejected(&eq,false,&names,b"");
+    assert refused(&eq,&model,false,&names,b"x; y");
+    assert refused(&eq,&model,false,&names,b"b");
+    assert refused(&eq,&model,false,&extra,b"n");
+    assert refused(&eq,&model[0..239],false,&names,b"n");
+    model[141] = 253;
+    assert refused(&eq,&model,false,&names,b"n");
+    let corrupt = [10u64,1,1, 1,0,0, 1,0,0];
+    assert rejected(&corrupt,true,&names,b"k");
+    assert refused(&corrupt,&model,true,&names,b"n");
+    let invalid = [2u64,0,16,2, 1,0,0,0, 4,12,8,4, 0,0,0,0, 1,0,0,0];
+    assert rejected(&invalid,false,&names,b"k");
+    let low = [7u64,12,257,2,0, 1,0,0,0,0, 0,0,0,0,0];
+    assert !rejected(&low,true,&names,b"k");
+    assert refused(&low,&model,true,&names,b"n");
+    let blank = source::count(&eq[8..12],&model,false,&names,b"cap")?;
+    assert std::bytes::equal(&blank,b"cap");
+    Some(())
+}
+
+#[test]
+fn refuse_bad_inputs_and_preserve_the_generic_path() uses alloc {
+    assert malformed() == Some(());
+}
+
+fn local_names() -> Option<()> uses alloc {
+    let mut names: Vec<Vec<u8>> = vec_new();
+    if !vec_try_reserve(&mut names,3) { return None; }
+    let a = std::bytes::copy(b"mr0_hit0")?;
+    let b = std::bytes::copy(b"mr1_until0")?;
+    vec_push(&mut names,a);
+    vec_push(&mut names,b);
+    let mut model = [255u64;240];
+    model[0] = 1;
+    model[1] = 1;
+    model[129] = 256;
+    let low = [7u64,8,257,2,0, 1,0,0,0,0, 0,0,0,0,0];
+    let body = source::count(&low,&model,true,&names,b"mr2_")?;
+    assert std::bytes::starts_with(&body,b"let mr3_hit0 = (mr1_until0 as usize) + 257usize;");
+    let bad = std::bytes::copy(b"x.y")?;
+    vec_push(&mut names,bad);
+    let expr = source::expression(&low,2,1,true,&names,b"k");
+    match expr {
+        Some(_) => { return None; },
+        None => {},
+    }
+    Some(())
+}
+
+#[test]
+fn local_bindings_do_not_collide_with_inputs() uses alloc {
+    assert local_names() == Some(());
+}

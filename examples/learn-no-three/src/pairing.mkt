@@ -1,0 +1,131 @@
+// Largest subset with at most two points on every slope +1 line and every
+// slope -1 line. A point is an edge between its two lines, both of capacity
+// two, and an augmenting path search finds the exact maximum.
+fn rising(n: usize, x: usize, y: usize) -> usize { x+n-y }
+fn falling(x: usize, y: usize) -> usize { x+y }
+
+fn clear(v: &mut Vec<usize>, count: usize) uses alloc {
+    if v.len() == 0 {
+        assert vec_try_reserve(&mut v,count);
+        for i in 0usize..count { vec_push(&mut v,0usize); }
+    } else {
+        for i in 0usize..count { v[i] = 0; }
+    }
+}
+
+pub fn maximum(n: usize, xs: &[usize], ys: &[usize], chosen: &mut Vec<usize>) -> usize uses alloc {
+    let m = xs.len();
+    let lines = 2*n;
+    assert chosen.len() == 0;
+    if m == 0 { return 0; }
+    let mut up: Vec<usize> = vec_new();
+    let mut down: Vec<usize> = vec_new();
+    clear(&mut chosen,m);
+    clear(&mut up,lines);
+    clear(&mut down,lines);
+    let mut total = 0usize;
+    for e in 0usize..m {
+        let l = rising(n,xs[e],ys[e]);
+        let r = falling(xs[e],ys[e]);
+        if up[l] < 2 && down[r] < 2 {
+            chosen[e] = 1;
+            up[l] += 1;
+            down[r] += 1;
+            total += 1;
+        }
+    }
+    // Predecessor edges are stored plus one, so zero means unseen.
+    let mut into_up: Vec<usize> = vec_new();
+    let mut into_down: Vec<usize> = vec_new();
+    let mut queue: Vec<usize> = vec_new();
+    clear(&mut queue,lines);
+    for first in 0usize..lines {
+        while up[first] < 2 {
+            clear(&mut into_up,lines);
+            clear(&mut into_down,lines);
+            queue[0] = first;
+            into_up[first] = m+1;
+            let mut head = 0usize;
+            let mut tail = 1usize;
+            let mut end = lines;
+            while head < tail && end == lines {
+                let l = queue[head];
+                head += 1;
+                for e in 0usize..m {
+                    if chosen[e] == 1 || rising(n,xs[e],ys[e]) != l { continue; }
+                    let r = falling(xs[e],ys[e]);
+                    if into_down[r] != 0 { continue; }
+                    into_down[r] = e+1;
+                    if down[r] < 2 { end = r; break; }
+                    for f in 0usize..m {
+                        if chosen[f] == 0 || falling(xs[f],ys[f]) != r { continue; }
+                        let next = rising(n,xs[f],ys[f]);
+                        if into_up[next] == 0 {
+                            into_up[next] = f+1;
+                            queue[tail] = next;
+                            tail += 1;
+                        }
+                    }
+                }
+            }
+            if end == lines { break; }
+            down[end] += 1;
+            up[first] += 1;
+            total += 1;
+            let mut r = end;
+            while true {
+                let e = into_down[r]-1;
+                chosen[e] = 1;
+                let l = rising(n,xs[e],ys[e]);
+                if l == first { break; }
+                let f = into_up[l]-1;
+                chosen[f] = 0;
+                r = falling(xs[f],ys[f]);
+            }
+        }
+    }
+    total
+}
+
+// All 2^16 subsets at p = 5, using the general collinearity test rather
+// than the two slopes assumed by the pairing.
+#[test]
+fn pairing_matches_every_subset() uses alloc {
+    for a in 0usize..5 {
+        for b in 0usize..5 {
+            let k = 1+(a+2*b)%4;
+            let tiles = curves::repeated(a,b,k);
+            let mut xs: Vec<usize> = vec_new();
+            let mut ys: Vec<usize> = vec_new();
+            curves::points(5,&tiles,&mut xs,&mut ys);
+            assert xs.len() == 16;
+            let mut masks: Vec<u64> = vec_new();
+            assert vec_try_reserve(&mut masks,560);
+            for r in 0usize..16 {
+                for s in 0usize..r {
+                    for t in 0usize..s {
+                        if plane::collinear(xs[r],ys[r],xs[s],ys[s],xs[t],ys[t]) {
+                            vec_push(&mut masks,(1u64 << (r as u32))|(1u64 << (s as u32))|(1u64 << (t as u32)));
+                        }
+                    }
+                }
+            }
+            let mut best = 0usize;
+            for subset in 0u64..65536 {
+                let mut size = 0usize;
+                let mut rest = subset;
+                while rest != 0 { rest = rest & (rest-1); size += 1; }
+                if size <= best { continue; }
+                let mut clean = true;
+                for i in 0usize..masks.len() { if subset & masks[i] == masks[i] { clean = false; break; } }
+                if clean { best = size; }
+            }
+            let mut chosen: Vec<usize> = vec_new();
+            assert maximum(10,&xs,&ys,&mut chosen) == best;
+            assert best <= 3*4+2;
+            let keptx = plane::select(&xs,&chosen);
+            let kepty = plane::select(&ys,&chosen);
+            assert keptx.len() == best && check::accepts(10,&keptx,&kepty);
+        }
+    }
+}

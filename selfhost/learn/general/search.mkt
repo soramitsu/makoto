@@ -1,0 +1,391 @@
+// Fit every kind of model that applies and rank the ones within the error
+// limit. Some rows stay out of a first fit to compare the kinds. Each kind
+// is then fitted again with those rows, and all rows decide whether a model
+// may be used.
+use model::Models;
+use model::Score;
+use model::bits;
+use model::signed;
+use write::Box;
+use write::Names;
+use write::Plan;
+use std::byte_writer::Writer;
+
+pub const AUTO: usize = 0;
+pub const CONSTANT: usize = 1;
+pub const SCALE: usize = 2;
+pub const AFFINE: usize = 3;
+pub const TREE: usize = 4;
+pub const RELU: usize = 5;
+pub const DEEP: usize = 6;
+pub const ERROR_TREE: usize = 7;
+pub const BOOSTED: usize = 8;
+
+pub const LATENCY: usize = 0;
+pub const ACCURACY: usize = 1;
+pub const SIZE: usize = 2;
+
+#[derive(Copy)]
+pub struct Config { pub family: usize, pub objective: usize, pub error: i64 }
+
+// What one trial came to.
+pub const RANKED: usize = 0;
+pub const NO_FIT: usize = 1;
+pub const UNSAFE: usize = 2;
+pub const OVER_BUDGET: usize = 3;
+pub const DUPLICATE: usize = 4;
+
+// The capacity is a width, a number of layers or trees, or a depth. Only
+// sums of trees also have a depth limit.
+#[derive(Copy)]
+struct Kind { family: usize, capacity: usize, limit: usize }
+
+#[derive(Copy)]
+pub struct Trial {
+    pub family: usize,
+    pub capacity: usize,
+    pub limit: usize,
+    pub refit: usize,
+    pub model: usize,
+    pub outcome: usize,
+    pub validated: bool,
+    pub before_most: u64,
+    pub before_total: u64,
+    pub before_exact: usize,
+    pub most: u64,
+    pub total: u64,
+    pub exact: usize,
+    pub cost: usize,
+    pub size: usize,
+}
+
+// Where the trials of each output end, one output after the other. `ranked`
+// has the numbers of the usable trials, best first. The caller keeps the
+// trials and a model for each.
+pub struct Search {
+    pub training: usize,
+    pub validation: usize,
+    pub trial_ends: Vec<usize>,
+    pub ranked: Vec<usize>,
+    pub ranked_ends: Vec<usize>,
+}
+
+pub fn start() -> Search uses alloc {
+    let trial_ends: Vec<usize> = vec_new();
+    let ranked: Vec<usize> = vec_new();
+    let ranked_ends: Vec<usize> = vec_new();
+    Search { training: 0, validation: 0, trial_ends: trial_ends, ranked: ranked, ranked_ends: ranked_ends }
+}
+
+pub fn before(ends: &[usize], output: usize) -> usize { if output == 0 { 0 } else { ends[output - 1] } }
+
+// A u16 input and a u8 output, the only signature for a plain division.
+pub fn channel(b: &Box) -> bool { b.count == 1 && b.lows[0] == 0 && b.highs[0] == 65535 && b.low == 0 && b.high == 255 }
+
+fn sized(a: i64, b: i64) -> i64 { if a < b { b - a } else { a - b } }
+
+// Divide by 256 to 65,535. A power of two within the error limit wins, then
+// less error in total, then the smaller divisor.
+pub fn divisor(x: &[u64], y: &[u64], error: i64) -> i64 uses alloc {
+    let limit = if error > 255 { 255 } else { error };
+    let mut low = 256i64;
+    let mut high = 65535i64;
+    for i in 0usize..y.len() {
+        // The quotient stays at least `least` up to one divisor, and at most
+        // `most` from another.
+        let value = x[i] as i64;
+        let label = y[i] as i64;
+        let least = if label > limit { label - limit } else { 0 };
+        let most = if label + limit > 255 { 255 } else { label + limit };
+        let from = value / (most + 1) + 1;
+        if from > low { low = from; }
+        if least > 0 && value / least < high { high = value / least; }
+    }
+    if low > high { return 0; }
+    let mut best = 0i64;
+    let mut errors = i64::MAX;
+    for bits in 8u32..16 {
+        let d = 1i64 << bits;
+        if d < low || d > high { continue; }
+        let mut all = 0i64;
+        for i in 0usize..y.len() { all += sized((x[i] as i64) / d, y[i] as i64); }
+        if all < errors { errors = all; best = d; }
+    }
+    if best > 0 { return best; }
+    // A larger divisor changes a quotient only at certain places, by one.
+    let mut change: Vec<i64> = vec_new();
+    assert vec_try_reserve(&mut change, (high - low + 1) as usize);
+    for d in 0usize..(high - low + 1) as usize { vec_push(&mut change, 0); }
+    for i in 0usize..y.len() {
+        let value = x[i] as i64;
+        let mut q = value / high + 1;
+        while q <= value / low {
+            let d = (value / q + 1 - low) as usize;
+            change[d] = change[d] + (if q > (y[i] as i64) { -1 } else { 1 });
+            q += 1;
+        }
+    }
+    let mut now = 0i64;
+    errors = 0;
+    best = low;
+    for d in 1usize..change.len() {
+        now += change[d];
+        if now < errors { errors = now; best = low + (d as i64); }
+    }
+    best
+}
+
+fn note(kinds: &mut Vec<Kind>, family: usize, capacity: usize, limit: usize) uses alloc {
+    assert vec_try_reserve(&mut kinds, 1);
+    let kind = Kind { family: family, capacity: capacity, limit: limit };
+    vec_push(&mut kinds, kind);
+}
+
+// Fit all kinds to some rows. Trees with an error limit see `all` of them,
+// because one missing output can already move their intervals.
+fn propose(x: &[u64], y: &[u64], all_x: &[u64], all_y: &[u64], b: &Box, c: &Config, out: &mut Models, kinds: &mut Vec<Kind>) uses alloc {
+    let d = b.count;
+    let auto = c.family == AUTO;
+    if auto || c.family == CONSTANT {
+        let mut low = signed(y[0]);
+        let mut high = low;
+        for i in 0usize..y.len() {
+            if signed(y[i]) < low { low = signed(y[i]); }
+            if signed(y[i]) > high { high = signed(y[i]); }
+        }
+        let one = [1u64, bits(low + (high - low) / 2)];
+        model::push(&mut out, &one);
+        note(&mut kinds, CONSTANT, 0, 0);
+    }
+    if (auto || c.family == SCALE) && channel(&b) {
+        let scale = divisor(&x, &y, c.error) as u64;
+        let one = [5u64, 1, scale, 0, 0, 1];
+        model::push(&mut out, &one[0..if scale == 0 { 0 } else { 6 }]);
+        note(&mut kinds, SCALE, 0, 0);
+    }
+    if auto || c.family == AFFINE {
+        let mut one: Vec<u64> = vec_new();
+        network::affine(&x, &y, d, b.low, b.high, &mut one);
+        model::push(&mut out, &one);
+        note(&mut kinds, AFFINE, 0, 0);
+    }
+    if auto || c.family == TREE {
+        tree::greedy(&x, &y, d, &mut out);
+        for i in 0usize..tree::DEPTHS { note(&mut kinds, TREE, tree::depth(i), 0); }
+    }
+    if auto || c.family == RELU {
+        network::shallow(&x, &y, d, b.low, b.high, &mut out);
+        for i in 0u32..4 { note(&mut kinds, RELU, 1usize << i, 0); }
+    }
+    if auto || c.family == DEEP {
+        network::deep(&x, &y, d, b.low, b.high, b.lows[0] + (b.highs[0] - b.lows[0] + 1) / 2, &mut out);
+        for i in 2usize..5 { note(&mut kinds, DEEP, i, 0); }
+    }
+    if auto || c.family == TREE || c.family == ERROR_TREE {
+        bounded::fit(&all_x, &all_y, d, c.error, &mut out);
+        let k = model::count(&out) - 1;
+        note(&mut kinds, ERROR_TREE, if model::size(&out, k) == 0 { 0 } else { bounded::depth(&out.cells[model::first(&out, k)..out.ends[k]]) }, 0);
+    }
+    // With one input, a sum of trees is another set of intervals.
+    if c.family == BOOSTED || (auto && d > 1) {
+        for depth in 1usize..3 {
+            boosted::fit(&x, &y, d, depth, &mut out);
+            for i in 1u32..4 { note(&mut kinds, BOOSTED, 1usize << i, depth); }
+        }
+    }
+}
+
+// The rows in a fixed random order.
+pub fn shuffled(count: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut out, count);
+    for i in 0usize..count { vec_push(&mut out, i); }
+    let mut seed = 0x72616e6b73656564u64;
+    let mut i = count;
+    while i > 1 {
+        i -= 1;
+        seed = seed ^ (seed <<% 13);
+        seed = seed ^ (seed >> 7);
+        seed = seed ^ (seed <<% 17);
+        let j = (seed % ((i as u64) + 1)) as usize;
+        let one = out[i];
+        out[i] = out[j];
+        out[j] = one;
+    }
+    out
+}
+
+// The names x0, x1 and so on, with which a size is measured.
+pub fn plain(features: usize) -> Names uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut text, 3 * features) && vec_try_reserve(&mut ends, features);
+    for j in 0usize..features {
+        vec_push(&mut text, 120u8);
+        if j > 9 { vec_push(&mut text, 49u8); }
+        vec_push(&mut text, (48 + j % 10) as u8);
+        vec_push(&mut ends, text.len());
+    }
+    Names { text: text, ends: ends }
+}
+
+// The size of the code, in characters other than spaces and line breaks.
+fn length(m: &[u64], names: &Names, b: &Box, p: &Plan) -> usize uses alloc {
+    let mut out = std::byte_writer::writer();
+    write::code(&mut out, &m, &names, &b, &p, b"v");
+    match std::byte_writer::finish(out) {
+        Some(text) => {
+            let mut size = 0usize;
+            for i in 0usize..text.len() { if text[i] > 32 { size += 1; } }
+            size
+        },
+        None => { assert false; 0 },
+    }
+}
+
+// The numbers that order usable models, most important first.
+fn key(t: &Trial, objective: usize, i: usize) -> u64 {
+    let before = if t.validated { t.before_total } else { u64::MAX };
+    let cost = t.cost as u64;
+    let size = t.size as u64;
+    if objective == ACCURACY {
+        return if i == 0 { t.most } else if i == 1 { t.total } else if i == 2 { before } else if i == 3 { cost } else { size };
+    }
+    if i == 0 { return if objective == SIZE { size } else { cost }; }
+    if i == 4 { return if objective == SIZE { cost } else { size }; }
+    if i == 1 { before } else if i == 2 { t.most } else { t.total }
+}
+
+fn better(a: &Trial, b: &Trial, objective: usize) -> bool {
+    for i in 0usize..5 {
+        let p = key(&a, objective, i);
+        let q = key(&b, objective, i);
+        if p != q { return p < q; }
+    }
+    false
+}
+
+fn take(x: &[u64], y: &[u64], d: usize, order: &[usize], tx: &mut Vec<u64>, ty: &mut Vec<u64>) uses alloc {
+    assert vec_try_reserve(&mut tx, order.len() * d) && vec_try_reserve(&mut ty, order.len());
+    for i in 0usize..order.len() {
+        for j in 0usize..d { vec_push(&mut tx, x[order[i] * d + j]); }
+        vec_push(&mut ty, y[order[i]]);
+    }
+}
+
+// Whether a sum has fewer than two trees. Those already stand on their own,
+// as a tree or as a constant.
+fn lone(m: &[u64]) -> bool { m[2] < 2 }
+
+// Fill in what a final model costs and how well it does on all rows.
+fn judge(m: &[u64], x: &[u64], y: &[u64], b: &Box, c: &Config, names: &Names, t: &mut Trial) uses alloc {
+    if m.len() == 0 { return; }
+    t.outcome = UNSAFE;
+    let p = write::plan(&m, &b);
+    if !p.fits { return; }
+    let one = model::score(&m, &x, &y, b.count, b.low, b.high);
+    assert one.valid;
+    t.cost = p.cost;
+    t.size = length(&m, &names, &b, &p);
+    t.most = one.most;
+    t.total = one.total;
+    t.exact = one.exact;
+    t.outcome = if one.most > (c.error as u64) { OVER_BUDGET } else { RANKED };
+}
+
+fn equal(a: &Models, i: usize, b: &Models, k: usize) -> bool {
+    model::same(&a.cells[model::first(&a, i)..a.ends[i]], &b.cells[model::first(&b, k)..b.ends[k]])
+}
+
+// Search for one output and add its trials.
+pub fn run(x: &[u64], y: &[u64], b: &Box, c: &Config, s: &mut Search, trials: &mut Vec<Trial>, kept: &mut Models) uses alloc {
+    let d = b.count;
+    let rows = y.len();
+    let order = shuffled(rows);
+    let some = if rows < fit::ROWS { rows } else { fit::ROWS };
+    let held = if (some + 4) / 5 < some - 1 { (some + 4) / 5 } else { some - 1 };
+    let split = some - held;
+    let mut tx: Vec<u64> = vec_new();
+    let mut ty: Vec<u64> = vec_new();
+    take(&x, &y, d, &order[0..some], &mut tx, &mut ty);
+    s.training = split;
+    s.validation = held;
+
+    let mut first = model::empty();
+    let mut last = model::empty();
+    let mut kinds: Vec<Kind> = vec_new();
+    let mut again: Vec<Kind> = vec_new();
+    propose(&tx[0..split * d], &ty[0..split], &tx[0..split * d], &ty[0..split], &b, &c, &mut first, &mut kinds);
+    let wide = c.family == SCALE || c.family == ERROR_TREE;
+    if wide { propose(&x, &y, &x, &y, &b, &c, &mut last, &mut again); }
+    else { propose(&tx, &ty, &x, &y, &b, &c, &mut last, &mut again); }
+
+    let names = plain(d);
+    let begin = s.ranked.len();
+    for k in 0usize..again.len() {
+        let kind = again[k];
+        let from = model::first(&last, k);
+        if kind.family == BOOSTED && c.family == AUTO && lone(&last.cells[from..last.ends[k]]) { continue; }
+        let mut t = Trial { family: kind.family, capacity: kind.capacity, limit: kind.limit, refit: some, model: model::count(&kept), outcome: NO_FIT, validated: false, before_most: 0, before_total: 0, before_exact: 0, most: 0, total: 0, exact: 0, cost: 0, size: 0 };
+        if wide || kind.family == ERROR_TREE { t.refit = rows; }
+        if held > 0 && model::size(&first, k) > 0 {
+            let one = model::score(&first.cells[model::first(&first, k)..first.ends[k]], &tx[split * d..some * d], &ty[split..some], d, b.low, b.high);
+            t.validated = one.valid;
+            t.before_most = one.most;
+            t.before_total = one.total;
+            t.before_exact = one.exact;
+        }
+        judge(&last.cells[from..last.ends[k]], &x, &y, &b, &c, &names, &mut t);
+        for i in begin..s.ranked.len() {
+            let other = trials[s.ranked[i]];
+            if t.outcome == RANKED && equal(&kept, other.model, &last, k) { t.outcome = DUPLICATE; }
+        }
+        model::push(&mut kept, &last.cells[from..last.ends[k]]);
+        assert vec_try_reserve(&mut trials, 1) && vec_try_reserve(&mut s.ranked, 1);
+        let number = trials.len();
+        vec_push(&mut trials, t);
+        if t.outcome != RANKED { continue; }
+        // Equal ones keep the order of their trials.
+        vec_push(&mut s.ranked, number);
+        let mut at = s.ranked.len() - 1;
+        while at > begin {
+            let other = trials[s.ranked[at - 1]];
+            if !better(&t, &other, c.objective) { break; }
+            s.ranked[at] = s.ranked[at - 1];
+            at -= 1;
+        }
+        s.ranked[at] = number;
+    }
+    assert vec_try_reserve(&mut s.trial_ends, 1) && vec_try_reserve(&mut s.ranked_ends, 1);
+    vec_push(&mut s.trial_ends, trials.len());
+    vec_push(&mut s.ranked_ends, s.ranked.len());
+}
+
+#[test]
+fn each_goal_uses_all_five_keys_in_order() {
+    let one = Trial {
+        family: TREE, capacity: 1, limit: 0, refit: 9, model: 0, outcome: RANKED, validated: true,
+        before_most: 0, before_total: 5, before_exact: 0, most: 5, total: 5, exact: 0, cost: 5, size: 5,
+    };
+    // Each key in turn is better while the ones after it are worse. Keys are
+    // the error and total of the last fit, the total before it, cost, size.
+    let orders = [3usize, 2, 0, 1, 4, 0, 1, 2, 3, 4, 4, 2, 0, 1, 3];
+    for goal in 0usize..3 {
+        let objective = if goal == 0 { LATENCY } else if goal == 1 { ACCURACY } else { SIZE };
+        for i in 0usize..5 {
+            let mut v = [5u64; 5];
+            for j in i..5 {
+                let k = orders[goal * 5 + j];
+                v[k] = if j == i { 4 } else { 6 };
+            }
+            let mut other = one;
+            other.most = v[0];
+            other.total = v[1];
+            other.before_total = v[2];
+            other.cost = v[3] as usize;
+            other.size = v[4] as usize;
+            assert better(&other, &one, objective) && !better(&one, &other, objective);
+        }
+        assert !better(&one, &one, objective);
+    }
+}

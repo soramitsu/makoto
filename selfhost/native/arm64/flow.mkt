@@ -1,0 +1,959 @@
+// Flow 2 text, as specified in ../CONTRACT.md. This module reads one item
+// after another and refuses everything outside the grammar, and every use
+// of a name, number, type or operand that the item itself shows to be
+// wrong. The check module has the rules that need a whole function or the
+// whole program.
+
+// A type is its width in bits, plus 128 for a signed integer. PTR has 64
+// bits like U64.
+pub const VOID: u8 = 0;
+pub const BOOL: u8 = 1;
+pub const U8: u8 = 8;
+pub const U32: u8 = 32;
+pub const U64: u8 = 64;
+pub const PTR: u8 = 65;
+pub const I64: u8 = 192;
+
+// Codes follow the order of the names in INSTRUCTIONS below.
+pub const CONST: usize = 0;
+pub const MOVE: usize = 1;
+pub const ADD: usize = 2;
+pub const SUB: usize = 3;
+pub const MUL: usize = 4;
+pub const ADDW: usize = 5;
+pub const SUBW: usize = 6;
+pub const MULW: usize = 7;
+pub const DIV: usize = 8;
+pub const REM: usize = 9;
+pub const AND: usize = 10;
+pub const OR: usize = 11;
+pub const XOR: usize = 12;
+pub const SHL: usize = 13;
+pub const SHR: usize = 14;
+pub const SHLW: usize = 15;
+pub const NEG: usize = 16;
+pub const NOT: usize = 17;
+pub const EQ: usize = 18;
+pub const NE: usize = 19;
+pub const LT: usize = 20;
+pub const LE: usize = 21;
+pub const GT: usize = 22;
+pub const GE: usize = 23;
+pub const CAST: usize = 24;
+pub const CASTW: usize = 25;
+pub const AT: usize = 26;
+pub const ADDR: usize = 27;
+pub const OFFSET: usize = 28;
+pub const INDEX: usize = 29;
+pub const LOAD: usize = 30;
+pub const STORE: usize = 31;
+pub const ZERO: usize = 32;
+pub const COPY: usize = 33;
+pub const BOUNDS: usize = 34;
+pub const CHECK: usize = 35;
+pub const CALL: usize = 36;
+pub const RT: usize = 37;
+pub const STR: usize = 38;
+pub const JUMP: usize = 39;
+pub const BRANCH: usize = 40;
+pub const RET: usize = 41;
+pub const TRAP: usize = 42;
+
+// The runtime functions of rt, in the order of the contract's table.
+pub const PRINT_INT: usize = 0;
+pub const PRINT_UINT: usize = 1;
+pub const PRINT_BOOL: usize = 2;
+pub const PRINTLN: usize = 3;
+pub const PRINT_BYTES: usize = 4;
+pub const EPRINT_BYTES: usize = 5;
+pub const READ_BYTE: usize = 6;
+pub const REALLOC: usize = 7;
+pub const FREE: usize = 8;
+pub const MEMCPY: usize = 9;
+pub const MEMMOVE: usize = 10;
+pub const RUNTIME: usize = 11;
+
+// Fault classes have the numbers of the contract.
+pub const BOUNDS_FAULT: usize = 1;
+pub const OVERFLOW: usize = 2;
+pub const DIV_ZERO: usize = 3;
+pub const SHIFT: usize = 4;
+/// One more than the last class.
+pub const CLASSES: usize = 12;
+
+// The items that addr can name.
+pub const SLOT: usize = 0;
+pub const GLOBAL: usize = 1;
+pub const DATA: usize = 2;
+
+/// An absent operand, written as - in the text.
+pub const NONE: usize = 0xffffffff;
+
+// The five lists of names.
+const INSTRUCTIONS: usize = 1;
+const TYPES: usize = 2;
+const FUNCTIONS: usize = 3;
+const FAULTS: usize = 4;
+const ITEMS: usize = 5;
+
+pub const PARAMETERS: usize = 64;
+/// The largest size of a slot or global, and the largest size and offset of
+/// an instruction.
+const MOST: usize = 0x7fffffff;
+/// The largest position, and the largest number of an item.
+const WORD: usize = 0xffffffff;
+
+/// What has to outlive the functions. The first item of a pair of tables
+/// starts at 0, and each entry of an ends table is the end of an item.
+pub struct Program {
+    pub data: Vec<u8>,
+    pub data_ends: Vec<usize>,
+    // The size of every global, and where it starts among the globals.
+    pub globals: Vec<usize>,
+    pub global_starts: Vec<usize>,
+    pub globals_size: usize,
+    // The signature of every function so far.
+    pub parameters: Vec<u8>,
+    pub parameter_ends: Vec<usize>,
+    pub results: Vec<u8>,
+    pub lines: Vec<usize>,
+    // Calls can precede the called function, so the check module compares
+    // them at the end. Four words each: the line, the callee, the type of
+    // the destination and the end of the arguments' types.
+    pub calls: Vec<usize>,
+    pub passed: Vec<u8>,
+}
+
+/// One function. An operation takes four words:
+///   0  the code, and the destination times 2^32
+///   1  the register operands a and b times 2^32
+///   2  the constant, offset, size, position, class, data item or callee.
+///      A jump has its target here and a branch both, the second times 2^32
+///   3  for calls the first argument and their number times 2^32, for addr
+///      the kind of item and its number times 2^32
+/// Absent registers are NONE. Constants are extended to 64 bits.
+pub struct Body {
+    pub id: usize,
+    pub line: usize,
+    pub parameters: usize,
+    pub returns: u8,
+    pub types: Vec<u8>,
+    pub slots: Vec<usize>,
+    pub slot_starts: Vec<usize>,
+    pub slots_size: usize,
+    pub ops: Vec<usize>,
+    /// The argument registers of all calls, and the most in one call.
+    pub arguments: Vec<usize>,
+    pub most_arguments: usize,
+    /// The first operation of every block.
+    pub blocks: Vec<usize>,
+    /// Three words for every block: up to two successors and the line.
+    pub exits: Vec<usize>,
+    // The current block plus 1, and whether it has a position yet.
+    now: usize,
+    placed: bool,
+    /// Whether a block uses the register before it writes it, so that the
+    /// value has to outlive the block before.
+    pub carried: Vec<u8>,
+    // Initialized in block 0 or a parameter, hence everywhere.
+    settled: Vec<u8>,
+    // The latest block plus 1 that writes the register, and the latest
+    // that uses it before that.
+    written: Vec<usize>,
+    wanted: Vec<usize>,
+    /// Registers that need a proof of initialization, once per block:
+    /// register, block and line. Block 0 never has one.
+    pub needs: Vec<usize>,
+    /// The blocks other than 0 that write a register: register and block.
+    pub writes: Vec<usize>,
+}
+
+/// The names in a table with open addressing. A name takes two words of
+/// eight bytes each.
+pub struct Names {
+    first: Vec<usize>,
+    second: Vec<usize>,
+    code: Vec<u8>,
+}
+
+pub struct Source {
+    pub at: usize,
+    pub line: usize,
+    // Where the latest word starts. It ends at the current position.
+    start: usize,
+    // Its first and second eight bytes. No name is longer than 15 bytes.
+    first: usize,
+    second: usize,
+}
+
+pub fn width(t: u8) -> u32 { if t == PTR { 64 } else { (t % 128) as u32 } }
+
+/// The size of a value in memory.
+pub fn bytes(t: u8) -> usize { if t == BOOL { 1 } else { (width(t) / 8) as usize } }
+
+pub fn signed(t: u8) -> bool { t >= 128 }
+
+pub fn integer(t: u8) -> bool { t != VOID && t != BOOL && t != PTR }
+
+pub fn refuse(line: usize, reason: &[u8]) uses io {
+    let mut digits = [0u8; 20];
+    let mut from = 20usize;
+    let mut rest = line;
+    for _i in 0usize..20 {
+        if from == 20 || rest > 0 {
+            from -= 1;
+            digits[from] = 48 + (rest % 10) as u8;
+            rest = rest / 10;
+        }
+    }
+    eprint_bytes(b"arm64: line ");
+    eprint_bytes(&digits[from..20]);
+    eprint_bytes(b": ");
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+}
+
+pub fn push(v: &mut Vec<usize>, x: usize) uses alloc {
+    let ready = vec_try_reserve(&mut v, 1);
+    assert ready;
+    vec_push(&mut v, x);
+}
+
+pub fn push_byte(v: &mut Vec<u8>, x: u8) uses alloc {
+    let ready = vec_try_reserve(&mut v, 1);
+    assert ready;
+    vec_push(&mut v, x);
+}
+
+pub fn push_bytes(v: &mut Vec<u8>, x: &[u8]) uses alloc {
+    let ready = vec_try_reserve(&mut v, x.len());
+    assert ready;
+    vec_extend_from_slice(&mut v, &x);
+}
+
+/// Append n copies of x.
+pub fn fill(v: &mut Vec<usize>, n: usize, x: usize) uses alloc {
+    let ready = vec_try_reserve(&mut v, n);
+    assert ready;
+    for _i in 0usize..n { vec_push(&mut v, x); }
+}
+
+pub fn fill_bytes(v: &mut Vec<u8>, n: usize, x: u8) uses alloc {
+    let ready = vec_try_reserve(&mut v, n);
+    assert ready;
+    for _i in 0usize..n { vec_push(&mut v, x); }
+}
+
+// A word ends at the next space or line end. It can be empty, and no
+// caller accepts an empty word. This refuses doubled and stray spaces.
+fn word(text: &[u8], s: &mut Source) {
+    let start = s.at;
+    let mut end = text.len();
+    let mut first = 0usize;
+    let mut second = 0usize;
+    for i in start..text.len() {
+        let c = text[i];
+        if c == 32 || c == 10 { end = i; break; }
+        let n = i - start;
+        if n < 8 { first = first | ((c as usize) <<% ((8 * n) as u32)); }
+        else if n < 16 { second = second | ((c as usize) <<% ((8 * (n - 8)) as u32)); }
+    }
+    s.start = start;
+    s.at = end;
+    s.first = first;
+    s.second = second;
+}
+
+// The last byte of the second word is free. It holds the list and the
+// length, which tells a name from the same name with zero bytes after it.
+fn key(s: &Source, list: usize) -> usize { s.second | ((list * 16 + s.at - s.start) <<% 56) }
+
+fn hash(first: usize, second: usize) -> usize {
+    (((first ^ (second *% 0x9e3779b97f4a7c15)) *% 0xff51afd7ed558ccd) >> 55) as usize
+}
+
+fn learn(names: &mut Names, list: usize, text: &[u8]) {
+    let mut s = Source { at: 0, line: 0, start: 0, first: 0, second: 0 };
+    let mut code = 0usize;
+    while s.at < text.len()
+        decreases text.len() - s.at
+    {
+        word(&text, &mut s);
+        let second = key(&s, list);
+        let mut i = hash(s.first, second);
+        for _n in 0usize..512 {
+            if names.second[i] == 0 { break; }
+            i = (i + 1) % 512;
+        }
+        assert names.second[i] == 0;
+        names.first[i] = s.first;
+        names.second[i] = second;
+        names.code[i] = code as u8;
+        code += 1;
+        if s.at < text.len() { s.at += 1; }
+    }
+}
+
+pub fn names() -> Names uses alloc {
+    let mut n = Names { first: vec_new(), second: vec_new(), code: vec_new() };
+    fill(&mut n.first, 512, 0);
+    fill(&mut n.second, 512, 0);
+    fill_bytes(&mut n.code, 512, 0);
+    learn(&mut n, INSTRUCTIONS, b"const move add sub mul addw subw mulw div rem and or xor shl shr shlw neg not eq ne lt le gt ge cast castw at addr offset index load store zero copy bounds check call rt str jump branch ret trap");
+    learn(&mut n, TYPES, b"void bool u8 u16 u32 u64 i8 i16 i32 i64 ptr");
+    learn(&mut n, FUNCTIONS, b"print_int print_uint print_bool println print_bytes eprint_bytes read_byte realloc free memcpy memmove");
+    learn(&mut n, FAULTS, b"none bounds overflow div_zero shift unreachable variant precondition postcondition invariant termination assertion");
+    learn(&mut n, ITEMS, b"slot global data");
+    n
+}
+
+// The number of the current word in one of the lists, or NONE.
+fn find(names: &Names, s: &Source, list: usize) -> usize {
+    if s.at - s.start > 15 { return NONE; }
+    let second = key(&s, list);
+    let mut i = hash(s.first, second);
+    for _n in 0usize..512 {
+        if names.second[i] == 0 { return NONE; }
+        if names.first[i] == s.first && names.second[i] == second { return names.code[i] as usize; }
+        i = (i + 1) % 512;
+    }
+    NONE
+}
+
+fn is(text: &[u8], s: &Source, name: &[u8]) -> bool {
+    let n = s.at - s.start;
+    if n != name.len() { return false; }
+    for i in 0usize..n {
+        if text[s.start + i] != name[i] { return false; }
+    }
+    true
+}
+
+fn space(text: &[u8], s: &mut Source) -> Option<()> uses io {
+    if s.at >= text.len() || text[s.at] != 32 {
+        refuse(s.line, b"missing field");
+        return None;
+    }
+    s.at += 1;
+    Some(())
+}
+
+fn more(text: &[u8], s: &Source) -> bool { s.at < text.len() && text[s.at] == 32 }
+
+// A dash in the place of an optional field.
+fn dash(text: &[u8], s: &mut Source) -> bool {
+    if text.len() - s.at < 2 || text[s.at] != 32 || text[s.at + 1] != 45 { return false; }
+    s.at += 2;
+    true
+}
+
+fn newline(text: &[u8], s: &mut Source) -> Option<()> uses io {
+    if s.at >= text.len() || text[s.at] != 10 {
+        refuse(s.line, b"expected the end of the line");
+        return None;
+    }
+    s.at += 1;
+    s.line += 1;
+    Some(())
+}
+
+// Read a word and require it to be the given keyword.
+fn keyword(text: &[u8], s: &mut Source, name: &[u8], reason: &[u8]) -> Option<()> uses io {
+    word(&text, &mut s);
+    if !is(&text, &s, &name) { refuse(s.line, &reason); return None; }
+    Some(())
+}
+
+// Read digits up to the next space or line end.
+fn number(text: &[u8], s: &mut Source, limit: usize) -> Option<usize> uses io {
+    let start = s.at;
+    let mut end = text.len();
+    let mut value = 0usize;
+    let mut good = true;
+    let mut fits = true;
+    for i in start..text.len() {
+        let c = text[i];
+        if c == 32 || c == 10 { end = i; break; }
+        if c < 48 || c > 57 { good = false; break; }
+        let digit = (c - 48) as usize;
+        if digit > limit || value > (limit - digit) / 10 { fits = false; } else { value = value * 10 + digit; }
+    }
+    if !good || end == start || (end - start > 1 && text[start] == 48) {
+        refuse(s.line, b"expected a decimal number without leading zeros");
+        return None;
+    }
+    if !fits { refuse(s.line, b"number out of range"); return None; }
+    s.at = end;
+    Some(value)
+}
+
+// A number after a space.
+fn field(text: &[u8], s: &mut Source, limit: usize) -> Option<usize> uses io {
+    space(&text, &mut s)?;
+    number(&text, &mut s, limit)
+}
+
+fn positive(text: &[u8], s: &mut Source, limit: usize) -> Option<usize> uses io {
+    let n = field(&text, &mut s, limit)?;
+    if n == 0 { refuse(s.line, b"expected a positive number"); return None; }
+    Some(n)
+}
+
+// The size of a slot or global.
+fn item_size(text: &[u8], s: &mut Source) -> Option<usize> uses io {
+    let size = positive(&text, &mut s, usize::MAX)?;
+    if size > MOST { refuse(s.line, b"the limit of 2 GiB for one slot or global is exceeded"); return None; }
+    Some(size)
+}
+
+// A numbered line starts with the next unused number.
+fn dense(text: &[u8], s: &mut Source, expected: usize) -> Option<()> uses io {
+    let found = field(&text, &mut s, WORD)?;
+    if found != expected { refuse(s.line, b"numbers must be dense and in order"); return None; }
+    Some(())
+}
+
+fn type_word(text: &[u8], s: &mut Source, names: &Names) -> Option<u8> uses io {
+    space(&text, &mut s)?;
+    word(&text, &mut s);
+    let codes = [0u8, 1, 8, 16, 32, 64, 136, 144, 160, 192, 65];
+    let i = find(&names, &s, TYPES);
+    if i == NONE { refuse(s.line, b"unknown type"); return None; }
+    Some(codes[i])
+}
+
+// The bits of a constant at the type of its register.
+fn constant(text: &[u8], s: &mut Source, t: u8) -> Option<usize> uses io {
+    if t == PTR { return field(&text, &mut s, 0); }
+    let most = usize::MAX >> (64 - width(t));
+    if !signed(t) { return field(&text, &mut s, most); }
+    space(&text, &mut s)?;
+    if s.at >= text.len() || text[s.at] != 45 { return number(&text, &mut s, most >> 1); }
+    s.at += 1;
+    let magnitude = number(&text, &mut s, (most >> 1) + 1)?;
+    if magnitude == 0 { refuse(s.line, b"negative zero"); return None; }
+    Some(0usize -% magnitude)
+}
+
+// The type of a register, or void for an absent one.
+fn typed(b: &Body, r: usize) -> u8 {
+    if r == NONE { return VOID; }
+    b.types[r]
+}
+
+fn register(text: &[u8], s: &mut Source, b: &Body) -> Option<usize> uses io {
+    let r = field(&text, &mut s, WORD)?;
+    if r >= b.types.len() { refuse(s.line, b"no such register"); return None; }
+    Some(r)
+}
+
+// Read a register that the instruction uses.
+fn operand(text: &[u8], s: &mut Source, b: &mut Body) -> Option<usize> uses io, alloc {
+    let r = register(&text, &mut s, &b)?;
+    if b.written[r] == b.now { return Some(r); }
+    if b.now == 1 { refuse(s.line, b"register used before it is initialized"); return None; }
+    if b.wanted[r] == b.now { return Some(r); }
+    b.wanted[r] = b.now;
+    b.carried[r] = 1;
+    if b.settled[r] == 0 {
+        push(&mut b.needs, r);
+        push(&mut b.needs, b.now - 1);
+        push(&mut b.needs, s.line);
+    }
+    Some(r)
+}
+
+// Note that the current block writes a register. This comes after the
+// operands of the same instruction.
+fn writes(b: &mut Body, r: usize) uses alloc {
+    if r == NONE || b.written[r] == b.now { return; }
+    b.written[r] = b.now;
+    if b.now == 1 { b.settled[r] = 1; }
+    if b.settled[r] == 0 {
+        push(&mut b.writes, r);
+        push(&mut b.writes, b.now - 1);
+    }
+}
+
+fn append(b: &mut Body, code: usize, to: usize, first: usize, second: usize, value: usize, extra: usize) uses alloc {
+    let ready = vec_try_reserve(&mut b.ops, 4);
+    assert ready;
+    vec_push(&mut b.ops, code | (to <<% 32));
+    vec_push(&mut b.ops, first | (second <<% 32));
+    vec_push(&mut b.ops, value);
+    vec_push(&mut b.ops, extra);
+}
+
+fn wrong_type(s: &Source) uses io { refuse(s.line, b"operand of the wrong type"); }
+
+// Faults carry the position of the latest at in the block.
+fn position(s: &Source, b: &Body) -> Option<()> uses io {
+    if !b.placed { refuse(s.line, b"an instruction that can fault needs an at before it in its block"); return None; }
+    Some(())
+}
+
+// The types of an instruction with a destination and only registers.
+fn operand_types(code: usize, to: u8, x: u8, y: u8) -> bool {
+    if code == MOVE { return to == x; }
+    if code <= REM { return to == x && to == y && integer(to); }
+    if code <= XOR { return to == x && to == y && to != PTR; }
+    if code <= SHLW { return to == x && y == U32 && integer(to); }
+    if code == NEG { return to == x && signed(to); }
+    if code == NOT { return to == x && to != PTR; }
+    if code <= NE { return to == BOOL && x == y; }
+    if code <= GE { return to == BOOL && x == y && integer(x); }
+    // A bool converts to 0 or 1. Nothing converts to bool.
+    integer(to) && x != PTR
+}
+
+// Whether an instruction with a destination and only registers can fault.
+fn faults(code: usize) -> bool {
+    (code >= ADD && code <= MUL) || code == DIV || code == REM || (code >= SHL && code <= SHLW) || code == NEG || code == CAST
+}
+
+fn compute(text: &[u8], s: &mut Source, b: &mut Body, code: usize) -> Option<()> uses io, alloc {
+    let to = register(&text, &mut s, &b)?;
+    let t = b.types[to];
+    if code == CONST {
+        let value = constant(&text, &mut s, t)?;
+        writes(&mut b, to);
+        append(&mut b, code, to, NONE, NONE, value, 0);
+        return Some(());
+    }
+    let first = operand(&text, &mut s, &mut b)?;
+    let mut second = NONE;
+    if code != MOVE && code != NEG && code != NOT && code != CAST && code != CASTW {
+        second = operand(&text, &mut s, &mut b)?;
+    }
+    if !operand_types(code, t, typed(&b, first), typed(&b, second)) { wrong_type(&s); return None; }
+    if faults(code) { position(&s, &b)?; }
+    writes(&mut b, to);
+    append(&mut b, code, to, first, second, 0, 0);
+    Some(())
+}
+
+fn pointer(text: &[u8], s: &mut Source, b: &mut Body) -> Option<usize> uses io, alloc {
+    let r = operand(&text, &mut s, &mut b)?;
+    if b.types[r] != PTR { wrong_type(&s); return None; }
+    Some(r)
+}
+
+// The destination of an instruction that makes a pointer.
+fn made(text: &[u8], s: &mut Source, b: &Body) -> Option<usize> uses io {
+    let to = register(&text, &mut s, &b)?;
+    if b.types[to] != PTR { wrong_type(&s); return None; }
+    Some(to)
+}
+
+fn address(text: &[u8], s: &mut Source, names: &Names, p: &Program, b: &mut Body) -> Option<()> uses io, alloc {
+    let to = made(&text, &mut s, &b)?;
+    space(&text, &mut s)?;
+    word(&text, &mut s);
+    let kind = find(&names, &s, ITEMS);
+    if kind == NONE { refuse(s.line, b"expected slot, global or data"); return None; }
+    let k = field(&text, &mut s, WORD)?;
+    let count = if kind == SLOT { b.slots.len() } else if kind == GLOBAL { p.globals.len() } else { p.data_ends.len() };
+    if k >= count {
+        if kind == SLOT { refuse(s.line, b"no such slot"); }
+        else if kind == GLOBAL { refuse(s.line, b"no such global"); }
+        else { refuse(s.line, b"no such data item"); }
+        return None;
+    }
+    let mut size = 0usize;
+    if kind == SLOT { size = b.slots[k]; }
+    else if kind == GLOBAL { size = p.globals[k]; }
+    else { size = p.data_ends[k] - data_start(&p, k); }
+    let at = field(&text, &mut s, WORD)?;
+    if at > size { refuse(s.line, b"offset beyond the end of the item"); return None; }
+    writes(&mut b, to);
+    append(&mut b, ADDR, to, NONE, NONE, at, kind | (k <<% 32));
+    Some(())
+}
+
+fn memory(text: &[u8], s: &mut Source, b: &mut Body, code: usize) -> Option<()> uses io, alloc {
+    if code == OFFSET {
+        let to = made(&text, &mut s, &b)?;
+        let first = pointer(&text, &mut s, &mut b)?;
+        let k = field(&text, &mut s, MOST)?;
+        writes(&mut b, to);
+        append(&mut b, code, to, first, NONE, k, 0);
+    } else if code == INDEX {
+        let to = made(&text, &mut s, &b)?;
+        let first = pointer(&text, &mut s, &mut b)?;
+        let second = operand(&text, &mut s, &mut b)?;
+        if b.types[second] != U64 { wrong_type(&s); return None; }
+        let k = positive(&text, &mut s, MOST)?;
+        writes(&mut b, to);
+        append(&mut b, code, to, first, second, k, 0);
+    } else if code == LOAD {
+        let to = register(&text, &mut s, &b)?;
+        let first = pointer(&text, &mut s, &mut b)?;
+        let k = field(&text, &mut s, MOST)?;
+        writes(&mut b, to);
+        append(&mut b, code, to, first, NONE, k, 0);
+    } else if code == STORE {
+        let first = pointer(&text, &mut s, &mut b)?;
+        let k = field(&text, &mut s, MOST)?;
+        let second = operand(&text, &mut s, &mut b)?;
+        append(&mut b, code, NONE, first, second, k, 0);
+    } else {
+        let first = pointer(&text, &mut s, &mut b)?;
+        let mut second = NONE;
+        if code == COPY { second = pointer(&text, &mut s, &mut b)?; }
+        let n = positive(&text, &mut s, MOST)?;
+        append(&mut b, code, NONE, first, second, n, 0);
+    }
+    Some(())
+}
+
+// The number of a fault class after a space.
+fn class(text: &[u8], s: &mut Source, names: &Names) -> Option<usize> uses io {
+    space(&text, &mut s)?;
+    word(&text, &mut s);
+    let c = find(&names, &s, FAULTS);
+    // The name none stands for number 0, which is not a class.
+    if c == NONE || c == 0 { refuse(s.line, b"unknown fault class"); return None; }
+    Some(c)
+}
+
+fn require(text: &[u8], s: &mut Source, names: &Names, b: &mut Body, code: usize) -> Option<()> uses io, alloc {
+    let first = operand(&text, &mut s, &mut b)?;
+    if code == BOUNDS {
+        let second = operand(&text, &mut s, &mut b)?;
+        if b.types[first] != U64 || b.types[second] != U64 { wrong_type(&s); return None; }
+        position(&s, &b)?;
+        append(&mut b, code, NONE, first, second, 0, 0);
+        return Some(());
+    }
+    if b.types[first] != BOOL { wrong_type(&s); return None; }
+    let c = class(&text, &mut s, &names)?;
+    position(&s, &b)?;
+    append(&mut b, code, NONE, first, NONE, c, 0);
+    Some(())
+}
+
+// The registers up to the end of the line. Return their number.
+fn arguments(text: &[u8], s: &mut Source, b: &mut Body) -> Option<usize> uses io, alloc {
+    let mut count = 0usize;
+    while more(&text, &s)
+        decreases text.len() - s.at
+    {
+        let r = operand(&text, &mut s, &mut b)?;
+        push(&mut b.arguments, r);
+        count += 1;
+    }
+    if count > PARAMETERS { refuse(s.line, b"more than 64 arguments"); return None; }
+    if count > b.most_arguments { b.most_arguments = count; }
+    Some(count)
+}
+
+fn call(text: &[u8], s: &mut Source, p: &mut Program, b: &mut Body) -> Option<()> uses io, alloc {
+    let mut to = NONE;
+    let discards = dash(&text, &mut s);
+    if !discards { to = register(&text, &mut s, &b)?; }
+    let callee = field(&text, &mut s, WORD)?;
+    let first = b.arguments.len();
+    let count = arguments(&text, &mut s, &mut b)?;
+    for i in first..first + count {
+        let r = b.arguments[i];
+        push_byte(&mut p.passed, b.types[r]);
+    }
+    push(&mut p.calls, s.line);
+    push(&mut p.calls, callee);
+    push(&mut p.calls, typed(&b, to) as usize);
+    push(&mut p.calls, p.passed.len());
+    writes(&mut b, to);
+    append(&mut b, CALL, to, NONE, NONE, callee, first | (count <<% 32));
+    Some(())
+}
+
+fn runtime(text: &[u8], s: &mut Source, names: &Names, b: &mut Body) -> Option<()> uses io, alloc {
+    let mut to = NONE;
+    let discards = dash(&text, &mut s);
+    if !discards { to = register(&text, &mut s, &b)?; }
+    space(&text, &mut s)?;
+    word(&text, &mut s);
+    let f = find(&names, &s, FUNCTIONS);
+    if f == NONE { refuse(s.line, b"unknown runtime function"); return None; }
+    let first = b.arguments.len();
+    let count = arguments(&text, &mut s, &mut b)?;
+    // The types of three parameters and of the result of each function.
+    let types = [
+        192u8, 0, 0, 0, 64, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, // print_int print_uint print_bool println
+        65, 64, 0, 0, 65, 64, 0, 0, 0, 0, 0, 192, // print_bytes eprint_bytes read_byte
+        65, 64, 0, 65, 65, 0, 0, 0, 65, 65, 64, 0, 65, 65, 64, 0]; // realloc free memcpy memmove
+    let mut wanted = 0usize;
+    for i in 0usize..3 {
+        if types[4 * f + i] != VOID { wanted += 1; }
+    }
+    if count != wanted { refuse(s.line, b"wrong number of arguments"); return None; }
+    for i in 0usize..count {
+        if typed(&b, b.arguments[first + i]) != types[4 * f + i] {
+            refuse(s.line, b"argument of the wrong type");
+            return None;
+        }
+    }
+    if typed(&b, to) != types[4 * f + 3] {
+        refuse(s.line, b"destination does not match the result");
+        return None;
+    }
+    writes(&mut b, to);
+    append(&mut b, RT, to, NONE, NONE, f, first | (count <<% 32));
+    Some(())
+}
+
+fn terminator(text: &[u8], s: &mut Source, names: &Names, b: &mut Body, code: usize) -> Option<()> uses io, alloc {
+    let mut first = NONE;
+    let mut value = 0usize;
+    let mut next = NONE;
+    let mut otherwise = NONE;
+    if code == TRAP {
+        value = class(&text, &mut s, &names)?;
+        position(&s, &b)?;
+    } else if code == RET {
+        let empty = dash(&text, &mut s);
+        if !empty { first = operand(&text, &mut s, &mut b)?; }
+        if typed(&b, first) != b.returns {
+            refuse(s.line, b"returned value does not match the result");
+            return None;
+        }
+    } else {
+        if code == BRANCH {
+            first = operand(&text, &mut s, &mut b)?;
+            if b.types[first] != BOOL { wrong_type(&s); return None; }
+        }
+        // Leave NONE for an absent successor.
+        next = field(&text, &mut s, WORD - 1)?;
+        value = next;
+        if code == BRANCH {
+            otherwise = field(&text, &mut s, WORD - 1)?;
+            value = next | (otherwise <<% 32);
+        }
+    }
+    push(&mut b.exits, next);
+    push(&mut b.exits, otherwise);
+    push(&mut b.exits, s.line);
+    append(&mut b, code, NONE, first, NONE, value, 0);
+    Some(())
+}
+
+// Read one line of a block. The result is its code.
+fn instruction(text: &[u8], s: &mut Source, names: &Names, p: &mut Program, b: &mut Body) -> Option<usize> uses io, alloc {
+    word(&text, &mut s);
+    let code = find(&names, &s, INSTRUCTIONS);
+    if code <= CASTW { compute(&text, &mut s, &mut b, code)?; }
+    else if code == AT {
+        let at = field(&text, &mut s, usize::MAX)?;
+        if at > WORD { refuse(s.line, b"the limit of 4 GiB for positions is exceeded"); return None; }
+        b.placed = true;
+        append(&mut b, code, NONE, NONE, NONE, at, 0);
+    }
+    else if code == ADDR { address(&text, &mut s, &names, &p, &mut b)?; }
+    else if code <= COPY { memory(&text, &mut s, &mut b, code)?; }
+    else if code <= CHECK { require(&text, &mut s, &names, &mut b, code)?; }
+    else if code == CALL { call(&text, &mut s, &mut p, &mut b)?; }
+    else if code == RT { runtime(&text, &mut s, &names, &mut b)?; }
+    else if code == STR {
+        let k = field(&text, &mut s, WORD)?;
+        if k >= p.data_ends.len() { refuse(s.line, b"no such data item"); return None; }
+        append(&mut b, code, NONE, NONE, NONE, k, 0);
+    }
+    else if code <= TRAP { terminator(&text, &mut s, &names, &mut b, code)?; }
+    else {
+        if is(&text, &s, b"block") || is(&text, &s, b"endfunc") { refuse(s.line, b"block has no terminator"); }
+        else { refuse(s.line, b"unknown instruction"); }
+        return None;
+    }
+    newline(&text, &mut s)?;
+    Some(code)
+}
+
+fn nibble(c: u8, s: &Source) -> Option<u8> uses io {
+    if c >= 48 && c <= 57 { return Some(c - 48); }
+    if c >= 97 && c <= 102 { return Some(c - 87); }
+    refuse(s.line, b"expected pairs of hex digits");
+    None
+}
+
+pub fn data_start(p: &Program, k: usize) -> usize {
+    if k == 0 { return 0; }
+    p.data_ends[k - 1]
+}
+
+fn data(text: &[u8], s: &mut Source, p: &mut Program) -> Option<()> uses io, alloc {
+    dense(&text, &mut s, p.data_ends.len())?;
+    space(&text, &mut s)?;
+    word(&text, &mut s);
+    if !is(&text, &s, b"-") {
+        let n = s.at - s.start;
+        if n == 0 || n % 2 != 0 { refuse(s.line, b"expected pairs of hex digits"); return None; }
+        for i in 0usize..n / 2 {
+            let high = nibble(text[s.start + 2 * i], &s)?;
+            let low = nibble(text[s.start + 2 * i + 1], &s)?;
+            push_byte(&mut p.data, high * 16 + low);
+        }
+    }
+    push(&mut p.data_ends, p.data.len());
+    newline(&text, &mut s)
+}
+
+// Round up to the alignment of globals and slots.
+fn aligned(n: usize) -> usize { (n + 15) / 16 * 16 }
+
+fn global(text: &[u8], s: &mut Source, p: &mut Program) -> Option<()> uses io, alloc {
+    dense(&text, &mut s, p.globals.len())?;
+    let size = item_size(&text, &mut s)?;
+    push(&mut p.globals, size);
+    push(&mut p.global_starts, p.globals_size);
+    p.globals_size += aligned(size);
+    if p.globals_size > MOST { refuse(s.line, b"the limit of 2 GiB for all globals is exceeded"); return None; }
+    newline(&text, &mut s)
+}
+
+fn name(text: &[u8], s: &mut Source) -> Option<()> uses io {
+    space(&text, &mut s)?;
+    word(&text, &mut s);
+    let mut good = s.at > s.start && (text[s.start] < 48 || text[s.start] > 57);
+    for i in s.start..s.at {
+        let c = text[i];
+        let letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+        if !letter && (c < 48 || c > 57) { good = false; }
+    }
+    if !good { refuse(s.line, b"invalid function name"); return None; }
+    Some(())
+}
+
+/// A function without registers, slots and blocks.
+pub fn empty(id: usize, line: usize) -> Body {
+    Body { id: id, line: line, parameters: 0, returns: VOID, types: vec_new(), slots: vec_new(),
+           slot_starts: vec_new(), slots_size: 0, ops: vec_new(), arguments: vec_new(), most_arguments: 0,
+           blocks: vec_new(), exits: vec_new(), now: 0, placed: false, carried: vec_new(),
+           settled: vec_new(), written: vec_new(), wanted: vec_new(), needs: vec_new(), writes: vec_new() }
+}
+
+// The lines of a function before its first block.
+fn header(text: &[u8], s: &mut Source, names: &Names, b: &mut Body) -> Option<()> uses io, alloc {
+    name(&text, &mut s)?;
+    b.parameters = field(&text, &mut s, WORD)?;
+    if b.parameters > PARAMETERS { refuse(s.line, b"more than 64 parameters"); return None; }
+    b.returns = type_word(&text, &mut s, &names)?;
+    newline(&text, &mut s)?;
+    keyword(&text, &mut s, b"regs", b"expected regs")?;
+    let none = dash(&text, &mut s);
+    let mut open = !none;
+    while open
+        decreases text.len() - s.at
+    {
+        let t = type_word(&text, &mut s, &names)?;
+        if t == VOID { refuse(s.line, b"a register cannot be void"); return None; }
+        push_byte(&mut b.types, t);
+        open = more(&text, &s);
+    }
+    let registers = b.types.len();
+    if registers < b.parameters { refuse(s.line, b"fewer registers than parameters"); return None; }
+    newline(&text, &mut s)?;
+    keyword(&text, &mut s, b"slots", b"expected slots")?;
+    let without = dash(&text, &mut s);
+    open = !without;
+    while open
+        decreases text.len() - s.at
+    {
+        let size = item_size(&text, &mut s)?;
+        push(&mut b.slots, size);
+        push(&mut b.slot_starts, b.slots_size);
+        b.slots_size += aligned(size);
+        open = more(&text, &s);
+    }
+    newline(&text, &mut s)?;
+    fill_bytes(&mut b.carried, registers, 0);
+    fill_bytes(&mut b.settled, registers, 0);
+    fill(&mut b.written, registers, 0);
+    fill(&mut b.wanted, registers, 0);
+    for r in 0usize..b.parameters { b.written[r] = 1; b.settled[r] = 1; }
+    Some(())
+}
+
+/// Read the function after the word func.
+pub fn function(text: &[u8], s: &mut Source, names: &Names, p: &mut Program) -> Option<Body> uses io, alloc {
+    let line = s.line;
+    let id = p.results.len();
+    dense(&text, &mut s, id)?;
+    let mut b = empty(id, line);
+    header(&text, &mut s, &names, &mut b)?;
+    keyword(&text, &mut s, b"block", b"expected block 0")?;
+    let mut open = true;
+    while open
+        decreases text.len() - s.at
+    {
+        dense(&text, &mut s, b.now)?;
+        newline(&text, &mut s)?;
+        b.now += 1;
+        b.placed = false;
+        push(&mut b.blocks, b.ops.len() / 4);
+        let mut code = CONST;
+        while code < JUMP
+            decreases text.len() - s.at
+        {
+            code = instruction(&text, &mut s, &names, &mut p, &mut b)?;
+        }
+        word(&text, &mut s);
+        open = is(&text, &s, b"block");
+        if !open && !is(&text, &s, b"endfunc") {
+            refuse(s.line, b"expected block or endfunc");
+            return None;
+        }
+    }
+    newline(&text, &mut s)?;
+    for r in 0usize..b.parameters { push_byte(&mut p.parameters, b.types[r]); }
+    push(&mut p.parameter_ends, p.parameters.len());
+    push_byte(&mut p.results, b.returns);
+    push(&mut p.lines, line);
+    Some(b)
+}
+
+/// Read up to the first function. The next word is the current one.
+pub fn begin(text: &[u8], s: &mut Source, p: &mut Program) -> Option<()> uses io, alloc {
+    keyword(&text, &mut s, b"flow", b"expected flow 2")?;
+    space(&text, &mut s)?;
+    keyword(&text, &mut s, b"2", b"unsupported version of Flow")?;
+    newline(&text, &mut s)?;
+    word(&text, &mut s);
+    while is(&text, &s, b"data")
+        decreases text.len() - s.at
+    {
+        data(&text, &mut s, &mut p)?;
+        word(&text, &mut s);
+    }
+    while is(&text, &s, b"global")
+        decreases text.len() - s.at
+    {
+        global(&text, &mut s, &mut p)?;
+        word(&text, &mut s);
+    }
+    Some(())
+}
+
+/// Whether another function follows the previous item.
+pub fn another(text: &[u8], s: &Source) -> bool { is(&text, &s, b"func") }
+
+/// Move on to the word after an item.
+pub fn advance(text: &[u8], s: &mut Source) { word(&text, &mut s); }
+
+/// Read the lines after the last function and return the entry function.
+pub fn finish(text: &[u8], s: &mut Source) -> Option<usize> uses io {
+    if !is(&text, &s, b"entry") { refuse(s.line, b"expected func or entry"); return None; }
+    let entry = field(&text, &mut s, WORD)?;
+    newline(&text, &mut s)?;
+    keyword(&text, &mut s, b"end", b"expected end")?;
+    newline(&text, &mut s)?;
+    if s.at != text.len() { refuse(s.line, b"text after end"); return None; }
+    Some(entry)
+}
+
+pub fn source() -> Source { Source { at: 0, line: 1, start: 0, first: 0, second: 0 } }
+
+pub fn program() -> Program {
+    Program { data: vec_new(), data_ends: vec_new(), globals: vec_new(), global_starts: vec_new(),
+              globals_size: 0, parameters: vec_new(), parameter_ends: vec_new(), results: vec_new(),
+              lines: vec_new(), calls: vec_new(), passed: vec_new() }
+}

@@ -1,0 +1,121 @@
+// Reproduce the automatic latency comparison for byte and bit inputs.
+// Every row participates in the refit. The earlier training pass supplies
+// validation error on a disjoint fifth of the deterministic permutation.
+fn prefer(cost: usize, validation: usize, peak: usize, total: usize, stats: &[usize]) -> bool {
+    if cost != stats[7] { return cost < stats[7]; }
+    if validation != stats[8] { return validation < stats[8]; }
+    if peak != stats[9] { return peak < stats[9]; }
+    // A tie on all four fields gives the same two survey counters,
+    // independently of expression size and original proposal order.
+    total < stats[10]
+}
+
+fn baseline(x: &[u8], y: &[u8], width: usize, domain: u8, error: usize,
+            split: usize, stats: &mut [usize]) -> bool {
+    // A feasible constant or a greedy tree that costs at most as much
+    // as the bounded tree rules out a strict win. The survey excludes
+    // boosted and error trees when selecting the baseline.
+    if stats[7] <= stats[1] { return true; }
+    let mut low = y[0] as usize;
+    let mut high = low;
+    for i in 1usize..y.len() {
+        let v = y[i] as usize;
+        if v < low { low = v; }
+        if v > high { high = v; }
+    }
+    if high-low <= 2*error { stats[7] = 0; return true; }
+    let mut path = [0u64;544];
+    let mut before = [0u64;544];
+    if !network::path(&x,&y,width,&mut path) { return false; }
+    let mut fitted = false;
+    for slot in 0usize..8 {
+        let at = slot*network::MODEL;
+        let end = at+network::MODEL;
+        if path[at+2] == 0 || network::duplicate(&path,slot,width) { continue; }
+        let latency = match network::latency(&path[at..end],width,domain,slot >= 5) {
+            Some(v) => v,
+            None => { continue; },
+        };
+        if latency > stats[7] { continue; }
+        let loss = network::errors(&path[at..end],&x,&y,width);
+        let peak = (loss >> 32) as usize;
+        let total = (loss&0xffffffff) as usize;
+        if peak > error { continue; }
+        if latency <= stats[1] { stats[7] = latency; return true; }
+        let mut validation = usize::MAX;
+        if split < y.len() {
+            if !fitted {
+                if !network::path(&x[0..split*width],&y[0..split],width,&mut before) { return false; }
+                fitted = true;
+            }
+            if before[at+2] != 0 {
+                let held = network::errors(&before[at..end],&x[split*width..x.len()],&y[split..y.len()],width);
+                validation = (held&0xffffffff) as usize;
+            }
+        }
+        if prefer(latency,validation,peak,total,&stats) {
+            stats[7] = latency;
+            stats[8] = validation;
+            stats[9] = peak;
+            stats[10] = total;
+        }
+    }
+    true
+}
+
+// Do not publish a partial count for a malformed table or a disagreement
+// with the independent depth-two feasibility check.
+pub fn record(x: &[u8], y: &[u8], width: usize, domain: u8, error: usize, possible: bool,
+              counts: &mut [usize]) -> bool {
+    if !nodes::valid(&x,&y,width) || y.len() > 512 || width > 9 || error > 255
+        || counts.len() != 8 || counts[0] == usize::MAX { return false; }
+    for i in 0usize..x.len() { if x[i] > domain { return false; } }
+    for i in 1usize..8 { if counts[i] > counts[0] { return false; } }
+    let mut inputs = [0u8;4608];
+    let mut labels = [0u8;512];
+    let split = partition::shuffle(&x,&y,width,&mut inputs,&mut labels);
+    let k = split*width;
+    let mut stats = [0usize;11];
+    // Integer tree scores group identical keys. Refit on the original
+    // rows so already sorted columns stay sorted.
+    if !branches::compare(&x,&y,width,error,
+                           &inputs[0..k],&labels[0..split],&inputs[k..x.len()],&labels[split..y.len()],
+                           &mut stats) { return false; }
+    if (stats[0] <= 2) != possible || stats[4] > stats[5] || (stats[5] != 0 && !possible) {
+        return false;
+    }
+    if !baseline(&inputs[0..x.len()],&labels[0..y.len()],width,domain,error,split,&mut stats) {
+        return false;
+    }
+    counts[0] += 1;
+    if stats[0] <= 2 { counts[1] += 1; }
+    for j in 0usize..3 { counts[2+j] += stats[4+j]; }
+    if stats[7] != usize::MAX {
+        counts[5] += 1;
+        if stats[1] < stats[7] {
+            counts[6] += 1;
+            if stats[2] <= stats[9] && stats[3] <= stats[10] { counts[7] += 1; }
+        }
+    }
+    true
+}
+
+#[test]
+fn deterministic_validation_and_refusals() {
+    let x = [0u8,1,2,3,4,5,6,7];
+    let y = [3u8,0,0,1,0,3,2,0];
+    let mut inputs = [0u8;8];
+    let mut labels = [0u8;8];
+    let order = [3u8,7,2,5,1,4,0,6];
+    assert partition::shuffle(&x,&y,1,&mut inputs,&mut labels) == 6;
+    for i in 0usize..8 {
+        assert inputs[i] == order[i] && labels[i] == y[order[i] as usize];
+    }
+    let mut counts = [0usize;8];
+    assert !record(&x,&y,1,1,1,true,&mut counts);
+    assert !record(&x,&y,0,255,1,true,&mut counts);
+    assert !record(&x,&x,1,255,0,true,&mut counts);
+    assert counts[0] == 0;
+    assert record(&x,&x,1,255,0,false,&mut counts);
+    assert counts[0] == 1 && counts[1] == 0 && counts[5] == 1 && counts[6] == 0;
+}

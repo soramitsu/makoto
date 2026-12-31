@@ -36,6 +36,16 @@ def _checker(package, *, binary=None):
     work = tempfile.TemporaryDirectory(prefix=source.name + "-")
     atexit.register(work.cleanup)
     stage = Path(work.name)
+    # The receipt readers always use Makoto. Shared image readers also
+    # serve separate toolchain qualifications, so select the self-hosted
+    # build there only when the caller names its tools explicitly.
+    shared = source in (root / "image", root / "reconciliation/boundary_bindings")
+    if (source in (root / "reconciliation/seed_words", root / "reconciliation/refill_words",
+                   root / "reconciliation/capture_rows", root / "reconciliation/measured_code")
+            or (shared and os.environ.get("MAKOTO_TOOLS"))):
+        subprocess.run(["sh", root / "reconciliation/receipt_build.sh", source.name, stage / name],
+                       check=True)
+        return stage / name
     if source in (root / "s1_contracts", root / "s1_counter", root / "s1_borrow",
                   root / "s1_comparison", root / "s1_data"):
         # Preserve the native ZIP and source-pin readers' relative dependencies.

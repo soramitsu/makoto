@@ -27,22 +27,35 @@ pub fn empty() -> Recorder uses alloc {
     Recorder { head: vec_new(), rows: vec_new(), tail: vec_new(), width: 0, size: 0, numeric: false }
 }
 
-pub fn decimal(out: &mut Writer, x: BigInt) -> Option<()> uses alloc {
-    put(&mut out,b"\"");
-    if x < 0 { put(&mut out,b"-"); }
-    // Divide once per 18 digits. Only the leading group drops its zeroes.
-    let base = 1000000000000000000BigInt;
+// Consume the magnitude one binary word at a time, most significant
+// first. Accumulate prefix * 2^64 + word in little-endian groups of
+// 18 decimal digits. Each carry is at most 2^64-1, so all intermediate
+// products and divisions fit in u128.
+fn wide(out: &mut Writer, value: BigInt) -> Option<()> uses alloc {
+    let base = 1000000000000000000u128;
+    let words = (domain::bits(value)+63)/64;
     let mut groups: Vec<u64> = vec_new();
-    let mut value = domain::abs(x);
-    while value >= base {
-        let q = value/base;
-        if !vec_try_reserve(&mut groups,1) { return None; }
-        vec_push(&mut groups,(value-q*base) as u64);
-        value = q;
+    if !vec_try_reserve(&mut groups,2*words) { return None; }
+    let mut prefix = 0BigInt;
+    for i in 0usize..words {
+        let high = value >> (((words-i-1)*64) as u32);
+        let mut carry = (high-(prefix << 64)) as u128;
+        prefix = high;
+        for j in 0usize..groups.len() {
+            let part = ((groups[j] as u128) << 64)+carry;
+            groups[j] = (part%base) as u64;
+            carry = part/base;
+        }
+        if carry > 0 {
+            vec_push(&mut groups,(carry%base) as u64);
+            if carry >= base { vec_push(&mut groups,(carry/base) as u64); }
+        }
     }
-    number(&mut out,value as u64);
-    for j in 0usize..groups.len() {
-        let mut low = groups[groups.len()-1-j];
+    // Only the leading group drops its zeroes.
+    let top = groups.len()-1;
+    number(&mut out,groups[top]);
+    for j in 0usize..top {
+        let mut low = groups[top-1-j];
         let mut block = [0u8;18];
         for i in 0usize..18 {
             block[17-i] = 48+(low%10) as u8;
@@ -50,11 +63,20 @@ pub fn decimal(out: &mut Writer, x: BigInt) -> Option<()> uses alloc {
         }
         put(&mut out,&block);
     }
+    Some(())
+}
+
+pub fn decimal(out: &mut Writer, x: BigInt) -> Option<()> uses alloc {
+    put(&mut out,b"\"");
+    if x < 0 { put(&mut out,b"-"); }
+    let value = domain::abs(x);
+    if value <= (u128::MAX as BigInt) { std::byte_writer::number128(&mut out,value as u128); }
+    else { wide(&mut out,value)?; }
     put(&mut out,b"\"");
     Some(())
 }
 
-fn describe(out: &mut Writer, bounds: &[Axis]) -> Option<()> uses alloc {
+pub fn describe(out: &mut Writer, bounds: &[Axis]) -> Option<()> uses alloc {
     put(&mut out,b"{\"kind\":\"box\",\"max\":[");
     for j in 0usize..bounds.len() {
         let a = bounds[j];

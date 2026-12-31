@@ -14,8 +14,7 @@ from unittest.mock import patch
 
 if __package__:
     from . import export, report
-    from .diagnostics import check
-    from .diagnostics.blake3 import reference_bytes
+    from .diagnostics import blake3, check
     from .diagnostics import blocks, boundaries, ciphers, formation, indices, lattice, shared, streams, transactions
     from .diagnostics import arithmetic, authority, controls, domain, field_hash, interface_cases, numeric_frame
     from .diagnostics import block_compare, peer_bytes, peer_compare, signature, signer_compare
@@ -25,8 +24,7 @@ if __package__:
 else:
     import export
     import report
-    from diagnostics import check
-    from diagnostics.blake3 import reference_bytes
+    from diagnostics import blake3, check
     from diagnostics import blocks, boundaries, ciphers, formation, indices, lattice, shared, streams, transactions
     from diagnostics import arithmetic, authority, controls, domain, field_hash, interface_cases, numeric_frame
     from diagnostics import block_compare, peer_bytes, peer_compare, signature, signer_compare
@@ -1180,18 +1178,30 @@ class TrialReport(unittest.TestCase):
         self.assertEqual(rustc[rustc.index("-o") + 1], driver)
         driver.touch(exist_ok=False)
 
-    def test_rust_outputs_and_bundled_vectors_must_both_match(self):
+    def test_blake3_external_outputs_and_bundled_vectors_must_both_match(self):
         path = Path(__file__).parent / "diagnostics/blake3_vectors.txt"
         data = path.read_bytes()
-        self.assertEqual(reference_bytes(path), data)
-        self.assertEqual(reference_bytes(path, data), data)
+        self.assertEqual(blake3.reference_bytes(path), data)
+        self.assertEqual(blake3.reference_bytes(path, data), data)
         changed = data[:-1] + bytes([data[-1] ^ 1])
         with self.assertRaisesRegex(RuntimeError, "outputs differ"):
-            reference_bytes(path, changed)
+            blake3.reference_bytes(path, changed)
         copy = self.root / "changed.txt"
         copy.write_bytes(changed)
         with self.assertRaisesRegex(RuntimeError, "Review the bundled"):
-            reference_bytes(copy, data)
+            blake3.reference_bytes(copy, data)
+
+    def test_blake3_rejects_partial_generator_output_before_export(self):
+        seed = self.root / "private seed"
+        with (
+            patch("sys.argv", ["blake3.py", "--seed", str(seed)]),
+            patch("subprocess.check_output", return_value=b"") as generate,
+            patch.object(blake3.checkout, "load_export_sources") as load,
+            self.assertRaisesRegex(RuntimeError, "outputs differ"),
+        ):
+            blake3.main()
+        generate.assert_called_once_with(["sh", blake3.HERE / "blake3-reference.sh", seed.resolve()])
+        load.assert_not_called()
 
     def test_open_inventory_rejects_omissions_reordering_and_proved_ids(self):
         keys = ["peer::run#s1.assert.1", "config::read#s1.assert.1", "peer::proved#d.spec_wf.1"]

@@ -133,29 +133,13 @@ returns the best original measurement. Only exhaustion certifies it.
 
 For example, on the New Zealand records the 256-read model takes 64
 uniform readings followed by 64 probes each at strides 16, 4 and 1.
-The Rust library offers the same model through the API below until its
-port. Supply a training group per event and a read callback for the unseen
-record.
-
-```rust
-use makoto_learn::extrema::{
-    Direction, series::multiscale::{Model, TrainingGroup},
-};
-
-fn peak(
-    past: &[Vec<(u32, &[f64])>],
-    hz: u32,
-    new: &[f64],
-) -> Result<(usize, f64), String> {
-    let seeds: Vec<_> = (1000..1024).collect();
-    let groups = past.iter()
-        .map(|event| TrainingGroup::measure(Direction::Max, 256, event, &seeds))
-        .collect::<Result<Vec<_>, _>>()?;
-    let model = Model::fit(&groups.iter().collect::<Vec<_>>())?;
-    let report = model.search(new.len(), hz, Some(42), |i| Ok(((), new[i])))?;
-    Ok((report.best.index, report.best.value))
-}
-```
+The [`earthquakes`](../selfhost/learn/extrema/earthquakes.mkt) program
+shows how to fit such a schedule. `staged::measure` scores every candidate
+on one group of past recordings. `staged::select` picks the schedule with
+the lowest mean loss over the listed groups and `staged::probe` searches a
+new recording of ranks. To query a device, take the times after the pilot
+from the [`walk`](../selfhost/learn/extrema/walk.mkt) module. Give it one
+score at a time. Scores must be below 2³², which fits 32-bit samples.
 
 ## Reproduce offline
 

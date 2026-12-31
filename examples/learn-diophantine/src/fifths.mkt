@@ -1,0 +1,277 @@
+// Complete a quadruple a,b,c,d by the two roots of the regular quintuple
+// equation in Dujella, Kazalicki and Petričević, p. 3. Setting d=0 gives
+// both regular fourths of a,b,c. The input sextuple has already been checked.
+#[derive(Copy)]
+struct Roots { center: BigInt, delta: BigInt, den: BigInt, linear: bool }
+
+fn pair(a: fraction::Q, b: fraction::Q) -> BigInt {
+    (a.n*b.n+a.d*b.d) as BigInt
+}
+
+fn complete(a: fraction::Q, b: fraction::Q, c: fraction::Q, d: fraction::Q) -> Roots {
+    // L=abcd-1, M=2abc+a+b+c-d, R=(1+ab)(1+ac)(1+bc).
+    // The equation is (Lz+M)^2 = 4R(1+dz). Scale L and M by the
+    // product h of all four denominators, and R by h^2.
+    let u = (a.n*b.n) as BigInt;
+    let v = (a.d*b.d) as BigInt;
+    let abc = u*(c.n as BigInt);
+    let den = v*(c.d as BigInt);
+    let p = d.n as BigInt;
+    let q = d.d as BigInt;
+    let h = den*q;
+    let l = abc*p-h;
+    let m = (2*abc+((a.n*b.d+a.d*b.n) as BigInt)*(c.d as BigInt)+v*(c.n as BigInt))*q-den*p;
+    let r = pair(a,b)*pair(a,c)*pair(b,c);
+    let rd = r*p*q;
+    if l == 0 {
+        let n = m*m-4*r*q*q;
+        if rd < 0 { return Roots { center: -n, delta: 0, den: -4*rd, linear: true }; }
+        return Roots { center: n, delta: 0, den: 4*rd, linear: true };
+    }
+    let left = interpolate::scaled_root(a,b)*interpolate::scaled_root(a,c)*interpolate::scaled_root(b,c);
+    let right = interpolate::scaled_root(a,d)*interpolate::scaled_root(b,d)*interpolate::scaled_root(c,d);
+    let center = 2*rd-l*m;
+    let delta = 2*left*right/h;
+    assert delta*delta == center*center-l*l*(m*m-4*r*q*q);
+    Roots { center: center, delta: delta, den: l*l, linear: false }
+}
+
+fn value(r: Roots, plus: bool) -> interpolate::Ratio {
+    interpolate::Ratio { n: if plus { r.center+r.delta } else { r.center-r.delta }, d: r.den }
+}
+
+// Canonical fractions within a row. Insert fifths before fourths, so an
+// overlap retains its stronger construction label.
+fn offer(seed: &[u64], values: &mut Vec<BigInt>, r: Roots) uses alloc {
+    assert r.den > 0;
+    for side in 0usize..2 {
+        if side == 1 && r.linear { continue; }
+        let z = value(r,side == 1);
+        if z.n == 0 { continue; }
+        let mut skip = false;
+        for i in 0usize..6 {
+            if interpolate::member(z,fraction::read(&seed,i)) { skip = true; break; }
+        }
+        if skip { continue; }
+        let x = interpolate::reduced(z);
+        for i in 0usize..values.len()/2 {
+            if values[2*i] == x.n && values[2*i+1] == x.d { skip = true; break; }
+        }
+        if skip { continue; }
+        vec_push(&mut values,x.n);
+        vec_push(&mut values,x.d);
+    }
+}
+
+fn construct(seed: &[u64], values: &mut Vec<BigInt>, fifth: bool) uses alloc {
+    for i in 0usize..6 {
+        let a = fraction::read(&seed,i);
+        for j in (i+1)..6 {
+            let b = fraction::read(&seed,j);
+            for k in (j+1)..6 {
+                let c = fraction::read(&seed,k);
+                if fifth {
+                    for l in (k+1)..6 {
+                        offer(&seed,&mut values,complete(a,b,c,fraction::read(&seed,l)));
+                    }
+                } else { offer(&seed,&mut values,complete(a,b,c,fraction::zero())); }
+            }
+        }
+    }
+}
+
+pub struct Summary {
+    fifths: usize, fourths: usize, large: usize, near: usize,
+    learned: usize, shuffled: usize, first: usize, sweep: usize,
+    better: usize, worse: usize, vs_first: usize, below_first: usize,
+    learn19: usize, shuffle19: usize, first19: usize,
+    learn_wait: usize, shuffle_wait: usize, first_wait: usize,
+}
+
+pub fn empty() -> Summary {
+    Summary { fifths: 0, fourths: 0, large: 0, near: 0,
+              learned: 0, shuffled: 0, first: 0, sweep: 0,
+              better: 0, worse: 0, vs_first: 0, below_first: 0,
+              learn19: 0, shuffle19: 0, first19: 0,
+              learn_wait: 0, shuffle_wait: 0, first_wait: 0 }
+}
+
+fn item(x: usize) uses io { print_str(","); print_uint(x as u64); }
+
+pub fn hits(t: &Summary) uses io { item(t.learned); item(t.shuffled); item(t.first); }
+
+pub fn report(t: &Summary) uses io {
+    item(t.fifths); item(t.fourths); item(t.large); item(t.near);
+    item(t.learned); item(t.shuffled); item(t.first); item(t.sweep);
+    item(t.better); item(t.worse); item(t.vs_first); item(t.below_first);
+    item(t.learn19); item(t.shuffle19); item(t.first19);
+    item(t.learn_wait); item(t.shuffle_wait); item(t.first_wait);
+}
+
+pub fn bits(n: BigInt) -> u128 {
+    let x = if n < 0 { -n } else { n };
+    let mut lo = 0u32;
+    let mut hi = 1u32;
+    while (x >> hi) != 0 { lo = hi; hi *= 2; }
+    while hi-lo > 1 {
+        let mid = (hi+lo)/2;
+        if (x >> mid) == 0 { hi = mid; } else { lo = mid; }
+    }
+    hi as u128
+}
+
+const BUDGET: usize = 8;
+
+// Replay a fixed exact oracle. The online policy sees only the selected
+// rows' losses. Both baselines preserve the same shuffle within groups.
+pub fn policies(rows: &[u128], scores: &[usize], t: &mut Summary) uses alloc {
+    let mut learner = pool::new(&rows,4);
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut costs,BUDGET);
+    let mut high = 0u128;
+    let mut best = 0usize;
+    let mut random = 0usize;
+    let mut first = 0usize;
+    let mut visits = 0usize;
+    let mut learned = 0usize;
+    for phase in 0usize..2 {
+        for j in 0usize..scores.len() {
+            if visits >= BUDGET { break; }
+            if (rows[4*j+3] == 1) == (phase == 0) {
+                if first < 4 { t.first_wait += 1; }
+                if scores[j] > first { first = scores[j]; }
+                visits += 1;
+            }
+        }
+    }
+    for i in 0usize..visits {
+        if random < 4 { t.shuffle_wait += 1; }
+        if learned < 4 { t.learn_wait += 1; }
+        if scores[i] > random { random = scores[i]; }
+        match pool::next(&mut learner,&rows,&costs,best,high) {
+            Some(j) => {
+                let loss = (6-scores[j]) as u128;
+                vec_push(&mut costs,loss);
+                if loss > high { high = loss; }
+                if loss < costs[best] { best = i; }
+                learned = 6-(costs[best] as usize);
+            }
+            None => { assert false; }
+        }
+    }
+    assert visits == BUDGET;
+    if learned >= 4 { t.learn19 += 1; }
+    if random >= 4 { t.shuffle19 += 1; }
+    if first >= 4 { t.first19 += 1; }
+    if learned >= 5 { t.learned += 1; }
+    if random >= 5 { t.shuffled += 1; }
+    if first >= 5 { t.first += 1; }
+    if learned > random { t.better += 1; }
+    if learned < random { t.worse += 1; }
+    if learned > first { t.vs_first += 1; }
+    if learned < first { t.below_first += 1; }
+}
+
+pub fn run(seed: &[u64], masks: &[u64], rng: &mut [u64], t: &mut Summary) -> bool uses alloc, io {
+    let mut values: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut values,140);
+    construct(&seed,&mut values,true);
+    let split = values.len()/2;
+    construct(&seed,&mut values,false);
+    let count = values.len()/2;
+    t.fifths += split;
+    t.fourths += count-split;
+    let mut order = [0usize;70];
+    for i in 0usize..count { order[i] = i; }
+    let mut n = count;
+    while n > 1 {
+        let j = (history::word(&mut rng)%(n as u64)) as usize;
+        n -= 1;
+        let v = order[n];
+        order[n] = order[j];
+        order[j] = v;
+    }
+    let mut rows: Vec<u128> = vec_new();
+    let mut scores: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut rows,4*count);
+    assert vec_try_reserve(&mut scores,count);
+    let mut near = false;
+    for i in 0usize..count {
+        let j = order[i];
+        let x = interpolate::Ratio { n: values[2*j], d: values[2*j+1] };
+        if x.n > 1000000 || x.n < -1000000 || x.d > 1000000 { t.large += 1; }
+        vec_push(&mut rows,bits(x.n));
+        vec_push(&mut rows,bits(x.d));
+        vec_push(&mut rows,if x.n < 0 { 1u128 } else { 0u128 });
+        vec_push(&mut rows,if j < split { 1u128 } else { 0u128 });
+        let mut score = 0usize;
+        for k in 0usize..6 {
+            if interpolate::edge(x,fraction::read(&seed,k),&masks) { score += 1; }
+        }
+        assert score >= 3 && (j >= split || score >= 4);
+        vec_push(&mut scores,score);
+        if score >= 5 {
+            for k in 0usize..6 {
+                let a = fraction::read(&seed,k);
+                assert interpolate::confirm(x,a) == interpolate::edge(x,a,&masks);
+            }
+            if score == 6 { triples::show(&seed,x); return true; }
+            t.near += 1;
+            near = true;
+        }
+    }
+    if near { t.sweep += 1; }
+    policies(&rows,&scores,&mut t);
+    false
+}
+
+#[test]
+fn known_quintuple() {
+    let a = fraction::reduced(1,1);
+    let b = fraction::reduced(3,1);
+    let c = fraction::reduced(8,1);
+    let d = fraction::reduced(120,1);
+    let roots = complete(a,b,c,d);
+    let hit = interpolate::reduced(value(roots,true));
+    assert hit.n == 777480 && hit.d == 8288641;
+    assert value(roots,false).n == 0;
+    let reverse = interpolate::reduced(value(complete(d,c,b,a),true));
+    assert hit.n == reverse.n && hit.d == reverse.d;
+    assert interpolate::confirm(hit,a) && interpolate::confirm(hit,b);
+    assert interpolate::confirm(hit,c) && interpolate::confirm(hit,d);
+    assert !interpolate::confirm(interpolate::Ratio { n: 777481, d: 8288641 },a);
+    let fourth = complete(a,b,c,fraction::zero());
+    assert interpolate::member(value(fourth,true),d) && value(fourth,false).n == 0;
+}
+
+#[test]
+fn independent_pool_controls() uses alloc, io {
+    // Recompute every edge of the published mixed-sign row without filters
+    // by separate numerator and denominator checks after cross-cancelling.
+    let mut seed = [75u64,64,3325,4096,12288,15625,123,100,3498523,5107600,698523,5107600];
+    seed[2] = (-3325i64) as% u64;
+    seed[4] = (-12288i64) as% u64;
+    assert fraction::replay(&seed) == 15;
+    let mut values: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut values,140);
+    construct(&seed,&mut values,true);
+    assert values.len() == 36;
+    construct(&seed,&mut values,false);
+    assert values.len() == 100;
+    let masks = interpolate::filters();
+    for i in 0usize..50 {
+        let x = interpolate::Ratio { n: values[2*i], d: values[2*i+1] };
+        for j in 0usize..6 {
+            let a = fraction::read(&seed,j);
+            assert interpolate::confirm(x,a) == interpolate::edge(x,a,&masks);
+        }
+    }
+    let mut t = empty();
+    let mut rng = [42u64];
+    assert !run(&seed,&masks,&mut rng,&mut t);
+    assert t.near == 0 && t.first19 == 1 && t.first_wait == 1;
+    // Gibbs's first near miss is outside both new families.
+    let other = [243u64,560,1147,5040,1100,63,7820,567,95,112,38269,6480];
+    assert !run(&other,&masks,&mut rng,&mut t);
+    assert t.near >= 1 && t.sweep == 1;
+}

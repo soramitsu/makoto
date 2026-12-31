@@ -1,0 +1,584 @@
+; A snapshot of the two conversion loops. Read the two children of
+; a live nonzero APP row from the cache model. No identity of handles
+; is inferred from identity of denotations. A tag is characterized by
+; its action on all three children, before supplying the actual ones.
+(def SpFun (-> MsState MsWord MsWord) (fn s MsState x MsWord (McL (McRow s x))))
+(def SpArg (-> MsState MsWord MsWord) (fn s MsState x MsWord (McR (McRow s x))))
+(def SpTag (-> McKey Prop)
+  (fn k McKey (Pi f KT x KT z KT (McSame (McBuild k f x z) (KApp f x)))))
+(def SpApp (-> MsState MsWord Prop)
+  (fn s MsState x MsWord (And (McLive s x) (And (Not (McWordEq McZero x)) (SpTag (McRow s x))))))
+(thm SpLive (Pi s MsState x MsWord (-> (SpApp s x) (McLive s x)))
+  (fn s MsState x MsWord
+    (left (McLive s x) (And (Not (McWordEq McZero x)) (SpTag (McRow s x))))))
+(thm SpNew (Pi s MsState x MsWord (-> (SpApp s x) (Not (McWordEq McZero x))))
+  (fn s MsState x MsWord a (SpApp s x)
+    (let n (Not (McWordEq McZero x)) (let t (SpTag (McRow s x))
+      (left n t (right (McLive s x) (And n t) a))))))
+(thm SpRead
+  (Pi read MsDecode s MsState x MsWord (-> (McDecode read s) (SpApp s x)
+    (McSame (read s x) (KApp (read s (SpFun s x)) (read s (SpArg s x))))))
+  (fn read MsDecode s MsState x MsWord dec (McDecode read s) a (SpApp s x)
+      p (-> KT Prop) h (p (read s x))
+    (let n (Not (McWordEq McZero x)) (let t (SpTag (McRow s x))
+      (right n t (right (McLive s x) (And n t) a)
+        (read s (SpFun s x)) (read s (SpArg s x)) (read s (McB (McRow s x))) p
+        (McUnfold read s x dec (SpLive s x a) p h))))))
+
+; Well-foundedness of the left edge. The strengthened induction
+; hypothesis works in every future snapshot retaining this raw prefix.
+; In particular, a memo write cannot create a new edge from an old row.
+(type SpPred (-> MsWord Prop))
+(def SpStep (-> MsState SpPred Prop)
+  (fn s MsState P SpPred
+    (Pi x MsWord (-> (-> (SpApp s x) (P (SpFun s x))) (P x)))))
+(def SpWell McInv
+  (fn s MsState (Pi u MsState (-> (McPrefix s u)
+    (Pi P SpPred (-> (SpStep u P) (Pi x MsWord (-> (McLive s x) (P x)))))))))
+(thm SpExtend
+  (Pi s MsState t MsState (-> (SpWell s) (McExtend s t) (SpWell t)))
+  (fn s MsState t MsState prior (SpWell s) add (McExtend s t)
+      u MsState keep (McPrefix t u) P SpPred step (SpStep u P) x MsWord live (McLive t x)
+    (let old (prior u (McPrefixes s t u (McOld s t add) keep) P step)
+      (add (P x) (fn pre (McPrefix s t)
+          source (Pi y MsWord (-> (McLive t y) (Or (McLive s y) (McOlder s (McRow t y)))))
+        (source x live (P x) (old x)
+          (fn before (McOlder s (McRow t x))
+            (step x (fn a (SpApp u x)
+              (old (SpFun u x)
+                (McKeyKeep t u keep x live
+                  (fn k McKey (-> (McOlder s k) (McLive s (SpFun u x))))
+                  (left (McLive s (SpFun u x))
+                    (And (McLive s (SpArg u x)) (McLive s (McB (McRow u x)))))
+                  before)))))))))))
+(thm SpReached
+  (Pi D MxBasis g KG read MsDecode t MsState (-> (MxReach D g read t) (SpWell t)))
+  (fn D MxBasis g KG read MsDecode t MsState run (MxReach D g read t)
+    (run SpWell
+      (fn s MsState start (McInit read s)
+        (start (SpWell s) (fn dec (McDecode read s)
+            init (Pi x MsWord (-> (McLive s x) (McWordEq McZero x)))
+            empty (McAll s (fn k McTag x MsWord y MsWord False))
+            u MsState keep (McPrefix s u) P SpPred step (SpStep u P) x MsWord live (McLive s x)
+          (step x (fn a (SpApp u x) (SpNew u x a (init x live) (P (SpFun u x))))))))
+      (fn s MsState v MsState before (SpWell s) next (MxStep D g read s v)
+        (next (SpWell v) (fn add (McExtend s v) dec (McDecode read v)
+            writes (McWrites s v (MxComplete D g read s))
+          (SpExtend s v before add)))))))
+
+; Successful first pass of kernel.mkt compare. Paired walks of
+; arbitrary finite length include the bounded search up to 16 rows.
+; A common handle may itself be a partial application.
+(type SpWalkRel (-> MsWord MsWord BiI Prop))
+(def SpPush (-> MsState SpWalkRel Prop)
+  (fn s MsState P SpWalkRel (Pi x MsWord y MsWord n BiI
+    (-> (SpApp s x) (SpApp s y) (P (SpFun s x) (SpFun s y) n) (P x y (BiS n))))))
+(def SpScan (-> MsState MsWord SpWalkRel)
+  (fn s MsState root MsWord x MsWord y MsWord n BiI
+    (Pi P SpWalkRel (-> (P root root BiZ) (SpPush s P) (P x y n)))))
+(thm SpStart
+  (Pi s MsState root MsWord (SpScan s root root root BiZ))
+  (fn s MsState root MsWord P SpWalkRel z (P root root BiZ) step (SpPush s P) z))
+(thm SpAdvance
+  (Pi s MsState root MsWord (SpPush s (SpScan s root)))
+  (fn s MsState root MsWord x MsWord y MsWord n BiI
+      a (SpApp s x) b (SpApp s y) tail (SpScan s root (SpFun s x) (SpFun s y) n)
+      P SpWalkRel z (P root root BiZ) step (SpPush s P)
+    (step x y n a b (tail P z step))))
+(def SpView (-> MsState MsWord SpWalkRel)
+  (fn s MsState root MsWord x MsWord y MsWord n BiI (Pi p Prop
+    (-> (-> (McWordEq x root) (McWordEq y root) (BiEq n BiZ) p)
+        (Pi i BiI (-> (SpApp s x) (SpApp s y)
+          (SpScan s root (SpFun s x) (SpFun s y) i) (BiEq n (BiS i)) p)) p))))
+(thm SpWord (Pi x MsWord (McWordEq x x))
+  (fn x MsWord p SpPred h (p x) h))
+(thm SpInspect
+  (Pi s MsState root MsWord x MsWord y MsWord n BiI
+    (-> (SpScan s root x y n) (SpView s root x y n)))
+  (fn s MsState root MsWord x MsWord y MsWord n BiI walk (SpScan s root x y n)
+    (let A (SpScan s root) (let B (SpView s root)
+      (right (A x y n) (B x y n)
+        (walk (fn u MsWord v MsWord i BiI (And (A u v i) (B u v i)))
+          (pair (A root root BiZ) (B root root BiZ) (SpStart s root)
+            (fn p Prop z (-> (McWordEq root root) (McWordEq root root) (BiEq BiZ BiZ) p)
+                step (Pi i BiI (-> (SpApp s root) (SpApp s root)
+                  (A (SpFun s root) (SpFun s root) i) (BiEq BiZ (BiS i)) p))
+              (z (SpWord root) (SpWord root) (BiRefl BiZ))))
+          (fn u MsWord v MsWord i BiI a (SpApp s u) b (SpApp s v)
+              ih (And (A (SpFun s u) (SpFun s v) i) (B (SpFun s u) (SpFun s v) i))
+            (let tail (left (A (SpFun s u) (SpFun s v) i) (B (SpFun s u) (SpFun s v) i) ih)
+              (pair (A u v (BiS i)) (B u v (BiS i))
+                (SpAdvance s root u v i a b tail)
+                (fn p Prop z (-> (McWordEq u root) (McWordEq v root) (BiEq (BiS i) BiZ) p)
+                    step (Pi j BiI (-> (SpApp s u) (SpApp s v)
+                      (A (SpFun s u) (SpFun s v) j) (BiEq (BiS i) (BiS j)) p))
+                  (step i a b tail (BiRefl (BiS i)))))))))))))
+
+; No nonempty paired walk can start with the left child of its
+; own target. If it could, every path to that target could be
+; extended one more step, contradicting left-edge induction.
+(thm SpNoCycle
+  (Pi s MsState root MsWord y MsWord n BiI (-> (SpWell s) (SpApp s root)
+    (Not (SpScan s root (SpFun s root) y n))))
+  (fn s MsState root MsWord y MsWord n BiI well (SpWell s) a (SpApp s root)
+      cycle (SpScan s root (SpFun s root) y n)
+    (let A (SpScan s root)
+    (let P (fn x MsWord (Pi v MsWord i BiI (Not (A x v i))))
+    (let keep (fn x MsWord live (McLive s x)
+          (pair (McLive s x) (Pi F (-> McKey Prop) (-> (F (McRow s x)) (F (McRow s x))))
+            live (fn F (-> McKey Prop) h (F (McRow s x)) h)))
+      (well s keep P
+        (fn x MsWord ih (-> (SpApp s x) (P (SpFun s x))) v MsWord i BiI walk (A x v i)
+          (SpInspect s root x v i walk False
+            (fn eq (McWordEq x root) other (McWordEq v root) count (BiEq i BiZ)
+              (eq (fn u MsWord (-> (SpApp s u) (P (SpFun s u)))) ih a y n cycle))
+            (fn j BiI l (SpApp s x) r (SpApp s v) tail (A (SpFun s x) (SpFun s v) j)
+                count (BiEq i (BiS j))
+              (ih l (SpFun s v) j tail))))
+        root (SpLive s root a) root BiZ (SpStart s root)))))))
+(thm SpAtRoot
+  (Pi s MsState root MsWord y MsWord n BiI (-> (SpWell s) (SpScan s root root y n)
+    (And (McWordEq y root) (BiEq n BiZ))))
+  (fn s MsState root MsWord y MsWord n BiI well (SpWell s) walk (SpScan s root root y n)
+    (let G (And (McWordEq y root) (BiEq n BiZ))
+      (SpInspect s root root y n walk G
+        (fn a (McWordEq root root) b (McWordEq y root) count (BiEq n BiZ)
+          (pair (McWordEq y root) (BiEq n BiZ) b count))
+        (fn i BiI a (SpApp s root) b (SpApp s y)
+            tail (SpScan s root (SpFun s root) (SpFun s y) i) count (BiEq n (BiS i))
+          (SpNoCycle s root (SpFun s y) i well a tail G))))))
+
+; Second pass. Track both final registers, the exit flag and both
+; consumption counts. A false recursive result leaves both registers
+; untouched. An exhausted call has no returning trace. No APP or
+; right-register check is added to this pass.
+(type SpCall (-> MsWord MsWord McFlag Prop))
+(type SpTrace (-> MsWord MsWord MsWord MsWord McFlag BiI BiI Prop))
+(def SpDone (-> MsWord SpTrace Prop)
+  (fn root MsWord P SpTrace (Pi y MsWord (P root y root y McYes BiZ BiZ))))
+(def SpBreak (-> MsState MsWord SpCall SpTrace Prop)
+  (fn s MsState root MsWord test SpCall P SpTrace (Pi x MsWord y MsWord
+    (-> (Not (McWordEq x root)) (test (SpArg s x) (SpArg s y) McNo)
+        (P x y x y McNo BiZ BiZ)))))
+(def SpContinue (-> MsState MsWord SpCall SpTrace Prop)
+  (fn s MsState root MsWord test SpCall P SpTrace
+    (Pi x MsWord y MsWord u MsWord v MsWord b McFlag i BiI j BiI
+      (-> (Not (McWordEq x root)) (test (SpArg s x) (SpArg s y) McYes)
+          (P (SpFun s x) (SpFun s y) u v b i j) (P x y u v b (BiS i) (BiS j))))))
+(def SpPass (-> MsState MsWord SpCall SpTrace)
+  (fn s MsState root MsWord test SpCall x MsWord y MsWord u MsWord v MsWord b McFlag i BiI j BiI
+    (Pi P SpTrace (-> (SpDone root P) (SpBreak s root test P) (SpContinue s root test P)
+      (P x y u v b i j)))))
+(thm SpExit
+  (Pi s MsState root MsWord test SpCall x MsWord y MsWord u MsWord v MsWord b McFlag i BiI j BiI
+    (-> (SpPass s root test x y u v b i j)
+        (And (Iff (McWordEq u root) (McWon b)) (BiEq i j))))
+  (fn s MsState root MsWord test SpCall x MsWord y MsWord u MsWord v MsWord b McFlag i BiI j BiI
+      run (SpPass s root test x y u v b i j)
+    (let End (fn a MsWord z McFlag (Iff (McWordEq a root) (McWon z)))
+      (run (fn l MsWord r MsWord a MsWord c MsWord z McFlag m BiI n BiI (And (End a z) (BiEq m n)))
+        (fn r MsWord
+          (pair (End root McYes) (BiEq BiZ BiZ)
+            (pair (-> (McWordEq root root) (McWon McYes)) (-> (McWon McYes) (McWordEq root root))
+              (fn h (McWordEq root root) q False q) (fn h (McWon McYes) (SpWord root)))
+            (BiRefl BiZ)))
+        (fn l MsWord r MsWord ne (Not (McWordEq l root)) miss (test (SpArg s l) (SpArg s r) McNo)
+          (pair (End l McNo) (BiEq BiZ BiZ)
+            (pair (-> (McWordEq l root) (McWon McNo)) (-> (McWon McNo) (McWordEq l root))
+              ne (fn f False (f (McWordEq l root))))
+            (BiRefl BiZ)))
+        (fn l MsWord r MsWord a MsWord c MsWord z McFlag m BiI n BiI
+            ne (Not (McWordEq l root)) ok (test (SpArg s l) (SpArg s r) McYes)
+            ih (And (End a z) (BiEq m n))
+          (ih (And (End a z) (BiEq (BiS m) (BiS n)))
+            (fn e (End a z) q (BiEq m n)
+              (pair (End a z) (BiEq (BiS m) (BiS n)) e (BiSuccEq m n q)))))))))
+(thm SpInterrupted
+  (Pi s MsState root MsWord test SpCall x MsWord y MsWord u MsWord v MsWord i BiI j BiI
+    (-> (SpPass s root test x y u v McNo i j) (Not (McWordEq u root))))
+  (fn s MsState root MsWord test SpCall x MsWord y MsWord u MsWord v MsWord i BiI j BiI
+      run (SpPass s root test x y u v McNo i j)
+    (mp (McWordEq u root) (McWon McNo)
+      (left (Iff (McWordEq u root) (McWon McNo)) (BiEq i j)
+        (SpExit s root test x y u v McNo i j run)))))
+
+; Needed conversion rules of the independent typing specification.
+(def SpCore (-> KSig Prop)
+  (fn D KSig (Pi p Prop (-> (-> (KRefl (KEqual D)) (KTrans (KEqual D))
+    (KApplyCong (KEqual D)) (KIrrel (KHas D) (KEqual D)) p) p))))
+(thm SpRules (Pi D KSig (SpCore D))
+  (fn D KSig p Prop give (-> (KRefl (KEqual D)) (KTrans (KEqual D))
+      (KApplyCong (KEqual D)) (KIrrel (KHas D) (KEqual D)) p)
+    (let E (KEqual D) (let T (KHas D)
+      (let derive (fn R KRel C KRel rules (KRules D R C) q Prop
+          use (-> (KRefl C) (KTrans C) (KApplyCong C) (KIrrel R C) q)
+        (rules q
+          (fn c (KUse D R) var (KLookup R) up (KShift R) s (KAscend R) f (KForm R) l (KIntro R)
+              ap (KElim R) z (KLocal R) conv (KConv R C) refl (KRefl C) sym (KSym C) trans (KTrans C)
+              level (KLevelEq C) pc (KCong KPi C) lc (KCong KLam C) ac (KApplyCong C) beta (KBeta R C)
+              zeta (KZeta C) eta (KEta R C) irr (KIrrel R C)
+            (use refl trans ac irr))))
+        (give
+          (fn g KG x KT R KRel C KRel rules (KRules D R C)
+            (derive R C rules (C g x x)
+              (fn refl (KRefl C) trans (KTrans C) app (KApplyCong C) irr (KIrrel R C)
+                (refl g x))))
+          (fn g KG x KT y KT z KT a (E g x y) b (E g y z) R KRel C KRel rules (KRules D R C)
+            (derive R C rules (C g x z)
+              (fn refl (KRefl C) trans (KTrans C) app (KApplyCong C) irr (KIrrel R C)
+                (trans g x y z (a R C rules) (b R C rules)))))
+          (fn g KG f KT h KT x KT y KT a (E g f h) b (E g x y) R KRel C KRel rules (KRules D R C)
+            (derive R C rules (C g (KApp f x) (KApp h y))
+              (fn refl (KRefl C) trans (KTrans C) app (KApplyCong C) irr (KIrrel R C)
+                (app g f h x y (a R C rules) (b R C rules)))))
+          (fn g KG q KT x KT y KT sort (T g q (KSort UvZero)) a (T g x q) b (T g y q)
+              R KRel C KRel rules (KRules D R C)
+            (derive R C rules (C g x y)
+              (fn refl (KRefl C) trans (KTrans C) app (KApplyCong C) irr (KIrrel R C)
+                (irr g q x y (sort R C rules) (a R C rules) (b R C rules)))))))))))
+(type SpRelation (-> MsWord MsWord Prop))
+(def SpEq (-> KSig KG MsDecode MsState SpRelation)
+  (fn D KSig g KG read MsDecode s MsState x MsWord y MsWord
+    (KEqual D g (read s x) (read s y))))
+(thm SpIdent
+  (Pi D KSig g KG read MsDecode s MsState x MsWord y MsWord
+    (-> (McWordEq x y) (SpEq D g read s x y)))
+  (fn D KSig g KG read MsDecode s MsState x MsWord y MsWord same (McWordEq x y)
+    (let E (KEqual D)
+      (SpRules D (SpEq D g read s x y)
+        (fn refl (KRefl E) trans (KTrans E) app (KApplyCong E) irr (KIrrel (KHas D) E)
+          (same (SpEq D g read s x) (refl g (read s x))))))))
+(thm SpCong
+  (Pi D KSig g KG read MsDecode s MsState x MsWord y MsWord
+    (-> (McDecode read s) (SpApp s x) (SpApp s y)
+        (SpEq D g read s (SpFun s x) (SpFun s y))
+        (SpEq D g read s (SpArg s x) (SpArg s y)) (SpEq D g read s x y)))
+  (fn D KSig g KG read MsDecode s MsState x MsWord y MsWord
+      dec (McDecode read s) a (SpApp s x) b (SpApp s y)
+      fe (SpEq D g read s (SpFun s x) (SpFun s y)) xe (SpEq D g read s (SpArg s x) (SpArg s y))
+    (let E (KEqual D) (let r (read s)
+    (let f (r (SpFun s x)) (let h (r (SpFun s y)) (let u (r (SpArg s x)) (let v (r (SpArg s y))
+      (SpRules D (E g (r x) (r y))
+        (fn refl (KRefl E) trans (KTrans E) app (KApplyCong E) irr (KIrrel (KHas D) E)
+          (McReverse (r x) (KApp f u) (SpRead read s x dec a) (fn z KT (E g z (r y)))
+            (McReverse (r y) (KApp h v) (SpRead read s y dec b) (E g (KApp f u))
+              (app g f h u v fe xe)))))))))))))
+
+; The first pass and second pass are independent. Only the final
+; equality test on the LEFT register is required by SpAccepted.
+(def SpCalls (-> SpRelation SpCall Prop)
+  (fn E SpRelation test SpCall (Pi a MsWord b MsWord (-> (test a b McYes) (E a b)))))
+(def SpResult (-> SpRelation MsWord MsWord MsWord MsWord BiI BiI BiI Prop)
+  (fn E SpRelation root MsWord x MsWord y MsWord v MsWord i BiI j BiI n BiI
+    (And (McWordEq v root) (And (BiEq n i) (And (BiEq n j) (E x y))))))
+(thm SpFinish
+  (Pi E SpRelation root MsWord x MsWord y MsWord v MsWord i BiI j BiI n BiI
+    (-> (McWordEq v root) (BiEq n i) (BiEq n j) (E x y)
+        (SpResult E root x y v i j n)))
+  (fn E SpRelation root MsWord x MsWord y MsWord v MsWord i BiI j BiI n BiI
+      same (McWordEq v root) li (BiEq n i) rj (BiEq n j) eq (E x y)
+    (pair (McWordEq v root) (And (BiEq n i) (And (BiEq n j) (E x y))) same
+      (pair (BiEq n i) (And (BiEq n j) (E x y)) li (pair (BiEq n j) (E x y) rj eq)))))
+(def SpAccepted (-> MsState MsWord SpRelation SpTrace)
+  (fn s MsState root MsWord E SpRelation x MsWord y MsWord u MsWord v MsWord b McFlag i BiI j BiI
+    (Pi n BiI (-> (SpScan s root x y n) (McWordEq u root)
+      (SpResult E root x y v i j n)))))
+(thm SpAtEnd
+  (Pi D KSig g KG read MsDecode s MsState root MsWord (-> (SpWell s)
+    (SpDone root (SpAccepted s root (SpEq D g read s)))))
+  (fn D KSig g KG read MsDecode s MsState root MsWord well (SpWell s) y MsWord
+      n BiI walk (SpScan s root root y n) same (McWordEq root root)
+    (let E (SpEq D g read s)
+      (SpAtRoot s root y n well walk (SpResult E root root y y BiZ BiZ n)
+        (fn eq (McWordEq y root) count (BiEq n BiZ)
+          (SpFinish E root root y y BiZ BiZ n eq count count
+            (SpIdent D g read s root y (eq (fn z MsWord (McWordEq z y)) (SpWord y)))))))))
+(thm SpAfter
+  (Pi D KSig g KG read MsDecode s MsState root MsWord test SpCall
+    (-> (McDecode read s) (SpCalls (SpEq D g read s) test)
+        (SpContinue s root test (SpAccepted s root (SpEq D g read s)))))
+  (fn D KSig g KG read MsDecode s MsState root MsWord test SpCall
+      dec (McDecode read s) calls (SpCalls (SpEq D g read s) test)
+      x MsWord y MsWord u MsWord v MsWord b McFlag i BiI j BiI
+      ne (Not (McWordEq x root)) ok (test (SpArg s x) (SpArg s y) McYes)
+      ih (SpAccepted s root (SpEq D g read s) (SpFun s x) (SpFun s y) u v b i j)
+      n BiI walk (SpScan s root x y n) end (McWordEq u root)
+    (let E (SpEq D g read s) (let G (SpResult E root x y v (BiS i) (BiS j) n)
+    (let f (SpFun s x) (let h (SpFun s y)
+      (SpInspect s root x y n walk G
+        (fn here (McWordEq x root) same (McWordEq y root) count (BiEq n BiZ) (ne here G))
+        (fn k BiI a (SpApp s x) c (SpApp s y) tail (SpScan s root f h k) count (BiEq n (BiS k))
+          (ih k tail end G
+            (fn done (McWordEq v root) info (And (BiEq k i) (And (BiEq k j) (E f h)))
+              (info G (fn l (BiEq k i) rest (And (BiEq k j) (E f h))
+                (rest G (fn r (BiEq k j) fe (E f h)
+                  (BiSym n (BiS k) count (SpResult E root x y v (BiS i) (BiS j))
+                    (SpFinish E root x y v (BiS i) (BiS j) (BiS k) done
+                      (BiSuccEq k i l) (BiSuccEq k j r)
+                      (SpCong D g read s x y dec a c fe
+                        (calls (SpArg s x) (SpArg s y) ok))))))))))))))))))
+(thm SpLoop
+  (Pi D KSig g KG read MsDecode s MsState root MsWord test SpCall
+    (-> (SpWell s) (McDecode read s) (SpCalls (SpEq D g read s) test)
+      (Pi x MsWord y MsWord u MsWord v MsWord b McFlag i BiI j BiI
+        (-> (SpPass s root test x y u v b i j)
+          (SpAccepted s root (SpEq D g read s) x y u v b i j)))))
+  (fn D KSig g KG read MsDecode s MsState root MsWord test SpCall
+      well (SpWell s) dec (McDecode read s) calls (SpCalls (SpEq D g read s) test)
+      x MsWord y MsWord u MsWord v MsWord b McFlag i BiI j BiI run (SpPass s root test x y u v b i j)
+    (let E (SpEq D g read s)
+      (run (SpAccepted s root E)
+        (SpAtEnd D g read s root well)
+        (fn l MsWord r MsWord ne (Not (McWordEq l root)) miss (test (SpArg s l) (SpArg s r) McNo)
+            n BiI scan (SpScan s root l r n) eq (McWordEq l root)
+          (ne eq (SpResult E root l r r BiZ BiZ n)))
+        (SpAfter D g read s root test dec calls)))))
+(thm SpSmall
+  (Pi D KSig g KG read MsDecode s MsState root MsWord test SpCall
+      x MsWord y MsWord u MsWord v MsWord b McFlag i BiI j BiI n BiI
+    (-> (McReach D g read s) (SpCalls (SpEq D g read s) test)
+        (SpScan s root x y n) (SpPass s root test x y u v b i j)
+        (McWordEq u root) (SpResult (SpEq D g read s) root x y v i j n)))
+  (fn D KSig g KG read MsDecode s MsState root MsWord test SpCall
+      x MsWord y MsWord u MsWord v MsWord b McFlag i BiI j BiI n BiI
+      reach (McReach D g read s) calls (SpCalls (SpEq D g read s) test)
+      scan (SpScan s root x y n) run (SpPass s root test x y u v b i j) end (McWordEq u root)
+    (McCoherent D g read s reach (SpResult (SpEq D g read s) root x y v i j n)
+      (fn dec (McDecode read s) stable (McStable read s) good (McAll s (McSound D g read s))
+        (SpLoop D g read s root test (SpReached (MeRules D) g read s reach) dec calls
+          x y u v b i j run n scan end)))))
+
+; terms.mkt spine_equal. The archive compares functions first, then
+; either reuses an identical argument, observes an irrelevant domain,
+; or calls equal. The first non-APP pair delegates to structural.
+(def SpArguments (-> MsState SpRelation SpCall SpRelation)
+  (fn s MsState skip SpRelation test SpCall x MsWord y MsWord
+    (Or (McWordEq (SpArg s x) (SpArg s y))
+        (Or (skip x y) (test (SpArg s x) (SpArg s y) McYes)))))
+(def SpLeaf (-> MsState SpRelation SpRelation Prop)
+  (fn s MsState head SpRelation R SpRelation (Pi x MsWord y MsWord
+    (-> (Not (SpApp s x)) (Not (SpApp s y)) (head x y) (R x y)))))
+(def SpLayer (-> MsState SpRelation SpRelation Prop)
+  (fn s MsState args SpRelation R SpRelation (Pi x MsWord y MsWord
+    (-> (SpApp s x) (SpApp s y) (R (SpFun s x) (SpFun s y)) (args x y) (R x y)))))
+(def SpEqual (-> MsState SpRelation SpRelation SpCall SpRelation)
+  (fn s MsState head SpRelation skip SpRelation test SpCall x MsWord y MsWord (Pi R SpRelation
+    (-> (Pi a MsWord (R a a)) (SpLeaf s head R) (SpLayer s (SpArguments s skip test) R) (R x y)))))
+
+; Arity is computed independently by walking to a non-application.
+; Even an early return at a common partial application preserves every
+; possible measurement of the remaining spine.
+(type SpMeasure (-> MsWord BiI Prop))
+(def SpNull (-> MsState SpMeasure Prop)
+  (fn s MsState P SpMeasure (Pi x MsWord (-> (Not (SpApp s x)) (P x BiZ)))))
+(def SpInc (-> MsState SpMeasure Prop)
+  (fn s MsState P SpMeasure (Pi x MsWord n BiI (-> (SpApp s x) (P (SpFun s x) n) (P x (BiS n))))))
+(def SpSize (-> MsState SpMeasure)
+  (fn s MsState x MsWord n BiI (Pi P SpMeasure (-> (SpNull s P) (SpInc s P) (P x n)))))
+(thm SpZero (Pi s MsState (SpNull s (SpSize s)))
+  (fn s MsState x MsWord no (Not (SpApp s x))
+      P SpMeasure z (SpNull s P) next (SpInc s P) (z x no)))
+(thm SpOne (Pi s MsState (SpInc s (SpSize s)))
+  (fn s MsState x MsWord n BiI a (SpApp s x) rest (SpSize s (SpFun s x) n)
+      P SpMeasure z (SpNull s P) next (SpInc s P) (next x n a (rest P z next))))
+(def SpCarry (-> MsState SpRelation)
+  (fn s MsState x MsWord y MsWord
+    (Pi i BiI (-> (SpSize s x i) (SpSize s y i)))))
+; A single induction extracts inversion for both terminal and successor
+; counts, without a predecessor operation on arbitrary index objects.
+(def SpLengthView (-> MsState SpMeasure)
+  (fn s MsState x MsWord n BiI (Pi q Prop
+    (-> (-> (Not (SpApp s x)) (BiEq n BiZ) q)
+        (Pi i BiI (-> (SpApp s x) (SpSize s (SpFun s x) i) (BiEq n (BiS i)) q)) q))))
+(thm SpLength
+  (Pi s MsState x MsWord n BiI (-> (SpSize s x n) (SpLengthView s x n)))
+  (fn s MsState x MsWord n BiI size (SpSize s x n)
+    (let A (SpSize s) (let B (SpLengthView s)
+      (right (A x n) (B x n)
+        (size (fn y MsWord i BiI (And (A y i) (B y i)))
+          (fn y MsWord no (Not (SpApp s y))
+            (pair (A y BiZ) (B y BiZ) (SpZero s y no)
+              (fn q Prop z (-> (Not (SpApp s y)) (BiEq BiZ BiZ) q)
+                  step (Pi i BiI (-> (SpApp s y) (A (SpFun s y) i) (BiEq BiZ (BiS i)) q))
+                (z no (BiRefl BiZ)))))
+          (fn y MsWord i BiI app (SpApp s y) ih (And (A (SpFun s y) i) (B (SpFun s y) i))
+            (let rest (left (A (SpFun s y) i) (B (SpFun s y) i) ih)
+              (pair (A y (BiS i)) (B y (BiS i)) (SpOne s y i app rest)
+                (fn q Prop z (-> (Not (SpApp s y)) (BiEq (BiS i) BiZ) q)
+                    step (Pi j BiI (-> (SpApp s y) (A (SpFun s y) j) (BiEq (BiS i) (BiS j)) q))
+                  (step i app rest (BiRefl (BiS i)))))))))))))
+(thm SpFlat
+  (Pi s MsState x MsWord y MsWord
+    (-> (Not (SpApp s x)) (Not (SpApp s y)) (SpCarry s x y)))
+  (fn s MsState x MsWord y MsWord a (Not (SpApp s x)) b (Not (SpApp s y))
+      n BiI size (SpSize s x n)
+    (SpLength s x n size (SpSize s y n)
+      (fn no (Not (SpApp s x)) eq (BiEq n BiZ)
+        (BiSym n BiZ eq (SpSize s y) (SpZero s y b)))
+      (fn i BiI app (SpApp s x) rest (SpSize s (SpFun s x) i) eq (BiEq n (BiS i))
+        (a app (SpSize s y n))))))
+(thm SpUp
+  (Pi s MsState x MsWord y MsWord (-> (SpApp s x) (SpApp s y)
+    (SpCarry s (SpFun s x) (SpFun s y)) (SpCarry s x y)))
+  (fn s MsState x MsWord y MsWord a (SpApp s x) b (SpApp s y)
+      ih (SpCarry s (SpFun s x) (SpFun s y)) n BiI size (SpSize s x n)
+    (SpLength s x n size (SpSize s y n)
+      (fn no (Not (SpApp s x)) eq (BiEq n BiZ) (no a (SpSize s y n)))
+      (fn i BiI app (SpApp s x) rest (SpSize s (SpFun s x) i) eq (BiEq n (BiS i))
+        (BiSym n (BiS i) eq (SpSize s y) (SpOne s y i b (ih i rest)))))))
+(thm SpArity
+  (Pi s MsState head SpRelation skip SpRelation test SpCall x MsWord y MsWord
+    (-> (SpEqual s head skip test x y) (Pi i BiI (Iff (SpSize s x i) (SpSize s y i)))))
+  (fn s MsState head SpRelation skip SpRelation test SpCall x MsWord y MsWord
+      ok (SpEqual s head skip test x y)
+    (let S (SpSize s) (let C (SpCarry s)
+    (let both (fn u MsWord v MsWord f (C u v) g (C v u) i BiI
+                 (pair (-> (S u i) (S v i)) (-> (S v i) (S u i)) (f i) (g i)))
+      (ok (fn u MsWord v MsWord (Pi i BiI (Iff (S u i) (S v i))))
+        (fn u MsWord (let id (fn i BiI a (S u i) a) (both u u id id)))
+        (fn u MsWord v MsWord a (Not (SpApp s u)) b (Not (SpApp s v)) h (head u v)
+          (both u v (SpFlat s u v a b) (SpFlat s v u b a)))
+        (fn u MsWord v MsWord a (SpApp s u) b (SpApp s v)
+            ih (Pi i BiI (Iff (S (SpFun s u) i) (S (SpFun s v) i)))
+            args (SpArguments s skip test u v)
+          (let A (S (SpFun s u)) (let B (S (SpFun s v))
+            (both u v (SpUp s u v a b (fn i BiI (mp (A i) (B i) (ih i))))
+                      (SpUp s v u b a (fn i BiI (mpr (A i) (B i) (ih i))))))))))))))
+
+; The is_prop shortcut is conditional on the typed-application invariant
+; stated in terms.mkt. Make its content explicit: the arguments have
+; types p and q, those domains agree, and the type of p reduces to Prop.
+; No equality of the two arguments is assumed in this branch.
+(def SpDomains (-> KSig KG KT KT Prop)
+  (fn D KSig g KG x KT y KT (Pi G Prop (-> (Pi p KT q KT u KT
+    (-> (KHas D g x p) (KHas D g y q) (KEqual D g p q)
+        (KHas D g p u) (KEqual D g u (KSort UvZero)) G)) G))))
+(def SpSkipped (-> KSig KG MsDecode MsState SpRelation Prop)
+  (fn D KSig g KG read MsDecode s MsState skip SpRelation (Pi x MsWord y MsWord
+    (-> (SpApp s x) (SpApp s y) (SpEq D g read s (SpFun s x) (SpFun s y)) (skip x y)
+        (SpDomains D g (read s (SpArg s x)) (read s (SpArg s y)))))))
+(thm SpIrrel
+  (Pi D KSig g KG x KT y KT (-> (SpDomains D g x y) (KEqual D g x y)))
+  (fn D KSig g KG x KT y KT info (SpDomains D g x y)
+    (let T (KHas D) (let E (KEqual D)
+      (info (E g x y)
+        (fn p KT q KT u KT a (T g x p) b (T g y q) eq (E g p q)
+            ty (T g p u) sort (E g u (KSort UvZero))
+          (SpRules D (E g x y)
+            (fn refl (KRefl E) trans (KTrans E) app (KApplyCong E) irr (KIrrel T E)
+              (irr g p x y
+                (MsConvert D g p u (KSort UvZero) ty sort) a
+                (MsConvert D g y q p b (MsSym D g p q eq)))))))))))
+(thm SpArgEq
+  (Pi D KSig g KG read MsDecode s MsState skip SpRelation test SpCall
+    (-> (SpSkipped D g read s skip) (SpCalls (SpEq D g read s) test)
+      (Pi x MsWord y MsWord (-> (SpApp s x) (SpApp s y)
+        (SpEq D g read s (SpFun s x) (SpFun s y))
+        (SpArguments s skip test x y) (SpEq D g read s (SpArg s x) (SpArg s y))))))
+  (fn D KSig g KG read MsDecode s MsState skip SpRelation test SpCall
+      typed (SpSkipped D g read s skip) calls (SpCalls (SpEq D g read s) test)
+      x MsWord y MsWord a (SpApp s x) b (SpApp s y)
+      fe (SpEq D g read s (SpFun s x) (SpFun s y)) args (SpArguments s skip test x y)
+    (let u (SpArg s x) (let v (SpArg s y) (let G (SpEq D g read s u v)
+      (args G (SpIdent D g read s u v)
+        (fn other (Or (skip x y) (test u v McYes))
+          (other G
+            (fn hit (skip x y) (SpIrrel D g (read s u) (read s v) (typed x y a b fe hit)))
+            (calls u v)))))))))
+(thm SpArchive
+  (Pi D KSig g KG read MsDecode s MsState head SpRelation skip SpRelation test SpCall
+    (-> (McDecode read s) (SpLeaf s head (SpEq D g read s))
+        (SpSkipped D g read s skip) (SpCalls (SpEq D g read s) test)
+        (Pi x MsWord y MsWord (-> (SpEqual s head skip test x y) (SpEq D g read s x y)))))
+  (fn D KSig g KG read MsDecode s MsState head SpRelation skip SpRelation test SpCall
+      dec (McDecode read s) structural (SpLeaf s head (SpEq D g read s))
+      typed (SpSkipped D g read s skip) calls (SpCalls (SpEq D g read s) test)
+      x MsWord y MsWord run (SpEqual s head skip test x y)
+    (let E (SpEq D g read s)
+      (run E (fn u MsWord (SpIdent D g read s u u (SpWord u))) structural
+        (fn u MsWord v MsWord a (SpApp s u) b (SpApp s v)
+            fe (E (SpFun s u) (SpFun s v)) args (SpArguments s skip test u v)
+          (SpCong D g read s u v dec a b fe
+            (SpArgEq D g read s skip test typed calls u v a b fe args)))))))
+
+; align schedules expose on the greater rank, on both for a tie.
+; Allowing either order and arbitrary finite depth also covers all
+; successful paths through the 96-iteration bound. The equality of roots
+; and arities in the structural branch are filters, never justifications
+; by themselves. Successful exposure has its own conversion obligation.
+(def SpMoves (-> SpRelation SpRelation Prop)
+  (fn expose SpRelation R SpRelation (Pi x MsWord y MsWord z MsWord
+    (And (-> (expose x z) (R z y) (R x y))
+         (-> (expose y z) (R x z) (R x y))))))
+(def SpAlign (-> SpRelation SpRelation SpRelation)
+  (fn expose SpRelation structural SpRelation x MsWord y MsWord
+    (Pi R SpRelation (-> (Pi a MsWord (R a a))
+      (Pi u MsWord v MsWord (-> (structural u v) (R u v)))
+      (SpMoves expose R) (R x y)))))
+(def SpBelow (-> SpRelation SpRelation Prop)
+  (fn A SpRelation B SpRelation (Pi x MsWord y MsWord (-> (A x y) (B x y)))))
+(thm SpExposure
+  (Pi D KSig g KG read MsDecode s MsState expose SpRelation
+    (-> (SpBelow expose (SpEq D g read s)) (SpMoves expose (SpEq D g read s))))
+  (fn D KSig g KG read MsDecode s MsState expose SpRelation
+      sound (SpBelow expose (SpEq D g read s)) x MsWord y MsWord z MsWord
+    (let E (SpEq D g read s) (let r (read s)
+      (let A (-> (expose x z) (E z y) (E x y)) (let B (-> (expose y z) (E x z) (E x y))
+        (SpRules D (And A B)
+          (fn refl (KRefl (KEqual D)) trans (KTrans (KEqual D)) app (KApplyCong (KEqual D))
+              irr (KIrrel (KHas D) (KEqual D))
+            (pair A B
+              (fn step (expose x z) tail (E z y)
+                (trans g (r x) (r z) (r y) (sound x z step) tail))
+              (fn step (expose y z) tail (E x z)
+                (trans g (r x) (r z) (r y) tail (MsSym D g (r y) (r z) (sound y z step)))))))))))))
+(thm SpAligned
+  (Pi D KSig g KG read MsDecode s MsState head SpRelation skip SpRelation test SpCall expose SpRelation
+    (-> (McDecode read s) (SpLeaf s head (SpEq D g read s)) (SpSkipped D g read s skip)
+        (SpCalls (SpEq D g read s) test) (SpBelow expose (SpEq D g read s))
+        (Pi x MsWord y MsWord (-> (SpAlign expose (SpEqual s head skip test) x y)
+          (SpEq D g read s x y)))))
+  (fn D KSig g KG read MsDecode s MsState head SpRelation skip SpRelation test SpCall expose SpRelation
+      dec (McDecode read s) structural (SpLeaf s head (SpEq D g read s))
+      typed (SpSkipped D g read s skip) calls (SpCalls (SpEq D g read s) test)
+      sound (SpBelow expose (SpEq D g read s)) x MsWord y MsWord
+      run (SpAlign expose (SpEqual s head skip test) x y)
+    (run (SpEq D g read s)
+      (fn u MsWord (SpIdent D g read s u u (SpWord u)))
+      (SpArchive D g read s head skip test dec structural typed calls)
+      (SpExposure D g read s expose sound))))
+
+; A recursive argument comparison can start in a larger arena. Read
+; both of its arguments back in the snapshot preceding the search.
+; The relation deliberately permits independent extensions for each
+; argument. A single sequential execution is one instance.
+(def SpCacheTest (-> KSig KG MsDecode MsState SpCall)
+  (fn D KSig g KG read MsDecode s MsState x MsWord y MsWord b McFlag
+    (Pi G Prop (-> (Pi u MsState v MsState
+      (-> (McLive s x) (McLive s y) (McPath D g read s u)
+          (McCompare D g read x y u (McWon b) v) G)) G))))
+(thm SpCacheCalls
+  (Pi D KSig g KG read MsDecode s MsState
+    (-> (McReach D g read s) (SpCalls (SpEq D g read s) (SpCacheTest D g read s))))
+  (fn D KSig g KG read MsDecode s MsState reach (McReach D g read s)
+      x MsWord y MsWord run (SpCacheTest D g read s x y McYes)
+    (run (SpEq D g read s x y)
+      (fn u MsState v MsState lx (McLive s x) ly (McLive s y) path (McPath D g read s u)
+          test (McCompare D g read x y u (McWon McYes) v)
+        (let compare (right (McFirstCall D g read x y s) (McSecondCall D g read)
+                             (McCalls D g read x y s reach ly))
+        (let stable (McUnchanged D g read s u reach path)
+          (stable y ly (KEqual D g (read s x))
+            (stable x lx (fn z KT (KEqual D g z (read u y)))
+              (MeComparison D g (read u x) (read u y)
+                (compare x y u (McWon McYes) v test (fn f False f)))))))))))
+(thm SpCached
+  (Pi D KSig g KG read MsDecode s MsState root MsWord x MsWord y MsWord u MsWord v MsWord
+      b McFlag i BiI j BiI n BiI
+    (-> (McReach D g read s) (SpScan s root x y n)
+        (SpPass s root (SpCacheTest D g read s) x y u v b i j)
+        (McWordEq u root) (SpResult (SpEq D g read s) root x y v i j n)))
+  (fn D KSig g KG read MsDecode s MsState root MsWord x MsWord y MsWord u MsWord v MsWord
+      b McFlag i BiI j BiI n BiI reach (McReach D g read s)
+    (SpSmall D g read s root (SpCacheTest D g read s) x y u v b i j n
+      reach (SpCacheCalls D g read s reach))))

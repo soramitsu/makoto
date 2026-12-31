@@ -1,0 +1,112 @@
+fn bit(i: usize) -> u64 { 1u64 << (i as u32) }
+fn count(mask: u64) -> usize {
+    let mut m = mask;
+    let mut r = 0usize;
+    while m != 0 { m = m & (m-1); r += 1; }
+    r
+}
+fn face(g: &[u64], i: usize, j: usize, k: usize) -> bool {
+    let rest = (bit(28)-1) ^ bit(i) ^ bit(j) ^ bit(k);
+    let mut got = rest ^ (rest & (rest-1));
+    while got != rest {
+        let start = got;
+        for a in 0usize..28 {
+            if (got & bit(a)) != 0 { got = got | (g[a] & rest); }
+        }
+        if got == start { return false; }
+    }
+    true
+}
+fn loaded(file: &[u8], x: &mut [u64], y: &mut [u64]) uses fs {
+    let fd = os_open(&file,file.len(),0);
+    let mut buf = [0u8;4096];
+    let size = os_read(fd,&mut buf,0,4096);
+    assert size > 0 && size < 4096;
+    assert os_close(fd) == 0;
+    let mut line = 0usize;
+    let mut depth = 0usize;
+    let mut a = 0usize;
+    let mut b = 0usize;
+    for i in 0usize..size as usize {
+        let ch = buf[i];
+        if ch == 10 { line += 1; }
+        if line != 2 && line != 3 { continue; }
+        if ch == 91 { depth += 1; a = 0; b = 0; }
+        if depth == 2 && ch >= 48 && ch <= 57 { b = 10*b + (ch-48) as usize; }
+        if depth == 2 && ch == 44 { a = b; b = 0; }
+        if ch == 93 {
+            if depth == 2 {
+                assert a < b && b < 28;
+                if line == 2 { x[a] = x[a] | bit(b); x[b] = x[b] | bit(a); }
+                else { y[a] = y[a] | bit(b); y[b] = y[b] | bit(a); }
+            }
+            depth -= 1;
+        }
+    }
+}
+fn color(g: &[u64], c: &mut [usize]) -> bool {
+    let mut best = 0usize;
+    let mut pivot = 28usize;
+    let mut free = 0u64;
+    let mut used = 0u64;
+    for i in 0usize..28 {
+        if c[i] < 9 {
+            used = used | bit(c[i]);
+            for j in i+1..28 { if c[i] == c[j] && (g[i] & bit(j)) != 0 { return false; } }
+            continue;
+        }
+        let mut mask = 0u64;
+        for j in 0usize..28 { if c[j] < 9 && (g[i] & bit(j)) != 0 { mask = mask | bit(c[j]); } }
+        let a = 32*count(mask)+count(g[i]);
+        if a > best { best = a; pivot = i; free = 511 ^ mask; }
+    }
+    if pivot == 28 { return true; }
+    for k in 0usize..9 {
+        if (free & bit(k)) == 0 { continue; }
+        c[pivot] = k;
+        if color(&g,&mut c) { return true; }
+        c[pivot] = 9;
+        if (used & bit(k)) == 0 { break; }
+    }
+    false
+}
+fn show(a: usize) uses io { print_uint(a as u64); print_str(","); }
+fn main() uses io, fs {
+    let mut x = [0u64;28];
+    let mut y = [0u64;28];
+    loaded(b"examples/learn-earth-moon/best.json",&mut x,&mut y);
+    for i in 0usize..28 { print_uint(x[i]); print_str(","); } println();
+    for i in 0usize..28 { print_uint(y[i]); print_str(","); } println();
+    for a in 0usize..28 {
+        for c in a+1..28 {
+            if (y[a] & bit(c)) == 0 { continue; }
+            let mut ix = [0usize;28];
+            let mut t = 0usize;
+            for v in 0usize..28 {
+                if (y[a] & y[c] & bit(v)) != 0 && face(&y,a,c,v) {
+                    ix[t] = v; t += 1;
+                }
+            }
+            assert t == 2;
+            let b = ix[0]; let d = ix[1];
+            if ((x[b] | y[b]) & bit(d)) != 0 { continue; }
+            let mut g = [0u64;28];
+            for i in 0usize..28 { g[i] = x[i] | y[i]; }
+            g[a] = g[a]^bit(c); g[c] = g[c]^bit(a);
+            for u in 0usize..28 {
+                if u == b || u == d { continue; }
+                for v in 0usize..28 {
+                    if v == a || v == c || (x[u] & bit(v)) == 0 { continue; }
+                    let mut col = [9usize;28];
+                    col[a] = 0; col[c] = 0; col[b] = 1; col[d] = 1;
+                    col[u] = 0; col[v] = 1;
+                    if color(&g,&mut col) {
+                        show(a); show(b); show(c); show(d); show(u); show(v); println();
+                        for i in 0usize..28 { show(col[i]); } println();
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}

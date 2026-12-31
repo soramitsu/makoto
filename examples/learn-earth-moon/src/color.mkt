@@ -1,0 +1,296 @@
+// Small simple graphs, with row v encoded by the bitmask of v's neighbors.
+pub fn bit(v: usize) -> u64 { 1u64 << (v as u32) }
+
+pub fn size(bits: u64) -> usize {
+    let mut x = bits;
+    let mut n = 0usize;
+    while x != 0 {
+        x = x & (x-1);
+        n += 1;
+    }
+    n
+}
+
+fn simple(g: &[u64]) -> bool {
+    if g.len() == 0 || g.len() > 28 { return false; }
+    for v in 0usize..g.len() {
+        if g[v] >= bit(g.len()) || (g[v] & bit(v)) != 0 { return false; }
+        for w in 0usize..v {
+            if ((g[v] & bit(w)) != 0) != ((g[w] & bit(v)) != 0) { return false; }
+        }
+    }
+    true
+}
+
+pub fn proper(g: &[u64], colors: &[usize], k: usize) -> bool {
+    if !simple(&g) || colors.len() != g.len() || k == 0 || k > g.len() { return false; }
+    let mut used = 0u64;
+    for v in 0usize..g.len() {
+        if colors[v] >= k { return false; }
+        used = used | bit(colors[v]);
+        for w in 0usize..v {
+            if (g[v] & bit(w)) != 0 && colors[v] == colors[w] { return false; }
+        }
+    }
+    size(used) == k
+}
+
+// Existing classes are distinct. All unused colors are interchangeable,
+// so branch into at most one fresh class. Saturation only orders vertices.
+fn assign(g: &[u64], k: usize, left: usize, remaining: u64, classes: &mut [u64],
+          used: usize, budget: &mut [usize]) -> bool
+    decreases left
+{
+    if left == 0 { return true; }
+    if budget.len() != 0 {
+        if budget[0] == 0 { return false; }
+        budget[0] -= 1;
+    }
+    let mut top = 0usize;
+    let mut pick = 0usize;
+    for v in 0usize..g.len() {
+        if (remaining & bit(v)) == 0 { continue; }
+        let mut sat = 0usize;
+        for c in 0usize..used {
+            if (g[v] & classes[c]) != 0 { sat += 1; }
+        }
+        if sat == k { return false; }
+        let score = 1+32*sat+size(g[v]&remaining);
+        if score > top { top = score; pick = v; }
+    }
+    let limit = if used == k { k } else { used+1 };
+    for c in 0usize..limit {
+        if (g[pick] & classes[c]) != 0 { continue; }
+        classes[c] = classes[c] | bit(pick);
+        let next = if c == used { limit } else { used };
+        if assign(&g,k,left-1,remaining ^ bit(pick),&mut classes,next,&mut budget) { return true; }
+        classes[c] = classes[c] ^ bit(pick);
+    }
+    false
+}
+
+fn feasible(g: &[u64], k: usize, classes: &mut [u64]) -> bool {
+    for i in 0usize..classes.len() { classes[i] = 0; }
+    let mut unlimited = [0usize;1];
+    assign(&g,k,g.len(),bit(g.len())-1,&mut classes,0,&mut unlimited[0..0])
+}
+
+fn decode(g: &[u64], classes: &[u64], k: usize, colors: &mut [usize]) -> usize {
+    let mut used = 0usize;
+    for c in 0usize..k {
+        if classes[c] == 0 { break; }
+        used += 1;
+        for v in 0usize..g.len() {
+            if (classes[c] & bit(v)) != 0 { colors[v] = c; }
+        }
+    }
+    assert proper(&g,&colors,used);
+    used
+}
+
+pub fn nine(g: &[u64], colors: &mut [usize]) -> bool {
+    assert simple(&g) && colors.len() == g.len();
+    let mut classes = [0u64;28];
+    if !feasible(&g,9,&mut classes) { return false; }
+    let used = decode(&g,&classes,9,&mut colors);
+    assert used <= 9;
+    true
+}
+
+// All nine names already occur in the precolored classes. Reject
+// collisions and invalid precolorings before branching on the exterior.
+pub fn extend(g: &[u64], fixed: &[u64], colors: &mut [usize]) -> bool {
+    if fixed.len() != 9 || colors.len() != g.len() || !simple(&g) { return false; }
+    let mut classes = [0u64;9];
+    let mut left = bit(g.len())-1;
+    for i in 0usize..9 {
+        let set = fixed[i];
+        if set == 0 || (left&set) != set { return false; }
+        for v in 0usize..g.len() {
+            if (set&bit(v)) != 0 && (g[v]&set) != 0 { return false; }
+        }
+        left = left ^ set;
+        classes[i] = set;
+    }
+    let mut unlimited = [0usize;1];
+    if !assign(&g,9,size(left),left,&mut classes,9,&mut unlimited[0..0]) { return false; }
+    decode(&g,&classes,9,&mut colors) == 9
+}
+
+// Positive-only shortcut for a relaxed graph. Failure leaves it open.
+pub fn try_nine(g: &[u64], colors: &mut [usize], steps: usize) -> bool {
+    assert simple(&g) && colors.len() == g.len();
+    let mut classes = [0u64;28];
+    let mut budget = [steps];
+    if !assign(&g,9,g.len(),bit(g.len())-1,&mut classes,0,&mut budget) { return false; }
+    let used = decode(&g,&classes,9,&mut colors);
+    assert used <= 9;
+    true
+}
+
+// Zero means malformed input. No node or time cutoff can certify a bound.
+pub fn exact(g: &[u64], colors: &mut [usize]) -> usize {
+    if !simple(&g) || colors.len() != g.len() { return 0; }
+    let mut classes = [0u64;28];
+    for k in 1usize..g.len()+1 {
+        if !feasible(&g,k,&mut classes) { continue; }
+        let used = decode(&g,&classes,k,&mut colors);
+        assert used == k;
+        return k;
+    }
+    assert false;
+    0
+}
+
+// Audit the construction independently of the generator's labeling.
+// Chords are allowed: we want subgraphs, not induced subgraphs.
+fn cycle(g: &[u64], start: usize, last: usize, unused: u64, left: usize) -> bool
+    decreases left
+{
+    if left == 0 { return (g[last] & bit(start)) != 0; }
+    for v in 0usize..g.len() {
+        if (unused & g[last] & bit(v)) == 0 { continue; }
+        if cycle(&g,start,v,unused ^ bit(v),left-1) { return true; }
+    }
+    false
+}
+
+// Extend a clique in increasing order. Keep every common neighbor
+// available to the cycle, including those smaller than the last pick.
+fn clique(g: &[u64], low: usize, common: u64, left: usize) -> bool
+    decreases left
+{
+    if size(common) < left+5 { return false; }
+    if left == 0 {
+        for v in 0usize..g.len() {
+            if (common & bit(v)) != 0 && cycle(&g,v,v,common ^ bit(v),4) { return true; }
+        }
+        return false;
+    }
+    for v in low..g.len() {
+        if (common & bit(v)) != 0 && clique(&g,v+1,common & g[v],left-1) { return true; }
+    }
+    false
+}
+
+pub fn sulanke(g: &[u64]) -> bool {
+    simple(&g) && clique(&g,0,bit(g.len())-1,6)
+}
+
+#[test]
+fn ten_clique_for_solver_only() {
+    let mut g = [0u64;10];
+    let mut colors = [0usize;10];
+    for v in 0usize..10 { g[v] = 1023 ^ bit(v); }
+    assert !nine(&g,&mut colors);
+    assert exact(&g,&mut colors) == 10;
+    g[0] = g[0] ^ bit(1);
+    g[1] = g[1] ^ bit(0);
+    assert nine(&g,&mut colors);
+    assert proper(&g,&colors,9);
+}
+
+#[test]
+fn ten_color_cycle_blowup_exceeds_cross_edge_bound() {
+    // Trivedi's C5[4,4,4,4,3] control. The last bag has just three vertices.
+    let mut g = [0u64;19];
+    let mut cross = [0u64;19];
+    let mut colors = [0usize;19];
+    let mut edges = 0usize;
+    let mut between = 0usize;
+    for i in 0usize..19 {
+        for j in 0usize..i {
+            let gap = i/4-j/4;
+            if gap == 1 || gap == 4 {
+                cross[i] = cross[i] | bit(j);
+                cross[j] = cross[j] | bit(i);
+                between += 1;
+            }
+            if gap == 0 || gap == 1 || gap == 4 {
+                g[i] = g[i] | bit(j);
+                g[j] = g[j] | bit(i);
+                edges += 1;
+            }
+        }
+    }
+    assert simple(&cross) && edges == 99 && edges <= 6*g.len()-12;
+    assert between == 72 && between > 4*g.len()-8;
+    assert exact(&g,&mut colors) == 10;
+    for i in 0usize..19 {
+        for j in 0usize..i {
+            // No triangle among the cross edges, no independent triple in g.
+            if (cross[i]&bit(j)) != 0 { assert (cross[i]&cross[j]) == 0; }
+            if (g[i]&bit(j)) == 0 {
+                assert (g[i]|g[j]|bit(i)|bit(j)) == bit(19)-1;
+                continue;
+            }
+            // Deletions alone cannot repair this candidate while keeping ten.
+            g[i] = g[i] ^ bit(j);
+            g[j] = g[j] ^ bit(i);
+            assert nine(&g,&mut colors) && proper(&g,&colors,9);
+            g[i] = g[i] | bit(j);
+            g[j] = g[j] | bit(i);
+        }
+    }
+}
+
+#[test]
+fn sulanke_and_mutations() {
+    let mut g = [0u64;11];
+    let mut colors = [0usize;11];
+    for i in 0usize..6 { g[i] = 2047 ^ bit(i); }
+    for i in 0usize..5 {
+        g[i+6] = 63 | bit(6+(i+1)%5) | bit(6+(i+4)%5);
+    }
+    assert exact(&g,&mut colors) == 9;
+    assert sulanke(&g);
+    let mut reversed = [0u64;11];
+    for i in 0usize..11 {
+        for j in 0usize..11 {
+            if (g[i] & bit(j)) != 0 { reversed[10-i] = reversed[10-i] | bit(10-j); }
+        }
+    }
+    assert sulanke(&reversed);
+    colors[1] = colors[0];
+    assert !proper(&g,&colors,9);
+    g[6] = g[6] ^ bit(7);
+    assert exact(&g,&mut colors) == 0;
+    g[7] = g[7] ^ bit(6);
+    assert exact(&g,&mut colors) == 8;
+    assert !sulanke(&g);
+    g[1] = g[1] | bit(1);
+    assert exact(&g,&mut colors) == 0;
+}
+
+#[test]
+fn all_graphs_on_five_vertices() {
+    let mut colors = [0usize;5];
+    for mask in 0usize..1024 {
+        let mut g = [0u64;5];
+        let mut idx = 0usize;
+        for x in 0usize..5 {
+            for y in 0usize..x {
+                if (mask & (1usize << (idx as u32))) != 0 {
+                    g[x] = g[x] | bit(y);
+                    g[y] = g[y] | bit(x);
+                }
+                idx += 1;
+            }
+        }
+        let mut brute = 5usize;
+        // Independent labelled assignments, no saturation or pruning.
+        for code in 0usize..1024 {
+            let mut valid = true;
+            let mut k = 1usize;
+            for x in 0usize..5 {
+                let c = (code >> ((2*x) as u32)) & 3;
+                if c+1 > k { k = c+1; }
+                for y in 0usize..x {
+                    if (g[x] & bit(y)) != 0 && ((code >> ((2*y) as u32)) & 3) == c { valid = false; }
+                }
+            }
+            if valid && k < brute { brute = k; }
+        }
+        assert exact(&g,&mut colors) == brute;
+    }
+}

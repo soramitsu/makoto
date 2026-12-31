@@ -1,0 +1,308 @@
+// Specialize an immutable history module to the finite input domain.
+// A root uses one coordinate. Each link adds presence and value, so the
+// sixteen-coordinate encoder can supply at most eight distinct levels.
+// Preserve every level and the original formulas. The seed checks the
+// resulting typed module, including its postconditions and examples.
+use lex::at;
+use lex::next;
+use lex::end;
+use lex::ident;
+use lex::same_token;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+const LEVELS: usize = 8;
+
+// Match tokens, never byte substrings in comments or literals.
+fn take(s: &[u8], start: usize, pattern: &[u8]) -> Option<usize> {
+    let mut p = start;
+    let mut q = lex::skip(&pattern,0);
+    while q < pattern.len() {
+        if !at(&s,p,&pattern[q..end(&pattern,q)]) { return None; }
+        p = next(&s,p);
+        q = next(&pattern,q);
+    }
+    Some(p)
+}
+
+fn boxed(s: &[u8], start: usize) -> Option<usize> {
+    let close = take(&s,start,b"Option<Box<Node")?;
+    if at(&s,close,b">>") { return Some(next(&s,close)); }
+    take(&s,close,b"> >")
+}
+
+fn close_record(s: &[u8], start: usize) -> Option<usize> {
+    let p = if at(&s,start,b",") { next(&s,start) } else { start };
+    take(&s,p,b"}")
+}
+
+fn link_name(out: &mut Writer, level: usize) uses alloc {
+    if level == 0 { put(&mut out,b"Node"); }
+    else {
+        put(&mut out,b"MakotoLink");
+        number(&mut out,level as u64);
+    }
+}
+
+fn declarations(s: &[u8], start: usize, out: &mut Writer) -> Option<usize> uses alloc {
+    let ann = take(&s,start,b"pub struct Node { pub value: u8, pub tail:")?;
+    let after = boxed(&s,ann)?;
+    let stop = close_record(&s,after)?;
+    for level in 0usize..LEVELS {
+        if level != 0 { put(&mut out,b"#[derive(Copy)] "); }
+        put(&mut out,b"pub struct ");
+        link_name(&mut out,level);
+        put(&mut out,b" { pub value: u8,");
+        if level+1 < LEVELS {
+            put(&mut out,b" pub tail: Option<");
+            link_name(&mut out,level+1);
+            put(&mut out,b">,");
+        }
+        put(&mut out,b" }\n");
+    }
+    Some(stop)
+}
+
+// A literal at the deepest level must terminate with None. Never drop
+// a constructor, even if the linked objective only reads the first link.
+fn literal(s: &[u8], start: usize, remaining: usize, out: &mut Writer) -> Option<usize> uses alloc
+    decreases remaining
+{
+    if remaining == 0 { return None; }
+    let value = take(&s,start,b"Node { value:")?;
+    let after_value = modules::scalar_end(&s,value,symbols::scalar_word(b"u8",0));
+    let mut tail = take(&s,after_value,b", tail:")?;
+    link_name(&mut out,LEVELS-remaining);
+    put(&mut out,b" { value: ");
+    put(&mut out,&s[value..after_value]);
+    if remaining > 1 { put(&mut out,b", tail: "); }
+    if at(&s,tail,b"None") {
+        if remaining > 1 { put(&mut out,b"None"); }
+        tail = next(&s,tail);
+    } else {
+        let inner = take(&s,tail,b"Some(")?;
+        put(&mut out,b"Some(");
+        let after = literal(&s,inner,remaining-1,&mut out)?;
+        tail = take(&s,after,b")")?;
+        put(&mut out,b")");
+    }
+    put(&mut out,b" }");
+    close_record(&s,tail)
+}
+
+// Only release the payload's scalar field in the Some arm. In a body
+// the original Box is explicitly dereferenced. A spec projects it directly.
+fn inspect(s: &[u8], start: usize, param: usize, model: bool, out: &mut Writer) -> Option<usize> uses alloc {
+    let arg = next(&s,start);
+    if !same_token(&s,arg,param) { return None; }
+    let mut brace = next(&s,arg);
+    if !model { brace = take(&s,brace,b".tail")?; }
+    let bound = take(&s,brace,b"{ Some(")?;
+    if !ident(&s,bound) || same_token(&s,bound,param) || at(&s,bound,b"_") { return None; }
+    let arm = take(&s,next(&s,bound),b") =>")?;
+    let close = tokens::closing(&s,brace);
+    if close >= s.len() { return None; }
+    let comma = tokens::arm_end(&s,arm,close);
+    if comma >= close { return None; }
+    let empty = take(&s,comma,b", None =>")?;
+    let stop = tokens::arm_end(&s,empty,close);
+    if stop != close && (!at(&s,stop,b",") || next(&s,stop) != close) { return None; }
+    let mut p = arm;
+    let mut copy = start;
+    while p < close {
+        let step = next(&s,p);
+        if at(&s,p,b"match") || at(&s,p,b"let") || at(&s,p,b"mut") || at(&s,p,b"=")
+            || at(&s,p,b"tail") || at(&s,p,b"Node") { return None; }
+        if !model && p < comma && at(&s,p,b"(") && at(&s,step,b"*") {
+            let name = next(&s,step);
+            if !same_token(&s,name,bound) { return None; }
+            let dot = take(&s,next(&s,name),b")")?;
+            let after = take(&s,dot,b".value")?;
+            if after > comma { return None; }
+            put(&mut out,&s[copy..p]);
+            put(&mut out,b" ");
+            put(&mut out,&s[name..end(&s,name)]);
+            copy = dot;
+            p = after;
+        } else if same_token(&s,p,bound) {
+            if !model || p >= comma { return None; }
+            p = take(&s,step,b".value")?;
+        } else if same_token(&s,p,param) {
+            if model { return None; }
+            p = take(&s,step,b".value")?;
+        } else { p = step; }
+    }
+    put(&mut out,&s[copy..end(&s,close)]);
+    Some(next(&s,close))
+}
+
+// Every executable entry takes one shared root. A module-local call
+// may forward that loan. No function can construct, return or mutate
+// the generated child types, or capture a link outside its match.
+fn functions(s: &[u8], start: usize, stop: usize, out: &mut Writer) -> Option<()> uses alloc {
+    let mut p = start;
+    if p == stop { return None; }
+    while p < stop {
+        let name = take(&s,p,b"pub fn")?;
+        if !ident(&s,name) { return None; }
+        let param = take(&s,next(&s,name),b"(")?;
+        if !ident(&s,param) { return None; }
+        let output = take(&s,next(&s,param),b": &Node) ->")?;
+        if symbols::scalar_word(&s,output) == 0 { return None; }
+        let brace = next(&s,output);
+        if !at(&s,brace,b"{") { return None; }
+        let close = tokens::closing(&s,brace);
+        if close >= stop { return None; }
+        let mut copy = p;
+        p = next(&s,brace);
+        let mut prior = brace;
+        while p < close {
+            let step = next(&s,p);
+            if at(&s,p,b"match") {
+                put(&mut out,&s[copy..p]);
+                p = inspect(&s,p,param,false,&mut out)?;
+                if p > close { return None; }
+                copy = p;
+                prior = brace;
+            } else {
+                if at(&s,p,b"mut") || at(&s,p,b"Node") || at(&s,p,b"tail") || at(&s,p,b"Box") { return None; }
+                if same_token(&s,p,param) {
+                    if at(&s,prior,b"&") {
+                        if !at(&s,step,b")") { return None; }
+                    } else { take(&s,step,b".value")?; }
+                }
+                prior = p;
+                p = step;
+            }
+        }
+        put(&mut out,&s[copy..end(&s,close)]);
+        put(&mut out,b"\n");
+        p = next(&s,close);
+    }
+    if p != stop { return None; }
+    Some(())
+}
+
+fn companion(s: &[u8], start: usize, out: &mut Writer) -> Option<()> uses alloc {
+    let mut p = declarations(&s,start,&mut out)?;
+    while p < s.len() {
+        if at(&s,p,b"example") {
+            let name = next(&s,p);
+            if !ident(&s,name) { return None; }
+            let arg = take(&s,next(&s,name),b"(")?;
+            put(&mut out,&s[p..arg]);
+            let right = literal(&s,arg,LEVELS,&mut out)?;
+            let close = if at(&s,right,b",") { next(&s,right) } else { right };
+            let polarity = take(&s,close,b")")?;
+            if !at(&s,polarity,b"admits") && !at(&s,polarity,b"forbids") { return None; }
+            let semi = next(&s,next(&s,polarity));
+            if !at(&s,semi,b";") { return None; }
+            put(&mut out,&s[right..end(&s,semi)]);
+            p = next(&s,semi);
+        } else if at(&s,next(&s,p),b"spec") {
+            let name = take(&s,p,b"pub spec fn")?;
+            if !ident(&s,name) { return None; }
+            let param = take(&s,next(&s,name),b"(")?;
+            if !ident(&s,param) { return None; }
+            let ann = take(&s,next(&s,param),b":")?;
+            let right = boxed(&s,ann)?;
+            let body = take(&s,right,b") -> int {")?;
+            if !at(&s,body,b"match") { return None; }
+            put(&mut out,&s[p..ann]);
+            put(&mut out,b"Option<MakotoLink1>");
+            put(&mut out,&s[right..body]);
+            let close = inspect(&s,body,param,true,&mut out)?;
+            p = take(&s,close,b"}")?;
+            put(&mut out,b"\n}");
+        } else {
+            let name = take(&s,p,b"pub fn")?;
+            if !ident(&s,name) { return None; }
+            let param = take(&s,next(&s,name),b"(")?;
+            if !ident(&s,param) { return None; }
+            let output = take(&s,next(&s,param),b": &Node) ->")?;
+            let mut semi = next(&s,output);
+            while semi < s.len() && !at(&s,semi,b";") {
+                if at(&s,semi,b"Box") || at(&s,semi,b"Node") || at(&s,semi,b"mut") { return None; }
+                semi = next(&s,semi);
+            }
+            if semi >= s.len() { return None; }
+            put(&mut out,&s[p..end(&s,semi)]);
+            p = next(&s,semi);
+        }
+        put(&mut out,b"\n");
+    }
+    Some(())
+}
+
+// A closed module prevents user code from naming the generated records.
+// Validate both halves before publishing either one.
+pub fn lower(s: &[u8], companion_file: bool) -> Option<Vec<u8>> uses alloc {
+    if !lex::valid_source(&s) { return None; }
+    let start = take(&s,lex::skip(&s,0),b"mod history; fn main() {} #file history")?;
+    let mut mark = s.len();
+    let mut p = start;
+    while p < s.len() {
+        if at(&s,p,b"#") {
+            if mark != s.len() { return None; }
+            mark = p;
+        }
+        if end(&s,p)-p >= 10 && std::bytes::equal(&s[p..p+10],b"MakotoLink") { return None; }
+        p = next(&s,p);
+    }
+    let decl = take(&s,mark,b"#spec history")?;
+    let mut body = writer();
+    let mut model = writer();
+    functions(&s,start,mark,&mut body)?;
+    companion(&s,decl,&mut model)?;
+    std::byte_writer::length(&body)?;
+    std::byte_writer::length(&model)?;
+    if companion_file { return finish(model); }
+    finish(body)
+}
+
+// Only the history module's single, shared root can select this decoder.
+// Confirm the generated field layout in the same frame used for linking.
+pub fn parameter(s: &[u8], name: usize, ty: usize) -> bool {
+    let root = symbols::loan_target(ty);
+    if root < 100 || root-100 >= s.len() { return false; }
+    let empty = [0u64;1];
+    let owner = modules::declaration_module(&empty[0..0],&s,name);
+    if !at(&s,owner,b"history") || !at(&s,modules::declaration_module(&empty[0..0],&s,root-100),b"history") { return false; }
+    match take(&s,root-100,b"Node { pub value: u8, pub tail: Option<MakotoLink1>, }") {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+// Build the original row from its last element back to the root. Each
+// typed option stays absent when that level is beyond the end of the row.
+pub fn construct(out: &mut Writer) uses alloc {
+    put(&mut out,b"    if x.len() == 0 || x.len() > ");
+    number(&mut out,LEVELS as u64);
+    put(&mut out,b" { return None; }\n");
+    for i in 1usize..LEVELS {
+        let level = LEVELS-i;
+        put(&mut out,b"    let mut link");
+        number(&mut out,level as u64);
+        put(&mut out,b": Option<history::");
+        link_name(&mut out,level);
+        put(&mut out,b"> = None;\n    if x.len() > ");
+        number(&mut out,level as u64);
+        put(&mut out,b" { link");
+        number(&mut out,level as u64);
+        put(&mut out,b" = Some(history::");
+        link_name(&mut out,level);
+        put(&mut out,b" { value: x[");
+        number(&mut out,level as u64);
+        put(&mut out,b"]");
+        if i > 1 {
+            put(&mut out,b", tail: link");
+            number(&mut out,(level+1) as u64);
+        }
+        put(&mut out,b" }); }\n");
+    }
+    put(&mut out,b"    let root = history::Node { value: x[0], tail: link1 };\n");
+}

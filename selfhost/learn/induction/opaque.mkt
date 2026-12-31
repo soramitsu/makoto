@@ -1,0 +1,264 @@
+// Label-only path for the two-word point studies. The learner gets a
+// query cache, training inputs and costs. It never receives the panel,
+// exception coordinates, comparison traces or a hint vocabulary.
+use program::Step;
+use queries::Cache;
+use queries::Row;
+use search::Stats;
+
+#[derive(Copy)]
+pub struct Fit {
+    pub stats: Stats,
+    pub interventions: usize,
+    pub opaque_queries: usize,
+    pub opaque_found: usize,
+    pub grid: usize,
+    pub found: usize,
+}
+
+pub fn same(a: Fit, b: Fit) -> bool {
+    let x = a.stats;
+    let y = b.stats;
+    return x.work == y.work && x.size_work == y.size_work && x.selected == y.selected
+        && x.candidates == y.candidates && x.peak_classes == y.peak_classes
+        && x.queries == y.queries && x.rounds == y.rounds && x.fallbacks == y.fallbacks
+        && a.interventions == b.interventions && a.opaque_queries == b.opaque_queries
+        && a.opaque_found == b.opaque_found && a.grid == b.grid && a.found == b.found;
+}
+
+// Retain repeats on the intervention tape used by search, including
+// requests for the origin or an already labeled training observation.
+// Only the first request reaches the external teacher.
+pub fn initial(c: &mut Cache, w: usize, rows: &[u64], table: &[usize],
+           stats: &mut Stats, code: &mut Vec<Step>) -> bool uses alloc {
+    let cap = queries::remaining(&c);
+    if queries::size(&c) != 0 || rows.len() != 128 || w != queries::width(&c)
+        || cap < 65536+64 || cap > 131072+64 || code.len() != 0 { return false; }
+    let mut labels = [0u64;64];
+    for i in 0usize..64 {
+        if queries::ask(&mut c,rows[2*i],rows[2*i+1]) != Some(i) { return false; }
+        let r = queries::row(&c,i);
+        labels[i] = r.label;
+    }
+    let widths = [w,w];
+    let mut trace: Vec<u64> = vec_new();
+    let mut answers = [0u64;202];
+    let mut n = 0usize;
+    while n <= answers.len() {
+        let status = interventions::resume(&rows,&labels,&widths,w,&table,&answers[0..n],
+                                           &mut trace,&mut stats,&mut code);
+        if status != bank::OPEN {
+            if status != bank::FOUND || stats.work > 16777216 || stats.selected == 0
+                || c.calls > stats.queries { return false; }
+            stats.queries = c.calls;
+            return true;
+        }
+        if n == answers.len() || trace.len() != 2*n+2 { return false; }
+        answers[n] = queries::intervention(&mut c,trace[2*n],trace[2*n+1]);
+        n += 1;
+    }
+    false
+}
+
+// Rule out a one-axis interval before trying a two-coordinate guard.
+// As in the wider study, a new context must keep the same wrong label
+// to warrant bisection. A plausible range needs the separate range
+// learner and is outside the point audit.
+fn joint(c: &mut Cache, code: &[Step], rows: &[u64], p: Row, axis: usize) -> bool uses alloc {
+    for i in 0usize..8 {
+        let x = if axis == 0 { p.x } else { rows[2*i] };
+        let y = if axis == 1 { p.y } else { rows[2*i+1] };
+        if x == p.x && y == p.y { continue; }
+        let id = queries::get(&mut c,x,y);
+        let r = queries::row(&c,id);
+        if r.label != p.label || !queries::wrong(&code,r) { return true; }
+    }
+    false
+}
+
+// Vary x first, skipping out-of-domain neighbors. Count proposals even
+// if a neighbor is already cached. Never repair an unchecked point.
+fn isolated(c: &mut Cache, w: usize, rows: &[u64], code: &[Step]) -> bool uses alloc {
+    if c.count == 0 || c.count > 4 || c.distinct != 0 { return false; }
+    let first = queries::row(&c,c.hits[0]);
+    for axis in 0usize..2 {
+        if queries::remaining(&c) < 48+2*(1+w) { break; }
+        if !joint(&mut c,&code,&rows,first,axis) { return false; }
+    }
+    let limit = queries::remaining(&c);
+    neighbors(&mut c,w,&code,limit)
+}
+
+// Guided search has already spent some of its proposal budget on
+// combinations. The remaining allowance counts even cache hits.
+pub fn neighbors(c: &mut Cache, w: usize, code: &[Step], limit: usize) -> bool uses alloc {
+    if c.count == 0 || c.count > 4 || limit > queries::remaining(&c) { return false; }
+    let max = probes::mask(w);
+    let mut left = limit;
+    for i in 0usize..c.count {
+        let p = queries::row(&c,c.hits[i]);
+        for k in 0usize..9 {
+            if k == 4 { continue; }
+            let dx = (k%3) as u64;
+            let dy = (k/3) as u64;
+            if (dx == 0 && p.x == 0) || (dx == 2 && p.x == max)
+                || (dy == 0 && p.y == 0) || (dy == 2 && p.y == max) { continue; }
+            if left == 0 { return false; }
+            left -= 1;
+            let id = queries::get(&mut c,p.x -% 1 +% dx,p.y -% 1 +% dy);
+            if queries::wrong(&code,queries::row(&c,id)) { return false; }
+        }
+    }
+    true
+}
+
+fn apart(x: u64, y: u64) -> bool {
+    if x < y { y-x > 1 } else { x-y > 1 }
+}
+
+pub fn interior(c: &Cache, side: usize) -> bool {
+    if side < 3 || c.count > 4 { return false; }
+    let last = (side-1) as u64;
+    for i in 0usize..c.count {
+        let r = queries::row(&c,c.hits[i]);
+        if r.x == 0 || r.y == 0 || r.x >= last || r.y >= last { return false; }
+        for j in 0usize..i {
+            let other = queries::row(&c,c.hits[j]);
+            if !apart(r.x,other.x) && !apart(r.y,other.y) { return false; }
+        }
+    }
+    true
+}
+
+// The label cache is in request order. Emit guards in unsigned record
+// order, then replay every observation, including the context checks.
+pub fn repair(c: &Cache, w: usize, code: &mut Vec<Step>) -> bool uses alloc {
+    let mut ids = [0usize;4];
+    let mut n = 0usize;
+    for i in 0usize..queries::size(&c) {
+        let r = queries::row(&c,i);
+        if !queries::wrong(&code,r) { continue; }
+        if i < 64 || n == 4 { return false; }
+        let mut at = n;
+        while at > 0 {
+            let prev = queries::row(&c,ids[at-1]);
+            if prev.x < r.x || (prev.x == r.x && prev.y < r.y) { break; }
+            ids[at] = ids[at-1];
+            at -= 1;
+        }
+        ids[at] = i;
+        n += 1;
+    }
+    if n != c.count { return false; }
+    if n == 0 { return true; }
+    for i in 0usize..n {
+        let r = queries::row(&c,ids[i]);
+        patches::correct(&mut code,w,r.x,r.y,r.label);
+    }
+    for i in 0usize..queries::size(&c) {
+        if queries::wrong(&code,queries::row(&c,i)) { return false; }
+    }
+    true
+}
+
+pub fn fit(c: &mut Cache, w: usize, rows: &[u64], table: &[usize],
+           code: &mut Vec<Step>) -> Option<Fit> uses alloc {
+    let mut stats = search::zero();
+    if !initial(&mut c,w,&rows,&table,&mut stats,&mut code) { return None; }
+    probes::boundary(&mut c,&code,w,&rows,4096);
+    probes::related(&mut c,&code,w,&rows,1024);
+    finish(&mut c,w,&rows,stats,&mut code)
+}
+
+// Ordered feedback and opaque probing share the exploration and repair
+// stages. Begin with any disagreements the earlier passes already found.
+pub fn finish(c: &mut Cache, w: usize, rows: &[u64], initial_stats: Stats,
+              code: &mut Vec<Step>) -> Option<Fit> uses alloc {
+    let mut stats = initial_stats;
+    let before = queries::size(&c);
+    let prior = c.count;
+    if prior == 0 {
+        let left = queries::remaining(&c);
+        explore::explore(&mut c,&code,w,&rows,left);
+    }
+    if c.count != 0 && !isolated(&mut c,w,&rows,&code) { return None; }
+    let opaque = queries::size(&c)-before;
+    let found = c.count-prior;
+    let mut grid = 0usize;
+    if c.count == 0 {
+        let left = queries::remaining(&c);
+        grid = probes::compact_grid(&mut c,&code,left);
+        if c.count != 0 && !interior(&c,grid) { return None; }
+    }
+    if !repair(&c,w,&mut code) { return None; }
+    // At this point coverage.checked = 64 + queries, coverage.queries
+    // excludes interventions and each distinct hit has one correction.
+    stats.queries = queries::size(&c)-64;
+    Some(Fit { stats: stats, interventions: initial_stats.queries, opaque_queries: opaque,
+               opaque_found: found, grid: grid, found: c.count })
+}
+
+#[test]
+fn reject_short_allowances_and_repeated_training_records() uses alloc {
+    let p = pairs::fixture(0);
+    let mut short = queries::start(p,false,65536+63);
+    let mut cache = queries::start(p,false,65536+64);
+    let table = [1usize;600];
+    let mut code: Vec<Step> = vec_new();
+    let repeated = [0u64;128];
+    match fit(&mut short,32,&repeated,&table,&mut code) {
+        Some(_) => { assert false; },
+        None => {},
+    }
+    assert queries::size(&short) == 0;
+    match fit(&mut cache,32,&repeated,&table,&mut code) {
+        Some(_) => { assert false; },
+        None => {},
+    }
+    assert queries::size(&cache) == 1 && code.len() == 0;
+}
+
+#[test]
+fn completed_grid_requires_interior_nonadjacent_disagreements() uses alloc {
+    let p = pairs::fixture(0);
+    let mut cache = queries::start(p,false,8);
+    let zero = [Step { op: program::LITERAL, width: 32, a: 0, b: 0, c: 0 }];
+    assert queries::visit(&mut cache,&zero,1,2,0);
+    assert !interior(&cache,3) && interior(&cache,4);
+    assert queries::visit(&mut cache,&zero,3,4,0);
+    assert interior(&cache,6);
+    assert queries::visit(&mut cache,&zero,2,3,0);
+    assert !interior(&cache,6);
+}
+
+#[test]
+fn mixed_guard_probes_both_contexts_then_all_neighbors() uses alloc {
+    let p = pairs::fixture(2);
+    let mut cache = queries::start(p,false,65536+64);
+    let mut rows = [0u64;128];
+    pairs::training(&p,&mut rows);
+    let mut code: Vec<Step> = vec_new();
+    let mut table = [0usize;600];
+    corpus::train(&mut table);
+    match fit(&mut cache,32,&rows,&table,&mut code) {
+        None => { assert false; },
+        Some(f) => {
+            assert f.interventions == 2 && f.grid == 0 && f.found == 1;
+            assert f.opaque_found == 0 && f.stats.queries == 799;
+            let max = probes::mask(32);
+            let count = queries::size(&cache);
+            let hit = queries::row(&cache,cache.hits[0]);
+            assert hit.x == 1 && hit.y == max-1;
+            let a = queries::row(&cache,count-f.opaque_queries);
+            let b = queries::row(&cache,count-f.opaque_queries+1);
+            assert a.x == 1 && a.y == rows[1];
+            assert b.x == rows[0] && b.y == max-1;
+            for i in 0usize..3 {
+                for j in 0usize..3 {
+                    let id = queries::get(&mut cache,i as u64,max-2+(j as u64));
+                    assert id < count && !queries::wrong(&code,queries::row(&cache,id));
+                }
+            }
+        },
+    }
+}

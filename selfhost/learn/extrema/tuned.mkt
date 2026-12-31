@@ -1,0 +1,453 @@
+// Choose how a packed search divides a known budget. Each recording is left
+// out in turn while the others supply offsets and preferred sections. The
+// score is the share of its near-best readings those proposals reach.
+use packed::Model;
+use phases::Phases;
+
+// The share of uniform calls in sixteenths and the extra weight of positive
+// rates after preferred sections in eighths.
+const SHARE: usize = 8;
+const BONUS: u64 = 2;
+const CLASSES: usize = 2340;
+
+pub struct Plan {
+    pub model: Model,
+    pub budget: usize,
+    pub share: usize,
+    pub bonus: u64,
+    pub score: u64,
+    pub fixed: Phases,
+    pub learned: Phases,
+}
+
+// Pilots of one plan. Every other step of the search is the same.
+pub const SPLIT: usize = 0;
+pub const PHASED: usize = 1;
+pub const LEARNED: usize = 2;
+pub const WEIGHTED: usize = 3;
+pub const PILOTS: usize = 4;
+
+pub fn show(pilot: usize) uses io {
+    if pilot == SPLIT { print_str("tuned"); }
+    else if pilot == PHASED { print_str("phased"); }
+    else if pilot == LEARNED { print_str("learned_phases"); }
+    else { print_str("weighted_phases"); }
+}
+
+fn zeros(n: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, n);
+    for i in 0usize..n { vec_push(&mut out, 0u64); }
+    out
+}
+
+fn blank(n: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut out, n);
+    for i in 0usize..n { vec_push(&mut out, 0usize); }
+    out
+}
+
+fn part(cap: usize, share: usize) -> usize { (cap * share + 15) / 16 }
+
+pub fn calls(p: &Plan, len: usize) -> usize { if p.budget < len { p.budget } else { len } }
+
+// All calls before the first learned offset.
+pub fn pilot(p: &Plan, len: usize) -> usize { part(calls(&p, len), p.share) }
+
+// The part of the pilot drawn from the whole recording.
+pub fn uniform(p: &Plan, kind: usize, len: usize) -> usize {
+    let all = pilot(&p, len);
+    if kind == SPLIT { return all; }
+    if kind == PHASED { return phases::prefix(&p.fixed, all); }
+    phases::prefix(&p.learned, all)
+}
+
+// A proposal class fixes the code group of its source, whether the source is
+// in a preferred section, and the step in the group's ranking. Its reward is
+// the share of the near-best weight it reaches beyond its share of the time.
+struct Proposals { counts: Vec<usize>, rewards: Vec<u64>, len: usize }
+
+fn propose(minimum: bool, data: &[u8], codes: &[u64], base: usize, len: usize, mask: &[u64], ranked: &[u64], budget: usize) -> Proposals uses alloc {
+    let mut counts = blank(CLASSES);
+    let mut rewards = zeros(CLASSES);
+    if budget < len && budget > 1 {
+        let mut weights = zeros(len);
+        let mut best = 0u64;
+        for t in 0usize..len {
+            weights[t] = phases::distance(minimum, &data, base + t);
+            best = if t == 0 { weights[t] } else { real::min(best, weights[t]) };
+        }
+        let mut sum = 0u64;
+        for t in 0usize..len {
+            let w = elementary::exp_neg(real::mul(real::f(budget), real::sub(weights[t], best)));
+            weights[t] = w;
+            sum = real::add(sum, w);
+        }
+        for t in 0usize..len {
+            let group = (codes[base + t] / 4) as usize;
+            let liked = mask[region::bin(packed::SECTIONS, t, len)] != 0;
+            let shift = if liked { lag::BINS } else { 0 };
+            let first = (group + shift) * lag::OFFSETS;
+            for j in 0usize..lag::OFFSETS {
+                let target = lag::inside(t, lag::offset(&ranked, group, j), len);
+                if target < len {
+                    counts[first + j] += 1;
+                    rewards[first + j] = real::add(rewards[first + j], weights[target]);
+                }
+            }
+        }
+        for c in 0usize..CLASSES {
+            rewards[c] = real::sub(real::div(rewards[c], sum), real::frac(counts[c], len));
+        }
+    }
+    Proposals { counts: counts, rewards: rewards, len: len }
+}
+
+// Every reading makes one set of proposals. Keep the best ones that the
+// calls after the pilot can pay for and split ties by their frequency.
+fn reach(p: &Proposals, ranked: &[u64], share: usize, bonus: u64, budget: usize) -> u64 uses alloc {
+    let mut keys: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut keys, CLASSES);
+    for c in 0usize..CLASSES {
+        if p.counts[c] > 0 {
+            let row = c / lag::OFFSETS;
+            let liked = row >= lag::BINS;
+            let rate = lag::rate(&ranked, row % lag::BINS, c % lag::OFFSETS);
+            vec_push(&mut keys, lag::weigh(rate, if liked { 8 + bonus } else { 8 }) * 4096 + (c as u64));
+        }
+    }
+    heap::sort(&mut keys);
+    let mut remaining = real::frac(budget - part(budget, share), budget);
+    let mut value = 0u64;
+    let mut at = keys.len();
+    while at > 0 && real::gt(remaining, 0) {
+        let key = keys[at - 1] / 4096;
+        let mut count = 0usize;
+        let mut reward = 0u64;
+        while at > 0 && keys[at - 1] / 4096 == key {
+            let c = (keys[at - 1] % 4096) as usize;
+            count += p.counts[c];
+            reward = real::add(reward, p.rewards[c]);
+            at -= 1;
+        }
+        let frequency = real::frac(count, p.len);
+        let taken = real::min(real::div(remaining, frequency), real::f(1));
+        value = real::add(value, real::mul(taken, reward));
+        remaining = real::sub(remaining, frequency);
+    }
+    value
+}
+
+// Row r of data covers starts[r]..starts[r+1] in readings. Only the listed
+// rows are read. A change from half and a quarter must gain more than twice
+// the budget over the shortest length on every omitted recording.
+pub fn fit(minimum: bool, data: &[u8], codes: &[u64], starts: &[usize], rows: &[usize], budget: usize) -> Plan uses alloc {
+    let count = rows.len();
+    assert budget > 0 && count >= 2;
+    let mut shortest = starts[rows[0] + 1] - starts[rows[0]];
+    for r in 1usize..count {
+        let len = starts[rows[r] + 1] - starts[rows[r]];
+        if len < shortest { shortest = len; }
+    }
+    let margin = real::frac(2 * budget, shortest);
+    let excess = region::excesses(false, &codes, &starts, &rows);
+    let mut mask = zeros(region::MOST);
+    let mut scores = [0u64; 9];
+    let mut alive = [true; 9];
+    for held in 0usize..count {
+        let mut others = blank(count - 1);
+        for r in 0usize..count - 1 {
+            let from = if r < held { r } else { r + 1 };
+            others[r] = rows[from];
+        }
+        let mut ranked = zeros(lag::CELLS);
+        lag::fit(false, &codes, &starts, &others, &mut ranked);
+        region::prefer(&excess, packed::SECTIONS, held, &mut mask);
+        let base = starts[rows[held]];
+        let len = starts[rows[held] + 1] - base;
+        let p = propose(minimum, &data, &codes, base, len, &mask, &ranked, budget);
+        let usual = reach(&p, &ranked, SHARE, BONUS, budget);
+        for j in 0usize..9 {
+            let reached = reach(&p, &ranked, 6 + j / 3, 1 + (j % 3) as u64, budget);
+            let gain = real::sub(reached, usual);
+            if real::gt(gain, margin) { scores[j] = real::add(scores[j], real::div(gain, real::f(count))); }
+            else { alive[j] = false; }
+        }
+    }
+    let mut share = SHARE;
+    let mut bonus = BONUS;
+    let mut most = 0u64;
+    let slack = real::frac(1, 1000000000000);
+    for j in 0usize..9 {
+        if alive[j] && real::gt(scores[j], real::add(most, slack)) {
+            most = scores[j];
+            share = 6 + j / 3;
+            bonus = 1 + (j % 3) as u64;
+        }
+    }
+    let model = packed::fit(minimum, &codes, &starts, &rows);
+    let fixed = phases::fixed(&codes, &starts, &rows);
+    let learned = phases::learn(minimum, &data, &codes, &starts, &rows, budget);
+    Plan { model: model, budget: budget, share: share, bonus: bonus, score: most, fixed: fixed, learned: learned }
+}
+
+// Put the times of the pilot at the start of trace, which has one slot for
+// each of calls(p, len). They do not depend on any reading.
+pub fn begin(p: &Plan, kind: usize, len: usize, seed: u64, trace: &mut [usize]) uses alloc {
+    assert trace.len() == calls(&p, len);
+    let first = pilot(&p, len);
+    let plain = uniform(&p, kind, len);
+    let mut order = draws::new(len, plain, seed);
+    for i in 0usize..plain { trace[i] = draws::next(&mut order); }
+    if kind == PHASED { phases::fill(&p.fixed, false, len, seed, &mut trace, plain, first); }
+    else if kind != SPLIT { phases::fill(&p.learned, kind == WEIGHTED, len, seed, &mut trace, plain, first); }
+}
+
+// Fill trace with the distinct times of one search and return the winner.
+pub fn probe(p: &Plan, kind: usize, data: &[u8], base: usize, len: usize, seed: u64, trace: &mut [usize]) -> usize uses alloc {
+    begin(&p, kind, len, seed, &mut trace);
+    let ties = lag::untied();
+    packed::follow(&p.model, &data, base, len, pilot(&p, len), p.bonus, &ties, &mut trace);
+    packed::winner(p.model.minimum, &data, base, &trace)
+}
+
+fn bytes(n: usize, value: u8) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut out, n);
+    for i in 0usize..n { vec_push(&mut out, value); }
+    out
+}
+
+// Fit rows of single bytes, each repeated to the full width.
+fn train(minimum: bool, row: &[u8], starts: &[usize], budget: usize) -> Plan uses alloc {
+    let rows = [0usize, 1];
+    let data = packed::paint(minimum, &row);
+    let codes = packed::codes(minimum, &data);
+    fit(minimum, &data, &codes, &starts, &rows, budget)
+}
+
+#[test]
+fn recurring_peaks_need_enough_support() uses alloc {
+    let mut row = bytes(4096, 64);
+    for i in 0usize..4096 {
+        let t = i % 2048;
+        if t % 3 == 0 { row[i] = 32; }
+        if t < 512 && t % 23 == 19 { row[i] = 255; }
+    }
+    let starts = [0usize, 2048, 4096];
+    for side in 0usize..2 {
+        let small = train(side == 1, &row, &starts, 64);
+        assert pilot(&small, 2048) == 24 && small.bonus == 1;
+        // From a separate program written from the published description.
+        assert real::lt(real::abs(real::sub(small.score, real::frac(131856508106985, 1000000000000000))), real::frac(1, 1000000000000));
+        // The same gain is below the margin for 256 calls.
+        let large = train(side == 1, &row, &starts, 256);
+        assert pilot(&large, 2048) == 128 && large.bonus == 2 && large.score == 0;
+    }
+}
+
+#[test]
+fn the_shortest_recording_limits_every_fold() uses alloc {
+    let mut row = bytes(20480, 64);
+    for i in 0usize..20480 {
+        // Recordings of 2,048, 8,192, 8,192 and 2,048 readings.
+        let t = if i < 2048 { i } else if i < 10240 { i - 2048 } else if i < 18432 { i - 10240 } else { i - 18432 };
+        let n = if i < 2048 || i >= 18432 { 2048usize } else { 8192 };
+        row[i] = if t < n / 4 && t % 7 == 3 { 255 } else if t % 2 == 0 { 32 } else { 64 };
+    }
+    for turn in 0usize..2 {
+        let mut starts = [0usize, 2048, 10240];
+        if turn == 1 { starts = [10240usize, 18432, 20480]; }
+        let some = train(false, &row, &starts, 128);
+        assert pilot(&some, 1000) == 48 && some.bonus == 3;
+        let more = train(false, &row, &starts, 256);
+        assert pilot(&more, 1000) == 128 && more.bonus == 2 && more.score == 0;
+    }
+}
+
+// Check the budget, the uniform prefix and the winner of a search on data
+// where only the last bits differ.
+fn replay(p: &Plan, kind: usize, len: usize, seed: u64, ending: &[u8]) -> Vec<usize> uses alloc {
+    let mut data = bytes(len * packed::WIDTH, if p.model.minimum { 0 } else { 255 });
+    for t in 0usize..len {
+        let last = ending[t % ending.len()];
+        data[(t + 1) * packed::WIDTH - 1] = if p.model.minimum { 255 - last } else { last };
+    }
+    let cap = calls(&p, len);
+    let mut trace = blank(cap);
+    let best = probe(&p, kind, &data, 0, len, seed, &mut trace);
+    let plain = uniform(&p, kind, len);
+    let mut order = draws::new(len, plain, seed);
+    for i in 0usize..plain { assert trace[i] == draws::next(&mut order); }
+    let mut expected = trace[0];
+    for i in 0usize..cap {
+        for j in 0usize..i { assert trace[i] != trace[j]; }
+        if ending[trace[i] % ending.len()] > ending[expected % ending.len()] { expected = trace[i]; }
+    }
+    assert best == expected;
+    // The same search holding one reading at a time.
+    let mut steps = blank(cap);
+    begin(&p, kind, len, seed, &mut steps);
+    let ties = lag::untied();
+    let mut c = lag::chase(len, cap);
+    for i in 0usize..cap {
+        let time = if i < pilot(&p, len) { steps[i] } else { lag::next(&mut c, &p.model.ranked, &steps, &ties) };
+        steps[i] = time;
+        let from = time * packed::WIDTH;
+        let mut reading = [0u8; 32];
+        for j in 0usize..packed::WIDTH { reading[j] = data[from + j]; }
+        packed::note(&p.model, &mut c, &reading, 0, time, len, p.bonus, &ties);
+        assert steps[i] == trace[i];
+    }
+    trace
+}
+
+fn same(a: &[usize], b: &[usize]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+
+fn motif(t: usize) -> bool { t % 128 == 9 || t % 128 == 30 || t % 128 == 53 || t % 128 == 99 }
+
+#[test]
+fn learned_phases_follow_a_motif_in_both_directions() uses alloc {
+    let mut row = bytes(6144, 128);
+    let mut ending = bytes(128, 254);
+    for i in 0usize..6144 { if motif(i % 4096) { row[i] = 255; } }
+    for i in 0usize..128 { if motif(i) { ending[i] = 255; } }
+    let starts = [0usize, 4096, 6144];
+    let high = train(false, &row, &starts, 33);
+    let low = train(true, &row, &starts, 33);
+    let period = high.learned.period;
+    assert period > 0 && real::gt(high.learned.score, 0);
+    assert low.learned.period == period && low.learned.score == high.learned.score;
+    assert low.learned.share == high.learned.share && low.learned.preferred.len() == high.learned.preferred.len();
+    let lens = [1usize, 8, 13, 34, 9 * period + 18];
+    for k in 0usize..5 { for kind in 0usize..PILOTS {
+        let a = replay(&high, kind, lens[k], 42, &ending);
+        let b = replay(&low, kind, lens[k], 42, &ending);
+        assert same(&a, &b);
+        if k == 4 && kind >= LEARNED {
+            let plain = uniform(&high, kind, lens[k]);
+            assert plain < pilot(&high, lens[k]);
+            for i in plain..pilot(&high, lens[k]) { assert motif(a[i]); }
+        }
+    } }
+}
+
+#[test]
+fn flat_recordings_keep_the_uniform_pilot() uses alloc {
+    let row = bytes(256, 255);
+    let starts = [0usize, 128, 256];
+    let p = train(false, &row, &starts, 23);
+    assert p.share == 8 && p.bonus == 2 && p.fixed.period == 0 && p.learned.period == 0;
+    let ending = bytes(1, 255);
+    let plain = replay(&p, SPLIT, 128, 11, &ending);
+    for kind in 1usize..PILOTS {
+        let other = replay(&p, kind, 128, 11, &ending);
+        assert uniform(&p, kind, 128) == 12 && same(&plain, &other);
+    }
+}
+
+#[test]
+fn stronger_peaks_change_the_period_and_count() uses alloc {
+    // Eight peaks in 2,048 steps. Four are at the very end of the scale,
+    // which matters more to a long search.
+    let mut data = bytes(16384 * packed::WIDTH, 0);
+    for i in 0usize..16384 {
+        let phase = i % 2048;
+        if phase < 8 { data[i * packed::WIDTH] = 255; }
+        if phase < 4 { for j in 1usize..packed::WIDTH { data[i * packed::WIDTH + j] = 255; } }
+    }
+    let codes = packed::codes(false, &data);
+    let starts = [0usize, 8192, 16384];
+    let rows = [0usize, 1];
+    let long = fit(false, &data, &codes, &starts, &rows, 1024);
+    assert long.learned.period == 2048 && long.learned.preferred.len() == 4;
+    assert uniform(&long, LEARNED, 8192) < uniform(&long, PHASED, 8192);
+    let short = fit(false, &data, &codes, &starts, &rows, 2);
+    assert short.learned.period == 2048 && short.learned.preferred.len() == 8;
+}
+
+const PEAKS: [usize; 8] = [9, 17, 21, 37, 511, 512, 700, 1003];
+
+// Phase 700 is always at the end of the scale, 1003 just past eleven bits
+// and 511 at the end in the first recording only. The other peaks are just
+// short of eleven bits. If sparse, the second recording has no more.
+fn spikes(minimum: bool, sparse: bool, budget: usize) -> Plan uses alloc {
+    let mut data = bytes(6144 * packed::WIDTH, 128);
+    for i in 0usize..6144 {
+        let phase = i % 1024;
+        let second = i >= 3072;
+        let mut kind = 0usize;
+        for k in 0usize..8 { if PEAKS[k] == phase { kind = 1; } }
+        if kind == 1 && !(sparse && second) {
+            if phase == 700 || (phase == 511 && !second) { kind = 2; }
+            if phase == 1003 { kind = 3; }
+        }
+        if kind > 0 {
+            for j in 0usize..packed::WIDTH { data[i * packed::WIDTH + j] = if kind == 3 && j > 1 { 0 } else { 255 }; }
+            if kind == 1 { data[i * packed::WIDTH + 1] = 223; }
+            if kind == 3 { data[i * packed::WIDTH + 1] = 224; }
+        }
+    }
+    if minimum { for i in 0usize..data.len() { data[i] = 255 - data[i]; } }
+    let codes = packed::codes(minimum, &data);
+    let starts = [0usize, 3072, 6144];
+    let rows = [0usize, 1];
+    fit(minimum, &data, &codes, &starts, &rows, budget)
+}
+
+#[test]
+fn weights_favor_peaks_shared_by_every_recording() uses alloc {
+    let mut ratios = [0u64; 2];
+    for k in 0usize..2 {
+        let p = spikes(false, false, if k == 0 { 64 } else { 512 });
+        assert p.learned.preferred.len() == 8;
+        let mut sum = 0u64;
+        for i in 0usize..8 {
+            assert p.learned.preferred[i] == PEAKS[i] && real::gt(p.learned.weights[i], 0);
+            sum = real::add(sum, p.learned.weights[i]);
+        }
+        assert real::lt(real::abs(real::sub(sum, real::f(1))), real::frac(1, 1000000000000));
+        let steady = p.learned.weights[6];
+        let near = p.learned.weights[7];
+        assert real::gt(steady, near) && real::gt(near, p.learned.weights[4]) && real::gt(near, p.learned.weights[0]);
+        ratios[k] = real::div(steady, near);
+    }
+    assert real::gt(ratios[1], ratios[0]);
+}
+
+#[test]
+fn weighted_phases_change_the_starts_only() uses alloc {
+    let high = spikes(false, false, 64);
+    let low = spikes(true, false, 64);
+    for i in 0usize..8 { assert high.learned.weights[i] == low.learned.weights[i]; }
+    let mut ending = bytes(256, 0);
+    for i in 0usize..256 { ending[i] = i as u8; }
+    let lens = [1usize, 8, 10, 67, 8202];
+    for k in 0usize..5 {
+        let a = replay(&high, WEIGHTED, lens[k], 41, &ending);
+        let b = replay(&low, WEIGHTED, lens[k], 41, &ending);
+        assert same(&a, &b);
+        if k == 4 {
+            let equal = replay(&high, LEARNED, lens[k], 41, &ending);
+            let from = uniform(&high, LEARNED, lens[k]);
+            let to = pilot(&high, lens[k]);
+            assert from < to && !same(&a[from..to], &equal[from..to]);
+            for i in from..to {
+                let mut found = false;
+                for j in 0usize..8 { if PEAKS[j] == a[i] % 1024 { found = true; } }
+                assert found;
+            }
+        }
+    }
+    // Without support in one recording the weights stay equal.
+    let sparse = spikes(false, true, 64);
+    for i in 0usize..8 { assert sparse.learned.weights[i] == real::frac(1, 8); }
+    let a = replay(&sparse, WEIGHTED, 8192, 13, &ending);
+    let b = replay(&sparse, LEARNED, 8192, 13, &ending);
+    assert same(&a, &b);
+}

@@ -1,0 +1,179 @@
+// Held out before developing the program rewriter. Use separate draws for
+// starts and targets. Disjoint intervals keep the targets strictly sorted.
+fn fixture(k: usize, starts: &mut [u64], goals: &mut [u64]) -> [usize;2] {
+    let seeds = [1730447u64,2817071,3906419,4527011,5006087,6989341,7279549,8986421,9007199,10117783];
+    let counts = [8usize,16,32,12,22,38,30,18,27,25];
+    let banks = [1usize,6,12,8,4,48,4,6,9,3];
+    let bands = [1000000000u64,100000000000,10000000000000,
+                 500000000000000,1000000000000000,20000000000000000];
+    let mut rng = [seeds[k]];
+    for j in 0usize..banks[k] { starts[j] = 1+history::word(&mut rng)%251; }
+    for j in 0usize..counts[k] {
+        let x = (j+1) as u64;
+        let v = history::word(&mut rng);
+        if k < 6 { goals[j] = x*bands[k]+v%bands[k]; }
+        // Five groups of six large targets.
+        if k == 6 { goals[j] = (1+(x-1)/6)*1711039455037781 + x*10000001 + v%10000001; }
+        // Exact squares, shifted by a fixed small additive constant.
+        if k == 7 {
+            let root = x*40000000 + v%40000000;
+            goals[j] = root*root+31;
+        }
+        // Sparse common multiples.
+        if k == 8 { goals[j] = 7351150713*(x*3911+v%3911); }
+        // Alternating steps with three different residues.
+        if k == 9 { goals[j] = 8715151000021321+x*4619138121 + (x%3)*513109; }
+    }
+    [banks[k],counts[k]]
+}
+
+fn show(row: &[usize]) uses io {
+    for j in 0usize..row.len() { print_str(","); print_uint(row[j] as u64); }
+    println();
+}
+
+const MS: i64 = 8;
+
+// A completed probe contributes at its replay timestamp. Later probes
+// cannot improve the reported budget score. Continuing to eight gives
+// the exact matched-probe comparison on the same timed executions.
+fn arm(start: &[u64], goals: &[u64], limit: u64, initial: usize, original: &[u8],
+       optimize: bool) -> Option<[usize;4]> uses time, alloc {
+    let mut code = [0u8;16384];
+    let mut winner = [0u8;16384];
+    for i in 0usize..4*initial { code[i] = original[i]; winner[i] = original[i]; }
+    let begin = os_steady_ms();
+    let hints = reuse::helpers(&goals);
+    let mut best = initial;
+    let mut timed = initial;
+    let mut count = 0usize;
+    let mut elapsed = 0i64;
+    for p in 0usize..9 {
+        let cost = reuse::close(&start,&goals,limit,best,optimize,p,&hints,&mut code)?;
+        if cost < best {
+            best = cost;
+            for i in 0usize..4*best { winner[i] = code[i]; }
+        }
+        elapsed = os_steady_ms()-begin;
+        if begin < 0 || elapsed < 0 { return None; }
+        if elapsed < MS { timed = best; count = p; }
+    }
+    if combinations::round_trip(&start,&goals,limit,&winner[0..4*best]) != Some(best) { return None; }
+    Some([best,timed,count,elapsed as usize])
+}
+
+fn measure(start: &[u64], goals: &[u64], limit: u64, totals: &mut [usize],
+           timing: &mut [usize], repeats: usize, k: usize)
+           -> Option<()> uses alloc, io, time {
+    let mut code = [0u8;16384];
+    let begin = os_steady_ms();
+    let joint = search::dictionary(&start,&goals,limit,&mut code)?;
+    let mid = os_steady_ms();
+    if begin < 0 || mid < begin { return None; }
+    if combinations::round_trip(&start,&goals,limit,&code[0..4*joint.best]) != Some(joint.best) {
+        return None;
+    }
+    let mut row = [joint.best,joint.best,joint.probes,(mid-begin) as usize,0,0];
+    if joint.best > joint.lower {
+        row[2] += 8;
+        for trial in 0usize..repeats {
+            for j in 0usize..2 {
+                let side = (j+k+trial)%2;
+                let measured = arm(&start,&goals,limit,joint.best,&code,side == 1)?;
+                if trial == 0 { row[side] = measured[0]; row[4+side] = measured[3]; }
+                else if row[side] != measured[0] { return None; }
+                timing[trial*4+side] += measured[1];
+                timing[trial*4+2+side] += measured[2];
+            }
+        }
+    } else {
+        for trial in 0usize..repeats {
+            timing[trial*4] += joint.best;
+            timing[trial*4+1] += joint.best;
+        }
+    }
+    if row[1] > row[0] { return None; }
+    show(&row);
+    for i in 0usize..row.len() { totals[i] += row[i]; }
+    Some(())
+}
+
+fn compare() -> Option<()> uses io, alloc, time {
+    let first = [3u64,7,11,19,23];
+    let second = [2u64,5,13,17,29];
+    let next = [2u64,3,5,7,11,13];
+    let mut goals = [0u64;40];
+    let mut bank = [0u64;48];
+    print_str("case,joint,reuse,probes_each,common_ms,joint_tail_ms,reuse_tail_ms\n");
+    for group in 0usize..4 {
+        let n = if group == 0 || group == 3 { 10usize } else { 8usize };
+        let mut totals = [0usize;6];
+        let mut timing = [0usize;20];
+        let reps = if group == 3 { 5usize } else { 1usize };
+        for k in 0usize..n {
+            if group == 0 {
+                trials::label(k);
+                let m = trials::fill(k,&mut goals);
+                if k == 0 { measure(&first[0..1],&goals[0..m],9,&mut totals,&mut timing,reps,k)?; }
+                else if k < 4 { measure(&first,&goals[0..m],1000000000000000000,&mut totals,&mut timing,reps,k)?; }
+                else { measure(&second,&goals[0..m],goals[m-1],&mut totals,&mut timing,reps,k)?; }
+            } else if group == 1 {
+                print_uint(irregular::seed(k));
+                let m = irregular::fill(k,&mut goals);
+                measure(&next,&goals[0..m],goals[m-1],&mut totals,&mut timing,reps,k)?;
+            } else {
+                if group == 2 { print_str("joint_"); } else { print_str("new_"); }
+                let counts = if group == 2 { combinations::fresh(k,&mut bank,&mut goals) }
+                             else { fixture(k,&mut bank,&mut goals) };
+                print_uint(k as u64);
+                measure(&bank[0..counts[0]],&goals[0..counts[1]],goals[counts[1]-1],
+                        &mut totals,&mut timing,reps,k)?;
+            }
+        }
+        print_str("total_"); print_uint(group as u64); show(&totals);
+        if group == 3 {
+            print_str("repeat,ms_per_tail,joint,reuse,joint_completed,reuse_completed\n");
+            for r in 0usize..reps {
+                print_uint(r as u64); print_str(","); print_int(MS);
+                show(&timing[4*r..4*r+4]);
+            }
+        }
+    }
+    Some(())
+}
+
+pub fn run() -> bool uses io, alloc, time {
+    match compare() { Some(_) => true, None => false }
+}
+
+#[test]
+fn file_mode_replays_at_exactly_the_original_probe_counts() uses alloc {
+    let initial = [78usize,164,328,156,267,461,228,187,134,63];
+    let after = [75usize,162,324,154,263,461,210,181,124,63];
+    let mut goals = [0u64;40];
+    let mut starts = [0u64;48];
+    let mut code = [0u8;16384];
+    for k in 0usize..10 {
+        let n = fixture(k,&mut starts,&mut goals);
+        let limit = goals[n[1]-1];
+        let mut probes = 0usize;
+        match search::joint(&starts[0..n[0]],&goals[0..n[1]],limit,&mut code) {
+            Some(prev) => {
+                assert prev.best == initial[k];
+                probes = prev.probes;
+                assert replay::score(&starts[0..n[0]],&goals[0..n[1]],limit,&code[0..4*prev.best]) == Some(prev.best);
+            },
+            None => { assert false; }
+        }
+        match search::file(&starts[0..n[0]],&goals[0..n[1]],limit,&mut code) {
+            Some(now) => {
+                assert now.best == after[k] && now.best <= initial[k] && probes == now.probes;
+                let len = 4*now.best;
+                assert combinations::round_trip(&starts[0..n[0]],&goals[0..n[1]],limit,&code[0..len]) == Some(now.best);
+                code[len-1] = 48;
+                assert replay::score(&starts[0..n[0]],&goals[0..n[1]],limit,&code[0..len]) == None;
+            },
+            None => { assert false; }
+        }
+    }
+}

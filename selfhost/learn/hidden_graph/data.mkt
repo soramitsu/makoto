@@ -1,0 +1,266 @@
+// One training example is a header (vertices, edges, root, label),
+// one word per vertex and two per directed edge. A feature word has
+// one byte per channel, least significant first. An edge stores
+// src + 65536 * dst followed by its own feature word.
+fn features(word: u64, width: usize) -> bool {
+    width == 8 || (word >> ((width * 8) as u32)) == 0
+}
+
+pub fn valid(g: &[u64], nodes: usize, edges: usize) -> bool {
+    if nodes == 0 || nodes > 8 || edges > 8 || g.len() < 4
+        || g[0] == 0 || g[0] > 4096 || g[1] > 4096 || g[2] >= g[0] || g[3] > 255 { return false; }
+    let n = g[0] as usize;
+    let m = g[1] as usize;
+    if g.len() != 4+n+2*m { return false; }
+    for i in 0usize..n {
+        if !features(g[4+i],nodes) { return false; }
+    }
+    for i in 0usize..m {
+        let at = 4+n+2*i;
+        if g[at]%65536 >= g[0] || g[at]/65536 >= g[0] || !features(g[at+1],edges) { return false; }
+    }
+    true
+}
+
+// Root and all-vertex fits emit once per selected vertex. For a gated
+// fit, a packed feature selects how many rows the vertex contributes.
+// All vertices still participate in propagation.
+#[derive(Copy)]
+pub struct Scope {
+    pub all: bool,
+    pub gated: bool,
+    shift: u32,
+    threshold: i64,
+    below: usize,
+    above: usize,
+}
+
+pub fn scope(all: bool) -> Scope {
+    Scope { all: all, gated: false, shift: 0, threshold: 0, below: 1, above: 1 }
+}
+
+pub fn gated(rule: &[u64], nodes: usize) -> Option<Scope> {
+    if rule.len() != 4 || nodes > 8 || rule[0] >= nodes as u64 || rule[2] > 4 || rule[3] > 4 {
+        return None;
+    }
+    Some(Scope { all: true, gated: true, shift: (rule[0]*8) as u32, threshold: rule[1] as% i64,
+                 below: rule[2] as usize, above: rule[3] as usize })
+}
+
+pub fn copies(s: Scope, packed: u64) -> usize {
+    if !s.gated { return 1; }
+    if ((packed >> s.shift) & 255) as i64 < s.threshold { return s.below; }
+    s.above
+}
+
+pub fn emitted(rows: &[u64], at: usize, s: Scope) -> usize {
+    if !s.all { return 1; }
+    let n = rows[at] as usize;
+    if !s.gated { return n; }
+    let mut total = 0usize;
+    for i in 0usize..n { total += copies(s,rows[at+4+i]); }
+    total
+}
+
+// Validate the entire dataset before stratifying. Stable counting sort
+// preserves input order for equal labels, including equal endpoints.
+pub fn order(rows: &[u64], nodes: usize, edges: usize, labels: &[u8], outputs: usize, s: Scope,
+             ids: &mut [usize], tags: &mut [usize]) -> Option<usize> {
+    let mut sizes = [0usize;4096];
+    let mut starts = [0usize;256];
+    let mut at = 0usize;
+    let mut count = 0usize;
+    let mut label = 0usize;
+    while at < rows.len() {
+        if count == 4096 || count >= ids.len() || count >= tags.len() || rows.len()-at < 4
+            || rows[at] > 4096 || rows[at+1] > 4096 { return None; }
+        let end = at+4+(rows[at] as usize)+2*(rows[at+1] as usize);
+        if end > rows.len() || !valid(&rows[at..end],nodes,edges) { return None; }
+        let size = outputs*emitted(&rows,at,s);
+        sizes[count] = size;
+        if size != 0 {
+            let mut key = rows[at+3] as usize;
+            if labels.len() != 0 || s.gated {
+                if label >= labels.len() { return None; }
+                key = labels[label] as usize;
+                label += size;
+            }
+            starts[key] += 1;
+        }
+        count += 1;
+        at = end;
+    }
+    if count == 0 || label != labels.len() { return None; }
+    let mut sum = 0usize;
+    for i in 0usize..256 {
+        let n = starts[i];
+        starts[i] = sum;
+        sum += n;
+    }
+    at = 0;
+    label = 0;
+    for i in 0usize..count {
+        if sizes[i] != 0 {
+            let mut y = rows[at+3] as usize;
+            if labels.len() != 0 { y = labels[label] as usize; }
+            tags[starts[y]] = label;
+            label += sizes[i];
+            ids[starts[y]] = at;
+            starts[y] += 1;
+        }
+        at += 4+(rows[at] as usize)+2*(rows[at+1] as usize);
+    }
+    Some(sum)
+}
+
+pub fn length(rows: &[u64], at: usize) -> usize {
+    4+(rows[at] as usize)+2*(rows[at+1] as usize)
+}
+
+// Remove vertices outside the root's reverse neighborhood. Keep
+// parallel edges in input order, paired with their original features.
+fn compact(g: &[u64], hops: usize, out: &mut Vec<u64>) -> bool uses alloc {
+    if !vec_try_reserve(&mut out,g.len()) { return false; }
+    let n = g[0] as usize;
+    let m = g[1] as usize;
+    let root = g[2] as usize;
+    let mut distance = [0usize;4096];
+    let mut ids = [0usize;4096];
+    for i in 0usize..n { distance[i] = hops+1; }
+    distance[root] = 0;
+    let mut kept = 1usize;
+    for d in 0usize..hops {
+        let before = kept;
+        for i in 0usize..m {
+            let edge = g[4+n+2*i];
+            let u = (edge%65536) as usize;
+            let v = (edge/65536) as usize;
+            if distance[v] == d && distance[u] > hops {
+                distance[u] = d+1;
+                kept += 1;
+            }
+        }
+        if kept == before { break; }
+    }
+    if kept == n {
+        for i in 0usize..g.len() { vec_push(&mut out,g[i]); }
+        return true;
+    }
+    let start = out.len();
+    vec_push(&mut out,kept as u64);
+    vec_push(&mut out,0u64);
+    vec_push(&mut out,0u64);
+    vec_push(&mut out,g[3]);
+    for i in 0usize..n {
+        if distance[i] <= hops {
+            ids[i] = out.len()-start-4;
+            vec_push(&mut out,g[4+i]);
+        }
+    }
+    out[start+2] = ids[root] as u64;
+    let mut edges = 0u64;
+    for i in 0usize..m {
+        let p = 4+n+2*i;
+        let u = (g[p]%65536) as usize;
+        let v = (g[p]/65536) as usize;
+        if distance[v] < hops {
+            vec_push(&mut out,(ids[u]+65536*ids[v]) as u64);
+            vec_push(&mut out,g[p+1]);
+            edges += 1;
+        }
+    }
+    out[start+1] = edges;
+    true
+}
+
+pub fn sample(i: usize, count: usize, size: usize) -> usize {
+    if size <= 1 { return 0; }
+    i*(count-1)/(size-1)
+}
+
+// Each smaller radius is taken from the largest compact neighborhood.
+// Only the initial sample reads the original disconnected components.
+pub fn neighborhoods(rows: &[u64], ids: &[usize], size: usize, hops: usize) -> Option<Vec<u64>> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..size {
+        let at = ids[sample(i,ids.len(),size)];
+        let end = at+length(&rows,at);
+        if hops == 0 {
+            // An all-vertex fit must retain disconnected components.
+            if !vec_try_reserve(&mut out,end-at) { return None; }
+            for j in at..end { vec_push(&mut out,rows[j]); }
+        } else if !compact(&rows[at..end],hops,&mut out) { return None; }
+    }
+    Some(out)
+}
+
+// Index compact examples in their existing order and count visits
+// for the refinement budget. All inputs have passed order().
+pub fn index(rows: &[u64], ids: &mut [usize]) -> usize {
+    let mut at = 0usize;
+    let mut volume = 0usize;
+    for i in 0usize..ids.len() {
+        ids[i] = at;
+        volume += (rows[at] as usize)+(rows[at+1] as usize);
+        at += length(&rows,at);
+    }
+    assert at == rows.len();
+    volume
+}
+
+fn equal(rows: &[u64], a: usize, b: usize) -> bool {
+    if rows[a] != rows[b] || rows[a+1] != rows[b+1] || rows[a+2] != rows[b+2] { return false; }
+    for i in 4usize..length(&rows,a) {
+        if rows[a+i] != rows[b+i] { return false; }
+    }
+    true
+}
+
+pub fn conflict(rows: &[u64], ids: &[usize], labels: &[u8], tags: &[usize],
+                outputs: usize, s: Scope) -> bool {
+    for i in 0usize..ids.len() {
+        for j in 0usize..i {
+            let a = ids[i];
+            let b = ids[j];
+            if labels.len() == 0 {
+                if rows[a+3] != rows[b+3] && equal(&rows,a,b) { return true; }
+            } else if equal(&rows,a,b) {
+                let size = outputs*emitted(&rows,a,s);
+                for k in 0usize..size {
+                    if labels[tags[i]+k] != labels[tags[j]+k] { return true; }
+                }
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn parallel_edges() uses alloc {
+    // 0 -> 1 -> 2 twice. Node 3 is outside every reverse neighborhood.
+    let graph: [u64;16] = [4,4,2,7,99,13,4,89,131073,15,65536,99,131073,16,196611,5];
+    assert valid(&graph,1,1);
+    let one: [u64;10] = [2,2,1,7,13,4,65536,15,65536,16];
+    let two: [u64;13] = [3,3,2,7,99,13,4,131073,15,65536,99,131073,16];
+    let mut near: Vec<u64> = vec_new();
+    let mut far: Vec<u64> = vec_new();
+    assert compact(&graph,1,&mut near) && compact(&graph,2,&mut far);
+    assert near.len() == one.len() && far.len() == two.len();
+    for i in 0usize..one.len() { assert near[i] == one[i]; }
+    for i in 0usize..two.len() { assert far[i] == two[i]; }
+}
+
+#[test]
+fn ordered_sample() {
+    let rows: [u64;20] = [1,0,0,4,9, 1,0,0,8,1, 1,0,0,4,3, 1,0,0,2,1];
+    let mut ids = [0usize;4];
+    let mut tags = [0usize;4];
+    let empty = [0u8;1];
+    assert order(&rows,1,0,&empty[0..0],1,scope(false),&mut ids,&mut tags) == Some(4usize);
+    assert ids[0] == 15 && ids[1] == 0 && ids[2] == 10 && ids[3] == 5;
+    assert conflict(&rows,&ids,&empty[0..0],&tags,1,scope(false));
+    assert !conflict(&rows,&ids[0..3],&empty[0..0],&tags,1,scope(false));
+    assert sample(0,255,128) == 0 && sample(127,255,128) == 254;
+    assert order(&rows[0..19],1,0,&empty[0..0],1,scope(false),&mut ids,&mut tags) == None;
+    assert order(&rows,1,0,&empty[0..0],1,scope(false),&mut ids[0..3],&mut tags) == None;
+}

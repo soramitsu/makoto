@@ -1,0 +1,164 @@
+// Compare each original and learned function with a formula that shares no
+// code with either of them, on every input.
+//
+//   photometry TRIALS
+//
+// With a positive even number of trials it also times both functions on the
+// same shuffled rows. The output is a JSON object for each function.
+mod exposure;
+mod contrast;
+mod meter;
+mod calibration;
+use meter::Pixel;
+use std::bench::order;
+use std::bench::summary;
+use std::mt19937::below;
+use std::mt19937::seed;
+
+const PAIRS: usize = 65536;
+const REPEATS: usize = 16;
+
+fn expected(kind: usize, a: u8, b: u8) -> i64 {
+    let x = a as i64;
+    let y = b as i64;
+    if kind == 0 { return if x > 207 { 3 } else if x > 127 { 2 } else if x > 31 { 1 } else { 0 }; }
+    if kind == 1 { return if x > y { x - y } else { y - x }; }
+    if kind == 2 { return 7 + 5 * y + 3 * x; }
+    let offsets = [10i64, 11, 10, 9, 9, 10, 11, 10];
+    2 * x + offsets[(a / 32) as usize]
+}
+
+// Separate loops, so that the C compiler can inline and vectorize each.
+fn original(kind: usize, a: &[u8], b: &[u8], out: &mut [u64]) {
+    if kind == 0 { for i in 0usize..a.len() { out[i] = exposure::band(a[i]) as u64; } }
+    else if kind == 1 { for i in 0usize..a.len() { out[i] = contrast::distance(a[i], b[i]) as u64; } }
+    else if kind == 2 { for i in 0usize..a.len() { out[i] = meter::score(Pixel { red: a[i], green: b[i] }) as u64; } }
+    else { for i in 0usize..a.len() { out[i] = calibration::corrected(a[i]) as u64; } }
+}
+
+fn learned(kind: usize, a: &[u8], b: &[u8], out: &mut [u64]) {
+    if kind == 0 { for i in 0usize..a.len() { out[i] = exposure::preview(a[i]) as u64; } }
+    else if kind == 1 { for i in 0usize..a.len() { out[i] = contrast::preview(a[i], b[i]) as u64; } }
+    else if kind == 2 { for i in 0usize..a.len() { out[i] = meter::preview(Pixel { red: a[i], green: b[i] }) as u64; } }
+    else { for i in 0usize..a.len() { out[i] = calibration::preview(a[i]) as u64; } }
+}
+
+fn equal(a: &[u64], b: &[u64]) -> bool {
+    for i in 0usize..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+
+// Nanoseconds for all rows 16 times over, or zero for a wrong output or a
+// broken clock.
+fn batch(kind: usize, side: usize, a: &[u8], b: &[u8], out: &mut [u64], answers: &[u64]) -> u64 uses time {
+    let start = os_steady_ns();
+    for k in 0usize..REPEATS { if side == 0 { original(kind, &a, &b, &mut out); } else { learned(kind, &a, &b, &mut out); } }
+    let stop = os_steady_ns();
+    if stop <= start || !equal(&out, &answers) { return 0; }
+    (stop - start) as u64
+}
+
+fn name(kind: usize) uses io {
+    if kind == 0 { print_str("exposure::band"); }
+    else if kind == 1 { print_str("contrast::distance"); }
+    else if kind == 2 { print_str("meter::score"); }
+    else { print_str("calibration::corrected"); }
+}
+
+fn fault(text: &[u8], kind: usize) -> bool uses io {
+    eprint_bytes(&text);
+    let digit = [48u8 + (kind as u8), 10];
+    eprint_bytes(&digit);
+    false
+}
+
+fn run(kind: usize, a: &[u8], b: &[u8], sides: &[u8]) -> bool uses io, alloc, time {
+    let mut out: Vec<u64> = vec_new();
+    let mut right: Vec<u64> = vec_new();
+    let mut near: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, PAIRS) && vec_try_reserve(&mut right, PAIRS) && vec_try_reserve(&mut near, PAIRS);
+    for i in 0usize..PAIRS { vec_push(&mut out, 0u64); vec_push(&mut right, 0u64); vec_push(&mut near, 0u64); }
+    original(kind, &a, &b, &mut right);
+    learned(kind, &a, &b, &mut near);
+    let mut exact = 0usize;
+    let mut worst = 0i64;
+    for i in 0usize..PAIRS {
+        let v = expected(kind, a[i], b[i]);
+        if v != (right[i] as i64) { return fault(b"the original disagrees with the formula for function ", kind); }
+        let d = (near[i] as i64) - v;
+        let error = if d < 0 { -d } else { d };
+        if error > worst { worst = error; }
+        if error == 0 { exact += 1; }
+    }
+    if worst > 1 || (worst == 1 && kind != 3) { return fault(b"the preview disagrees with the formula for function ", kind); }
+    print_str("{\"name\":\"");
+    name(kind);
+    print_str("\",\"inputs\":65536,\"exact\":");
+    print_uint(exact as u64);
+    print_str(",\"max_error\":");
+    print_int(worst);
+    if sides.len() > 0 {
+        let mut pairs: Vec<u64> = vec_new();
+        assert vec_try_reserve(&mut pairs, 2 * sides.len());
+        // Four alternating warmups come before the balanced shuffled pairs.
+        for i in 0usize..sides.len() + 4 {
+            let first = if i < 4 { i % 2 } else { sides[i - 4] as usize };
+            let mut ns = [0u64; 2];
+            for turn in 0usize..2 {
+                let side = if turn == 0 { first } else { 1 - first };
+                ns[side] = if side == 0 { batch(kind, 0, &a, &b, &mut out, &right) } else { batch(kind, 1, &a, &b, &mut out, &near) };
+                if ns[side] == 0 { return fault(b"a timed batch failed for function ", kind); }
+            }
+            if i >= 4 { vec_push(&mut pairs, ns[0]); vec_push(&mut pairs, ns[1]); }
+        }
+        print_str(",");
+        let done = summary(&pairs, REPEATS * PAIRS);
+        assert done;
+    }
+    print_str("}\n");
+    true
+}
+
+fn whole(text: &[u8]) -> usize {
+    let mut out = 0usize;
+    for i in 0usize..text.len() {
+        if text[i] < 48 || text[i] > 57 { return 100000; }
+        out = out * 10 + ((text[i] - 48) as usize);
+    }
+    out
+}
+
+fn main() -> u8 uses io, alloc, env, time {
+    let mut digits = [0u8; 5];
+    let mut extra = [0u8; 1];
+    let n = os_arg(1, &mut digits);
+    let trials = if n > 0 { whole(&digits[0..n as usize]) } else { 100000 };
+    if trials > 65536 || trials % 2 == 1 || os_arg(2, &mut extra) != -2 {
+        eprint_bytes(b"usage: photometry TRIALS\n");
+        return 2;
+    }
+    let mut rows: Vec<usize> = vec_new();
+    let mut a: Vec<u8> = vec_new();
+    let mut b: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut rows, PAIRS) && vec_try_reserve(&mut a, PAIRS) && vec_try_reserve(&mut b, PAIRS);
+    for i in 0usize..PAIRS { vec_push(&mut rows, i); }
+    let mut state = [0u32; 624];
+    seed(&mut state, 41);
+    let mut at = [0usize; 1];
+    let mut left = PAIRS;
+    while left > 1 {
+        left -= 1;
+        let j = below(&mut state, &mut at, left + 1);
+        assert j <= left;
+        let row = rows[left];
+        rows[left] = rows[j];
+        rows[j] = row;
+    }
+    for i in 0usize..PAIRS { vec_push(&mut a, (rows[i] / 256) as u8); vec_push(&mut b, (rows[i] % 256) as u8); }
+    let sides = order(trials);
+    if sides.len() != trials { return 2; }
+    for kind in 0usize..4 {
+        if !run(kind, &a, &b, &sides) { return 1; }
+    }
+    0
+}

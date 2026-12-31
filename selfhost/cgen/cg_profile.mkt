@@ -1,0 +1,278 @@
+// Whether a program uses a construct of the services profile (Core 0.2).
+// A program that uses none takes exactly the 0.1 paths.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+use cg_types::Types;
+use core_ids::ARG_CONST;
+use core_ids::CONSTDEF_TY;
+use core_ids::CONSTINT_TY;
+use core_ids::CONSTVAL_BIGINT;
+use core_ids::CONSTVAL_INT;
+use core_ids::EFFECT_IO;
+use core_ids::EFFECT_THREAD;
+use core_ids::ENUMDEF_ORIGIN;
+use core_ids::FIELDDEF_TY;
+use core_ids::FUNC_CLEAR_REGISTERS;
+use core_ids::FUNC_EFFECTS;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_PARTIAL;
+use core_ids::FUNC_RET;
+use core_ids::HOSTOP_ENVGET;
+use core_ids::INTRINSIC_EPRINTBYTES;
+use core_ids::INTRINSIC_HEAP;
+use core_ids::INTRINSIC_HOST;
+use core_ids::INTRINSIC_PRINTBIGINT;
+use core_ids::INTRINSIC_PRINTBIGUINT;
+use core_ids::INTRINSIC_PRINTBYTES;
+use core_ids::INTRINSIC_SYNC;
+use core_ids::OPERAND_CONST;
+use core_ids::PATTERN_BIND;
+use core_ids::PATTERN_SOME;
+use core_ids::PROGRAM_CONSTS;
+use core_ids::PROJ_FIELD;
+use core_ids::PROJ_INDEX;
+use core_ids::REFINEDEF_BASE;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_CAST;
+use core_ids::RVALUE_LEN;
+use core_ids::RVALUE_LOAD;
+use core_ids::RVALUE_TAG;
+use core_ids::RVALUE_UNBOX;
+use core_ids::RVALUE_UNPACK;
+use core_ids::RVALUE_VARIANT;
+use core_ids::RVCAST_ARG;
+use core_ids::RVVARIANT_FIELDS;
+use core_ids::STMTASSIGN_PLACE;
+use core_ids::STMTBOUNDSCHECK_DST;
+use core_ids::STMTBOUNDSCHECK_PLACE;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_BREAK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_UNREACHABLE;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTLET_RV;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::STMTSWITCH_SCRUTINEE;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::STRUCTDEF_LINEAR;
+use core_ids::STRUCTDEF_ORIGIN;
+use core_ids::SWITCHARM_PATTERN;
+use core_ids::TYPEDEF_ENUM;
+use core_ids::TYPEDEF_REFINE;
+use core_ids::TYPEDEF_STRUCT;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BOOL;
+use core_ids::TY_ENUM;
+use core_ids::TY_INT;
+use core_ids::TY_OPTION;
+use core_ids::TY_REFINED;
+use core_ids::TY_SLICE;
+use core_ids::TY_STRUCT;
+
+fn ty_02(p: &Image, ts: &mut Types, at: u64) -> bool uses alloc {
+    let t = cg_types::at(&mut ts,&p,at);
+    cg_types::mentions_02(&ts,t)
+}
+
+pub fn type_02(p: &Image, ts: &mut Types, id: u64) -> bool uses alloc {
+    let k = cg_types::def_kind(&p,id);
+    let d = cg_types::def(&p,id);
+    if k == TYPEDEF_STRUCT {
+        if get(&p,d,STRUCTDEF_LINEAR) == 1 || get(&p,d,STRUCTDEF_ORIGIN) != 0 { return true; }
+        let fields = get(&p,d,STRUCTDEF_FIELDS);
+        for i in 0usize..len(&p,fields) {
+            let found = ty_02(&p,&mut ts,get(&p,item(&p,fields,i),FIELDDEF_TY));
+            if found { return true; }
+        }
+        return false;
+    }
+    if k == TYPEDEF_ENUM { return cg_types::has_payloads(&p,id) || get(&p,d,ENUMDEF_ORIGIN) != 0; }
+    let b = cg_types::at(&mut ts,&p,get(&p,d,REFINEDEF_BASE));
+    let bk = cg_types::kind(&ts,b);
+    cg_types::mentions_02(&ts,b) || (bk != TY_BOOL && bk != TY_INT && bk != TY_ENUM && bk != TY_REFINED)
+}
+
+pub fn intrinsic_02(p: &Image, v: u64) -> bool {
+    let k = tag(&p,v);
+    k == INTRINSIC_HEAP || k == INTRINSIC_SYNC || k == INTRINSIC_PRINTBYTES || k == INTRINSIC_EPRINTBYTES
+        || k == INTRINSIC_PRINTBIGINT || k == INTRINSIC_PRINTBIGUINT
+        || (k == INTRINSIC_HOST && payload(&p,v) >= HOSTOP_ENVGET)
+}
+
+pub fn func_02(p: &Image, ts: &mut Types, f: u64) -> bool uses alloc {
+    if get(&p,f,FUNC_PARTIAL) == 1 || get(&p,f,FUNC_CLEAR_REGISTERS) == 1 { return true; }
+    let effects = get(&p,f,FUNC_EFFECTS);
+    for i in 0usize..len(&p,effects) { if item(&p,effects,i) != EFFECT_IO { return true; } }
+    let op = get(&p,f,FUNC_INTRINSIC);
+    if op != 0 && intrinsic_02(&p,op-1) { return true; }
+    let answer = ty_02(&p,&mut ts,get(&p,f,FUNC_RET));
+    if answer { return true; }
+    for i in 0usize..cg_core::local_count(&p,f) {
+        if cg_core::is_ghost(&p,f,i as u64) { continue; }
+        let found = ty_02(&p,&mut ts,cg_core::local_type(&p,f,i as u64));
+        if found { return true; }
+    }
+    if !cg_core::has_body(&p,f) { return false; }
+    block_02(&p,cg_core::body(&p,f))
+}
+
+pub fn uses_02(p: &Image, ts: &mut Types) -> bool uses alloc {
+    for i in 0usize..cg_core::type_count(&p) {
+        let found = type_02(&p,&mut ts,i as u64);
+        if found { return true; }
+    }
+    let consts = get(&p,p.root,PROGRAM_CONSTS);
+    for i in 0usize..len(&p,consts) {
+        let found = ty_02(&p,&mut ts,get(&p,item(&p,consts,i),CONSTDEF_TY));
+        if found { return true; }
+    }
+    for i in 0usize..cg_core::fn_count(&p) {
+        let found = func_02(&p,&mut ts,cg_core::func(&p,i as u64));
+        if found { return true; }
+    }
+    false
+}
+
+// Whether some executable function needs the task scheduler.
+pub fn uses_thread(p: &Image) -> bool {
+    for i in 0usize..cg_core::fn_count(&p) {
+        let f = cg_core::func(&p,i as u64);
+        if cg_core::has_body(&p,f) && cg_core::has_effect(&p,f,EFFECT_THREAD) { return true; }
+    }
+    false
+}
+
+fn place_02(p: &Image, at: u64) -> bool {
+    let list = cg_core::projections(&p,at);
+    for i in 0usize..len(&p,list) {
+        let k = tag(&p,item(&p,list,i));
+        if k != PROJ_FIELD && k != PROJ_INDEX { return true; }
+    }
+    false
+}
+
+// A cast, comparison or match may never give its wide input a local.
+fn wide_literal(p: &Image, o: u64) -> bool {
+    if tag(&p,o) != OPERAND_CONST { return false; }
+    let c = payload(&p,o);
+    if tag(&p,c) == CONSTVAL_BIGINT { return true; }
+    tag(&p,c) == CONSTVAL_INT && cg_types::is_wide(get(&p,payload(&p,c),CONSTINT_TY))
+}
+
+fn stmt_02(p: &Image, s: u64) -> bool {
+    let k = cg_core::kind(&p,s);
+    if k == STMTKIND_UNREACHABLE || k == STMTKIND_GHOST || k == STMTKIND_RETURN || k == STMTKIND_IF || k == STMTKIND_WHILE { return false; }
+    if k >= STMTKIND_BREAK { return true; }
+    let r = cg_core::part(&p,s);
+    if k == STMTKIND_LET {
+        let v = tag(&p,get(&p,r,STMTLET_RV));
+        if v == RVALUE_VARIANT { return len(&p,get(&p,cg_core::rv(&p,s),RVVARIANT_FIELDS)) != 0; }
+        if v == RVALUE_TAG || v == RVALUE_UNBOX || v == RVALUE_UNPACK { return true; }
+        if v == RVALUE_LOAD || v == RVALUE_LEN { return place_02(&p,cg_core::rv(&p,s)); }
+        if v == RVALUE_CAST { return wide_literal(&p,get(&p,cg_core::rv(&p,s),RVCAST_ARG)); }
+        if v == RVALUE_BINARY { return wide_literal(&p,cg_core::lhs(&p,s)) || wide_literal(&p,cg_core::rhs(&p,s)); }
+        return false;
+    }
+    if k == STMTKIND_BOUNDSCHECK { return place_02(&p,get(&p,r,STMTBOUNDSCHECK_PLACE)); }
+    if k == STMTKIND_ASSIGN { return place_02(&p,get(&p,r,STMTASSIGN_PLACE)); }
+    if k == STMTKIND_CALL {
+        let args = get(&p,r,STMTCALL_ARGS);
+        for i in 0usize..len(&p,args) {
+            let arg = item(&p,args,i);
+            if tag(&p,arg) == ARG_CONST || (cg_core::is_loan(&p,arg) && place_02(&p,payload(&p,arg))) { return true; }
+        }
+        return false;
+    }
+    assert k == STMTKIND_SWITCH;
+    if wide_literal(&p,get(&p,r,STMTSWITCH_SCRUTINEE)) { return true; }
+    let arms = get(&p,r,STMTSWITCH_ARMS);
+    for i in 0usize..len(&p,arms) { if tag(&p,get(&p,item(&p,arms,i),SWITCHARM_PATTERN)) == PATTERN_BIND { return true; } }
+    false
+}
+
+pub fn block_02(p: &Image, block: u64) -> bool uses alloc {
+    let flat = cg_walk::flatten(&p,block);
+    for i in 0usize..flat.stmt.len() { if stmt_02(&p,flat.stmt[i]) { return true; } }
+    false
+}
+
+// A 0.1 type through its nominal definitions, which a type alone does not show.
+fn plain_type(p: &Image, ts: &mut Types, t: u64, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 || cg_types::mentions_02(&ts,t) { return false; }
+    let k = cg_types::kind(&ts,t);
+    let inner = cg_types::inner(&ts,t);
+    if k == TY_STRUCT || k == TY_ENUM || k == TY_REFINED {
+        let new = type_02(&p,&mut ts,inner);
+        if new { return false; }
+        let dk = cg_types::def_kind(&p,inner);
+        let d = cg_types::def(&p,inner);
+        if dk == TYPEDEF_ENUM { return true; }
+        if dk == TYPEDEF_REFINE {
+            let b = cg_types::at(&mut ts,&p,get(&p,d,REFINEDEF_BASE));
+            return plain_type(&p,&mut ts,b,fuel-1);
+        }
+        let fields = get(&p,d,STRUCTDEF_FIELDS);
+        for i in 0usize..len(&p,fields) {
+            let field = cg_types::at(&mut ts,&p,get(&p,item(&p,fields,i),FIELDDEF_TY));
+            let plain = plain_type(&p,&mut ts,field,fuel-1);
+            if !plain { return false; }
+        }
+        return true;
+    }
+    if k == TY_ARRAY || k == TY_SLICE {
+        let scalar = cg_types::is_scalar(&mut ts,&p,inner);
+        if !scalar { return false; }
+        return plain_type(&p,&mut ts,inner,fuel-1);
+    }
+    if k == TY_OPTION { return plain_type(&p,&mut ts,inner,fuel-1); }
+    true
+}
+
+fn plain_slot(p: &Image, ts: &mut Types, f: u64, id: u64) -> bool uses alloc {
+    let t = cg_types::local(&mut ts,&p,f,id);
+    plain_type(&p,&mut ts,t,64)
+}
+
+// Whether a loop has only 0.1 statements and names only values of 0.1 type.
+pub fn plain_loop(p: &Image, ts: &mut Types, f: u64, head: u64, body: u64) -> bool uses alloc {
+    if get(&p,f,FUNC_PARTIAL) == 1 || get(&p,f,FUNC_CLEAR_REGISTERS) == 1 { return false; }
+    let new = block_02(&p,head) || block_02(&p,body);
+    if new { return false; }
+    let mut uses_list: Vec<u64> = vec_new();
+    for part in 0usize..2 {
+        let flat = cg_walk::flatten(&p,if part == 0 { head } else { body });
+        for i in 0usize..flat.stmt.len() {
+            let s = flat.stmt[i];
+            let k = cg_core::kind(&p,s);
+            cg_walk::inputs(&p,s,&mut uses_list);
+            if k == STMTKIND_LET { cg_unit::push(&mut uses_list,cg_core::dst(&p,s)*2); }
+            if k == STMTKIND_BOUNDSCHECK { cg_unit::push(&mut uses_list,get(&p,cg_core::part(&p,s),STMTBOUNDSCHECK_DST)*2); }
+            if k == STMTKIND_CALL && cg_core::call_dst(&p,s) != 0 { cg_unit::push(&mut uses_list,(cg_core::call_dst(&p,s)-1)*2); }
+            if k == STMTKIND_SWITCH {
+                let arms = get(&p,cg_core::part(&p,s),STMTSWITCH_ARMS);
+                for j in 0usize..len(&p,arms) {
+                    let pattern = get(&p,item(&p,arms,j),SWITCHARM_PATTERN);
+                    if tag(&p,pattern) == PATTERN_SOME && payload(&p,pattern) != 0 {
+                        cg_unit::push(&mut uses_list,(payload(&p,pattern)-1)*2);
+                    }
+                }
+            }
+            for j in 0usize..uses_list.len() {
+                let plain = plain_slot(&p,&mut ts,f,uses_list[j]/2);
+                if !plain { return false; }
+            }
+        }
+    }
+    true
+}

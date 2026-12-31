@@ -1,0 +1,101 @@
+// One-operation values available from the *current* register bank.
+// At most 4*48*49/2 distinct entries. Zero is never a legal value.
+struct Table {
+    values: [u64;8192],
+    recipes: [usize;8192],
+    hits: [usize;8192],
+    last: [usize;8192],
+}
+
+fn locate(t: &Table, x: u64) -> usize {
+    let mut k = ((x *% 11400714819323198485u64) >> 51) as usize;
+    while t.values[k] != 0 && t.values[k] != x { k = (k+1)%8192; }
+    k
+}
+
+fn add(t: &mut Table, x: u64, op: usize, a: usize, b: usize) {
+    let k = locate(&t,x);
+    if t.values[k] != 0 { return; }
+    t.values[k] = x;
+    t.recipes[k] = op*4096+a*64+b;
+}
+
+// Return [op, a, b, result, final_op, c, target]. For the reversed
+// subtraction and division use 1 and 2. Preserve c across the first op.
+pub fn choose(bank: &[u64], goals: &[u64], first: &[u64], limit: u64,
+              reverse: bool) -> [u64;7] {
+    let mut t = Table { values: [0u64;8192], recipes: [0usize;8192],
+                        hits: [0usize;8192], last: [0usize;8192] };
+    for a in 0usize..48 {
+        let x = bank[a];
+        if x == 0 { continue; }
+        for b in 0usize..48 {
+            let y = bank[b];
+            if y == 0 || y > x { continue; }
+            if x+y <= limit { add(&mut t,x+y,43,a,b); }
+            if x > y { add(&mut t,x-y,45,a,b); }
+            if x <= limit/y { add(&mut t,x*y,42,a,b); }
+            if x%y == 0 { add(&mut t,x/y,47,a,b); }
+        }
+    }
+    let mut best = 0usize;
+    let mut pick = [0u64;7];
+    for j in 0usize..goals.len() {
+        let i = if reverse { goals.len()-1-j } else { j };
+        if first[i] != 0 { continue; }
+        let x = goals[i];
+        let key = locate(&t,x);
+        if t.values[key] != 0 {
+            let p = t.recipes[key] as u64;
+            return [p/4096,p/64%64,p%64,x,0,0,x];
+        }
+    }
+    for j in 0usize..goals.len() {
+        let i = if reverse { goals.len()-1-j } else { j };
+        if first[i] != 0 { continue; }
+        let x = goals[i];
+        for c in 0usize..48 {
+            let y = bank[c];
+            if y == 0 { continue; }
+            let d = if x > y { x-y } else { y-x };
+            let values = [d,x+y,if x%y == 0 { x/y } else { 0u64 },
+                          if y%x == 0 { y/x } else { 0u64 },
+                          if x <= limit/y { x*y } else { 0u64 }];
+            let ops = [if x > y { 43u64 } else { 1u64 },45,42,2,47];
+            for h in 0usize..5 {
+                let v = values[h];
+                if v == 0 || v > limit { continue; }
+                let k = locate(&t,v);
+                if t.values[k] == 0 || t.last[k] == i+1 { continue; }
+                t.last[k] = i+1;
+                t.hits[k] += 1;
+                if t.hits[k] <= best { continue; }
+                best = t.hits[k];
+                let p = t.recipes[k] as u64;
+                pick = [p/4096,p/64%64,p%64,v,ops[h],c as u64,x];
+            }
+        }
+    }
+    pick
+}
+
+#[test]
+fn shared_intermediate_and_direct_preference() {
+    let mut bank = [0u64;48];
+    bank[0] = 3;
+    bank[1] = 5;
+    let goals = [8u64,18,20];
+    let mut first = [0u64;3];
+    let direct = choose(&bank,&goals,&first,20,false);
+    assert direct[3] == 8 && direct[4] == 0;
+    first[0] = 1;
+    let pair = choose(&bank,&goals,&first,20,false);
+    // A second distinct target raises the score from one to two.
+    assert pair[3] == 15 && pair[4] == 43 && pair[6] == 20;
+    let reverse = choose(&bank,&goals,&first,20,true);
+    assert reverse[3] == 15 && reverse[4] == 43 && reverse[6] == 18;
+    let far = [1000u64];
+    first[0] = 0;
+    let missing = choose(&bank,&far,&first,1000,false);
+    assert missing[0] == 0;
+}

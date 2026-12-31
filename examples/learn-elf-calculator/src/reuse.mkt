@@ -1,0 +1,215 @@
+// Estimate one shared factor and two useful offsets without running any
+// candidate. A helper still has to be constructed from the starting values.
+fn divisor(a: u64, b: u64) -> u64 {
+    let mut x = a;
+    let mut y = b;
+    while y != 0 {
+        let rem = x%y;
+        x = y;
+        y = rem;
+    }
+    x
+}
+
+// Bound the scan on long inputs. The first 128 sorted targets propose
+// helpers, and all targets participate in measuring their support.
+pub fn helpers(targets: &[u64]) -> [u64;3] {
+    let mut h = [0u64;3];
+    let mut support = [0usize;3];
+    let n = if targets.len() > 128 { 128usize } else { targets.len() };
+    for i in 1usize..n {
+        let factor = divisor(targets[i],targets[i-1]);
+        if factor > 32 && factor != h[0] {
+            let mut hits = 0usize;
+            for j in 0usize..targets.len() {
+                if targets[j]%factor == 0 { hits += 1; }
+            }
+            if hits >= 3 && hits > support[0] { support[0] = hits; h[0] = factor; }
+        }
+        for gap in 1usize..3 {
+            if i < gap { continue; }
+            let d = targets[i]-targets[i-gap];
+            if d <= 32 || d == h[1] || d == h[2] { continue; }
+            let mut hits = 0usize;
+            for j in gap..targets.len() {
+                if targets[j]-targets[j-gap] == d { hits += 1; }
+            }
+            if hits < 2 { continue; }
+            if hits > support[1] {
+                h[2] = h[1]; support[2] = support[1];
+                h[1] = d; support[1] = hits;
+            } else if hits > support[2] {
+                h[2] = d; support[2] = hits;
+            }
+        }
+    }
+    h
+}
+
+// Probe zero revisits the shared dictionary incumbent, then use the
+// eight existing joint proposals unchanged. Both arms pay for replay.
+// A program far behind the incumbent cannot usually recover its deficit.
+pub fn close(start: &[u64], goals: &[u64], limit: u64, best: usize, optimize: bool,
+             probe: usize, hints: &[u64], code: &mut [u8]) -> Option<usize> {
+    if probe > 8 || code.len() != 16384 || best > 4096 { return None; }
+    let bases = [18u64,22,26,30];
+    let mut cost = best;
+    if probe > 0 {
+        let base = bases[(probe-1)/2];
+        match chain::window_run(&start,&goals,limit,base,probe%2 == 0,true,&hints,&mut code) {
+            None => { return Some(4097usize); },
+            Some(n) => { cost = replay::score(&start,&goals,limit,&code[0..n])?; }
+        }
+    }
+    if optimize && cost <= best+best/8+4 {
+        return rewrite::shorten(&start,&goals,limit,&mut code[0..4*cost]);
+    }
+    Some(cost)
+}
+
+pub fn final_sweep(start: &[u64], goals: &[u64], limit: u64, best: usize,
+                   optimize: bool, out: &mut [u8]) -> Option<Gain> {
+    if !optimize { return rounds(&start,&goals,limit,best,3,&mut out); }
+    if best > 4096 || out.len() < 16384 || !replay::valid(&start,&goals,limit) { return None; }
+    let mut winner = Gain { best: best, unshared: best, probes: 8, radix: 0, reverse: false, variant: 0 };
+    let mut code = [0u8;16384];
+    for i in 0usize..4*best { code[i] = out[i]; }
+    let hints = helpers(&goals);
+    let bases = [18u64,22,26,30];
+    for p in 0usize..9 {
+        let cost = close(&start,&goals,limit,winner.best,true,p,&hints,&mut code)?;
+        if cost < winner.best {
+            winner.best = cost;
+            if p > 0 {
+                winner.radix = bases[(p-1)/2];
+                winner.reverse = p%2 == 0;
+            }
+            for i in 0usize..4*cost { out[i] = code[i]; }
+        }
+    }
+    Some(winner)
+}
+
+pub struct Gain {
+    pub best: usize,
+    pub unshared: usize,
+    pub probes: usize,
+    pub radix: u64,
+    pub reverse: bool,
+    pub variant: usize,
+}
+
+// Variant zero uses cached signed digits and squaring. Later variants
+// also synthesize a reusable constant and pay for its complete live chain.
+pub fn refine(start: &[u64], targets: &[u64], limit: u64, best: usize,
+              lower: usize, out: &mut [u8]) -> Option<Gain> {
+    if !replay::valid(&start,&targets,limit) || out.len() < 16384 { return None; }
+    let mut winner = Gain { best: best, unshared: best, probes: 0, radix: 0, reverse: false, variant: 0 };
+    let mut code = [0u8;16384];
+    let hints = helpers(&targets);
+    let radices = [2u64,4,6,8,12,16,20,24,28,32];
+    for variant in 0usize..4 {
+        let helper = if variant == 0 { 0u64 } else { hints[variant-1] };
+        if variant > 0 {
+            if helper == 0 || (variant > 1 && helper == hints[0]) { continue; }
+        }
+        for k in 0usize..radices.len() {
+            for direction in 0usize..2 {
+                winner.probes += 1;
+                match chain::shared(&start,&targets,limit,radices[k],direction == 1,helper,&mut code) {
+                    None => {},
+                    Some(n) => {
+                        let score = replay::score(&start,&targets,limit,&code[0..n])?;
+                        if score < winner.best {
+                            for i in 0usize..n { out[i] = code[i]; }
+                            winner.best = score;
+                            winner.radix = radices[k];
+                            winner.reverse = direction == 1;
+                            winner.variant = variant;
+                            if variant == 0 { winner.unshared = score; }
+                            if score == lower { return Some(winner); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(winner)
+}
+
+#[test]
+fn shared_constant_support() {
+    let multiples = [111u64,185,259,333];
+    let none = [1u64,4,9,16,25];
+    let isolated = [1009u64,2018];
+    assert helpers(&multiples) == [37u64,74,148];
+    assert helpers(&none) == [0u64,0,0];
+    assert helpers(&isolated) == [0u64,0,0];
+}
+
+#[test]
+fn pinned_helpers_survive_eviction() {
+    let mut goals = [0u64;18];
+    let mut input = [0u64;48];
+    let mut code = [0u8;16384];
+    let mut rng = [799881u64];
+    for j in 0usize..96 {
+        let size = 1u64 << ((j%55) as u32);
+        for i in 0usize..18 {
+            goals[i] = (i as u64)*size + 1 + history::word(&mut rng)%size;
+        }
+        let limit = goals[17];
+        for i in 0usize..48 { input[i] = 1+history::word(&mut rng)%limit; }
+        let n = if j%2 == 0 { 1usize } else { 48usize };
+        let helper = if j%3 == 0 { goals[5] } else { goals[9]-goals[8] };
+        let base = 2 + history::word(&mut rng)%31;
+        match chain::shared(&input[0..n],&goals,limit,base,j%4 < 2,helper,&mut code) {
+            Some(len) => { assert replay::score(&input[0..n],&goals,limit,&code[0..len]) == Some(len/4); },
+            None => { assert false; }
+        }
+    }
+}
+
+// Eight new settings. Both comparison arms keep the previous incumbent
+// and receive identical digit counts and target orders.
+pub fn sweep(start: &[u64], targets: &[u64], limit: u64, best: usize,
+             control: bool, out: &mut [u8]) -> Option<Gain> {
+    rounds(&start,&targets,limit,best,if control { 0usize } else { 1usize },&mut out)
+}
+
+// Modes 0 and 1 are the original windows comparison. Modes 2 and 3
+// compare the original dictionary and the joint search at new bases.
+pub fn rounds(start: &[u64], targets: &[u64], limit: u64, best: usize,
+              mode: usize, out: &mut [u8]) -> Option<Gain> {
+    if mode > 3 || !replay::valid(&start,&targets,limit) || out.len() < 16384 { return None; }
+    let mut winner = Gain { best: best, unshared: best, probes: 0, radix: 0, reverse: false, variant: 0 };
+    let mut code = [0u8;16384];
+    let bases = if mode < 2 { [17u64,21,25,29] } else { [18u64,22,26,30] };
+    let hints = if mode == 3 { helpers(&targets) } else { [0u64;3] };
+    for k in 0usize..bases.len() {
+        let base = bases[k];
+        for d in 0usize..2 {
+            winner.probes += 1;
+            let run = if mode == 0 {
+                chain::shared(&start,&targets,limit,base,d == 1,0,&mut code)
+            } else if mode == 3 {
+                chain::window_run(&start,&targets,limit,base,d == 1,true,&hints,&mut code)
+            } else {
+                chain::windows(&start,&targets,limit,base,d == 1,&mut code)
+            };
+            match run {
+                None => {},
+                Some(n) => {
+                    let cost = replay::score(&start,&targets,limit,&code[0..n])?;
+                    if cost < winner.best {
+                        for i in 0usize..n { out[i] = code[i]; }
+                        winner.best = cost;
+                        winner.radix = base;
+                        winner.reverse = d == 1;
+                    }
+                }
+            }
+        }
+    }
+    Some(winner)
+}

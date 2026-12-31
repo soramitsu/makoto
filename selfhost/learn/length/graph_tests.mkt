@@ -1,0 +1,226 @@
+// Fixed examples specify the expected bytes independently of the
+// benchmark's ring generator and the fitter's propagation routine.
+fn observed(g: &[u64], model: &[u64]) -> Option<usize> uses alloc {
+    let out = graph::predict(&g, &model)?;
+    Some(out.len())
+}
+
+fn row_count(g: &[u64], model: &[u64]) -> Option<usize> uses alloc {
+    let table = graph::predict_rows(&g,&model)?;
+    Some(table.len())
+}
+
+fn same(row: &[u8], bytes: &[u8]) -> bool {
+    if row.len() != bytes.len() { return false; }
+    for i in 0usize..row.len() {
+        if row[i] != bytes[i] { return false; }
+    }
+    true
+}
+
+fn silent_sender(width: usize) -> Option<()> uses alloc {
+    let pairs = [
+        2u64,1,0,0, 1,4, 65536,0,
+        2,1,0,0, 3,5, 65536,0,
+        2,1,0,0, 8,6, 65536,0,
+        2,1,0,0, 6,3, 65536,0
+    ];
+    let labels = [3u8,0,8,0];
+    let lengths = [0usize,1,2,1];
+    let models = graph::fit(&pairs, &labels, &lengths, 1, 0, 2, width, 1)?;
+    assert models[0] == 0 && models[1] == 5 && models[2] == 0 && models[3] == 1;
+    // Vertex 0 emits nothing but sends its reading to vertex 1.
+    let held = [2u64,1,0,0, 4,9, 65536,0];
+    let one = graph::predict(&held, &models[0..graph::WORDS])?;
+    assert one.len() == 1 && one[0] == 4;
+    assert observed(&pairs[0..8], &models[0..graph::WORDS]) == Some(0usize);
+    let parallel = [2u64,2,0,0, 210,42, 65536,0, 65536,0];
+    let two = graph::predict(&parallel, &models[0..graph::WORDS])?;
+    assert two.len() == 2 && two[0] == 0 && two[1] == 255;
+    let table = graph::predict_rows(&parallel,&models[0..graph::WORDS])?;
+    assert table.len() == 2;
+    assert same(&table[0],&two[0..1]) && same(&table[1],&two[1..2]);
+    Some(())
+}
+
+fn repeated_pairs() -> Option<()> uses alloc {
+    let graphs = [2u64,0,0,0, 257,514, 2,0,0,0, 260,517,
+                  2,0,0,0, 263,520, 2,0,0,0, 264,514];
+    let lengths = [2usize,4,6,4];
+    let labels = [1u8,1,2,2, 4,1,5,2,5,2,5,2,
+                  7,1,7,1,7,1,8,2,8,2,8,2, 8,1,8,1,8,1,2,2];
+    let model = graph::fit(&graphs, &labels, &lengths, 2, 0, 1, 2, 2)?;
+    assert model[0] == 0 && model[1] == 5 && model[2] == 1 && model[3] == 3;
+    let held = [2u64,0,0,0, 289,516];
+    let out = graph::predict(&held, &model)?;
+    let expected = [33u8,1,33,1,33,1,4,2];
+    assert out.len() == expected.len();
+    for i in 0usize..expected.len() { assert out[i] == expected[i]; }
+    let table = graph::predict_rows(&held,&model)?;
+    assert table.len() == 4;
+    for i in 0usize..4 { assert same(&table[i],&expected[2*i..2*i+2]); }
+    Some(())
+}
+
+fn edge_features() -> Option<()> uses alloc {
+    // Only the last vertex can emit. The middle one carries the
+    // first vertex's reading and the first edge's offset forward.
+    let paths = [
+        3u64,2,0,0, 30,0,1024, 65536,2, 131073,1,
+        3,2,0,0, 0,0,1280, 65536,2, 131073,1,
+        3,2,0,0, 10,0,1280, 65536,2, 131073,1,
+        3,2,0,0, 20,0,1280, 65536,2, 131073,1,
+        3,2,0,0, 80,0,1280, 65536,2, 131073,1
+    ];
+    let lengths = [0usize,1,1,1,1];
+    let labels = [3u8,13,23,83];
+    let models = graph::fit(&paths, &labels, &lengths, 2, 1, 2, 1, 1)?;
+    assert models.len() == 2*graph::WORDS && models[graph::WORDS] == 1;
+    let held = [3u64,2,0,0, 19,0,1536, 65536,2, 131073,1];
+    let out = graph::predict(&held, &models[graph::WORDS..models.len()])?;
+    assert out.len() == 1 && out[0] == 22;
+    Some(())
+}
+
+fn no_rows(outputs: usize) -> Option<()> uses alloc {
+    let mut pair = [2u64,1,0,0, 1,2, 65536,0];
+    let labels = [0u8;1];
+    let lengths = [0usize];
+    let model = graph::fit(&pair, &labels[0..0], &lengths, 1, 0, 1, 1, outputs)?;
+    assert model[2] == 0 && model[3] == 0 && model[400] == outputs as u64;
+    let invalid = [2u64,2,0,0, 1,2, 65536,0, 2,0];
+    assert row_count(&invalid,&model) == None;
+    if outputs == 8 { pair[4] = 3; pair[5] = 255; }
+    assert observed(&pair, &model) == Some(0usize);
+    assert row_count(&pair,&model) == Some(0usize);
+    assert row_count(&pair,&model[0..400]) == None;
+    // Validate the entire graph and network before returning zero rows.
+    assert observed(&pair[0..7], &model) == None;
+    assert row_count(&pair[0..7],&model) == None;
+    pair[6] = 2;
+    assert observed(&pair, &model) == None;
+    assert row_count(&pair,&model) == None;
+    pair[6] = 65536;
+    let mut bad = [0u64;401];
+    for i in 0usize..graph::WORDS { bad[i] = model[i]; }
+    bad[0] = 1;
+    assert observed(&pair, &bad) == None;
+    assert row_count(&pair,&bad) == None;
+    bad[0] = 0;
+    bad[4+352] = 258;
+    assert observed(&pair, &bad) == None;
+    assert row_count(&pair,&bad) == None;
+    Some(())
+}
+
+#[test]
+fn graph_emissions() uses alloc {
+    for width in 1usize..5 { assert silent_sender(width) == Some(()); }
+    assert repeated_pairs() == Some(());
+    assert edge_features() == Some(());
+    assert no_rows(1) == Some(());
+    assert no_rows(8) == Some(());
+}
+
+fn requested(g: &[u64], y: &[u8], lengths: &[usize], hops: usize, width: usize, outputs: usize) -> Option<usize> uses alloc {
+    let model = graph::fit(&g, &y, &lengths, 1, 0, hops, width, outputs)?;
+    Some(model.len())
+}
+
+fn admitted(g: &[u64], y: &[u8], lengths: &[usize], outputs: usize) -> Option<usize> uses alloc {
+    requested(&g,&y,&lengths,1,1,outputs)
+}
+
+#[test]
+fn graph_lengths() uses alloc {
+    let g = [2u64,1,0,0, 2,2, 65536,0];
+    let y = [2u8;9];
+    let sizes = [0usize,1,2,9];
+    // Equal features cannot select only one vertex. Even four copies
+    // of both vertices cannot account for nine rows.
+    assert admitted(&g, &y[0..1], &sizes[1..2], 1) == None;
+    assert admitted(&g, &y, &sizes[3..4], 1) == None;
+    assert admitted(&g, &y[0..2], &sizes[2..3], 2) == None;
+    assert admitted(&g, &y[0..0], &sizes[0..0], 1) == None;
+    assert admitted(&g[0..0], &y[0..0], &sizes[0..0], 1) == None;
+    assert admitted(&g, &y[0..0], &sizes[0..1], 0) == None;
+    assert admitted(&g, &y[0..0], &sizes[0..1], 9) == None;
+    assert requested(&g,&y[0..0],&sizes[0..1],1,0,1) == None;
+    assert requested(&g,&y[0..0],&sizes[0..1],0,1,1) == None;
+}
+
+// Four vertices. The first and third send to themselves. Vertex one
+// receives two copies from zero and one from two. The last is isolated.
+// Each input field holds the same byte. Compute one channel directly,
+// without looking at the packed graph, network, gate or propagation.
+fn clipped(x: i64) -> i64 {
+    if x < 0 { return 0; }
+    if x > 255 { return 255; }
+    x
+}
+
+fn channel(v: usize, change: usize) -> u8 {
+    let values = [153i64,3,91,4];
+    let scale = if change == 6 { 2i64 } else { 1i64 };
+    let offset = if change == 7 { -9i64 } else { 0i64 };
+    let a = clipped(clipped(153*scale)+offset);
+    let b = clipped(clipped(91*scale)+offset);
+    let incoming = [a,2*a+b,b,0i64];
+    let mut x = incoming[v];
+    if change == 3 { x += values[v]; }
+    if change == 4 { x += 7; }
+    if change == 5 { x = 0; }
+    if change >= 2 { return clipped(clipped(x)-5) as u8; }
+    clipped(x) as u8
+}
+
+fn projection(fields: usize, width: usize, change: usize) -> Option<()> uses alloc {
+    let mut g = [4u64,5,0,0, 0,0,0,0, 0,9,65536,9,65536,9,65538,9,131074,9];
+    let values = [153u64,3,91,4];
+    for v in 0usize..4 {
+        for j in 0usize..fields { g[4+v] += values[v] << ((8*j) as u32); }
+    }
+    let mut model = [255u64;401];
+    model[0] = 0; model[1] = 5; model[2] = 1; model[3] = 2;
+    model[361] = fields as u64; model[362] = 1;
+    model[363] = width as u64; model[364] = 1;
+    let outputs = if change == 0 { width } else if change == 1 { 8usize } else { 1usize };
+    model[400] = outputs as u64;
+    for j in 0usize..width {
+        if j < fields { model[4+8*j+j] = 256; }
+        model[4+80+4*j+j] = 256;
+        if j < outputs { model[4+network::head(j)+j] = 256; }
+    }
+    // From the single biased readout, change just one coefficient.
+    if change >= 2 { model[4+356] = 250; }
+    if change == 3 { model[4+64] = 256; }
+    if change == 4 { model[4+96] = 262; }
+    if change == 5 { model[4+80] = 255; }
+    if change == 6 { model[4] = 257; }
+    if change == 7 { model[4+32] = 254; }
+
+    let dense = network::predict_multi(&g,&model[4..401],true)?;
+    let table = graph::predict_rows(&g,&model)?;
+    let order = [0usize,0,1,2,2,3];
+    assert dense.len() == 4*outputs && table.len() == order.len();
+    for i in 0usize..order.len() {
+        let v = order[i];
+        let first = v*outputs;
+        assert same(&table[i],&dense[first..first+outputs]);
+        for j in 0usize..outputs {
+            let want = if j < fields && j < width { channel(v,change) } else { 0u8 };
+            assert dense[first+j] == want;
+        }
+    }
+    Some(())
+}
+
+#[test]
+fn compare_dense_and_grouped_emissions() uses alloc {
+    let fields = [1usize,3,6];
+    for width in 1usize..5 {
+        for i in 0usize..3 {
+            for change in 0usize..8 { assert projection(fields[i],width,change) == Some(()); }
+        }
+    }
+}

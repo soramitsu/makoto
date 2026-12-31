@@ -51,7 +51,7 @@ the trees and expected scores. The launcher also needs Clang and `jq`.
 ```sh
 sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/hidden-fold.json"
-cargo run --locked --release -p makoto-learn --example structured_outputs
+sh selfhost/learn/hidden-check.sh target/selfhost/makoto-seed
 cargo test --locked --release -p kamotsu --test learn folded_vectors
 ```
 
@@ -59,7 +59,8 @@ The [native benchmark](benchmark.sh) checks both implementations against
 an independent calculation on 272 trees across five workloads. It records
 16 timing pairs per workload. A separate worker traverses 262,144 levels
 on a 64 KiB stack with a nonzero score only at the deepest input node.
-Pending calls can use heap memory proportional to depth. The Rust benchmark
+Pending calls can use heap memory proportional to depth.
+The [self-hosted benchmark](../../selfhost/learn/structured_outputs.mkt)
 measures iterative inference at widths 2 through 4. The integration test
 runs generated Makoto in the interpreter on a 16,385-level tree with
 contract checks enabled.

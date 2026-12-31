@@ -1,0 +1,83 @@
+mod real;
+mod point;
+mod history;
+mod pool;
+mod circulant;
+mod direct;
+mod flip;
+mod study;
+mod attach;
+mod pairs;
+mod diverse;
+mod known;
+mod fresh;
+mod shift;
+
+fn word(at: usize, expected: &[u8]) -> bool uses env {
+    let mut arg = [0u8;16];
+    if os_arg(at,&mut arg) != expected.len() as i64 { return false; }
+    for i in 0usize..expected.len() { if arg[i] != expected[i] { return false; } }
+    true
+}
+
+fn absent(at: usize) -> bool uses env {
+    let mut arg = [0u8;16];
+    os_arg(at,&mut arg) == -2
+}
+
+fn main() -> u8 uses io, alloc, env {
+    if !absent(1) {
+        if word(1,b"--attach") && absent(2) { attach::run(); return 0; }
+        if word(1,b"--pairs") && absent(2) { pairs::run(0,4); return 0; }
+        if word(1,b"--pairs") && absent(3) {
+            let digits = b"0123";
+            for k in 0usize..4 {
+                if word(2,&digits[k..k+1]) { pairs::run(k,k+1); return 0; }
+            }
+        }
+        if word(1,b"--diverse") && absent(2) { diverse::run(); return 0; }
+        if word(1,b"--fresh") && absent(2) { fresh::run(); return 0; }
+        if word(1,b"--shift") && absent(2) { shift::run(); return 0; }
+        eprint_bytes(b"usage: ramsey [--attach | --pairs [0-3] | --diverse | --fresh | --shift]\n");
+        return 2;
+    }
+    let orders = [37usize,41,42,43,44,45];
+    let mut rng = [42u64];
+    let mut start = 0u64;
+    print_str("n,circulants,least,attaining,orbits,zero,direct_checks,red_classes");
+    println();
+    for i in 0usize..6 {
+        let n = orders[i];
+        let t = circulant::table(n);
+        let mask = study::exhaustive(n,&t,&mut rng);
+        if n == 43 { start = mask; }
+    }
+    print_str("n,pool,random64,learn_raw64,learn_log64,balanced64");
+    println();
+    for n in 41usize..44 {
+        let t = circulant::table(n);
+        study::compare(n,&t,16,n == 43);
+    }
+    print_str("n,run,steps,circulant,best,cliques,independent,best_minus_vertex");
+    println();
+    let t = circulant::table(43);
+    study::local(43,&t,start,4,1000);
+    0
+}
+
+#[test]
+fn transform_matches_direct_enumeration() uses alloc {
+    let mut adj = [0u64;64];
+    for n in 5usize..17 {
+        let t = circulant::table(n);
+        for s in 0usize..t.len() {
+            let mask = s as u64;
+            direct::from_mask(n,mask,&mut adj);
+            let quick = circulant::count(n,&t,mask);
+            let fast = circulant::known(quick);
+            let plain = direct::total(n,&adj);
+            let slow = circulant::known(plain);
+            assert fast == slow;
+        }
+    }
+}

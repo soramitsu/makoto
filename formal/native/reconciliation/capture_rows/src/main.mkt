@@ -16,12 +16,9 @@ use std::json_text::compact;
 fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
     let mode = path_argument(1)?;
     if equal(&mode,b"chunks") { return projection::chunks(b"",false); }
-    if equal(&mode,b"check-chunks") {
-        let bytes = read_argument(2,50001152)?;
-        return projection::chunks(&bytes,true);
-    }
-    if equal(&mode,b"snapshot") {
+    if equal(&mode,b"inputs") || equal(&mode,b"snapshot") {
         let run = path_argument(2)?;
+        if equal(&mode,b"inputs") { return probe::snapshot(&run,b"",false); }
         let dest = path_argument(3)?;
         return probe::snapshot(&run,&dest,false);
     }
@@ -37,7 +34,7 @@ fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
         let controls = !equal(&mode,b"summary");
         if controls {
             let root = path_argument(3)?;
-            probe::snapshot(&root,b"",true)?;
+            let _names = probe::snapshot(&root,b"",true)?;
         }
         return probe::summary(&raw,controls,equal(&mode,b"labels"));
     }
@@ -48,9 +45,12 @@ fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
         let raw = read_argument(3,16777216)?;
         return probe::pinned(&name,&raw);
     }
-    if equal(&mode,b"trace") {
+    if equal(&mode,b"trace") || equal(&mode,b"check-chunks") {
+        let batches = equal(&mode,b"check-chunks");
+        let limit = if batches { 50001152usize } else { 67108864usize };
         let path = path_argument(2)?;
-        let data = match read(&path,67108864) { Ok(bytes) => bytes, Err(_) => { return None; }, };
+        let data = match read(&path,limit) { Ok(bytes) => bytes, Err(_) => { return None; }, };
+        if batches { return projection::chunks(&data,true); }
         return replay(1,&data);
     }
     if equal(&mode,b"check") || equal(&mode,b"controls") {

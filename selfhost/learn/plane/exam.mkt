@@ -1,0 +1,185 @@
+// Run the learned function on every input. Compile this with contract
+// checks, which stop the program at the first broken promise. The linker
+// adds `plane_input` with the input box and both functions.
+//
+//   exam WORK [ERROR]
+//
+// WORK is `run`, or `compare` to run the original function on every input as
+// well. `rows` also reads examples from standard input, each with its
+// features and then its outputs, and `both` does all of it. No output may be
+// further away than ERROR, or zero without it. Booleans must be equal. The
+// output is the matching part of the report. With ERROR it measures the
+// errors in a comparison.
+
+// Distances between the two functions on all inputs.
+#[derive(Copy)]
+struct Errors { exact: usize, most: u64, total: u64 }
+
+// The program ends inside a call that breaks its contract, so the launcher
+// looks for this line instead of trusting an exit status alone.
+fn finish(count: usize, compared: bool, measured: bool, e: &Errors) uses io {
+    print_str("\"check\":{\"inputs\":");
+    print_uint(count as u64);
+    print_str(",\"contract\":true,\"compared\":");
+    if compared { print_str("true"); } else { print_str("false"); }
+    if compared && measured {
+        print_str(",\"exact\":");
+        print_uint(e.exact as u64);
+        print_str(",\"max_error\":");
+        print_uint(e.most);
+        print_str(",\"total_error\":");
+        print_uint(e.total);
+    }
+    print_str("}\n");
+}
+
+// A feature value on standard error.
+fn complain(value: i64) uses io {
+    let mut text = [0u8; 10];
+    let mut n = if value < 0 { -value } else { value };
+    let mut first = 10usize;
+    while first == 10 || n > 0 {
+        first -= 1;
+        text[first] = (48 + n % 10) as u8;
+        n = n / 10;
+    }
+    if value < 0 { eprint_bytes(b"-"); }
+    eprint_bytes(&text[first..10]);
+}
+
+// Read one number with its separator. The table writer is in this folder,
+// so anything unexpected is a fault and stops the program.
+fn number(end: u8) -> Option<i64> uses io {
+    let mut value = 0i64;
+    let mut negative = false;
+    for i in 0usize..12 {
+        match read_byte() {
+            Some(b) => {
+                if b == end { assert i > 0; return Some(if negative { -value } else { value }); }
+                if b == 45 && i == 0 { negative = true; }
+                else {
+                    assert b >= 48 && b <= 57;
+                    value = value * 10 + ((b - 48) as i64);
+                }
+            },
+            None => { assert i == 0; return None; },
+        }
+    }
+    assert false;
+    None
+}
+
+// The largest distance between two rows of outputs, or -1 if a boolean
+// differs.
+fn distance(a: &[i64], b: &[i64]) -> i64 {
+    let mut out = 0i64;
+    for k in 0usize..plane_input::OUTPUTS {
+        let one = if a[k] < b[k] { b[k] - a[k] } else { a[k] - b[k] };
+        if one != 0 && plane_input::most(k) == 1 { return -1; }
+        if one > out { out = one; }
+    }
+    out
+}
+
+// Read the examples. The result is their number, or zero for a miss.
+fn rows(error: i64) -> usize uses io {
+    let features = plane_input::FEATURES;
+    let outputs = plane_input::OUTPUTS;
+    let mut count = 0usize;
+    let mut p = [0i64; 16];
+    let mut q = [0i64; 8];
+    let mut learned = [0i64; 8];
+    for i in 0usize..65537 {
+        for j in 0usize..features {
+            match number(32) {
+                Some(v) => { p[j] = v; },
+                None => { return if j == 0 { count } else { 0 }; },
+            }
+        }
+        for k in 0usize..outputs {
+            match number(if k + 1 == outputs { 10 } else { 32 }) {
+                Some(v) => { q[k] = v; },
+                None => { return 0; },
+            }
+        }
+        plane_input::target(&p[0..features], &mut learned);
+        let far = distance(&q, &learned);
+        if far < 0 || far > error { return 0; }
+        count += 1;
+    }
+    0
+}
+
+fn argument(word: &[u8]) -> bool uses env {
+    let mut arg = [0u8; 8];
+    let n = os_arg(1, &mut arg);
+    if n != (word.len() as i64) { return false; }
+    for i in 0usize..word.len() { if arg[i] != word[i] { return false; } }
+    true
+}
+
+// The allowed error, or -1.
+fn allowed() -> i64 uses env {
+    let mut arg = [0u8; 10];
+    let n = os_arg(2, &mut arg);
+    if n <= 0 { return -1; }
+    let mut out = 0i64;
+    for i in 0usize..n as usize {
+        if arg[i] < 48 || arg[i] > 57 { return -1; }
+        out = out * 10 + ((arg[i] - 48) as i64);
+    }
+    out
+}
+
+fn main() -> u8 uses env, io {
+    let mut extra = [0u8; 1];
+    let both = argument(b"both");
+    let compare = both || argument(b"compare");
+    let table = both || argument(b"rows");
+    if !compare && !table && !argument(b"run") { return 2; }
+    let measured = os_arg(2, &mut extra) != -2;
+    let error = if measured { allowed() } else { 0 };
+    if error < 0 || os_arg(3, &mut extra) != -2 { return 2; }
+    let features = plane_input::FEATURES;
+    let mut count = 1usize;
+    let mut p = [0i64; 16];
+    let mut q = [0i64; 8];
+    let mut learned = [0i64; 8];
+    // The rows take less time than all inputs, so a miss shows up sooner.
+    if table && rows(error) == 0 {
+        eprint_bytes(b"learn: the learned function misses a row of the examples\n");
+        return 1;
+    }
+    for j in 0usize..features {
+        p[j] = plane_input::lowest(j);
+        count = count * plane_input::size(j);
+    }
+    let mut e = Errors { exact: 0, most: 0, total: 0 };
+    for i in 0usize..count {
+        plane_input::target(&p[0..features], &mut learned);
+        if compare {
+            plane_input::teacher(&p[0..features], &mut q);
+            let far = distance(&q, &learned);
+            if far < 0 || far > error {
+                eprint_bytes(b"learn: the learned function first differs from the original at ");
+                for j in 0usize..features {
+                    if j > 0 { eprint_bytes(b", "); }
+                    complain(p[j]);
+                }
+                eprint_bytes(b"\n");
+                return 1;
+            }
+            if far == 0 { e.exact += 1; }
+            if (far as u64) > e.most { e.most = far as u64; }
+            for k in 0usize..plane_input::OUTPUTS { e.total += if q[k] < learned[k] { (learned[k] - q[k]) as u64 } else { (q[k] - learned[k]) as u64 }; }
+        }
+        // Count up, with the first feature changing fastest.
+        for j in 0usize..features {
+            p[j] += 1;
+            if p[j] < plane_input::lowest(j) + (plane_input::size(j) as i64) { break; }
+            p[j] = plane_input::lowest(j);
+        }
+    }
+    finish(count, compare, measured, &e);
+    0
+}

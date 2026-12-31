@@ -1,0 +1,154 @@
+// Untrusted candidate search. The check script replays these bytes with
+// a separate executable before releasing them. No verifier imports here.
+mod teacher;
+mod residues;
+mod eta;
+
+fn prime(p: usize) -> bool {
+    if p < 2 { return false; }
+    for k in 2usize..p {
+        if p%k == 0 { return false; }
+    }
+    true
+}
+
+fn claim(q: &residues::Rule, e: &eta::Rule) uses io {
+    print_str("makoto-prime-laws/1\nsquare ");
+    print_int(teacher::D); print_str(" "); print_uint(q.modulus as u64);
+    print_str("\ncounts");
+    for r in 0usize..q.modulus {
+        let p = if r == 0 { q.modulus } else { r };
+        print_str(" ");
+        if prime(p) && q.modulus%p == 0 {
+            print_uint(teacher::roots(p as u64, false) as u64);
+        } else {
+            match residues::predict(&q, r as u64) {
+                Some(c) => { print_uint(c as u64); },
+                None => { print_str("-1"); },
+            }
+        }
+    }
+    print_str("\ncubic "); print_int(teacher::B); print_str(" "); print_int(teacher::C);
+    print_str("\neta "); print_uint(e.a); print_str(" "); print_uint(e.b);
+    print_str(" "); print_int(e.slope); print_str(" "); print_int(e.intercept); println();
+}
+
+// Search T^4+u*T^2+1 with a square root k*T+l*T^3. Use the recurrence
+// in T^2 during search. The verifier performs monic division instead.
+fn lift(m: usize) -> bool uses io {
+    if m%2 != 0 || m > 24 { return false; }
+    for i in 0usize..3 {
+        let u = (i as i64)-1;
+        let mut a = 1i64;
+        let mut b = 0i64;
+        for j in 0usize..m/2 {
+            let next = a-u*b;
+            a = -b;
+            b = next;
+        }
+        if a != 1 || b != 0 { continue; }
+        for j in 1usize..5 {
+            let k = j as i64;
+            for t in 1usize..5 {
+                let l = 0i64-(t as i64);
+                if u*l*l-2*k*l == teacher::D && k*k-2*u*k*l+(u*u-1)*l*l == 0 {
+                    print_str("monic4 1 0 "); print_int(u); print_str(" 0\nimage 0 ");
+                    print_int(k); print_str(" 0 "); print_int(l); println();
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn field(d: i64) -> bool uses io {
+    if d < 5 || d > 61 { return false; }
+    let mut q = 2usize;
+    while q <= 61 {
+        if prime(q) && teacher::roots(q as u64, true) == 0 { break; }
+        q += 1;
+    }
+    let mut single = -1i64;
+    let mut repeated = -1i64;
+    for i in 0usize..(d as usize) {
+        let r = i as i64;
+        if (r*r*r+teacher::B*r+teacher::C)%d != 0 { continue; }
+        if (3*r*r+teacher::B)%d == 0 { repeated = r; } else { single = r; }
+    }
+    if single < 0 || repeated < 0 || q > 61 { return false; }
+    print_str("irreducible "); print_uint(q as u64);
+    print_str("\nramification "); print_int(d);
+    print_str(" "); print_int(single); print_str(" "); print_int(repeated); println();
+    for x in 0usize..4 {
+        for y in 0usize..4 {
+            if x*x+x*y+((1+(d as usize))/4)*y*y == 6 {
+                print_str("principal "); print_uint(x as u64); print_str(" "); print_uint(y as u64);
+                println();
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Guess the four local weights from small representatives. Replay checks
+// all residue classes and the change of variables on arbitrary integers.
+fn signs() uses io {
+    print_str("pentagonal 6 -1\nweights");
+    for i in 0usize..2 {
+        for j in 0usize..2 {
+            for x in 0usize..6 {
+                if (x+i)%2 == 0 && (x+j)%3 == 0 {
+                    let k = (2*x+2)/6;
+                    if k%2 == 0 { print_str(" 1"); } else { print_str(" -1"); }
+                }
+            }
+        }
+    }
+    println();
+}
+
+fn produce() -> Option<()> uses io {
+    let mut x = [0u64; 168];
+    let mut y = [0u32; 168];
+    let mut z = [0u32; 168];
+    let n = teacher::sample(&mut x, &mut y, &mut z);
+    let q = residues::fit(&x[0..n], &y[0..n], residues::MAX_PERIOD)?;
+    let e = eta::fit(&x[0..n], &z[0..n], 96)?;
+    let b = teacher::B;
+    let c = teacher::C;
+    let d = 4*b*b*b+27*c*c;
+    claim(&q, &e);
+    if !lift(q.modulus) || !field(d) { return None; }
+    signs();
+    print_str("exceptional");
+    let primes = [2u64,3,d as u64];
+    for i in 0usize..3 {
+        print_str(" "); print_uint(teacher::roots(primes[i], true) as u64);
+    }
+    // Use one training representative for each cycle type. Replaying
+    // these coefficients uses no primes sampled by the learner.
+    let mut observed = [false; 4];
+    let mut values = [0i64; 4];
+    for i in 0usize..n {
+        let kind = z[i] as usize;
+        if !observed[kind] {
+            let v = eta::coefficient(x[i], e.a, e.b)?;
+            observed[kind] = true;
+            values[kind] = v;
+        }
+    }
+    if !observed[0] || !observed[1] || !observed[3] { return None; }
+    print_str("\nrotations "); print_int(values[3]);
+    for i in 0usize..2 { print_str(" "); print_int(values[0]); }
+    print_str("\nreflections");
+    for i in 0usize..3 { print_str(" "); print_int(values[1]); }
+    print_str("\nend\n");
+    Some(())
+}
+
+fn main() -> u8 uses io {
+    if produce() == None { return 1; }
+    0
+}

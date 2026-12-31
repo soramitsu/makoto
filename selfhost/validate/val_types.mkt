@@ -1,0 +1,667 @@
+// Questions about types that hold for ill-formed Core as well, and the
+// formation of types and of the type table (ch. 03 section 3, codes E0901).
+//
+// A Form is the tag and the content of a type block. It stands for types
+// that the program itself does not contain, such as the Seq a view yields.
+use core_types::def_name;
+use core_types::is_int;
+use core_types::payload_list;
+use core_types::same_type;
+use core_types::ty_child;
+use core_types::type_count;
+use core_types::type_def;
+use core_types::type_name;
+use val_diag::Check;
+use val_diag::begin;
+use val_diag::clean;
+use val_diag::close;
+use val_diag::err;
+use val_diag::insert;
+use val_diag::open;
+use val_diag::reset;
+use val_diag::say;
+use val_diag::span_ok;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use core_ids::ENUMDEF_NAME;
+use core_ids::ENUMDEF_ORIGIN;
+use core_ids::ENUMDEF_PAYLOADS;
+use core_ids::ENUMDEF_SPAN;
+use core_ids::ENUMDEF_VARIANTS;
+use core_ids::FIELDDEF_NAME;
+use core_ids::FIELDDEF_TY;
+use core_ids::INTTY_U8;
+use core_ids::MAPTY_0;
+use core_ids::MAPTY_1;
+use core_ids::REFINEDEF_BASE;
+use core_ids::REFINEDEF_SPAN;
+use core_ids::STRUCTDEF_COPY;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::STRUCTDEF_LINEAR;
+use core_ids::STRUCTDEF_NAME;
+use core_ids::STRUCTDEF_ORIGIN;
+use core_ids::STRUCTDEF_SPAN;
+use core_ids::TYPEDEF_ENUM;
+use core_ids::TYPEDEF_REFINE;
+use core_ids::TYPEDEF_STRUCT;
+use core_ids::TYPEORIGIN_CLOSURE;
+use core_ids::TYPEORIGIN_FNTYPE;
+use core_ids::TYPEORIGIN_TUPLE;
+use core_ids::TY_ARRAY;
+use core_ids::TY_ATOMIC;
+use core_ids::TY_BIGINT;
+use core_ids::TY_BIGUINT;
+use core_ids::TY_BOOL;
+use core_ids::TY_BOX;
+use core_ids::TY_ENUM;
+use core_ids::TY_INT;
+use core_ids::TY_MATHINT;
+use core_ids::TY_MATHMAP;
+use core_ids::TY_MATHNAT;
+use core_ids::TY_MATHSET;
+use core_ids::TY_MUTEX;
+use core_ids::TY_OPTION;
+use core_ids::TY_REFINED;
+use core_ids::TY_SEQ;
+use core_ids::TY_SHARED;
+use core_ids::TY_SLICE;
+use core_ids::TY_STRUCT;
+use core_ids::TY_TASK;
+use core_ids::TY_UNIT;
+use core_ids::TY_VEC;
+
+#[derive(Copy)]
+pub struct Form { pub kind: u64, pub at: u64 }
+
+// The payload types of a variant: `one` for the content of an Option,
+// otherwise a list. `ok` is zero when the type has no such variant.
+#[derive(Copy)]
+pub struct Row { ok: u64, one: u64, list: u64 }
+
+// Two forms with no type block: no type (after an error), and `at` bytes,
+// the array type of a byte string.
+pub const NOTHING: u64 = 99;
+pub const BYTES: u64 = 98;
+
+pub const KIND_COPY: u8 = 1;
+pub const KIND_LINEAR: u8 = 2;
+pub const KIND_OWNS: u8 = 4;
+pub const KIND_HANDLE: u8 = 8;
+
+pub fn form(p: &Image, ty: u64) -> Form { Form { kind: tag(&p,ty), at: payload(&p,ty) } }
+pub fn plain(kind: u64) -> Form { Form { kind: kind, at: 0 } }
+pub fn wrap(kind: u64, at: u64) -> Form { Form { kind: kind, at: at } }
+
+pub fn same_form(p: &Image, a: Form, b: Form) -> bool {
+    if a.kind == BYTES && b.kind == TY_ARRAY { return is_int(&p,get(&p,b.at,0),INTTY_U8) && get(&p,b.at,1) == a.at; }
+    if b.kind == BYTES && a.kind == TY_ARRAY { return is_int(&p,get(&p,a.at,0),INTTY_U8) && get(&p,a.at,1) == b.at; }
+    if a.kind != b.kind { return false; }
+    let k = a.kind;
+    if k == TY_INT || k == BYTES || (k >= TY_STRUCT && k <= TY_REFINED) { return a.at == b.at; }
+    if k == TY_ARRAY || k == TY_MATHMAP {
+        if a.at == b.at { return true; }
+        if !same_type(&p,get(&p,a.at,0),get(&p,b.at,0)) { return false; }
+        if k == TY_ARRAY { return get(&p,a.at,1) == get(&p,b.at,1); }
+        return same_type(&p,get(&p,a.at,1),get(&p,b.at,1));
+    }
+    if k == TY_UNIT || k == TY_BOOL || k == TY_MATHINT || k == TY_MATHNAT || k == TY_BIGINT || k == TY_BIGUINT { return true; }
+    same_type(&p,a.at,b.at)
+}
+
+pub fn has_form(p: &Image, ty: u64, f: Form) -> bool { same_form(&p,form(&p,ty),f) }
+
+// The definition a type names when it has the given kind, otherwise zero.
+fn def_of(p: &Image, id: u64, kind: u64) -> u64 {
+    if id >= type_count(&p) as u64 { return 0; }
+    let def = type_def(&p,id);
+    if tag(&p,def) == kind { payload(&p,def) } else { 0 }
+}
+
+pub fn struct_def(p: &Image, id: u64) -> u64 { def_of(&p,id,TYPEDEF_STRUCT) }
+pub fn enum_def(p: &Image, id: u64) -> u64 { def_of(&p,id,TYPEDEF_ENUM) }
+pub fn refine_def(p: &Image, id: u64) -> u64 { def_of(&p,id,TYPEDEF_REFINE) }
+
+// Remove refinements. A chain longer than the type table is cyclic.
+pub fn strip(p: &Image, ty: u64) -> u64 {
+    let mut at = ty;
+    let mut left = type_count(&p)+1;
+    while left > 0 && tag(&p,at) == TY_REFINED {
+        let def = refine_def(&p,payload(&p,at));
+        if def == 0 { return at; }
+        at = get(&p,def,REFINEDEF_BASE);
+        left -= 1;
+    }
+    at
+}
+
+pub fn strip_form(p: &Image, f: Form) -> Form {
+    if f.kind != TY_REFINED { return f; }
+    let def = refine_def(&p,f.at);
+    if def == 0 { f } else { form(&p,strip(&p,get(&p,def,REFINEDEF_BASE))) }
+}
+
+// The element of an array, slice or Vec, otherwise NOTHING.
+pub fn element(p: &Image, f: Form) -> Form {
+    if f.kind == BYTES { return wrap(TY_INT,INTTY_U8); }
+    if f.kind == TY_ARRAY { return form(&p,get(&p,f.at,0)); }
+    if f.kind == TY_SLICE || f.kind == TY_VEC { return form(&p,f.at); }
+    plain(NOTHING)
+}
+
+pub fn strip_tag(p: &Image, ty: u64) -> u64 { tag(&p,strip(&p,ty)) }
+
+// The base, with nat seen as int: what a value-preserving coercion keeps.
+pub fn carrier(p: &Image, ty: u64) -> Form {
+    let f = form(&p,strip(&p,ty));
+    if f.kind == TY_MATHNAT { plain(TY_MATHINT) } else { f }
+}
+
+fn has_payloads(p: &Image, def: u64) -> bool {
+    let rows = get(&p,def,ENUMDEF_PAYLOADS);
+    for i in 0usize..len(&p,rows) { if item(&p,rows,i) != 0 { return true; } }
+    false
+}
+
+pub fn enum_payloads(p: &Image, def: u64) -> bool { has_payloads(&p,def) }
+
+// bool, an executable integer or an enum without payloads.
+pub fn is_plain_scalar(p: &Image, ty: u64) -> bool {
+    let at = strip(&p,ty);
+    let k = tag(&p,at);
+    if k == TY_ENUM {
+        let def = enum_def(&p,payload(&p,at));
+        return def != 0 && !has_payloads(&p,def);
+    }
+    k == TY_BOOL || k == TY_INT || k == TY_BIGINT || k == TY_BIGUINT
+}
+
+pub fn row(p: &Image, ty: u64, variant: u64) -> Row { row_of(&p,form(&p,ty),variant) }
+
+pub fn row_of(p: &Image, ty: Form, variant: u64) -> Row {
+    let none = Row { ok: 0, one: 0, list: 0 };
+    let at = strip_form(&p,ty);
+    if at.kind == TY_OPTION {
+        if variant == 0 { return Row { ok: 1, one: 0, list: 0 }; }
+        if variant == 1 { return Row { ok: 1, one: at.at, list: 0 }; }
+        return none;
+    }
+    if at.kind != TY_ENUM { return none; }
+    let def = enum_def(&p,at.at);
+    if def == 0 || variant >= len(&p,get(&p,def,ENUMDEF_VARIANTS)) as u64 { return none; }
+    Row { ok: 1, one: 0, list: payload_list(&p,def,variant) }
+}
+
+pub fn row_ok(r: Row) -> bool { r.ok == 1 }
+pub fn row_len(p: &Image, r: Row) -> usize { if r.one != 0 { 1usize } else { len(&p,r.list) } }
+pub fn row_item(p: &Image, r: Row, i: usize) -> u64 { if r.one != 0 { r.one } else { item(&p,r.list,i) } }
+
+// The number of variants of an enum or Option.
+pub fn variants(p: &Image, ty: Form) -> Option<usize> {
+    let at = strip_form(&p,ty);
+    if at.kind == TY_OPTION { return Some(2); }
+    if at.kind != TY_ENUM { return None; }
+    let def = enum_def(&p,at.at);
+    if def == 0 { return None; }
+    Some(len(&p,get(&p,def,ENUMDEF_VARIANTS)))
+}
+
+// ---- Copy, linear and owning types -----------------------------------------
+
+// The bits of a type, given those of the definitions. Copy: a refinement is
+// Copy when its base is, an enum when every payload is, Option and arrays
+// when their element is. The heap, lock, atomic and task types never are.
+// Linear, owning and handle types are those with such a component.
+fn type_kinds(p: &Image, kinds: &[u8], ty: u64) -> u8 { form_kinds(&p,&kinds,form(&p,ty)) }
+
+fn form_kinds(p: &Image, kinds: &[u8], ty: Form) -> u8 {
+    let mut bits = 0u8;
+    let mut copy = true;
+    let mut k = ty.kind;
+    let mut at = ty.at;
+    while k != BYTES {
+        if k >= TY_STRUCT && k <= TY_REFINED {
+            let id = at;
+            if id >= type_count(&p) as u64 { return bits; }
+            let own = kinds[id as usize];
+            bits = bits | (own & (KIND_LINEAR | KIND_OWNS | KIND_HANDLE));
+            let def = type_def(&p,id);
+            if k == TY_STRUCT {
+                if tag(&p,def) != TYPEDEF_STRUCT { return bits; }
+                if get(&p,payload(&p,def),STRUCTDEF_LINEAR) == 1 { bits = bits | KIND_LINEAR | KIND_OWNS; }
+                if get(&p,payload(&p,def),STRUCTDEF_COPY) == 0 { return bits; }
+            } else {
+                let want = if k == TY_ENUM { TYPEDEF_ENUM } else { TYPEDEF_REFINE };
+                if tag(&p,def) != want || own & KIND_COPY == 0 { return bits; }
+            }
+            break;
+        }
+        if k == TY_BOX || k == TY_VEC || k == TY_SHARED { bits = bits | KIND_OWNS; copy = false; }
+        if k == TY_MUTEX || k == TY_ATOMIC || k == TY_TASK { bits = bits | KIND_OWNS | KIND_HANDLE; copy = false; }
+        if k == TY_TASK { bits = bits | KIND_LINEAR; }
+        if k == TY_SLICE { copy = false; }
+        // Specification types are values and no executable value has them.
+        if k <= TY_INT || k == TY_MATHINT || k == TY_MATHNAT || k == TY_SEQ || k == TY_MATHMAP || k == TY_MATHSET || k == TY_BIGINT || k == TY_BIGUINT { break; }
+        let inner = if k == TY_ARRAY { get(&p,at,0) } else { at };
+        k = tag(&p,inner);
+        at = payload(&p,inner);
+    }
+    if copy { bits | KIND_COPY } else { bits }
+}
+
+fn def_kinds(p: &Image, kinds: &[u8], id: usize) -> u8 {
+    let def = type_def(&p,id as u64);
+    let d = payload(&p,def);
+    if tag(&p,def) == TYPEDEF_REFINE { return type_kinds(&p,&kinds,get(&p,d,REFINEDEF_BASE)); }
+    let mut bits = 0u8;
+    if tag(&p,def) == TYPEDEF_STRUCT {
+        let fields = get(&p,d,STRUCTDEF_FIELDS);
+        for i in 0usize..len(&p,fields) { bits = bits | type_kinds(&p,&kinds,get(&p,item(&p,fields,i),FIELDDEF_TY)); }
+        return bits & (KIND_LINEAR | KIND_OWNS | KIND_HANDLE);
+    }
+    let mut copy = get(&p,d,ENUMDEF_ORIGIN) != TYPEORIGIN_FNTYPE+1;
+    let rows = get(&p,d,ENUMDEF_PAYLOADS);
+    for i in 0usize..len(&p,rows) {
+        let fields = item(&p,rows,i);
+        for j in 0usize..len(&p,fields) {
+            let one = type_kinds(&p,&kinds,item(&p,fields,j));
+            if one & KIND_COPY == 0 { copy = false; }
+            bits = bits | one;
+        }
+    }
+    bits = bits & (KIND_LINEAR | KIND_OWNS | KIND_HANDLE);
+    if copy { bits | KIND_COPY } else { bits }
+}
+
+// The least solution, so a definition that contains itself by value is not
+// Copy. Passes alternate in direction, which settles a chain of definitions
+// in either order at once.
+pub fn definition_kinds(p: &Image) -> Vec<u8> uses alloc {
+    let n = type_count(&p);
+    let mut out: Vec<u8> = vec_new();
+    let ok = vec_try_reserve(&mut out,n);
+    assert ok;
+    for i in 0usize..n { vec_push(&mut out,0u8); }
+    let mut changed = true;
+    let mut down = true;
+    while changed {
+        changed = false;
+        for i in 0usize..n {
+            let at = if down { n-1-i } else { i };
+            let next = def_kinds(&p,&out,at);
+            if next != out[at] { out[at] = next; changed = true; }
+        }
+        down = !down;
+    }
+    out
+}
+
+// The state for checking one program.
+pub fn start(p: &Image) -> Check uses alloc {
+    let mut v = begin();
+    let kinds = definition_kinds(&p);
+    vec_extend_from_slice(&mut v.kinds,&kinds);
+    v
+}
+
+pub fn is_copy(p: &Image, v: &Check, ty: u64) -> bool { type_kinds(&p,&v.kinds,ty) & KIND_COPY != 0 }
+pub fn is_linear(p: &Image, v: &Check, ty: u64) -> bool { type_kinds(&p,&v.kinds,ty) & KIND_LINEAR != 0 }
+pub fn copies(p: &Image, v: &Check, f: Form) -> bool { form_kinds(&p,&v.kinds,f) & KIND_COPY != 0 }
+pub fn linear(p: &Image, v: &Check, f: Form) -> bool { form_kinds(&p,&v.kinds,f) & KIND_LINEAR != 0 }
+pub fn owning(p: &Image, v: &Check, f: Form) -> bool { form_kinds(&p,&v.kinds,f) & KIND_OWNS != 0 }
+// Whether a value may own storage that a Drop releases, or is linear.
+pub fn needs_drop(p: &Image, v: &Check, ty: u64) -> bool { type_kinds(&p,&v.kinds,ty) & KIND_OWNS != 0 }
+
+// Whether a Mutex, Atomic or Task occurs in the type, below the
+// specification containers too.
+pub fn contains_handle(p: &Image, v: &Check, ty: u64, fuel: usize) -> bool
+    decreases fuel
+{
+    assert fuel > 0;
+    let k = tag(&p,ty);
+    if k == TY_SEQ || k == TY_MATHSET { return contains_handle(&p,&v,payload(&p,ty),fuel-1); }
+    if k == TY_MATHMAP {
+        return contains_handle(&p,&v,get(&p,payload(&p,ty),MAPTY_0),fuel-1) || contains_handle(&p,&v,get(&p,payload(&p,ty),MAPTY_1),fuel-1);
+    }
+    type_kinds(&p,&v.kinds,ty) & KIND_HANDLE != 0
+}
+
+// ---- Formation -------------------------------------------------------------
+
+// What a position admits: the types int, nat, Seq, Map and Set (SPEC) and
+// a slice at the top (SLICE), the referent of a reference parameter, a
+// refinement base or a specification position.
+pub const EXEC: u64 = 0;
+pub const SPEC: u64 = 1;
+pub const SLICE: u64 = 2;
+pub const SPEC_SLICE: u64 = 3;
+
+fn ill(p: &Image, v: &mut Check, ty: u64, span: u64, what: &[u8], a: u64, b: u64, c: u64, text: &[u8]) uses alloc {
+    if v.quiet { return; }
+    open(&mut v,901,span);
+    say(&p,&mut v,&what,a,b,c);
+    say(&p,&mut v,b": type `%t`: ",ty,0,0);
+    say(&p,&mut v,&text,0,0,0);
+    close(&mut v);
+}
+
+// Check one type. The template `what` with its arguments names the position.
+pub fn wf_ty(p: &Image, v: &mut Check, ty: u64, admits: u64, span: u64, what: &[u8], a: u64, b: u64, c: u64) -> bool uses alloc {
+    wf(&p,&mut v,ty,admits,span,&what,a,b,c,1024)
+}
+
+fn wf(p: &Image, v: &mut Check, ty: u64, admits: u64, span: u64, what: &[u8], a: u64, b: u64, c: u64, fuel: usize) -> bool uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let k = tag(&p,ty);
+    let math = admits & SPEC;
+    let slice = admits & SLICE != 0;
+    if k == TY_UNIT || k == TY_BOOL || k == TY_INT || k == TY_BIGINT || k == TY_BIGUINT { return true; }
+    if k == TY_ARRAY {
+        if get(&p,payload(&p,ty),1) > 65535 { ill(&p,&mut v,ty,span,&what,a,b,c,b"array length exceeds 65535"); return false; }
+        return wf(&p,&mut v,ty_child(&p,ty),EXEC,span,&what,a,b,c,fuel-1);
+    }
+    if k == TY_SLICE {
+        if !slice {
+            ill(&p,&mut v,ty,span,&what,a,b,c,b"a slice occurs only behind a loan (the referent of a reference parameter) or as a refinement base");
+            return false;
+        }
+        return wf(&p,&mut v,payload(&p,ty),EXEC,span,&what,a,b,c,fuel-1);
+    }
+    // In a specification an Option may carry a specification value, the
+    // result of Map::get.
+    if k == TY_OPTION { return wf(&p,&mut v,payload(&p,ty),math,span,&what,a,b,c,fuel-1); }
+    if k == TY_BOX || k == TY_VEC || k == TY_SHARED || k == TY_MUTEX || k == TY_TASK {
+        return wf(&p,&mut v,payload(&p,ty),EXEC,span,&what,a,b,c,fuel-1);
+    }
+    if k == TY_ATOMIC {
+        if !wf(&p,&mut v,payload(&p,ty),EXEC,span,&what,a,b,c,fuel-1) { return false; }
+        if strip_tag(&p,payload(&p,ty)) == TY_INT { return true; }
+        ill(&p,&mut v,ty,span,&what,a,b,c,b"the content of `Atomic` must be an integer type or a refinement of one");
+        return false;
+    }
+    if k == TY_STRUCT {
+        if struct_def(&p,payload(&p,ty)) != 0 { return true; }
+        ill(&p,&mut v,ty,span,&what,a,b,c,b"does not name a struct definition");
+        return false;
+    }
+    if k == TY_ENUM {
+        if enum_def(&p,payload(&p,ty)) != 0 { return true; }
+        ill(&p,&mut v,ty,span,&what,a,b,c,b"does not name an enum definition");
+        return false;
+    }
+    if k == TY_REFINED {
+        if refine_def(&p,payload(&p,ty)) == 0 {
+            ill(&p,&mut v,ty,span,&what,a,b,c,b"does not name a refinement definition");
+            return false;
+        }
+        // A refinement of a slice stays behind loans, like the slice.
+        if slice || strip_tag(&p,ty) != TY_SLICE { return true; }
+        ill(&p,&mut v,ty,span,&what,a,b,c,b"a refinement of a slice occurs only behind a loan");
+        return false;
+    }
+    if math == 0 {
+        ill(&p,&mut v,ty,span,&what,a,b,c,b"a specification-only type in an executable position");
+        return false;
+    }
+    if k == TY_SEQ || k == TY_MATHSET { return wf(&p,&mut v,payload(&p,ty),SPEC,span,&what,a,b,c,fuel-1); }
+    if k != TY_MATHMAP { return true; }
+    wf(&p,&mut v,get(&p,payload(&p,ty),MAPTY_0),SPEC,span,&what,a,b,c,fuel-1)
+        && wf(&p,&mut v,get(&p,payload(&p,ty),MAPTY_1),SPEC,span,&what,a,b,c,fuel-1)
+}
+
+// ---- Graphs ----------------------------------------------------------------
+
+// The edges of node i are edges[starts[i]..starts[i+1]].
+pub struct Graph { pub starts: Vec<usize>, pub edges: Vec<usize> }
+
+pub fn new_graph() -> Graph uses alloc {
+    let mut g = Graph { starts: vec_new(), edges: vec_new() };
+    vec_push(&mut g.starts,0usize);
+    g
+}
+
+pub fn end_node(g: &mut Graph) uses alloc {
+    let end = g.edges.len();
+    vec_push(&mut g.starts,end);
+}
+
+fn numbers(n: usize, value: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let ok = vec_try_reserve(&mut out,n);
+    assert ok;
+    for i in 0usize..n { vec_push(&mut out,value); }
+    out
+}
+
+// The strongly connected component of every node, numbered so that a
+// component comes after those it depends on. Edges to missing nodes are
+// ignored. This is Tarjan's traversal with explicit frames.
+pub fn components(g: &Graph) -> Vec<usize> uses alloc {
+    let n = g.starts.len()-1;
+    let free = n+1;
+    let mut index = numbers(n,free);
+    let mut low = numbers(n,0);
+    let mut out = numbers(n,free);
+    // The active nodes, and for each frame its node and next edge.
+    let mut active = numbers(n,0);
+    let mut nodes = numbers(n,0);
+    let mut nexts = numbers(n,0);
+    let mut count = 0usize;
+    let mut found = 0usize;
+    let mut live = 0usize;
+    for root in 0usize..n {
+        if index[root] != free { continue; }
+        let mut depth = 1usize;
+        nodes[0] = root;
+        nexts[0] = g.starts[root];
+        while depth > 0 {
+            let u = nodes[depth-1];
+            if index[u] == free {
+                index[u] = count;
+                low[u] = count;
+                count += 1;
+                active[live] = u;
+                live += 1;
+            }
+            let at = nexts[depth-1];
+            if at < g.starts[u+1] {
+                nexts[depth-1] = at+1;
+                let w = g.edges[at];
+                if w >= n { continue; }
+                if index[w] == free {
+                    nodes[depth] = w;
+                    nexts[depth] = g.starts[w];
+                    depth += 1;
+                } else if out[w] == free && index[w] < low[u] { low[u] = index[w]; }
+                continue;
+            }
+            depth -= 1;
+            if depth > 0 {
+                let parent = nodes[depth-1];
+                if low[u] < low[parent] { low[parent] = low[u]; }
+            }
+            if low[u] != index[u] { continue; }
+            let mut more = true;
+            while more {
+                live -= 1;
+                out[active[live]] = found;
+                more = active[live] != u;
+            }
+            found += 1;
+        }
+    }
+    out
+}
+
+// The nodes on a cycle: in a component of several nodes or with an edge to
+// themselves.
+pub fn on_cycle(g: &Graph) -> Vec<u8> uses alloc {
+    let n = g.starts.len()-1;
+    let component = components(&g);
+    let mut sizes = numbers(n,0);
+    for i in 0usize..n { sizes[component[i]] += 1; }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..n {
+        let mut cyclic = sizes[component[i]] > 1;
+        for k in g.starts[i]..g.starts[i+1] { if g.edges[k] == i { cyclic = true; } }
+        vec_push(&mut out,if cyclic { 1u8 } else { 0u8 });
+    }
+    out
+}
+
+// ---- The type table --------------------------------------------------------
+
+// The definitions that a value of the type contains with no Box or Vec in
+// between. A slice is never stored.
+fn by_value(p: &Image, ty: u64, g: &mut Graph) uses alloc {
+    let mut at = ty;
+    loop_types(&p,&mut at);
+    if at != 0 { vec_push(&mut g.edges,payload(&p,at) as usize); }
+}
+
+// Go to the definition that `at` contains by value, or to zero.
+fn loop_types(p: &Image, at: &mut u64) {
+    while at != 0 {
+        let k = tag(&p,at);
+        if k >= TY_STRUCT && k <= TY_REFINED { return; }
+        if k == TY_BOX || k == TY_VEC || k == TY_SLICE || k == TY_SEQ || k == TY_MATHMAP || k == TY_MATHSET { at = 0; return; }
+        at = ty_child(&p,at);
+    }
+}
+
+// The refinements whose base is, through other refinements, a cycle.
+fn cyclic_aliases(p: &Image) -> Vec<u8> uses alloc {
+    let n = type_count(&p);
+    // 0 not visited, 1 on the path, 2 reaches a base, 3 cyclic.
+    let mut state: Vec<u8> = vec_new();
+    for i in 0usize..n { vec_push(&mut state,0u8); }
+    for root in 0usize..n {
+        let mut last = 0u8;
+        for pass in 0usize..2 {
+            // The first pass finds how the path ends, the second marks it.
+            let mut i = root;
+            while i < n && state[i] == (pass as u8) {
+                state[i] = if pass == 0 { 1u8 } else { last };
+                let def = refine_def(&p,i as u64);
+                if def == 0 || tag(&p,get(&p,def,REFINEDEF_BASE)) != TY_REFINED { i = n; break; }
+                i = payload(&p,get(&p,def,REFINEDEF_BASE)) as usize;
+            }
+            if pass == 0 { last = if i < n && (state[i] == 1 || state[i] == 3) { 3u8 } else { 2u8 }; }
+        }
+    }
+    state
+}
+
+pub fn type_table(p: &Image, v: &mut Check) uses alloc {
+    let n = type_count(&p);
+    for i in 0usize..n {
+        let def = type_def(&p,i as u64);
+        let k = tag(&p,def);
+        let d = payload(&p,def);
+        let name = def_name(&p,def);
+        if k == TYPEDEF_REFINE {
+            let span = get(&p,d,REFINEDEF_SPAN);
+            span_ok(&p,&mut v,span,b"type #%n %q",i as u64,name);
+            let ok = wf_ty(&p,&mut v,get(&p,d,REFINEDEF_BASE),SLICE,span,b"refinement %q, base type",name,0,0);
+        } else if k == TYPEDEF_STRUCT {
+            let span = get(&p,d,STRUCTDEF_SPAN);
+            span_ok(&p,&mut v,span,b"type #%n %q",i as u64,name);
+            reset(&mut v.once);
+            let fields = get(&p,d,STRUCTDEF_FIELDS);
+            for j in 0usize..len(&p,fields) {
+                let f = item(&p,fields,j);
+                let field = get(&p,f,FIELDDEF_NAME);
+                if !insert(&mut v.once,field) { err(&p,&mut v,901,span,b"struct %q: duplicate field `%s`",name,field,0); }
+                let ok = wf_ty(&p,&mut v,get(&p,f,FIELDDEF_TY),EXEC,span,b"struct %q, field `%s`",name,field,0);
+            }
+            if get(&p,d,STRUCTDEF_COPY) == 1 && get(&p,d,STRUCTDEF_LINEAR) == 1 {
+                err(&p,&mut v,901,span,b"struct %q is both Copy and linear",name,0,0);
+            }
+            if get(&p,d,STRUCTDEF_ORIGIN) == TYPEORIGIN_FNTYPE+1 {
+                err(&p,&mut v,901,span,b"struct %q: origin `FnType` belongs to an enum",name,0,0);
+            }
+        } else { enum_table(&p,&mut v,i as u64,d); }
+    }
+    // An alias is invalid even if its chain only leads into a cycle.
+    let aliases = cyclic_aliases(&p);
+    for i in 0usize..n {
+        if aliases[i] == 3 { err(&p,&mut v,901,0,b"refinement %q is cyclic",type_name(&p,i as u64),0,0); }
+    }
+    if !clean(&v) { return; }
+    // No definition reaches itself without a Box or Vec in between.
+    let mut g = new_graph();
+    for i in 0usize..n {
+        let def = type_def(&p,i as u64);
+        let d = payload(&p,def);
+        if tag(&p,def) == TYPEDEF_REFINE { by_value(&p,get(&p,d,REFINEDEF_BASE),&mut g); }
+        else if tag(&p,def) == TYPEDEF_STRUCT {
+            let fields = get(&p,d,STRUCTDEF_FIELDS);
+            for j in 0usize..len(&p,fields) { by_value(&p,get(&p,item(&p,fields,j),FIELDDEF_TY),&mut g); }
+        } else {
+            let rows = get(&p,d,ENUMDEF_PAYLOADS);
+            for r in 0usize..len(&p,rows) {
+                let fields = item(&p,rows,r);
+                for j in 0usize..len(&p,fields) { by_value(&p,item(&p,fields,j),&mut g); }
+            }
+        }
+        end_node(&mut g);
+    }
+    let recursive = on_cycle(&g);
+    for i in 0usize..n {
+        if recursive[i] == 0 { continue; }
+        let k = tag(&p,type_def(&p,i as u64));
+        open(&mut v,901,0);
+        if k == TYPEDEF_STRUCT { say(&p,&mut v,b"struct",0,0,0); }
+        if k == TYPEDEF_ENUM { say(&p,&mut v,b"enum",0,0,0); }
+        if k == TYPEDEF_REFINE { say(&p,&mut v,b"refinement",0,0,0); }
+        say(&p,&mut v,b" %q contains itself by value (recursion only through `Box` or `Vec`)",type_name(&p,i as u64),0,0);
+        close(&mut v);
+    }
+    if !clean(&v) { return; }
+    for i in 0usize..n {
+        let d = struct_def(&p,i as u64);
+        if d == 0 || get(&p,d,STRUCTDEF_COPY) == 0 { continue; }
+        let fields = get(&p,d,STRUCTDEF_FIELDS);
+        for j in 0usize..len(&p,fields) {
+            let f = item(&p,fields,j);
+            if is_copy(&p,&v,get(&p,f,FIELDDEF_TY)) { continue; }
+            err(&p,&mut v,901,get(&p,d,STRUCTDEF_SPAN),b"struct %q derives Copy but field `%s` is not Copy",get(&p,d,STRUCTDEF_NAME),get(&p,f,FIELDDEF_NAME),0);
+        }
+    }
+}
+
+fn enum_table(p: &Image, v: &mut Check, id: u64, d: u64) uses alloc {
+    let name = get(&p,d,ENUMDEF_NAME);
+    let span = get(&p,d,ENUMDEF_SPAN);
+    span_ok(&p,&mut v,span,b"type #%n %q",id,name);
+    let names = get(&p,d,ENUMDEF_VARIANTS);
+    if names == 0 { err(&p,&mut v,901,span,b"enum %q has no variants",name,0,0); }
+    reset(&mut v.once);
+    for j in 0usize..len(&p,names) {
+        let one = item(&p,names,j);
+        if !insert(&mut v.once,one) { err(&p,&mut v,901,span,b"enum %q: duplicate variant `%s`",name,one,0); }
+    }
+    // The table is absent when no variant has fields, else one list each.
+    let rows = get(&p,d,ENUMDEF_PAYLOADS);
+    if rows != 0 {
+        if len(&p,rows) != len(&p,names) {
+            err(&p,&mut v,901,span,b"enum %q: %n payload lists for %n variants",name,len(&p,rows) as u64,len(&p,names) as u64);
+        } else if !has_payloads(&p,d) {
+            err(&p,&mut v,901,span,b"enum %q: `payloads` must be empty when no variant has fields",name,0,0);
+        }
+    }
+    for k in 0usize..len(&p,rows) {
+        let fields = item(&p,rows,k);
+        for j in 0usize..len(&p,fields) {
+            let ok = wf_ty(&p,&mut v,item(&p,fields,j),EXEC,span,b"enum %q, variant %n field %n",name,k as u64,j as u64);
+        }
+    }
+    let origin = get(&p,d,ENUMDEF_ORIGIN);
+    if origin == TYPEORIGIN_TUPLE+1 { err(&p,&mut v,901,span,b"enum %q: origin Tuple belongs to a struct",name,0,0); }
+    if origin == TYPEORIGIN_CLOSURE+1 { err(&p,&mut v,901,span,b"enum %q: origin Closure belongs to a struct",name,0,0); }
+}

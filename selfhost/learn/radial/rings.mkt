@@ -1,5 +1,5 @@
 // Find the center, even degree and fewest cutoffs of a radial function on
-// a square grid of at most 256 by 256 points. For a fixed center and degree
+// a grid of at most 256 by 256 points. For a fixed center and degree
 // the cutoffs needed are exactly the label changes in score order.
 use draw::gap;
 
@@ -49,18 +49,27 @@ pub fn push(data: &mut Data, x: usize, y: usize, label: u64) -> bool uses alloc 
     true
 }
 
-// Byte grids list x fastest. Smaller grids list y fastest, the order used
-// when the recorded results were made.
-pub fn pool_x(side: usize, index: usize) -> usize {
-    if side == WIDTH { index % side } else { index / side }
+// All points of a grid in a fixed order. x changes fastest when `across`
+// is set and y otherwise.
+#[derive(Copy)]
+pub struct Area { pub width: usize, pub height: usize, pub across: bool }
+
+// The panels list y fastest on small grids, the order used when their
+// recorded results were made.
+pub fn square(side: usize) -> Area { Area { width: side, height: side, across: side == WIDTH } }
+
+pub fn size(area: Area) -> usize { area.width * area.height }
+
+pub fn pool_x(area: Area, index: usize) -> usize {
+    if area.across { index % area.width } else { index / area.height }
 }
 
-pub fn pool_y(side: usize, index: usize) -> usize {
-    if side == WIDTH { index / side } else { index % side }
+pub fn pool_y(area: Area, index: usize) -> usize {
+    if area.across { index / area.width } else { index % area.height }
 }
 
-pub fn pool_index(side: usize, x: usize, y: usize) -> usize {
-    if side == WIDTH { x + side * y } else { x * side + y }
+pub fn pool_index(area: Area, x: usize, y: usize) -> usize {
+    if area.across { x + area.width * y } else { x * area.height + y }
 }
 
 pub fn numbers(count: usize) -> Vec<u64> uses alloc {
@@ -91,21 +100,21 @@ pub fn powers() -> Vec<u64> uses alloc {
 }
 
 // Coordinates are numbered by degree, then x, then y of the center.
-pub fn axes(side: usize) -> usize { 3 * side * side }
+pub fn axes(area: Area) -> usize { 3 * size(area) }
 
-pub fn row_of(side: usize, axis: usize) -> usize { axis / (side * side) * WIDTH }
-pub fn x_of(side: usize, axis: usize) -> usize { axis / side % side }
-pub fn y_of(side: usize, axis: usize) -> usize { axis % side }
+pub fn row_of(area: Area, axis: usize) -> usize { axis / size(area) * WIDTH }
+pub fn x_of(area: Area, axis: usize) -> usize { axis / area.height % area.width }
+pub fn y_of(area: Area, axis: usize) -> usize { axis % area.height }
 
 pub fn score(pow: &[u64], row: usize, h: usize, k: usize, x: usize, y: usize) -> u64 {
     pow[row + gap(x, h)] + pow[row + gap(y, k)]
 }
 
 // Keep a score with its class in the low three bits.
-fn keys(pow: &[u64], side: usize, axis: usize, points: &[u64], from: usize, to: usize, out: &mut [u64]) {
-    let row = row_of(side, axis);
-    let h = x_of(side, axis);
-    let k = y_of(side, axis);
+fn keys(pow: &[u64], area: Area, axis: usize, points: &[u64], from: usize, to: usize, out: &mut [u64]) {
+    let row = row_of(area, axis);
+    let h = x_of(area, axis);
+    let k = y_of(area, axis);
     for i in from..to {
         let point = points[i] as usize;
         let z = score(&pow, row, h, k, point % WIDTH, point / WIDTH % WIDTH);
@@ -147,28 +156,28 @@ fn changes(items: &[u64], count: usize, limit: usize) -> usize {
 }
 
 // A prefix gives a lower bound, so most coordinates fail on 16 points.
-pub fn cost(pow: &[u64], side: usize, axis: usize, points: &[u64], limit: usize, scratch: &mut [u64]) -> usize {
+pub fn cost(pow: &[u64], area: Area, axis: usize, points: &[u64], limit: usize, scratch: &mut [u64]) -> usize {
     let mut from = 0usize;
     let mut end = 16usize;
     while end < points.len() {
-        keys(&pow, side, axis, &points, from, end, &mut scratch);
+        keys(&pow, area, axis, &points, from, end, &mut scratch);
         let bound = changes(&scratch, end, limit);
         if bound == NONE { return NONE; }
         from = end;
         end = end * 8;
     }
-    keys(&pow, side, axis, &points, from, points.len(), &mut scratch);
+    keys(&pow, area, axis, &points, from, points.len(), &mut scratch);
     changes(&scratch, points.len(), limit)
 }
 
 // Describe a coordinate that fits all points.
-pub fn describe(pow: &[u64], side: usize, axis: usize, points: &[u64], scratch: &mut [u64], out: &mut [u64], base: usize) {
+pub fn describe(pow: &[u64], area: Area, axis: usize, points: &[u64], scratch: &mut [u64], out: &mut [u64], base: usize) {
     let count = points.len();
-    keys(&pow, side, axis, &points, 0, count, &mut scratch);
+    keys(&pow, area, axis, &points, 0, count, &mut scratch);
     let mut current = lowest(&scratch, count);
-    out[base + ROW] = row_of(side, axis) as u64;
-    out[base + CENTER_X] = x_of(side, axis) as u64;
-    out[base + CENTER_Y] = y_of(side, axis) as u64;
+    out[base + ROW] = row_of(area, axis) as u64;
+    out[base + CENTER_X] = x_of(area, axis) as u64;
+    out[base + CENTER_Y] = y_of(area, axis) as u64;
     out[base + FIRST] = current & 7;
     let mut n = 0usize;
     let mut next = following(&scratch, count, current);
@@ -208,25 +217,24 @@ pub fn predict(pow: &[u64], profile: &[u64], x: usize, y: usize) -> usize {
     class as usize
 }
 
-fn middle_distance(side: usize, axis: usize) -> usize {
-    let c = (side - 1) / 2;
-    let dx = gap(x_of(side, axis), c);
-    let dy = gap(y_of(side, axis), c);
+fn middle_distance(area: Area, axis: usize) -> usize {
+    let dx = gap(x_of(area, axis), (area.width - 1) / 2);
+    let dy = gap(y_of(area, axis), (area.height - 1) / 2);
     dx * dx + dy * dy
 }
 
 // Prefer the fewest cutoffs, then the middle of the grid, then the lowest
 // degree and the nearest center. The points must show at least two labels.
-pub fn fit(pow: &[u64], side: usize, data: &Data, scratch: &mut [u64]) -> usize {
+pub fn fit(pow: &[u64], area: Area, data: &Data, scratch: &mut [u64]) -> usize {
     let mut best = NONE;
     let mut best_key = usize::MAX;
     let mut limit = MAX_CUTS;
     let least = data.values.len() - 1;
-    for axis in 0usize..axes(side) {
-        let n = cost(&pow, side, axis, &data.points, limit, &mut scratch);
+    for axis in 0usize..axes(area) {
+        let n = cost(&pow, area, axis, &data.points, limit, &mut scratch);
         if n != NONE {
-            let far = middle_distance(side, axis);
-            let degree = axis / (side * side);
+            let far = middle_distance(area, axis);
+            let degree = axis / size(area);
             let off = if far == 0 { 0usize } else { 1usize };
             let key = ((n * 2 + off) * 4 + degree) * 0x1000000 + far;
             if key < best_key {
@@ -289,6 +297,7 @@ fn a_full_grid_identifies_sixth_powers_and_four_cutoffs() uses alloc {
     // (13,13) lies on the last boundary and (14,7) outside it. A second or
     // fourth power would reverse their order.
     let side = 15usize;
+    let area = square(side);
     let pow = powers();
     let mut data = empty();
     let mut scratch = numbers(side * side);
@@ -304,10 +313,10 @@ fn a_full_grid_identifies_sixth_powers_and_four_cutoffs() uses alloc {
             assert push(&mut data, x, y, label);
         }
     }
-    let axis = fit(&pow, side, &data, &mut scratch);
-    assert row_of(side, axis) == 2 * WIDTH && x_of(side, axis) == 7 && y_of(side, axis) == 7;
+    let axis = fit(&pow, area, &data, &mut scratch);
+    assert row_of(area, axis) == 2 * WIDTH && x_of(area, axis) == 7 && y_of(area, axis) == 7;
     let mut profile = [0u64; 23];
-    describe(&pow, side, axis, &data.points, &mut scratch, &mut profile, 0);
+    describe(&pow, area, axis, &data.points, &mut scratch, &mut profile, 0);
     assert profile[COUNT] == 4;
     for i in 0usize..4 { assert profile[LOW + i] == ends[i]; }
     for i in 0usize..data.points.len() {
@@ -319,16 +328,17 @@ fn a_full_grid_identifies_sixth_powers_and_four_cutoffs() uses alloc {
 #[test]
 fn a_seventh_boundary_and_mixed_scores_are_refused() uses alloc {
     let side = 32usize;
+    let area = square(side);
     let pow = powers();
     let mut scratch = numbers(side);
     let mut data = empty();
     for x in 0usize..8 { assert push(&mut data, x, 0, (x % 2) as u64); }
     // Along a line from the corner there are seven changes.
-    assert cost(&pow, side, 0, &data.points, MAX_CUTS, &mut scratch) == NONE;
+    assert cost(&pow, area, 0, &data.points, MAX_CUTS, &mut scratch) == NONE;
     let mut six = empty();
     for x in 0usize..7 { assert push(&mut six, x, 0, (x % 2) as u64); }
-    assert cost(&pow, side, 0, &six.points, MAX_CUTS, &mut scratch) == 6;
-    assert cost(&pow, side, 0, &six.points, 5, &mut scratch) == NONE;
+    assert cost(&pow, area, 0, &six.points, MAX_CUTS, &mut scratch) == 6;
+    assert cost(&pow, area, 0, &six.points, 5, &mut scratch) == NONE;
     let mut many = empty();
     for x in 0usize..7 { assert push(&mut many, x, 0, x as u64); }
     assert !push(&mut many, 7, 0, 7);

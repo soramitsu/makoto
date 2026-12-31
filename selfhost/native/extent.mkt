@@ -1,0 +1,102 @@
+// Sizes and offsets of every type in memory, as CONTRACT.md specifies
+// them. Nothing else in the native backend knows a layout. The C text gets
+// its layout from the C compiler, and tests/layout.sh compares the two.
+use core::Core;
+use core::NONE;
+
+// A slice, a pointer to its elements and their number.
+pub const SLICE_LENGTH: usize = 8;
+// A vector, a pointer, the length and the capacity.
+pub const VEC_LENGTH: usize = 8;
+pub const VEC_CAPACITY: usize = 16;
+pub const VEC_SIZE: usize = 24;
+// An enum, one 128-bit word.
+pub const ENUM_SIZE: usize = 16;
+
+fn round(at: usize, unit: usize) -> usize { (at + unit - 1) / unit * unit }
+
+fn larger(a: usize, b: usize) -> usize {
+    if a > b { return a; }
+    return b;
+}
+
+pub fn align(c: &Core, ty: usize) -> usize {
+    let what = core::shape(&c, ty);
+    if what == 0 {
+        let bits = core::width(ty);
+        if bits == 0 { return 1; }
+        return bits / 8;
+    }
+    if what == core::ENUM { return ENUM_SIZE; }
+    if what == core::VEC || what == core::SLICE { return 8; }
+    if what == core::ARRAY || what == core::OPTION { return align(&c, core::element(&c, ty)); }
+    let d = core::definition(&c, ty);
+    let count = core::member_count(&c, d);
+    let mut most: usize = 1;
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        most = larger(most, align(&c, core::field_type(&c, d, i)));
+        i += 1;
+    }
+    return most;
+}
+
+/// The bytes of a value, a multiple of its alignment. The value () takes
+/// one byte inside an option and none elsewhere.
+pub fn size(c: &Core, ty: usize) -> usize {
+    let what = core::shape(&c, ty);
+    if what == 0 {
+        let bits = core::width(ty);
+        if bits == 0 { return 1; }
+        return bits / 8;
+    }
+    if what == core::ENUM { return ENUM_SIZE; }
+    if what == core::VEC { return VEC_SIZE; }
+    if what == core::SLICE { return 16; }
+    if what == core::ARRAY { return core::array_length(&c, ty) * size(&c, core::element(&c, ty)); }
+    if what == core::OPTION {
+        let inner = core::element(&c, ty);
+        let mut end = payload(&c, ty) + size(&c, inner);
+        // The host error that the seed keeps beside a vector of bytes.
+        if core::shape(&c, inner) == core::VEC && core::element(&c, inner) == core::U8 { end += 8; }
+        return round(end, align(&c, ty));
+    }
+    let d = core::definition(&c, ty);
+    return round(field(&c, d, core::member_count(&c, d)), align(&c, ty));
+}
+
+/// The offset of the value inside an option. Its byte 0 is 1 for Some.
+pub fn payload(c: &Core, ty: usize) -> usize { align(&c, core::element(&c, ty)) }
+
+/// The offset of field i of a struct, or the end of the last field.
+pub fn field(c: &Core, d: usize, i: usize) -> usize {
+    let count = core::member_count(&c, d);
+    let mut at: usize = 0;
+    let mut k: usize = 0;
+    while k < count
+        decreases count - k
+    {
+        let ty = core::field_type(&c, d, k);
+        at = round(at, align(&c, ty));
+        if k == i { return at; }
+        at += size(&c, ty);
+        k += 1;
+    }
+    return at;
+}
+
+/// The offset of field k in the payload of variant i of an enum. Byte 0
+/// is i + 1, and the payload follows without gaps.
+pub fn packed(c: &Core, d: usize, i: usize, k: usize) -> usize {
+    let mut at: usize = 1;
+    let mut j: usize = 0;
+    while j < k
+        decreases k - j
+    {
+        at += size(&c, core::payload_type(&c, d, i, j));
+        j += 1;
+    }
+    return at;
+}

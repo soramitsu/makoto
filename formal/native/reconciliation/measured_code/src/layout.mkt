@@ -35,7 +35,8 @@ fn segment(doc:&[u8], raw:&[u8], name:&[u8]) -> Option<usize> uses alloc {
     let mut at = rows.len();
     for i in 0usize..rows.len() {
         if i >= rows.len() { return None; }
-        if named(&raw,value(&doc,rows[i],0)?,&name) {
+        let offset = value(&doc,rows[i],0)?;
+        if named(&raw,offset,&name) {
             if at != rows.len() { return None; }
             at = i;
         }
@@ -51,10 +52,15 @@ fn section(doc:&[u8], raw:&[u8], seg:&[u8], name:&[u8]) -> Option<Area> uses all
     for i in 0usize..rows.len() {
         if i >= rows.len() { return None; }
         let row = rows[i];
-        if value(&doc,row,0)? != group as u64 || !named(&raw,value(&doc,row,1)?,&name) { continue; }
+        if value(&doc,row,0)? != group as u64 { continue; }
+        let offset = value(&doc,row,1)?;
+        if !named(&raw,offset,&name) { continue; }
         if found != None { return None; }
-        found = Some(Area { address:value(&doc,row,2)?, file:value(&doc,row,4)?,
-                           size:value(&doc,row,3)?, backed:value(&doc,row,5)? == 1 });
+        let address = value(&doc,row,2)?;
+        let file = value(&doc,row,4)?;
+        let size = value(&doc,row,3)?;
+        let backed = value(&doc,row,5)?;
+        found = Some(Area { address:address, file:file, size:size, backed:backed == 1 });
     }
     found
 }
@@ -75,7 +81,8 @@ fn clean(doc:&[u8], address:u64, size:u64) -> Option<()> uses alloc {
     let rows = array_offsets(&doc,field(&doc,0,b"patches"))?;
     for i in 0usize..rows.len() {
         if i >= rows.len() { return None; }
-        if intersects(address,size,value(&doc,rows[i],0)?,8) { return None; }
+        let at = value(&doc,rows[i],0)?;
+        if intersects(address,size,at,8) { return None; }
     }
     Some(())
 }
@@ -101,8 +108,10 @@ pub fn text(doc:&[u8], raw:&[u8], pc:u64, size:u64) -> Option<Vec<u8>> {
     if size == 0 || raw.len() == 0 { return None; }
     let i = segment(&doc,&raw,b"__TEXT")?;
     let row = item(&doc,field(&doc,0,b"segments"),i);
-    let area = Area { address:value(&doc,row,1)?, file:value(&doc,row,3)?,
-                      size:value(&doc,row,4)?, backed:true };
+    let address = value(&doc,row,1)?;
+    let file = value(&doc,row,3)?;
+    let length = value(&doc,row,4)?;
+    let area = Area { address:address, file:file, size:length, backed:true };
     clean(&doc,pc,size)?;
     bytes(&raw,area,pc,size)
 }
@@ -232,11 +241,21 @@ fn without(doc:&[u8], target:u64, bind:bool) -> Option<Vec<u8>> uses alloc {
     let rows = array_offsets(&doc,pos)?;
     for i in 0usize..rows.len() {
         if i >= rows.len() { return None; }
-        if value(&doc,rows[i],0)? == target && (std::json::count(&doc,rows[i])? == 5) == bind {
+        if value(&doc,rows[i],0)? != target { continue; }
+        let fields = std::json::count(&doc,rows[i])?;
+        if (fields == 5) == bind {
             return std::json_edit::remove_item(&doc,pos,i);
         }
     }
     None
+}
+
+fn valid_entries(raw:&[u8], code:&[u8]) -> bool uses alloc {
+    match entries(&raw,&code) { Some(_) => true, None => false, }
+}
+
+fn valid_rebases(doc:&[u8]) -> bool uses alloc {
+    match rebases(&doc) { Some(_) => true, None => false, }
 }
 
 // The independent edit producer supplies the slot and replacement. Change
@@ -248,14 +267,14 @@ pub fn changes(doc:&[u8], raw:&[u8], code:&[u8], slot:u64, method:u64) -> Option
     let mut altered = copy(&raw[pos..pos+144])?;
     let ok = std::little_endian::store64(&mut altered,40,method);
     if !ok { return None; }
-    match entries(&altered,&code) { Some(_) => { return None; }, None => (), }
+    if valid_entries(&altered,&code) { return None; }
     let missing = without(&doc,slot,false)?;
-    match rebases(&missing) { Some(_) => { return None; }, None => (), }
+    if valid_rebases(&missing) { return None; }
     let at = field(&doc,0,b"patches");
     let original = std::json_value::encoded(&doc,at)?;
     let both = std::json_array::concat(&original,b"[[4295345096,0,1,1,0]]")?;
     let conflict = std::json_edit::replace_value(&doc,at,&both)?;
-    match rebases(&conflict) { Some(_) => { return None; }, None => (), }
+    if valid_rebases(&conflict) { return None; }
     let unbound = without(&doc,GOT,true)?;
     if binding(&unbound,&raw) != None { return None; }
     Some(())

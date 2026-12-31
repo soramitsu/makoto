@@ -1,0 +1,142 @@
+// Workload numbers match the shared sequence timing report.
+pub const PULSE: usize = 3;
+pub const SUM: usize = 4;
+pub const POSITION: usize = 5;
+pub const SWAP: usize = 6;
+pub const NODES: usize = 7;
+
+// Only vertex zero sends a message. All n payloads count toward a
+// raw feature sum, independently of that self-loop.
+fn graph(input: &mut Vec<u64>, n: usize, x: u8) uses alloc {
+    assert n > 0 && n <= 4096 && vec_try_reserve(&mut input,n+6);
+    vec_push(&mut input,n as u64);
+    vec_push(&mut input,1u64);
+    vec_push(&mut input,0u64);
+    vec_push(&mut input,0u64);
+    for i in 0usize..n { vec_push(&mut input,x as u64); }
+    vec_push(&mut input,0u64);
+    vec_push(&mut input,0u64);
+}
+
+// The leaf carries both bytes. Alternate the incoming link at every
+// parent and use absolute postorder indices across the training forest.
+fn chain(input: &mut Vec<u64>, depth: usize, a: u8, b: u8) uses alloc {
+    assert depth > 0 && depth <= 262144 && vec_try_reserve(&mut input,4*depth);
+    for i in 0usize..depth {
+        let mut left = u64::MAX;
+        let mut right = u64::MAX;
+        if i > 0 {
+            let child = (input.len()/4-1) as u64;
+            if i%2 == 0 { left = child; } else { right = child; }
+        }
+        vec_push(&mut input,if i == 0 { a as u64 } else { 0u64 });
+        vec_push(&mut input,if i == 0 { b as u64 } else { 0u64 });
+        vec_push(&mut input,left);
+        vec_push(&mut input,right);
+    }
+}
+
+// Expected bytes come directly from the three teacher formulas. The
+// position marker appears once, even when the low byte wraps to zero.
+pub fn append(kind: usize, size: usize, a: u8, b: u8, n: usize,
+              input: &mut Vec<u64>, labels: &mut Vec<u8>) uses alloc {
+    assert kind >= PULSE && kind <= NODES;
+    if kind >= SWAP {
+        chain(&mut input,size,a,b);
+        assert n <= usize::MAX/2 && vec_try_reserve(&mut labels,2*n);
+        for i in 0usize..n {
+            vec_push(&mut labels,if i%2 == 0 { a } else { b });
+            vec_push(&mut labels,if i%2 == 0 { b } else { a });
+        }
+    } else {
+        graph(&mut input,size,a);
+        assert vec_try_reserve(&mut labels,n);
+        for i in 0usize..n {
+            if kind == POSITION {
+                vec_push(&mut labels,if i == 0 { 201u8 } else { (i%256) as u8 });
+            } else {
+                vec_push(&mut labels,if i%2 == 0 { a } else { 0u8 });
+            }
+        }
+    }
+}
+
+pub fn training(kind: usize, inputs: &mut Vec<u64>, labels: &mut Vec<u8>,
+                roots: &mut [usize], lengths: &mut [usize]) -> usize uses alloc {
+    if kind == PULSE {
+        let values = [6u8,0,3,5,2,17];
+        let horizons = [0usize,5,2,7,12,257];
+        for i in 0usize..6 {
+            lengths[i] = horizons[i];
+            append(kind,1,values[i],0,lengths[i],&mut inputs,&mut labels);
+        }
+        return 6;
+    }
+    if kind == SUM {
+        let sizes = [3usize,1,3,8,1];
+        let values = [0u8,7,2,4,2];
+        for i in 0usize..5 {
+            lengths[i] = sizes[i]*(values[i] as usize);
+            append(kind,sizes[i],values[i],0,lengths[i],&mut inputs,&mut labels);
+        }
+        return 5;
+    }
+    if kind == POSITION {
+        let horizons = [1usize,258,513];
+        for i in 0usize..3 {
+            lengths[i] = horizons[i];
+            append(kind,1,42,0,lengths[i],&mut inputs,&mut labels);
+        }
+        return 3;
+    }
+    let a = [8u8,0,3,5,12];
+    let b = [7u8,5,2,10,7];
+    let horizons = [0usize,3,7,5,260];
+    for i in 0usize..5 {
+        lengths[i] = if kind == SWAP { horizons[i] } else { i+1 };
+        append(kind,i+1,a[i],b[i],lengths[i],&mut inputs,&mut labels);
+        roots[i] = inputs.len()/4-1;
+    }
+    5
+}
+
+#[test]
+fn graph_teachers() uses alloc {
+    let mut input: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    append(SUM,3,2,0,6,&mut input,&mut labels);
+    assert data::valid(&input,1,0) && input[0] == 3 && input[1] == 1 && input[7] == 0;
+    let pulse = [2u8,0,2,0,2,0];
+    for i in 0usize..6 { assert labels[i] == pulse[i]; }
+    append(POSITION,1,42,0,513,&mut input,&mut labels);
+    assert labels.len() == 519 && labels[6] == 201 && labels[7] == 1;
+    assert labels[261] == 255 && labels[262] == 0 && labels[263] == 1 && labels[518] == 0;
+}
+
+#[test]
+fn pulse_horizons() uses alloc {
+    let mut inputs: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    let mut roots = [0usize;6];
+    let mut lengths = [0usize;6];
+    assert training(PULSE,&mut inputs,&mut labels,&mut roots,&mut lengths) == 6;
+    assert inputs.len() == 42 && inputs[4] == 6 && inputs[11] == 0;
+    assert lengths[0] == 0 && lengths[1] == 5 && lengths[5] == 257;
+    assert labels.len() == 283 && labels[4] == 0 && labels[5] == 3 && labels[6] == 0;
+    assert labels[26] == 17 && labels[281] == 0 && labels[282] == 17;
+}
+
+#[test]
+fn absolute_links_and_swaps() uses alloc {
+    let mut input: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    let mut roots = [0usize;5];
+    let mut lengths = [0usize;5];
+    assert training(SWAP,&mut input,&mut labels,&mut roots,&mut lengths) == 5;
+    assert input.len() == 60 && labels.len() == 550 && lengths[0] == 0 && lengths[4] == 260;
+    assert roots[0] == 0 && roots[1] == 2 && roots[2] == 5 && roots[4] == 14;
+    assert input[19] == 3 && input[22] == 4 && input[23] == u64::MAX;
+    let expected = [0u8,5,5,0,0,5,3,2,2,3];
+    for i in 0usize..expected.len() { assert labels[i] == expected[i]; }
+    assert labels[548] == 7 && labels[549] == 12;
+}

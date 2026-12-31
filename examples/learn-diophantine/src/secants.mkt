@@ -1,0 +1,371 @@
+fn value(x: BigInt, y: BigInt) -> BigInt {
+    x*x*x*x-2*x*x*x*y+12*x*x*y*y-96*x*y*y*y+128*y*y*y*y
+}
+
+fn point(points: &[BigInt], i: usize, sign: bool) -> parabola::Point {
+    let v = points[3*i+2];
+    parabola::Point { x: points[3*i], y: points[3*i+1], w: if sign { -v } else { v } }
+}
+
+fn add(points: &mut Vec<BigInt>, p: parabola::Point) uses alloc {
+    if p.y <= 0 { return; }
+    assert p.w*p.w == value(p.x,p.y);
+    for i in 0usize..points.len()/3 {
+        if points[3*i] == p.x && points[3*i+1] == p.y { return; }
+    }
+    assert vec_try_reserve(&mut points,3);
+    vec_push(&mut points,p.x); vec_push(&mut points,p.y); vec_push(&mut points,p.w);
+}
+
+// Q(t) = t² + (n/d)t + j/k through the two signed ordinates.
+// The leading terms of Q²-F cancel. Read the third root of the cubic.
+fn third(p: parabola::Point, q: parabola::Point) -> parabola::Point {
+    let a = p.w-p.x*p.x;
+    let b = q.w-q.x*q.x;
+    let n = a*q.y*q.y-b*p.y*p.y;
+    let d = p.y*q.y*(p.x*q.y-q.x*p.y);
+    if d == 0 || n+d == 0 { return parabola::Point { x: 0, y: 0, w: 0 }; }
+    let j = a*d-n*p.x*p.y;
+    let k = d*p.y*p.y;
+    let r = 12*d*d*k-n*n*k-2*j*d*d;
+    let s = 2*(n+d)*d*k;
+    let numerator = r*p.y*q.y-s*(p.x*q.y+q.x*p.y);
+    let denominator = s*p.y*q.y;
+    let z = interpolate::reduced(interpolate::Ratio { n: numerator, d: denominator });
+    let x = if z.d < 0 { -z.n } else { z.n };
+    let y = if z.d < 0 { -z.d } else { z.d };
+    let h = n*k*x*y+j*d*y*y;
+    assert h%(d*k) == 0;
+    let w = x*x+h/(d*k);
+    assert w*w == value(x,y);
+    parabola::Point { x: x, y: y, w: w }
+}
+
+fn small(points: &mut Vec<BigInt>) uses alloc {
+    for den in 1usize..65 {
+        for num in 0usize..129 {
+            let x = (num as i128)-64;
+            let y = den as i128;
+            if fraction::gcd(x,y) != 1 { continue; }
+            let w = fraction::root(x*x*x*x-2*x*x*x*y+12*x*x*y*y-96*x*y*y*y+128*y*y*y*y);
+            if w < 0 { continue; }
+            add(&mut points,parabola::Point { x: x as BigInt, y: y as BigInt, w: w as BigInt });
+        }
+    }
+}
+
+fn expand(points: &mut Vec<BigInt>, from: usize) uses alloc {
+    let end = points.len()/3;
+    for j in from..end {
+        for i in 0usize..j {
+            for sign in 0usize..4 {
+                let p = point(&points,i,sign&1 != 0);
+                let q = point(&points,j,sign&2 != 0);
+                add(&mut points,third(p,q));
+            }
+        }
+    }
+}
+
+// The same parameter order and exclusions as run(), with no extensions.
+pub fn parameters(selected: &mut Vec<BigInt>) uses alloc {
+    let mut points: Vec<BigInt> = vec_new();
+    small(&mut points);
+    let n = points.len()/3;
+    expand(&mut points,0);
+    expand(&mut points,n);
+    for i in 0usize..points.len()/3 {
+        let p = point(&points,i,false);
+        let cap = 10000000000000000BigInt;
+        if p.x < -cap || p.x > cap || p.y > cap { continue; }
+        if p.x == 4*p.y || p.x == -2*p.y || 3*p.x == 4*p.y { continue; }
+        add(&mut selected,p);
+    }
+    assert selected.len() == 66;
+}
+
+// Two K7 minus one edge witnesses can agree up to global sign and
+// order only if their five vertices of degree six agree in that way.
+pub fn contains(archive: &[BigInt], five: &[BigInt]) -> bool {
+    assert archive.len()%10 == 0 && five.len() == 10;
+    for i in 0usize..archive.len()/10 {
+        for side in 0usize..2 {
+            let mut same = true;
+            for j in 0usize..5 {
+                let mut x = sixths::get(&five,j);
+                if side == 1 { x.n = -x.n; }
+                if !sixths::member(&archive[10*i..10*i+10],x) { same = false; break; }
+            }
+            if same { return true; }
+        }
+    }
+    false
+}
+
+fn save(archive: &mut Vec<BigInt>, five: &[BigInt]) uses alloc {
+    assert five.len() == 10 && vec_try_reserve(&mut archive,10);
+    for j in 0usize..10 { vec_push(&mut archive,five[j]); }
+}
+
+fn known(archive: &mut Vec<BigInt>) uses alloc {
+    for i in 0usize..27 {
+        let mut data = [0u64;14];
+        cross::fixture(i,&mut data);
+        for j in 0usize..5 {
+            let a = fraction::read(&data,j);
+            parabola::put(&mut archive,a.n as BigInt,a.d as BigInt);
+        }
+    }
+    // Catalogue 056 and paper 10 A2. Catalogue 087 is in cross.
+    parabola::put(&mut archive,-1431,6160);
+    parabola::put(&mut archive,8239,2160);
+    parabola::put(&mut archive,1975,3696);
+    parabola::put(&mut archive,3968,1155);
+    parabola::put(&mut archive,1004157,359120);
+    parabola::put(&mut archive,-1075,228);
+    parabola::put(&mut archive,-399,20);
+    parabola::put(&mut archive,-825,76);
+    parabola::put(&mut archive,13,285);
+    parabola::put(&mut archive,4123,132540);
+    // The three original olive successes and the eight chain steps.
+    let a = [28i64,1,-4,3,28,19];
+    for j in 0usize..3 {
+        let x = a[2*j] as BigInt;
+        let y = a[2*j+1] as BigInt;
+        parabola::core(parabola::Point { x: x, y: y, w: interpolate::root(value(x,y)) },&mut archive);
+    }
+    for side in 0usize..2 {
+        let mut p = parabola::start(side == 1);
+        let limit = if side == 0 { 4usize } else { 6usize };
+        for j in 0usize..limit {
+            p = parabola::step(p);
+            if p.y <= 64 && p.x >= -64 && p.x <= 64 { continue; }
+            parabola::core(p,&mut archive);
+        }
+    }
+    assert archive.len() == 400;
+}
+
+fn degree(five: &[BigInt], x: interpolate::Ratio) -> usize {
+    let mut d = 0usize;
+    for j in 0usize..5 {
+        if sixths::edge(sixths::get(&five,j),x) { d += 1; }
+    }
+    d
+}
+
+// Flag both roots for indices 1,2,3 as well as both roots for
+// 1,3,4,5. The choice was calibrated on Gibbs's third example.
+fn proposals(five: &[BigInt], vals: &mut Vec<BigInt>, classes: &mut [usize], labels: &mut [usize], extensions: &mut Vec<BigInt>) uses alloc {
+    quartic::proposed(&five,&mut vals,&mut classes);
+    let mut preferred: Vec<BigInt> = vec_new();
+    sixths::propose(&five[0..6],3,&mut preferred);
+    for i in 0usize..vals.len()/2 {
+        let x = sixths::get(&vals,i);
+        if sixths::member(&preferred,x) { classes[i] = 3; }
+        labels[i] = degree(&five,x);
+        if labels[i] == 5 { parabola::put(&mut extensions,x.n,x.d); }
+    }
+}
+
+fn output(title: &[u8], values: &[usize]) uses io {
+    print_bytes(&title);
+    for i in 0usize..values.len() { print_str(","); print_uint(values[i] as u64); }
+    println();
+}
+
+fn process(p: parabola::Point, prior: &[BigInt], seen: &mut Vec<BigInt>, data: &mut [usize], totals: &mut [usize], rng: &mut [u64], hits: &mut [usize]) uses io, alloc {
+    let mut five: Vec<BigInt> = vec_new();
+    parabola::core(p,&mut five);
+    for i in 0usize..5 {
+        let x = sixths::get(&five,i);
+        assert x.n != 0 && x.d > 0 && !sixths::member(&five[0..2*i],x);
+        for j in 0usize..i { assert sixths::edge(x,sixths::get(&five,j)); }
+    }
+    totals[0] += 1;
+    if contains(&seen,&five) { totals[1] += 1; return; }
+    save(&mut seen,&five);
+    let previous = contains(&prior,&five);
+    if previous { totals[2] += 1; }
+    let mut vals: Vec<BigInt> = vec_new();
+    let mut classes = [0usize;32];
+    let mut labels = [0usize;32];
+    let mut extensions: Vec<BigInt> = vec_new();
+    proposals(&five,&mut vals,&mut classes,&mut labels,&mut extensions);
+    let n = vals.len()/2;
+    totals[3] += n;
+    totals[4] += extensions.len()/2;
+    if !previous {
+        quartic::rank(&vals,&labels[0..n],&classes,&mut rng,&mut hits);
+    }
+    // Reconstruct the extension set independently in a height box.
+    let mut direct: Vec<BigInt> = vec_new();
+    let mut stats = [0usize;4];
+    let cap = 1000000000usize;
+    powers::bounded(&five,cap,&mut data,&mut direct,&mut stats);
+    for i in 0usize..4 { totals[5+i] += stats[i]; }
+    for i in 0usize..extensions.len()/2 {
+        let x = sixths::get(&extensions,i);
+        let bound = cap as BigInt;
+        if x.n >= -bound && x.n <= bound && x.d <= bound {
+            assert sixths::member(&direct,x);
+        }
+    }
+    for i in 0usize..direct.len()/2 {
+        let x = sixths::get(&direct,i);
+        if !sixths::member(&extensions,x) {
+            parabola::put(&mut extensions,x.n,x.d);
+            totals[9] += 1;
+        }
+    }
+    print_str("core,"); sixths::show(interpolate::Ratio { n: p.x, d: p.y });
+    if previous { print_str(",prior,"); } else { print_str(",fresh,"); }
+    print_uint(n as u64); print_str(","); print_uint((extensions.len()/2) as u64);
+    output(b"",&stats);
+    for i in 0usize..extensions.len()/2 {
+        let x = sixths::get(&extensions,i);
+        let mut six: Vec<BigInt> = vec_new();
+        save(&mut six,&five);
+        parabola::put(&mut six,x.n,x.d);
+        for j in 0usize..i {
+            let y = sixths::get(&extensions,j);
+            let score = if sixths::edge(x,y) { 21usize } else { 20usize };
+            totals[10+score-20] += 1;
+            if !previous { totals[12+score-20] += 1; }
+            print_str("pair,"); sixths::show(interpolate::Ratio { n: p.x, d: p.y }); print_str(",");
+            sixths::witness(&six,y,score);
+        }
+    }
+}
+
+pub fn run() uses io, alloc {
+    let mut points: Vec<BigInt> = vec_new();
+    small(&mut points);
+    let n = points.len()/3;
+    expand(&mut points,0);
+    let m = points.len()/3;
+    expand(&mut points,n);
+    let mut prior: Vec<BigInt> = vec_new();
+    known(&mut prior);
+    let mut seen: Vec<BigInt> = vec_new();
+    let mut rng = [42u64];
+    let mut totals = [0usize;14];
+    let mut hits = [0usize;9];
+    let mut data = [0usize;40704];
+    let counts = [n,m,points.len()/3];
+    print_str("# parameters,start,round1,round2"); println();
+    output(b"parameters",&counts);
+    print_str("# core,k,scope,regular,extensions,classes,probes,primitive,direct"); println();
+    print_str("# pair,k,score,a,b,c,d,e,f,g,failed_with_g"); println();
+    for i in 0usize..points.len()/3 {
+        let p = point(&points,i,false);
+        let cap = 10000000000000000BigInt;
+        if p.x < -cap || p.x > cap || p.y > cap { continue; }
+        if p.x == 4*p.y || p.x == -2*p.y || 3*p.x == 4*p.y { continue; }
+        process(p,&prior,&mut seen,&mut data,&mut totals,&mut rng,&mut hits);
+    }
+    print_str("# search,cores,repeats,prior,regular,regular_hits,classes,probes,primitive,direct,direct_only,twenty,solutions,fresh_twenty,fresh_solutions"); println();
+    output(b"search",&totals);
+    print_str("# fresh,pools,learn,shuffle,height,formula,learn_two,shuffle_two,height_two,formula_two"); println();
+    output(b"fresh",&hits);
+}
+
+#[test]
+fn third_point_and_poles() uses alloc {
+    // Q(t)=t²-4t+8 through (-2,20),(4,8) has third abscissa 4/3.
+    let p = parabola::Point { x: -2, y: 1, w: 20 };
+    let q = parabola::Point { x: 4, y: 1, w: 8 };
+    let r = third(p,q);
+    assert r.x == 4 && r.y == 3 && r.w == 40;
+    let bad = third(p,p);
+    assert bad.y == 0;
+    let a = parabola::start(false);
+    let mut b = parabola::step(a);
+    b.w = -b.w;
+    let quadratic = third(a,b);
+    assert quadratic.y == 0;
+    let mut points: Vec<BigInt> = vec_new();
+    small(&mut points);
+    assert points.len() == 21;
+    expand(&mut points,0);
+    assert points.len() == 54;
+}
+
+#[test]
+fn two_blind_extensions() uses alloc {
+    let mut five: Vec<BigInt> = vec_new();
+    parabola::core(parabola::start(false),&mut five);
+    assert five.len() == 10;
+    let mut vals: Vec<BigInt> = vec_new();
+    let mut labels = [0usize;32];
+    let mut classes = [0usize;32];
+    let mut hits: Vec<BigInt> = vec_new();
+    proposals(&five,&mut vals,&mut classes,&mut labels,&mut hits);
+    let x = interpolate::Ratio { n: 100, d: 333 };
+    let y = interpolate::Ratio { n: 166600, d: 37 };
+    assert hits.len() == 4 && sixths::member(&hits,x) && sixths::member(&hits,y);
+    assert !sixths::edge(x,y);
+    let mut data = [0usize;40704];
+    let mut stats = [0usize;4];
+    let mut direct: Vec<BigInt> = vec_new();
+    powers::bounded(&five,166599,&mut data,&mut direct,&mut stats);
+    assert direct.len() == 2 && sixths::member(&direct,x);
+    let mut again: Vec<BigInt> = vec_new();
+    powers::bounded(&five,166600,&mut data,&mut again,&mut stats);
+    assert again.len() == 4 && sixths::member(&again,x) && sixths::member(&again,y);
+    let mut flipped: Vec<BigInt> = vec_new();
+    for j in 0usize..5 { parabola::put(&mut flipped,-five[8-2*j],five[9-2*j]); }
+    assert contains(&flipped,&five);
+    flipped[0] += 1;
+    assert !contains(&flipped,&five);
+    parabola::put(&mut five,x.n,x.d);
+    assert sixths::audit(&five,y) == 20;
+    assert sixths::audit(&five,interpolate::Ratio { n: y.n+1, d: y.d }) < 20;
+}
+
+// A literal post-discovery regression. The largest possible sum of
+// two products at distinct indices is below 8*10^37, within i128.
+fn literal(i: usize) -> fraction::Q {
+    if i == 0 { return fraction::Q { n: 1280180, d: 84230937 }; }
+    if i == 1 { return fraction::Q { n: 887000180, d: 4950907297 }; }
+    if i == 2 { return fraction::Q { n: 4005255769, d: 498571920 }; }
+    if i == 3 { return fraction::Q { n: 3855805322464297647i128*10+9, d: 4089243468770173912i128*10 }; }
+    if i == 4 { return fraction::Q { n: 17586610194321, d: 622399774480 }; }
+    if i == 5 { return fraction::Q { n: 343155897, d: 69209360 }; }
+    fraction::Q { n: 1887454068611461760, d: 8068306943592819 }
+}
+
+#[test]
+fn positive_secant_replay() uses alloc, io {
+    for i in 0usize..7 {
+        let x = literal(i);
+        assert fraction::gcd(x.n,x.d) == 1;
+        for j in 0usize..i {
+            let y = literal(j);
+            assert x.n*y.d != x.d*y.n;
+            assert fraction::edge(x,y) == (i != 6 || j != 5);
+        }
+    }
+    let a = literal(5);
+    let b = literal(6);
+    let d = a.d*b.d;
+    let n = a.n*b.n+d;
+    let g = fraction::gcd(n,d);
+    print_str("secant_failed,"); sixths::show(interpolate::Ratio { n: (n/g) as BigInt, d: (d/g) as BigInt }); println();
+    let mut five: Vec<BigInt> = vec_new();
+    parabola::core(parabola::Point { x: 23, y: 20, w: interpolate::root(value(23,20)) },&mut five);
+    for i in 0usize..5 {
+        let x = literal(i);
+        assert five[2*i] == x.n as BigInt && five[2*i+1] == x.d as BigInt;
+    }
+    let mut vals: Vec<BigInt> = vec_new();
+    let mut labels = [0usize;32];
+    let mut classes = [0usize;32];
+    let mut hits: Vec<BigInt> = vec_new();
+    proposals(&five,&mut vals,&mut classes,&mut labels,&mut hits);
+    assert hits.len() == 4;
+    for i in 5usize..7 {
+        let x = literal(i);
+        assert sixths::member(&hits,interpolate::Ratio { n: x.n as BigInt, d: x.d as BigInt });
+    }
+}

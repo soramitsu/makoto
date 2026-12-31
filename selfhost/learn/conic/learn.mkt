@@ -1,0 +1,83 @@
+// Learn a linked function from a limited number of calls. The linker adds
+// `plane_input`, which holds the input box and calls the function.
+//
+//   learn PROBES
+//
+// The first line gives the fitted curve for the linker's `write`. The rest
+// is the matching part of the JSON report.
+mod curve;
+mod report;
+mod family;
+
+// A whole number from two to the largest probe limit, or zero.
+fn budget() -> usize uses env {
+    let mut arg = [0u8; 4];
+    let mut extra = [0u8; 1];
+    let n = os_arg(1, &mut arg);
+    if n <= 0 || n > 3 || os_arg(2, &mut extra) != -2 { return 0; }
+    let mut out = 0usize;
+    for i in 0usize..n as usize {
+        if arg[i] < 48 || arg[i] > 57 { return 0; }
+        out = out * 10 + ((arg[i] - 48) as usize);
+    }
+    if arg[0] == 48 || out < 2 || out > curve::MOST_PROBES { return 0; }
+    out
+}
+
+fn main() -> u8 uses alloc, env, io {
+    let width = plane_input::size(0);
+    let height = plane_input::size(1);
+    let area = width * height;
+    let limit = budget();
+    if limit == 0 {
+        report::fail(b"--probes needs a whole number from 2 to 256");
+        return 2;
+    }
+    if limit > area {
+        report::fail(b"--probes exceeds the number of different inputs");
+        return 2;
+    }
+    let mut points: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut points, area);
+    for i in 0usize..area { vec_push(&mut points, curve::pack(i % width, i / width)); }
+    let mut s = curve::start(width, height, &points, limit);
+    let mut x: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut x, limit);
+    while s.stop == curve::ASKING {
+        let at = s.next;
+        vec_push(&mut x, points[at]);
+        let u = plane_input::lowest(0) + ((at % width) as i64);
+        let v = plane_input::lowest(1) + ((at / width) as i64);
+        let p = [u, v];
+        let mut q = [0i64; 1];
+        plane_input::teacher(&p, &mut q);
+        let answer = q[0];
+        curve::tell(&mut s, report::encoded(answer));
+    }
+    if s.stop == curve::THIRD_OUTPUT {
+        report::fail(b"the function returned a third output, and one curve separates two");
+        return 1;
+    }
+    if s.stop == curve::INFEASIBLE {
+        report::fail(b"no curve in this family separates the outputs seen so far");
+        return 1;
+    }
+    let lead = curve::lead(x.len());
+    let cut = curve::fit(width, height, &x, &s.outputs, lead);
+    assert cut.kind != curve::NO_FIT;
+    family::write(&cut, plane_input::lowest(0), plane_input::lowest(1));
+    print_str(",\"probes\":{\"policy\":\"conic-v1\",\"budget\":");
+    print_uint(limit as u64);
+    print_str(",\"used\":");
+    print_uint(x.len() as u64);
+    print_str(",\"stop\":");
+    if s.stop == curve::AGREEMENT { print_str("\"agreement\""); } else { print_str("\"budget\""); }
+    print_str(",\"pool_size\":");
+    print_uint(area as u64);
+    print_str(",\"indices\":");
+    report::list(&s.order);
+    print_str(",\"remaining\":");
+    report::list(&s.remaining);
+    print_str("}\n");
+    0
+}

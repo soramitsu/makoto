@@ -1,0 +1,288 @@
+// Critical orders j = d+9. Enumerate the triangle-free component
+// of the complement, then test necessary coloring conditions only.
+fn bit(i:usize)->usize {1usize << (i as u32)}
+fn count(x:usize)->usize {
+    let mut s=x;
+    let mut n=0usize;
+    while s!=0 {s=s&(s-1);n+=1;}
+    n
+}
+fn add(g:&mut [usize],i:usize,j:usize){
+    g[i]=g[i]|bit(j);
+    g[j]=g[j]|bit(i);
+}
+fn independent(g:&[usize],s:usize,k:usize)->bool {
+    if k==0 {return true;}
+    if count(s)<k {return false;}
+    let mut i=0usize;
+    while (s&bit(i))==0 {i+=1;}
+    let t=s^bit(i);
+    independent(&g,t^(t&g[i]),k-1) || independent(&g,t,k)
+}
+fn perfect(g:&[usize],cache:&mut [usize],s:usize)->bool {
+    if s==0 {return true;}
+    if cache[s]!=0 {return cache[s]==2;}
+    let mut i=0usize;
+    while (s&bit(i))==0 {i+=1;}
+    let rest=s^bit(i);
+    let mut x=g[i]&rest;
+    while x!=0 {
+        let y=x&(x-1);
+        if perfect(&g,&mut cache,rest^(x^y)) {cache[s]=2;return true;}
+        x=y;
+    }
+    cache[s]=1;
+    false
+}
+// As in middle18, require a perfect matching after each single deletion.
+// Record vertices exposable while a particular edge is used.
+fn exposures(g:&[usize],n:usize,open:&mut [usize])->bool {
+    let mut cache=[0usize;8192];
+    let all=bit(n)-1;
+    for i in 0usize..n {
+        if !perfect(&g,&mut cache,all^bit(i)) {return false;}
+        for j in i+1..n {
+            if (g[i]&bit(j))==0 {continue;}
+            let rest=all^bit(i)^bit(j);
+            let mut mask=0usize;
+            for k in 0usize..n {
+                if (rest&bit(k))!=0 && perfect(&g,&mut cache,rest^bit(k)) {mask=mask|bit(k);}
+            }
+            open[13*i+j]=mask;open[13*j+i]=mask;
+        }
+    }
+    true
+}
+// A chosen vertex outside the overlap must share its color with
+// a neighbor of p in every coloring available to q. An exposed such
+// vertex is impossible if q can take a pair entirely within m.
+fn allowance(open:&[usize],n:usize,m:usize,z:usize)->usize {
+    let mut blocked=0usize;
+    for a in 0usize..n {
+        if (m&bit(a))==0 {continue;}
+        for b in a+1..n {
+            if (m&bit(b))!=0 {blocked=blocked|open[13*a+b];}
+        }
+    }
+    let mut free=0usize;
+    let mut best=z;
+    let mut leaves=[0usize;13];
+    for i in 0usize..n {
+        if ((m|blocked)&bit(i))!=0 {continue;}
+        let mut partners=0usize;
+        let mut last=0usize;
+        for j in 0usize..n {
+            if (m&bit(j))==0 && (open[13*i+j]&m)!=0 {partners+=1;last=j;}
+        }
+        if partners==0 {free+=1;}
+        if z==1 && partners==1 {
+            leaves[last]+=1;
+            if leaves[last]>best {best=leaves[last];}
+        }
+    }
+    free+best
+}
+fn evaluate(g:&[usize],d:usize,z:usize,c:&mut [usize]) uses io {
+    let n=2*d+1;
+    for i in 0usize..n {if count(g[i])>d {return;}}
+    c[0]+=1;
+    let mut open=[0usize;169];
+    if !exposures(&g,n,&mut open){return;}
+    c[1]+=1;
+    let full=bit(n)-1;
+    for m in 1usize..full {
+        let k=count(m);
+        if k>d || k+z<d-1 {continue;}
+        c[2]+=1;
+        let a=allowance(&open,n,m,z);
+        if a<d-2 {continue;}
+        c[3]+=1;
+        if independent(&g,full^m,d) {continue;}
+        c[4]+=1;
+        if c[4]<=2 {
+            print_str("candidate ");print_uint(m as u64);print_str(" ");print_uint(a as u64);println();
+            for i in 0usize..n {print_uint(g[i] as u64);print_str(" ");}println();
+        }
+    }
+}
+// Five-cycle followed by two parts of size d-2. Mode 0 is full,
+// 1 omits one contact with the cycle, 2 one edge between the parts.
+fn build(d:usize,mode:usize,i:usize,s:&mut [usize],c:&mut [usize]) uses io {
+    let r=d-2;
+    if i==2*r {
+        let mut g=[0usize;13];
+        for v in 0usize..5 {add(&mut g,v,(v+1)%5);}
+        for j in 0usize..2*r {
+            for k in 0usize..5 {if (s[j]&bit(k))!=0 {add(&mut g,j+5,k);}}
+        }
+        for a in 0usize..r {
+            for b in r..2*r {
+                if mode!=2 || a!=0 || b!=r {add(&mut g,a+5,b+5);}
+            }
+        }
+        let z=if mode==0 && d!=5 {1usize} else {0usize};
+        evaluate(&g,d,z,&mut c);
+        return;
+    }
+    let special=(mode!=0 && i==1) || (mode==2 && i==r+1);
+    let needed=if mode==1 && i==0 {1usize} else {2usize};
+    for p in 1usize..32 {
+        if count(p)!=needed || (p&17)==17 || (p&(p<<1u32))!=0 {continue;}
+        if i%r!=0 && !special && p<s[i-1] {continue;}
+        let mut ok=true;
+        if i>=r {
+            for a in 0usize..r {
+                if mode==2 && i==r && a==0 {continue;}
+                if (p&s[a])!=0 {ok=false;}
+            }
+        }
+        if ok {s[i]=p;build(d,mode,i+1,&mut s,&mut c);}
+    }
+}
+// j = 12, five hubs implicit. As in core12, use bits for edges
+// of the complement. The remaining vertices need four color classes.
+fn clique(g:&[usize],s:usize)->bool {
+    for i in 0usize..7 {
+        if (bit(i)&s)!=0 && (g[i]&s)!=(s^bit(i)){return false;}
+    }
+    true
+}
+fn critical(g:&[usize])->bool {
+    let mut costs=[0usize;128];
+    for s in 1usize..128 {
+        let first=s^(s&(s-1));
+        let mut group=s;
+        costs[s]=8;
+        while group!=0 {
+            if (group&first)!=0 && clique(&g,group) && costs[s^group]+1<costs[s] {
+                costs[s]=costs[s^group]+1;
+            }
+            group=(group-1)&s;
+        }
+    }
+    if costs[127]!=4{return false;}
+    for i in 0usize..7 {if costs[127^bit(i)]!=3{return false;}}
+    true
+}
+fn admits(g:&[usize],left:usize,parts:usize,miss:usize,available:bool)->bool {
+    if left==0 {return parts==0 && available;}
+    if parts==0 || count(left)<parts {return false;}
+    let first=left^(left&(left-1));
+    let mut group=left;
+    while group!=0 {
+        if (group&first)!=0 && clique(&g,group) {
+            let has=available || (group&miss)==group;
+            if admits(&g,left^group,parts-1,miss,has) {return true;}
+        }
+        group=(group-1)&left;
+    }
+    false
+}
+fn partners(g:&[usize],i:usize,miss:usize)->usize {
+    let mut mask=0usize;
+    for j in 0usize..7 {
+        if (g[i]&bit(j))!=0 && admits(&g,127usize^bit(i)^bit(j),3,miss,false) {
+            mask=mask|bit(j);
+        }
+    }
+    mask
+}
+fn cases(g:&[usize],e:usize,c:&mut [usize]) {
+    for n in 2usize..4 {
+        if e+n<12 {continue;}
+        let miss=bit(n)-1;
+        if independent(&g,127usize^miss,3) {continue;}
+        c[3]+=1;
+        for i in n..7 {
+            c[4]+=1;
+            if admits(&g,127usize^bit(i),3,miss,false) {continue;}
+            c[5]+=1;
+            let w=partners(&g,i,miss);
+            if n!=3 || e!=9 || count(w)!=3 {c[7]+=1;}
+            if independent(&g,miss,3) {
+                c[6]+=1;
+                if (w&miss)==0 {c[7]+=1;}
+            }
+        }
+    }
+}
+fn search(g:&mut [usize],i:usize,j:usize,remaining:usize,e:usize,c:&mut [usize]){
+    if e>10 || e+remaining<9 {return;}
+    if remaining==0 {
+        for a in 0usize..7 {
+            if count(g[a])<2 {return;}
+        }
+        c[0]+=1;
+        if !critical(&g){return;}
+        c[e-8]+=1;
+        cases(&g,e,&mut c);
+        return;
+    }
+    let mut a=i;
+    let mut b=j+1;
+    if b==7 {a+=1;b=a+1;}
+    search(&mut g,a,b,remaining-1,e,&mut c);
+    if count(g[i])<3 && count(g[j])<3 {
+        g[i]=g[i]|bit(j);
+        g[j]=g[j]|bit(i);
+        search(&mut g,a,b,remaining-1,e+1,&mut c);
+        g[i]=g[i]^bit(j);
+        g[j]=g[j]^bit(i);
+    }
+}
+fn main()->u8 uses io {
+    let mut s12=[0usize;7];
+    let mut c12=[0usize;8];
+    search(&mut s12,0,1,21,0,&mut c12);
+    print_str("12");
+    for i in 0usize..8 {print_str(" ");print_uint(c12[i] as u64);}
+    println();
+    assert c12[1]>0 && c12[2]>0 && c12[4]>c12[5] && c12[5]>c12[6] && c12[6]>0 && c12[7]==0;
+    for d in 4usize..7 {
+        for mode in 0usize..3 {
+            if d==5 && mode!=0 {continue;}
+            let mut s=[0usize;8];
+            let mut c=[0usize;5];
+            build(d,mode,0,&mut s,&mut c);
+            print_uint((d+9) as u64);print_str(" ");print_uint(mode as u64);
+            for i in 0usize..5 {print_str(" ");print_uint(c[i] as u64);}
+            println();
+            assert c[0]>0 && c[1]>0 && c[2]>c[3] && c[3]>0 && c[4]==0;
+        }
+    }
+    0
+}
+#[test]
+fn twelve(){
+    let mut g=[0usize;7];
+    g[0]=24;g[1]=40;g[2]=80;g[3]=67;g[4]=37;g[5]=82;g[6]=44;
+    assert critical(&g) && independent(&g,7,3);
+    assert !admits(&g,119,3,7,false) && admits(&g,119,3,119,false);
+    assert partners(&g,3,7)==67 && partners(&g,5,7)==82;
+    g[0]=0;g[3]=66;g[4]=36;
+    assert !critical(&g);
+}
+#[test]
+fn controls(){
+    let mut g=[0usize;13];
+    let mut open=[0usize;169];
+    for i in 0usize..4 {add(&mut g,i,i+1);}
+    assert !exposures(&g,5,&mut open);
+    add(&mut g,4,0);
+    let mut x=[0usize;169];
+    assert exposures(&g,5,&mut x);
+    assert x[1]==20 && x[13]==20;
+    assert independent(&g,31,2) && !independent(&g,31,3);
+    assert allowance(&x,5,1,0)==0 && allowance(&x,5,1,1)==1;
+    assert allowance(&x,5,5,0)==1 && allowance(&x,5,5,1)==2;
+    // Synthetic exposure masks isolate the effect of a pair inside m
+    // and then of two vertices with the same unique usable partner.
+    let mut mock=[0usize;169];
+    assert allowance(&mock,5,3,0)==3;
+    mock[1]=bit(2);mock[13]=bit(2);
+    assert allowance(&mock,5,3,0)==2;
+    mock[1]=0;mock[13]=0;
+    mock[29]=1;mock[41]=1;
+    mock[30]=2;mock[54]=2;
+    assert allowance(&mock,5,3,0)==0 && allowance(&mock,5,3,1)==2;
+}

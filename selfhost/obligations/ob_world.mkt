@@ -1,0 +1,434 @@
+// The program, the term arena and the first error of one run.
+//
+// Every function that can refuse its input returns an Option. `fail`
+// records the error once and the driver prints it with the item's name.
+use core_ids::ENUMDEF_NAME;
+use core_ids::ENUMDEF_ORIGIN;
+use core_ids::ENUMDEF_VARIANTS;
+use core_ids::FIELDDEF_NAME;
+use core_ids::LOCALORIGIN_SOURCE;
+use core_ids::PROGRAM_FNS;
+use core_ids::PROGRAM_LEMMAS;
+use core_ids::PROGRAM_SPEC_FNS;
+use core_ids::PROGRAM_TYPES;
+use core_ids::QNAME_MODULE;
+use core_ids::QNAME_NAME;
+use core_ids::SOURCEORIGIN_NAME;
+use core_ids::SOURCEORIGIN_SHADOW;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::STRUCTDEF_NAME;
+use core_ids::STRUCTDEF_ORIGIN;
+use core_ids::TYPEDEF_ENUM;
+use core_ids::TYPEDEF_REFINE;
+use core_ids::TYPEDEF_STRUCT;
+use core_types::int_bits;
+use core_types::int_signed;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use ob_names::is_ident;
+use ob_term::Terms;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_term::copy;
+use ob_term::int_text;
+use ob_term::mk2;
+use ob_term::name;
+
+// Two results of one call.
+#[derive(Copy)]
+pub struct Pair { pub a: u64, pub b: u64 }
+
+pub struct World {
+    pub p: Image,
+    pub t: Terms,
+    // The rule set, 1 or 2.
+    pub rules: u64,
+    // Whether any 0.2 construct occurs. It selects the bound on slices.
+    pub wide: bool,
+    pub failed: bool,
+    // The error code and message in the name table of `t`.
+    pub code: u64,
+    pub message: u64,
+    // The span block of the error, or 0.
+    pub span: u64,
+    // The qualified name of the current item in `t.names`.
+    pub item: u64,
+    // Types whose definition is being expanded, tagged with the reason.
+    pub expanding: Vec<u64>,
+    // Nodes of the persistent lists of proof states, tables of local values
+    // and other small blocks. An address of 0 is the empty list.
+    pub heap: Vec<u64>,
+    // The raised obligations, DRAFT cells each. See ob_state.
+    pub drafts: Vec<u64>,
+}
+
+// Read a canonical Core program.
+pub fn load(input: &[u8], rules: u64) -> Option<World> uses alloc {
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let p = image::decode(&s,ty,&input)?;
+    let t = ob_term::new_terms()?;
+    let mut heap: Vec<u64> = vec_new();
+    ob_term::push(&mut heap,0);
+    let mut w = World {
+        p: p, t: t, rules: rules, wide: false, failed: false, code: 0, message: 0,
+        span: 0, item: 0, expanding: vec_new(), heap: heap, drafts: vec_new(),
+    };
+    Some(w)
+}
+
+// A world without a program, for the tests of single modules.
+pub fn new_world(rules: u64) -> Option<World> uses alloc {
+    let p = image::empty()?;
+    let t = ob_term::new_terms()?;
+    let mut heap: Vec<u64> = vec_new();
+    ob_term::push(&mut heap,0);
+    let mut w = World {
+        p: p, t: t, rules: rules, wide: false, failed: false, code: 0, message: 0,
+        span: 0, item: 0, expanding: vec_new(), heap: heap, drafts: vec_new(),
+    };
+    Some(w)
+}
+
+pub fn fail(w: &mut World, code: &[u8], span: u64, message: &[u8]) uses alloc {
+    if w.failed { return; }
+    w.failed = true;
+    w.code = name(&code,&mut w.t);
+    w.message = name(&message,&mut w.t);
+    w.span = span;
+}
+
+// Append a block to the heap.
+pub fn cell(w: &mut World, xs: &[u64]) -> u64 uses alloc {
+    let at = w.heap.len() as u64;
+    let ok = vec_try_reserve(&mut w.heap,xs.len());
+    assert ok;
+    vec_extend_from_slice(&mut w.heap,&xs);
+    at
+}
+
+// A table of `size` empty slots.
+pub fn table(w: &mut World, size: usize) -> usize uses alloc {
+    let at = w.heap.len();
+    let ok = vec_try_reserve(&mut w.heap,size);
+    assert ok;
+    for i in 0usize..size { vec_push(&mut w.heap,0u64); }
+    at
+}
+pub fn copy_table(w: &mut World, from: usize, size: usize) -> usize uses alloc {
+    let at = w.heap.len();
+    let ok = vec_try_reserve(&mut w.heap,size);
+    assert ok;
+    for i in 0usize..size {
+        let v = w.heap[from+i];
+        vec_push(&mut w.heap,v);
+    }
+    at
+}
+
+// Core that the validator should have refused.
+pub fn shape(w: &mut World, span: u64, message: &[u8]) uses alloc {
+    if w.failed { return; }
+    let mut text: Vec<u8> = vec_new();
+    cat(&mut text,b"Ukehi cannot encode this Core: ");
+    cat(&mut text,&message);
+    fail(&mut w,b"U0002",span,&text);
+}
+
+// Text of the program's string table.
+pub fn program_text(w: &World, id: u64) -> Vec<u8> uses alloc {
+    let i = id as usize;
+    copy(&w.p.bytes[w.p.starts[i]..w.p.starts[i+1]])
+}
+
+// Text of the arena's name table.
+pub fn name_text(w: &World, id: u64) -> Vec<u8> uses alloc {
+    let i = id as usize;
+    copy(&w.t.names.bytes[w.t.names.starts[i]..w.t.names.starts[i+1]])
+}
+
+fn refuse_name(w: &mut World, what: &[u8], text: &[u8], span: u64) uses alloc {
+    let mut m: Vec<u8> = vec_new();
+    cat(&mut m,&what);
+    cat(&mut m,b" `");
+    cat(&mut m,&text);
+    cat(&mut m,b"` cannot be embedded in a generated name");
+    fail(&mut w,b"U0001",span,&m);
+}
+
+// Copy a program string that must be an identifier into the name table.
+pub fn ident(w: &mut World, id: u64, what: &[u8], span: u64) -> Option<u64> uses alloc {
+    let text = program_text(&w,id);
+    if !is_ident(&text) { refuse_name(&mut w,&what,&text,span); return None; }
+    let out = name(&text,&mut w.t);
+    Some(out)
+}
+
+pub fn module_name(w: &mut World, qname: u64, span: u64) -> Option<u64> uses alloc {
+    let id = get(&w.p,qname,QNAME_MODULE);
+    ident(&mut w,id,b"module",span)
+}
+
+// Definitions.
+fn body_of(w: &mut World, id: u64, want: u64, message: &[u8], span: u64) -> Option<u64> uses alloc {
+    let types = get(&w.p,w.p.root,PROGRAM_TYPES);
+    if id < len(&w.p,types) as u64 {
+        let def = item(&w.p,types,id as usize);
+        if tag(&w.p,def) == want { return Some(payload(&w.p,def)); }
+    }
+    shape(&mut w,span,&message);
+    None
+}
+pub fn struct_def(w: &mut World, id: u64, span: u64) -> Option<u64> uses alloc {
+    body_of(&mut w,id,TYPEDEF_STRUCT,b"a type that is not a struct",span)
+}
+pub fn enum_def(w: &mut World, id: u64, span: u64) -> Option<u64> uses alloc {
+    body_of(&mut w,id,TYPEDEF_ENUM,b"a type that is not an enum",span)
+}
+pub fn refine_def(w: &mut World, id: u64, span: u64) -> Option<u64> uses alloc {
+    body_of(&mut w,id,TYPEDEF_REFINE,b"a type that is not a refinement",span)
+}
+
+fn row(w: &mut World, table: usize, id: u64, message: &[u8], span: u64) -> Option<u64> uses alloc {
+    let rows = get(&w.p,w.p.root,table);
+    if id < len(&w.p,rows) as u64 { return Some(item(&w.p,rows,id as usize)); }
+    shape(&mut w,span,&message);
+    None
+}
+pub fn spec_fn(w: &mut World, id: u64, span: u64) -> Option<u64> uses alloc {
+    row(&mut w,PROGRAM_SPEC_FNS,id,b"call of a missing spec function",span)
+}
+pub fn lemma_def(w: &mut World, id: u64, span: u64) -> Option<u64> uses alloc {
+    row(&mut w,PROGRAM_LEMMAS,id,b"call of a missing lemma",span)
+}
+pub fn func(w: &mut World, id: u64, span: u64) -> Option<u64> uses alloc {
+    row(&mut w,PROGRAM_FNS,id,b"call of a missing function",span)
+}
+
+// The spelling of a struct or enum name, encoded for synthetic types.
+pub fn type_component(w: &mut World, id: u64, origin: u64, span: u64) -> Option<u64> uses alloc {
+    let text = program_text(&w,id);
+    let form = ob_names::type_form(&text,origin);
+    if form == 1 { let out = name(&text,&mut w.t); return Some(out); }
+    if form == 2 {
+        let coded = ob_term::encoded(&text);
+        let out = name(&coded,&mut w.t);
+        return Some(out);
+    }
+    if origin == 0 && !(text.len() > 0 && text[0] == 123) { refuse_name(&mut w,b"type",&text,span); }
+    else { fail(&mut w,b"U0001",span,b"invalid synthetic type name"); }
+    None
+}
+
+// The module and name of a struct or enum.
+pub fn type_names(w: &mut World, id: u64, span: u64) -> Option<Pair> uses alloc {
+    let types = get(&w.p,w.p.root,PROGRAM_TYPES);
+    if id >= len(&w.p,types) as u64 { shape(&mut w,span,b"a missing type"); return None; }
+    let def = item(&w.p,types,id as usize);
+    let body = payload(&w.p,def);
+    let mut qname = 0u64;
+    let mut origin = 0u64;
+    if tag(&w.p,def) == TYPEDEF_STRUCT {
+        qname = get(&w.p,body,STRUCTDEF_NAME);
+        origin = get(&w.p,body,STRUCTDEF_ORIGIN);
+    } else if tag(&w.p,def) == TYPEDEF_ENUM {
+        qname = get(&w.p,body,ENUMDEF_NAME);
+        origin = get(&w.p,body,ENUMDEF_ORIGIN);
+    } else { shape(&mut w,span,b"a type that is not a struct or enum"); return None; }
+    let module = module_name(&mut w,qname,span)?;
+    let text = get(&w.p,qname,QNAME_NAME);
+    let own = type_component(&mut w,text,origin,span)?;
+    let out = Pair { a: module, b: own };
+    Some(out)
+}
+
+pub fn named(w: &mut World, id: u64, span: u64) -> Option<u64> uses alloc {
+    let names = type_names(&mut w,id,span)?;
+    let out = mk2(ob_term::NAMED_C,names.a,names.b,&mut w.t);
+    Some(out)
+}
+
+// `f_<field>`. Tuple fields are their positions.
+pub fn field_name(w: &mut World, id: u64, i: usize, span: u64) -> Option<u64> uses alloc {
+    let s = struct_def(&mut w,id,span)?;
+    let fields = get(&w.p,s,STRUCTDEF_FIELDS);
+    if i >= len(&w.p,fields) { shape(&mut w,span,b"a missing struct field"); return None; }
+    let text = program_text(&w,get(&w.p,item(&w.p,fields,i),FIELDDEF_NAME));
+    let first = program_text(&w,get(&w.p,item(&w.p,fields,0),FIELDDEF_NAME));
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"f_");
+    if get(&w.p,s,STRUCTDEF_ORIGIN) == 1 || (first.len() == 1 && first[0] == 48) {
+        cat_number(&mut out,i as u64);
+        if out.len() != text.len()+2 || !std::bytes::equal(&out[2..out.len()],&text) {
+            fail(&mut w,b"U0001",span,b"a tuple field is not named by its position");
+            return None;
+        }
+    } else {
+        if !is_ident(&text) { refuse_name(&mut w,b"field",&text,span); return None; }
+        cat(&mut out,&text);
+    }
+    let label = name(&out,&mut w.t);
+    Some(label)
+}
+
+pub fn variant_name(w: &mut World, id: u64, k: u64, span: u64) -> Option<u64> uses alloc {
+    let e = enum_def(&mut w,id,span)?;
+    let variants = get(&w.p,e,ENUMDEF_VARIANTS);
+    if k >= len(&w.p,variants) as u64 { shape(&mut w,span,b"a missing enum variant"); return None; }
+    let text = item(&w.p,variants,k as usize);
+    ident(&mut w,text,b"variant",span)
+}
+
+// `<prefix><n>` as a name.
+pub fn numbered(w: &mut World, prefix: &[u8], n: u64) -> u64 uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    cat(&mut text,&prefix);
+    cat_number(&mut text,n);
+    name(&text,&mut w.t)
+}
+
+pub fn numbered_binder(w: &mut World, prefix: &[u8], n: u64) -> u64 uses alloc {
+    let id = numbered(&mut w,&prefix,n);
+    ob_term::binder_named(id,&mut w.t)
+}
+
+// Version k of a local: `x<k>_<name>`, `x<k>s<shadow>_<name>`, `t<n>_<k>`.
+pub fn version(w: &mut World, origin: u64, k: u64, span: u64) -> Option<u64> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if tag(&w.p,origin) != LOCALORIGIN_SOURCE {
+        cat(&mut out,b"t");
+        cat_number(&mut out,payload(&w.p,origin));
+        cat(&mut out,b"_");
+        cat_number(&mut out,k);
+        return Some(name(&out,&mut w.t));
+    }
+    let source = payload(&w.p,origin);
+    let text = program_text(&w,get(&w.p,source,SOURCEORIGIN_NAME));
+    if !is_ident(&text) { refuse_name(&mut w,b"local",&text,span); return None; }
+    cat(&mut out,b"x");
+    cat_number(&mut out,k);
+    let shadow = get(&w.p,source,SOURCEORIGIN_SHADOW);
+    if shadow != 0 { cat(&mut out,b"s"); cat_number(&mut out,shadow); }
+    cat(&mut out,b"_");
+    cat(&mut out,&text);
+    Some(name(&out,&mut w.t))
+}
+
+// `b<id>_<name>`, a binder of a quantifier, pattern or let.
+pub fn bound_name(w: &mut World, id: u64, text: u64, span: u64) -> Option<u64> uses alloc {
+    let own = program_text(&w,text);
+    if !is_ident(&own) { refuse_name(&mut w,b"bound variable",&own,span); return None; }
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"b");
+    cat_number(&mut out,id);
+    cat(&mut out,b"_");
+    cat(&mut out,&own);
+    Some(name(&out,&mut w.t))
+}
+pub fn bound_binder(w: &mut World, id: u64, text: u64, span: u64) -> Option<u64> uses alloc {
+    let n = bound_name(&mut w,id,text,span)?;
+    Some(ob_term::binder_named(n,&mut w.t))
+}
+
+// Decimal text of 2^k, computed in limbs of nine digits.
+pub fn power_text(k: u64) -> Vec<u8> uses alloc {
+    let mut limbs: Vec<u64> = vec_new();
+    ob_term::push(&mut limbs,1);
+    let mut left = k;
+    while left > 0 {
+        let step = if left > 29 { 29u64 } else { left };
+        let factor = 1u64 << (step as u32);
+        let mut carry = 0u64;
+        for i in 0usize..limbs.len() {
+            let v = limbs[i]*factor+carry;
+            limbs[i] = v % 1000000000;
+            carry = v / 1000000000;
+        }
+        if carry > 0 { ob_term::push(&mut limbs,carry); }
+        left -= step;
+    }
+    let mut out: Vec<u8> = vec_new();
+    let mut i = limbs.len()-1;
+    cat_number(&mut out,limbs[i]);
+    while i > 0 {
+        i -= 1;
+        // Restore the leading zeros of an inner limb.
+        let mut top = 100000000u64;
+        while top > 1 && limbs[i] < top { cat(&mut out,b"0"); top /= 10; }
+        cat_number(&mut out,limbs[i]);
+    }
+    out
+}
+
+pub fn power(k: u64, w: &mut World) -> u64 uses alloc {
+    let text = power_text(k);
+    int_text(&text,&mut w.t)
+}
+
+// 2^k - 1. No power of two ends in 0, except that 2^0 - 1 is 0.
+pub fn mask(k: u64, w: &mut World) -> u64 uses alloc {
+    let mut text = power_text(k);
+    let last = text.len()-1;
+    text[last] = text[last]-1;
+    int_text(&text,&mut w.t)
+}
+
+pub fn min_term(k: u64, w: &mut World) -> u64 uses alloc {
+    if !int_signed(k) { return ob_term::num(0,&mut w.t); }
+    let mut text: Vec<u8> = vec_new();
+    cat(&mut text,b"-");
+    let size = power_text((int_bits(k)-1) as u64);
+    cat(&mut text,&size);
+    int_text(&text,&mut w.t)
+}
+
+pub fn max_term(k: u64, w: &mut World) -> u64 uses alloc {
+    let bits = int_bits(k) as u64;
+    if int_signed(k) { mask(bits-1,&mut w) } else { mask(bits,&mut w) }
+}
+
+// A numeral of the program as a term. Other spellings are refused.
+pub fn numeral(w: &mut World, id: u64, span: u64) -> Option<u64> uses alloc {
+    let text = program_text(&w,id);
+    if !core_types::canonical_decimal(&text) { shape(&mut w,span,b"an integer literal"); return None; }
+    Some(int_text(&text,&mut w.t))
+}
+
+// The value of a nonnegative numeral term up to `limit`.
+pub fn small_numeral(w: &World, a: u64, limit: u64) -> Option<u64> uses alloc {
+    if ob_term::kind(&w.t,a) != ob_term::INT { return None; }
+    let text = name_text(&w,ob_term::arg(&w.t,a,0));
+    if text.len() > 18 || text[0] == 45 { return None; }
+    let mut n = 0u64;
+    for i in 0usize..text.len() { n = n*10 + (text[i]-48) as u64; }
+    if n > limit { return None; }
+    Some(n)
+}
+
+// The numeral n + 1 when it is a power of two and n is positive.
+pub fn modulus(w: &mut World, a: u64) -> Option<u64> uses alloc {
+    if ob_term::kind(&w.t,a) != ob_term::INT { return None; }
+    let mut text = name_text(&w,ob_term::arg(&w.t,a,0));
+    if text[0] == 45 || text[0] == 48 { return None; }
+    // A mask is odd, and 2^k - 1 never ends in 9.
+    let last = text.len()-1;
+    if text[last] == 57 { return None; }
+    text[last] = text[last]+1;
+    // 2^k has n digits for about 3.32 n - 3.32 <= k < 3.32 n.
+    let digits = text.len() as u64;
+    let mut k = ((digits-1)*33219)/10000;
+    while k <= (digits*33220)/10000+1 {
+        let candidate = power_text(k);
+        if candidate.len() > text.len() { return None; }
+        if candidate.len() == text.len() && std::byte_index::compare(&candidate,&text) == 0 {
+            let out = int_text(&text,&mut w.t);
+            return Some(out);
+        }
+        k += 1;
+    }
+    None
+}

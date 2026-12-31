@@ -1,0 +1,161 @@
+// Stars, participants and earthquakes with the groups that studies hold out.
+// Every group votes once, however many recordings it has.
+use cohort::Cohort;
+use score::field;
+
+pub const STARS: usize = 0;
+pub const PEOPLE: usize = 1;
+pub const EVENTS: usize = 2;
+pub const TRAINING: usize = 52;
+// The New Zealand events are for testing only and belong to no fold.
+pub const EXTERNAL: usize = 1000;
+const FOLDS: usize = 4;
+
+pub struct Fields {
+    pub kepler: Cohort,
+    pub eeg: Cohort,
+    pub us: Cohort,
+    pub nz: Cohort,
+    pub stars: Vec<usize>,
+    pub people: Vec<usize>,
+    pub events: Vec<usize>,
+    pub good: bool,
+}
+
+fn singles(count: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut out, count + 1);
+    for i in 0usize..count + 1 { vec_push(&mut out, i); }
+    out
+}
+
+pub fn load(path: &[u8]) -> Fields uses alloc, fs {
+    let kepler = cohort::load(&path, cohort::KEPLER);
+    let eeg = cohort::load(&path, cohort::EEG);
+    let us = cohort::load(&path, cohort::USGS);
+    let nz = cohort::load(&path, cohort::GEONET);
+    let stars = singles(16);
+    let people = singles(20);
+    let events = cohort::events(&us);
+    let others = cohort::events(&nz);
+    let mut good = kepler.count == 16 && eeg.count == 20 && events.len() == 17 && others.len() == 13;
+    good = good && !cohort::shared(&us, &nz);
+    for r in 0usize..us.count { if cohort::rate(&us, r) != 200 { good = false; } }
+    Fields { kepler: kepler, eeg: eeg, us: us, nz: nz, stars: stars, people: people, events: events, good: good }
+}
+
+pub fn refuse() -> u8 uses io {
+    eprint_bytes(b"missing or malformed recordings\n");
+    1
+}
+
+pub fn credit() uses io {
+    eprint_bytes(b"NASA Kepler via MAST. USGS NSMP. GNS Science, GeoNet (2020) https://doi.org/10.21420/X0MD-MV58 under https://creativecommons.org/licenses/by/3.0/nz/. G. Schalk, EEG Motor Movement/Imagery Dataset v1.0.0, PhysioNet (2009) https://physionet.org/content/eegmmidb/1.0.0/ under ODC-By https://physionet.org/content/eegmmidb/view-license/1.0.0/\n");
+}
+
+pub fn header() uses io {
+    print_str("cohort,id,station,len,train_ids,direction,budget,method,seeds,calls,mean_gap,gap_pct,exact_pct,tail_pct,schedule,median_ns");
+}
+
+pub fn budget(size: usize) -> usize { if size == 0 { 64 } else if size == 1 { 256 } else { 512 } }
+
+pub fn groups(field: usize) -> usize { if field == PEOPLE { 20 } else { 16 } }
+
+// Whether group g may train a search of group `held` in the same field.
+// Stars and participants leave out whole folds. Events leave out one event.
+pub fn trains(field: usize, g: usize, held: usize) -> bool {
+    if held == EXTERNAL { return true; }
+    if field == EVENTS { g != held } else { g % FOLDS != held % FOLDS }
+}
+
+// The two fields that train a search of the third.
+pub fn first_source(target: usize) -> usize { if target == STARS { PEOPLE } else { STARS } }
+pub fn second_source(target: usize) -> usize { if target == EVENTS { PEOPLE } else { EVENTS } }
+
+fn id(c: &Cohort, field: usize, r: usize) uses io {
+    let end = if field < EVENTS { c.ends[r + 1] } else { cohort::event(&c, r) };
+    print_bytes(&c.names[c.ends[r]..end]);
+}
+
+fn member(f: &Fields, field: usize, g: usize) uses io {
+    if field == STARS { id(&f.kepler, field, g); }
+    else if field == PEOPLE { id(&f.eeg, field, g); }
+    else { id(&f.us, field, f.events[g]); }
+}
+
+// The end of the ID and, for an earthquake, the station in the name list.
+pub fn label_end(c: &Cohort, field: usize, r: usize) -> usize {
+    if field < EVENTS { return c.ends[r + 1]; }
+    // The station lies between the event and the sample rate.
+    let mut to = cohort::event(&c, r) + 1;
+    while c.names[to] != 44 { to += 1; }
+    to
+}
+
+// The cohort, ID and station of a recording.
+pub fn label(c: &Cohort, field: usize, external: bool, r: usize) uses io {
+    if external { print_str("nz,"); }
+    else if field == STARS { print_str("kepler,"); }
+    else if field == PEOPLE { print_str("eeg,"); }
+    else { print_str("us,"); }
+    print_bytes(&c.names[c.ends[r]..label_end(&c, field, r)]);
+    if field < EVENTS { print_str(",-"); }
+}
+
+// The columns before the training IDs.
+pub fn describe(c: &Cohort, field: usize, external: bool, r: usize) uses io {
+    label(&c, field, external, r);
+    score::field((c.starts[r + 1] - c.starts[r]) as u64, 0);
+}
+
+pub fn task(minimum: bool, budget: usize) uses io {
+    if minimum { print_str(",Min"); } else { print_str(",Max"); }
+    field(budget as u64, 0);
+    print_str(",");
+}
+
+// The training IDs of a fit on both other fields.
+pub fn sources(f: &Fields, target: usize) uses io {
+    let mut listed = false;
+    for k in 0usize..2 {
+        let from = if k == 0 { first_source(target) } else { second_source(target) };
+        for g in 0usize..groups(from) {
+            if listed { print_str("|"); } else { print_str(","); }
+            member(&f, from, g);
+            listed = true;
+        }
+    }
+}
+
+// The training IDs of a fit within the target field.
+pub fn peers(f: &Fields, target: usize, held: usize) uses io {
+    let mut listed = false;
+    for g in 0usize..groups(target) {
+        if trains(target, g, held) {
+            if listed { print_str("|"); } else { print_str(","); }
+            member(&f, target, g);
+            listed = true;
+        }
+    }
+}
+
+pub fn same(word: &[u8], expected: &[u8]) -> bool {
+    if word.len() != expected.len() { return false; }
+    for i in 0usize..word.len() { if word[i] != expected[i] { return false; } }
+    true
+}
+
+#[test]
+fn a_search_never_trains_on_its_own_group() {
+    for field in 0usize..3 { for held in 0usize..groups(field) {
+        let mut count = 0usize;
+        assert !trains(field, held, held);
+        for g in 0usize..groups(field) {
+            assert trains(field, g, EXTERNAL);
+            if trains(field, g, held) { count += 1; }
+        }
+        assert count == if field == EVENTS { 15 } else { groups(field) / 4 * 3 };
+        assert first_source(field) != field && second_source(field) != field;
+        assert first_source(field) < second_source(field);
+    } }
+}

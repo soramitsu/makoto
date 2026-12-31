@@ -1,0 +1,114 @@
+; Reader global names. Origin is a logical history label supplied by
+; the declaration rule. The stored bit is the program's actual write.
+; They are intentionally different arguments of a row.
+(sort MdName)
+(type MdNames (-> MdName MsWord Prop Prop Prop))
+(def MdTrue Prop (-> False False))
+(def MdEmpty MdNames (fn n MdName x MsWord origin Prop bit Prop False))
+(def MdNew (-> MdNames MdName MsWord Prop MdNames)
+  (fn N MdNames n MdName x MsWord origin Prop
+    m MdName y MsWord role Prop bit Prop
+      (Or (N m y role bit)
+          (Pi P MdNames (-> (P n x origin (MdWrite origin)) (P m y role bit))))))
+(def MdAbsent (-> MdNames MdName Prop)
+  (fn N MdNames n MdName (Pi x MsWord role Prop bit Prop (Not (N n x role bit)))))
+(def MdWell (-> MdNames Prop)
+  (fn N MdNames (Pi m MdName y MsWord role Prop bit Prop
+    (-> (N m y role bit) (MdSelect bit) role))))
+(thm MdSource (Pi role Prop (-> (MdSelect (MdWrite role)) role))
+  (fn role Prop stored (MdSelect (MdWrite role))
+    (stored role (left role MdTrue)
+      (fn fail (And (Not role) False) (right (Not role) False fail role)))))
+(thm MdExtend
+  (Pi N MdNames n MdName x MsWord role Prop
+    (-> (MdWell N) (MdWell (MdNew N n x role))))
+  (fn N MdNames n MdName x MsWord role Prop valid (MdWell N)
+      m MdName y MsWord tag Prop bit Prop found (MdNew N n x role m y tag bit)
+    (found (-> (MdSelect bit) tag) (valid m y tag bit)
+      (fn same (Pi P MdNames (-> (P n x role (MdWrite role)) (P m y tag bit)))
+        (same (fn k MdName v MsWord t Prop b Prop (-> (MdSelect b) t)) (MdSource role))))))
+(thm MdBody
+  (Pi D KSig d MsDecode x MsWord a MsWord s MsState t MsState
+    (-> (MdCall D d x a s t) (MmRun D KNil d x a s t)))
+  (fn D KSig d MsDecode x MsWord a MsWord s MsState t MsState
+    (inl (MmCheck MsSmall D KNil d x a s t) (MmCheck MsArchive D KNil d x a s t))))
+
+; An arbitrary finite prefix of definitions and theorems. Each new
+; opaque address names the proof-irrelevant element. The body itself
+; is checked at the declared type, before its name can be used.
+(type MdInv (-> KsTable MdNames Prop))
+(def MdDefine (-> MdInv Prop)
+  (fn P MdInv (Pi T KsTable N MdNames n MdName d MsDecode x MsWord a MsWord s MsState t MsState
+    (-> (P T N) (MdAbsent N n) (MdCall (KsLookup T) d x a s t)
+      (P (KsInsert T (d s x) (d s a)) (MdNew N n x False))))))
+(def MdTheorem (-> MdInv Prop)
+  (fn P MdInv (Pi T KsTable N MdNames n MdName d MsDecode x MsWord a MsWord seal MsWord
+      s MsState w MsState t MsState ty KT
+    (-> (P T N) (MdAbsent N n) (MmProp (KsLookup T) d a s w ty)
+        (MdCall (KsLookup T) d x a w t)
+        (P (KsInsert T (KsLiteral VEmpty) (d w a)) (MdNew N n seal MdTrue))))))
+(def MdPrefix (-> KsTable MdInv)
+  (fn base KsTable T KsTable N MdNames
+    (Pi P MdInv (-> (P base MdEmpty) (MdDefine P) (MdTheorem P) (P T N)))))
+(thm MdPrefixOk
+  (Pi base KsTable T KsTable N MdNames
+    (-> (MdPrefix base T N) (And (MmReplay base T) (MdWell N))))
+  (fn base KsTable T KsTable N MdNames seq (MdPrefix base T N)
+    (pair (MmReplay base T) (MdWell N)
+      (fn P MrPred start (P base) define (MmDef P) theorem (MmSeal P)
+        (seq (fn S KsTable R MdNames (P S)) start
+          (fn S KsTable R MdNames n MdName d MsDecode x MsWord a MsWord s MsState t MsState
+              prior (P S) absent (MdAbsent R n) body (MdCall (KsLookup S) d x a s t)
+            (define S d x a s t prior (MdBody (KsLookup S) d x a s t body)))
+          (fn S KsTable R MdNames n MdName d MsDecode x MsWord a MsWord seal MsWord
+              s MsState w MsState t MsState ty KT prior (P S) absent (MdAbsent R n)
+              prop (MmProp (KsLookup S) d a s w ty) body (MdCall (KsLookup S) d x a w t)
+            (theorem S d x a s w t ty prior prop (MdBody (KsLookup S) d x a w t body)))))
+      (seq (fn S KsTable R MdNames (MdWell R))
+        (fn n MdName x MsWord role Prop bit Prop e False ok (MdSelect bit) (e role))
+        (fn S KsTable R MdNames n MdName d MsDecode x MsWord a MsWord s MsState t MsState
+            prior (MdWell R) absent (MdAbsent R n) body (MdCall (KsLookup S) d x a s t)
+          (MdExtend R n x False prior))
+        (fn S KsTable R MdNames n MdName d MsDecode x MsWord a MsWord seal MsWord
+            s MsState w MsState t MsState ty KT prior (MdWell R) absent (MdAbsent R n)
+            prop (MmProp (KsLookup S) d a s w ty) body (MdCall (KsLookup S) d x a w t)
+          (MdExtend R n seal MdTrue prior))))))
+(def MdRequest (-> KsTable MdNames MdName Prop MsDecode MsWord MsWord MsState MsState Prop)
+  (fn T KsTable N MdNames n MdName role Prop d MsDecode x MsWord a MsWord w MsState t MsState
+    (Pi q Prop (-> (Pi bit Prop s MsState ty KT
+      (-> (N n x role bit) (MdSelect bit) (MmProp (KsLookup T) d a s w ty)
+        (MdCall (KsLookup T) d x a w t) q)) q))))
+(thm MdAccepted
+  (-> VTheory VInfinity BiInj BiSep BiKeys (Pi h KH (-> (KHierarchy h) (mem VInfinite (KsType h))
+    (Pi T KsTable N MdNames n MdName role Prop d MsDecode x MsWord a MsWord w MsState t MsState
+      (-> (MdPrefix (MbSmall (KsType h)) T N) (MdRequest T N n role d x a w t)
+        (And role (mem (KDen h (d w x) VEmpty) (KDen h (d w a) VEmpty))))))))
+  (fn th VTheory inf VInfinity inj BiInj sep BiSep keys BiKeys h KH H (KHierarchy h)
+      bound (mem VInfinite (KsType h)) T KsTable N MdNames n MdName role Prop
+      d MsDecode x MsWord a MsWord w MsState t MsState prefix (MdPrefix (MbSmall (KsType h)) T N)
+      request (MdRequest T N n role d x a w t)
+    (let base (MbSmall (KsType h)) (let D (KsLookup T)
+    (let valid (mem (KDen h (d w x) VEmpty) (KDen h (d w a) VEmpty))
+      (MdPrefixOk base T N prefix (And role valid)
+        (fn replay (MmReplay base T) names (MdWell N)
+          (request (And role valid)
+            (fn bit Prop s MsState ty KT lookup (N n x role bit) source (MdSelect bit)
+                prop (MmProp D d a s w ty) call (MdCall D d x a w t)
+              (pair role valid (names n x role bit lookup source)
+                (MbSmallRun th inf inj sep keys h T H bound (MmTables base T replay)
+                  KNil (d w x) (d w a)
+                  (MmAccept D KNil d x a w t (MdBody D d x a w t call))
+                  VEmpty (VRefl VEmpty))))))))))))
+(thm MdNoFalse
+  (-> VTheory VInfinity BiInj BiSep BiKeys (Pi h KH (-> (KHierarchy h) (mem VInfinite (KsType h))
+    (Pi T KsTable N MdNames n MdName role Prop d MsDecode x MsWord a MsWord w MsState t MsState
+      (-> (MdPrefix (MbSmall (KsType h)) T N) (McSame (d w a) KAbsurd)
+        (Not (MdRequest T N n role d x a w t)))))))
+  (fn th VTheory inf VInfinity inj BiInj sep BiSep keys BiKeys h KH H (KHierarchy h)
+      bound (mem VInfinite (KsType h)) T KsTable N MdNames n MdName role Prop
+      d MsDecode x MsWord a MsWord w MsState t MsState prefix (MdPrefix (MbSmall (KsType h)) T N)
+      eq (McSame (d w a) KAbsurd) request (MdRequest T N n role d x a w t)
+    (let P (fn u KT (mem (KDen h (d w x) VEmpty) (KDen h u VEmpty)))
+      (KAbsurdEmpty th (KDen h) (KStack h) h H (KBuildModel th h) VEmpty (KDen h (d w x) VEmpty)
+        (eq P (right role (P (d w a))
+          (MdAccepted th inf inj sep keys h H bound T N n role d x a w t prefix request)))))))

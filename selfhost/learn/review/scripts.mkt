@@ -1,0 +1,66 @@
+// Ofuda looks up a script's stem among the checked Core items in
+// one module. An implementation and its declaration share a name.
+use lex::at;
+use lex::next;
+use std::byte_pool::Pool;
+use std::byte_pool::intern;
+
+// Transparent aliases disappear during lowering. A refinement has
+// its own Core type. Ignore semicolons inside fixed array types.
+fn refined(s: &[u8], eq: usize) -> Option<bool> {
+    if !at(&s,eq,b"=") { return None; }
+    let mut p = next(&s,eq);
+    while p < s.len() {
+        if at(&s,p,b";") { return Some(false); }
+        if at(&s,p,b"where") { return Some(true); }
+        if tokens::opener(&s,p) { p = tokens::closing(&s,p); }
+        p = next(&s,p);
+    }
+    None
+}
+
+// The caller has already checked the package. Read only top-level
+// declarations, skipping attributes, parameters and whole bodies.
+fn scan(s: &[u8], names: &mut Pool, prior: usize) -> Option<usize> uses alloc {
+    if !lex::valid_source(&s) { return None; }
+    let mut p = lex::skip(&s,0);
+    let mut count = prior;
+    while p < s.len() {
+        if tokens::opener(&s,p) {
+            p = tokens::closing(&s,p);
+            if p >= s.len() { return None; }
+        } else if at(&s,p,b"trait") || at(&s,p,b"impl") { return None; }
+        else if at(&s,p,b"example") {
+            count += 1;
+        } else if at(&s,p,b"fn") || at(&s,p,b"const") || at(&s,p,b"lemma") || at(&s,p,b"axiom")
+            || at(&s,p,b"struct") || at(&s,p,b"enum") || at(&s,p,b"type") {
+            let constant = at(&s,p,b"const") && at(&s,next(&s,p),b"fn");
+            if constant { p = next(&s,p); }
+            let name = next(&s,p);
+            let after = next(&s,name);
+            if !lex::ident(&s,name) || at(&s,after,b"<") { return None; }
+            // Compile-time functions do not enter the executable table.
+            let mut keep = !constant;
+            if at(&s,p,b"type") { keep = refined(&s,after)?; }
+            if keep { let id = intern(&mut names,&s[name..lex::end(&s,name)])?; }
+            p = name;
+        }
+        p = next(&s,p);
+    }
+    Some(count)
+}
+
+pub fn targets(body: &[u8], contract: &[u8], lemmas: &[u8]) -> Option<Pool> uses alloc {
+    let mut names = std::byte_pool::pool();
+    let first = scan(&contract,&mut names,0)?;
+    let second = scan(&body,&mut names,first)?;
+    let count = scan(&lemmas,&mut names,second)?;
+    for i in 0usize..count {
+        let mut out = std::byte_writer::writer();
+        std::byte_writer::put(&mut out,b"@example");
+        std::byte_writer::number(&mut out,(i+1) as u64);
+        let name = std::byte_writer::finish(out)?;
+        let id = intern(&mut names,&name)?;
+    }
+    Some(names)
+}

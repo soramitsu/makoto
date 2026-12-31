@@ -1,0 +1,380 @@
+// Repair a two-word model only after checking the proposed conditional
+// against every cached observation, including the original training rows.
+use program::Step;
+use queries::Cache;
+use queries::Row;
+
+fn field(r: Row, axis: usize) -> u64 {
+    if axis == 0 { r.x } else { r.y }
+}
+
+fn maximum(w: usize) -> u64 { u64::MAX >> ((64-w) as u32) }
+
+// The live model remains unchanged while checking a proposal. The longer
+// interval encoding needs nine more instructions, the shift at most seven.
+fn prepare(code: &[Step], out: &mut Vec<Step>) uses alloc {
+    assert vec_try_reserve(&mut out,code.len()+9);
+    for i in 0usize..code.len() { vec_push(&mut out,code[i]); }
+}
+
+fn push(out: &mut Vec<Step>, op: usize, width: usize,
+        a: usize, b: usize, c: usize) -> usize uses alloc {
+    let index = out.len();
+    vec_push(&mut out,Step { op: op, width: width, a: a, b: b, c: c });
+    index
+}
+
+fn confirm(c: &Cache, code: &mut Vec<Step>, candidate: &[Step]) -> bool uses alloc {
+    for i in 0usize..queries::size(&c) {
+        if queries::wrong(&candidate,queries::row(&c,i)) { return false; }
+    }
+    let first = code.len();
+    assert vec_try_reserve(&mut code,candidate.len()-first);
+    for i in first..candidate.len() { vec_push(&mut code,candidate[i]); }
+    true
+}
+
+// Context checks extend the label cache without extending the hit list
+// used to choose the interval and decide whether a singleton is viable.
+fn observe(c: &mut Cache, axis: usize, x: u64, other: u64) -> Row uses alloc {
+    let id = if axis == 0 { queries::get(&mut c,x,other) }
+             else { queries::get(&mut c,other,x) };
+    queries::row(&c,id)
+}
+
+fn matches(c: &mut Cache, code: &[Step], axis: usize, x: u64,
+           other: u64, label: u64) -> bool uses alloc {
+    let r = observe(&mut c,axis,x,other);
+    r.label == label && queries::wrong(&code,r)
+}
+
+// The inner endpoint is known to match. Form the midpoint from the
+// smaller endpoint so that neither direction overflows at full width.
+fn edge(c: &mut Cache, code: &[Step], axis: usize, hit: Row,
+        end: u64) -> u64 uses alloc {
+    let other = field(hit,1-axis);
+    if matches(&mut c,&code,axis,end,other,hit.label) { return end; }
+    let mut inside = field(hit,axis);
+    let mut outside = end;
+    while true {
+        let lo = if inside < outside { inside } else { outside };
+        let hi = if inside > outside { inside } else { outside };
+        if hi-lo <= 1 { break; }
+        let mid = lo+(hi-lo)/2;
+        if matches(&mut c,&code,axis,mid,other,hit.label) { inside = mid; }
+        else { outside = mid; }
+    }
+    inside
+}
+
+#[derive(Copy)]
+struct Interval {
+    axis: usize,
+    lo: u64,
+    hi: u64,
+    label: u64,
+}
+
+fn interval(c: &mut Cache, code: &[Step], rows: &[u64],
+            hit: Row, axis: usize, max: u64) -> Option<Interval> uses alloc {
+    let mut contexts = [0u64;8];
+    contexts[0] = field(hit,1-axis);
+    let mut n = 1usize;
+    for i in 0usize..8 {
+        if i >= rows.len()/2 || n == 8 { break; }
+        let other = rows[2*i+1-axis];
+        let mut known = false;
+        for j in 0usize..n {
+            if contexts[j] == other { known = true; break; }
+        }
+        if known { continue; }
+        if !matches(&mut c,&code,axis,field(hit,axis),other,hit.label) { return None; }
+        contexts[n] = other;
+        n += 1;
+    }
+    if n == 1 { return None; }
+    let lo = edge(&mut c,&code,axis,hit,0);
+    let hi = edge(&mut c,&code,axis,hit,max);
+    let samples = [lo,lo+(hi-lo)/2,hi];
+    // Bisection alone cannot establish monotonicity. Inside the proposed
+    // range the label must agree. Just outside the old model must agree.
+    for i in 0usize..n {
+        let other = contexts[i];
+        for j in 0usize..3 {
+            let r = observe(&mut c,axis,samples[j],other);
+            if r.label != hit.label { return None; }
+        }
+        if lo > 0 && queries::wrong(&code,observe(&mut c,axis,lo-1,other)) { return None; }
+        if hi < max && queries::wrong(&code,observe(&mut c,axis,hi+1,other)) { return None; }
+    }
+    Some(Interval { axis: axis, lo: lo, hi: hi, label: hit.label })
+}
+
+fn test_bound(out: &mut Vec<Step>, w: usize, x: usize,
+              op: usize, value: u64) -> usize uses alloc {
+    let bound = push(&mut out,program::LITERAL,w,value as usize,0,0);
+    push(&mut out,op,1,x,bound,0)
+}
+
+fn append(out: &mut Vec<Step>, w: usize, r: Interval) uses alloc {
+    let base = out.len()-1;
+    let x = push(&mut out,program::FIELD,w,r.axis,0,0);
+    let guard = if r.lo == r.hi {
+        test_bound(&mut out,w,x,program::EQ,r.lo)
+    } else if r.lo == 0 {
+        test_bound(&mut out,w,x,program::LE,r.hi)
+    } else if r.hi == maximum(w) {
+        test_bound(&mut out,w,x,program::GE,r.lo)
+    } else {
+        let lower = test_bound(&mut out,w,x,program::GE,r.lo);
+        let upper = test_bound(&mut out,w,x,program::LE,r.hi);
+        let no = push(&mut out,program::LITERAL,1,0,0,0);
+        push(&mut out,program::IF,1,lower,upper,no)
+    };
+    let yes = push(&mut out,program::LITERAL,w,r.label as usize,0,0);
+    let last = push(&mut out,program::IF,w,guard,yes,base);
+}
+
+// 0 allows neighbor checking, 1 means an interval was found but failed
+// cache validation, 2 means the conditional has been appended.
+pub fn range(c: &mut Cache, code: &mut Vec<Step>, rows: &[u64]) -> usize uses alloc {
+    if c.count == 0 || c.count > c.hits.len() || code.len() == 0 { return 0; }
+    let hit = queries::row(&c,c.hits[0]);
+    let w = queries::width(&c);
+    for axis in 0usize..2 {
+        // Reserve all context probes, both endpoint tests and bisections,
+        // then up to five transition checks per distinct context.
+        if queries::remaining(&c) < 8+2*(1+w)+5*8 { break; }
+        let r = match interval(&mut c,&code,&rows,hit,axis,maximum(w)) {
+            Some(v) => v,
+            None => { continue; },
+        };
+        if r.lo == r.hi {
+            let mut covers = true;
+            for i in 0usize..c.count {
+                if field(queries::row(&c,c.hits[i]),axis) != r.lo { covers = false; break; }
+            }
+            if !covers { continue; }
+        }
+        let mut candidate: Vec<Step> = vec_new();
+        prepare(&code,&mut candidate);
+        append(&mut candidate,w,r);
+        if confirm(&c,&mut code,&candidate) { return 2; }
+        return 1;
+    }
+    0
+}
+
+// Distinct source values are required even if many rows disagree. The
+// choice of source is independent of the distance and shift direction.
+fn independent(c: &Cache, misses: &[usize], axis: usize) -> bool {
+    let mut seen = [0u64;2];
+    let mut count = 0usize;
+    for i in 0usize..misses.len() {
+        let x = field(queries::row(&c,misses[i]),axis);
+        if (count > 0 && x == seen[0]) || (count > 1 && x == seen[1]) { continue; }
+        if count == 2 { return true; }
+        seen[count] = x;
+        count += 1;
+    }
+    false
+}
+
+// Prefer the destination over the source, then a common literal. The
+// returned index is the field number or 2 for a literal.
+fn answer(c: &Cache, misses: &[usize], axis: usize, op: usize,
+          k: usize, max: u64) -> Option<usize> {
+    let first = queries::row(&c,misses[0]);
+    let mut destination = true;
+    let mut source = true;
+    let mut constant = true;
+    for i in 0usize..misses.len() {
+        let r = queries::row(&c,misses[i]);
+        let x = field(r,axis);
+        let y = field(r,1-axis);
+        let shifted = if op == program::SHR { x >> (k as u32) }
+                      else { (x <<% (k as u32)) & max };
+        if shifted != y { return None; }
+        if y != r.label { destination = false; }
+        if x != r.label { source = false; }
+        if r.label != first.label { constant = false; }
+    }
+    if destination { return Some(1-axis); }
+    if source { return Some(axis); }
+    if constant { return Some(2usize); }
+    None
+}
+
+fn append_shift(out: &mut Vec<Step>, w: usize, axis: usize, op: usize,
+                k: usize, choice: usize, label: u64) uses alloc {
+    let base = out.len()-1;
+    let x = push(&mut out,program::FIELD,w,axis,0,0);
+    let distance = push(&mut out,program::LITERAL,32,k,0,0);
+    let value = push(&mut out,op,w,x,distance,0);
+    let y = push(&mut out,program::FIELD,w,1-axis,0,0);
+    let guard = push(&mut out,program::EQ,1,value,y,0);
+    let yes = if choice == axis { x } else if choice == 1-axis { y }
+              else { push(&mut out,program::LITERAL,w,label as usize,0,0) };
+    let last = push(&mut out,program::IF,w,guard,yes,base);
+}
+
+pub fn shifted(c: &Cache, code: &mut Vec<Step>, distances: &[usize]) -> bool uses alloc {
+    if distances.len() == 0 || code.len() == 0 { return false; }
+    // The five witness slots suffice for neighborhood checks only.
+    // Shift fitting must include disagreements beyond the fifth.
+    let mut misses: Vec<usize> = vec_new();
+    for i in 0usize..queries::size(&c) {
+        if queries::wrong(&code,queries::row(&c,i)) {
+            assert vec_try_reserve(&mut misses,1);
+            vec_push(&mut misses,i);
+        }
+    }
+    if misses.len() < 3 { return false; }
+    let w = queries::width(&c);
+    let first = queries::row(&c,misses[0]);
+    let first_source = independent(&c,&misses,0);
+    let second_source = independent(&c,&misses,1);
+    let ops = [program::SHR,program::SHL_WRAP];
+    for i in 0usize..distances.len() {
+        let k = distances[i];
+        if k >= w { continue; }
+        for axis in 0usize..2 {
+            if (axis == 0 && !first_source) || (axis == 1 && !second_source) { continue; }
+            for j in 0usize..2 {
+                let op = ops[j];
+                let choice = match answer(&c,&misses,axis,op,k,maximum(w)) {
+                    Some(v) => v,
+                    None => { continue; },
+                };
+                let mut candidate: Vec<Step> = vec_new();
+                prepare(&code,&mut candidate);
+                append_shift(&mut candidate,w,axis,op,k,choice,first.label);
+                if confirm(&c,&mut code,&candidate) { return true; }
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn interval_budget_and_cache_validation() uses alloc {
+    // At this fixture's first exception XOR flips bit zero. The same
+    // label therefore occurs for both y and y^1 at the chosen x.
+    let p = pairs::fixture(16);
+    let x = pairs::coordinate(&p,0);
+    let y = pairs::coordinate(&p,1);
+    let label = x ^ y ^ 1;
+    let rows = [x+1,y^1,x+1,y^1];
+    let base = [Step { op: program::FIELD, width: 64, a: 0, b: 0, c: 0 },
+                Step { op: program::FIELD, width: 64, a: 1, b: 0, c: 0 },
+                Step { op: program::XOR, width: 64, a: 0, b: 1, c: 0 },
+                Step { op: program::LITERAL, width: 64, a: x as usize, b: 0, c: 0 },
+                Step { op: program::EQ, width: 1, a: 0, b: 3, c: 0 },
+                Step { op: program::LITERAL, width: 64, a: 0, b: 0, c: 0 },
+                Step { op: program::IF, width: 64, a: 4, b: 5, c: 2 }];
+    let expected = [0usize,2,1,0];
+    for i in 0usize..4 {
+        let mut code: Vec<Step> = vec_new();
+        prepare(&base,&mut code);
+        let mut c = queries::start(p,false,178+i);
+        assert queries::visit(&mut c,&code,x,y,0);
+        if i == 2 {
+            // This unsampled context defeats an otherwise valid guard.
+            assert queries::get(&mut c,x,y^4) == 1;
+        } else if i == 3 {
+            // A singleton cannot explain another hit on a different x.
+            assert queries::visit(&mut c,&code,pairs::coordinate(&p,2),pairs::coordinate(&p,3),0);
+        }
+        let prior = c.count;
+        assert range(&mut c,&mut code,&rows) == expected[i];
+        assert c.count == prior;
+        if i == 0 { assert queries::size(&c) == 1; }
+        if i == 1 {
+            assert code.len() == base.len()+5 && code[base.len()+2].op == program::EQ;
+            let point = [x,y];
+            assert program::small(&code,&point) == label as u128;
+            assert program::small(&code[0..base.len()],&point) == 0;
+        } else {
+            assert code.len() == base.len() && queries::wrong(&code,queries::row(&c,0));
+        }
+    }
+}
+
+#[test]
+fn range_encodings_preserve_full_width_endpoints() uses alloc {
+    let base = [Step { op: program::LITERAL, width: 64, a: 0, b: 0, c: 0 }];
+    let start = u64::MAX/3;
+    let end = start+(1u64 << 54);
+    let lower = [0u64,start,start];
+    let upper = [end,u64::MAX,end];
+    let ops = [program::LE,program::GE,program::GE];
+    let probes = [0u64,start-1,start,start+5,end,end+1,u64::MAX];
+    for i in 0usize..3 {
+        let mut code: Vec<Step> = vec_new();
+        prepare(&base,&mut code);
+        append(&mut code,64,Interval { axis: 1, lo: lower[i], hi: upper[i], label: 53 });
+        assert code[3].op == ops[i];
+        assert code.len() == if i == 2 { 10usize } else { 6usize };
+        for j in 0usize..probes.len() {
+            let y = probes[j];
+            let row = [452u64,y];
+            let expected = if y >= lower[i] && y <= upper[i] { 53u128 } else { 0u128 };
+            assert program::small(&code,&row) == expected;
+        }
+    }
+}
+
+#[test]
+fn bisect_both_edges_across_the_top_bit() uses alloc {
+    let lo = (1u64 << 63)-57;
+    let hi = (1u64 << 63)+91;
+    let mut c = queries::start(pairs::wide(64,73,15,lo,hi),false,179);
+    let rows = [35u64,101,18,207,9,633];
+    let base = [Step { op: program::LITERAL, width: 64, a: 0, b: 0, c: 0 }];
+    let mut code: Vec<Step> = vec_new();
+    prepare(&base,&mut code);
+    assert queries::visit(&mut c,&code,lo+5,42,0);
+    assert range(&mut c,&mut code,&rows) == 2;
+    assert c.count == 1 && code.len() == 10;
+    assert code[2].a == lo as usize && code[4].a == hi as usize;
+}
+
+#[test]
+fn shift_uses_all_misses_and_checks_matching_rows() uses alloc {
+    let base = [Step { op: program::LITERAL, width: 64, a: 17, b: 0, c: 0 }];
+    let distances = [64usize,4];
+    let counts = [2usize,3,3,5];
+    for i in 0usize..4 {
+        let mut c = queries::start(pairs::fixture(16),false,6);
+        let mut code: Vec<Step> = vec_new();
+        prepare(&base,&mut code);
+        for j in 0usize..counts[i] {
+            assert queries::visit(&mut c,&code,(j+1) as u64,0,0);
+        }
+        // A previously correct output must survive the repair. Also
+        // reject a sixth miss outside the list of neighborhood witnesses.
+        if i == 2 { assert !queries::visit(&mut c,&code,16,1,0); }
+        if i == 3 { assert queries::visit(&mut c,&code,32,0,0) && c.count == 5; }
+        assert shifted(&c,&mut code,&distances) == (i == 1);
+        if i == 1 {
+            assert code.len() == 7 && code[2].width == 32 && code[2].a == 4;
+            assert code[3].op == program::SHR && code[6].b == 1;
+        } else { assert code.len() == 1 && code[0].a == 17; }
+    }
+}
+
+#[test]
+fn shift_wraps_the_second_field_at_word_width() uses alloc {
+    let mut c = queries::start(pairs::fixture(0),false,3);
+    let base = [Step { op: program::LITERAL, width: 32, a: 0, b: 0, c: 0 }];
+    let mut code: Vec<Step> = vec_new();
+    prepare(&base,&mut code);
+    for i in 1usize..4 { assert queries::visit(&mut c,&code,0,(i as u64) << 28,0); }
+    let distances = [1usize,4];
+    assert shifted(&c,&mut code,&distances);
+    assert code[1].a == 1 && code[3].op == program::SHL_WRAP;
+    let yes = [0u64,0xf0000000];
+    let no = [1u64,0xf0000000];
+    assert program::small(&code,&yes) == 0xf0000000;
+    assert program::small(&code,&no) == 0;
+}

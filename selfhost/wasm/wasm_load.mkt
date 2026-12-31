@@ -1,0 +1,24 @@
+// Decode and check a module, and give every place that takes fuel its
+// amount.
+use wasm_fault::Fault;
+use wasm_module::Module;
+use wasm_module::NONE;
+use wasm_body::Body;
+
+pub fn load(d: &[u8], m: &mut Module, b: &mut Body) -> Result<(),Fault> uses alloc {
+    wasm_module::read(&d,&mut m)?;
+    let mut f = wasm_fuel::model();
+    for i in 0usize..m.funcs.len()-m.imported {
+        wasm_body::check(&d,&m,&mut b,i)?;
+        let own = wasm_fuel::measure(&d,&m,&mut f,i)?;
+        let row = i*wasm_body::ROW_ENTRY;
+        let start = b.entries[row+wasm_body::ENTRY_CODE];
+        b.code[start+1] = own;
+        b.entries[row+wasm_body::ENTRY_REGISTERS] = f.registers;
+        if f.amounts.len() != b.marks.len() { return Err(Fault { code: 0, at: m.bodies[2*i] }); }
+        for k in 0usize..b.marks.len() {
+            if b.marks[k] != NONE { b.code[b.marks[k]] = f.amounts[k]; }
+        }
+    }
+    Ok(())
+}

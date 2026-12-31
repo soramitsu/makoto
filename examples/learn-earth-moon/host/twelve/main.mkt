@@ -1,0 +1,294 @@
+// Enumerate simple triangulations by splitting a vertex along two spokes.
+// face[12*i+j] stores the third vertex after the oriented edge i -> j.
+// The value 12 marks a nonedge, including the diagonal of the array.
+fn triangle(face: &mut [u8], a: usize, b: usize, c: usize) {
+    face[12*a+b] = c as u8;
+    face[12*b+c] = a as u8;
+    face[12*c+a] = b as u8;
+}
+
+fn tetrahedron() -> [u8;144] {
+    let mut f = [12u8;144];
+    triangle(&mut f,0,1,2);
+    triangle(&mut f,0,2,3);
+    triangle(&mut f,0,3,1);
+    triangle(&mut f,1,3,2);
+    f
+}
+
+fn split(face: &[u8], v: usize, a: usize, b: usize, n: usize) -> [u8;144] {
+    let mut g = [12u8;144];
+    for i in 0usize..12*n { g[i] = face[i]; }
+    let mut x = a;
+    while x != b {
+        let y = face[12*v+x] as usize;
+        if x != a { g[12*v+x] = 12; g[12*x+v] = 12; }
+        triangle(&mut g,n,x,y);
+        x = y;
+    }
+    triangle(&mut g,v,a,n);
+    triangle(&mut g,v,n,b);
+    g
+}
+
+// Label vertices by discovery order, walking around each vertex from its
+// parent. Use the complete adjacency triangle as key, never a digest.
+fn order(face: &[u8], n: usize, a: usize, b: usize, reverse: bool) -> u128 {
+    let mut label = [12usize;12];
+    let mut queue = [0usize;12];
+    let mut from = [0usize;12];
+    queue[0] = a;
+    from[0] = b;
+    label[a] = 0;
+    let mut tail = 1usize;
+    let mut key = 0u128;
+    for i in 0usize..n {
+        let x = queue[i];
+        let mut y = from[i];
+        while true {
+            if label[y] == 12 {
+                label[y] = tail;
+                queue[tail] = y;
+                from[tail] = x;
+                tail += 1;
+            }
+            if label[y] < i {
+                key = key | (1u128 << ((i*(i-1)/2+label[y]) as u32));
+            }
+            y = if reverse { face[12*y+x] as usize } else { face[12*x+y] as usize };
+            if y == from[i] { break; }
+        }
+    }
+    assert tail == n;
+    key
+}
+
+fn canonical(face: &[u8], n: usize) -> u128 {
+    let mut degree = [0usize;12];
+    for i in 0usize..n {
+        for j in 0usize..n {
+            if face[12*i+j] != 12 { degree[i] += 1; }
+        }
+    }
+    let mut least = 144usize;
+    for i in 0usize..n {
+        for j in 0usize..n {
+            if face[12*i+j] == 12 { continue; }
+            let d = 12*degree[i]+degree[j];
+            if d < least { least = d; }
+        }
+    }
+    let mut best = 1u128 << 100;
+    for i in 0usize..n {
+        if degree[i] != least/12 { continue; }
+        for j in 0usize..n {
+            if face[12*i+j] == 12 || degree[j] != least%12 { continue; }
+            for mode in 0usize..2 {
+                let key = order(&face,n,i,j,mode == 1);
+                if key < best { best = key; }
+            }
+        }
+    }
+    best
+}
+
+fn append(data: &mut Vec<u8>, face: &[u8]) uses alloc {
+    assert vec_try_reserve(&mut data,144);
+    for i in 0usize..144 { vec_push(&mut data,face[i]); }
+}
+
+fn grow(data: &[u8], n: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut slots = [0u128;16384];
+    for k in 0usize..data.len()/144 {
+        let p = 144*k;
+        for v in 0usize..n {
+            for a in 0usize..n {
+                if data[p+12*v+a] == 12 { continue; }
+                for b in a+1..n {
+                    if data[p+12*v+b] == 12 { continue; }
+                    let g = split(&data[p..p+144],v,a,b,n);
+                    let key = canonical(&g,n+1);
+                    let mut ix = (key%16381) as usize;
+                    while slots[ix] != 0 && slots[ix] != key { ix = (ix+1)%16384; }
+                    if slots[ix] == key { continue; }
+                    slots[ix] = key;
+                    assert out.len() < 16383*144;
+                    append(&mut out,&g);
+                }
+            }
+        }
+    }
+    out
+}
+
+// Catalog generation above follows the vertex-splitting discovery study.
+// Here Q is the layer with an alternating quadrangle, triangulated by an
+// A--A diagonal. T must be a spanning triangulation in its complement.
+fn bit(x: usize) -> u64 { 1u64 << (x as u32) }
+
+fn size(mask: u64) -> usize {
+    let mut n = 0usize;
+    let mut m = mask;
+    while m != 0 { m = m & (m-1); n += 1; }
+    n
+}
+
+fn join(g: &mut [u64], x: usize, y: usize) {
+    g[x] = g[x] ^ bit(y);
+    g[y] = g[y] ^ bit(x);
+}
+
+// Repeatedly remove every edge with fewer than two common neighbors.
+// A triangulation needs two distinct facial neighbors along each edge.
+// This can never remove an edge of a possible T.
+fn possible(g: &mut [u64], a: usize, b: usize) -> bool {
+    while true {
+        let mut arcs = 0usize;
+        let mut changed = false;
+        for i in 0usize..12 {
+            let d = size(g[i]);
+            if d < 3 { return false; }
+            arcs += d;
+            for j in 0usize..i {
+                if (g[i]&bit(j)) == 0 { continue; }
+                let both = g[i]&g[j];
+                if both != 0 && (both&(both-1)) != 0 { continue; }
+                join(&mut g,i,j);
+                changed = true;
+            }
+        }
+        if arcs < 60 || (g[a]&bit(b)) == 0 { return false; }
+        if !changed { return true; }
+    }
+    false
+}
+
+// Independent check for tests. Rebuild the allowable graph one edge
+// at a time. Each round deletes a simultaneous batch using scalar loops.
+fn scalar(face: &[u8], colors: &[usize], a: usize, b: usize) -> bool {
+    let mut edges = [0usize;144];
+    for i in 0usize..12 {
+        for j in 0usize..12 {
+            if colors[i] != colors[j] && face[12*i+j] == 12 { edges[12*i+j] = 1; }
+        }
+    }
+    while true {
+        let mut retain = [0usize;144];
+        let mut arcs = 0usize;
+        let mut changed = false;
+        for i in 0usize..12 {
+            let mut d = 0usize;
+            for j in 0usize..12 {
+                if edges[12*i+j] == 0 { continue; }
+                let mut k = 0usize;
+                for z in 0usize..12 { k += edges[12*i+z]*edges[12*j+z]; }
+                if k < 2 { changed = true; continue; }
+                retain[12*i+j] = 1;
+                d += 1;
+            }
+            if d < 3 { return false; }
+            arcs += d;
+        }
+        if arcs < 60 || retain[12*a+b] == 0 { return false; }
+        if !changed { return true; }
+        edges = retain;
+    }
+    false
+}
+
+fn inspect(face: &[u8], counts: &mut [u64], audit: bool) {
+    let mut base = [0u64;12];
+    for i in 0usize..12 {
+        for j in 0usize..i {
+            if face[12*i+j] == 12 { join(&mut base,i,j); }
+        }
+    }
+    for x in 0usize..12 {
+        for y in 0usize..x {
+            if face[12*x+y] == 12 { continue; }
+            let u = face[12*x+y] as usize;
+            let v = face[12*y+x] as usize;
+            counts[0] += 1;
+            if (base[u]&bit(v)) == 0 { continue; }
+            counts[1] += 1;
+            // Name the colors so the T edge uses an extra A vertex a.
+            // Its B end b may be u, v, or an extra B vertex.
+            for a in 0usize..12 {
+                if (base[x]&base[y]&bit(a)) == 0 { continue; }
+                for b in 0usize..12 {
+                    if (base[a]&bit(b)) == 0 { continue; }
+                    let extra = b != u && b != v;
+                    if extra && (base[u]&base[v]&bit(b)) == 0 { continue; }
+                    let mut g = base;
+                    join(&mut g,x,a);
+                    join(&mut g,y,a);
+                    join(&mut g,u,v);
+                    if extra { join(&mut g,u,b); join(&mut g,v,b); counts[3] += 1; }
+                    counts[2] += 1;
+                    let ok = possible(&mut g,a,b);
+                    if audit {
+                        let mut colors = [0usize;12];
+                        for k in 0usize..12 { colors[k] = k+2; }
+                        colors[x] = 0; colors[y] = 0; colors[a] = 0;
+                        colors[u] = 1; colors[v] = 1; colors[b] = 1;
+                        assert scalar(&face,&colors,a,b) == ok;
+                    }
+                    if ok { counts[4] += 1; }
+                }
+            }
+        }
+    }
+}
+
+fn census(data: &[u8], n: usize, counts: &mut [u64], audit: bool) uses alloc {
+    let next = grow(&data,n);
+    let sizes = [1usize,2,5,14,50,233,1249,7595];
+    assert next.len() == sizes[n-4]*144;
+    if n+1 < 12 {
+        census(&next,n+1,&mut counts,audit);
+        return;
+    }
+    for i in 0usize..7595 { inspect(&next[144*i..144*i+144],&mut counts,audit); }
+}
+
+fn main() uses alloc, io {
+    let t = tetrahedron();
+    let mut counts = [0u64;5];
+    census(&t,4,&mut counts,false);
+    print_str("triangulations=7595 diagonals="); print_uint(counts[0]);
+    print_str(" opposite_nonedge="); print_uint(counts[1]);
+    print_str(" terminal_choices="); print_uint(counts[2]);
+    print_str(" both_extra="); print_uint(counts[3]);
+    print_str(" survivors="); print_uint(counts[4]); println();
+}
+
+#[test]
+fn two_filters_agree() uses alloc {
+    let t = tetrahedron();
+    let mut counts = [0u64;5];
+    census(&t,4,&mut counts,true);
+    assert counts[0] == 7595*30 && counts[2] > 0 && counts[3] > 0 && counts[4] == 0;
+}
+
+#[test]
+fn bipyramid_and_defect() {
+    // The 12-vertex bipyramid itself must survive both necessary tests.
+    let mut g = [0u64;12];
+    for x in 2usize..12 {
+        join(&mut g,0,x);
+        join(&mut g,1,x);
+        join(&mut g,x,2+(x-1)%10);
+    }
+    let mut table = [0u8;144];
+    let mut labels = [0usize;12];
+    for i in 0usize..12 {
+        labels[i] = i;
+        for j in 0usize..12 { if (g[i]&bit(j)) != 0 { table[12*i+j] = 12; } }
+    }
+    assert possible(&mut g,0,2) && scalar(&table,&labels,0,2);
+    assert !possible(&mut g,0,1) && !scalar(&table,&labels,0,1);
+    join(&mut g,0,3);
+    labels[3] = labels[0];
+    assert !possible(&mut g,0,2) && !scalar(&table,&labels,0,2);
+}

@@ -1,0 +1,59 @@
+// A callback sees the complete row index. Only the decision-tree
+// features and the decoder position itself wrap at 256.
+pub fn evaluate(id: usize, row: &[u8], ctx: &[u8], index: usize) -> Option<bool> {
+    if id == 1 && ctx.len() > 0 {
+        if ctx[0] == 0 { return Some(index == 0); }
+        if ctx[0] == 7 { return Some(index == 257); }
+        return Some(index == 1025);
+    }
+    if id == 2 && row.len() >= 2 { return Some(row[0] <= 2 || row[1] >= 9); }
+    if id == 4 && ctx.len() == 1 { return Some(ctx[0] == 0 || index == 257); }
+    if id == 5 { return Some(true); }
+    if id == 6 { return Some(false); }
+    None
+}
+
+fn pack(bytes: &[u8]) -> u64 {
+    let mut word = 0u64;
+    for i in 0usize..bytes.len() { word = word | ((bytes[i] as u64) << ((8*i) as u32)); }
+    word
+}
+
+// A nonempty trace counts all calls, including rejected proposals.
+// Keep as many complete observations as fit without changing the rule.
+pub fn observe(id: usize, row: &[u8], ctx: &[u8], index: usize,
+               trace: &mut [u64]) -> Option<bool> {
+    if trace.len() != 0 {
+        if row.len() > 8 || ctx.len() > 4 || trace[0] == u64::MAX { return None; }
+        if trace[0] < ((trace.len()-1)/5) as u64 {
+            let at = 1+5*(trace[0] as usize);
+            trace[at] = index as u64;
+            trace[at+1] = row.len() as u64;
+            trace[at+2] = ctx.len() as u64;
+            trace[at+3] = pack(&row);
+            trace[at+4] = pack(&ctx);
+        }
+        trace[0] += 1;
+    }
+    evaluate(id,&row,&ctx,index)
+}
+
+#[test]
+fn full_index_and_both_channels() {
+    let row = [7u8,8];
+    let ctx = [0u8,7,18];
+    assert evaluate(1,&row,&ctx[0..1],0) == Some(true);
+    assert evaluate(1,&row,&ctx[1..2],1) == Some(false);
+    assert evaluate(1,&row,&ctx[1..2],257) == Some(true);
+    assert evaluate(1,&row,&ctx[2..3],257) == Some(false);
+    assert evaluate(1,&row,&ctx[2..3],1025) == Some(true);
+    assert evaluate(1,&row,&ctx[2..3],1281) == Some(false);
+    let low = [2u8,8];
+    let high = [3u8,9];
+    assert evaluate(2,&row,&ctx,0) == Some(false);
+    assert evaluate(2,&low,&ctx,0) == Some(true);
+    assert evaluate(2,&high,&ctx,0) == Some(true);
+    assert evaluate(1,&row,&ctx[0..0],1) == None;
+    assert evaluate(2,&row[0..1],&ctx,0) == None;
+    assert evaluate(0,&row,&ctx,0) == None && evaluate(3,&row,&ctx,0) == None;
+}

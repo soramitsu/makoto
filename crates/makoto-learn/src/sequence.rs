@@ -12,15 +12,6 @@
 //! previous rows, then candidates are ranked by errors on their own rollouts.
 //! The bounded encoder and coefficient search can miss a valid solution.
 //! An exact training fit alone gives no guarantee on new inputs.
-//!
-//! ```
-//! use makoto_learn::{fold::Node, sequence::fit_tree};
-//! let leaf = |n| Node { payload: vec![n], children: vec![None] };
-//! let nodes = [leaf(0), leaf(1), leaf(3), leaf(6)];
-//! let labels = [0u8, 1, 3, 6].map(|n| (1..=n).rev().map(|v| vec![v]).collect());
-//! let model = fit_tree(&nodes, &[0, 1, 2, 3], &labels, 1, 1).unwrap().remove(0);
-//! assert_eq!(model.predict_flat(&[leaf(5)]).unwrap(), [5, 4, 3, 2, 1]);
-//! ```
 
 use crate::{
     feature_graph::MAX_CHANNELS,
@@ -36,8 +27,6 @@ pub mod predicate;
 mod search;
 pub mod stop;
 pub mod stream;
-#[cfg(test)]
-mod tests;
 
 /// One byte of length leaves room for up to 255 rows independent of input size.
 pub const MAX_ROWS: usize = u8::MAX as usize;
@@ -180,12 +169,6 @@ impl Decoder {
         Some(bytes)
     }
 
-    /// Generate consecutive output bytes in row-major order given a
-    /// context of 1..=4 bytes. Returns `None` for incompatible shapes.
-    pub fn predict_flat(&self, context: &[u8]) -> Option<Vec<u8>> {
-        self.valid(context.len()).then(|| self.generate(context))
-    }
-
     fn generate(&self, context: &[u8]) -> Vec<u8> {
         self.generate_count(context, self.length.value(context))
     }
@@ -260,16 +243,6 @@ impl GraphModel {
         let context = encoder::pool(net, graph);
         Some(self.decoder.generate(&context[..net.node_weights.len()]))
     }
-
-    /// Generate a sequence of byte rows for one graph.
-    pub fn predict(&self, graph: &Graph) -> Option<Vec<Vec<u8>>> {
-        Some(
-            self.predict_flat(graph)?
-                .chunks_exact(self.decoder.initial.len())
-                .map(<[u8]>::to_vec)
-                .collect(),
-        )
-    }
 }
 
 fn tree_encoder(net: &hidden_fold::MultiNetwork) -> bool {
@@ -278,34 +251,6 @@ fn tree_encoder(net: &hidden_fold::MultiNetwork) -> bool {
         && net.readout.len() == width
         && hidden_graph::identity(&net.readout)
         && net.output_bias.iter().all(|&b| b == 0)
-}
-
-fn tree_context(net: &hidden_fold::MultiNetwork, nodes: &[Node]) -> Option<Context> {
-    if let [node] = nodes {
-        // A leaf needs only its payload projection. Avoid materializing
-        // the forest and decoder result lists for a single input.
-        if !hidden_fold::schema(nodes, net.payload[0].len(), net.children.len()) {
-            return None;
-        }
-        let mut context = [0u8; MAX_WIDTH];
-        for ((x, weights), &bias) in context.iter_mut().zip(&net.payload).zip(&net.bias) {
-            let value = weights
-                .iter()
-                .zip(&node.payload)
-                .fold(i64::from(bias), |sum, (&w, &v)| sum + i64::from(w) * v);
-            *x = value.clamp(0, 255) as u8;
-        }
-        return Some(context);
-    }
-    encoder::Forest::new(
-        nodes,
-        &[nodes.len().checked_sub(1)?],
-        net.payload[0].len(),
-        net.children.len(),
-        net.payload.len(),
-    )?
-    .contexts(net)
-    .pop()
 }
 
 /// A postorder fold with identity readout followed by a sequence decoder.
@@ -347,26 +292,6 @@ impl TreeModel {
             contexts
                 .iter()
                 .map(|x| self.decoder.generate(&x[..net.payload.len()]))
-                .collect(),
-        )
-    }
-
-    /// Generate flat row-major bytes for a single postorder tree. Inference
-    /// is iterative and uses no call stack proportional to tree depth.
-    pub fn predict_flat(&self, nodes: &[Node]) -> Option<Vec<u8>> {
-        if !self.valid() {
-            return None;
-        }
-        let x = tree_context(&self.network, nodes)?;
-        Some(self.decoder.generate(&x[..self.network.payload.len()]))
-    }
-
-    /// Generate a sequence of byte rows for one postorder tree.
-    pub fn predict(&self, nodes: &[Node]) -> Option<Vec<Vec<u8>>> {
-        Some(
-            self.predict_flat(nodes)?
-                .chunks_exact(self.decoder.initial.len())
-                .map(<[u8]>::to_vec)
                 .collect(),
         )
     }

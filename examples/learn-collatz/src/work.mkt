@@ -1,0 +1,182 @@
+// Charge every shortcut evaluation, including feature preparation.
+// A prefix is kept and continued, never recomputed during the search.
+const SIZE: usize = 512;
+const LIMIT: usize = 4608;
+const LEARN: usize = 0;
+const SHUFFLE: usize = 1;
+const ONES: usize = 2;
+const ODD: usize = 3;
+const CACHE: usize = 4;
+const CHEAP: usize = 5;
+
+#[derive(Copy)]
+struct State { x: u128, power: u128, odd: usize, steps: usize, first: usize }
+
+fn start(n: u64) -> State {
+    State { x: n as u128, power: 1, odd: 0, steps: 0, first: 0 }
+}
+
+fn advance(s: &mut State) {
+    assert s.steps < descent::CAP;
+    if s.x%2 == 1 {
+        assert descent::fits(s.x) && descent::fits(s.power);
+        s.odd += 1;
+        s.power *= 3;
+    }
+    s.x = descent::shortcut(s.x);
+    s.steps += 1;
+    if s.first == 0 && s.power < descent::power2(s.steps) { s.first = s.steps; }
+}
+
+struct Outcome { best: usize, winner: usize, done: usize, spent: usize }
+
+fn record(outcome: &mut Outcome, state: State, i: usize) {
+    assert state.first > 0;
+    if state.first > outcome.best { outcome.best = state.first; outcome.winner = i; }
+    outcome.done += 1;
+}
+
+fn trial(values: &[u64], policy: usize, limit: usize) -> Outcome uses alloc {
+    let cached = policy == LEARN || policy == ODD || policy == CACHE;
+    let learned = policy == LEARN || policy == CHEAP;
+    let width = if policy == CHEAP { 2usize } else { 3usize };
+    assert values.len() == SIZE && (!cached || limit >= 8*SIZE);
+    let mut outcome = Outcome { best: 0, winner: 0, done: 0, spent: 0 };
+    let mut states: Vec<State> = vec_new();
+    let mut rows: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    assert vec_try_reserve(&mut states,SIZE) && vec_try_reserve(&mut rows,3*SIZE);
+    assert vec_try_reserve(&mut costs,SIZE);
+    let mut active = [0usize;512];
+    let mut keys = [0usize;512];
+    let mut taken = [false;512];
+    let mut count = 0usize;
+    for i in 0usize..SIZE {
+        let n = values[i];
+        assert n < 32768 && n%4 == 3;
+        let mut s = start(n);
+        if cached {
+            for j in 0usize..8 { advance(&mut s); }
+            outcome.spent += 8;
+        }
+        vec_push(&mut states,s);
+        if s.first != 0 { record(&mut outcome,s,i); continue; }
+        active[count] = i;
+        if policy == ONES { keys[count] = study::ones(n); }
+        if policy == ODD { keys[count] = s.odd; }
+        if learned {
+            vec_push(&mut rows,study::ones(n) as u128);
+            vec_push(&mut rows,study::weight(n) as u128);
+            if cached { vec_push(&mut rows,s.odd as u128); }
+        }
+        count += 1;
+    }
+    let mut learner = pool::new(&rows,width);
+    let mut best = 0usize;
+    let mut high = 0u128;
+    for q in 0usize..count {
+        if outcome.spent == limit { break; }
+        let mut index = q;
+        if learned {
+            index = match pool::next(&mut learner,&rows,&costs,best,high) {
+                Some(j) => j,
+                None => { assert false; 0usize },
+            };
+        } else if policy == ONES || policy == ODD {
+            index = count;
+            for j in 0usize..count {
+                if !taken[j] && (index == count || keys[j] > keys[index]) { index = j; }
+            }
+        }
+        assert index < count && !taken[index];
+        taken[index] = true;
+        let i = active[index];
+        let mut s = states[i];
+        while outcome.spent < limit && s.first == 0 && s.steps < descent::CAP {
+            advance(&mut s);
+            outcome.spent += 1;
+        }
+        if s.first == 0 {
+            // This fixed range has no open rows at the full cap. Treat
+            // a partial final probe as unfinished even if it ran long.
+            assert outcome.spent == limit && s.steps < descent::CAP;
+            break;
+        }
+        record(&mut outcome,s,i);
+        if learned {
+            let cost = (128-s.first) as u128;
+            vec_push(&mut costs,cost);
+            if cost < costs[best] { best = q; }
+            if cost > high { high = cost; }
+        }
+    }
+    assert outcome.spent <= limit && (outcome.spent == limit || outcome.done == SIZE);
+    outcome
+}
+
+fn field(n: usize) uses io { print_str(","); print_uint(n as u64); }
+
+pub fn run() uses alloc, io {
+    let mut hits = [0usize;6];
+    let mut sums = [0usize;6];
+    let mut completed = [0usize;6];
+    let mut spent = [0usize;6];
+    print_str("seed,pool,policy,spent,finished,best,maximum,winning_n\n");
+    for seed in 1u64..5 {
+        let all = study::shuffled(seed);
+        for q in 0usize..16 {
+            let offset = q*SIZE;
+            let mut maximum = 0usize;
+            for i in offset..offset+SIZE {
+                let j = study::depth(all[i]);
+                assert j <= descent::CAP;
+                if j > maximum { maximum = j; }
+            }
+            for p in LEARN..CHEAP+1 {
+                let outcome = trial(&all[offset..offset+SIZE],p,LIMIT);
+                let winner = all[offset+outcome.winner];
+                let l = descent::find(winner as u128,descent::CAP);
+                assert l.j == outcome.best && descent::check(&l);
+                let m = (winner as u128)/descent::power2(l.j);
+                assert replay::member(&l,m) == replay::PASS;
+                if outcome.best == maximum { hits[p] += 1; }
+                completed[p] += outcome.done;
+                spent[p] += outcome.spent;
+                sums[p] += outcome.best;
+                print_uint(seed); field(q); field(p); field(outcome.spent); field(outcome.done);
+                field(outcome.best); field(maximum); field(winner as usize); println();
+            }
+        }
+    }
+    print_str("# learn,shuffle,ones,odd8,cached-shuffle,learn-two-features\n");
+    print_str("# policy,total_steps,completed,sum_best,hits\n");
+    for p in LEARN..CHEAP+1 {
+        print_uint(p as u64); field(spent[p]); field(completed[p]); field(sums[p]); field(hits[p]); println();
+    }
+}
+
+#[test]
+fn partial_probe_and_cutoff() uses alloc {
+    let mut all = [3u64;512];
+    all[0] = 27;
+    let short = trial(&all,SHUFFLE,58);
+    assert short.spent == 58 && short.done == 0 && short.best == 0;
+    let exact = trial(&all,SHUFFLE,59);
+    assert exact.spent == 59 && exact.done == 1 && exact.best == 59;
+    for p in LEARN..CACHE+1 {
+        if p == SHUFFLE || p == ONES { continue; }
+        let a = trial(&all,p,4096+50);
+        assert a.done == 511 && a.best == 4;
+        let b = trial(&all,p,4096+51);
+        assert b.done == 512 && b.best == 59 && b.winner == 0;
+    }
+}
+
+#[test]
+fn work_matches_independent_finder() {
+    for n in 0u64..8192 {
+        let mut s = start(4*n+3);
+        while s.first == 0 && s.steps < descent::CAP { advance(&mut s); }
+        assert s.first > 0 && s.first == study::depth(4*n+3);
+    }
+}

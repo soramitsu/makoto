@@ -1,0 +1,546 @@
+// What the first quarter of a search budget says about a recording. Only
+// paid readings and their positions are used.
+pub const UNIFORM: usize = 0;
+// Uniform positions with the correlation model of the paired designs.
+pub const LAGGED: usize = 1;
+// One partner per anchor, or one partner per three anchors.
+pub const PAIRED: usize = 2;
+pub const SPARSE: usize = 3;
+
+// Short and long distances even when only four partners fit.
+const LAGS: [usize; 12] = [1, 8, 64, 512, 2, 16, 128, 1024, 4, 32, 256, 2048];
+pub const BASIC: usize = 10;
+pub const FEATURES: usize = 11;
+pub const LEVELS: usize = 12;
+const LONGEST: usize = 128;
+const ONE: u64 = 0x3ff0000000000000;
+const HALF: u64 = 0x3fe0000000000000;
+const E: u64 = 0x4005bf0a8b145769;
+
+// The uniform draws in a pilot. The rest are their partners.
+pub fn anchors(design: usize, pilot: usize) -> usize {
+    if design == PAIRED { pilot - pilot / 2 } else if design == SPARSE { pilot - pilot / 4 } else { pilot }
+}
+
+// An unread neighbor of `time` at this lag, or len if there is none.
+fn partner(seen: &[usize], len: usize, time: usize, lag: usize, right: bool) -> usize {
+    for side in 0usize..2 {
+        if right == (side == 0) {
+            if lag < len - time && seen[draws::locate(&seen, time + lag)] == 0 { return time + lag; }
+        } else if time >= lag && seen[draws::locate(&seen, time - lag)] == 0 { return time - lag; }
+    }
+    len
+}
+
+// Fill out with distinct times. Partner k belongs to anchor k. At an edge or
+// a collision, keep the lag and try other anchors before halving it.
+pub fn positions(design: usize, len: usize, seed: u64, out: &mut [usize]) uses alloc {
+    let pilot = out.len();
+    let count = anchors(design, pilot);
+    let mut order = draws::new(len, count, seed);
+    for i in 0usize..count { out[i] = draws::next(&mut order); }
+    if count == pilot { return; }
+    let mut seen = draws::table(pilot);
+    for i in 0usize..count {
+        let slot = draws::locate(&seen, out[i]);
+        seen[slot] = out[i] + 1;
+    }
+    for k in 0usize..pilot - count {
+        let mut lag = LAGS[k % 12];
+        let right = (seed ^ (k as u64)) & 1 == 0;
+        let mut found = len;
+        while found == len {
+            let mut at = 0usize;
+            while found == len && at < count {
+                found = partner(&seen, len, out[(k + at) % count], lag, right);
+                at += 1;
+            }
+            if found == len {
+                if lag > 1 { lag = lag / 2; }
+                else {
+                    // A nonempty proper subset has an unread neighbor.
+                    let mut other = count;
+                    while found == len {
+                        assert other < count + k;
+                        found = partner(&seen, len, out[other], 1, right);
+                        other += 1;
+                    }
+                }
+            }
+        }
+        let slot = draws::locate(&seen, found);
+        seen[slot] = found + 1;
+        out[count + k] = found;
+    }
+}
+
+// Decay between two readings `delta` rows apart for every correlation
+// length, reused across windows. An entry holds rho = exp(-delta / length),
+// (1 - rho) / (1 + rho), 1 + rho, 1 - rho^2 and its logarithm.
+pub struct Memo { cells: Vec<u64> }
+
+const NEAR: usize = 4096;
+const CELL: usize = 5;
+
+pub fn memo() -> Memo uses alloc {
+    let mut cells: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut cells, NEAR * LEVELS * CELL);
+    for i in 0usize..NEAR * LEVELS * CELL { vec_push(&mut cells, 0u64); }
+    Memo { cells: cells }
+}
+
+fn decay(delta: usize, level: usize, out: &mut [u64]) {
+    let rho = elementary::exp_neg(real::frac(delta, 1usize << (level as u32)));
+    let left = real::sub(ONE, rho);
+    let sum = real::add(ONE, rho);
+    let rest = real::sub(ONE, real::mul(rho, rho));
+    out[0] = rho;
+    out[1] = real::div(left, sum);
+    out[2] = sum;
+    out[3] = rest;
+    out[4] = elementary::ln(rest);
+}
+
+// The most likely correlation length in rows under a stationary Gaussian
+// model with exponential decay, among powers of two up to 2,048. The times
+// ascend. The common mean and variance are profiled out for each length.
+// Returns zero for a flat window.
+pub fn estimate(m: &mut Memo, times: &[usize], values: &[u64]) -> u64 {
+    let n = times.len();
+    let mut total = 0u64;
+    let mut flat = true;
+    for i in 0usize..n {
+        total = real::add(total, values[i]);
+        if !real::eq(values[i], values[0]) { flat = false; }
+    }
+    if flat { return 0; }
+    let center = real::div(total, real::f(n));
+    let first = real::sub(values[0], center);
+    let mut best = 0u64;
+    let mut least = 0u64;
+    for level in 0usize..LEVELS {
+        let mut a = ONE;
+        let mut b = first;
+        let mut c = real::mul(first, first);
+        let mut spread = 0u64;
+        let mut before = first;
+        for i in 1usize..n {
+            let delta = times[i] - times[i - 1];
+            let mut cell = [0u64; 5];
+            if delta < NEAR {
+                let at = (delta * LEVELS + level) * CELL;
+                if m.cells[at + 3] == 0 {
+                    decay(delta, level, &mut cell);
+                    for j in 0usize..CELL { m.cells[at + j] = cell[j]; }
+                } else { for j in 0usize..CELL { cell[j] = m.cells[at + j]; } }
+            } else { decay(delta, level, &mut cell); }
+            let now = real::sub(values[i], center);
+            let residual = real::sub(now, real::mul(cell[0], before));
+            a = real::add(a, cell[1]);
+            b = real::add(b, real::div(residual, cell[2]));
+            c = real::add(c, real::div(real::mul(residual, residual), cell[3]));
+            spread = real::add(spread, cell[4]);
+            before = now;
+        }
+        let rest = real::sub(c, real::div(real::mul(b, b), a));
+        if real::gt(rest, 0) {
+            let score = real::add(spread, real::mul(real::f(n), elementary::ln(rest)));
+            if best == 0 || real::lt(score, least) {
+                least = score;
+                best = real::f(1usize << (level as u32));
+            }
+        }
+    }
+    best
+}
+
+// The nearest half of the pilot around the winner, at least eight readings.
+// The times ascend. Returns the first index and the count, or no readings.
+#[derive(Copy)]
+pub struct Window { pub from: usize, pub count: usize }
+
+pub fn window(times: &[usize], winner: usize) -> Window {
+    let n = times.len();
+    if n < 8 { return Window { from: 0, count: 0 }; }
+    let half = (n + 1) / 2;
+    let count = if half > 8 { half } else { 8 };
+    let mut left = 0usize;
+    while times[left] < winner { left += 1; }
+    let mut right = left + 1;
+    while right - left < count {
+        if right == n || (left > 0 && winner - times[left - 1] <= times[right] - winner) { left -= 1; }
+        else { right += 1; }
+    }
+    Window { from: left, count: count }
+}
+
+// The lag at which the semivariogram of the window first reaches
+// 1 - 1/e of its variance. Each reading pairs with up to 16 later ones.
+// Returns zero if it never does.
+pub fn crossing(times: &[usize], values: &[u64]) -> u64 {
+    let n = times.len();
+    if n == 0 { return 0; }
+    let mut total = 0u64;
+    for i in 0usize..n { total = real::add(total, values[i]); }
+    let mean = real::div(total, real::f(n));
+    let mut square = 0u64;
+    for i in 0usize..n {
+        let d = real::sub(values[i], mean);
+        square = real::add(square, real::mul(d, d));
+    }
+    let target = real::mul(real::sub(ONE, real::div(ONE, E)), real::div(square, real::f(n - 1)));
+    if real::eq(target, 0) { return 0; }
+    // Bins of doubling row distance.
+    let mut pairs = [0usize; 64];
+    let mut distances = [0usize; 64];
+    let mut halves = [0u64; 64];
+    for i in 0usize..n {
+        let end = if n - i > 17 { i + 17 } else { n };
+        for j in i + 1..end {
+            let lag = times[j] - times[i];
+            let mut bin = 0usize;
+            while lag >> (bin as u32) > 1 { bin += 1; }
+            let d = real::sub(values[i], values[j]);
+            pairs[bin] += 1;
+            distances[bin] += lag;
+            halves[bin] = real::add(halves[bin], real::mul(HALF, real::mul(d, d)));
+        }
+    }
+    // Pool neighboring bins up to six pairs. Interpolate from no variance at
+    // zero lag to the first crossing.
+    let mut count = 0usize;
+    let mut distance = 0usize;
+    let mut sum = 0u64;
+    let mut lag = 0u64;
+    let mut gamma = 0u64;
+    for bin in 0usize..64 {
+        count += pairs[bin];
+        distance += distances[bin];
+        sum = real::add(sum, halves[bin]);
+        if count >= 6 {
+            let next_lag = real::frac(distance, count);
+            let next = real::div(sum, real::f(count));
+            if real::ge(next, target) {
+                let part = real::div(real::sub(target, gamma), real::sub(next, gamma));
+                return real::add(lag, real::mul(real::sub(next_lag, lag), part));
+            }
+            lag = next_lag;
+            gamma = next;
+            count = 0;
+            distance = 0;
+            sum = 0;
+        }
+    }
+    0
+}
+
+fn apart(a: usize, b: usize) -> usize { if a > b { a - b } else { b - a } }
+
+// Fill x with the features of a pilot and return the correlation length, or
+// zero if there is none. Values are scaled to the range of the pilot with
+// the best reading at one, so units and direction do not matter. A flat
+// pilot has no features. The length costs time and is optional.
+pub fn describe(m: &mut Memo, design: usize, minimum: bool, len: usize, times: &[usize], values: &[u64], correlated: bool, x: &mut [u64]) -> u64 {
+    let n = times.len();
+    assert n > 1 && n <= LONGEST && values.len() == n && x.len() == FEATURES;
+    for i in 0usize..FEATURES { x[i] = 0; }
+    // Best first. Ties keep the order of measurement.
+    let mut at = [0usize; 128];
+    let mut v = [0u64; 128];
+    for i in 0usize..n {
+        let value = if minimum { real::neg(values[i]) } else { values[i] };
+        let mut j = i;
+        while j > 0 && real::lt(v[j - 1], value) {
+            v[j] = v[j - 1];
+            at[j] = at[j - 1];
+            j -= 1;
+        }
+        v[j] = value;
+        at[j] = times[i];
+    }
+    let winner = at[0];
+    let low = v[n - 1];
+    if real::eq(v[0], low) { return 0; }
+    let span = real::sub(v[0], low);
+    let mut total = 0u64;
+    for i in 0usize..n {
+        v[i] = real::div(real::sub(v[i], low), span);
+        total = real::add(total, v[i]);
+    }
+    x[0] = real::sub(ONE, v[1]);
+    x[1] = real::div(total, real::f(n));
+    x[2] = real::sub(v[n / 4], v[3 * n / 4]);
+    x[3] = v[n / 2];
+    x[4] = real::frac(winner, len);
+    x[5] = real::min(x[4], real::sub(ONE, x[4]));
+    x[6] = real::frac(apart(winner, at[1]), len);
+    let top = if n < 4 { n } else { 4 };
+    let mut reach = 0usize;
+    for i in 0usize..top { reach += apart(winner, at[i]); }
+    x[7] = real::div(real::f(reach), real::mul(real::f(len), real::f(top)));
+    // From here on in order of time.
+    for i in 1usize..n {
+        let time = at[i];
+        let value = v[i];
+        let mut j = i;
+        while j > 0 && at[j - 1] > time {
+            at[j] = at[j - 1];
+            v[j] = v[j - 1];
+            j -= 1;
+        }
+        at[j] = time;
+        v[j] = value;
+    }
+    let mut change = 0u64;
+    for i in 1usize..n { change = real::add(change, real::abs(real::sub(v[i], v[i - 1]))); }
+    x[8] = real::div(change, real::f(n - 1));
+    let mut nearest = len;
+    for i in 0usize..n {
+        if at[i] != winner && apart(at[i], winner) < nearest {
+            nearest = apart(at[i], winner);
+            x[9] = v[i];
+        }
+    }
+    if !correlated { return 0; }
+    let w = window(&at[0usize..n], winner);
+    if w.count == 0 { return 0; }
+    let end = w.from + w.count;
+    let length = if design == UNIFORM { crossing(&at[w.from..end], &v[w.from..end]) }
+        else { estimate(&mut m, &at[w.from..end], &v[w.from..end]) };
+    if length != 0 { x[10] = elementary::ln_1p(length); }
+    length
+}
+
+fn blank(n: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut out, n);
+    for i in 0usize..n { vec_push(&mut out, 0usize); }
+    out
+}
+
+fn zeros(n: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, n);
+    for i in 0usize..n { vec_push(&mut out, 0u64); }
+    out
+}
+
+fn close(a: u64, b: u64) -> bool { real::lt(real::abs(real::sub(a, b)), real::frac(1, 1000000000000)) }
+
+#[test]
+fn paired_draws_keep_their_anchors_and_visit_each_lag() uses alloc {
+    let len = 1048576usize;
+    for design in PAIRED..SPARSE + 1 {
+        let count = anchors(design, 128);
+        assert count == if design == PAIRED { 64 } else { 96 };
+        let mut draws = blank(128);
+        let mut plain = blank(count);
+        positions(design, len, 42, &mut draws);
+        positions(UNIFORM, len, 42, &mut plain);
+        for i in 0usize..count { assert draws[i] == plain[i]; }
+        for k in 0usize..128 - count { assert apart(draws[count + k], draws[k]) == LAGS[k % 12]; }
+        // Edges, collisions and halved lags on complete tiny recordings.
+        for size in 1usize..33 { for seed in 0u64..8 {
+            let mut all = blank(size);
+            let mut again = blank(size);
+            let mut seen = blank(size);
+            positions(design, size, seed, &mut all);
+            positions(design, size, seed, &mut again);
+            for i in 0usize..size {
+                assert all[i] == again[i] && seen[all[i]] == 0;
+                seen[all[i]] = 1;
+            }
+        } }
+    }
+}
+
+#[test]
+fn likely_lengths_use_row_distances_and_ignore_amplitude() uses alloc {
+    let mut m = memo();
+    let two = [1usize, 4];
+    let level = [real::f(2), real::f(2)];
+    assert estimate(&mut m, &two, &level) == 0;
+    let mut near = blank(32);
+    let mut far = blank(32);
+    let mut fast = zeros(32);
+    let mut smooth = zeros(32);
+    let mut other = zeros(32);
+    for i in 0usize..32 {
+        near[i] = i;
+        far[i] = 4 * i;
+        fast[i] = real::f(i % 2);
+        // A cosine of period 6 pi. The folded angle stays below 2 pi.
+        let turn = real::mul(0x401921fb54442d18, real::frac(i % 19, 19));
+        smooth[i] = elementary::cos(turn);
+        other[i] = real::sub(real::f(2), real::mul(real::f(3), smooth[i]));
+    }
+    assert estimate(&mut m, &near, &fast) == real::f(1);
+    let length = estimate(&mut m, &near, &smooth);
+    assert real::gt(length, real::f(1));
+    assert estimate(&mut m, &far, &other) == real::mul(real::f(4), length);
+    // Distances past the table give the same answer as stored ones.
+    let mut cell = [0u64; 5];
+    decay(12, 4, &mut cell);
+    let at = (12 * LEVELS + 4) * CELL;
+    for i in 0usize..32 { far[i] = 12 * i; }
+    estimate(&mut m, &far, &smooth);
+    for j in 0usize..CELL { assert m.cells[at + j] == cell[j]; }
+}
+
+#[test]
+fn crossings_use_actual_distances_in_the_local_window() uses alloc {
+    let mut times = blank(16);
+    let mut v = zeros(16);
+    for i in 0usize..16 {
+        times[i] = i;
+        v[i] = real::f(i % 2);
+    }
+    // Eight readings alternate. Seven adjacent pairs have semivariance 1/2
+    // and the sample variance is 2/7.
+    let expected = real::mul(real::sub(ONE, real::div(ONE, E)), real::frac(4, 7));
+    let w = window(&times, 0);
+    assert w.from == 0 && w.count == 8;
+    let lag = crossing(&times[0usize..8], &v[0usize..8]);
+    assert close(lag, expected);
+    for i in 0usize..16 {
+        times[i] = 4 * i;
+        v[i] = real::sub(ONE, v[i]);
+    }
+    assert crossing(&times[0usize..8], &v[0usize..8]) == real::mul(real::f(4), lag);
+    for i in 0usize..16 { v[i] = 0; }
+    assert crossing(&times[0usize..8], &v[0usize..8]) == 0;
+    assert window(&times[0usize..7], 0).count == 0;
+    // Ties in distance go left. The window stops at either end.
+    let mid = window(&times, 32);
+    assert mid.from == 4 && mid.count == 8;
+    assert window(&times, 60).from == 8 && window(&times, 4).from == 0;
+}
+
+#[test]
+fn features_follow_the_target_and_ignore_units() uses alloc {
+    let mut m = memo();
+    let times = [6usize, 0, 7, 2];
+    let up = [ONE, 0, real::neg(real::f(2)), real::f(4)];
+    let mut down = [0u64; 4];
+    for i in 0usize..4 { down[i] = real::sub(real::f(16), real::mul(real::f(2), up[i])); }
+    let mut a = [0u64; 11];
+    let mut b = [0u64; 11];
+    assert describe(&mut m, UNIFORM, false, 8, &times, &up, true, &mut a) == 0;
+    describe(&mut m, UNIFORM, true, 8, &times, &down, true, &mut b);
+    for i in 0usize..FEATURES { assert a[i] == b[i]; }
+    // Scaled readings are 1/3, 1, 1/2 and 0 at rows 0, 2, 6 and 7.
+    assert close(a[0], real::frac(1, 2)) && close(a[1], real::frac(11, 24));
+    assert close(a[2], real::frac(1, 2)) && close(a[3], real::frac(1, 3));
+    assert a[4] == real::frac(1, 4) && a[5] == real::frac(1, 4) && a[6] == HALF;
+    assert a[7] == real::frac(11, 32) && close(a[8], real::frac(5, 9));
+    assert close(a[9], real::frac(1, 3)) && a[10] == 0;
+    let flat = [ONE, ONE, ONE, ONE];
+    describe(&mut m, UNIFORM, false, 8, &times, &flat, true, &mut a);
+    for i in 0usize..FEATURES { assert a[i] == 0; }
+}
+
+// Whether some reading has an unread neighbor at this lag.
+fn reachable(trace: &[usize], count: usize, from: usize, to: usize, len: usize, lag: usize) -> bool {
+    for i in from..to { for side in 0usize..2 {
+        let fits = if side == 0 { trace[i] >= lag } else { lag < len - trace[i] };
+        if fits {
+            let time = if side == 0 { trace[i] - lag } else { trace[i] + lag };
+            let mut free = true;
+            for j in 0usize..count { if trace[j] == time { free = false; } }
+            if free { return true; }
+        }
+    } }
+    false
+}
+
+#[test]
+fn partners_keep_the_longest_available_lag() uses alloc {
+    // Partner k first looks right of anchor k if the seed and k agree in
+    // their last bit.
+    let mut wide = blank(128);
+    for seed in 41u64..43 {
+        positions(PAIRED, 1048576, seed, &mut wide);
+        for k in 0usize..64 { assert (wide[64 + k] > wide[k]) == ((seed ^ (k as u64)) & 1 == 0); }
+    }
+    let lens = [9usize, 17, 40, 130, 700];
+    for a in 0usize..5 { for seed in 0u64..12 { for design in PAIRED..SPARSE + 1 {
+        let len = lens[a];
+        let pilot = if len < 64 { len - 1 } else { 64 };
+        let count = anchors(design, pilot);
+        let mut trace = blank(pilot);
+        positions(design, len, seed, &mut trace);
+        for k in 0usize..pilot - count {
+            let done = count + k;
+            let time = trace[done];
+            let mut lag = LAGS[k % 12];
+            while lag > 0 && !reachable(&trace, done, 0, count, len, lag) { lag = lag / 2; }
+            let mut near = false;
+            if lag > 0 {
+                for i in 0usize..count { if apart(trace[i], time) == lag { near = true; } }
+            } else {
+                for i in count..done { if apart(trace[i], time) == 1 { near = true; } }
+            }
+            assert near;
+        }
+    } } }
+}
+
+fn parts(n: usize) -> u64 { real::frac(n, 1000000000000000) }
+
+// Expected values come from a separate program written from the published
+// description. It inverts each full covariance matrix.
+#[test]
+fn features_and_lengths_match_an_independent_reference() uses alloc {
+    let mut times = blank(24);
+    let mut values = zeros(24);
+    for k in 0usize..24 {
+        times[k] = (k * k * 37 + k * 11 + 5) % 997;
+        // The last reading of 22 ties with an earlier one.
+        let step = if k == 20 { 22 } else { (k * 29) % 23 };
+        values[k] = real::sub(real::frac(step, 4), real::f(2));
+    }
+    let shared = parts(385375494071146);
+    let high = [0, parts(511363636363636), parts(590909090909091), parts(500000000000000), parts(610000000000000), parts(390000000000000), parts(540000000000000), parts(159000000000000), shared, parts(909090909090909)];
+    let low = [0, parts(488636363636364), parts(545454545454545), parts(454545454545455), parts(5000000000000), parts(5000000000000), parts(883000000000000), parts(495250000000000), shared, parts(727272727272727)];
+    let mut m = memo();
+    for side in 0usize..2 {
+        let mut x = [0u64; 11];
+        let lag = describe(&mut m, UNIFORM, side == 1, 1000, &times, &values, true, &mut x);
+        for i in 0usize..BASIC { assert close(x[i], if side == 1 { low[i] } else { high[i] }); }
+        assert close(lag, if side == 1 { real::frac(326225729153434, 10000000000000) } else { real::frac(179139568470384, 10000000000000) });
+        let length = describe(&mut m, LAGGED, side == 1, 1000, &times, &values, true, &mut x);
+        assert length == real::f(if side == 1 { 1 } else { 8 }) && x[10] == elementary::ln_1p(length);
+    }
+    let steps = [3usize, 11, 40, 90];
+    let turns = [7usize, 5, 3, 1];
+    let lags = [real::frac(30908625963861756, 10000000000000000), real::frac(7072475712432772, 1000000000000000), real::frac(27129257386211897, 1000000000000000), real::frac(36115741538558825, 100000000000000)];
+    let lengths = [2usize, 1, 1, 256];
+    for w in 0usize..4 {
+        let mut at = [0usize; 20];
+        let mut v = [0u64; 20];
+        for i in 0usize..20 {
+            at[i] = i * steps[w] + (i * i) % steps[w];
+            v[i] = real::frac((i * turns[w]) % 10 + i / 5 * 2, 16);
+        }
+        assert close(crossing(&at, &v), lags[w]) && estimate(&mut m, &at, &v) == real::f(lengths[w]);
+    }
+    // A straight line needs pairs more than eight readings apart.
+    let mut line = zeros(20);
+    for i in 0usize..20 {
+        times[i] = i;
+        line[i] = real::frac(i, 19);
+    }
+    assert close(crossing(&times[0usize..20], &line), real::frac(6221420582260737, 1000000000000000));
+    // Without a fitted mean this window would give 16.
+    for i in 0usize..12 {
+        times[i] = 20 * i;
+        line[i] = real::frac(i * i % 11, 16);
+    }
+    assert estimate(&mut m, &times[0usize..12], &line[0usize..12]) == real::f(32);
+    // Equal distances take the earlier neighbor.
+    let four = [20usize, 30, 10, 50];
+    let heights = [real::f(4), real::f(2), real::f(1), 0];
+    let mut x = [0u64; 11];
+    describe(&mut m, UNIFORM, false, 100, &four, &heights, false, &mut x);
+    assert x[9] == real::frac(1, 4);
+}

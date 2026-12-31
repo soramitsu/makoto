@@ -1,0 +1,238 @@
+// Exact primitive boundary for the two canonical proof graphs. This
+// pass depends on graph's unique, canonical hierarchical name table,
+// the independent inductive checks, and ordinary declaration typing.
+use graph::Graph;
+use graph::Decl;
+use graph::Term;
+use graph::decl;
+use graph::term;
+use universe::Levels;
+
+fn path_is(g: &Graph, id: usize, path: &[u8]) -> bool {
+    let mut key = id;
+    let mut end = path.len();
+    while end > 0 {
+        if key == 0 { return false; }
+        let n = graph::name(&g,key);
+        if n.num || n.len == 0 || n.len > end { return false; }
+        let start = end-n.len;
+        for i in 0usize..n.len {
+            if path[start+i] == 46 || path[start+i] != g.bytes[n.start+i] { return false; }
+        }
+        if start == 0 { return n.parent == 0; }
+        if start == 1 || path[start-1] != 46 { return false; }
+        key = n.parent;
+        end = start-1;
+    }
+    false
+}
+
+// Return a declaration id, or 0. Components of path are ASCII labels
+// separated by dots. A label containing a dot cannot impersonate them.
+pub fn find(g: &Graph, path: &[u8]) -> usize {
+    for i in 1usize..graph::decls(&g) {
+        let d = decl(&g,i);
+        if path_is(&g,d.name,&path) { return i; }
+    }
+    0
+}
+
+#[derive(Copy)]
+struct Pattern {
+    at: usize,
+    one: usize,
+    u: usize,
+    v: usize,
+    type_u: usize,
+}
+
+fn mono(g: &Graph, t: &Term, label: &[u8]) -> bool {
+    t.tag == 3 && t.z == 0 && path_is(&g,t.x,&label)
+}
+fn poly(g: &Graph, t: &Term, label: &[u8], level: usize) -> bool {
+    level != 0 && t.tag == 3 && t.z == 1 && g.levels[t.y] == level && path_is(&g,t.x,&label)
+}
+
+// A fixed prefix grammar for the signatures below. P is dependent
+// product, A application, digits are de Bruijn variables. s,t,u,v are
+// Sort 0, Sort 1, Sort u, Sort v. Constants E,e,V are Eq at u,1,v.
+// I,N,Q,M,n,B stand for Iff, Nonempty, Quot, Quot.mk, Nat and Bool.
+// For the string inhabitant, w is Type u. L and l are List at u and
+// 0. C,Y,j,H,S are Char, ByteArray, List.utf8Encode, the UTF-8 predicate
+// and String.
+// Only fixed internal patterns are used. No wire text selects a term.
+fn shape(g: &Graph, id: usize, p: &mut Pattern, pattern: &[u8]) -> bool {
+    while p.at < pattern.len() && pattern[p.at] == 32 { p.at += 1; }
+    if p.at >= pattern.len() { return false; }
+    let op = pattern[p.at];
+    p.at += 1;
+    let t = term(&g,id);
+    if op == 80 || op == 65 {
+        if (op == 80 && t.tag != 4) || (op == 65 && t.tag != 6) { return false; }
+        return shape(&g,t.x,&mut p,&pattern) && shape(&g,t.y,&mut p,&pattern);
+    }
+    if op >= 48 && op <= 57 { return t.tag == 2 && t.x == (op-48) as usize; }
+    if op == 115 { return t.tag == 1 && t.x == 0; }
+    if op == 116 { return t.tag == 1 && t.x == p.one; }
+    if op == 117 { return t.tag == 1 && p.u != 0 && t.x == p.u; }
+    if op == 118 { return t.tag == 1 && p.v != 0 && t.x == p.v; }
+    if op == 69 { return poly(&g,&t,b"Eq",p.u); }
+    if op == 101 { return poly(&g,&t,b"Eq",p.one); }
+    if op == 86 { return poly(&g,&t,b"Eq",p.v); }
+    if op == 73 { return mono(&g,&t,b"Iff"); }
+    if op == 78 { return poly(&g,&t,b"Nonempty",p.u); }
+    if op == 81 { return poly(&g,&t,b"Quot",p.u); }
+    if op == 77 { return poly(&g,&t,b"Quot.mk",p.u); }
+    if op == 110 { return mono(&g,&t,b"Nat"); }
+    if op == 66 { return mono(&g,&t,b"Bool"); }
+    if op == 119 { return t.tag == 1 && p.u != 0 && t.x == p.type_u; }
+    if op == 76 { return poly(&g,&t,b"List",p.u); }
+    if op == 108 {
+        return t.tag == 3 && t.z == 1 && g.levels[t.y] == 0 && path_is(&g,t.x,b"List");
+    }
+    if op == 67 { return mono(&g,&t,b"Char"); }
+    if op == 89 { return mono(&g,&t,b"ByteArray"); }
+    if op == 106 { return mono(&g,&t,b"List.utf8Encode"); }
+    if op == 72 { return mono(&g,&t,b"ByteArray.IsValidUTF8"); }
+    if op == 83 { return mono(&g,&t,b"String"); }
+    false
+}
+
+fn signature(g: &Graph, l: &mut Levels, label: &[u8], tag: usize, arity: usize,
+             pattern: &[u8]) -> Option<Decl> {
+    let id = find(&g,&label);
+    if id == 0 { return None; }
+    let d = decl(&g,id);
+    if d.tag != tag || d.count != arity || arity > 2 { return None; }
+    let one = universe::successor(&mut l,0)?;
+    let mut p = Pattern { at: 0, one: one, u: 0, v: 0, type_u: 0 };
+    if arity > 0 {
+        p.u = universe::parameter(&mut l,g.params[d.first])?;
+        p.type_u = universe::successor(&mut l,p.u)?;
+    }
+    if arity > 1 {
+        p.v = universe::parameter(&mut l,g.params[d.first+1])?;
+        if p.u == p.v { return None; }
+    }
+    if !shape(&g,d.ty,&mut p,&pattern) || p.at != pattern.len() { return None; }
+    Some(d)
+}
+
+fn family(g: &Graph, f: &Decl, params: usize, indices: usize, nctors: usize, recursive: bool) -> bool {
+    if f.group == 0 || f.nparams != params || f.nindices != indices || f.nested != 0
+        || f.recursive != recursive || f.reflexive || f.nctors != nctors { return false; }
+    let b = graph::block(&g,f.group);
+    b.ntypes == 1 && b.nrecs == 1 && b.nctors == nctors
+}
+
+fn ctor(g: &Graph, f: &Decl, c: &Decl, order: usize, fields: usize) -> bool {
+    f.group == c.group && c.parent == f.name && c.order == order && c.nfields == fields
+        && c.nparams == f.nparams && order < f.nctors && c.name == g.members[f.ctors+order]
+}
+
+fn foundational(g: &Graph, l: &mut Levels) -> Option<()> {
+    let iff = signature(&g,&mut l,b"Iff",8,0,b"Ps Ps s")?;
+    let intro = signature(&g,&mut l,b"Iff.intro",6,0,b"Ps Ps P P11 P P13 AAI32")?;
+    if !family(&g,&iff,2,0,1,false) || !ctor(&g,&iff,&intro,0,2) { return None; }
+
+    let eq = signature(&g,&mut l,b"Eq",8,1,b"Pu P0 P1 s")?;
+    let refl = signature(&g,&mut l,b"Eq.refl",6,1,b"Pu P0 AAAE100")?;
+    if !family(&g,&eq,2,1,1,false) || !ctor(&g,&eq,&refl,0,0) { return None; }
+
+    let nonempty = signature(&g,&mut l,b"Nonempty",8,1,b"Pu s")?;
+    let mk = signature(&g,&mut l,b"Nonempty.intro",6,1,b"Pu P0 AN1")?;
+    if !family(&g,&nonempty,1,0,1,false) || !ctor(&g,&nonempty,&mk,0,1) { return None; }
+    Some(())
+}
+
+fn numeric(g: &Graph, l: &mut Levels) -> Option<()> {
+    let natural = signature(&g,&mut l,b"Nat",8,0,b"t")?;
+    let zero = signature(&g,&mut l,b"Nat.zero",6,0,b"n")?;
+    let next = signature(&g,&mut l,b"Nat.succ",6,0,b"Pn n")?;
+    if !family(&g,&natural,0,0,2,true) || !ctor(&g,&natural,&zero,0,0) || !ctor(&g,&natural,&next,1,1) { return None; }
+    let boolean = signature(&g,&mut l,b"Bool",8,0,b"t")?;
+    let no = signature(&g,&mut l,b"Bool.false",6,0,b"B")?;
+    let yes = signature(&g,&mut l,b"Bool.true",6,0,b"B")?;
+    if !family(&g,&boolean,0,0,2,false) || !ctor(&g,&boolean,&no,0,0)
+        || !ctor(&g,&boolean,&yes,1,0) { return None; }
+    Some(())
+}
+
+// Permit opaque string literals only after deriving an inhabitant.
+// Set xs = List.nil Char and b = List.utf8Encode xs. Then Eq.refl b
+// witnesses b = List.utf8Encode xs, giving ByteArray.IsValidUTF8 b
+// by intro and hence String.ofByteArray b. No string reduction follows.
+fn strings(g: &Graph, l: &mut Levels) -> Option<()> {
+    let chars = signature(&g,&mut l,b"Char",8,0,b"t")?;
+    let bytes = signature(&g,&mut l,b"ByteArray",8,0,b"t")?;
+    let list = signature(&g,&mut l,b"List",8,1,b"Pw w")?;
+    let nil = signature(&g,&mut l,b"List.nil",6,1,b"Pw AL0")?;
+    if !family(&g,&list,1,0,2,true) || !ctor(&g,&list,&nil,0,0) { return None; }
+    let encode = signature(&g,&mut l,b"List.utf8Encode",3,0,b"P AlC Y")?;
+    let valid = signature(&g,&mut l,b"ByteArray.IsValidUTF8",8,0,b"PY s")?;
+    let intro = signature(&g,&mut l,b"ByteArray.IsValidUTF8.intro",6,0,
+        b"PY P AlC P AAAeY1 Aj0 AH2")?;
+    if !family(&g,&valid,1,0,1,false) || !ctor(&g,&valid,&intro,0,2) { return None; }
+    let string = signature(&g,&mut l,b"String",8,0,b"t")?;
+    let mk = signature(&g,&mut l,b"String.ofByteArray",6,0,b"PY P AH0 S")?;
+    if !family(&g,&string,0,0,1,false) || !ctor(&g,&string,&mk,0,2) { return None; }
+    let e = graph::name(&g,encode.name);
+    let c = graph::name(&g,chars.name);
+    let b = graph::name(&g,bytes.name);
+    let a = graph::name(&g,list.name);
+    let validation = graph::block(&g,valid.group);
+    let end = graph::block(&g,string.group);
+    if e.decl <= c.decl || e.decl <= b.decl || e.decl <= a.decl
+        || e.decl >= validation.first || validation.first >= end.first { return None; }
+    // Expressions only point backwards. No signature, definition or
+    // reduction up through this block may depend on a string literal.
+    let mut first = graph::terms(&g);
+    for i in 0usize..first {
+        let t = term(&g,i);
+        if t.tag == 10 { first = i; break; }
+    }
+    let stop = end.first+end.nctors+end.nrecs+end.ntypes;
+    for i in 1usize..stop {
+        let d = decl(&g,i);
+        if d.ty >= first || (d.tag >= 3 && d.tag <= 5 && d.value >= first) { return None; }
+        for j in 0usize..d.nrules {
+            let r = graph::rule(&g,d.rules+j);
+            if r.rhs >= first { return None; }
+        }
+    }
+    Some(())
+}
+
+fn quotients(g: &Graph, l: &mut Levels) -> Option<()> {
+    let q = signature(&g,&mut l,b"Quot",2,1,b"Pu P P0 P1 s u")?;
+    let mk = signature(&g,&mut l,b"Quot.mk",2,1,b"Pu P P0 P1 s P1 AAQ21")?;
+    // f : a -> b, h : forall x y, r x y -> Eq b (f x) (f y)
+    let lift = signature(&g,&mut l,b"Quot.lift",2,2,
+        b"Pu P P0 P1 s Pv P P21 P P3 P4 P AA410 AAAV4 A32 A31 P AAQ43 3")?;
+    // motive : Quot r -> Prop, method : forall x, motive (mk r x)
+    let ind = signature(&g,&mut l,b"Quot.ind",2,1,
+        b"Pu P P0 P1 s P P AAQ10 s P P2 A1 AAAM320 P AAQ32 A20")?;
+    if q.quot != 1 || mk.quot != 2 || lift.quot != 3 || ind.quot != 4 { return None; }
+    Some(())
+}
+
+fn axioms(g: &Graph, l: &mut Levels) -> Option<()> {
+    let ext = signature(&g,&mut l,b"propext",1,0,b"Ps Ps P AAI10 AAAe s 21")?;
+    let choice = signature(&g,&mut l,b"Classical.choice",1,1,b"Pu P AN0 1")?;
+    let sound = signature(&g,&mut l,b"Quot.sound",1,1,
+        b"Pu P P0 P1 s P1 P2 P AA210 AAAE AAQ43 AAAM432 AAAM431")?;
+    Some(())
+}
+
+pub fn validate(g: &Graph, l: &mut Levels) -> bool {
+    let mut n = 0usize;
+    let mut q = 0usize;
+    for i in 1usize..graph::decls(&g) {
+        let d = decl(&g,i);
+        if d.tag == 1 { n += 1; }
+        else if d.tag == 2 { q += 1; }
+        else if d.tag < 3 || d.tag > 8 { return false; }
+    }
+    n == 3 && q == 4 && foundational(&g,&mut l) != None && numeric(&g,&mut l) != None
+        && strings(&g,&mut l) != None && quotients(&g,&mut l) != None && axioms(&g,&mut l) != None
+}

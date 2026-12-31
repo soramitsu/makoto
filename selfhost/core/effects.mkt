@@ -1,0 +1,58 @@
+// Effect ordinals are the declaration order, shared with the wire model.
+use wire::Layout;
+
+pub fn name(s: &Layout, effect: usize) -> Option<Vec<u8>> uses alloc {
+    let ty = wire::named(&s,b"Effect")?;
+    let r = s.rules[ty.id];
+    if effect >= r.end-r.first { return None; }
+    let slot = s.slots[r.first+effect];
+    let mut text = std::bytes::copy(&s.text[slot.start..slot.end])?;
+    if text.len() == 0 || text[0] < 65 || text[0] > 90 { return None; }
+    text[0] += 32;
+    Some(text)
+}
+
+pub fn from_name(s: &Layout, text: &[u8]) -> Option<usize> uses alloc {
+    for i in 0usize..8 {
+        let label = name(&s,i)?;
+        if std::bytes::equal(&text,&label) { return Some(i); }
+    }
+    None
+}
+
+pub fn canonical(effects: &[usize]) -> bool {
+    for i in 0usize..effects.len() {
+        if effects[i] >= 8 || (i > 0 && effects[i-1] >= effects[i]) { return false; }
+    }
+    true
+}
+
+fn mask(effects: &[usize]) -> Option<u32> {
+    let mut bits = 0u32;
+    for i in 0usize..effects.len() {
+        if effects[i] >= 8 { return None; }
+        bits = bits | (1u32 << (effects[i] as u32));
+    }
+    Some(bits)
+}
+
+pub fn subset(inner: &[usize], outer: &[usize]) -> bool {
+    let mut seen = 0u32;
+    match mask(&outer) { Some(m) => { seen = m; }, None => { return false; }, }
+    match mask(&inner) { Some(m) => (m & seen) == m, None => false, }
+}
+
+pub fn union(a: &[usize], b: &[usize]) -> Option<Vec<usize>> uses alloc {
+    let left = mask(&a)?;
+    let right = mask(&b)?;
+    let mut out: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut out,8) { return None; }
+    for i in 0usize..8 {
+        if ((left | right) & (1u32 << (i as u32))) != 0 { vec_push(&mut out,i); }
+    }
+    Some(out)
+}
+
+pub fn normalize(effects: &[usize]) -> Option<Vec<usize>> uses alloc {
+    union(&effects,&effects[0..0])
+}

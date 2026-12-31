@@ -1,0 +1,434 @@
+// Public training and inference, including the boundary between byte
+// lengths and independent machine-sized counts.
+fn fit_size(graphs: &[u64], labels: &[u8], lengths: &[usize], horizons: &[usize],
+            channels: usize) -> Option<usize> uses alloc {
+    let model = stream::fit_graph(&graphs,&labels,&lengths,1,0,1,1,channels,&horizons)?;
+    Some(model.len())
+}
+
+fn byte_size(graphs: &[u64], labels: &[u8], lengths: &[usize]) -> Option<usize> uses alloc {
+    let model = sequence::fit_graph(&graphs,&labels,&lengths,1,0,1,1,1)?;
+    Some(model.len())
+}
+
+fn pulse() -> Option<()> uses alloc {
+    let graphs = [1u64,1,0,0,4,0,0, 1,1,0,0,4,0,0];
+    let lengths = [1usize,257];
+    let mut labels = [0u8;258];
+    labels[0] = 4;
+    for i in 0usize..129 { labels[1+2*i] = 4; }
+    // Neither a byte decoder nor a rule without the horizon can
+    // distinguish these two identical graphs.
+    assert byte_size(&graphs,&labels,&lengths) == None;
+    assert fit_size(&graphs,&labels,&lengths,&lengths[0..0],1) == Some(0usize);
+    assert fit_size(&graphs,&labels,&lengths,&lengths[0..1],1) == None;
+    assert fit_size(&graphs,&labels,&lengths,&lengths[0..0],2) == None;
+    assert fit_size(&graphs,&labels,&lengths,&lengths,2) == None;
+    let bad = [1usize,usize::MAX];
+    assert fit_size(&graphs,&labels,&bad,&lengths,1) == None;
+    let mut model = stream::fit_graph(&graphs,&labels,&lengths,1,0,1,1,1,&lengths)?;
+    assert model.len() == 3+sequence::GRAPH+decoder::WORDS && model[0] == count::HORIZON;
+    let mut state = [0u64;86];
+    let mut row = [0u8;1];
+    assert stream::open(&graphs[0..7],&model,None,&mut state) == None;
+    let start = 3+sequence::GRAPH;
+    // The unused length head cannot change the number of streamed rows.
+    model[start+2] = u64::MAX;
+    assert stream::open(&graphs[0..7],&model,Some(513usize),&mut state) == Some(513usize);
+    assert rows::nth(&mut state,256,&mut row) && row[0] == 4;
+    let tail = rows::rest(&mut state,true)?;
+    assert tail.len() == 256;
+    for i in 0usize..128 { assert tail[i*2] == 0 && tail[i*2+1] == 4; }
+    assert stream::open(&graphs[0..7],&model,Some(3usize),&mut state) == Some(3usize);
+    // Check both the topology and readouts even for zero requested rows.
+    let broken = [1u64,1,0,0,4,1,0];
+    assert stream::open(&broken,&model,Some(0usize),&mut state) == None;
+    assert !rows::next(&mut state,&mut row);
+    model[start+128] = u64::MAX;
+    assert stream::open(&graphs[0..7],&model,Some(0usize),&mut state) == None;
+    assert stream::open(&graphs[0..7],&model,Some(1usize),&mut state) == None;
+    Some(())
+}
+
+#[test]
+fn horizons_and_byte_lengths_are_separate() uses alloc { assert pulse() == Some(()); }
+
+fn row_count(input: &[u64], model: &[u64], horizon: Option<usize>) -> Option<usize> uses alloc {
+    let table = stream::predict_rows(&input,&model,horizon)?;
+    Some(table.len())
+}
+
+fn pulse_byte(x: u8, i: usize) -> u8 {
+    if i%2 == 0 { return x; }
+    0u8
+}
+
+fn single(row: &[u8], want: u8) -> bool {
+    row.len() == 1 && row[0] == want
+}
+
+fn pulse_model() -> Option<Vec<u64>> uses alloc {
+    let mut graphs: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    let starts = [6u8,0,3,5,2];
+    let counts = [0usize,5,2,7,12];
+    for i in 0usize..5 {
+        cases::append(cases::PULSE,1,starts[i],0,counts[i],&mut graphs,&mut labels);
+    }
+    stream::fit_graph(&graphs,&labels,&counts,1,0,1,1,1,&counts)
+}
+
+fn graph_rows() -> Option<()> uses alloc {
+    let mut model = pulse_model()?;
+    let start = 3+sequence::GRAPH;
+    assert model[0] == count::HORIZON && model[1] == 1 && model[2] == 0;
+    // The first transition subtracts the previous row from the context.
+    assert model[start+128] == 256 && model[start+129] == 254 && model[start+130] == 255;
+    let input = [1u64,2,0,0,170,0,0,0,0];
+    let horizons = [0usize,1,2,3,255,256,257,65537];
+    for i in 0usize..horizons.len() {
+        let n = horizons[i];
+        let table = stream::predict_rows(&input,&model,Some(n))?;
+        let flat = stream::predict(&input,&model,Some(n),true)?;
+        assert table.len() == n && flat.len() == n;
+        for j in 0usize..n {
+            let want = pulse_byte(255,j);
+            assert single(&table[j],want) && flat[j] == want;
+        }
+    }
+    assert row_count(&input,&model,None) == None;
+    assert row_count(&input,&model,Some(usize::MAX)) == None;
+    assert row_count(&input[0..8],&model,Some(0usize)) == None;
+    let one = [1u64,1,0,0,1,0,0];
+    assert byte_count(&one,&model,usize::MAX) == None;
+    let seven = [1u64,1,0,0,7,0,0];
+    model[start+2] = u64::MAX;
+    let out = stream::predict(&seven,&model,Some(3usize),true)?;
+    assert out.len() == 3 && out[0] == 7 && out[1] == 0 && out[2] == 7;
+    Some(())
+}
+
+fn swapped(row: &[u8], i: usize) -> bool {
+    row.len() == 2 && row[i%2] == 6 && row[1-i%2] == 9
+}
+
+fn byte_count(input: &[u64], model: &[u64], n: usize) -> Option<usize> uses alloc {
+    let bytes = stream::predict(&input,&model,Some(n),true)?;
+    Some(bytes.len())
+}
+
+fn leaf_model() -> Option<Vec<u64>> uses alloc {
+    let mut nodes: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    let x = [4u8,0,3,5];
+    let y = [5u8,5,2,10];
+    let counts = [0usize,3,7,5];
+    let roots = [0usize,1,2,3];
+    for i in 0usize..4 {
+        cases::append(cases::SWAP,1,x[i],y[i],counts[i],&mut nodes,&mut labels);
+    }
+    stream::fit_tree(&nodes,2,2,&roots,&labels,&counts,2,2,&counts)
+}
+
+fn tree_rows() -> Option<()> uses alloc {
+    let model = leaf_model()?;
+    let leaf = [6u64,9,u64::MAX,u64::MAX];
+    assert row_count(&leaf,&model,Some(usize::MAX)) == None;
+    assert byte_count(&leaf,&model,usize::MAX) == None;
+    let mut state = [0u64;86];
+    let mut pair = [0u8;2];
+    assert stream::open(&leaf,&model,Some(usize::MAX),&mut state) == Some(usize::MAX);
+    assert rows::remaining(&state) == usize::MAX;
+    assert rows::next(&mut state,&mut pair) && swapped(&pair,0);
+    assert rows::remaining(&state) == usize::MAX-1;
+    assert rows::nth(&mut state,usize::MAX-3,&mut pair) && swapped(&pair,1);
+    assert rows::remaining(&state) == 1;
+    assert rows::next(&mut state,&mut pair) && swapped(&pair,0);
+    assert rows::remaining(&state) == 0;
+    assert !rows::next(&mut state,&mut pair) && !rows::next(&mut state,&mut pair);
+    assert stream::open(&leaf,&model,Some(1usize),&mut state) == Some(1usize);
+    assert stream::open(&leaf,&model,None,&mut state) == None;
+    assert !rows::next(&mut state,&mut pair);
+    let table = stream::predict_rows(&leaf,&model,Some(513usize))?;
+    assert table.len() == 513;
+    for i in 0usize..513 { assert swapped(&table[i],i); }
+    Some(())
+}
+
+#[test]
+fn collected_rows_keep_their_order_across_wraps() uses alloc {
+    assert graph_rows() == Some(());
+    assert tree_rows() == Some(());
+}
+
+fn long_positions() -> Option<()> uses alloc {
+    let lengths = [2usize,257,65537];
+    let mut graphs: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    for i in 0usize..3 {
+        cases::append(cases::POSITION,1,7,0,lengths[i],&mut graphs,&mut labels);
+    }
+    assert byte_size(&graphs,&labels,&lengths) == None;
+    let model = stream::fit_graph(&graphs,&labels,&lengths,1,0,1,1,1,&lengths)?;
+    let head = 3+sequence::GRAPH+128;
+    assert model[head] == 255 && model[head+1] == 255 && model[head+2] == 256;
+    let input = [1u64,1,0,0,2,0,0];
+    let bytes = stream::predict(&input,&model,Some(70000usize),true)?;
+    let mut state = [0u64;86];
+    let mut row = [0u8;1];
+    assert stream::open(&input,&model,Some(70000usize),&mut state) == Some(70000usize);
+    assert rows::nth(&mut state,254,&mut row) && row[0] == 254;
+    let tail = rows::rest(&mut state,true)?;
+    assert bytes.len() == 70000 && tail.len() == 70000-255;
+    for i in 0usize..70000 {
+        let want = if i == 0 { 201u8 } else { (i%256) as u8 };
+        assert bytes[i] == want;
+        if i >= 255 { assert tail[i-255] == want; }
+    }
+    let other = [1u64,1,0,0,3,0,0];
+    assert stream::at(&other,&model,Some(usize::MAX),usize::MAX-1,&mut row) == Some(usize::MAX);
+    assert row[0] == 254;
+    Some(())
+}
+
+#[test]
+fn train_through_wrap_and_seek_to_last_row() uses alloc { assert long_positions() == Some(()); }
+
+// Position six ends the initial run of zeroes.
+fn delayed_position() -> Option<()> uses alloc {
+    let mut model = pulse_model()?;
+    let head = 3+sequence::GRAPH+128;
+    model[head] = 255;
+    model[head+1] = 255;
+    model[head+2] = 256;
+    model[head+13] = 250;
+    let input = [1u64,1,0,0,0,0,0];
+    let flat = stream::predict(&input,&model,Some(1025usize),true)?;
+    let table = stream::predict_rows(&input,&model,Some(1025usize))?;
+    assert flat.len() == 1025 && table.len() == 1025;
+    for i in 0usize..1025 {
+        let want = if i%256 <= 5 { 0u8 } else { (i%256-5) as u8 };
+        assert flat[i] == want && single(&table[i],want);
+    }
+    Some(())
+}
+
+#[test]
+fn repeated_rows_still_depend_on_position() uses alloc { assert delayed_position() == Some(()); }
+
+fn fixed_count(n: usize) -> Option<()> uses alloc {
+    let mut graphs: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    cases::append(cases::PULSE,1,4,0,n,&mut graphs,&mut labels);
+    cases::append(cases::PULSE,1,2,0,n,&mut graphs,&mut labels);
+    let lengths = [n,n];
+    let model = stream::fit_graph(&graphs,&labels,&lengths,1,0,1,1,1,&lengths[0..0])?;
+    assert model[0] == count::CONSTANT && model[1] == 0 && model[2] == n as u64;
+    let input = [1u64,1,0,0,7,0,0];
+    let bytes = stream::predict(&input,&model,None,true)?;
+    assert bytes.len() == n;
+    for i in 0usize..n { assert bytes[i] == pulse_byte(7,i); }
+    Some(())
+}
+
+#[test]
+fn constant_lengths_allow_unseen_payloads() uses alloc {
+    assert fixed_count(0) == Some(());
+    assert fixed_count(1) == Some(());
+    assert fixed_count(513) == Some(());
+}
+
+// All labels have the same byte. Only the graph statistic can account
+// for the different lengths, including sums beyond the encoder's range.
+fn raw_graph(source: u64, lengths: &[usize], expected: usize) -> Option<()> uses alloc {
+    let inputs = [1u64,0,0,0,0,
+                  2,2,0,0,1,1,0,0,0,0,
+                  3,1,0,0,7,7,7,0,0,
+                  5,4,0,0,4,4,4,4,4,0,0,0,0,0,0,0,0];
+    let labels = [7u8;43];
+    let n = lengths[0]+lengths[1]+lengths[2]+lengths[3];
+    let model = stream::fit_graph(&inputs,&labels[0..n],&lengths,1,0,1,1,1,&lengths[0..0])?;
+    assert model[0] == source && model[1] == 1 && model[2] == 0;
+    let mut input = [0u64;318];
+    input[0] = 300;
+    input[1] = 7;
+    for i in 4usize..304 { input[i] = 255; }
+    let bytes = stream::predict(&input,&model,None,true)?;
+    assert bytes.len() == expected;
+    for i in 0usize..expected { assert bytes[i] == 7; }
+    Some(())
+}
+
+#[test]
+fn graph_counts_use_raw_nodes_edges_and_features() uses alloc {
+    let nodes = [1usize,2,3,5];
+    let edges = [0usize,2,1,4];
+    let sums = [0usize,2,21,20];
+    assert raw_graph(count::NODES,&nodes,300) == Some(());
+    assert raw_graph(count::EDGES,&edges,7) == Some(());
+    assert raw_graph(count::FEATURE,&sums,76500) == Some(());
+}
+
+// The raw payload sets the length. The decoder emits alternating bits
+// independently of how far the reader skips or when it collects the tail.
+fn alternating_leaf() -> Option<()> uses alloc {
+    let m = u64::MAX;
+    let nodes = [0u64,m, 3,m, 7,m];
+    let roots = [0usize,1,2];
+    let lengths = [0usize,3,7];
+    let labels = [0u8,1,0, 0,1,0,1,0,1,0];
+    let model = stream::fit_tree(&nodes,1,1,&roots,&labels,&lengths,1,1,&lengths[0..0])?;
+    assert model[0] == count::FEATURE;
+    let leaf = [70000u64,m];
+    let mut state = [0u64;86];
+    let mut row = [0u8;1];
+    assert stream::open(&leaf,&model,None,&mut state) == Some(70000usize);
+    assert rows::nth(&mut state,256,&mut row) && row[0] == 0;
+    assert rows::remaining(&state) == 70000-257;
+    let tail = rows::rest(&mut state,true)?;
+    assert tail.len() == 70000-257;
+    for i in 0usize..tail.len() { assert tail[i] == ((257+i)%2) as u8; }
+    assert !rows::next(&mut state,&mut row);
+    assert stream::open(&nodes[2..4],&model,None,&mut state) == Some(3usize);
+    assert rows::next(&mut state,&mut row) && row[0] == 0;
+    assert stream::open(&nodes[0..2],&model,None,&mut state) == Some(0usize);
+    assert !rows::next(&mut state,&mut row);
+    Some(())
+}
+
+#[test]
+fn skip_and_collect_from_a_raw_tree_count() uses alloc { assert alternating_leaf() == Some(()); }
+
+// The two training trees emit one and two threes. A zero payload on
+// every node of the long chain distinguishes node counts from sums.
+pub fn counted_chain() -> Option<()> uses alloc {
+    let m = u64::MAX;
+    let nodes = [1u64,0,m,m, 1,0,m,m, 1,0,m,1];
+    let roots = [0usize,2];
+    let labels = [3u8,3,3];
+    let lengths = [1usize,2];
+    let model = stream::fit_tree(&nodes,2,2,&roots,&labels,&lengths,2,1,&lengths[0..0])?;
+    assert model[0] == count::NODES;
+    let n = 262144usize;
+    let mut chain: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut chain,4*n) { return None; }
+    for i in 0usize..n {
+        vec_push(&mut chain,0u64);
+        vec_push(&mut chain,0u64);
+        vec_push(&mut chain,if i == 0 { m } else { (i-1) as u64 });
+        vec_push(&mut chain,m);
+    }
+    let out = stream::predict(&chain,&model,None,true)?;
+    assert out.len() == n;
+    for i in 0usize..n { assert out[i] == 3; }
+    Some(())
+}
+
+#[test]
+fn counted_tree_uses_the_entire_postorder() uses alloc {
+    assert counted_chain() == Some(());
+}
+
+fn scaled() -> Option<()> uses alloc {
+    let horizons = [0usize,1,2,5,7];
+    let lengths = [0usize,0,2,11,17];
+    let mut graphs: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    for i in 0usize..5 {
+        cases::append(cases::PULSE,1,6,0,lengths[i],&mut graphs,&mut labels);
+    }
+    let model = stream::fit_graph(&graphs,&labels,&lengths,1,0,1,1,1,&horizons)?;
+    assert model[0] == count::HORIZON && model[1] == 3 && (model[2] as% i64) == -4;
+    let zero = stream::predict(&graphs[0..7],&model,Some(1usize),true)?;
+    assert zero.len() == 0;
+    let mut row = [0u8;1];
+    assert stream::at(&graphs[0..7],&model,Some(1000usize),2994,&mut row) == Some(2996usize);
+    assert row[0] == 6;
+    assert stream::at(&graphs[0..7],&model,Some(1000usize),2996,&mut row) == None;
+    assert stream::at(&graphs[0..7],&model,Some(usize::MAX),0,&mut row) == None;
+    Some(())
+}
+
+#[test]
+fn fitted_signed_offset_floors_at_zero() uses alloc { assert scaled() == Some(()); }
+
+#[test]
+fn invalid_counts_refuse_a_single_node() {
+    let input = [1u64,1,0,0,6,0,0];
+    let mut rule = [count::NODES,1,7];
+    assert count::predict(&rule,&input,1,0,None) == Some(8usize);
+    rule[1] = 0;
+    assert count::predict(&rule,&input,1,0,None) == None;
+    rule[1] = 5;
+    assert count::predict(&rule,&input,1,0,None) == None;
+    rule[1] = 1;
+    rule[2] = i64::MIN as% u64;
+    assert count::predict(&rule,&input,1,0,None) == None;
+    rule[2] = 7;
+    rule[0] = count::CONSTANT;
+    assert count::predict(&rule,&input,1,0,None) == None;
+}
+
+fn forest_size(nodes: &[u64], roots: &[usize], model: &[u64], horizons: &[usize]) -> Option<usize> uses alloc {
+    let mut offsets = [0usize;5];
+    let bytes = stream::predict_forest(&nodes,&roots,&model,&horizons,&mut offsets[0..roots.len()+1])?;
+    Some(bytes.len())
+}
+
+fn resets() -> Option<()> uses alloc {
+    let m = u64::MAX;
+    let nodes = [1u64,0,m,m, 1,2,m,m, 0,4,1,m, 1,1,m,m];
+    let roots = [0usize,2,3];
+    let lengths = [0usize,6,1];
+    let labels = [42u8;7];
+    let model = stream::fit_tree(&nodes,2,2,&roots,&labels,&lengths,2,1,&lengths[0..0])?;
+    assert model[0] == count::FEATURE+1;
+    let mut offsets = [0usize;4];
+    let bytes = stream::predict_forest(&nodes,&roots,&model,&lengths[0..0],&mut offsets)?;
+    assert offsets[0] == 0 && offsets[1] == 0 && offsets[2] == 6 && offsets[3] == 7;
+    assert bytes.len() == 7;
+    for i in 0usize..7 { assert bytes[i] == 42; }
+    let split = [0usize,1,2,3];
+    assert forest_size(&nodes,&split,&model,&lengths[0..0]) == None;
+    let negative = [9u64,m-2,m,m];
+    let large = [7u64,70000,m,m];
+    let mut state = [0u64;86];
+    assert stream::open(&large,&model,None,&mut state) == Some(70000usize);
+    assert stream::open(&negative,&model,None,&mut state) == None;
+    assert rows::remaining(&state) == 0;
+    // Both a leaf-only fit and a fit with deeper trees must restart at each root.
+    let mut leaves = leaf_model()?;
+    swap_outputs(&nodes,&roots,&mut leaves)?;
+    let mut input: Vec<u64> = vec_new();
+    let mut target: Vec<u8> = vec_new();
+    let mut ends = [0usize;6];
+    let mut counts = [0usize;6];
+    let n = cases::training(cases::SWAP,&mut input,&mut target,&mut ends,&mut counts);
+    let mut swap = stream::fit_tree(&input,2,2,&ends[0..n],&target,&counts[0..n],2,2,&counts[0..n])?;
+    swap_outputs(&nodes,&roots,&mut swap)
+}
+
+fn swap_outputs(nodes: &[u64], roots: &[usize], swap: &mut [u64]) -> Option<()> uses alloc {
+    let mut offsets = [0usize;4];
+    let short = [0usize,3];
+    assert forest_size(&nodes,&roots,&swap,&short) == None;
+    let h = [0usize,513,1];
+    assert forest_size(&nodes,&roots,&swap,&h[0..2]) == None;
+    assert forest_size(&nodes,&roots,&swap,&h[0..0]) == None;
+    let out = stream::predict_forest(&nodes,&roots,&swap,&h,&mut offsets)?;
+    assert offsets[0] == 0 && offsets[1] == 0 && offsets[2] == 1026 && offsets[3] == 1028;
+    for i in 0usize..513 {
+        assert out[2*i+i%2] == 1 && out[2*i+1-i%2] == 6;
+    }
+    assert out[1026] == 1 && out[1027] == 1;
+    let leaf = [1u64,2,u64::MAX,u64::MAX];
+    let mut state = [0u64;86];
+    swap[0] = count::EDGES;
+    assert stream::open(&leaf,&swap,None,&mut state) == None;
+    swap[0] = count::FEATURE+2;
+    assert stream::open(&leaf,&swap,None,&mut state) == None;
+    Some(())
+}
+
+#[test]
+fn absolute_forest_counts_and_horizons() uses alloc { assert resets() == Some(()); }

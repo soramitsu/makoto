@@ -1,0 +1,184 @@
+// The measured kernel behind its C interface. build.sh replaces the body of
+// every host_ function with the call of the same name in host.c. An unbound
+// program stops at the first call instead of reporting a result.
+//
+// Totals travel as twelve words: the maintenance count, three wide sums,
+// the payment count and two wide sums. Each wide sum stores its high word
+// first, as the exported structure does.
+use corpus::Columns;
+use corpus::Sums;
+use reference::Stop;
+
+fn host_batch(totals: &mut [u64], accepted: &mut [u64], kind: &[u8], s: &[u64], c: &[u64], w: &[u64],
+              n: &[u64], ac: &[u64], af: &[u64], f: &[u8]) -> u64 {
+    assert false;
+    0
+}
+
+// A second compiled kernel, present only in a paired build.
+fn host_second(totals: &mut [u64], accepted: &mut [u64], kind: &[u8], s: &[u64], c: &[u64], w: &[u64],
+               n: &[u64], ac: &[u64], af: &[u64], f: &[u8]) -> u64 {
+    assert false;
+    0
+}
+
+fn host_one(totals: &mut [u64], k: u8, s: u64, c: u64, w: u64, n: u64, ac: u64, af: u64, f: u8) -> u64 {
+    assert false;
+    0
+}
+
+fn host_report(statement: &mut [u64], amounts: &[u64]) -> u64 {
+    assert false;
+    0
+}
+
+fn host_close(period: &[u64], window: &mut [u64]) -> u64 {
+    assert false;
+    0
+}
+
+fn host_lifetime(expires: u64, block: u64, ttl: u64) -> u64 {
+    assert false;
+    0
+}
+
+fn host_payment_window(start: u64, end: u64, block: u64, expires: u64, ttl: u64) -> u64 {
+    assert false;
+    0
+}
+
+fn host_maintenance_window(start: u64, end: u64, block: u64, effective: u64) -> u64 {
+    assert false;
+    0
+}
+
+// Nanoseconds of the calling thread's CPU clock or of a steady clock.
+fn host_time(cpu: u64) -> u64 {
+    assert false;
+    0
+}
+
+// Allocation counters, present only in an observing build.
+fn host_watch(refuse: u64) -> u64 {
+    assert false;
+    0
+}
+
+fn host_unwatch() -> u64 {
+    assert false;
+    0
+}
+
+fn host_request(index: u64) -> u64 {
+    assert false;
+    0
+}
+
+fn host_releases() -> u64 {
+    assert false;
+    0
+}
+
+// Count the requests that follow. Refuse the numbered one, or none for zero.
+pub fn watch(refuse: u64) { let started = host_watch(refuse); }
+
+// Stop counting and return the number of requests.
+pub fn unwatch() -> u64 { host_unwatch() }
+
+pub fn request(index: u64) -> u64 { host_request(index) }
+
+pub fn releases() -> u64 { host_releases() }
+
+pub fn thread_ns() -> u64 { host_time(1) }
+
+pub fn wall_ns() -> u64 { host_time(0) }
+
+fn high(x: u128) -> u64 { (x >> 64) as u64 }
+
+fn low(x: u128) -> u64 { (x & 0xffffffffffffffff) as u64 }
+
+pub fn wide(hi: u64, lo: u64) -> u128 { ((hi as u128) << 64) | (lo as u128) }
+
+pub fn totals(t: &Sums) -> [u64; 12] {
+    [t.maintenance, high(t.scheduled), low(t.scheduled), high(t.collected), low(t.collected),
+     high(t.waived), low(t.waived), t.payments, high(t.qualifying), low(t.qualifying),
+     high(t.fees), low(t.fees)]
+}
+
+pub fn sums(t: &[u64]) -> Sums {
+    Sums {
+        maintenance: t[0], scheduled: wide(t[1], t[2]), collected: wide(t[3], t[4]),
+        waived: wide(t[5], t[6]), payments: t[7], qualifying: wide(t[8], t[9]), fees: wide(t[10], t[11]),
+    }
+}
+
+// One call on eight columns of any lengths.
+pub fn raw(totals: &mut [u64], kind: &[u8], s: &[u64], c: &[u64], w: &[u64], n: &[u64],
+           ac: &[u64], af: &[u64], f: &[u8]) -> Stop {
+    let mut accepted = [0u64; 1];
+    let code = host_batch(&mut totals, &mut accepted, &kind, &s, &c, &w, &n, &ac, &af, &f);
+    Stop { accepted: accepted[0] as usize, code: code as u8 }
+}
+
+fn aligned(c: &Columns) -> bool {
+    let n = c.kind.len();
+    c.scheduled.len() == n && c.collected.len() == n && c.waived.len() == n && c.count.len() == n
+        && c.assessed_count.len() == n && c.assessed_fee.len() == n && c.flags.len() == n
+}
+
+// Rows lo..hi, at most 65,535. Code 7 names an invalid shape or range.
+pub fn record(totals: &mut [u64], c: &Columns, lo: usize, hi: usize) -> Stop {
+    if lo > hi || hi > c.kind.len() || hi - lo > 65535 || !aligned(&c) {
+        return Stop { accepted: 0, code: 7 };
+    }
+    raw(&mut totals, &c.kind[lo..hi], &c.scheduled[lo..hi], &c.collected[lo..hi], &c.waived[lo..hi],
+        &c.count[lo..hi], &c.assessed_count[lo..hi], &c.assessed_fee[lo..hi], &c.flags[lo..hi])
+}
+
+pub fn second(totals: &mut [u64], c: &Columns, lo: usize, hi: usize) -> Stop {
+    if lo > hi || hi > c.kind.len() || hi - lo > 65535 || !aligned(&c) {
+        return Stop { accepted: 0, code: 7 };
+    }
+    let mut accepted = [0u64; 1];
+    let code = host_second(&mut totals, &mut accepted, &c.kind[lo..hi], &c.scheduled[lo..hi],
+                           &c.collected[lo..hi], &c.waived[lo..hi], &c.count[lo..hi],
+                           &c.assessed_count[lo..hi], &c.assessed_fee[lo..hi], &c.flags[lo..hi]);
+    Stop { accepted: accepted[0] as usize, code: code as u8 }
+}
+
+// All rows in chunks. An invalid chunk or shape is refused before any row.
+pub fn record_all(totals: &mut [u64], c: &Columns, chunk: usize) -> Stop {
+    if chunk < 1 || chunk > 65535 || !aligned(&c) { return Stop { accepted: 0, code: 7 }; }
+    let n = c.kind.len();
+    let mut lo = 0usize;
+    while lo < n decreases n - lo {
+        let mut size = chunk;
+        if n - lo < chunk { size = n - lo; }
+        let out = record(&mut totals, &c, lo, lo + size);
+        if out.code != 0 { return Stop { accepted: lo + out.accepted, code: out.code }; }
+        lo += size;
+    }
+    Stop { accepted: n, code: 0 }
+}
+
+pub fn one(totals: &mut [u64], k: u8, s: u64, c: u64, w: u64, n: u64, ac: u64, af: u64, f: u8) -> u8 {
+    host_one(&mut totals, k, s, c, w, n, ac, af, f) as u8
+}
+
+// The statement is the period, collected and waived sums as six words.
+pub fn report(statement: &mut [u64], totals: &[u64]) -> u8 {
+    let amounts = [totals[3], totals[4], totals[10], totals[11], totals[5], totals[6]];
+    host_report(&mut statement, &amounts) as u8
+}
+
+pub fn close(period: &[u64], window: &mut [u64]) -> bool { host_close(&period, &mut window) != 0 }
+
+pub fn lifetime(expires: u64, block: u64, ttl: u64) -> bool { host_lifetime(expires, block, ttl) != 0 }
+
+pub fn payment_window(start: u64, end: u64, block: u64, expires: u64, ttl: u64) -> bool {
+    host_payment_window(start, end, block, expires, ttl) != 0
+}
+
+pub fn maintenance_window(start: u64, end: u64, block: u64, effective: u64) -> bool {
+    host_maintenance_window(start, end, block, effective) != 0
+}

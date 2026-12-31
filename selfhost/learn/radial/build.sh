@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build a radial program from this checkout with the self-hosted seed.
-# build.sh SEED NEW_EXECUTABLE cover|first|panel|cover-tests|first-tests|panel-tests
+# build.sh SEED NEW_EXECUTABLE cover|first|panel|thin, or one of them with -tests
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd "$here/../../.." && pwd -P)
@@ -21,13 +21,15 @@ case $mode in
     first-tests) entry=first; standard='decimal integer bytes'; flags='-O2 -DMAKOTO_TEST' ;;
     panel) entry=panel; standard=$floats ;;
     panel-tests) entry=panel; standard=$floats; flags='-O2 -DMAKOTO_TEST' ;;
+    thin) entry=thin; standard=$floats ;;
+    thin-tests) entry=thin; standard=$floats; flags='-O2 -DMAKOTO_TEST' ;;
     *) echo "unknown radial program $mode" >&2; exit 2 ;;
 esac
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-radial.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 mkdir "$tmp/all"
-cp "$here"/*.mkt "$here/../real.mkt" "$here/../extrema/heap.mkt" "$tmp/all/"
+cp "$here"/*.mkt "$here/../real.mkt" "$here/../extrema/heap.mkt" "$here/../conic/curve.mkt" "$tmp/all/"
 modules=$(sed -n 's/^mod \([a-z_]*\);$/\1/p' "$here/$entry.mkt")
 # Both module lists are split on purpose.
 sh "$root/selfhost/maintainer/reference-input.sh" "$tmp/all/$entry.mkt" "$tmp/src" \

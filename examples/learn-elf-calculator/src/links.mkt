@@ -1,0 +1,254 @@
+// Frozen before testing any new solver. Targets are independent draws,
+// sorted afterwards. No planted shifts, progressions or products.
+pub fn fresh(k: usize, bank: &mut [u64], goals: &mut [u64]) -> [usize;2] {
+    let seeds = [51943727u64,52308391,53670089,54771881,55633957,56417711,57735271,58053059];
+    let count = [24usize,40,52,68,80,92,112,128];
+    let n = [4usize,1,8,13,48,6,20,3];
+    let ranges = [1000000000000000000u64,1000000000000,1000000000000000000,1000000000000000,
+                  1000000000000000000,1000000000000000000,1000000000000000000,1000000000000000000];
+    let mut rng = [seeds[k]];
+    for i in 0usize..n[k] {
+        let width = if k == 4 { 10000000000000u64 } else if k == 6 { 1500u64 } else { 401u64 };
+        bank[i] = history::word(&mut rng)%width+1;
+    }
+    let low = if k == 5 { ranges[k]/2 } else { 4097u64 };
+    for i in 0usize..count[k] {
+        let v = low+history::word(&mut rng)%(ranges[k]-low);
+        let mut j = i;
+        while j > 0 && goals[j-1] > v {
+            goals[j] = goals[j-1];
+            j -= 1;
+        }
+        goals[j] = v;
+    }
+    [n[k],count[k]]
+}
+
+pub fn bound(k: usize, largest: u64) -> u64 {
+    if k%2 == 1 { largest } else { 1000000000000000000u64 }
+}
+
+pub fn inputs() uses io {
+    let mut bank = [0u64;48];
+    let mut goals = [0u64;128];
+    print_str("id,starting_values,targets,value_limit,registers\n");
+    for k in 0usize..8 {
+        let n = fresh(k,&mut bank,&mut goals);
+        print_str("example_000"); print_uint((k+1) as u64); print_str(",");
+        portfolio::numbers(&bank[0..n[0]]); print_str(",");
+        portfolio::numbers(&goals[0..n[1]]); print_str(",");
+        let limit = bound(k,goals[n[1]-1]);
+        assert replay::valid(&bank[0..n[0]],&goals[0..n[1]],limit);
+        print_uint(limit); print_str(",48\n");
+    }
+}
+
+fn eligible(start: &[u64], goals: &[u64], hints: &basis::Basis) -> bool {
+    hints.n == 0 && goals.len() <= 128 && goals[0] > 4096 &&
+        replay::missing(&start,&goals) == goals.len()
+}
+
+pub fn checked(start: &[u64], goals: &[u64], limit: u64, threshold: usize,
+           code: &mut [u8]) -> Option<usize> {
+    let cost = replay::score(&start,&goals,limit,&code)?;
+    if cost > threshold+threshold/8+4 { return Some(cost); }
+    rewrite::bounded(&start,&goals,limit,10000000,&mut code)
+}
+
+// Keep an independent incumbent for the run arm. Whether to attempt
+// rewriting each old program must not depend on wins by the tree arm.
+fn step(start: &[u64], goals: &[u64], limit: u64, probe: usize, previous: &[usize],
+        out: &mut [u8]) -> Option<[usize;2]> {
+    let mut linear = [0u8;16384];
+    let mut linked = [0u8;16384];
+    let mut best = [previous[0],previous[1]];
+    let cutoff = previous[1]+goals.len()/4;
+    match chain::linked(&start,&goals,limit,probe,cutoff,&mut linear,&mut linked) {
+        None => {},
+        Some(bytes) => {
+            let control = checked(&start,&goals,limit,previous[0],&mut linear[0..bytes[0]])?;
+            if control < best[0] { best[0] = control; }
+            if control < best[1] {
+                best[1] = control;
+                for i in 0usize..4*control { out[i] = linear[i]; }
+            }
+            if bytes[1] == 0 { return Some(best); }
+            let extra = checked(&start,&goals,limit,best[1],&mut linked[0..bytes[1]])?;
+            if extra < best[1] {
+                best[1] = extra;
+                for i in 0usize..4*extra { out[i] = linked[i]; }
+            }
+        }
+    }
+    Some(best)
+}
+
+pub fn solve(start: &[u64], goals: &[u64], limit: u64, out: &mut [u8])
+        -> Option<usize> uses alloc {
+    if !replay::valid(&start,&goals,limit) { return None; }
+    if goals.len() < 16 || limit < 4096 { return basis::solve(&start,&goals,limit,&mut out); }
+    let hints = basis::discover(&goals);
+    if !eligible(&start,&goals,&hints) { return basis::solve(&start,&goals,limit,&mut out); }
+    let prior = search::dictionary(&start,&goals,limit,&mut out)?;
+    if prior.best == prior.lower { return Some(prior.best); }
+    let initial = rewrite::bounded(&start,&goals,limit,10000000,&mut out[0..4*prior.best])?;
+    let mut best = [initial,initial];
+    for p in 0usize..8 {
+        let next = step(&start,&goals,limit,p,&best,&mut out)?;
+        best = next;
+    }
+    Some(best[1])
+}
+
+// As in --basis, use the common dictionary program as the starting
+// point and charge all subsequent construction and interpreter checks.
+pub fn arm(start: &[u64], goals: &[u64], limit: u64, original: &[u8])
+        -> Option<[usize;7]> uses alloc, time {
+    let mut out = [0u8;16384];
+    for i in 0usize..original.len() { out[i] = original[i]; }
+    let mut counts = [0usize;7];
+    counts[0] = original.len()/4;
+    counts[2] = original.len()/4;
+    let begin = os_steady_ms();
+    let hints = basis::discover(&goals);
+    if !eligible(&start,&goals,&hints) { return None; }
+    let initial = rewrite::bounded(&start,&goals,limit,10000000,&mut out[0..original.len()])?;
+    let mut best = [initial,initial];
+    for p in 0usize..9 {
+        if p > 0 {
+            let next = step(&start,&goals,limit,p-1,&best,&mut out)?;
+            best = next;
+        }
+        let elapsed = os_steady_ms()-begin;
+        if begin < 0 || elapsed < 0 { return None; }
+        if elapsed < 20 { counts[0] = best[1]; counts[1] = p; }
+        if elapsed < 80 { counts[2] = best[1]; counts[3] = p; }
+        counts[4] = elapsed as usize;
+    }
+    if combinations::round_trip(&start,&goals,limit,&out[0..4*best[1]]) != Some(best[1]) { return None; }
+    counts[5] = best[1];
+    counts[6] = best[0];
+    Some(counts)
+}
+
+fn show(row: &[usize]) uses io {
+    for i in 0usize..row.len() { print_str(","); print_uint(row[i] as u64); }
+    println();
+}
+
+fn report() -> Option<()> uses alloc, io, time {
+    let mut bank = [0u64;48];
+    let mut goals = [0u64;128];
+    let mut code = [0u8;16384];
+    print_str("case,dictionary,basis,links,settings_each,common_ms,basis_ms,links_ms\n");
+    for group in 0usize..2 {
+        let mut totals = [0usize;7];
+        let mut timing = [0usize;30];
+        let repeats = if group == 0 { 1usize } else { 3usize };
+        let cases = if group == 0 { 5usize } else { 8usize };
+        for k in 0usize..cases {
+            let n = if group == 0 { basis::fresh(k,&mut bank,&mut goals) }
+                    else { fresh(k,&mut bank,&mut goals) };
+            let limit = if group == 0 { goals[n[1]-1] } else { bound(k,goals[n[1]-1]) };
+            let begin = os_steady_ms();
+            let prior = search::dictionary(&bank[0..n[0]],&goals[0..n[1]],limit,&mut code)?;
+            let end = os_steady_ms();
+            if begin < 0 || end < begin || prior.best == prior.lower { return None; }
+            let mut row = [prior.best,0,0,prior.probes+8,(end-begin) as usize,0,0];
+            for r in 0usize..repeats {
+                let mut matched = 0usize;
+                for j in 0usize..2 {
+                    let side = (k+j+r)%2;
+                    let mut scores = [0usize;6];
+                    if side == 0 {
+                        let result_a = basis::arm(&bank[0..n[0]],&goals[0..n[1]],limit,&code[0..4*prior.best],true)?;
+                        scores = result_a;
+                    } else {
+                        let result_b = arm(&bank[0..n[0]],&goals[0..n[1]],limit,&code[0..4*prior.best])?;
+                        for h in 0usize..6 { scores[h] = result_b[h]; }
+                        matched = result_b[6];
+                    }
+                    if r == 0 { row[1+side] = scores[5]; row[5+side] = scores[4]; }
+                    else if row[1+side] != scores[5] { return None; }
+                    for h in 0usize..5 { timing[10*r+2*h+side] += scores[h]; }
+                }
+                if matched != row[1] || row[2] > row[1] { return None; }
+            }
+            if group == 0 { print_str("prior_"); } else { print_str("held_"); }
+            print_uint(k as u64); show(&row);
+            for j in 0usize..7 { totals[j] += row[j]; }
+        }
+        print_str("total_"); print_uint(group as u64); show(&totals);
+        if group == 1 {
+            print_str("trial,basis_20ms,links_20ms,basis_count_20ms,links_count_20ms,basis_80ms,links_80ms,basis_count_80ms,links_count_80ms,basis_ms,links_ms\n");
+            for r in 0usize..repeats {
+                print_uint(r as u64); show(&timing[10*r..10*r+10]);
+            }
+        }
+    }
+    Some(())
+}
+
+pub fn run() -> bool uses io, alloc, time {
+    match report() { Some(_) => true, None => false }
+}
+
+#[test]
+fn raw_trees_and_run_identity() {
+    let mut bank = [0u64;48];
+    let mut goals = [0u64;128];
+    let mut prior = [0u8;16384];
+    let mut linear = [0u8;16384];
+    let mut linked = [0u8;16384];
+    let none = [0u64];
+    for k in 0usize..8 {
+        let n = fresh(k,&mut bank,&mut goals);
+        let limit = bound(k,goals[n[1]-1]);
+        for p in 0usize..8 {
+            match chain::linked(&bank[0..n[0]],&goals[0..n[1]],limit,p,4096,&mut linear,&mut linked) {
+                None => { assert false; },
+                Some(lengths) => {
+                    let arm = chain::recode(&bank[0..n[0]],&goals[0..n[1]],limit,p,
+                                            &none[0..0],true,false,&mut prior);
+                    assert arm == Some(lengths[0]);
+                    for i in 0usize..lengths[0] { assert prior[i] == linear[i]; }
+                    let m = lengths[1];
+                    assert m > 0;
+                    assert replay::score(&bank[0..n[0]],&goals[0..n[1]],limit,&linked[0..m]) == Some(m/4);
+                    linked[m-3] = 48;
+                    assert replay::score(&bank[0..n[0]],&goals[0..n[1]],limit,&linked[0..m]) == None;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn verified_sweep_and_refusals() uses alloc {
+    let expected = [273usize,290,545,572,818,920,1109,1262];
+    let mut bank = [0u64;48];
+    let mut goals = [0u64;128];
+    let mut code = [0u8;16384];
+    let mut prior = [0u8;16384];
+    for k in 0usize..8 {
+        let n = fresh(k,&mut bank,&mut goals);
+        let limit = bound(k,goals[n[1]-1]);
+        let bytes = 4*expected[k];
+        let answer = solve(&bank[0..n[0]],&goals[0..n[1]],limit,&mut code);
+        assert answer == Some(expected[k]);
+        assert combinations::round_trip(&bank[0..n[0]],&goals[0..n[1]],limit,&code[0..bytes]) == answer;
+        assert replay::score(&bank[0..n[0]],&goals[0..n[1]],limit,&code[0..bytes-4]) == None;
+        code[bytes-4] = 0;
+        assert replay::score(&bank[0..n[0]],&goals[0..n[1]],limit,&code[0..bytes]) == None;
+    }
+    let n = fresh(0,&mut bank,&mut goals);
+    let limit = goals[n[1]-1];
+    assert solve(&bank[0..n[0]],&goals[0..n[1]],limit-1,&mut code) == None;
+    assert solve(&bank[0..n[0]],&goals[0..n[1]],limit,&mut code[0..800]) == None;
+    assert chain::linked(&bank[0..n[0]],&goals[0..n[1]],limit,8,4096,&mut prior,&mut code) == None;
+    assert chain::linked(&bank[0..n[0]],&goals[0..n[1]],limit,0,4096,&mut prior[0..40],&mut code) == None;
+    let start = [3u64];
+    let toy = [1u64,2,5,8];
+    assert solve(&start,&toy,9,&mut code) == Some(4usize);
+    assert solve(&start,&toy,7,&mut code) == None;
+}

@@ -193,8 +193,8 @@ checks split membership, schedules, budgets and coverage. In both files,
 listed method. Win counts pair IDs with a tie tolerance of 1e-8 percentage points.
 
 Add `max` or `min` before `--strides` to run one direction. In the
-[Rust API](../crates/makoto-learn/src/extrema/series/multiscale.rs), still to be ported,
-`TrainingGroup::measure_rows_up_to` scores all the candidates once.
-`RowModel::fit` uses that full table and `RowModel::fit_up_to` restricts
-the fit to a smaller limit. `RowModel::fixed_stride` requires no training.
-The existing defaults remain 64 for `measure_rows` and 16 for `RowModel::fixed`.
+[`staged`](../selfhost/learn/extrema/staged.mkt) module, `measure` scores
+every candidate that fits in its output, with one level for each doubling
+of the stride. `select` then fits any smaller number of levels to the same
+table. The default of seven levels ends at a stride of 64 rows.
+`staged::fixed` starts at 16 rows and requires no training.

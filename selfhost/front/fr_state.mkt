@@ -1,0 +1,1323 @@
+// The state of the front end that is shared by every item of a package: the
+// trees, the Core image under construction, the diagnostics and the tables of
+// modules, items, types, constants, traits and instances. The state of one
+// function, lemma or predicate being lowered is `fr_body::Body`.
+//
+// LAYERS. A module can use only modules that are finished before it, and
+// module cycles are refused. Functions of one module may call each other in
+// any order. The checker's rules are mutually recursive, so each group of
+// rules that needs itself is one module:
+//
+//   fr_codes, fr_state, fr_core, fr_body   data, no rules
+//   fr_flow     call graphs, cycles, initialization: reads finished Core only
+//   fr_load, fr_gate, fr_derives, fr_env   files, names, imports, visibility
+//   fr_sema     types, constants, patterns of constants, traits, bindings and
+//               demands of instances, signatures
+//   spec        specification expressions, predicates, clauses and proofs
+//   exec        statements, expressions, matching, loans, heap, tasks
+//   items       the order of the whole check, drops, the final program
+//
+// Rust calls upward in two places. Lowering that needs a new instance only
+// adds a record to a table here and `items` lowers it later, so nothing calls
+// upward. A constant of a refined type needs the lowered predicate, which is
+// specification code. See WANT below.
+//
+// RECORDS. Every table row and every list of variable size lives in
+// `heap`, a flat vector of cells. A record is the address of its first cell
+// and its fields are the constants below: `h(&e, f, FN_NAME)`. A list is
+// [length, items...]. 0 is the empty list and no record has address 0. The
+// tables `fns`, `types` and so on hold the address of each row.
+//
+// NUMBERS. Tree nodes, record addresses, table indexes and text ids are
+// `usize`. Values of the Core image, such as types, statements, places and
+// Core ids, are `u64`. Cells hold both, with a plain conversion.
+//
+// NAMES are text ids of the tree, so equal names have equal ids.
+// `string(&mut e, text)` gives the string of the image.
+//
+// TYPES are image values and shared, so two types are the same type exactly
+// when they are the same number. Build them only with the functions below.
+//
+// OPTIONAL numbers are stored plus one, so 0 means none.
+//
+// ERRORS. A message is written with `say`, `say_text`, `say_ty`, `say_num`
+// and `say_def`, then `fail` reports it. `err` reports a fixed text:
+//
+//   say(&mut e, b"cannot find `"); say_text(&mut e, name);
+//   say(&mut e, b"` in this scope");
+//   fail(&mut e, fr_codes::UNKNOWN_NAME, place);
+//   label(&mut e, first, b"first defined here");
+//
+// PROBES. `e.quiet += 1` drops all errors until `e.quiet -= 1`. A rule that
+// failed while `quiet` was set is computed again later (`settle`).
+//
+// WANT. When a rule of fr_sema needs the predicate of type t and it is not
+// lowered yet, it calls `want(&mut e, t)` and returns None. Until the caller
+// clears it, every error is dropped and every rule fails. The entries on the
+// way stay BUSY, so a cycle through the predicate is found as in Rust. The
+// spec module wraps the rules of fr_sema that can do this:
+//
+//   loop {
+//       let from = attempt(&e);
+//       let r = fr_sema::force_const(&mut e, c);
+//       let t = wanted(&mut e);        // clears it
+//       if t == 0 { break r; }
+//       force_pred(&mut e, t - 1);     // reports a cycle or lowers it
+//       again(&mut e, from);           // BUSY entries become TODO
+//   }
+//
+// Code above fr_sema calls only the wrappers and never sees a want.
+use diag::Diagnostics;
+use diag::Sources;
+use diag::Span;
+use image::Image;
+use syn_ast::Ast;
+
+// ---- Fields ----------------------------------------------------------------
+
+// The state of an entry that is computed on first use.
+pub const TODO: usize = 0;
+pub const BUSY: usize = 1;
+pub const DONE: usize = 2;
+pub const FAILED: usize = 3;
+
+// Three cells of a record hold a span: file, lo, hi. See `h_span`.
+pub const SPAN_CELLS: usize = 3;
+
+// `mods`
+pub const MOD_NAME: usize = 0;
+pub const MOD_FILES: usize = 1; // three cells by role ROLE_IMPL.., file + 1
+pub const MOD_DECL: usize = 4; // span of `mod name;`
+pub const MOD_STD: usize = 7; // a module of the checked toolchain library
+pub const MOD_LEGACY: usize = 8; // a checked 0.1 dependency of a 0.2 root
+pub const MOD_NAMES: usize = 9; // the newest NAME record
+pub const MOD_TRAITS: usize = 10; // list of the traits among those names
+pub const MOD_CELLS: usize = 11;
+// A name in the namespace of a module, linked from the newest to the oldest.
+pub const NAME_TEXT: usize = 0;
+pub const NAME_DEF: usize = 1;
+pub const NAME_SPAN: usize = 2;
+pub const NAME_IMPORTED: usize = 5;
+pub const NAME_NEXT: usize = 6;
+pub const NAME_CELLS: usize = 7;
+
+// Where an item is written. The item is a node of the tree, which is also
+// the FN_ITEM, STRUCT_ITEM and so on itself.
+pub const SRC_ITEM: usize = 0;
+pub const SRC_MODULE: usize = 1;
+pub const SRC_ROLE: usize = 2;
+pub const SRC_IMPL: usize = 3; // index in `impls` + 1
+pub const SRC_INSTANCE: usize = 4; // index in `instances` + 1
+pub const SRC_CELLS: usize = 5;
+
+// `fns`. FN_DECL is the source of the contract declaration and FN_IMPL that
+// of the body, or 0.
+pub const FN_MODULE: usize = 0;
+pub const FN_NAME: usize = 1;
+pub const FN_DECL: usize = 2;
+pub const FN_IMPL: usize = 3;
+pub const FN_STATE: usize = 4;
+pub const FN_SIG: usize = 5;
+pub const FN_BLOCK: usize = 6; // the impl block it is a method of, + 1
+pub const FN_MEMBER: usize = 7; // MEMBER of a trait method
+pub const FN_LOCK: usize = 8; // span record of the enclosing with_lock call
+pub const FN_CELLS: usize = 9;
+// `specs` and `lemmas`. An axiom is a lemma whose item is an AXIOM_ITEM.
+pub const LOGIC_SRC: usize = 0;
+pub const LOGIC_NAME: usize = 1;
+pub const LOGIC_STATE: usize = 2;
+pub const LOGIC_SIG: usize = 3;
+pub const LOGIC_MEMBER: usize = 4;
+pub const LOGIC_CELLS: usize = 5;
+// A signature. Specification functions use the first two fields and lemmas
+// the first. Effects are a set of bits by effect number.
+pub const SIG_PARAMS: usize = 0;
+pub const SIG_RET: usize = 1;
+pub const SIG_EFFECTS: usize = 2;
+pub const SIG_PUBLIC: usize = 3;
+pub const SIG_TEST: usize = 4;
+pub const SIG_CELLS: usize = 5;
+pub const PI_NAME: usize = 0;
+pub const PI_SPAN: usize = 1;
+pub const PI_TY: usize = 4; // the referent of a reference parameter
+pub const PI_MODE: usize = 5; // PARAMMODE_...
+pub const PI_UTF8: usize = 6; // `&str`: bytes with a stricter entry type
+pub const PI_CELLS: usize = 7;
+
+// `types`
+pub const TYPE_SRC: usize = 0;
+pub const TYPE_NAME: usize = 1;
+pub const TYPE_FORM: usize = 2;
+pub const TYPE_BASE: usize = 3; // FORM_INVARIANT: Core id of its fields
+pub const TYPE_CORE: usize = 4; // Core id + 1, 0 for a transparent alias
+pub const TYPE_STATE: usize = 5;
+pub const TYPE_KIND: usize = 6; // RES_...
+pub const TYPE_BODY: usize = 7;
+pub const TYPE_PRED_STATE: usize = 8;
+pub const TYPE_PRED: usize = 9;
+pub const TYPE_ARGS_STATE: usize = 10; // the one instance of a generic record
+pub const TYPE_ARGS: usize = 11; // BINDING list
+pub const TYPE_DEPTH: usize = 12;
+pub const TYPE_CELLS: usize = 13;
+pub const FORM_STRUCT: usize = 0;
+pub const FORM_INVARIANT: usize = 1; // the public type of a struct invariant
+pub const FORM_ENUM: usize = 2;
+pub const FORM_ALIAS: usize = 3;
+// What a type item resolved to, with TYPE_BODY.
+pub const RES_FIELDS: usize = 1; // FI list
+pub const RES_VARIANTS: usize = 2; // VI list
+pub const RES_ALIAS: usize = 3; // a type
+pub const RES_BASE: usize = 4; // a type
+pub const FI_NAME: usize = 0;
+pub const FI_SPAN: usize = 1;
+pub const FI_TY: usize = 4;
+pub const FI_PUBLIC: usize = 5;
+pub const FI_CELLS: usize = 6;
+pub const VI_NAME: usize = 0;
+pub const VI_SHAPE: usize = 1; // SHAPE_UNIT, SHAPE_TUPLE or SHAPE_NAMED
+pub const VI_FIELDS: usize = 2; // FI list
+pub const VI_CELLS: usize = 3;
+// `synth`: types without a source item, in the order of their first use.
+pub const SYNTH_KIND: usize = 0;
+pub const SYNTH_TYPES: usize = 1; // elements, or the two types of a Result
+pub const SYNTH_INFO: usize = 2; // the FI or VI list, made on first use
+pub const SYNTH_CELLS: usize = 3;
+pub const SYNTH_ALLOC_ERROR: usize = 1;
+pub const SYNTH_TUPLE: usize = 2;
+pub const SYNTH_RESULT: usize = 3;
+
+// `consts`
+pub const CONST_SRC: usize = 0;
+pub const CONST_NAME: usize = 1;
+pub const CONST_TY_STATE: usize = 2;
+pub const CONST_TY: usize = 3;
+pub const CONST_STATE: usize = 4;
+pub const CONST_VALUE: usize = 5; // a closed value, CV_...
+pub const CONST_CELLS: usize = 6;
+// A closed executable value is [kind, content]. Its type is the type it is
+// used at. CV_UNKNOWN stands for the value of a branch that is not taken.
+pub const CV_UNIT: usize = 0;
+pub const CV_BOOL: usize = 1;
+pub const CV_INT: usize = 2; // text id of the canonical decimal
+pub const CV_VARIANT: usize = 3; // variant index
+pub const CV_STRUCT: usize = 4; // list of values
+pub const CV_ARRAY: usize = 5; // list of values
+pub const CV_SOME: usize = 6; // a value
+pub const CV_NONE: usize = 7;
+pub const CV_UNKNOWN: usize = 8;
+
+// `examples`
+pub const EX_SRC: usize = 0;
+pub const EX_K: usize = 1; // k of `@example<k>`, counted in its module
+pub const EX_CELLS: usize = 2;
+
+// `impls`
+pub const IMPL_SRC: usize = 0; // its item is the IMPL_ITEM
+pub const IMPL_STATE: usize = 1;
+pub const IMPL_SELF: usize = 2; // a type
+pub const IMPL_OF: usize = 3; // index in `traits` + 1
+pub const IMPL_CELLS: usize = 4;
+// `traits`
+pub const TRAIT_SRC: usize = 0;
+pub const TRAIT_PARENTS: usize = 1; // ascending list of trait indexes
+pub const TRAIT_COPY: usize = 2; // has the bound Copy
+pub const TRAIT_CELLS: usize = 3;
+// The declaration that an implemented trait member must satisfy.
+pub const MEMBER_TRAIT: usize = 0;
+pub const MEMBER_CTX: usize = 1; // a context record, see `keep_ctx`
+pub const MEMBER_DECL: usize = 2; // node
+pub const MEMBER_CELLS: usize = 3;
+
+// `instances`. A template is a definition, DEF_FN, DEF_SPEC or DEF_LEMMA.
+pub const INST_SOURCE: usize = 0;
+pub const INST_RECORD: usize = 1; // index in the table of its kind
+pub const INST_ARGS: usize = 2; // BINDING list
+pub const INST_ANCESTORS: usize = 3; // ascending list of templates
+pub const INST_DEPTH: usize = 4;
+pub const INST_CALLS: usize = 5; // list of instances
+pub const INST_NEXT: usize = 6; // an older instance with the same key, + 1
+pub const INST_CELLS: usize = 7;
+pub const BIND_NAME: usize = 0;
+pub const BIND_LENGTH: usize = 1; // 1 when the argument is an array length
+pub const BIND_VALUE: usize = 2; // a type or a length
+pub const BIND_CELLS: usize = 3;
+// `optional`: intrinsics that have a Core record only when they are used.
+pub const OPT_OP: usize = 0; // see `intrinsic`
+pub const OPT_ARGS: usize = 1; // list of types
+pub const OPT_SPAN: usize = 2;
+pub const OPT_CELLS: usize = 5;
+
+// ---- Definitions, contexts and maps ----------------------------------------
+
+// A definition is `kind + 8 * index`. 0 is none. The numbers follow the
+// order in which references at one place are listed.
+pub const DEF_FN: usize = 1;
+pub const DEF_TRAIT: usize = 2;
+pub const DEF_SPEC: usize = 3;
+pub const DEF_LEMMA: usize = 4;
+pub const DEF_TYPE: usize = 5;
+pub const DEF_CONST: usize = 6;
+pub const DEF_CONST_FN: usize = 7;
+pub fn def(kind: usize, index: usize) -> usize { kind + index * 8 }
+pub fn def_kind(d: usize) -> usize { d % 8 }
+pub fn def_index(d: usize) -> usize { d / 8 }
+
+// Where a name is resolved: the module and the role of the file, the impl
+// block, the instance whose arguments replace its generic parameters, and the
+// generic record whose fields are being resolved.
+#[derive(Copy)]
+pub struct Ctx { pub module: usize, pub role: usize, pub imp: usize, pub instance: usize, pub record: usize }
+
+// One hash table serves every map with small keys. The first key is a space.
+pub const MAP_NAME: usize = 1; // module, text -> NAME record
+pub const MAP_MODULE: usize = 2; // text -> module
+pub const MAP_TY: usize = 3; // tag, a, b -> type
+pub const MAP_EDGE: usize = 4; // from, to -> span record of the first use
+pub const MAP_SPEC_DEP: usize = 5; // from, to -> 1
+pub const MAP_METHOD: usize = 6; // Core type id, text -> function
+pub const MAP_VIEW: usize = 7; // Core type id -> spec function
+pub const MAP_SEEN: usize = 8; // span, definition -> context record
+pub const MAP_IMPL: usize = 9; // receiver, trait -> impl
+pub const MAP_DISPATCH: usize = 10; // receiver, text -> list of functions
+pub const MAP_LOGIC: usize = 11; // receiver, text -> list of trait, def, ...
+pub const MAP_INSTANCE: usize = 12; // template, hash of arguments -> chain
+pub const MAP_BOUNDS: usize = 13; // template -> list of trait lists
+pub const MAP_OPERATION: usize = 14; // text -> intrinsic, see `operation`
+const MAP_CELLS: usize = 5;
+
+pub struct Env {
+    pub tree: Ast,
+    pub src: Sources,
+    pub img: Image,
+    pub diags: Diagnostics,
+    // The message being written.
+    pub text: Vec<u8>,
+    pub quiet: usize,
+    wanting: usize,
+    suspended: Vec<usize>,
+    // Errors of an abandoned attempt, which the next attempt reports again.
+    echo: Vec<usize>,
+    // Whether `label` and `note` have an error to add to.
+    recorded: bool,
+    pub v02: bool,
+
+    pub heap: Vec<usize>,
+    pub mods: Vec<usize>,
+    // The FILE node of each source file, or 0 when it does not parse.
+    pub files: Vec<usize>,
+    pub fns: Vec<usize>,
+    pub specs: Vec<usize>,
+    pub lemmas: Vec<usize>,
+    pub types: Vec<usize>,
+    // Core type id to index in `types`.
+    pub core_types: Vec<usize>,
+    pub synth: Vec<usize>,
+    pub consts: Vec<usize>,
+    pub const_fns: Vec<usize>, // SRC records
+    // Constant functions being evaluated, innermost last.
+    pub const_stack: Vec<usize>,
+    pub examples: Vec<usize>,
+    pub impls: Vec<usize>,
+    pub traits: Vec<usize>,
+    pub optional: Vec<usize>,
+    // Text ids of the string literals lent as constants, by first use.
+    pub literals: Vec<usize>,
+
+    // Instances. `generic` is set when the package has a template.
+    pub generic: bool,
+    pub instances: Vec<usize>,
+    pub fn_count: usize, // functions, specs and lemmas with a source item
+    pub spec_count: usize,
+    pub lemma_count: usize,
+    pub spec_templates: Vec<usize>, // ascending
+    pub lemma_templates: Vec<usize>,
+    pub order: Vec<usize>, // Core position of a user function to `fns`
+    // The arguments of a probe: the context has instance `instances.len()`.
+    pub probe: usize,
+    pub active_records: usize,
+    // Pairs: a finished generic record and the number of `synth` types then.
+    pub record_order: Vec<usize>,
+
+    map: Vec<usize>,
+    slots: Vec<usize>,
+    strings: Vec<u64>,
+}
+
+// ---- Cells -----------------------------------------------------------------
+
+pub fn cell(out: &mut Vec<usize>, value: usize) uses alloc {
+    let room = vec_try_reserve(&mut out, 1);
+    assert room;
+    vec_push(&mut out, value);
+}
+
+pub fn word(out: &mut Vec<u64>, value: u64) uses alloc {
+    let room = vec_try_reserve(&mut out, 1);
+    assert room;
+    vec_push(&mut out, value);
+}
+
+pub fn put(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    let room = vec_try_reserve(&mut out, text.len());
+    assert room;
+    vec_extend_from_slice(&mut out, &text);
+}
+
+// Shorten a stack. The seed has neither vec_pop nor vec_truncate.
+pub fn cut(items: &mut Vec<usize>, count: usize) uses alloc {
+    while items.len() > count { let last = items.len() - 1; let gone = vec_remove(&mut items, last); }
+}
+pub fn cut_words(items: &mut Vec<u64>, count: usize) uses alloc {
+    while items.len() > count { let last = items.len() - 1; let gone = vec_remove(&mut items, last); }
+}
+fn cut_text(items: &mut Vec<u8>, count: usize) uses alloc {
+    while items.len() > count { let last = items.len() - 1; let gone = vec_remove(&mut items, last); }
+}
+
+// The state before any file is read. None when there is no memory.
+pub fn env(v02: bool) -> Option<Env> uses alloc {
+    let img = image::empty()?;
+    let mut e = Env {
+        tree: syn_ast::ast(), src: diag::sources(), img: img, diags: diag::diagnostics(),
+        text: vec_new(), quiet: 0, wanting: 0, suspended: vec_new(), echo: vec_new(), recorded: false, v02: v02,
+        heap: vec_new(), mods: vec_new(), files: vec_new(), fns: vec_new(), specs: vec_new(), lemmas: vec_new(),
+        types: vec_new(), core_types: vec_new(), synth: vec_new(), consts: vec_new(), const_fns: vec_new(),
+        const_stack: vec_new(), examples: vec_new(), impls: vec_new(), traits: vec_new(), optional: vec_new(),
+        literals: vec_new(),
+        generic: false, instances: vec_new(), fn_count: 0, spec_count: 0, lemma_count: 0,
+        spec_templates: vec_new(), lemma_templates: vec_new(), order: vec_new(), probe: 0, active_records: 0,
+        record_order: vec_new(),
+        map: vec_new(), slots: vec_new(), strings: vec_new(),
+    };
+    // Cell 0 is the length of the empty list.
+    cell(&mut e.heap, 0);
+    name_operations(&mut e, core_ids::INTRINSIC_HOST, core_ids::HOSTOP_STEADYNS);
+    name_operations(&mut e, core_ids::INTRINSIC_HEAP, core_ids::HEAPOP_ENVLOOKUP);
+    name_operations(&mut e, core_ids::INTRINSIC_SYNC, core_ids::SYNCOP_ATOMICINTOINNER);
+    let console = [core_ids::INTRINSIC_PRINTINT, core_ids::INTRINSIC_PRINTUINT, core_ids::INTRINSIC_PRINTBOOL, core_ids::INTRINSIC_PRINTSTR,
+        core_ids::INTRINSIC_PRINTLN, core_ids::INTRINSIC_READBYTE, core_ids::INTRINSIC_PRINTBYTES, core_ids::INTRINSIC_EPRINTBYTES,
+        core_ids::INTRINSIC_PRINTBIGINT, core_ids::INTRINSIC_PRINTBIGUINT];
+    let mut i = 0usize;
+    while i < console.len() {
+        let op = image::node(&mut e.img, &console[i..i + 1])?;
+        let mut name: Vec<u8> = vec_new();
+        core_types::intrinsic_name(&e.img, op, &mut name);
+        let id = text(&mut e, &name);
+        enter(&mut e, MAP_OPERATION, id, 0, 0, intrinsic(console[i], 0));
+        i += 1;
+    }
+    Some(e)
+}
+
+fn name_operations(e: &mut Env, kind: u64, last: u64) uses alloc {
+    let mut k = 0u64;
+    while k <= last {
+        let mut name: Vec<u8> = vec_new();
+        if kind == core_ids::INTRINSIC_HOST { core_types::host_name(k, &mut name); }
+        if kind == core_ids::INTRINSIC_HEAP { core_types::heap_name(k, &mut name); }
+        if kind == core_ids::INTRINSIC_SYNC { core_types::sync_name(k, &mut name); }
+        let id = text(&mut e, &name);
+        enter(&mut e, MAP_OPERATION, id, 0, 0, intrinsic(kind, k));
+        k += 1;
+    }
+}
+
+pub fn h(e: &Env, at: usize, field: usize) -> usize { e.heap[at + field] }
+pub fn set(e: &mut Env, at: usize, field: usize, value: usize) { e.heap[at + field] = value; }
+// A type or another value of the image.
+pub fn h_core(e: &Env, at: usize, field: usize) -> u64 { e.heap[at + field] as u64 }
+pub fn h_span(e: &Env, at: usize, field: usize) -> Span {
+    diag::span(e.heap[at + field], e.heap[at + field + 1], e.heap[at + field + 2])
+}
+pub fn set_span(e: &mut Env, at: usize, field: usize, place: Span) {
+    e.heap[at + field] = place.file;
+    e.heap[at + field + 1] = place.lo;
+    e.heap[at + field + 2] = place.hi;
+}
+
+// A record of zeros. Set its fields before other code can see it.
+pub fn record(e: &mut Env, cells: usize) -> usize uses alloc {
+    let at = e.heap.len();
+    let room = vec_try_reserve(&mut e.heap, cells);
+    assert room;
+    let mut i = 0usize;
+    while i < cells { vec_push(&mut e.heap, 0); i += 1; }
+    at
+}
+
+pub fn keep_span(e: &mut Env, place: Span) -> usize uses alloc {
+    let at = record(&mut e, SPAN_CELLS);
+    set_span(&mut e, at, 0, place);
+    at
+}
+
+pub fn len(e: &Env, list: usize) -> usize { e.heap[list] }
+pub fn item(e: &Env, list: usize, i: usize) -> usize {
+    assert i < e.heap[list];
+    e.heap[list + 1 + i]
+}
+
+// A list of the items from `first` on. Collect nested lists on one vector:
+// remember its length, push the items, make the list, truncate.
+pub fn list_from(e: &mut Env, items: &[usize], first: usize) -> usize uses alloc {
+    if first >= items.len() { return 0; }
+    let at = e.heap.len();
+    cell(&mut e.heap, items.len() - first);
+    let mut i = first;
+    while i < items.len() { cell(&mut e.heap, items[i]); i += 1; }
+    at
+}
+pub fn list(e: &mut Env, items: &[usize]) -> usize uses alloc { list_from(&mut e, &items, 0) }
+
+pub fn has(e: &Env, items: usize, value: usize) -> bool {
+    let mut i = 0usize;
+    while i < len(&e, items) {
+        if e.heap[items + 1 + i] == value { return true; }
+        i += 1;
+    }
+    false
+}
+
+pub fn same_list(e: &Env, a: usize, b: usize) -> bool {
+    if a == b { return true; }
+    if len(&e, a) != len(&e, b) { return false; }
+    let mut i = 0usize;
+    while i < len(&e, a) {
+        if e.heap[a + 1 + i] != e.heap[b + 1 + i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+// The list with one more item. An ascending list stays ascending with
+// `insert`, which returns the same list when the value is present.
+pub fn append(e: &mut Env, from: usize, value: usize) -> usize uses alloc {
+    let n = len(&e, from);
+    let at = e.heap.len();
+    cell(&mut e.heap, n + 1);
+    let mut i = 0usize;
+    while i < n { let x = e.heap[from + 1 + i]; cell(&mut e.heap, x); i += 1; }
+    cell(&mut e.heap, value);
+    at
+}
+
+pub fn insert(e: &mut Env, from: usize, value: usize) -> usize uses alloc {
+    if has(&e, from, value) { return from; }
+    let at = append(&mut e, from, value);
+    let mut i = at + len(&e, at);
+    while i > at + 1 && e.heap[i - 1] > e.heap[i] {
+        let x = e.heap[i];
+        e.heap[i] = e.heap[i - 1];
+        e.heap[i - 1] = x;
+        i -= 1;
+    }
+    at
+}
+
+// ---- The map ---------------------------------------------------------------
+
+fn slot(space: usize, a: usize, b: usize, c: usize, n: usize) -> usize {
+    let mut x = (space as u64) *% 11400714819323198485 +% (a as u64);
+    x = (x ^ (x >> 29)) *% 13787848793156543929 +% (b as u64);
+    x = (x ^ (x >> 32)) *% 10723151780598845931 +% (c as u64);
+    x = (x ^ (x >> 29)) *% 11400714819323198485;
+    ((x ^ (x >> 32)) as usize) % n
+}
+
+fn row_of(e: &Env, space: usize, a: usize, b: usize, c: usize) -> usize {
+    let n = e.slots.len();
+    if n == 0 { return 0; }
+    let mut at = slot(space, a, b, c, n);
+    while e.slots[at] != 0 {
+        let r = e.slots[at] - 1;
+        if e.map[r] == space && e.map[r + 1] == a && e.map[r + 2] == b && e.map[r + 3] == c { return r + 1; }
+        at = if at + 1 == n { 0usize } else { at + 1 };
+    }
+    0
+}
+
+// The value plus one, or 0.
+pub fn find(e: &Env, space: usize, a: usize, b: usize, c: usize) -> usize {
+    let r = row_of(&e, space, a, b, c);
+    if r == 0 { 0 } else { e.map[r + 3] + 1 }
+}
+
+fn seat(e: &mut Env, r: usize) {
+    let n = e.slots.len();
+    let mut at = slot(e.map[r], e.map[r + 1], e.map[r + 2], e.map[r + 3], n);
+    while e.slots[at] != 0 { at = if at + 1 == n { 0usize } else { at + 1 }; }
+    e.slots[at] = r + 1;
+}
+
+// Set the value of a key, new or not.
+pub fn enter(e: &mut Env, space: usize, a: usize, b: usize, c: usize, value: usize) uses alloc {
+    let known = row_of(&e, space, a, b, c);
+    if known != 0 { e.map[known + 3] = value; return; }
+    if e.map.len() / MAP_CELLS * 2 + 2 > e.slots.len() {
+        let n = if e.slots.len() == 0 { 256usize } else { e.slots.len() * 2 };
+        let mut fresh: Vec<usize> = vec_new();
+        let room = vec_try_reserve(&mut fresh, n);
+        assert room;
+        let mut i = 0usize;
+        while i < n { vec_push(&mut fresh, 0); i += 1; }
+        e.slots = fresh;
+        i = 0;
+        while i < e.map.len() { seat(&mut e, i); i += MAP_CELLS; }
+    }
+    let r = e.map.len();
+    cell(&mut e.map, space);
+    cell(&mut e.map, a);
+    cell(&mut e.map, b);
+    cell(&mut e.map, c);
+    cell(&mut e.map, value);
+    seat(&mut e, r);
+}
+
+// Walk one space in the order in which its keys were entered:
+// `let mut r = next(&e, SPACE, 0); while r != 0 { .. r = next(&e, SPACE, r); }`
+pub fn next(e: &Env, space: usize, after: usize) -> usize {
+    let mut r = if after == 0 { 0usize } else { after - 1 + MAP_CELLS };
+    while r < e.map.len() {
+        if e.map[r] == space { return r + 1; }
+        r += MAP_CELLS;
+    }
+    0
+}
+// Key 0, 1 or 2 of such a row, and its value.
+pub fn key(e: &Env, r: usize, i: usize) -> usize { assert i < 3; e.map[r + i] }
+pub fn value(e: &Env, r: usize) -> usize { e.map[r + 3] }
+
+// ---- Text ------------------------------------------------------------------
+
+pub fn text(e: &mut Env, bytes: &[u8]) -> usize uses alloc { syn_ast::intern(&mut e.tree, &bytes) }
+pub fn is(e: &Env, id: usize, bytes: &[u8]) -> bool { syn_ast::text_is(&e.tree, id, &bytes) }
+
+fn image_text(img: &mut Image, tree: &Ast, id: usize) -> u64 uses alloc {
+    match image::intern(&mut img, &tree.texts[id]) { Some(s) => s, None => { assert false; 0 }, }
+}
+// Two fields can be lent at once only when both are fields of the state
+// itself, so the text of a name is copied by a function with the tree.
+pub fn put_text(out: &mut Vec<u8>, tree: &Ast, id: usize) uses alloc { put(&mut out, &tree.texts[id]); }
+
+// The string of the image for a text id.
+pub fn string(e: &mut Env, id: usize) -> u64 uses alloc {
+    while e.strings.len() <= id { word(&mut e.strings, 0); }
+    if id == 0 || e.strings[id] != 0 { return e.strings[id]; }
+    let s = image_text(&mut e.img, &e.tree, id);
+    e.strings[id] = s;
+    s
+}
+
+pub fn put_number(out: &mut Vec<u8>, n: usize) uses alloc {
+    let mut top = 1usize;
+    while n / top >= 10 { top *= 10; }
+    while top > 0 {
+        let room = vec_try_reserve(&mut out, 1);
+        assert room;
+        vec_push(&mut out, 48 + (n / top % 10) as u8);
+        top /= 10;
+    }
+}
+
+// The text id of a number, such as the name of a tuple field.
+pub fn number(e: &mut Env, n: usize) -> usize uses alloc {
+    let mut t: Vec<u8> = vec_new();
+    put_number(&mut t, n);
+    text(&mut e, &t)
+}
+
+// ---- Errors ----------------------------------------------------------------
+
+pub fn say(e: &mut Env, words: &[u8]) uses alloc { put(&mut e.text, &words); }
+pub fn say_text(e: &mut Env, id: usize) uses alloc { put_text(&mut e.text, &e.tree, id); }
+// The source text of a span, for a literal.
+pub fn say_source(e: &mut Env, place: Span) uses alloc { put_source(&mut e.text, &e.src, place); }
+fn put_source(out: &mut Vec<u8>, src: &Sources, place: Span) uses alloc {
+    if place.file < src.texts.len() { put_part(&mut out, &src.texts[place.file], place.lo, place.hi); }
+}
+fn put_part(out: &mut Vec<u8>, bytes: &[u8], lo: usize, hi: usize) uses alloc {
+    if lo <= hi && hi <= bytes.len() { put(&mut out, &bytes[lo..hi]); }
+}
+pub fn say_num(e: &mut Env, n: usize) uses alloc { put_number(&mut e.text, n); }
+pub fn say_ty(e: &mut Env, ty: u64) uses alloc {
+    let mut t: Vec<u8> = vec_new();
+    put_ty(&e, &mut t, ty);
+    put(&mut e.text, &t);
+}
+pub fn say_module(e: &mut Env, m: usize) uses alloc {
+    let name = module_name(&e, m);
+    say_text(&mut e, name);
+}
+// `module::name` of a definition.
+pub fn say_def(e: &mut Env, d: usize) uses alloc {
+    let m = def_module(&e, d);
+    say_module(&mut e, m);
+    say(&mut e, b"::");
+    let name = def_name(&e, d);
+    say_text(&mut e, name);
+}
+// A feature that a profile leaves out, for the codes from TUPLES on.
+pub fn beyond(e: &mut Env, code: usize, place: Span) uses alloc {
+    if code >= fr_codes::DYN_TRAIT { put(&mut e.text, b"not supported in 0.2: "); } else { put(&mut e.text, b"not supported in 0.1: "); }
+    fr_codes::feature(code, &mut e.text);
+    fail(&mut e, code, place);
+}
+
+fn silent(e: &Env) -> bool { e.quiet > 0 || e.wanting != 0 }
+
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut i = 0usize;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+// An abandoned attempt keeps its errors. The next attempt meets those that
+// were not remembered by an entry again and must not count them twice.
+fn echoed(e: &mut Env, code: &[u8], place: Span) -> bool uses alloc {
+    let mut i = 0usize;
+    while i < e.echo.len() {
+        let d = e.echo[i];
+        let at = diag::place(&e.diags, d);
+        if at.file == place.file && at.lo == place.lo && at.hi == place.hi && diag::has_code(&e.diags, d, &code) {
+            let mut said: Vec<u8> = vec_new();
+            diag::put_message(&mut said, &e.diags, d);
+            if same_bytes(&said, &e.text) {
+                let last = e.echo.len() - 1;
+                e.echo[i] = e.echo[last];
+                cut(&mut e.echo, last);
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+// Report the message written with `say`.
+pub fn fail(e: &mut Env, code: usize, place: Span) uses alloc {
+    e.recorded = false;
+    if !silent(&e) {
+        let digits = [69u8, 48 + (code / 1000 % 10) as u8, 48 + (code / 100 % 10) as u8, 48 + (code / 10 % 10) as u8, 48 + (code % 10) as u8];
+        if e.echo.len() == 0 || !echoed(&mut e, &digits, place) {
+            diag::error(&mut e.diags, &digits, place, &e.text);
+            e.recorded = true;
+        }
+    }
+    cut_text(&mut e.text, 0);
+}
+
+pub fn err(e: &mut Env, code: usize, place: Span, words: &[u8]) uses alloc {
+    cut_text(&mut e.text, 0);
+    say(&mut e, &words);
+    fail(&mut e, code, place);
+}
+
+// Add to the error reported just before, if it was not dropped.
+pub fn label(e: &mut Env, place: Span, words: &[u8]) uses alloc {
+    if e.recorded { diag::label(&mut e.diags, place, &words); }
+}
+pub fn note(e: &mut Env, words: &[u8]) uses alloc {
+    if e.recorded { diag::note(&mut e.diags, &words); }
+}
+
+// ---- Entries computed on first use -----------------------------------------
+
+// End the computation of the entry whose state is in the cell `field` of
+// record `at`. A failure during a probe is not remembered.
+pub fn settle(e: &mut Env, at: usize, field: usize, ok: bool) uses alloc {
+    if ok { set(&mut e, at, field, DONE); return; }
+    if e.wanting != 0 { cell(&mut e.suspended, at + field); return; }
+    let state = if e.quiet > 0 { TODO } else { FAILED };
+    set(&mut e, at, field, state);
+}
+
+// The same for entries that Rust remembers as failed even during a probe.
+pub fn settle_firm(e: &mut Env, at: usize, field: usize, ok: bool) uses alloc {
+    if ok { set(&mut e, at, field, DONE); return; }
+    if e.wanting != 0 { cell(&mut e.suspended, at + field); return; }
+    set(&mut e, at, field, FAILED);
+}
+
+pub fn want(e: &mut Env, ty: usize) { if e.wanting == 0 { e.wanting = ty + 1; } }
+// Every rule of fr_sema returns None at once while this holds.
+pub fn waiting(e: &Env) -> bool { e.wanting != 0 }
+pub fn wanted(e: &mut Env) -> usize { let t = e.wanting; e.wanting = 0; t }
+
+#[derive(Copy)]
+pub struct Attempt { suspended: usize, errors: usize }
+pub fn attempt(e: &Env) -> Attempt { Attempt { suspended: e.suspended.len(), errors: diag::count(&e.diags) } }
+pub fn again(e: &mut Env, from: Attempt) uses alloc {
+    while e.suspended.len() > from.suspended {
+        let last = e.suspended.len() - 1;
+        let at = e.suspended[last];
+        // A cycle through the predicate has marked the entry as failed.
+        if e.heap[at] == BUSY { e.heap[at] = TODO; }
+        cut(&mut e.suspended, last);
+    }
+    cut(&mut e.echo, 0);
+    let mut i = from.errors;
+    while i < diag::count(&e.diags) { cell(&mut e.echo, i); i += 1; }
+}
+
+// ---- Contexts and definitions ----------------------------------------------
+
+pub fn ctx(module: usize, role: usize) -> Ctx { Ctx { module: module, role: role, imp: 0, instance: 0, record: 0 } }
+pub fn with_impl(c: Ctx, imp: usize) -> Ctx { Ctx { module: c.module, role: c.role, imp: imp, instance: c.instance, record: c.record } }
+pub fn with_role(c: Ctx, role: usize) -> Ctx { Ctx { module: c.module, role: role, imp: c.imp, instance: c.instance, record: c.record } }
+pub fn with_instance(c: Ctx, instance: usize) -> Ctx { Ctx { module: c.module, role: c.role, imp: c.imp, instance: instance, record: c.record } }
+pub fn with_record(c: Ctx, record: usize) -> Ctx { Ctx { module: c.module, role: c.role, imp: c.imp, instance: c.instance, record: record } }
+
+pub fn source(e: &mut Env, item: usize, c: Ctx) -> usize uses alloc {
+    let s = record(&mut e, SRC_CELLS);
+    set(&mut e, s, SRC_ITEM, item);
+    set(&mut e, s, SRC_MODULE, c.module);
+    set(&mut e, s, SRC_ROLE, c.role);
+    set(&mut e, s, SRC_IMPL, c.imp);
+    set(&mut e, s, SRC_INSTANCE, c.instance);
+    s
+}
+pub fn src_ctx(e: &Env, s: usize) -> Ctx {
+    Ctx { module: h(&e, s, SRC_MODULE), role: h(&e, s, SRC_ROLE), imp: h(&e, s, SRC_IMPL), instance: h(&e, s, SRC_INSTANCE), record: 0 }
+}
+// A context kept in a record has the layout of a source without an item.
+pub fn keep_ctx(e: &mut Env, c: Ctx) -> usize uses alloc { source(&mut e, 0, c) }
+
+// The source of the signature and the clauses of a function: the contract
+// declaration if there is one, else the implementation.
+pub fn head(e: &Env, f: usize) -> usize {
+    let at = e.fns[f];
+    let d = h(&e, at, FN_DECL);
+    if d != 0 { d } else { h(&e, at, FN_IMPL) }
+}
+pub fn head_item(e: &Env, f: usize) -> usize { h(&e, head(&e, f), SRC_ITEM) }
+
+pub fn def_src(e: &Env, d: usize) -> usize {
+    let k = def_kind(d);
+    let i = def_index(d);
+    if k == DEF_FN { return head(&e, i); }
+    if k == DEF_SPEC { return h(&e, e.specs[i], LOGIC_SRC); }
+    if k == DEF_LEMMA { return h(&e, e.lemmas[i], LOGIC_SRC); }
+    if k == DEF_TYPE { return h(&e, e.types[i], TYPE_SRC); }
+    if k == DEF_CONST { return h(&e, e.consts[i], CONST_SRC); }
+    if k == DEF_CONST_FN { return e.const_fns[i]; }
+    assert k == DEF_TRAIT;
+    h(&e, e.traits[i], TRAIT_SRC)
+}
+
+// A default method of a trait belongs to the module of the implementation.
+pub fn def_module(e: &Env, d: usize) -> usize {
+    if def_kind(d) == DEF_FN { return h(&e, e.fns[def_index(d)], FN_MODULE); }
+    h(&e, def_src(&e, d), SRC_MODULE)
+}
+
+pub fn def_name(e: &Env, d: usize) -> usize {
+    let k = def_kind(d);
+    let i = def_index(d);
+    if k == DEF_FN { return h(&e, e.fns[i], FN_NAME); }
+    if k == DEF_SPEC { return h(&e, e.specs[i], LOGIC_NAME); }
+    if k == DEF_LEMMA { return h(&e, e.lemmas[i], LOGIC_NAME); }
+    if k == DEF_TYPE { return h(&e, e.types[i], TYPE_NAME); }
+    if k == DEF_CONST { return h(&e, e.consts[i], CONST_NAME); }
+    syn_ast::name(&e.tree, syn_ast::get(&e.tree, h(&e, def_src(&e, d), SRC_ITEM), syn_ast::ITEM_NAME))
+}
+
+pub fn item_pub(e: &Env, node: usize) -> bool { syn_ast::get(&e.tree, node, syn_ast::ITEM_PUB) != 0 }
+// Whether an item has `#[name]`, and `#[name(arg)]`.
+pub fn has_attr(e: &Env, node: usize, name: &[u8]) -> bool { attr(&e, node, &name) != 0 }
+pub fn attr(e: &Env, node: usize, name: &[u8]) -> usize {
+    let attrs = syn_ast::get(&e.tree, node, syn_ast::ITEM_ATTRS);
+    let mut i = 0usize;
+    while i < syn_ast::len(&e.tree, attrs) {
+        let a = syn_ast::item(&e.tree, attrs, i);
+        if syn_ast::named(&e.tree, syn_ast::get(&e.tree, a, syn_ast::ATTR_NAME), &name) { return a; }
+        i += 1;
+    }
+    0
+}
+pub fn derives(e: &Env, node: usize, name: &[u8]) -> bool {
+    let attrs = syn_ast::get(&e.tree, node, syn_ast::ITEM_ATTRS);
+    let mut i = 0usize;
+    while i < syn_ast::len(&e.tree, attrs) {
+        let a = syn_ast::item(&e.tree, attrs, i);
+        if syn_ast::named(&e.tree, syn_ast::get(&e.tree, a, syn_ast::ATTR_NAME), b"derive") {
+            let args = syn_ast::get(&e.tree, a, syn_ast::ATTR_ARGS);
+            let mut j = 0usize;
+            while j < syn_ast::len(&e.tree, args) {
+                if syn_ast::named(&e.tree, syn_ast::item(&e.tree, args, j), &name) { return true; }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn def_public(e: &Env, d: usize) -> bool {
+    let k = def_kind(d);
+    let i = def_index(d);
+    let mut member = 0usize;
+    if k == DEF_FN { member = h(&e, e.fns[i], FN_MEMBER); }
+    if k == DEF_SPEC { member = h(&e, e.specs[i], LOGIC_MEMBER); }
+    if k == DEF_LEMMA { member = h(&e, e.lemmas[i], LOGIC_MEMBER); }
+    if member != 0 {
+        return item_pub(&e, h(&e, h(&e, e.traits[h(&e, member, MEMBER_TRAIT)], TRAIT_SRC), SRC_ITEM));
+    }
+    if k == DEF_TYPE && hidden_fields(&e, i) { return false; }
+    item_pub(&e, h(&e, def_src(&e, d), SRC_ITEM))
+}
+
+// Whether a definition is made in a spec file (kotowari/02, 10.1, rule 2).
+pub fn spec_defined(e: &Env, d: usize) -> bool {
+    let k = def_kind(d);
+    if k == DEF_LEMMA { return false; }
+    if k == DEF_FN {
+        let f = e.fns[def_index(d)];
+        if h(&e, f, FN_DECL) != 0 { return true; }
+        let member = h(&e, f, FN_MEMBER);
+        return member != 0 && h(&e, h(&e, e.traits[h(&e, member, MEMBER_TRAIT)], TRAIT_SRC), SRC_ROLE) == syn_ast::ROLE_SPEC;
+    }
+    h(&e, def_src(&e, d), SRC_ROLE) == syn_ast::ROLE_SPEC
+}
+
+// ---- Modules ---------------------------------------------------------------
+
+pub fn module_name(e: &Env, m: usize) -> usize { h(&e, e.mods[m], MOD_NAME) }
+pub fn module_file(e: &Env, m: usize, role: usize) -> usize { h(&e, e.mods[m], MOD_FILES + role) }
+// Whether a file of this module can use the operations of the 0.2 services.
+pub fn services(e: &Env, m: usize) -> bool { e.v02 && h(&e, e.mods[m], MOD_LEGACY) == 0 }
+
+pub fn add_module(e: &mut Env, name: usize) -> usize uses alloc {
+    let m = e.mods.len();
+    let at = record(&mut e, MOD_CELLS);
+    set(&mut e, at, MOD_NAME, name);
+    set_span(&mut e, at, MOD_DECL, diag::generated());
+    cell(&mut e.mods, at);
+    enter(&mut e, MAP_MODULE, name, 0, 0, m);
+    m
+}
+
+// The first use of module `to` in module `from`. `sealed` for a spec file.
+pub fn depend(e: &mut Env, from: usize, to: usize, place: Span, sealed: bool) uses alloc {
+    if find(&e, MAP_EDGE, from, to, 0) == 0 {
+        let s = keep_span(&mut e, place);
+        enter(&mut e, MAP_EDGE, from, to, 0, s);
+    }
+    if sealed { enter(&mut e, MAP_SPEC_DEP, from, to, 0, 1); }
+}
+
+pub fn name_record(e: &Env, m: usize, name: usize) -> usize {
+    let r = find(&e, MAP_NAME, m, name, 0);
+    if r == 0 { 0 } else { r - 1 }
+}
+
+pub fn add_name(e: &mut Env, m: usize, name: usize, d: usize, place: Span, imported: bool) uses alloc {
+    let at = record(&mut e, NAME_CELLS);
+    set(&mut e, at, NAME_TEXT, name);
+    set(&mut e, at, NAME_DEF, d);
+    set_span(&mut e, at, NAME_SPAN, place);
+    if imported { set(&mut e, at, NAME_IMPORTED, 1); }
+    let older = h(&e, e.mods[m], MOD_NAMES);
+    set(&mut e, at, NAME_NEXT, older);
+    let row = e.mods[m];
+    set(&mut e, row, MOD_NAMES, at);
+    enter(&mut e, MAP_NAME, m, name, 0, at);
+    if def_kind(d) == DEF_TRAIT {
+        let traits = h(&e, row, MOD_TRAITS);
+        let more = append(&mut e, traits, def_index(d));
+        set(&mut e, row, MOD_TRAITS, more);
+    }
+}
+
+// ---- New rows --------------------------------------------------------------
+
+pub fn add_fn(e: &mut Env, module: usize, name: usize, decl: usize, imp: usize) -> usize uses alloc {
+    let at = record(&mut e, FN_CELLS);
+    set(&mut e, at, FN_MODULE, module);
+    set(&mut e, at, FN_NAME, name);
+    set(&mut e, at, FN_DECL, decl);
+    set(&mut e, at, FN_IMPL, imp);
+    cell(&mut e.fns, at);
+    e.fns.len() - 1
+}
+
+fn logic(e: &mut Env, src: usize, name: usize) -> usize uses alloc {
+    let at = record(&mut e, LOGIC_CELLS);
+    set(&mut e, at, LOGIC_SRC, src);
+    set(&mut e, at, LOGIC_NAME, name);
+    at
+}
+pub fn add_spec(e: &mut Env, src: usize, name: usize) -> usize uses alloc {
+    let at = logic(&mut e, src, name);
+    cell(&mut e.specs, at);
+    e.specs.len() - 1
+}
+pub fn add_lemma(e: &mut Env, src: usize, name: usize) -> usize uses alloc {
+    let at = logic(&mut e, src, name);
+    cell(&mut e.lemmas, at);
+    e.lemmas.len() - 1
+}
+
+// `core` is false for a transparent alias, which has no Core type.
+pub fn add_type(e: &mut Env, src: usize, name: usize, form: usize, core: bool) -> usize uses alloc {
+    let i = e.types.len();
+    let at = record(&mut e, TYPE_CELLS);
+    set(&mut e, at, TYPE_SRC, src);
+    set(&mut e, at, TYPE_NAME, name);
+    set(&mut e, at, TYPE_FORM, form);
+    if core {
+        cell(&mut e.core_types, i);
+        let id = e.core_types.len();
+        set(&mut e, at, TYPE_CORE, id);
+    }
+    cell(&mut e.types, at);
+    i
+}
+
+pub fn add_const(e: &mut Env, src: usize, name: usize) -> usize uses alloc {
+    let at = record(&mut e, CONST_CELLS);
+    set(&mut e, at, CONST_SRC, src);
+    set(&mut e, at, CONST_NAME, name);
+    cell(&mut e.consts, at);
+    e.consts.len() - 1
+}
+
+pub fn param(e: &mut Env, name: usize, place: Span, ty: u64, mode: u64, utf8: bool) -> usize uses alloc {
+    let at = record(&mut e, PI_CELLS);
+    set(&mut e, at, PI_NAME, name);
+    set_span(&mut e, at, PI_SPAN, place);
+    set(&mut e, at, PI_TY, ty as usize);
+    set(&mut e, at, PI_MODE, mode as usize);
+    if utf8 { set(&mut e, at, PI_UTF8, 1); }
+    at
+}
+
+pub fn field_info(e: &mut Env, name: usize, place: Span, ty: u64, public: bool) -> usize uses alloc {
+    let at = record(&mut e, FI_CELLS);
+    set(&mut e, at, FI_NAME, name);
+    set_span(&mut e, at, FI_SPAN, place);
+    set(&mut e, at, FI_TY, ty as usize);
+    if public { set(&mut e, at, FI_PUBLIC, 1); }
+    at
+}
+
+pub fn closed(e: &mut Env, kind: usize, content: usize) -> usize uses alloc {
+    let at = record(&mut e, 2);
+    set(&mut e, at, 0, kind);
+    set(&mut e, at, 1, content);
+    at
+}
+
+pub fn same_closed(e: &Env, a: usize, b: usize) -> bool {
+    if a == b { return true; }
+    let k = h(&e, a, 0);
+    if k != h(&e, b, 0) { return false; }
+    let x = h(&e, a, 1);
+    let y = h(&e, b, 1);
+    if k == CV_SOME { return same_closed(&e, x, y); }
+    if k != CV_STRUCT && k != CV_ARRAY { return x == y; }
+    if len(&e, x) != len(&e, y) { return false; }
+    let mut i = 0usize;
+    while i < len(&e, x) {
+        if !same_closed(&e, item(&e, x, i), item(&e, y, i)) { return false; }
+        i += 1;
+    }
+    true
+}
+
+// ---- Core numbers ----------------------------------------------------------
+
+// Five output intrinsics come before the functions of the package.
+pub const FIRST_USER_FN: u64 = 5;
+const LAST_ID: u64 = 4294967295;
+pub fn fn_id(f: usize) -> u64 { FIRST_USER_FN + f as u64 }
+
+// An intrinsic as one number: the ordinal and, for a host, heap or sync
+// operation, its number.
+pub fn intrinsic(kind: u64, op: u64) -> usize { (kind + op * 256) as usize }
+pub fn intrinsic_kind(op: usize) -> u64 { (op % 256) as u64 }
+pub fn intrinsic_op(op: usize) -> u64 { (op / 256) as u64 }
+// The Intrinsic value of the image.
+pub fn intrinsic_value(e: &mut Env, op: usize) -> u64 uses alloc {
+    let fields = [intrinsic_kind(op), intrinsic_op(op)];
+    node(&mut e, &fields)
+}
+// The built-in operation of a name plus one, or 0. A file without the 0.2
+// services has only the operations of 0.1.
+pub fn operation(e: &Env, name: usize, services: bool) -> usize {
+    let found = find(&e, MAP_OPERATION, name, 0, 0);
+    if found == 0 || services { return found; }
+    let kind = intrinsic_kind(found - 1);
+    let early = kind <= core_ids::INTRINSIC_READBYTE || (kind == core_ids::INTRINSIC_HOST && !core_types::host_02(intrinsic_op(found - 1)));
+    if early { found } else { 0 }
+}
+
+// The provisional id of the record of an intrinsic with type arguments.
+// With instances it counts down from the largest id, because functions are
+// still added.
+pub fn intrinsic_id(e: &mut Env, op: usize, args: usize, place: Span) -> u64 uses alloc {
+    let mut k = 0usize;
+    while k < e.optional.len() {
+        if h(&e, e.optional[k], OPT_OP) == op && same_list(&e, h(&e, e.optional[k], OPT_ARGS), args) { break; }
+        k += 1;
+    }
+    if k == e.optional.len() {
+        let at = record(&mut e, OPT_CELLS);
+        set(&mut e, at, OPT_OP, op);
+        set(&mut e, at, OPT_ARGS, args);
+        set_span(&mut e, at, OPT_SPAN, place);
+        cell(&mut e.optional, at);
+    }
+    if e.generic { LAST_ID - k as u64 } else { fn_id(e.fns.len() + k) }
+}
+
+fn below(items: &[usize], limit: usize) -> usize {
+    let mut n = 0usize;
+    while n < items.len() && items[n] < limit { n += 1; }
+    n
+}
+fn contains(items: &[usize], value: usize) -> bool {
+    let n = below(&items, value);
+    n < items.len() && items[n] == value
+}
+
+// A template has no Core id. The other rows keep their order.
+pub fn fn_template(e: &Env, f: usize) -> bool {
+    let s = head(&e, f);
+    h(&e, s, SRC_INSTANCE) == 0 && syn_ast::get(&e.tree, h(&e, s, SRC_ITEM), syn_ast::ITEM_GENERICS) != 0
+}
+pub fn spec_template(e: &Env, i: usize) -> bool { contains(&e.spec_templates, i) }
+pub fn lemma_template(e: &Env, i: usize) -> bool { contains(&e.lemma_templates, i) }
+pub fn spec_id(e: &Env, i: usize) -> u64 { assert !spec_template(&e, i); (i - below(&e.spec_templates, i)) as u64 }
+pub fn lemma_id(e: &Env, i: usize) -> u64 { assert !lemma_template(&e, i); (i - below(&e.lemma_templates, i)) as u64 }
+
+// The number of the package constant with the bytes of a string literal.
+pub fn literal_const(e: &mut Env, bytes: usize) -> u64 uses alloc {
+    let mut k = 0usize;
+    while k < e.literals.len() && e.literals[k] != bytes { k += 1; }
+    if k == e.literals.len() { cell(&mut e.literals, bytes); }
+    (e.consts.len() + k) as u64
+}
+
+// ---- Types -----------------------------------------------------------------
+
+fn shared(e: &mut Env, tag: u64, a: u64, b: u64) -> u64 uses alloc {
+    let known = find(&e, MAP_TY, tag as usize, a as usize, b as usize);
+    if known != 0 { return (known - 1) as u64; }
+    let ty = if tag == core_ids::TY_ARRAY || tag == core_ids::TY_MATHMAP {
+        let pair = [a, b];
+        let inner = node(&mut e, &pair);
+        core_types::ty_one(&mut e.img, tag, inner)
+    } else {
+        core_types::ty_one(&mut e.img, tag, a)
+    };
+    enter(&mut e, MAP_TY, tag as usize, a as usize, b as usize, ty as usize);
+    ty
+}
+
+// A block of the image.
+pub fn node(e: &mut Env, fields: &[u64]) -> u64 uses alloc {
+    match image::node(&mut e.img, &fields) { Some(at) => at, None => { assert false; 0 }, }
+}
+
+// A type without parts: TY_UNIT, TY_BOOL, TY_MATHINT, TY_MATHNAT, TY_BIGINT
+// and TY_BIGUINT.
+pub fn ty0(e: &mut Env, tag: u64) -> u64 uses alloc { shared(&mut e, tag, 0, 0) }
+// A type with one part: the element of TY_SLICE, TY_OPTION, TY_SEQ, TY_BOX,
+// TY_VEC, TY_SHARED, TY_MUTEX, TY_ATOMIC, TY_TASK and TY_MATHSET, the INTTY_
+// number of TY_INT or the Core id of TY_STRUCT, TY_ENUM and TY_REFINED.
+pub fn ty1(e: &mut Env, tag: u64, part: u64) -> u64 uses alloc { shared(&mut e, tag, part, 0) }
+pub fn ty_array(e: &mut Env, element: u64, length: u64) -> u64 uses alloc { shared(&mut e, core_ids::TY_ARRAY, element, length) }
+pub fn ty_map(e: &mut Env, key: u64, value: u64) -> u64 uses alloc { shared(&mut e, core_ids::TY_MATHMAP, key, value) }
+
+pub fn tag(e: &Env, ty: u64) -> u64 { image::tag(&e.img, ty) }
+// The part of a type made with `ty1`, the element of an array, the key of a
+// map.
+pub fn part(e: &Env, ty: u64) -> u64 {
+    let t = tag(&e, ty);
+    let p = image::payload(&e.img, ty);
+    if t == core_ids::TY_ARRAY || t == core_ids::TY_MATHMAP { image::get(&e.img, p, 0) } else { p }
+}
+// The length of an array or the value type of a map.
+pub fn part2(e: &Env, ty: u64) -> u64 { image::get(&e.img, image::payload(&e.img, ty), 1) }
+pub fn is_int(e: &Env, ty: u64) -> bool { tag(&e, ty) == core_ids::TY_INT }
+pub fn is_big(e: &Env, ty: u64) -> bool { core_types::is_big(&e.img, ty) }
+
+// The shared type equal to one that core_types built, such as the parameter
+// types of an intrinsic.
+pub fn share(e: &mut Env, ty: u64) -> u64 uses alloc {
+    let t = tag(&e, ty);
+    let has_types = t == core_ids::TY_ARRAY || t == core_ids::TY_MATHMAP || core_types::ty_child(&e.img, ty) != 0;
+    if !has_types { let p = image::payload(&e.img, ty); return shared(&mut e, t, p, 0); }
+    let inner = part(&e, ty);
+    let a = share(&mut e, inner);
+    if t == core_ids::TY_ARRAY { let n = part2(&e, ty); return shared(&mut e, t, a, n); }
+    if t == core_ids::TY_MATHMAP {
+        let v = part2(&e, ty);
+        let b = share(&mut e, v);
+        return shared(&mut e, t, a, b);
+    }
+    shared(&mut e, t, a, 0)
+}
+
+// The index in `types` of a Core type id plus one, or 0 for a type without a
+// source item.
+pub fn user_type(e: &Env, id: u64) -> usize {
+    if id as usize < e.core_types.len() { e.core_types[id as usize] + 1 } else { 0 }
+}
+
+// The SYNTH record of a Core type id, or 0.
+pub fn synth_of(e: &Env, id: u64) -> usize {
+    let n = e.core_types.len();
+    if (id as usize) < n || id as usize - n >= e.synth.len() { return 0; }
+    e.synth[id as usize - n]
+}
+
+// The Core id of a type without a source item, entered on first use. Call
+// only when every type item is collected.
+pub fn synth_id(e: &mut Env, kind: usize, types: usize) -> u64 uses alloc {
+    let mut k = 0usize;
+    while k < e.synth.len() {
+        if h(&e, e.synth[k], SYNTH_KIND) == kind && same_list(&e, h(&e, e.synth[k], SYNTH_TYPES), types) { break; }
+        k += 1;
+    }
+    if k == e.synth.len() {
+        let at = record(&mut e, SYNTH_CELLS);
+        set(&mut e, at, SYNTH_KIND, kind);
+        set(&mut e, at, SYNTH_TYPES, types);
+        cell(&mut e.synth, at);
+    }
+    (e.core_types.len() + k) as u64
+}
+
+pub fn alloc_error_ty(e: &mut Env) -> u64 uses alloc {
+    let id = synth_id(&mut e, SYNTH_ALLOC_ERROR, 0);
+    ty1(&mut e, core_ids::TY_STRUCT, id)
+}
+// `()` for no elements.
+pub fn tuple_ty(e: &mut Env, types: usize) -> u64 uses alloc {
+    if types == 0 { return ty0(&mut e, core_ids::TY_UNIT); }
+    let id = synth_id(&mut e, SYNTH_TUPLE, types);
+    ty1(&mut e, core_ids::TY_STRUCT, id)
+}
+pub fn result_ty(e: &mut Env, ok: u64, error: u64) -> u64 uses alloc {
+    let pair = [ok as usize, error as usize];
+    let types = list(&mut e, &pair);
+    let id = synth_id(&mut e, SYNTH_RESULT, types);
+    ty1(&mut e, core_ids::TY_ENUM, id)
+}
+// The list of the element types of a tuple or of the two types of a Result,
+// or 0 for every other type.
+pub fn tuple_parts(e: &Env, ty: u64) -> usize { synth_parts(&e, ty, core_ids::TY_STRUCT, SYNTH_TUPLE) }
+pub fn result_parts(e: &Env, ty: u64) -> usize { synth_parts(&e, ty, core_ids::TY_ENUM, SYNTH_RESULT) }
+fn synth_parts(e: &Env, ty: u64, wanted_tag: u64, kind: usize) -> usize {
+    if tag(&e, ty) != wanted_tag { return 0; }
+    let s = synth_of(&e, part(&e, ty));
+    if s != 0 && h(&e, s, SYNTH_KIND) == kind { h(&e, s, SYNTH_TYPES) } else { 0 }
+}
+
+// The fields of a struct with an invariant are a type of their own that has
+// no name in the source.
+pub fn hidden_fields(e: &Env, i: usize) -> bool {
+    let at = e.types[i];
+    h(&e, at, TYPE_FORM) == FORM_STRUCT && syn_ast::get(&e.tree, h(&e, h(&e, at, TYPE_SRC), SRC_ITEM), syn_ast::STRUCT_PREDICATE) != 0
+}
+// The Core id of the fields of an invariant struct plus one, or 0.
+pub fn invariant_base(e: &Env, id: u64) -> usize {
+    let u = user_type(&e, id);
+    if u == 0 || h(&e, e.types[u - 1], TYPE_FORM) != FORM_INVARIANT { return 0; }
+    h(&e, e.types[u - 1], TYPE_BASE) + 1
+}
+
+// ---- Type names ------------------------------------------------------------
+
+fn put_types(e: &Env, out: &mut Vec<u8>, types: usize) uses alloc {
+    let mut i = 0usize;
+    while i < len(&e, types) {
+        if i > 0 { put(&mut out, b", "); }
+        put_ty(&e, &mut out, item(&e, types, i) as u64);
+        i += 1;
+    }
+}
+
+fn put_synth(e: &Env, out: &mut Vec<u8>, id: u64) uses alloc {
+    let s = synth_of(&e, id);
+    if s == 0 {
+        put(&mut out, b"<type ");
+        put_number(&mut out, id as usize);
+        put(&mut out, b">");
+        return;
+    }
+    let kind = h(&e, s, SYNTH_KIND);
+    if kind == SYNTH_ALLOC_ERROR { put(&mut out, b"AllocError"); return; }
+    if kind == SYNTH_TUPLE { put(&mut out, b"("); } else { put(&mut out, b"Result<"); }
+    put_types(&e, &mut out, h(&e, s, SYNTH_TYPES));
+    if kind == SYNTH_TUPLE { put(&mut out, b")"); } else { put(&mut out, b">"); }
+}
+
+// `module::name` of a nominal type.
+pub fn put_type_name(e: &Env, out: &mut Vec<u8>, id: u64) uses alloc {
+    let u = user_type(&e, id);
+    if u == 0 { put_synth(&e, &mut out, id); return; }
+    let at = e.types[u - 1];
+    let m = h(&e, h(&e, at, TYPE_SRC), SRC_MODULE);
+    put_text(&mut out, &e.tree, module_name(&e, m));
+    put(&mut out, b"::");
+    put_text(&mut out, &e.tree, h(&e, at, TYPE_NAME));
+}
+
+fn put_head(out: &mut Vec<u8>, t: u64) uses alloc {
+    if t == core_ids::TY_ARRAY || t == core_ids::TY_SLICE { put(&mut out, b"["); }
+    if t == core_ids::TY_OPTION { put(&mut out, b"Option<"); }
+    if t == core_ids::TY_SEQ { put(&mut out, b"Seq<"); }
+    if t == core_ids::TY_BOX { put(&mut out, b"Box<"); }
+    if t == core_ids::TY_VEC { put(&mut out, b"Vec<"); }
+    if t == core_ids::TY_SHARED { put(&mut out, b"Shared<"); }
+    if t == core_ids::TY_MUTEX { put(&mut out, b"Mutex<"); }
+    if t == core_ids::TY_ATOMIC { put(&mut out, b"Atomic<"); }
+    if t == core_ids::TY_TASK { put(&mut out, b"Task<"); }
+    if t == core_ids::TY_MATHMAP { put(&mut out, b"Map<"); }
+    if t == core_ids::TY_MATHSET { put(&mut out, b"Set<"); }
+}
+
+// A type as messages show it.
+pub fn put_ty(e: &Env, out: &mut Vec<u8>, ty: u64) uses alloc {
+    let t = tag(&e, ty);
+    if t == core_ids::TY_UNIT { put(&mut out, b"()"); return; }
+    if t == core_ids::TY_BOOL { put(&mut out, b"bool"); return; }
+    if t == core_ids::TY_INT { core_types::int_name(part(&e, ty), &mut out); return; }
+    if t == core_ids::TY_BIGINT { put(&mut out, b"BigInt"); return; }
+    if t == core_ids::TY_BIGUINT { put(&mut out, b"BigUint"); return; }
+    if t == core_ids::TY_MATHINT { put(&mut out, b"int"); return; }
+    if t == core_ids::TY_MATHNAT { put(&mut out, b"nat"); return; }
+    if t == core_ids::TY_STRUCT || t == core_ids::TY_ENUM || t == core_ids::TY_REFINED {
+        let u = user_type(&e, part(&e, ty));
+        if u == 0 { put_synth(&e, &mut out, part(&e, ty)); return; }
+        put_text(&mut out, &e.tree, h(&e, e.types[u - 1], TYPE_NAME));
+        return;
+    }
+    put_head(&mut out, t);
+    put_ty(&e, &mut out, part(&e, ty));
+    if t == core_ids::TY_MATHMAP { put(&mut out, b", "); put_ty(&e, &mut out, part2(&e, ty)); }
+    if t == core_ids::TY_ARRAY { put(&mut out, b"; "); put_number(&mut out, part2(&e, ty) as usize); }
+    if t == core_ids::TY_ARRAY || t == core_ids::TY_SLICE { put(&mut out, b"]"); } else { put(&mut out, b">"); }
+}
+
+// ---- Core values -----------------------------------------------------------
+
+pub fn core_list(e: &mut Env, items: &[u64]) -> u64 uses alloc {
+    match image::list(&mut e.img, &items) { Some(at) => at, None => { assert false; 0 }, }
+}
+pub fn core_span(e: &mut Env, place: Span) -> u64 uses alloc {
+    let fields = [place.file as u64, place.hi as u64, place.lo as u64];
+    node(&mut e, &fields)
+}
+pub fn core_name(e: &mut Env, module: usize, name: usize) -> u64 uses alloc {
+    let m = string(&mut e, module);
+    let n = string(&mut e, name);
+    let fields = [m, n];
+    node(&mut e, &fields)
+}

@@ -1,0 +1,463 @@
+// A registry index: an unordered list of releases, each with its Git pin.
+// Index entries locate packages. Dependency constraints come only from the
+// verified manifests. The digest does not depend on the order of entries.
+//
+// In memory an index is the table
+//   registry   its name
+//   digest     its reviewed identity
+//   packages   {name: [{version, pin, yanked, advisory?}]}, newest first
+use cert_names::Version;
+use cert_text::byte;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::key;
+use cert_value::next;
+use cert_value::text;
+use std::byte_index::Key;
+use std::byte_index::compare;
+
+const SCHEMA: [u8; 113] = b"Document format:u registry:s packages?[Entry\nEntry name:s version:s url:s revision:s sha256:s yanked?b advisory?s";
+
+fn say(problem: &mut Vec<u8>, template: &[u8], a: &[u8], b: &[u8], c: &[u8]) uses alloc {
+    if problem.len() != 0 { return; }
+    let words = fill(&template,&a,&b,&c);
+    put(&mut problem,&words);
+}
+
+// Whether text holds nothing but white space, in Unicode's sense.
+fn blank(s: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < s.len() decreases s.len()-i {
+        let c = cert_text::scalar(&s,i);
+        let space = c == 32 || (c >= 9 && c <= 13) || c == 133 || c == 160 || c == 5760
+            || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288;
+        if !space { return false; }
+        i += cert_text::scalar_size(&s,i);
+    }
+    true
+}
+
+// 0, 1 or 2 as the first version is older, equal or newer.
+pub fn order(a: Version, b: Version) -> usize {
+    if a.major != b.major { return if a.major < b.major { 0usize } else { 2usize }; }
+    if a.minor != b.minor { return if a.minor < b.minor { 0usize } else { 2usize }; }
+    if a.patch != b.patch { return if a.patch < b.patch { 0usize } else { 2usize }; }
+    1
+}
+
+pub fn version_of(d: &Doc, release: usize) -> Version uses alloc {
+    let words = text(&d,find(&d,release,b"version"));
+    match cert_names::version(&words) { Some(v) => v, None => Version { major: 0, minor: 0, patch: 0 }, }
+}
+
+fn entry_ok(d: &Doc, e: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    let name = text(&d,find(&d,e,b"name"));
+    let pin = src_lock::pin(&d,e);
+    let good = src_object::valid_pin(&name,&pin,&mut problem);
+    if !good { return false; }
+    let version = text(&d,find(&d,e,b"version"));
+    if !cert_names::is_version(&version) {
+        say(&mut problem,b"invalid package version {}@{}",&name,&version,b"");
+        return false;
+    }
+    let advisory = find(&d,e,b"advisory");
+    if advisory != NONE {
+        let words = text(&d,advisory);
+        if blank(&words) { say(&mut problem,b"empty advisory for {}@{}",&name,&version,b""); return false; }
+    }
+    true
+}
+
+// Copy one entry to the model.
+fn release(m: &mut Doc, list: usize, d: &Doc, e: usize) uses alloc {
+    let n = cert_value::table(&mut m);
+    cert_value::push(&mut m,list,n);
+    let version = text(&d,find(&d,e,b"version"));
+    cert_value::put_text(&mut m,n,b"version",&version);
+    let pin = cert_value::put_table(&mut m,n,b"pin");
+    let p = src_lock::pin(&d,e);
+    cert_value::put_text(&mut m,pin,b"url",&p.url);
+    cert_value::put_text(&mut m,pin,b"revision",&p.revision);
+    cert_value::put_text(&mut m,pin,b"sha256",&p.sha256);
+    cert_value::put_flag(&mut m,n,b"yanked",cert_value::is_true(&d,find(&d,e,b"yanked")));
+    let advisory = find(&d,e,b"advisory");
+    if advisory != NONE {
+        let words = text(&d,advisory);
+        cert_value::put_text(&mut m,n,b"advisory",&words);
+    }
+}
+
+fn origins_ok(d: &Doc, name: &[u8], group: &[usize], problem: &mut Vec<u8>) -> bool uses alloc {
+    let url = text(&d,find(&d,group[0],b"url"));
+    let mut same = true;
+    let mut i = 1usize;
+    while i < group.len() decreases group.len()-i {
+        if !cert_value::text_is(&d,find(&d,group[i],b"url"),&url) { same = false; }
+        i += 1;
+    }
+    if same { return true; }
+    let mut lines = cert_value::new();
+    let list = cert_value::array(&mut lines);
+    i = 0;
+    while i < group.len() decreases group.len()-i {
+        let version = text(&d,find(&d,group[i],b"version"));
+        let place = text(&d,find(&d,group[i],b"url"));
+        let line = fill(b"{}@{} uses {}",&name,&version,&place);
+        cert_value::push_text(&mut lines,list,&line);
+        i += 1;
+    }
+    cert_value::sort_texts(&mut lines,list);
+    let mut all: Vec<u8> = vec_new();
+    let mut n = first(&lines,list);
+    while n != NONE {
+        let line = text(&lines,n);
+        if all.len() > 0 { put(&mut all,b", "); }
+        put(&mut all,&line);
+        n = next(&lines,n);
+    }
+    say(&mut problem,b"registry package {} has multiple Git origins: {}",&name,&all,b"");
+    false
+}
+
+// Entry nodes of one package, newest release first.
+fn sorted(d: &Doc, keys: &[Key], lo: usize, hi: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut i = lo;
+    while i < hi decreases hi-i {
+        let e = keys[i].value;
+        cert_text::cell(&mut out,e);
+        let v = version_of(&d,e);
+        let mut j = i-lo;
+        while j > 0 && order(version_of(&d,out[j-1]),v) == 0 decreases j {
+            out[j] = out[j-1];
+            j -= 1;
+        }
+        out[j] = e;
+        i += 1;
+    }
+    out
+}
+
+fn package(m: &mut Doc, packages: usize, d: &Doc, keys: &[Key], lo: usize, hi: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    let group = sorted(&d,&keys,lo,hi);
+    let name = text(&d,find(&d,group[0],b"name"));
+    let one = origins_ok(&d,&name,&group,&mut problem);
+    if !one { return false; }
+    let list = cert_value::put_array(&mut m,packages,&name);
+    let mut i = 0usize;
+    while i < group.len() decreases group.len()-i {
+        if i > 0 && order(version_of(&d,group[i-1]),version_of(&d,group[i])) == 1 {
+            let version = text(&d,find(&d,group[i],b"version"));
+            say(&mut problem,b"duplicate registry entry {}@{}",&name,&version,b"");
+            return false;
+        }
+        release(&mut m,list,&d,group[i]);
+        i += 1;
+    }
+    true
+}
+
+fn seal(m: &mut Doc, index: usize) uses alloc {
+    let mut whole = cert_value::new();
+    let list = cert_value::array(&mut whole);
+    cert_value::push_text(&mut whole,list,b"makoto.registry-index.v1");
+    let name = text(&m,find(&m,index,b"registry"));
+    cert_value::push_text(&mut whole,list,&name);
+    let packages = cert_value::graft(&mut whole,&m,find(&m,index,b"packages"));
+    cert_value::push(&mut whole,list,packages);
+    let words = cert_value::canonical(&whole,list);
+    let digest = cert_digest::of(b"source",&words);
+    cert_value::put_text(&mut m,index,b"digest",&digest);
+}
+
+// Add an index to the document. NONE with the reason in `problem` when the
+// text is not one.
+pub fn parse(source: &[u8], m: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc {
+    let mut d = cert_value::new();
+    let mut why: Vec<u8> = vec_new();
+    let root = src_strict::read(&source,&SCHEMA,&mut d,&mut why);
+    if root == NONE { say(&mut problem,b"invalid registry index: {}",&why,b"",b""); return NONE; }
+    let format = cert_value::value(&d,find(&d,root,b"format"));
+    if format != 1 {
+        let mut number: Vec<u8> = vec_new();
+        cert_text::signed(&mut number,format);
+        say(&mut problem,b"unsupported registry index format {}",&number,b"",b"");
+        return NONE;
+    }
+    let registry = text(&d,find(&d,root,b"registry"));
+    if !cert_names::is_package_name(&registry) {
+        say(&mut problem,b"an index requires a valid registry name",b"",b"",b"");
+        return NONE;
+    }
+    let entries = find(&d,root,b"packages");
+    let mut keys: Vec<Key> = vec_new();
+    let mut e = if entries == NONE { NONE } else { first(&d,entries) };
+    while e != NONE {
+        let good = entry_ok(&d,e,&mut problem);
+        if !good { return NONE; }
+        let name = find(&d,e,b"name");
+        let room = vec_try_reserve(&mut keys,1);
+        assert room;
+        vec_push(&mut keys,Key { start: cert_value::get(&d,name,cert_value::TEXT), end: cert_value::get(&d,name,cert_value::TEXT_END), value: e });
+        e = next(&d,e);
+    }
+    let ordered = std::byte_index::sort(&d.pool,&mut keys);
+    assert ordered;
+    let index = cert_value::table(&mut m);
+    cert_value::put_text(&mut m,index,b"registry",&registry);
+    let packages = cert_value::put_table(&mut m,index,b"packages");
+    let mut i = 0usize;
+    while i < keys.len() decreases keys.len()-i {
+        let mut j = i+1;
+        while j < keys.len() && compare(&d.pool[keys[i].start..keys[i].end],&d.pool[keys[j].start..keys[j].end]) == 0 decreases keys.len()-j { j += 1; }
+        let good = package(&mut m,packages,&d,&keys,i,j,&mut problem);
+        if !good { return NONE; }
+        i = j;
+    }
+    seal(&mut m,index);
+    index
+}
+
+pub fn read(path: &[u8], m: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs {
+    let mut data: Vec<u8> = vec_new();
+    let mode = src_object::regular(&path,&mut data,&mut problem);
+    if mode < 0 { return NONE; }
+    let mut why: Vec<u8> = vec_new();
+    let mut index = NONE;
+    if std::utf8::valid(&data) { index = parse(&data,&mut m,&mut why); } else { src_toml::put_invalid(&mut why,&data); }
+    if index == NONE { say(&mut problem,b"{}: {}",&path,&why,b""); }
+    index
+}
+
+pub fn releases(d: &Doc, index: usize, name: &[u8]) -> usize {
+    find(&d,find(&d,index,b"packages"),&name)
+}
+
+// The release of a version, or NONE.
+pub fn record(d: &Doc, index: usize, name: &[u8], version: &[u8]) -> usize {
+    let list = releases(&d,index,&name);
+    if list == NONE { return NONE; }
+    let mut r = first(&d,list);
+    while r != NONE {
+        if cert_value::text_is(&d,find(&d,r,b"version"),&version) { return r; }
+        r = next(&d,r);
+    }
+    NONE
+}
+
+pub fn yanked(d: &Doc, release: usize) -> bool { cert_value::is_true(&d,find(&d,release,b"yanked")) }
+
+fn origin(d: &Doc, index: usize, name: &[u8]) -> usize {
+    let list = releases(&d,index,&name);
+    if list == NONE { return NONE; }
+    find(&d,find(&d,first(&d,list),b"pin"),b"url")
+}
+
+// Whether two tables with url, revision and sha256 name one source.
+pub fn same_pin(a: &Doc, i: usize, b: &Doc, j: usize) -> bool {
+    cert_value::compare_text(&a,find(&a,i,b"url"),&b,find(&b,j,b"url")) == 0
+        && cert_value::compare_text(&a,find(&a,i,b"revision"),&b,find(&b,j,b"revision")) == 0
+        && cert_value::compare_text(&a,find(&a,i,b"sha256"),&b,find(&b,j,b"sha256")) == 0
+}
+
+fn put_member(out: &mut Vec<u8>, d: &Doc, table: usize, name: &[u8]) uses alloc {
+    let words = text(&d,find(&d,table,&name));
+    diag::put_json_string(&mut out,&name);
+    byte(&mut out,58);
+    diag::put_json_string(&mut out,&words);
+}
+
+// A pin as JSON, in the order that messages show it.
+pub fn put_pin(out: &mut Vec<u8>, d: &Doc, pin: usize) uses alloc {
+    byte(&mut out,123);
+    put_member(&mut out,&d,pin,b"url");
+    byte(&mut out,44);
+    put_member(&mut out,&d,pin,b"revision");
+    byte(&mut out,44);
+    put_member(&mut out,&d,pin,b"sha256");
+    byte(&mut out,125);
+}
+
+pub fn put_release(out: &mut Vec<u8>, d: &Doc, r: usize) uses alloc {
+    byte(&mut out,123);
+    put_member(&mut out,&d,r,b"version");
+    put(&mut out,b",\"pin\":");
+    put_pin(&mut out,&d,find(&d,r,b"pin"));
+    if yanked(&d,r) { put(&mut out,b",\"yanked\":true"); } else { put(&mut out,b",\"yanked\":false"); }
+    if find(&d,r,b"advisory") != NONE { byte(&mut out,44); put_member(&mut out,&d,r,b"advisory"); }
+    byte(&mut out,125);
+}
+
+// Whether the index still has every record of a lock with its reviewed pin.
+pub fn check_lock(d: &Doc, index: usize, l: &Doc, lock: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    let selection = find(&l,lock,b"registry");
+    if selection == NONE { say(&mut problem,b"source lock has no registry selection",b"",b"",b""); return false; }
+    let mut all: Vec<u8> = vec_new();
+    let mut v = first(&l,find(&l,selection,b"versions"));
+    while v != NONE {
+        let name = key(&l,v);
+        let version = text(&l,v);
+        let before = find(&l,find(&l,lock,b"packages"),&name);
+        let r = record(&d,index,&name,&version);
+        if r == NONE || !same_pin(&d,find(&d,r,b"pin"),&l,before) {
+            let head = fill(b"registry record {}@{} differs from the lock: old ",&name,&version,b"");
+            if all.len() > 0 { byte(&mut all,10); }
+            put(&mut all,&head);
+            put_pin(&mut all,&l,before);
+            put(&mut all,b", new ");
+            let url = origin(&d,index,&name);
+            if r != NONE { put_pin(&mut all,&d,find(&d,r,b"pin")); }
+            else if url != NONE && cert_value::compare_text(&d,url,&l,find(&l,before,b"url")) != 0 {
+                let place = text(&d,url);
+                let words = fill(b"absent; registry origin for {} is now {}",&name,&place,b"");
+                put(&mut all,&words);
+            } else { put(&mut all,b"absent"); }
+        }
+        v = next(&l,v);
+    }
+    if all.len() == 0 { return true; }
+    say(&mut problem,b"{}",&all,b"",b"");
+    false
+}
+
+const KINDS: [u8; 38] = b"added metadata moved removed rewritten";
+const ADDED: usize = 0;
+const METADATA: usize = 1;
+const MOVED: usize = 2;
+const REMOVED: usize = 3;
+const REWRITTEN: usize = 4;
+
+fn change(out: &mut Doc, changes: usize, a: &Doc, before: usize, b: &Doc, now: usize, name: &[u8], from: usize) uses alloc {
+    let mut kind = METADATA;
+    if before == NONE {
+        kind = ADDED;
+        if from != NONE && cert_value::compare_text(&a,from,&b,find(&b,find(&b,now,b"pin"),b"url")) != 0 { kind = MOVED; }
+    } else if now == NONE { kind = REMOVED; }
+    else if !same_pin(&a,find(&a,before,b"pin"),&b,find(&b,now,b"pin")) { kind = REWRITTEN; }
+    else {
+        let x = cert_value::canonical(&a,before);
+        let y = cert_value::canonical(&b,now);
+        if compare(&x,&y) == 0 { return; }
+    }
+    let label = cert_text::word(&KINDS,kind);
+    let n = cert_value::table(&mut out);
+    cert_value::push(&mut out,changes,n);
+    cert_value::put_text(&mut out,n,b"package",&name);
+    cert_value::put_text(&mut out,n,b"kind",&label);
+    if before == NONE { let gone = cert_value::null(&mut out); cert_value::member(&mut out,n,b"old",gone); }
+    else {
+        let version = text(&a,find(&a,before,b"version"));
+        cert_value::put_text(&mut out,n,b"version",&version);
+        let copy = cert_value::graft(&mut out,&a,before);
+        cert_value::member(&mut out,n,b"old",copy);
+    }
+    if now == NONE { let gone = cert_value::null(&mut out); cert_value::member(&mut out,n,b"new",gone); }
+    else {
+        if before == NONE {
+            let version = text(&b,find(&b,now,b"version"));
+            cert_value::put_text(&mut out,n,b"version",&version);
+        }
+        let copy = cert_value::graft(&mut out,&b,now);
+        cert_value::member(&mut out,n,b"new",copy);
+    }
+    if kind == MOVED {
+        let was = text(&a,from);
+        let is = text(&b,find(&b,find(&b,now,b"pin"),b"url"));
+        cert_value::put_text(&mut out,n,b"old_origin",&was);
+        cert_value::put_text(&mut out,n,b"new_origin",&is);
+    }
+}
+
+// Put the names below a table, or the versions of a list, in one sorted set.
+fn collect(set: &mut Doc, list: usize, d: &Doc, from: usize, versions: bool) uses alloc {
+    if from == NONE { return; }
+    let mut n = first(&d,from);
+    while n != NONE {
+        if versions {
+            let version = text(&d,find(&d,n,b"version"));
+            cert_value::push_text(&mut set,list,&version);
+        } else {
+            let name = key(&d,n);
+            cert_value::push_text(&mut set,list,&name);
+        }
+        n = next(&d,n);
+    }
+}
+
+// Every difference between two snapshots of one registry, by package and
+// then by the bytes of the version. NONE when the names differ.
+pub fn diff(a: &Doc, before: usize, b: &Doc, now: usize, out: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc {
+    let was = text(&a,find(&a,before,b"registry"));
+    let is = text(&b,find(&b,now,b"registry"));
+    if compare(&was,&is) != 0 {
+        let x = src_object::quote(&was);
+        let y = src_object::quote(&is);
+        say(&mut problem,b"registry name changed from {} to {}",&x,&y,b"");
+        return NONE;
+    }
+    let changes = cert_value::array(&mut out);
+    let mut set = cert_value::new();
+    let names = cert_value::array(&mut set);
+    collect(&mut set,names,&a,find(&a,before,b"packages"),false);
+    collect(&mut set,names,&b,find(&b,now,b"packages"),false);
+    cert_value::sort_texts(&mut set,names);
+    let mut n = first(&set,names);
+    while n != NONE {
+        let after = next(&set,n);
+        let repeated = after != NONE && cert_value::compare_text(&set,n,&set,after) == 0;
+        if !repeated {
+            let name = text(&set,n);
+            let versions = cert_value::array(&mut set);
+            collect(&mut set,versions,&a,releases(&a,before,&name),true);
+            collect(&mut set,versions,&b,releases(&b,now,&name),true);
+            cert_value::sort_texts(&mut set,versions);
+            let mut v = first(&set,versions);
+            while v != NONE {
+                let later = next(&set,v);
+                let again = later != NONE && cert_value::compare_text(&set,v,&set,later) == 0;
+                if !again {
+                    let version = text(&set,v);
+                    change(&mut out,changes,&a,record(&a,before,&name,&version),&b,record(&b,now,&name,&version),&name,origin(&a,before,&name));
+                }
+                v = later;
+            }
+        }
+        n = after;
+    }
+    changes
+}
+
+// Whether a change breaks an earlier pin instead of extending the registry.
+pub fn rewrites(d: &Doc, change: usize) -> bool {
+    let kind = find(&d,change,b"kind");
+    cert_value::text_is(&d,kind,b"removed") || cert_value::text_is(&d,kind,b"rewritten") || cert_value::text_is(&d,kind,b"moved")
+}
+
+pub fn put_change(out: &mut Vec<u8>, d: &Doc, change: usize) uses alloc {
+    let kind = find(&d,change,b"kind");
+    let moved = cert_value::text_is(&d,kind,b"moved");
+    if moved { put(&mut out,b"moved origin for "); }
+    else if cert_value::text_is(&d,kind,b"metadata") { put(&mut out,b"changed metadata for "); }
+    else { let words = text(&d,kind); put(&mut out,&words); byte(&mut out,32); }
+    let name = text(&d,find(&d,change,b"package"));
+    let version = text(&d,find(&d,change,b"version"));
+    put(&mut out,&name);
+    byte(&mut out,64);
+    put(&mut out,&version);
+    if moved {
+        let was = text(&d,find(&d,change,b"old_origin"));
+        let is = text(&d,find(&d,change,b"new_origin"));
+        let words = fill(b" from {} to {}",&was,&is,b"");
+        put(&mut out,&words);
+    }
+    put(&mut out,b"\n  old: ");
+    let before = find(&d,change,b"old");
+    if cert_value::kind(&d,before) == cert_value::NULL { put(&mut out,b"absent"); } else { put_release(&mut out,&d,before); }
+    put(&mut out,b"\n  new: ");
+    let now = find(&d,change,b"new");
+    if cert_value::kind(&d,now) == cert_value::NULL { put(&mut out,b"absent"); } else { put_release(&mut out,&d,now); }
+}

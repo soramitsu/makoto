@@ -1,0 +1,73 @@
+// The way from a framed source to Flow, shared by the programs main.mkt
+// and flow/main.mkt. The statuses are 1 for a refusal, 2 for an unreadable
+// source and 3 for an error of this program.
+
+const LIMIT: usize = 67108864;
+
+pub fn read(source: &mut Vec<u8>) -> bool uses io, alloc {
+    let mut left = LIMIT + 1;
+    while left > 0
+        decreases left
+    {
+        left -= 1;
+        match read_byte() {
+            Some(byte) => {
+                let ready = vec_try_reserve(&mut source, 1);
+                assert ready;
+                vec_push(&mut source, byte);
+            }
+            None => { return true; }
+        }
+    }
+    eprint_bytes(b"native: the source exceeds 64 MiB\n");
+    return false;
+}
+
+fn position(at: usize) uses io, alloc {
+    let mut text: Vec<u8> = vec_new();
+    lower::decimal(&mut text, at as u64);
+    eprint_bytes(b"native: byte ");
+    eprint_bytes(&text);
+    eprint_bytes(b": ");
+}
+
+fn append(v: &mut Vec<u8>, text: &[u8]) uses alloc {
+    let ready = vec_try_reserve(&mut v, text.len());
+    assert ready;
+    vec_extend_from_slice(&mut v, &text);
+}
+
+/// Append the Flow program of a source to out. Say why not on standard
+/// error and return the status otherwise.
+pub fn flow(source: &[u8], out: &mut Vec<u8>) -> u8 uses io, alloc {
+    let mut c = core::empty();
+    let mut y = layout::blank();
+    let mut b = scope::open_scope(&source);
+    if !build::program(&mut c, &mut y, &mut b, &source) {
+        position(b.at);
+        scope::explain(b.why);
+        eprint_bytes(b"\n");
+        return 1;
+    }
+    let fault = wellformed::check(&c, source.len());
+    if fault != 0 {
+        eprint_bytes(b"native: ill-formed Core: ");
+        wellformed::explain(fault);
+        eprint_bytes(b"\n");
+        return 3;
+    }
+    let mut o = lower::blank();
+    if !lower::program(&mut o, &c, &source) {
+        position(o.at);
+        lower::explain(o.why);
+        eprint_bytes(b"\n");
+        if o.why == lower::BROKEN { return 3; }
+        return 1;
+    }
+    append(&mut out, b"flow 2\n");
+    append(&mut out, &o.data);
+    append(&mut out, &o.globals);
+    append(&mut out, &o.code);
+    append(&mut out, b"end\n");
+    return 0;
+}

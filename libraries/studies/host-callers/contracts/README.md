@@ -44,7 +44,31 @@ it. The reference is deliberately strict. An equivalent rewrite can also
 change the digest. A matching definition alone cannot establish compliance
 with a separate protocol or cryptographic standard.
 
-To inspect the reference algorithms, use a fresh release build directory
+To review an already validated Core image, use the self-hosted
+[model writer](../../../../selfhost/learn/identity/src/graph.mkt).
+This example checks the 11 pins present in the Norito fixture. Run it
+from the repository root after bootstrapping.
+
+```sh
+work=$(mktemp -d)
+sh selfhost/learn/identity/build.sh target/selfhost/makoto-seed "$work/identity"
+mkdir "$work/graphs"
+pins=libraries/studies/host-callers/contracts/models.tsv
+core=crates/makoto-core/tests/golden/norito.core.json
+cut -f1 "$pins" | "$work/identity" review "$core" "$work/graphs" > "$work/rows"
+test "$(wc -l < "$work/rows")" -eq 11
+awk -F '\t' '$1 ~ /^(encoder|frame)::/ || $1 == "sha256::schema_hash" || $1 == "sha2::digest"' \
+    "$pins" | diff -u - "$work/rows"
+```
+
+`review` lists each matching name once in sorted order. It skips names
+absent from this package and refuses to replace a different saved graph.
+Use `"$work/identity" model "$core" 44` for the canonical bytes of
+`encoder::start` or `digest` in place of `model` for its pin.
+This review assumes the supplied image came from the checked program.
+It cannot validate a source tree or verify a release.
+
+To inspect all three source exports, use a fresh release build directory
 with exactly one `makoto_core` library. From the repository root, after
 exporting all three packages to `$work`, run
 

@@ -145,7 +145,7 @@ after comparing eight choices or transferring to another field.
 
 ### Estimating correlation length
 
-The [implementation](../crates/makoto-learn/src/extrema/series/multiscale/pilot/confidence.rs)
+The [implementation](../selfhost/learn/extrema/prefix.mkt)
 takes the nearest half of the pilot readings to the best observation,
 with a minimum of eight. The lag is the actual row separation. For
 Kepler, gaps in observation time mean a row count has no fixed duration.
@@ -176,7 +176,7 @@ sensitive to the spacing of the pilot readings.
 
 ### Check on signals of known length
 
-The [simulation](../crates/makoto-learn/examples/extrema_pilot_lengths.rs)
+The [simulation](../selfhost/learn/extrema/lengths.mkt)
 uses stationary Gaussian AR(1) signals of 8,192 rows. At lag `h` the
 population correlation is `exp(−h/L)`. We generated 256 traces for each
 true length `L` and used the real maximum search with nested pilots.
@@ -209,19 +209,26 @@ after averaging stations. The 12 New Zealand earthquakes never enter
 training. These are previously studied cohorts, so the comparison is
 exploratory. Repeated samples do not add independent recordings.
 
-The [benchmark](../crates/makoto-learn/benches/extrema_pilot.rs) runs
+The [benchmark](../selfhost/learn/extrema/pilot.mkt) runs
 19 methods on 113 traces for 1,301,082 test searches. It checks for
 duplicate reads and enforces the budget. Run from the repository root
-with the [checked data and source credits](learn-extrema-cross-domain.md#sources-and-attribution).
+with a [bootstrapped seed](../selfhost/README.md#start-without-rust)
+and the [checked data and source credits](learn-extrema-cross-domain.md#sources-and-attribution).
+Each decision file must be new.
 
 ```sh
 mkdir -p target/extrema
-cargo test --locked --offline -p makoto-learn --lib extrema::series::multiscale::pilot
-MAKOTO_PILOT_DECISIONS=target/extrema/confidence-decisions.csv \
-  cargo bench --locked --offline -p makoto-learn --bench extrema_pilot -- --confidence > target/extrema/confidence.csv
+work=$(mktemp -d)
+for program in pilot lengths
+do
+    sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/$program" "$program" || exit 1
+done
+"$work/pilot" crates/makoto-learn/examples/extrema/data confidence \
+  --decisions target/extrema/confidence-decisions.csv > target/extrema/confidence.csv
 python3 -B crates/makoto-learn/examples/extrema/pilot.py --confidence \
   --decisions target/extrema/confidence-decisions.csv < target/extrema/confidence.csv > target/extrema/confidence-summary.csv
-cargo run --release --locked --offline -p makoto-learn --example extrema_pilot_lengths > target/extrema/confidence-lengths.csv
+"$work/lengths" plain > target/extrema/confidence-lengths.csv
+sh selfhost/learn/extrema/pilot-check.sh target/selfhost/makoto-seed
 ```
 
 The [summary](../crates/makoto-learn/examples/extrema/pilot.py) uses

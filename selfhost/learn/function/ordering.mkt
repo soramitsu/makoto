@@ -1,0 +1,99 @@
+// Four words describe one observation: the full position, packed row,
+// packed context and a zero or one stop label. The first byte occupies
+// bits 63..56 so unsigned ordering matches lexicographic byte ordering.
+pub fn pack(bytes: &[u8]) -> u64 {
+    let mut value = 0u64;
+    for i in 0usize..bytes.len() {
+        value = value | ((bytes[i] as u64) << ((56-8*i) as u32));
+    }
+    value
+}
+
+pub fn byte(word: u64, column: usize) -> u64 {
+    (word >> ((56-8*column) as u32)) & 255
+}
+
+// Unused byte positions must be zero. Discard the used high bits
+// explicitly, including for values whose first byte is nonzero.
+pub fn padded(word: u64, width: usize) -> bool {
+    width == 8 || (width < 8 && (word <<% ((8*width) as u32)) == 0)
+}
+
+fn less(data: &[u64], a: usize, b: usize, context_first: bool) -> bool {
+    let first = if context_first { 2usize } else { 0usize };
+    if data[a+first] != data[b+first] { return data[a+first] < data[b+first]; }
+    if data[a+1] != data[b+1] { return data[a+1] < data[b+1]; }
+    let last = 2-first;
+    data[a+last] < data[b+last]
+}
+
+fn sink(data: &[u64], ids: &mut [usize], start: usize, n: usize, context_first: bool) {
+    let mut pos = start;
+    let item = ids[pos];
+    while pos < n/2 {
+        let mut child = 2*pos+1;
+        if child+1 < n && less(&data,ids[child],ids[child+1],context_first) { child += 1; }
+        if !less(&data,item,ids[child],context_first) { break; }
+        ids[pos] = ids[child];
+        pos = child;
+    }
+    ids[pos] = item;
+}
+
+// Sort word offsets instead of moving the samples. The input order
+// remains available to the tree learner even after fitting deadlines.
+pub fn sort(data: &[u64], ids: &mut [usize], context_first: bool) {
+    let mut n = ids.len();
+    if n < 2 { return; }
+    let mut i = 1usize;
+    while i < n && !less(&data,ids[i],ids[i-1],context_first) { i += 1; }
+    if i == n { return; }
+    i = n/2;
+    while i > 0 {
+        i -= 1;
+        sink(&data,&mut ids,i,n,context_first);
+    }
+    while n > 1 {
+        n -= 1;
+        let top = ids[0];
+        ids[0] = ids[n];
+        ids[n] = top;
+        sink(&data,&mut ids,0,n,context_first);
+    }
+}
+
+// Coincident decisions are legal only if they have the same label.
+pub fn distinct(data: &[u64], ids: &mut [usize]) -> Option<usize> {
+    let mut used = 0usize;
+    for i in 0usize..ids.len() {
+        let b = ids[i];
+        if used != 0 {
+            let a = ids[used-1];
+            if data[a] == data[b] && data[a+1] == data[b+1] && data[a+2] == data[b+2] {
+                if data[a+3] != data[b+3] { return None; }
+                continue;
+            }
+        }
+        ids[used] = b;
+        used += 1;
+    }
+    Some(used)
+}
+
+#[test]
+fn sorted_key_orders_and_duplicates() {
+    let values = [1u8,2,3,4,5,6,7,255];
+    let packed = pack(&values);
+    assert packed == 0x01020304050607ff;
+    for i in 0usize..8 { assert byte(packed,i) == values[i] as u64; }
+    let mut data = [2u64,1,2,1, 7,3,1,0, 1,2,3,1, 2,1,2,1, 7,2,1,1];
+    let mut ids = [0usize,4,8,12,16];
+    sort(&data,&mut ids,true);
+    assert ids[0] == 16 && ids[1] == 4 && ids[4] == 8;
+    sort(&data,&mut ids,false);
+    assert ids[0] == 8 && ids[3] == 16 && ids[4] == 4;
+    let mut copy = ids;
+    assert distinct(&data,&mut ids) == Some(4usize);
+    data[15] = 0;
+    assert distinct(&data,&mut copy) == None;
+}

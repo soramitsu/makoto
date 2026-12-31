@@ -1,0 +1,201 @@
+// Rule operands are bindings owned by the enclosing decoder. Check the
+// spelling and count before inserting anything into generated source.
+use std::bytes::append;
+use std::bytes::append_decimal;
+
+fn name(s: &[u8]) -> bool {
+    lex::ident(&s,0) && lex::end(&s,0) == s.len()
+}
+
+fn names(fields: &[Vec<u8>], index: &[u8], n: usize) -> bool {
+    if fields.len() != n || !name(&index) { return false; }
+    for i in 0usize..n {
+        if !name(&fields[i]) || std::bytes::equal(&fields[i],&index) { return false; }
+    }
+    true
+}
+
+fn literal(out: &mut Vec<u8>, value: u64, suffix: &[u8]) -> bool uses alloc {
+    append_decimal(&mut out,value) && append(&mut out,&suffix)
+}
+
+fn operand(out: &mut Vec<u8>, feature: u64, fields: &[Vec<u8>], channels: usize,
+           index: &[u8]) -> bool uses alloc {
+    if feature < 8 { return append(&mut out,&fields[feature as usize]); }
+    if feature < 12 { return append(&mut out,&fields[channels+(feature as usize)-8]); }
+    if feature == 12 {
+        return append(&mut out,b"(") && append(&mut out,&index) && append(&mut out,b" as% u8)");
+    }
+    literal(&mut out,feature-16,b"u8")
+}
+
+fn terms(out: &mut Vec<u8>, packed: u64, fields: &[Vec<u8>], start: usize, end: usize)
+         -> bool uses alloc {
+    for j in start..end {
+        let weight = ordering::byte(packed,j-start);
+        if weight != 0 {
+            if !append(&mut out,b"(") || !append(&mut out,&fields[j])
+                || !append(&mut out,b" as usize) * ") || !literal(&mut out,weight,b"usize + ") { return false; }
+        }
+    }
+    true
+}
+
+// The same full-position threshold is used by the guard and the count.
+// Its validated offset leaves room for all byte terms at their maxima.
+fn threshold(out: &mut Vec<u8>, test: &[u64], fields: &[Vec<u8>], channels: usize,
+             index: &[u8]) -> bool uses alloc {
+    if test[0] == 6 {
+        return terms(&mut out,test[4],&fields,channels,fields.len())
+            && terms(&mut out,test[2],&fields,0,channels) && literal(&mut out,test[1],b"usize");
+    }
+    if test[1] != 13 {
+        if !append(&mut out,b"(") || !operand(&mut out,test[1],&fields,channels,&index)
+            || !append(&mut out,b" as usize) + ") { return false; }
+    }
+    literal(&mut out,test[2],b"usize")
+}
+
+fn condition(out: &mut Vec<u8>, test: &[u64], fields: &[Vec<u8>], channels: usize,
+             index: &[u8]) -> bool uses alloc {
+    let kind = test[0];
+    if kind == 9 {
+        return append(&mut out,b"(") && append(&mut out,&index) && append(&mut out,b" & ")
+            && literal(&mut out,1u64 << (test[1] as u32),b"usize) != 0");
+    }
+    if kind == 8 {
+        return append(&mut out,&index) && append(&mut out,b" == ") && literal(&mut out,test[1],b"usize");
+    }
+    if kind >= 6 {
+        return append(&mut out,&index) && append(&mut out,b" >= ")
+            && threshold(&mut out,&test,&fields,channels,&index);
+    }
+    if kind >= 4 && !append(&mut out,b"(") { return false; }
+    if !operand(&mut out,test[1],&fields,channels,&index) { return false; }
+    if kind == 5 {
+        return append(&mut out,b" % ") && literal(&mut out,test[2],b"u8) == ")
+            && literal(&mut out,test[4],b"u8");
+    }
+    if kind == 4 {
+        return append(&mut out,b" & ") && literal(&mut out,1u64 << (test[2] as u32),b"u8) != 0");
+    }
+    if kind == 2 {
+        if !append(&mut out,b" <= ") { return false; }
+    } else if !append(&mut out,b" == ") { return false; }
+    operand(&mut out,test[2],&fields,channels,&index)
+}
+
+// Validation limits both representations to twelve tests per path.
+fn branch(out: &mut Vec<u8>, tree: &[u64], stride: usize, at: usize, fields: &[Vec<u8>],
+          channels: usize, index: &[u8], prefix: &[u8], left: usize) -> bool uses alloc
+    decreases left
+{
+    if tree[at] == 0 { return append(&mut out,b"false"); }
+    if tree[at] == 1 { return append(&mut out,b"true"); }
+    if left == 0 { return false; }
+    let yes = at+stride;
+    let no = (tree[at+3] as usize)*stride;
+    if tree[yes] <= 1 && tree[no] <= 1 && tree[yes] != tree[no] {
+        let inverted = tree[yes] == 0;
+        return (!inverted || append(&mut out,b"!("))
+            && condition(&mut out,&tree[at..yes],&fields,channels,&index)
+            && (!inverted || append(&mut out,b")"));
+    }
+    (at == 0 || bindings::begin(&mut out,&prefix))
+        && append(&mut out,b"if ") && condition(&mut out,&tree[at..yes],&fields,channels,&index)
+        && append(&mut out,b" { ") && branch(&mut out,&tree,stride,yes,&fields,channels,&index,&prefix,left-1)
+        && append(&mut out,b" } else { ") && branch(&mut out,&tree,stride,no,&fields,channels,&index,&prefix,left-1)
+        && append(&mut out,b" }") && (at == 0 || bindings::end(&mut out,&prefix))
+}
+
+// Field names are row channels followed by encoder context bytes.
+pub fn expression(tree: &[u64], width: usize, channels: usize, full: bool,
+                  fields: &[Vec<u8>], index: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut stride = 4usize;
+    if full {
+        if !program::valid(&tree,width,channels) { return None; }
+        stride = 5;
+    } else if !decision::valid(&tree,width,channels) { return None; }
+    if !names(&fields,&index,channels+width) { return None; }
+    let prefix = bindings::fresh(&fields,&index)?;
+    let mut out: Vec<u8> = vec_new();
+    if tree[0] == 10 {
+        if !lookup::emit(&tree,&fields,&index,false,&prefix,&mut out) { return None; }
+    } else if !branch(&mut out,&tree,stride,0,&fields,channels,&index,&prefix,12) { return None; }
+    Some(out)
+}
+
+// Emit the distance only on the nonnegative branch. For a missed
+// equality there is no future hit. A crossed inequality already holds.
+fn gap(out: &mut Vec<u8>, test: &[u64], model: &[u64], fields: &[Vec<u8>],
+       previous: &[u8]) -> bool uses alloc {
+    let channel = if test[1] < 8 { test[1] } else { test[2] };
+    let target = if test[1] < 8 { test[2] } else { test[1] };
+    let down = model[141+14*(channel as usize)] == 254;
+    let hi = if down { channel } else { target };
+    let lo = if down { target } else { channel };
+    let n = model[1] as usize;
+    if !append(&mut out,b"if ") || !operand(&mut out,hi,&fields,n,b"")
+        || !append(&mut out,b" >= ") || !operand(&mut out,lo,&fields,n,b"")
+        || !append(&mut out,b" { (") || !operand(&mut out,hi,&fields,n,b"")
+        || !append(&mut out,b" - ") || !operand(&mut out,lo,&fields,n,b"")
+        || !append(&mut out,b") as usize } else { ") { return false; }
+    if test[0] == 3 {
+        if !append(&mut out,&previous) { return false; }
+    } else if !append(&mut out,b"0usize") { return false; }
+    append(&mut out,b" }")
+}
+
+fn event(out: &mut Vec<u8>, test: &[u64], channels: usize, fields: &[Vec<u8>],
+         previous: &[u8]) -> bool uses alloc {
+    if test[0] == 9 { return literal(&mut out,1u64 << (test[1] as u32),b"usize"); }
+    if test[0] == 8 { return literal(&mut out,test[1],b"usize"); }
+    if test[0] >= 6 { return threshold(&mut out,&test,&fields,channels,b"0usize"); }
+    append(&mut out,b"if ") && condition(&mut out,&test,&fields,channels,b"0usize")
+        && append(&mut out,b" { 0usize } else { ") && append(&mut out,&previous)
+        && append(&mut out,b" }")
+}
+
+
+fn binding(prefix: &[u8], kind: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = std::bytes::copy(&prefix)?;
+    if !append(&mut out,&kind) || !append_decimal(&mut out,i as u64) { return None; }
+    Some(out)
+}
+
+// A function body returning min(limit, first stop). Refuse unsupported
+// plans so the enclosing decoder can use the ordinary per-row expression.
+pub fn count(tree: &[u64], model: &[u64], full: bool, fields: &[Vec<u8>],
+             limit: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !plan::indexed(&tree,&model,full) { return None; }
+    let channels = model[1] as usize;
+    if !names(&fields,&limit,channels+(model[0] as usize)) { return None; }
+    let prefix = bindings::fresh(&fields,&limit)?;
+    let stride = if full { 5usize } else { 4usize };
+    let n = if tree[0] == 10 { 1usize } else { tree.len()/(2*stride) };
+    let mut caps: Vec<Vec<u8>> = vec_new();
+    if !vec_try_reserve(&mut caps,n+1) { return None; }
+    let first = std::bytes::copy(&limit)?;
+    vec_push(&mut caps,first);
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..n {
+        let hit = binding(&prefix,b"hit",i)?;
+        let next = binding(&prefix,b"until",i)?;
+        if !append(&mut out,b"let ") || !append(&mut out,&hit) || !append(&mut out,b" = ") { return None; }
+        let at = 2*i*stride;
+        if tree[0] == 10 {
+            if !lookup::emit(&tree,&fields,&limit,true,&prefix,&mut out) { return None; }
+        } else if full {
+            if !event(&mut out,&tree[at..at+stride],channels,&fields,&caps[i]) { return None; }
+        } else if !gap(&mut out,&tree[at..at+stride],&model,&fields,&caps[i]) { return None; }
+        if !append(&mut out,b";\nlet ") || !append(&mut out,&next)
+            || !append(&mut out,b" = if ") || !append(&mut out,&hit)
+            || !append(&mut out,b" < ") || !append(&mut out,&caps[i])
+            || !append(&mut out,b" { ") || !append(&mut out,&hit)
+            || !append(&mut out,b" } else { ") || !append(&mut out,&caps[i])
+            || !append(&mut out,b" };\n") { return None; }
+        vec_push(&mut caps,next);
+    }
+    if !append(&mut out,&caps[n]) { return None; }
+    Some(out)
+}

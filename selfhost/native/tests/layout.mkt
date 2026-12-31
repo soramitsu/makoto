@@ -1,0 +1,146 @@
+// Print C assertions that extent.mkt gives every type of a source the
+// layout that it has in the C of the seed. tests/layout.sh appends them to
+// that C, and the C compiler judges them.
+mod driver;
+mod core;
+mod layout;
+mod scope;
+mod typing;
+mod items;
+mod value;
+mod clause;
+mod build;
+mod wellformed;
+mod extent;
+mod lower;
+mod scan;
+mod modules;
+mod symbols;
+mod tokens;
+mod number;
+mod emit;
+mod lex;
+
+// The seed names the record of a struct after the byte of its name.
+const FIRST: usize = 100;
+const OPTIONAL: usize = 40000000;
+
+fn text(s: &[u8], first: usize, limit: usize) uses io {
+    if first < limit && limit <= s.len() { print_bytes(&s[first..limit]); }
+}
+
+fn record(c: &core::Core, d: usize, base: usize) uses io {
+    print_str("m_record_");
+    print_uint((core::def_name_first(&c, d) + FIRST + base) as u64);
+}
+
+// The C type, or nothing and false for one without a name of its own.
+fn name(c: &core::Core, ty: usize) -> bool uses io {
+    let what = core::shape(&c, ty);
+    if what == core::STRUCT {
+        let d = core::definition(&c, ty);
+        record(&c, d, 0);
+        return true;
+    }
+    if what == core::ENUM { print_str("m_u128"); return true; }
+    if what == core::OPTION {
+        let inner = core::element(&c, ty);
+        let kind = core::shape(&c, inner);
+        if kind == core::STRUCT {
+            let d = core::definition(&c, inner);
+            record(&c, d, OPTIONAL);
+            return true;
+        }
+        if kind == core::ENUM { print_str("m_opt_u128"); return true; }
+        if kind == core::VEC && core::element(&c, inner) == core::U8 { print_str("m_vec_outcome"); return true; }
+        if kind != 0 { return false; }
+        print_str("m_opt_");
+        return scalar(inner);
+    }
+    if what == core::VEC && core::element(&c, ty) == core::U8 { print_str("m_vec"); return true; }
+    return false;
+}
+
+fn scalar(ty: usize) -> bool uses io {
+    if ty == core::BOOL { print_str("bool"); }
+    else if ty == core::U8 { print_str("u8"); }
+    else if ty == core::U16 { print_str("u16"); }
+    else if ty == core::U32 { print_str("u32"); }
+    else if ty == core::U64 { print_str("u64"); }
+    else if ty == core::USIZE { print_str("usize"); }
+    else if ty == core::I32 { print_str("i32"); }
+    else if ty == core::I64 { print_str("i64"); }
+    else { return false; }
+    return true;
+}
+
+fn nameable(c: &core::Core, ty: usize) -> bool {
+    let what = core::shape(&c, ty);
+    if what == core::STRUCT || what == core::ENUM { return true; }
+    if what == core::VEC { return core::element(&c, ty) == core::U8; }
+    if what != core::OPTION { return false; }
+    let inner = core::element(&c, ty);
+    let kind = core::shape(&c, inner);
+    if kind == core::STRUCT || kind == core::ENUM { return true; }
+    if kind == core::VEC { return core::element(&c, inner) == core::U8; }
+    return kind == 0 && inner != core::UNIT && inner != core::I8 && inner != core::I16;
+}
+
+fn close(value: usize) uses io {
+    print_str(" == ");
+    print_uint(value as u64);
+    print_str(", \"\");\n");
+}
+
+fn check(c: &core::Core, s: &[u8], ty: usize) uses io {
+    if !nameable(&c, ty) { return; }
+    print_str("_Static_assert(sizeof(");
+    let _ = name(&c, ty);
+    print_str(")");
+    close(extent::size(&c, ty));
+    print_str("_Static_assert(_Alignof(");
+    let _ = name(&c, ty);
+    print_str(")");
+    close(extent::align(&c, ty));
+    let what = core::shape(&c, ty);
+    if what == core::OPTION {
+        print_str("_Static_assert(__builtin_offsetof(");
+        let _ = name(&c, ty);
+        print_str(", value)");
+        close(extent::payload(&c, ty));
+    }
+    if what != core::STRUCT { return; }
+    let d = core::definition(&c, ty);
+    let count = core::member_count(&c, d);
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        print_str("_Static_assert(__builtin_offsetof(");
+        record(&c, d, 0);
+        print_str(", field_");
+        text(&s, core::member_name_first(&c, d, i), core::member_name_limit(&c, d, i));
+        print_str(")");
+        close(extent::field(&c, d, i));
+        i += 1;
+    }
+}
+
+fn main() uses io, alloc {
+    let mut source: Vec<u8> = vec_new();
+    let whole = driver::read(&mut source);
+    assert whole;
+    let mut c = core::empty();
+    let mut y = layout::blank();
+    let mut b = scope::open_scope(&source);
+    let built = build::program(&mut c, &mut y, &mut b, &source);
+    assert built;
+    let total = core::type_count(&c);
+    let mut i: usize = 0;
+    while i < total
+        decreases total - i
+    {
+        check(&c, &source, core::COMPOSITE + i);
+        i += 1;
+    }
+}

@@ -1,0 +1,154 @@
+// Offline selection after two searches. The input puzzles and both
+// answers must be in the same strictly increasing ID order. Check
+// every program against its puzzle, including the losing programs.
+mod replay;
+mod wire;
+use std::bytes::equal;
+use std::bytes::append;
+use std::csv::field;
+
+fn header(data: &[u8], expected: &[u8]) -> Option<usize> {
+    let n = expected.len();
+    if data.len() <= n || !equal(&data[0..n],&expected) { return None; }
+    if data[n] == 10 { return Some(n+1); }
+    if data[n] == 13 && n+1 < data.len() && data[n+1] == 10 { return Some(n+2); }
+    None
+}
+
+fn ordinal(id: &[u8], scored: bool) -> Option<usize> {
+    let n = id.len();
+    if scored {
+        if n != 11 || !equal(&id[0..7],b"scored_") { return None; }
+    } else if n != 12 || !equal(&id[0..8],b"example_") { return None; }
+    let k = std::decimal::parse_u64(&id[n-4..n])?;
+    if k == 0 || k > 1000 { return None; }
+    Some(k as usize)
+}
+
+struct Entry { next: usize, cost: usize }
+
+fn checked(data: &[u8], pos: usize, id: &[u8], start: &[u64], targets: &[u64],
+           limit: u64, code: &mut [u8]) -> Option<Entry> uses alloc {
+    let key = field(&data,pos)?;
+    if key.last || !equal(&data[key.start..key.end],&id) { return None; }
+    let body = field(&data,key.next)?;
+    if !body.last || body.end-body.start > 262144 { return None; }
+    let next = body.next;
+    let text = std::csv::value(&data,body)?;
+    let n = wire::decode(&text,&mut code)?;
+    let cost = replay::score(&start,&targets,limit,&code[0..n])?;
+    Some(Entry { next: next, cost: cost })
+}
+
+fn choose(puzzles: &[u8], left: &[u8], right: &[u8], out: &mut Vec<u8>) -> Option<usize> uses alloc {
+    let mut p = header(&puzzles,b"id,starting_values,targets,value_limit,registers")?;
+    let mut a = header(&left,b"id,program")?;
+    let mut b = header(&right,b"id,program")?;
+    let mut begin = [0u64;48];
+    let mut goals = [0u64;4144];
+    let mut x = [0u8;16384];
+    let mut y = [0u8;16384];
+    let mut prev = 0usize;
+    let mut count = 0usize;
+    let mut total = 0usize;
+    let mut scored = false;
+    if !append(&mut out,b"id,program\n") { return None; }
+    while p < puzzles.len() {
+        let name = field(&puzzles,p)?;
+        if name.last { return None; }
+        let first = name.start;
+        let last = name.end;
+        if count == 0 { scored = last-first == 11; }
+        let k = ordinal(&puzzles[first..last],scored)?;
+        if k <= prev { return None; }
+        prev = k;
+        let init = field(&puzzles,name.next)?;
+        let list = field(&puzzles,init.next)?;
+        let bound = field(&puzzles,list.next)?;
+        let registers = field(&puzzles,bound.next)?;
+        if init.last || list.last || bound.last || !registers.last ||
+           !equal(&puzzles[registers.start..registers.end],b"48") { return None; }
+        let n = wire::numbers(&puzzles[init.start..init.end],&mut begin)?;
+        let m = wire::numbers(&puzzles[list.start..list.end],&mut goals)?;
+        let limit = std::decimal::canonical_u64(&puzzles[bound.start..bound.end])?;
+        let l = checked(&left,a,&puzzles[first..last],&begin[0..n],&goals[0..m],limit,&mut x)?;
+        let r = checked(&right,b,&puzzles[first..last],&begin[0..n],&goals[0..m],limit,&mut y)?;
+        if !append(&mut out,&puzzles[first..last]) || !append(&mut out,b",") { return None; }
+        if l.cost <= r.cost {
+            let cell = wire::cell(&x[0..4*l.cost])?;
+            if !append(&mut out,&cell) { return None; }
+            total += l.cost;
+        } else {
+            let cell = wire::cell(&y[0..4*r.cost])?;
+            if !append(&mut out,&cell) { return None; }
+            total += r.cost;
+        }
+        if !append(&mut out,b"\n") { return None; }
+        p = registers.next;
+        a = l.next;
+        b = r.next;
+        count += 1;
+    }
+    if count == 0 || (scored && count != 1000) || a != left.len() || b != right.len() { return None; }
+    Some(total)
+}
+
+fn load(i: usize, cap: usize) -> Result<Vec<u8>,i64> uses env, fs, alloc {
+    let mut path = [0u8;4096];
+    let n = os_arg(i,&mut path);
+    if n <= 0 { return Err(-22); }
+    std::fs::read(&path[0..n as usize],cap)
+}
+
+fn run() -> Result<usize,i64> uses env, fs, alloc {
+    let mut dest = [0u8;4096];
+    let mut extra = [0u8;1];
+    let n = os_arg(4,&mut dest);
+    if n <= 0 || os_arg(5,&mut extra) != -2 { return Err(-22); }
+    let data = load(1,16777216)?;
+    let left = load(2,268435456)?;
+    let right = load(3,268435456)?;
+    let mut out: Vec<u8> = vec_new();
+    match choose(&data,&left,&right,&mut out) {
+        Some(score) => {
+            std::fs::write_new(&dest[0..n as usize],&out)?;
+            Ok(score)
+        },
+        None => Err(-22)
+    }
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    match run() {
+        Ok(score) => { print_str("instructions="); print_uint(score as u64); println(); 0 },
+        Err(_) => { eprint_bytes(b"choose: invalid inputs or destination unavailable\n"); 1 }
+    }
+}
+
+#[test]
+fn controls() uses alloc {
+    let puzzles = b"id,starting_values,targets,value_limit,registers\nexample_0001,[2],[2],6,48\n";
+    let longer = b"id,program\nexample_0001,\"[[\"\"+\"\",0,0,1]]\"\n";
+    let shorter = b"id,program\nexample_0001,[]\n";
+    let illegal = b"id,program\nexample_0001,\"[[\"\"+\"\",0,1,1]]\"\n";
+    let wrong = b"id,program\nexample_0002,[]\n";
+    let repeat = b"id,program\nexample_0001,[]\nexample_0001,[]\n";
+    let mut out: Vec<u8> = vec_new();
+    assert choose(&puzzles,&longer,&shorter,&mut out) == Some(0usize);
+    let mut other: Vec<u8> = vec_new();
+    assert choose(&puzzles,&shorter,&longer,&mut other) == Some(0usize);
+    assert equal(&out,&other);
+    assert choose(&puzzles,&shorter,&illegal,&mut out) == None;
+    assert choose(&puzzles,&wrong,&shorter,&mut out) == None;
+    assert choose(&puzzles,&shorter,&repeat,&mut out) == None;
+}
+
+#[test]
+fn incomplete_scored() uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let subset = b"id,starting_values,targets,value_limit,registers\nscored_0001,[2],[2],6,48\n";
+    let scored = b"id,program\nscored_0001,[]\n";
+    assert choose(&subset,&scored,&scored,&mut out) == None;
+    assert ordinal(b"example_0000",false) == None;
+    assert ordinal(b"scored_1000",true) == Some(1000usize);
+}

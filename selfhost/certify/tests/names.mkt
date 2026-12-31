@@ -1,0 +1,233 @@
+// Tests of cert_text, cert_names and cert_semver. The cases are those of
+// crates/ofuda/src/names.rs.
+
+fn main() { }
+
+fn is(s: &[u8], check: usize) -> bool uses alloc {
+    match check {
+        0 => cert_names::is_identifier(&s),
+        1 => cert_names::is_example_item(&s),
+        2 => cert_names::is_qualified_name(&s),
+        3 => cert_names::is_function_name(&s),
+        4 => cert_names::is_example_name(&s),
+        5 => cert_names::is_item_name_02(&s),
+        6 => cert_names::is_function_name_02(&s),
+        7 => cert_names::is_intrinsic_name(&s),
+        8 => cert_names::is_package_name(&s),
+        9 => cert_names::is_version(&s),
+        10 => cert_names::is_token(&s),
+        11 => cert_names::is_line_text(&s),
+        12 => cert_names::is_package_path(&s),
+        13 => cert_names::is_location(&s),
+        14 => is_id(&s),
+        _ => cert_names::is_opaque_name(&s),
+    }
+}
+
+fn is_id(s: &[u8]) -> bool uses alloc {
+    let problem = cert_names::id_problem(&s);
+    problem.len() == 0
+}
+
+// The cases are separated by `|`.
+fn each(table: &[u8], check: usize, wanted: bool) uses alloc, io {
+    let mut start = 0usize;
+    for i in 0usize..table.len()+1 {
+        if i < table.len() && table[i] != 124 { continue; }
+        let right = is(&table[start..i],check) == wanted;
+        if !right { print_bytes(b"\nwrong answer for "); print_bytes(&table[start..i]); println(); }
+        assert right;
+        start = i+1;
+    }
+}
+
+fn id(s: &[u8], item: &[u8], class: &[u8], is_01: bool, family: usize) uses alloc, io {
+    let problem = cert_names::id_problem(&s);
+    cert_expect::text(&problem,b"");
+    cert_expect::text(&s[0..cert_names::id_item(&s)],&item);
+    let c = cert_names::id_class(&s);
+    let name = cert_text::word(&cert_names::CLASSES,c);
+    cert_expect::text(&name,&class);
+    cert_expect::that(cert_names::id_is_01(&s) == is_01);
+    cert_expect::that(cert_names::family_of(c) == family);
+}
+
+#[test]
+fn ids_of_rules_version_2() uses alloc, io {
+    id(b"main::<main::P as main::Tr>::m#s0.bounds.1",b"main::<main::P as main::Tr>::m",b"bounds",false,0);
+    id(b"main::sum<u32>#s0.bounds.1",b"main::sum<u32>",b"bounds",false,0);
+    id(b"main::{closure#0}#s0.bounds.1",b"main::{closure#0}",b"bounds",false,0);
+    id(b"main::{fn#0123456789abcdef}::call#s0.precondition.1",b"main::{fn#0123456789abcdef}::call",b"precondition",false,2);
+    id(b"main::swap<(u8,main::Key)>#s3.disjoint.1",b"main::swap<(u8,main::Key)>",b"disjoint",false,0);
+    id(b"main::fill<[u8;4]>#s1.variant.2",b"main::fill<[u8;4]>",b"variant",false,0);
+    id(b"main::<main::K as cmp::Ord>::cmp#d.impl_contract.1",b"main::<main::K as cmp::Ord>::cmp",b"impl_contract",false,2);
+}
+
+#[test]
+fn item_names_of_02_programs() uses alloc, io {
+    let good = b"swap|swap<u64>|Pair<u8,main::Key>|<main::Key as cmp::Ord>::cmp|main::Key::get|main::{closure#0}|{fn#0123456789abcdef}|{fn#0123456789abcdef}::call|f<[u8;4]>|g<(u8,main::Key)>|h<Vec<Box<u8>>>|<Pair<u8,u64> as cmp::Ord>::cmp<u8>|main::{closure#12}::{closure#0}";
+    each(&good,5,true);
+    each(b"m::swap|m::swap<u64>|m::<main::Key as cmp::Ord>::cmp|m::main::{closure#0}|m::{fn#0123456789abcdef}::call|main::main",6,true);
+    each(b"| swap|swap |swap<u64|swap>u64<|a  as b|<a  as b>::c|a as b|f<a b>|{closure#x}|{closure0}|{fn#0123}|{fn#0123456789ABCDEF}|{other#1}|a#b|a.b|::a|a::|a:::b|\xc3\xa9|f<>x)|<>|@example1|f\n",5,false);
+    each(b"main|main::@example1",6,false);
+    each(b"os_recv|print_int|vec_try_reserve<u8>|mem_swap<[u8;4]>|vec_new<(u8,main::Key)>|box_try_new<main::Node>|vec_new<{fn#0123456789abcdef}>",7,true);
+    each(b"|@builtin::os_recv|vec_new<{fn#0}>|f<a as b>|<u8 as m::T>::f|x y|vec_new<u8|vec_new<u8>::call",7,false);
+    id(b"sorted::insertion_sort<u64>#s4.overflow.1",b"sorted::insertion_sort<u64>",b"overflow",false,1);
+    id(b"main::main::{closure#0}#s3.bounds.2",b"main::main::{closure#0}",b"bounds",false,0);
+    id(b"main::<main::Key as cmp::Ord>::cmp#d.impl_contract.1",b"main::<main::Key as cmp::Ord>::cmp",b"impl_contract",false,2);
+    id(b"split::merge#s7.disjoint.1",b"split::merge",b"disjoint",false,0);
+    id(b"amount::parse#s2.variant.1",b"amount::parse",b"variant",false,0);
+    id(b"ledger::transfer#s3.overflow.1",b"ledger::transfer",b"overflow",true,1);
+    each(b"main::{closure#0}|main::f g#s1.bounds.1",14,false);
+}
+
+#[test]
+fn identifiers() uses alloc, io {
+    each(b"a|_a|main|A_1|x9",0,true);
+    each(b"|_|1a|a-b|a.b|\xc3\xa9|a b|..|../x",0,false);
+    each(b"@example1|@example12",1,true);
+    each(b"@example0|@example01|@example|example1x|@exampleX",1,false);
+    each(b"ledger::@example3",2,true);
+    each(b"a::b::c|ab",2,false);
+    each(b"ledger::transfer",3,true);
+    each(b"ledger::@example3",3,false);
+    each(b"ledger::@example3",4,true);
+    each(b"ledger::transfer",4,false);
+}
+
+#[test]
+fn versions_names_tokens() uses alloc, io {
+    each(b"0.1.0|10.20.30",9,true);
+    each(b"0.1|01.0.0|0.1.0-dev|0.1.0.0|a.b.c|",9,false);
+    each(b"ledger|my-pkg_2",8,true);
+    each(b"|1x|-x|a/b|a.b|\xc3\xa9",8,false);
+    each(b"ukehi_auto/1|arm64-apple-macos",10,true);
+    each(b"a b|",10,false);
+    each(b"Apple clang 21.0.0",11,true);
+    each(b" x|a\nb|x |",11,false);
+    each(b"kernel/x|\xe8\xaa\xa0",15,true);
+    each(b"|a b|a\xe3\x80\x80b|a\x01",15,false);
+}
+
+#[test]
+fn package_paths_and_locations() uses alloc, io {
+    each(b"src/main.mkt|proofs/main/@example1.proof",12,true);
+    each(b"|/etc/passwd|../x|src/../x|src/./x|src//x|src/|a\\b|a:b|a\0b|..",12,false);
+    each(b"src/ledger.mkt:14:5",13,true);
+    each(b"src/ledger.mkt:0:5|src/ledger.mkt:1|<generated>|../a.mkt:1:1|a:01:1",13,false);
+    let bad = cert_names::path_problem(b"a\\b\x01");
+    cert_expect::text(&bad,b"`a\\\\b\\u{1}` contains the character '\\\\'");
+}
+
+#[test]
+fn obligation_ids() uses alloc, io {
+    id(b"ledger::transfer#s14.overflow.2",b"ledger::transfer",b"overflow",true,1);
+    id(b"main::@example1#d.example.1",b"main::@example1",b"example",true,5);
+    each(b"m::f#s0.bounds.1",14,true);
+    each(b"ledger::transfer#overflow.1|ledger::transfer#s14.overflow.0|ledger::transfer#s014.overflow.1|ledger::transfer#s.overflow.1|ledger::transfer#x1.overflow.1|ledger::transfer#s1.nonsense.1|ledger::transfer#d.overflow|ledger::transfer#d.overflow.1.2|transfer#d.lemma.1|m::f#s4294967296.bounds.1|m::f",14,false);
+    // An inherent method of 0.2, which a 0.1 certificate refuses later.
+    cert_expect::that(!cert_names::id_is_01(b"a::b::c#d.lemma.1"));
+}
+
+#[test]
+fn class_families() uses alloc, io {
+    let mut only_02 = 0usize;
+    for c in 0usize..cert_names::CLASS_COUNT {
+        let name = cert_text::word(&cert_names::CLASSES,c);
+        let mut text = cert_text::copy(b"m::f#d.");
+        cert_text::put(&mut text,&name);
+        cert_text::put(&mut text,b".1");
+        cert_expect::that(cert_names::id_class(&text) == c);
+        if cert_names::class_is_02(c) { only_02 += 1; }
+    }
+    cert_expect::that(only_02 == 3);
+    id(b"m::f#d.shift.1",b"m::f",b"shift",true,1);
+    id(b"m::f#d.lemma.1",b"m::f",b"lemma",true,2);
+    id(b"m::f#d.termination.1",b"m::f",b"termination",true,3);
+    id(b"m::f#d.spec_wf.1",b"m::f",b"spec_wf",true,4);
+    let more = cert_text::word(&cert_names::CLASSES,cert_names::CLASS_COUNT);
+    cert_expect::text(&more,b"");
+}
+
+fn admits(text: &[u8], major: u32, minor: u32, patch: u32) -> bool uses alloc, io {
+    let mut r = cert_semver::range();
+    let problem = cert_semver::parse(&text,&mut r);
+    cert_expect::text(&problem,b"");
+    let v = cert_names::Version { major: major, minor: minor, patch: patch };
+    cert_semver::matches(&r,v)
+}
+
+#[test]
+fn ranges_compare_numeric_stable_package_versions() uses alloc, io {
+    cert_expect::that(admits(b"^0.2",0,2,15));
+    cert_expect::that(!admits(b"^0.2",0,3,0));
+    cert_expect::that(admits(b"1.2.3",1,10,0));
+    cert_expect::that(!admits(b"1.2.3",2,0,0));
+    cert_expect::that(admits(b"~1.10.2",1,10,11));
+    cert_expect::that(!admits(b"~1.10.2",1,11,0));
+    cert_expect::that(admits(b">=1.2, <1.11",1,10,0));
+    cert_expect::that(!admits(b">=1.2, <1.11",1,11,0));
+    cert_expect::that(admits(b"=2.0.1",2,0,1));
+    cert_expect::that(!admits(b"=2.0.1",2,0,2));
+    cert_expect::that(admits(b"1.*",1,1,0));
+    cert_expect::that(!admits(b"1.*",2,0,0));
+    cert_expect::that(admits(b"*",4294967295,0,0));
+    // Neither of these is a package version, so no range admits them.
+    each(b"4294967296.0.0|1.0.0-alpha|1.02.0",9,false);
+    // The largest numeral is not an omitted component.
+    cert_expect::that(!admits(b"=1.18446744073709551615",1,0,0));
+    cert_expect::that(!admits(b"^1.18446744073709551615",1,4294967295,0));
+}
+
+// Rows are `requirement:floor`, with an empty floor for none.
+fn floors(table: &[u8]) uses alloc, io {
+    let mut start = 0usize;
+    let mut colon = 0usize;
+    for i in 0usize..table.len()+1 {
+        if i < table.len() && table[i] == 58 { colon = i; }
+        if i < table.len() && table[i] != 124 { continue; }
+        let mut r = cert_semver::range();
+        let problem = cert_semver::parse(&table[start..colon],&mut r);
+        cert_expect::text(&problem,b"");
+        let mut got = cert_text::copy(&table[start..colon+1]);
+        match cert_semver::floor(&r) {
+            Some(v) => { cert_semver::put_version(&mut got,v); cert_expect::that(cert_semver::matches(&r,v)); },
+            None => {},
+        }
+        cert_expect::text(&got,&table[start..i]);
+        start = i+1;
+    }
+}
+
+#[test]
+fn range_floors_are_inclusive_declared_endpoints() uses alloc, io {
+    floors(b"1:1.0.0|1.2:1.2.0|1.2.3:1.2.3|^0.2:0.2.0|^0:0.0.0|^0.0.3:0.0.3|^1.2.3:1.2.3|~1.4:1.4.0|~1:1.0.0|~1.4.7:1.4.7|=2.3:2.3.0|=2:2.0.0|=2.3.4:2.3.4|>=1.1:1.1.0|>=1:1.0.0|>=1.*:1.0.0|1.2.*:1.2.0|1.*:1.0.0|1.x:1.0.0|1.*.*:1.0.0|>=4294967295.0.0:4294967295.0.0");
+    floors(b"*:|<2:|<=1.5:|>1.0:|>1.0.0:|>=1.0.0-alpha:|^1.2.3-rc.1:|=1.0.0-beta:|~1.4.0-pre:|4294967296.0.0:|=1.4294967296:");
+    floors(b">=1.2, <1.11:1.2.0|>=1.2, >=1.5:1.5.0|^1.2, >=1.4, <2:1.4.0|<2, ~1.4:1.4.0|=1.2.3, ^1.0:1.2.3|>1.0.0, >=1.0.1:1.0.1|>1.0, >=1.0.1:|>=1.0.0-alpha, >=1.0.0:1.0.0|^1.2, >1.5:|>=1.2, <1.2:|~1.4, =1.3:|>=2, <1:|>=1.0.0-alpha, <2:|>1.0, <2:|<1.5, <=2:");
+}
+
+fn refused(text: &[u8], wanted: &[u8]) uses alloc, io {
+    let mut r = cert_semver::range();
+    let problem = cert_semver::parse(&text,&mut r);
+    cert_expect::text(&problem,&wanted);
+}
+
+// The texts are those of the semver crate that the formats were defined with.
+#[test]
+fn requirements_that_do_not_parse() uses alloc, io {
+    refused(b"",b"unexpected end of input while parsing major version number");
+    refused(b">=1.0,,<2.0",b"unexpected character ',' while parsing major version number");
+    refused(b"^1.0 || ^2.0",b"expected comma after minor version number, found '|'");
+    refused(b"1.0.0 - 2.0.0",b"expected comma after patch version number, found '-'");
+    refused(b"latest",b"unexpected character 'l' while parsing major version number");
+    refused(b"1.02",b"invalid leading zero in minor version number");
+    refused(b"18446744073709551616",b"value of major version number exceeds u64::MAX");
+    refused(b"1.0.0-",b"empty identifier segment in pre-release identifier");
+    refused(b"1.0.0-01",b"invalid leading zero in pre-release identifier");
+    refused(b"1.0.0+a..b",b"empty identifier segment in build metadata");
+    refused(b"*, 1",b"wildcard req (*) must be the only comparator in the version req");
+    refused(b"1, x",b"wildcard req (x) must be the only comparator in the version req");
+    refused(b"* 1",b"unexpected character after wildcard in version req");
+    refused(b"1.*.2",b"unexpected character after wildcard in version req");
+    refused(b"1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1",b"excessive number of version comparators");
+}

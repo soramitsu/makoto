@@ -1,0 +1,644 @@
+// Look for one thin band on a full byte square. A learned order of points
+// runs until a second output appears. Then every band a quarter or half a
+// unit wide that agrees with the labels votes on the next point. Once these
+// bands agree, the ordinary radial search settles what is left. The list of
+// bands only chooses points. It never limits the fitted function.
+use probe::Frontier;
+use rings::Area;
+use rings::Data;
+use rings::NONE;
+use rings::STRIDE;
+
+const SIDE: usize = 256;
+const COUNT: usize = 65536;
+const REACH: usize = 128;
+const SPAN: usize = 257;
+
+pub const LONGEST: usize = 16384;
+pub const LEARNED: usize = 4096;
+
+pub const BUDGET: usize = 0;
+pub const AGREEMENT: usize = 1;
+pub const INFEASIBLE: usize = 2;
+pub const THIRD_OUTPUT: usize = 3;
+pub const ASKING: usize = 4;
+
+pub const COVER: usize = 0;
+pub const SPLIT: usize = 1;
+pub const BOUNDARY: usize = 2;
+pub const FIT: usize = 3;
+
+// One measurement and the reason for it, fixed before its answer. For the
+// kinds SPLIT and BOUNDARY, `candidates` bands were left, `votes` of them
+// expected the second output, and a unit of radius had `scale` ticks.
+#[derive(Copy)]
+pub struct Step {
+    pub index: usize,
+    pub label: u64,
+    pub kind: usize,
+    pub candidates: usize,
+    pub votes: usize,
+    pub scale: usize,
+}
+
+// All offsets from a center up to 128 units away, for each degree. Those of
+// one tick follow those of the tick below. Tick t holds the offsets with a
+// score above bounds[t - 1] and at most bounds[t], and ends before ends[t].
+struct Lattice {
+    scale: usize,
+    size: usize,
+    bounds: Vec<u64>,
+    ends: Vec<usize>,
+    offsets: Vec<u64>,
+}
+
+// The bands still possible. A band packs its center, outer tick, width,
+// degree and the class on it. tally + outside is the number of bands that
+// expect the second output at a point.
+struct Bank {
+    live: usize,
+    outside: i64,
+    bands: Vec<u64>,
+    tally: Vec<i64>,
+}
+
+// While `stop` is ASKING, answer the point at `next` with `tell`.
+pub struct Search {
+    pub stop: usize,
+    pub next: usize,
+    pub data: Data,
+    kind: usize,
+    candidates: usize,
+    votes: usize,
+    general: bool,
+    budget: usize,
+    order: Vec<u64>,
+    pow: Vec<u64>,
+    scratch: Vec<u64>,
+    seen: Vec<u64>,
+    front: Frontier,
+    grid: Lattice,
+    bank: Bank,
+}
+
+// v to the second, fourth or sixth power.
+fn raise(v: usize, degree: usize) -> u128 {
+    let square = (v as u128) * (v as u128);
+    let mut out = square;
+    for i in 0usize..degree { out = out * square; }
+    out
+}
+
+fn no_lattice() -> Lattice uses alloc {
+    let bounds: Vec<u64> = vec_new();
+    let ends: Vec<usize> = vec_new();
+    let offsets: Vec<u64> = vec_new();
+    Lattice { scale: 0, size: 0, bounds: bounds, ends: ends, offsets: offsets }
+}
+
+fn lattice(pow: &[u64], scale: usize) -> Lattice uses alloc {
+    let size = REACH * scale + 1;
+    let mut bounds = rings::numbers(3 * size);
+    let mut ends = rings::indices(3 * size);
+    let mut starts = rings::indices(3 * size);
+    let mut ticks = rings::indices(3 * SPAN * SPAN);
+    let mut kept = 0usize;
+    for d in 0usize..3 {
+        for t in 0usize..size { bounds[d * size + t] = (raise(t, d) / raise(scale, d)) as u64; }
+        for i in 0usize..SPAN * SPAN {
+            let z = pow[d * SIDE + draw::gap(i / SPAN, REACH)] + pow[d * SIDE + draw::gap(i % SPAN, REACH)];
+            let mut lo = 0usize;
+            let mut hi = size;
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if bounds[d * size + mid] < z { lo = mid + 1; } else { hi = mid; }
+            }
+            // The center itself and offsets out of reach are in no band.
+            if lo == size { lo = 0; }
+            ticks[d * SPAN * SPAN + i] = lo;
+            if lo > 0 {
+                ends[d * size + lo] = ends[d * size + lo] + 1;
+                kept += 1;
+            }
+        }
+    }
+    let mut sum = 0usize;
+    for i in 0usize..3 * size {
+        starts[i] = sum;
+        sum += ends[i];
+        ends[i] = sum;
+    }
+    let mut offsets = rings::numbers(kept);
+    for i in 0usize..3 * SPAN * SPAN {
+        if ticks[i] > 0 {
+            let slot = i / (SPAN * SPAN) * size + ticks[i];
+            offsets[starts[slot]] = (i % (SPAN * SPAN)) as u64;
+            starts[slot] = starts[slot] + 1;
+        }
+    }
+    Lattice { scale: scale, size: size, bounds: bounds, ends: ends, offsets: offsets }
+}
+
+fn pack(h: usize, k: usize, degree: usize, tick: usize, wide: usize, class: usize) -> u64 {
+    (h + 256 * k + 65536 * degree + 262144 * wide + 524288 * class + 1048576 * tick) as u64
+}
+fn center_x(band: u64) -> usize { (band % 256) as usize }
+fn center_y(band: u64) -> usize { (band / 256 % 256) as usize }
+fn degree_of(band: u64) -> usize { (band / 65536 % 4) as usize }
+fn class_of(band: u64) -> usize { (band / 524288 % 2) as usize }
+fn outer(grid: &Lattice, band: u64) -> usize { degree_of(band) * grid.size + ((band / 1048576) as usize) }
+fn inner(grid: &Lattice, band: u64) -> usize {
+    let width = if band / 262144 % 2 == 1 { grid.scale / 2 } else { grid.scale / 4 };
+    outer(&grid, band) - width
+}
+
+fn score(pow: &[u64], band: u64, i: usize) -> u64 {
+    rings::score(&pow, degree_of(band) * SIDE, center_x(band), center_y(band), i % SIDE, i / SIDE)
+}
+
+fn expected(grid: &Lattice, pow: &[u64], band: u64, i: usize) -> usize {
+    let z = score(&pow, band, i);
+    if z > grid.bounds[inner(&grid, band)] && z <= grid.bounds[outer(&grid, band)] { return class_of(band); }
+    1 - class_of(band)
+}
+
+// Only the points on the band change. When the band has the first output,
+// all others count for the second one instead.
+fn vote(bank: &mut Bank, grid: &Lattice, band: u64, weight: i64) {
+    let mut amount = weight;
+    if class_of(band) == 0 {
+        bank.outside += weight;
+        amount = -weight;
+    }
+    let h = center_x(band);
+    let k = center_y(band);
+    for i in grid.ends[inner(&grid, band)]..grid.ends[outer(&grid, band)] {
+        let offset = grid.offsets[i] as usize;
+        let x = h + offset / SPAN;
+        let y = k + offset % SPAN;
+        if x >= REACH && x < REACH + SIDE && y >= REACH && y < REACH + SIDE {
+            let at = (x - REACH) + SIDE * (y - REACH);
+            bank.tally[at] = bank.tally[at] + amount;
+        }
+    }
+}
+
+fn add(bank: &mut Bank, grid: &Lattice, band: u64) uses alloc {
+    if bank.live < bank.bands.len() { bank.bands[bank.live] = band; }
+    else {
+        assert vec_try_reserve(&mut bank.bands, 1);
+        vec_push(&mut bank.bands, band);
+    }
+    bank.live += 1;
+    vote(&mut bank, &grid, band, 1);
+}
+
+fn points_of(data: &Data, class: usize, wanted: bool) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..data.points.len() {
+        let point = data.points[i] as usize;
+        if (point / 65536 == class) == wanted {
+            assert vec_try_reserve(&mut out, 1);
+            vec_push(&mut out, point % 65536);
+        }
+    }
+    out
+}
+
+// List every band that agrees with the labels. Either output can be the one
+// on the band, since the first point may already lie on it. The band must
+// pass through the first point with its output, which leaves one center for
+// each offset.
+fn fill(bank: &mut Bank, grid: &Lattice, pow: &[u64], data: &Data) uses alloc {
+    bank.live = 0;
+    bank.outside = 0;
+    for i in 0usize..COUNT { bank.tally[i] = 0; }
+    let size = grid.size;
+    let half = grid.scale / 2;
+    for turn in 0usize..2 {
+        let class = 1 - turn;
+        let inside = points_of(&data, class, true);
+        let outside = points_of(&data, class, false);
+        let x = inside[0] % SIDE;
+        let y = inside[0] / SIDE;
+        for d in 0usize..3 {
+            for k in 1usize..size {
+                let top = if k + half - 1 < size { k + half - 1 } else { size - 1 };
+                let largest = grid.bounds[d * size + top];
+                let bottom = if k > half { k - half } else { 0 };
+                let smallest = grid.bounds[d * size + bottom];
+                for o in grid.ends[d * size + k - 1]..grid.ends[d * size + k] {
+                    let offset = grid.offsets[o] as usize;
+                    // Move both axes by one side to stay above zero.
+                    let u = x + SIDE + REACH - offset / SPAN;
+                    let w = y + SIDE + REACH - offset % SPAN;
+                    if u >= SIDE && u < 2 * SIDE && w >= SIDE && w < 2 * SIDE {
+                        let h = u - SIDE;
+                        let v = w - SIDE;
+                        // The scores that the band has to cover.
+                        let mut low = grid.bounds[d * size + k - 1];
+                        let mut high = grid.bounds[d * size + k];
+                        let mut good = true;
+                        let mut j = 1usize;
+                        while good && j < inside.len() {
+                            let z = rings::score(&pow, d * SIDE, h, v, inside[j] % SIDE, inside[j] / SIDE);
+                            good = z > smallest && z <= largest;
+                            if good && z - 1 < low { low = z - 1; }
+                            if z > high { high = z; }
+                            j += 1;
+                        }
+                        if good { widths(&mut bank, &grid, &pow, &outside, inside.len(), pack(h, v, d, 0, 0, class), k, low, high); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Try both widths and every outer tick for one center and degree.
+fn widths(bank: &mut Bank, grid: &Lattice, pow: &[u64], outside: &[usize], needed: usize, base: u64, k: usize, low: u64, high: u64) uses alloc {
+    let row = degree_of(base) * grid.size;
+    for wide in 0usize..2 {
+        let width = grid.scale / (4 - 2 * wide);
+        let first = if k > width { k } else { width };
+        for t in first..k + width {
+            if t < grid.size && grid.bounds[row + t - width] <= low && grid.bounds[row + t] >= high {
+                let lo = grid.bounds[row + t - width];
+                let hi = grid.bounds[row + t];
+                let mut good = needed <= grid.ends[row + t] - grid.ends[row + t - width];
+                let mut j = 0usize;
+                while good && j < outside.len() {
+                    let z = score(&pow, base, outside[j]);
+                    good = z <= lo || z > hi;
+                    j += 1;
+                }
+                if good { add(&mut bank, &grid, base + pack(0, 0, 0, t, wide, 0)); }
+            }
+        }
+    }
+}
+
+// Drop the bands that expected another answer.
+fn keep(bank: &mut Bank, grid: &Lattice, pow: &[u64], i: usize, class: usize) {
+    let count = bank.live;
+    let mut live = 0usize;
+    for j in 0usize..count {
+        let band = bank.bands[j];
+        if expected(&grid, &pow, band, i) == class {
+            bank.bands[live] = band;
+            live += 1;
+        } else { vote(&mut bank, &grid, band, -1); }
+    }
+    bank.live = live;
+}
+
+// The unmeasured point that splits the bands most evenly.
+fn split(bank: &Bank, seen: &[u64]) -> usize {
+    let mut best = 0usize;
+    let mut next = NONE;
+    for i in 0usize..COUNT {
+        let yes = (bank.outside + bank.tally[i]) as usize;
+        let no = bank.live - yes;
+        let balance = if yes < no { yes } else { no };
+        if seen[i] == 0 && balance > best {
+            best = balance;
+            next = i;
+        }
+    }
+    next
+}
+
+// All bands left give the same labels. Measure the nearest scores on both
+// sides of each edge before asking for agreement among all radial fits.
+fn edge(bank: &Bank, grid: &Lattice, pow: &[u64], seen: &[u64]) -> usize {
+    if bank.live == 0 { return NONE; }
+    let band = bank.bands[0];
+    let ends = [grid.bounds[inner(&grid, band)], grid.bounds[outer(&grid, band)]];
+    let mut gaps = [u64::MAX; 4];
+    let mut at = [0usize; 4];
+    for i in 0usize..COUNT {
+        let z = score(&pow, band, i);
+        for j in 0usize..2 {
+            let beyond = z > ends[j];
+            let side = if beyond { 2 * j + 1 } else { 2 * j };
+            let gap = if beyond { z - ends[j] } else { ends[j] - z };
+            // One measured point with this score settles that side.
+            if gap < gaps[side] || (gap == gaps[side] && seen[i] != 0 && seen[at[side]] == 0) {
+                gaps[side] = gap;
+                at[side] = i;
+            }
+        }
+    }
+    for side in 0usize..4 {
+        if gaps[side] != u64::MAX && seen[at[side]] == 0 { return at[side]; }
+    }
+    NONE
+}
+
+// A sample of the coordinates cannot establish agreement. Compare the first
+// one with all others in groups.
+fn compare(front: &Frontier, pow: &[u64], data: &Data, seen: &[u64], scratch: &mut [u64]) -> usize uses alloc {
+    let area = rings::square(SIDE);
+    let group = probe::LIMIT - 1;
+    let mut profiles = rings::numbers((group + 1) * STRIDE);
+    let mut from = 1usize;
+    while from < front.live {
+        let count = if front.live - from < group { front.live - from } else { group };
+        for j in 0usize..count {
+            rings::describe(&pow, area, front.axes[from + j], &data.points, &mut scratch, &mut profiles, j * STRIDE);
+        }
+        rings::describe(&pow, area, front.axes[0], &data.points, &mut scratch, &mut profiles, count * STRIDE);
+        let mut best = 0u64;
+        let mut next = NONE;
+        for i in 0usize..COUNT {
+            if seen[i] == 0 {
+                let found = votes::dispute(&pow, &profiles, count + 1, i % SIDE, i / SIDE);
+                if found > best {
+                    best = found;
+                    next = i;
+                }
+            }
+        }
+        if next != NONE { return next; }
+        from += count;
+    }
+    NONE
+}
+
+fn reverse(points: &mut [u64]) {
+    let n = points.len();
+    for i in 0usize..n / 2 {
+        let held = points[i];
+        points[i] = points[n - 1 - i];
+        points[n - 1 - i] = held;
+    }
+}
+
+// Name the next point, or stop at agreement.
+fn choose(s: &mut Search, measured: usize) uses alloc {
+    s.next = NONE;
+    s.candidates = 0;
+    s.votes = 0;
+    if s.data.values.len() < 2 {
+        s.kind = COVER;
+        s.next = s.order[measured] as usize;
+        return;
+    }
+    if !s.general {
+        if s.grid.scale == 0 {
+            s.grid = lattice(&s.pow, 4);
+            fill(&mut s.bank, &s.grid, &s.pow, &s.data);
+        }
+        if s.grid.scale == 4 && s.bank.live == 0 {
+            s.grid = lattice(&s.pow, 16);
+            fill(&mut s.bank, &s.grid, &s.pow, &s.data);
+        }
+        s.kind = SPLIT;
+        s.next = split(&s.bank, &s.seen);
+        if s.next == NONE {
+            s.kind = BOUNDARY;
+            s.next = edge(&s.bank, &s.grid, &s.pow, &s.seen);
+        }
+        if s.next != NONE {
+            s.candidates = s.bank.live;
+            s.votes = (s.bank.outside + s.bank.tally[s.next]) as usize;
+            return;
+        }
+        s.general = true;
+        // The latest points say the most, and a fit looks at them first.
+        reverse(&mut s.data.points);
+    }
+    s.kind = FIT;
+    let area = rings::square(SIDE);
+    if !probe::update(&mut s.front, &s.pow, area, &s.data.points, &mut s.scratch) {
+        s.stop = INFEASIBLE;
+        return;
+    }
+    s.next = probe::dispute(&s.front, &s.pow, area, &s.data, &s.seen, &mut s.scratch);
+    if s.next == NONE && s.front.live > probe::LIMIT {
+        s.next = compare(&s.front, &s.pow, &s.data, &s.seen, &mut s.scratch);
+    }
+    if s.next == NONE { s.stop = AGREEMENT; }
+}
+
+// The order holds different points x + 256*y and covers the budget.
+pub fn start(points: &[u64], budget: usize) -> Search uses alloc {
+    assert budget >= 2 && budget <= LONGEST && budget <= points.len();
+    let area = rings::square(SIDE);
+    let mut seen = rings::numbers(COUNT);
+    let mut order = rings::numbers(points.len());
+    for i in 0usize..points.len() {
+        assert seen[points[i] as usize] == 0;
+        seen[points[i] as usize] = 1;
+        order[i] = points[i];
+    }
+    for i in 0usize..COUNT { seen[i] = 0; }
+    let first = order[0] as usize;
+    let data = rings::empty();
+    let pow = rings::powers();
+    let scratch = rings::numbers(budget);
+    let front = probe::frontier(area);
+    let grid = no_lattice();
+    let bands: Vec<u64> = vec_new();
+    let mut tally: Vec<i64> = vec_new();
+    assert vec_try_reserve(&mut tally, COUNT);
+    for i in 0usize..COUNT { vec_push(&mut tally, 0i64); }
+    let bank = Bank { live: 0, outside: 0, bands: bands, tally: tally };
+    Search { stop: ASKING, next: first, data: data, kind: COVER, candidates: 0, votes: 0, general: false,
+        budget: budget, order: order, pow: pow, scratch: scratch, seen: seen, front: front, grid: grid, bank: bank }
+}
+
+pub fn tell(s: &mut Search, steps: &mut Vec<Step>, label: u64) uses alloc {
+    assert s.stop == ASKING && s.seen[s.next] == 0;
+    let at = s.next;
+    let scale = if s.kind == SPLIT || s.kind == BOUNDARY { s.grid.scale } else { 0 };
+    let row = Step { index: at, label: label, kind: s.kind, candidates: s.candidates, votes: s.votes, scale: scale };
+    assert vec_try_reserve(&mut steps, 1);
+    vec_push(&mut steps, row);
+    s.seen[at] = 1;
+    s.next = NONE;
+    let known = rings::push(&mut s.data, at % SIDE, at / SIDE, label);
+    if !known || s.data.values.len() > 2 { s.stop = THIRD_OUTPUT; return; }
+    if !s.general && s.grid.scale != 0 {
+        let class = if label == s.data.values[0] { 0usize } else { 1 };
+        keep(&mut s.bank, &s.grid, &s.pow, at, class);
+    }
+    if steps.len() < s.budget { choose(&mut s, steps.len()); return; }
+    s.stop = BUDGET;
+    if !s.general { reverse(&mut s.data.points); }
+}
+
+// The learned order, moved by an offset that wraps around on each axis.
+// Fitted distances never wrap.
+pub fn subunit(dx: usize, dy: usize) -> Vec<u64> uses alloc {
+    let mut out = rings::numbers(LEARNED);
+    for i in 0usize..LEARNED {
+        let v = order::ORDER[i] as usize;
+        out[i] = ((v % SIDE + dx) % SIDE + SIDE * ((v / SIDE + dy) % SIDE)) as u64;
+    }
+    out
+}
+
+// The order learned for clipped bands, then its quarter turns without
+// repeats and an odd stride for the last few places.
+pub fn clipped() -> Vec<u64> uses alloc {
+    let mut seen = rings::numbers(COUNT);
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, LONGEST);
+    for i in 0usize..4 * LEARNED + COUNT {
+        let mut at = 0usize;
+        if i < 4 * LEARNED {
+            at = clipped::ORDER[i % LEARNED] as usize;
+            for turn in 0usize..i / LEARNED { at = (SIDE - 1 - at / SIDE) + SIDE * (at % SIDE); }
+        } else { at = (i - 4 * LEARNED) * 40503 % COUNT; }
+        if seen[at] == 0 && out.len() < LONGEST {
+            seen[at] = 1;
+            vec_push(&mut out, at as u64);
+        }
+    }
+    out
+}
+
+fn run(labels: &[u64], order: &[u64], budget: usize, steps: &mut Vec<Step>) -> Search uses alloc {
+    let mut s = start(&order, budget);
+    while s.stop == ASKING {
+        let label = labels[s.next];
+        tell(&mut s, &mut steps, label);
+    }
+    s
+}
+
+#[test]
+fn orders_hold_distinct_points_and_shifts_wrap() uses alloc {
+    let moved = subunit(255, 3);
+    assert moved.len() == LEARNED && moved[0] == 126 + 130 * 256;
+    let mut seen = rings::numbers(COUNT);
+    let long = clipped();
+    assert long.len() == LONGEST && long[0] == 127 + 127 * 256;
+    for i in 0usize..LONGEST {
+        assert seen[long[i] as usize] == 0;
+        seen[long[i] as usize] = 1;
+    }
+}
+
+#[test]
+fn equal_answers_use_the_whole_budget_in_order() uses alloc {
+    let mut labels = rings::numbers(COUNT);
+    for i in 0usize..COUNT { labels[i] = 2; }
+    let moved = subunit(255, 3);
+    let mut steps: Vec<Step> = vec_new();
+    let s = run(&labels, &moved, LEARNED, &mut steps);
+    assert s.stop == BUDGET && steps.len() == LEARNED;
+    for i in 0usize..LEARNED {
+        let step = steps[i];
+        assert step.kind == COVER && step.index == moved[i] as usize && step.candidates == 0 && step.scale == 0;
+    }
+    let long = clipped();
+    let mut more: Vec<Step> = vec_new();
+    let t = run(&labels, &long, LONGEST, &mut more);
+    assert t.stop == BUDGET && more.len() == LONGEST;
+}
+
+#[test]
+fn a_third_output_stops_the_search() uses alloc {
+    let mut labels = rings::numbers(COUNT);
+    let order = subunit(0, 0);
+    for i in 0usize..3 { labels[order[i] as usize] = (i + 1) as u64; }
+    // The third point is the split, so give every other point a new label.
+    for i in 0usize..COUNT { if labels[i] == 0 { labels[i] = 3; } }
+    let mut steps: Vec<Step> = vec_new();
+    let s = run(&labels, &order, 4, &mut steps);
+    assert s.stop == THIRD_OUTPUT && steps.len() == 3;
+}
+
+// The first point lies on a narrow band and the second one outside.
+#[test]
+fn splits_follow_both_orientations_to_the_exact_band() uses alloc {
+    let pow = rings::powers();
+    let area = rings::square(SIDE);
+    let mut labels = rings::numbers(COUNT);
+    let mut turned = rings::numbers(COUNT);
+    for i in 0usize..COUNT {
+        let z = rings::score(&pow, 0, 187, 182, i % SIDE, i / SIDE);
+        labels[i] = 7;
+        if z > 3906 && z <= 3937 { labels[i] = 2; }
+        turned[i] = 9 - labels[i];
+    }
+    let mut order = rings::numbers(128);
+    order[0] = 128 + 203 * 256;
+    for i in 1usize..128 { order[i] = (i - 1) as u64; }
+    let mut steps: Vec<Step> = vec_new();
+    let s = run(&labels, &order, 128, &mut steps);
+    assert s.stop == AGREEMENT && steps.len() > 5;
+    let a = steps[0];
+    let b = steps[1];
+    let c = steps[2];
+    assert a.label == 2 && b.label == 7 && c.kind == SPLIT;
+    for i in 2usize..steps.len() {
+        let step = steps[i];
+        if step.kind == SPLIT {
+            assert step.votes > 0 && step.votes < step.candidates;
+            if i + 1 < steps.len() {
+                let after = steps[i + 1];
+                let left = if step.label == 7 { step.votes } else { step.candidates - step.votes };
+                assert after.scale != step.scale || after.candidates == left;
+            }
+        }
+    }
+    let mut early: Vec<Step> = vec_new();
+    let t = run(&turned, &order, 5, &mut early);
+    assert t.stop == BUDGET && early.len() == 5;
+    for i in 0usize..5 {
+        let x = steps[i];
+        let y = early[i];
+        assert x.index == y.index && x.candidates == y.candidates && x.votes == y.votes;
+    }
+    let mut scratch = rings::numbers(128);
+    let axis = rings::fit(&pow, area, &s.data, &mut scratch);
+    let mut profile = rings::numbers(STRIDE);
+    rings::describe(&pow, area, axis, &s.data.points, &mut scratch, &mut profile, 0);
+    for i in 0usize..COUNT { assert s.data.values[rings::predict(&pow, &profile, i % SIDE, i / SIDE)] == labels[i]; }
+}
+
+// Compare the packed lattice and the running totals with direct scores.
+#[test]
+fn bands_and_totals_match_direct_scores() uses alloc {
+    let pow = rings::powers();
+    let area = rings::square(SIDE);
+    let mut data = rings::empty();
+    assert rings::push(&mut data, 60, 200, 1) && rings::push(&mut data, 90, 180, 0) && rings::push(&mut data, 61, 201, 0);
+    for pass in 0usize..2 {
+        let grid = lattice(&pow, 4 + 12 * pass);
+        for i in 0usize..3 * grid.size {
+            let t = i % grid.size;
+            for j in (if i == 0 { 0usize } else { grid.ends[i - 1] })..grid.ends[i] {
+                let offset = grid.offsets[j] as usize;
+                let z = rings::score(&pow, i / grid.size * SIDE, REACH, REACH, offset / SPAN, offset % SPAN);
+                assert t > 0 && z <= grid.bounds[i] && z > grid.bounds[i - 1];
+            }
+        }
+        // Few points leave many bands, so add enough to thin them out.
+        for i in 0usize..40 * pass { assert rings::push(&mut data, (i * 37 + 5) % 256, (i * 91 + 11) % 256, 0); }
+        let mut tally: Vec<i64> = vec_new();
+        assert vec_try_reserve(&mut tally, COUNT);
+        for i in 0usize..COUNT { vec_push(&mut tally, 0i64); }
+        let bands: Vec<u64> = vec_new();
+        let mut bank = Bank { live: 0, outside: 0, bands: bands, tally: tally };
+        fill(&mut bank, &grid, &pow, &data);
+        assert bank.live > 0;
+        for j in 0usize..bank.live {
+            for i in 0usize..data.points.len() {
+                let point = data.points[i] as usize;
+                assert expected(&grid, &pow, bank.bands[j], point % 65536) == point / 65536;
+            }
+        }
+        keep(&mut bank, &grid, &pow, 70 + 256 * 215, 0);
+        for n in 0usize..64 {
+            let i = (n * 4099 + 17 * pass) % COUNT;
+            let mut yes = 0i64;
+            for j in 0usize..bank.live { if expected(&grid, &pow, bank.bands[j], i) == 1 { yes += 1; } }
+            assert bank.outside + bank.tally[i] == yes;
+        }
+        assert rings::size(area) == COUNT;
+    }
+}

@@ -1,0 +1,100 @@
+// Teachers for the standalone memory checks. A different client supplies
+// its own Teacher and query function. Only this module knows the targets.
+pub const TWELVE: usize = 0;
+pub const QUADRATIC: usize = 1;
+pub const THRESHOLD: usize = 2;
+pub const HIDDEN: usize = 3;
+pub const GUARD: usize = 4;
+pub const REVERSED: usize = 5;
+pub const CONSTANT: usize = 6;
+pub const INVERT: usize = 7;
+pub const CANCEL: usize = 8;
+pub const LARGE_OFFSET: usize = 9;
+
+pub const IDENTITY: usize = 10;
+pub const TOO_LARGE: usize = 11;
+pub const CANCELLATION: usize = 12;
+pub const NARROW: usize = 13;
+pub const ALTERNATING: usize = 14;
+pub const SQUARE: usize = 15;
+
+pub struct Teacher {
+    kind: usize,
+    table: Vec<u64>,
+    pub calls: usize,
+    pub fail_at: usize,
+    pub digest: u64,
+    pub capture: bool,
+    pub trace: Vec<u64>,
+}
+
+pub const INITIAL: u64 = 14695981039346656037;
+pub fn mix(h: u64, x: u64) -> u64 { (h ^ x) *% 1099511628211 }
+
+pub fn make(kind: usize) -> Teacher uses alloc {
+    let mut table: Vec<u64> = vec_new();
+    if kind == TWELVE {
+        // Changing any one field at zero must change the same output bit.
+        let mut state = 99u64;
+        assert vec_try_reserve(&mut table, 4096);
+        for i in 0usize..4096 {
+            state = state *% 6364136223846793005 +% 1;
+            vec_push(&mut table, state >> 32);
+        }
+        table[0] &= !1u64;
+        for i in 0usize..12 { table[1usize << (i as u32)] |= 1; }
+    }
+    let t = Teacher { kind: kind, table: table, calls: 0, fail_at: 0, digest: INITIAL,
+                      capture: false, trace: vec_new() };
+    t
+}
+
+// Assemble the little-endian input bits independently of the fitted
+// memory's axis order and last-coordinate-fastest page addressing.
+fn bits(row: &[u64]) -> u64 {
+    let mut value = 0u64;
+    let mut i = row.len();
+    while i > 0 {
+        i -= 1;
+        value = 2*value + row[i];
+    }
+    value
+}
+
+pub fn label(t: &Teacher, row: &[u64]) -> u64 {
+    let x = row[0];
+    if t.kind == TWELVE { return t.table[bits(&row) as usize]; }
+    if t.kind == QUADRATIC { return (x*x+109*x+67)%251; }
+    if t.kind == THRESHOLD { return if x < 1000003 { 0 } else { 901 }; }
+    if t.kind == HIDDEN { return if x == 197 { 4 } else { x }; }
+    if t.kind == GUARD { return if row[3] == 0 { x } else { x & !row[2] }; }
+    if t.kind == REVERSED { return if row[3] == 0 { row[2] } else { row[2] & !x }; }
+    if t.kind == CONSTANT { return 87; }
+    if t.kind == INVERT { return !x; }
+    if t.kind == CANCEL { return x ^ row[1]; }
+    if t.kind == LARGE_OFFSET { return if x%2 == 0 { u64::MAX } else { 0 }; }
+    if t.kind == IDENTITY { return x; }
+    if t.kind == TOO_LARGE { return 256; }
+    if t.kind == CANCELLATION {
+        return if row[1] == 0 || (x == 1 && row[2] == 0) { 1 } else { 0 };
+    }
+    if t.kind == NARROW { return if 1024 < x && x < 65535 { 1 } else { 0 }; }
+    if t.kind == ALTERNATING { return x%2; }
+    assert t.kind == SQUARE;
+    let n = bits(&row);
+    n*n
+}
+
+pub fn query(t: &mut Teacher, row: &[u64]) -> Option<u64> uses alloc {
+    t.calls += 1;
+    if t.calls == t.fail_at { return None; }
+    let y = label(&t, &row);
+    if t.capture { assert vec_try_reserve(&mut t.trace, row.len()+1); }
+    for j in 0usize..row.len() {
+        t.digest = mix(t.digest, row[j]);
+        if t.capture { vec_push(&mut t.trace, row[j]); }
+    }
+    t.digest = mix(t.digest, y);
+    if t.capture { vec_push(&mut t.trace, y); }
+    Some(y)
+}

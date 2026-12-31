@@ -1,0 +1,606 @@
+// Byte message passing with signed node and edge projections.
+// Reserve eight weights for each projection, then eight triples of
+// (own, incoming, bias), followed by both channel counts and depth.
+// Signed parameters have 255 added, including all zero padding.
+use readout::Loss;
+
+pub const WORDS: usize = 43;
+
+fn initial(model: &mut [u64], nodes: usize, edges: usize, depth: usize, own: u64) {
+    for i in 0usize..40 { model[i] = 255; }
+    for i in 0usize..nodes { model[i] = 256; }
+    for i in 0usize..edges { model[8+i] = 256; }
+    for k in 0usize..depth {
+        model[16+3*k] = 255+own;
+        model[17+3*k] = 256;
+    }
+    model[40] = nodes as u64;
+    model[41] = edges as u64;
+    model[42] = depth as u64;
+}
+
+fn copy(src: &[u64], dst: &mut [u64]) {
+    for i in 0usize..WORDS { dst[i] = src[i]; }
+}
+
+fn weight(value: u64) -> bool { value >= 253 && value <= 257 }
+
+fn valid(model: &[u64]) -> bool {
+    if model.len() != WORDS || model[40] == 0 || model[40] > 8 || model[41] > 8
+        || model[42] == 0 || model[42] > 8 { return false; }
+    for i in 0usize..(model[40] as usize) { if !weight(model[i]) { return false; } }
+    for i in 0usize..(model[41] as usize) { if !weight(model[8+i]) { return false; } }
+    for k in 0usize..(model[42] as usize) {
+        let at = 16+3*k;
+        if !weight(model[at]) || !weight(model[at+1]) || model[at+1] == 255 || model[at+2] > 510 {
+            return false;
+        }
+    }
+    true
+}
+
+fn clip(x: i64) -> u64 {
+    if x < 0 { return 0; }
+    if x > 255 { return 255; }
+    x as u64
+}
+
+fn project(model: &[u64], start: usize, channels: usize, value: u64) -> i64 {
+    let mut sum = 0i64;
+    for i in 0usize..channels {
+        let x = (value >> ((8*i) as u32)) & 255;
+        sum += ((model[start+i] as i64)-255)*(x as i64);
+    }
+    sum
+}
+
+// Workspace for current states, incoming sums and signed edge offsets.
+// Eight signed terms have magnitude at most 4080. Add this offset for
+// storage and undo it before clipping each message individually.
+fn inputs(g: &[u64], model: &[u64], work: &mut [u64]) -> u64 {
+    let n = g[0] as usize;
+    let m = g[1] as usize;
+    let root = g[2] as usize;
+    let nodes = model[40] as usize;
+    let edges = model[41] as usize;
+    let depth = model[42] as usize;
+    for i in 0usize..n { work[i] = clip(project(&model,0,nodes,g[4+i])); }
+    for j in 0usize..m { work[2*n+j] = (4080+project(&model,8,edges,g[5+n+2*j])) as u64; }
+    for k in 0usize..depth {
+        let last = k+1 == depth;
+        if last { work[n+root] = 0; }
+        else {
+            for i in 0usize..n { work[n+i] = 0; }
+        }
+        // Finish the scatter before writing any state, even for a loop
+        // or several parallel edges with different features.
+        for j in 0usize..m {
+            let edge = g[4+n+2*j];
+            let dst = (edge/65536) as usize;
+            if last && dst != root { continue; }
+            let src = (edge%65536) as usize;
+            let message = (work[src] as i64)+(work[2*n+j] as i64)-4080;
+            work[n+dst] += clip(message);
+        }
+        // Only one root update is needed in the final round. Cache its
+        // inputs for all last-layer trials. The sum fits in 20 bits.
+        if last { return work[root] | (work[n+root] << 8); }
+        let at = 16+3*k;
+        let own = (model[at] as i64)-255;
+        let incoming = (model[at+1] as i64)-255;
+        let bias = (model[at+2] as i64)-255;
+        for i in 0usize..n {
+            work[i] = clip(own*(work[i] as i64)+incoming*(work[n+i] as i64)+bias);
+        }
+    }
+    return 0;
+}
+
+fn dot(row: u64, own: i64, incoming: i64) -> i64 {
+    own*((row & 255) as i64)+incoming*(((row >> 8) & 1048575) as i64)
+}
+
+pub fn predict(g: &[u64], model: &[u64]) -> Option<u8> uses alloc {
+    if !valid(&model) || !data::valid(&g,model[40] as usize,model[41] as usize) { return None; }
+    let mut work = [0u64;12288];
+    let row = inputs(&g,&model,&mut work);
+    let head = 16+3*((model[42] as usize)-1);
+    let z = dot(row,(model[head] as i64)-255,(model[head+1] as i64)-255);
+    Some(clip(z+(model[head+2] as i64)-255) as u8)
+}
+
+fn magnitude(x: i64) -> u64 {
+    if x < 0 { return (-x) as u64; }
+    x as u64
+}
+
+fn cost(own: i64, incoming: i64, bias: i64) -> u64 {
+    magnitude(own)+magnitude(incoming-1)+magnitude(bias)
+}
+
+// Each interior label fixes a bias. Clipped endpoints constrain one
+// side only. If the constraints conflict, try the mean interior residual
+// or the midpoint when every target is an endpoint.
+fn adjustment(rows: &[u64], own: i64, incoming: i64) -> i64 {
+    let mut low = -255i64;
+    let mut high = 255i64;
+    let mut sum = 0i64;
+    let mut count = 0i64;
+    for i in 0usize..rows.len() {
+        let row = rows[i];
+        let label = (row >> 32) as i64;
+        let mut d = label-dot(row,own,incoming);
+        if d < -255 { d = -255; }
+        if d > 255 { d = 255; }
+        if label != 0 && low < d { low = d; }
+        if label != 255 && high > d { high = d; }
+        if label != 0 && label != 255 {
+            sum += d;
+            count += 1;
+        }
+    }
+    if low <= high {
+        if low > 0 { return low; }
+        if high < 0 { return high; }
+        return 0;
+    }
+    if count > 0 { return sum/count; }
+    (low+high)/2
+}
+
+// Score actual byte predictions. Among equally accurate layers prefer
+// weights and bias closest to plain forwarding (0, 1, 0).
+fn last_layer(rows: &[u64], model: &mut [u64], at: usize) -> Loss {
+    let mut best = Loss { squared: u64::MAX, max: 255, cost: u64::MAX };
+    for a in 0usize..5 {
+        let own = readout::weight(a);
+        for b in 1usize..5 {
+            let incoming = readout::weight(b);
+            let offset = adjustment(&rows,own,incoming);
+            for pass in 0usize..2 {
+                if pass == 1 && offset == 0 { break; }
+                let bias = if pass == 0 { 0i64 } else { offset };
+                let mut loss = Loss { squared: 0, max: 0, cost: cost(own,incoming,bias) };
+                for i in 0usize..rows.len() {
+                    let row = rows[i];
+                    let predicted = clip(dot(row,own,incoming)+bias);
+                    let error = magnitude((predicted as i64)-((row >> 32) as i64));
+                    loss.squared += error*error;
+                    if error > loss.max { loss.max = error; }
+                    if loss.squared > best.squared { break; }
+                }
+                if readout::better(loss,best) {
+                    best = loss;
+                    model[at] = (own+255) as u64;
+                    model[at+1] = (incoming+255) as u64;
+                    model[at+2] = (bias+255) as u64;
+                    if loss.squared == 0 && loss.cost == 0 { return best; }
+                }
+            }
+        }
+    }
+    best
+}
+
+fn evaluate(graphs: &[u64], ids: &[usize], work: &mut [u64], model: &mut [u64]) -> Loss {
+    for i in 0usize..ids.len() {
+        let start = ids[i];
+        let stop = start+data::length(&graphs,start);
+        let row = inputs(&graphs[start..stop],&model,&mut work);
+        work[12288+i] = row | (graphs[start+3] << 32);
+    }
+    let depth = model[42] as usize;
+    let mut loss = last_layer(&work[12288..12288+ids.len()],&mut model,16+3*(depth-1));
+    for k in 0usize..(depth-1) {
+        let at = 16+3*k;
+        loss.cost += cost((model[at] as i64)-255,(model[at+1] as i64)-255,(model[at+2] as i64)-255);
+    }
+    for block in 0usize..2 {
+        for i in 0usize..(model[40+block] as usize) {
+            loss.cost += magnitude((model[8*block+i] as i64)-255);
+        }
+    }
+    loss
+}
+
+fn consider(graphs: &[u64], ids: &[usize], work: &mut [u64], trial: &mut [u64],
+            model: &mut [u64], score: Loss) -> Loss {
+    let loss = evaluate(&graphs,&ids,&mut work,&mut trial);
+    if readout::better(loss,score) {
+        copy(&trial,&mut model);
+        return loss;
+    }
+    score
+}
+
+fn slot(j: usize, nodes: usize) -> usize {
+    if j < nodes { return j; }
+    8+j-nodes
+}
+
+fn coefficient(i: usize) -> u64 { (255+readout::weight(i)) as u64 }
+
+// Tune the projections, then each hidden layer. Both bias directions
+// start at the same point even when the first wins.
+fn refine(graphs: &[u64], ids: &[usize], work: &mut [u64], model: &mut [u64], start: Loss) {
+    let n = model[40] as usize;
+    let width = n+(model[41] as usize);
+    let depth = model[42] as usize;
+    let mut trial = [0u64;43];
+    let mut score = start;
+    for sweep in 0usize..3 {
+        let before = score;
+        for j in 0usize..width {
+            copy(&model,&mut trial);
+            for i in 0usize..5 {
+                trial[slot(j,n)] = coefficient(i);
+                score = consider(&graphs,&ids,&mut work,&mut trial,&mut model,score);
+            }
+        }
+        for k in 0usize..(depth-1) {
+            let at = 16+3*k;
+            copy(&model,&mut trial);
+            for a in 0usize..5 {
+                for b in 1usize..5 {
+                    trial[at] = coefficient(a);
+                    trial[at+1] = coefficient(b);
+                    score = consider(&graphs,&ids,&mut work,&mut trial,&mut model,score);
+                }
+            }
+            let mut delta = 128u64;
+            while delta > 0 {
+                copy(&model,&mut trial);
+                let center = model[at+2];
+                trial[at+2] = if center > delta { center-delta } else { 0u64 };
+                score = consider(&graphs,&ids,&mut work,&mut trial,&mut model,score);
+                trial[at+2] = if center+delta < 510 { center+delta } else { 510u64 };
+                score = consider(&graphs,&ids,&mut work,&mut trial,&mut model,score);
+                delta /= 2;
+            }
+        }
+        if score.squared == 0 || !readout::better(score,before) { break; }
+    }
+}
+
+// A channel that is zero throughout this depth's sample contributes
+// nothing to any update. Weight zero is tried first and costs least.
+// Keep active slots in the same order as the original enumeration.
+fn active(graphs: &[u64], ids: &[usize], nodes: usize, edges: usize, slots: &mut [usize]) -> usize {
+    let mut vertices = 0u64;
+    let mut links = 0u64;
+    for i in 0usize..ids.len() {
+        let at = ids[i];
+        let n = graphs[at] as usize;
+        for j in 0usize..n { vertices = vertices | graphs[at+4+j]; }
+        for j in 0usize..(graphs[at+1] as usize) { links = links | graphs[at+5+n+2*j]; }
+    }
+    let mut size = 0usize;
+    for j in 0usize..(nodes+edges) {
+        let index = slot(j,nodes);
+        let packed = if j < nodes { vertices } else { links };
+        if ((packed >> ((8*(index%8)) as u32)) & 255) != 0 {
+            slots[size] = index;
+            size += 1;
+        }
+    }
+    size
+}
+
+fn search(graphs: &[u64], ids: &[usize], work: &mut [u64], model: &mut [u64], previous: &[u64]) {
+    let n = model[40] as usize;
+    let e = model[41] as usize;
+    let depth = model[42] as usize;
+    let width = n+e;
+    let mut trial = [0u64;43];
+    let mut score = evaluate(&graphs,&ids,&mut work,&mut model);
+    if previous.len() != 0 {
+        // Extend the preceding model with another forwarding layer.
+        initial(&mut trial,n,e,depth,0);
+        for i in 0usize..(16+3*(depth-1)) { trial[i] = previous[previous.len()-WORDS+i]; }
+        score = consider(&graphs,&ids,&mut work,&mut trial,&mut model,score);
+    }
+    // A signal can be invisible at every earlier depth. Start afresh
+    // with plain and residual propagation in addition to the prefix.
+    let paths = if depth > 1 { 2usize } else { 1usize };
+    let mut slots = [0usize;4];
+    let mut size = 0usize;
+    if width <= 4 { size = active(&graphs,&ids,n,e,&mut slots); }
+    for own in 0usize..paths {
+        initial(&mut trial,n,e,depth,own as u64);
+        if width <= 4 {
+            let mut limit = 1usize;
+            for j in 0usize..width { trial[slot(j,n)] = 255; }
+            for j in 0usize..size { limit *= 5; }
+            for code in 0usize..limit {
+                let mut digits = code;
+                for j in 0usize..size {
+                    trial[slots[j]] = coefficient(digits%5);
+                    digits /= 5;
+                }
+                score = consider(&graphs,&ids,&mut work,&mut trial,&mut model,score);
+                if score.squared == 0 { return; }
+            }
+        } else {
+            // For wider inputs try each channel alone and all together.
+            for j in 0usize..(width+1) {
+                for i in 0usize..width {
+                    trial[slot(i,n)] = if i == j || j == width { 256u64 } else { 255u64 };
+                }
+                score = consider(&graphs,&ids,&mut work,&mut trial,&mut model,score);
+            }
+        }
+    }
+    if score.squared != 0 { refine(&graphs,&ids,&mut work,&mut model,score); }
+}
+
+// Compact each large sampled graph once at the maximum radius. Keep
+// small graphs intact so the trial budget counts every vertex and edge.
+fn examples(graphs: &[u64], ids: &[usize], count: usize, hops: usize) -> Option<Vec<u64>> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..count {
+        let j = data::sample(i,ids.len(),count);
+        let at = ids[j];
+        if graphs[at] <= 16 {
+            let end = at+data::length(&graphs,at);
+            if !vec_try_reserve(&mut out,end-at) { return None; }
+            for p in at..end { vec_push(&mut out,graphs[p]); }
+        } else {
+            let compact = data::neighborhoods(&graphs,&ids[j..j+1],1,hops)?;
+            if !vec_try_reserve(&mut out,compact.len()) { return None; }
+            for p in 0usize..compact.len() { vec_push(&mut out,compact[p]); }
+        }
+    }
+    Some(out)
+}
+
+// Return one WORDS-sized network per depth, stopping at the first
+// exact fit. Search uses a label-stratified sample and a target of
+// 16384 vertices and edges. Refit each final layer on the full set.
+pub fn fit(graphs: &[u64], nodes: usize, edges: usize, hops: usize) -> Option<Vec<u64>> uses alloc {
+    if hops == 0 || hops > 8 { return None; }
+    let empty = [0u8;1];
+    let mut all = [0usize;4096];
+    let mut tags = [0usize;4096];
+    let len = data::order(&graphs,nodes,edges,&empty[0..0],1,data::scope(false),&mut all,&mut tags)?;
+    let count = if len < 128 { len } else { 128usize };
+    let rows = examples(&graphs,&all[0..len],count,hops)?;
+    let mut starts = [0usize;128];
+    let volume = data::index(&rows,&mut starts[0..count]);
+    let mut size = count*16384/volume;
+    if size < 8 { size = 8; }
+    if size > count { size = count; }
+    let mut selected = [0usize;128];
+    for i in 0usize..size { selected[i] = starts[data::sample(i,count,size)]; }
+    let mut model = [0u64;43];
+    let mut work = [0u64;16384];
+    let mut out: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut out,hops*WORDS) { return None; }
+    for depth in 1usize..(hops+1) {
+        initial(&mut model,nodes,edges,depth,0);
+        // Choose the sample before reducing the radius. Otherwise the
+        // smaller volume could change the selected training examples.
+        let visible = data::neighborhoods(&rows,&selected[0..size],size,depth)?;
+        data::index(&visible,&mut starts[0..size]);
+        search(&visible,&starts[0..size],&mut work,&mut model,&out);
+        let score = evaluate(&graphs,&all[0..len],&mut work,&mut model);
+        for i in 0usize..WORDS { vec_push(&mut out,model[i]); }
+        if score.squared == 0 { break; }
+    }
+    Some(out)
+}
+
+fn signed_projections() -> Option<()> uses alloc {
+    // First node, first and last edge features and label. Interior
+    // clipping separates signed offsets from a single sum at the root.
+    let cases = [0u64,0,0,0, 21,0,0,21, 31*256,0,0,62, 0,37,0,74,
+                 90,45*256,0,45, 10+21*256,81*256,27+2*256,52,
+                 140+110*256,15*256,60*256,180, 15+45*256,200+50*256,90*256,165];
+    let mut rows = [0u64;88];
+    for i in 0usize..8 {
+        let g = [3u64,2,2,cases[i*4+3],cases[i*4],6+9*256,1+3*256,
+                 65536,cases[i*4+1],131073,cases[i*4+2]];
+        for j in 0usize..11 { rows[11*i+j] = g[j]; }
+    }
+    let models = fit(&rows,2,2,8)?;
+    let repeat = fit(&rows,2,2,2)?;
+    assert models.len() == 2*WORDS && repeat.len() == models.len();
+    for i in 0usize..models.len() { assert models[i] == repeat[i]; }
+    assert predict(&rows[0..11],&models[0..WORDS]) == predict(&rows[11..22],&models[0..WORDS]);
+    let mut expected = [0u64;43];
+    initial(&mut expected,2,2,2,0);
+    expected[1] = 257;
+    expected[8] = 257;
+    expected[9] = 254;
+    for i in 0usize..WORDS { assert models[WORDS+i] == expected[i]; }
+    let unseen = [3u64,2,2,0,60+2*256,6+9*256,1+3*256,65536,3+9*256,131073,7+4*256];
+    assert predict(&unseen,&models[WORDS..2*WORDS]) == Some(71u8);
+    Some(())
+}
+
+#[test]
+fn learns_signed_projections() uses alloc { assert signed_projections() == Some(()); }
+
+#[test]
+fn synchronous_parallel_edges_and_loops() uses alloc {
+    let g = [2u64,4,1,0,10,3,65536,5,65536,90*256,65537,256,1,4];
+    let reversed = [2u64,4,1,0,10,3,1,4,65537,256,65536,90*256,65536,5];
+    let renamed = [2u64,4,0,0,3,10,65536,4,0,256,1,90*256,1,5];
+    let mut model = [0u64;43];
+    initial(&mut model,1,2,1,0);
+    model[9] = 254;
+    // First scatter produces [7,17]. Only then compute [21,28].
+    assert predict(&g,&model) == Some(17u8);
+    model[42] = 2;
+    model[20] = 256;
+    assert predict(&g,&model) == Some(28u8);
+    assert predict(&reversed,&model) == Some(28u8);
+    assert predict(&renamed,&model) == Some(28u8);
+}
+
+fn signed_layer() -> Option<()> uses alloc {
+    // Labels are clip(2*root - sender + 13).
+    let rows = [2u64,1,1,13,0,0,65536,0, 2,1,1,12,3,1,65536,0,
+                2,1,1,46,5,19,65536,0, 2,1,1,0,100,10,65536,0,
+                2,1,1,13,120,60,65536,0, 2,1,1,0,250,12,65536,0,
+                2,1,1,255,33,190,65536,0, 2,1,1,90,77,77,65536,0];
+    let model = fit(&rows,1,0,1)?;
+    assert model.len() == WORDS && model[0] == 256;
+    assert model[16] == 257 && model[17] == 254 && model[18] == 268;
+    Some(())
+}
+
+#[test]
+fn learns_inhibition_and_bias() uses alloc { assert signed_layer() == Some(()); }
+
+fn sparse_channels() -> Option<()> uses alloc {
+    let mut rows = [0u64;384];
+    let levels = [0u64,7,21];
+    for i in 0usize..8 {
+        for j in 0usize..3 {
+            let level = levels[j];
+            let x = level << ((8*i) as u32);
+            let a = if i == 2 { 1+2*level } else { 1u64 };
+            let mut b = 36u64;
+            if i == 5 { b += level; }
+            if i == 1 { b -= level; }
+            let pair = [2u64,1,1,a,x,0,65536,1u64 << 40, 2,1,1,b,18u64 << 16,0,65536,x];
+            for k in 0usize..16 { rows[(i*3+j)*16+k] = pair[k]; }
+        }
+    }
+    let model = fit(&rows,8,8,1)?;
+    let mut expected = [255u64;19];
+    expected[2] = 257;
+    expected[9] = 254;
+    expected[13] = 256;
+    expected[17] = 256;
+    for i in 0usize..19 { assert model[i] == expected[i]; }
+    Some(())
+}
+
+#[test]
+fn learns_sparse_eight_channel_projections() uses alloc { assert sparse_channels() == Some(()); }
+
+fn full_refit() -> Option<()> uses alloc {
+    // The evenly sampled 128 rows have mean label 2. The full set has
+    // mean label 1 (after truncation). No other signal can reach the root.
+    let mut rows = [0u64;2560];
+    for i in 0usize..512 {
+        rows[5*i] = 1;
+        rows[5*i+3] = 1;
+    }
+    rows[2558] = 254;
+    let models = fit(&rows,1,0,2)?;
+    assert models.len() == 2*WORDS;
+    assert predict(&rows[0..5],&models[0..WORDS]) == Some(1u8);
+    assert predict(&rows[0..5],&models[WORDS..2*WORDS]) == Some(1u8);
+    Some(())
+}
+
+#[test]
+fn refits_on_all_rows() uses alloc { assert full_refit() == Some(()); }
+
+fn deep_chain() -> Option<()> uses alloc {
+    let levels = [0u64,3,255,157];
+    let mut rows = [0u64;116];
+    for i in 0usize..4 {
+        let at = i*29;
+        rows[at] = 9;
+        rows[at+1] = 8;
+        rows[at+2] = 8;
+        rows[at+3] = levels[i];
+        rows[at+4] = levels[i]*256;
+        for j in 0usize..8 { rows[at+13+2*j] = (j+65536*(j+1)) as u64; }
+    }
+    let models = fit(&rows[0..87],2,0,8)?;
+    assert models.len() == 8*WORDS;
+    assert predict(&rows[87..116],&models[7*WORDS..8*WORDS]) == Some(157u8);
+    Some(())
+}
+
+#[test]
+fn eight_hops_without_edge_channels() uses alloc { assert deep_chain() == Some(()); }
+
+fn sparse_training() -> Option<()> uses alloc {
+    // Two parallel edges are visible at radius two. The edge into 900
+    // and the disconnected bulk cannot influence the root in time.
+    let edges = [900u64*65536,240,56+7*65536,2,900+56*65536,3,7+100*65536,200,900+56*65536,0];
+    let mut rows: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut rows,18*1038);
+    for i in 0usize..18 {
+        let x = i as u64;
+        vec_push(&mut rows,1024);
+        vec_push(&mut rows,5);
+        vec_push(&mut rows,7);
+        vec_push(&mut rows,if i%2 == 0 { 5+4*x } else { 5+2*x });
+        for j in 0usize..1024 { vec_push(&mut rows,10); }
+        rows[i*1038+904] = if i%2 == 0 { 256*x } else { x };
+        for j in 0usize..edges.len() { vec_push(&mut rows,edges[j]); }
+    }
+    let models = fit(&rows,2,1,2)?;
+    assert models.len() == 2*WORDS;
+    for i in 0usize..18 {
+        let at = i*1038;
+        let id = [at;1];
+        let small = examples(&rows,&id,1,2)?;
+        let y = rows[at+3] as u8;
+        assert small.len() == 13 && small[7] == 1 && small[8] == 2;
+        assert small[9] == 65538 && small[10] == 3 && small[11] == 65538 && small[12] == 0;
+        assert predict(&small,&models[WORDS..2*WORDS]) == Some(y);
+        assert predict(&rows[at..at+1038],&models[WORDS..2*WORDS]) == Some(y);
+    }
+    Some(())
+}
+
+#[test]
+fn compacts_unreachable_features() uses alloc { assert sparse_training() == Some(()); }
+
+fn channels_by_radius() -> Option<()> uses alloc {
+    // The two low feature bytes can only affect the final vertex
+    // after two steps. The high bytes reach it after a single step.
+    let graph = [3u64,2,2,0, 7,256,0, 65536,3, 131073,512];
+    let ids = [0usize];
+    let near = data::neighborhoods(&graph,&ids,1,1)?;
+    let mut slots = [0usize;4];
+    assert active(&near,&ids,2,2,&mut slots) == 2;
+    assert slots[0] == 1 && slots[1] == 9;
+    assert active(&graph,&ids,2,2,&mut slots) == 4;
+    assert slots[0] == 0 && slots[1] == 1 && slots[2] == 8 && slots[3] == 9;
+    Some(())
+}
+
+#[test]
+fn enumerates_reachable_channels_in_order() uses alloc { assert channels_by_radius() == Some(()); }
+
+fn accepted(g: &[u64], nodes: usize, edges: usize, hops: usize) -> Option<()> uses alloc {
+    let models = fit(&g,nodes,edges,hops)?;
+    Some(())
+}
+
+#[test]
+fn rejects_bad_graphs_and_dimensions() uses alloc {
+    let mut g = [2u64,1,1,1,1,2,65536,3];
+    assert accepted(&g,0,1,1) == None && accepted(&g,9,1,1) == None;
+    assert accepted(&g,1,9,1) == None && accepted(&g,1,0,1) == None;
+    assert accepted(&g,1,1,0) == None && accepted(&g,1,1,9) == None;
+    assert accepted(&g[0..0],1,1,1) == None && accepted(&g[0..7],1,1,1) == None;
+    let mut model = [0u64;43];
+    initial(&mut model,1,1,1,0);
+    let bad = [4097u64,4097,2,256,256,256,131072,256];
+    for i in 0usize..8 {
+        let saved = g[i];
+        g[i] = bad[i];
+        assert accepted(&g,1,1,1) == None && predict(&g,&model) == None;
+        g[i] = saved;
+    }
+    assert predict(&g,&model[0..42]) == None;
+    let fields = [0usize,8,16,17,18,40,41,42];
+    let invalid = [u64::MAX,258,252,255,511,0,9,9];
+    for i in 0usize..fields.len() {
+        let index = fields[i];
+        let saved = model[index];
+        model[index] = invalid[i];
+        assert predict(&g,&model) == None;
+        model[index] = saved;
+    }
+    assert predict(&g,&model) == Some(4u8);
+}

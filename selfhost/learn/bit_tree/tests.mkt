@@ -1,0 +1,162 @@
+mod forest;
+mod render;
+mod reference;
+
+#[test]
+fn cross_bit_predictions_on_unseen_words() uses alloc {
+    let mut rows = [0u64;512];
+    let mut y = [0u64;256];
+    for i in 0usize..256 {
+        let v = i as u64;
+        rows[2*i] = v & 254;
+        rows[2*i+1] = (v & 1) << 63;
+        y[i] = ((v >> 3) & 1) | ((v & 1) << 6);
+    }
+    let mut f = forest::empty();
+    let widths = [8usize,64];
+    assert forest::fit(&rows,&widths,&y,8,&mut f) == 0;
+    let bits = forest::active(&f);
+    assert bits.len() == 2 && bits[0] == 3 && bits[1] == 127;
+    for i in 0usize..256 {
+        let v = i as u64;
+        let low = [v,1u64];
+        let high = [v,u64::MAX];
+        assert forest::predict(&f,&low) == Some((v >> 3) & 1);
+        assert forest::predict(&f,&high) == Some(64u64 | ((v >> 3) & 1));
+    }
+    let short = [1u64];
+    assert forest::predict(&f,&short) == None;
+}
+
+#[test]
+fn balanced_interaction_and_partial_bitmap() uses alloc {
+    let mut f = forest::empty();
+    let rows = [0u64,1,2,3];
+    let y = [0u64,1,1,0];
+    let pair = [2usize];
+    assert forest::fit(&rows,&pair,&y,1,&mut f) == 0;
+    let bits = forest::active(&f);
+    assert bits.len() == 2;
+    for i in 0usize..4 { assert forest::predict(&f,&rows[i..i+1]) == Some(y[i]); }
+    let mut constant = forest::empty();
+    let zeros = [0u64;65];
+    let ones = [u64::MAX;65];
+    let width = [1usize];
+    assert forest::fit(&zeros,&width,&ones,64,&mut constant) == 0;
+    let active = forest::active(&constant);
+    assert active.len() == 0;
+    let input = [1u64];
+    assert forest::predict(&constant,&input) == Some(u64::MAX);
+}
+
+#[test]
+fn carries_use_multiple_lower_bits() uses alloc {
+    let mut rows = [0u64;128];
+    let mut y = [0u64;64];
+    for i in 0usize..64 {
+        rows[2*i] = (i/8) as u64;
+        rows[2*i+1] = (i%8) as u64;
+        y[i] = rows[2*i] + rows[2*i+1];
+    }
+    let widths = [3usize,3];
+    let mut f = forest::empty();
+    assert forest::fit(&rows,&widths,&y,4,&mut f) == 0;
+    for i in 0usize..64 {
+        assert forest::predict(&f,&rows[2*i..2*i+2]) == Some(y[i]);
+    }
+}
+
+#[test]
+fn reject_bad_rows_even_outside_selection() uses alloc {
+    let row = [0u64,2];
+    let dims = [1usize,1];
+    let bad = [0usize];
+    let first = [0usize];
+    let past = [2usize];
+    let y = [0u64,1];
+    assert forest::shape(&bad,1,1) == forest::SHAPE;
+    assert forest::shape(&dims,1,0) == forest::SHAPE;
+    assert forest::shape(&dims,1,65537) == forest::SHAPE;
+    assert forest::shape(&dims,65,1) == forest::SHAPE;
+    assert forest::check(&row,&dims,&y,1) == forest::LENGTH;
+    assert forest::check(&y,&dims[0..1],&row,1) == forest::OUTPUT;
+    let mut f = forest::empty();
+    assert forest::subset(&row,&dims[0..1],&y,1,&first,&mut f) == forest::INPUT;
+    assert forest::subset(&y,&dims[0..1],&y,1,&past,&mut f) == forest::SELECTION;
+    assert forest::subset(&y,&dims[0..1],&y,1,&first[0..0],&mut f) == forest::SELECTION;
+    let same = [0u64,0];
+    assert forest::fit(&same,&dims[0..1],&y,1,&mut f) == forest::CONFLICT;
+    assert f.roots.len() == 0;
+}
+
+#[test]
+fn packed_storage_and_depth_limits() uses alloc {
+    let mut widths = [64usize;2049];
+    widths[128] = 1;
+    assert forest::shape(&widths[0..128],64,65536) == 0;
+    assert forest::shape(&widths[0..129],64,65536) == forest::SIZE;
+    widths[128] = 64;
+    assert forest::shape(&widths[0..2048],1,1) == 0;
+    assert forest::shape(&widths,1,1) == forest::SIZE;
+    // Each split can isolate just one positive row from the zero row.
+    let mut x = [0u64;34];
+    let mut y = [1u64;34];
+    y[0] = 0;
+    for i in 1usize..34 { x[i] = 1u64 << ((i-1) as u32); }
+    let mut f = forest::empty();
+    assert forest::fit(&x[0..33],&widths[0..1],&y[0..33],1,&mut f) == 0;
+    assert forest::valid(&f) && forest::predict(&f,&x[0..1]) == Some(0u64);
+    let mut deep = forest::empty();
+    assert forest::fit(&x,&widths[0..1],&y,1,&mut deep) == forest::BUDGET;
+    assert deep.roots.len() == 0;
+}
+
+#[test]
+fn split_budget_is_shared_by_all_bits() uses alloc {
+    // Twelve-bit parity needs 4095 splits. One further decision fits,
+    // but another nonconstant output must reject the whole forest.
+    let mut x = [0u64;4096];
+    let mut y = [0u64;4096];
+    let width = [12usize];
+    for i in 0usize..4096 {
+        let v = i as u64;
+        x[i] = v;
+        let mut parity = 0u64;
+        for j in 0usize..12 { parity ^= (v >> (j as u32)) & 1; }
+        y[i] = parity | (v & 2);
+    }
+    let mut full = forest::empty();
+    assert forest::fit(&x,&width,&y,2,&mut full) == 0;
+    assert full.tests.len() == 4098 && forest::valid(&full);
+    for i in 0usize..4096 { y[i] |= x[i] & 4; }
+    let mut excess = forest::empty();
+    assert forest::fit(&x,&width,&y,3,&mut excess) == forest::BUDGET;
+    assert excess.roots.len() == 0;
+}
+
+#[test]
+fn refuse_bad_roots_and_repeated_projections_over_source_limit() uses alloc {
+    let x = [0u64,1];
+    let y = [0u64,3];
+    let width = [8usize];
+    let mut f = forest::empty();
+    assert forest::fit(&x,&width,&y,8,&mut f) == 0;
+    let mut path: Vec<u8> = vec_new();
+    let size = render::SOURCE/2;
+    assert vec_try_reserve(&mut path,size);
+    for i in 0usize..size { vec_push(&mut path,120u8); }
+    let spans = [0usize,size];
+    let too_long = render::expression(&f,&width,&path,&spans);
+    match too_long { Some(_) => { assert false; }, None => {}, }
+    let a = f.roots[0];
+    let b = f.roots[1];
+    f.roots[1] = a;
+    assert !forest::valid(&f);
+    f.roots[1] = 0;
+    assert !forest::valid(&f);
+    f.roots[1] = b;
+    f.low[a] = a;
+    assert !forest::valid(&f) && forest::predict(&f,&x) == None;
+}
+
+fn main() -> u8 { 0 }

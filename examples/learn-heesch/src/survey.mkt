@@ -1,0 +1,82 @@
+// Classify a list of hole-free shapes. A shape leaves the candidate pool
+// only through a tiling that the independent checker accepts.
+pub const CAP: usize = 7;
+
+// Largest fundamental domain in tiles, and cover steps allowed per lattice.
+pub const LARGEST: usize = 6;
+pub const STEPS: usize = 60;
+
+pub const TILES: usize = 0;
+pub const EXACT: usize = 1;
+pub const OPEN: usize = 2;
+
+pub struct Verdict {
+    pub kind: usize,
+    // Checked lower bound. It is the exact maximum when kind is EXACT.
+    pub coronas: usize,
+    // Whether the search that tolerates holes was exhausted before CAP.
+    pub refuted: bool,
+    // Deepest level seen by that search.
+    pub loose: usize,
+    pub nodes: usize,
+    pub copies: usize,
+    pub patch: Vec<usize>,
+}
+
+pub fn placed(patch: &[usize]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut out, 2*patch.len());
+    for i in 0usize..patch.len() {
+        vec_push(&mut out, patch[i] % corona::WIDTH);
+        vec_push(&mut out, patch[i] / corona::WIDTH);
+    }
+    out
+}
+
+// Copies per fundamental domain from low through high, zero if none found.
+pub fn tiling(key: u128, n: usize, low: usize, high: usize) -> usize uses alloc {
+    let mut t = torus::new(key, n, STEPS);
+    for copies in low..high+1 {
+        if copies*n >= 128 { break; }
+        if torus::find(&mut t, copies) {
+            let found = torus::cells(&t);
+            assert check::periodic(key, n, &found, t.a, t.b, t.d);
+            return copies;
+        }
+    }
+    0
+}
+
+// Try the cheap tilings first, then exhaust the coronas. Only a shape that
+// survives both pays for the larger fundamental domains.
+pub fn classify(key: u128, n: usize, limit: usize) -> Verdict uses alloc {
+    let early = tiling(key, n, 1, 2);
+    if early != 0 {
+        return Verdict { kind: TILES, coronas: 0, refuted: false, loose: 0, nodes: 0,
+                         copies: early, patch: vec_new() };
+    }
+    let mut s = corona::new(key, n, CAP, limit, true);
+    let code = corona::run(&mut s);
+    let depth = s.deep;
+    let mut nodes = s.nodes;
+    let cells = placed(&s.patch[0..s.kept]);
+    // The lower bound is only ever what the separate checker confirms.
+    assert check::patch(key, n, &cells, depth);
+    let mut kind = EXACT;
+    let mut copies = 0usize;
+    if code != corona::EXHAUSTED {
+        copies = tiling(key, n, 3, LARGEST);
+        kind = if copies != 0 { TILES } else { OPEN };
+    }
+    let mut refuted = false;
+    let mut loose = depth;
+    // Refuting a tiling only adds information once the coronas are exact.
+    if kind == EXACT {
+        s.strict = false;
+        refuted = corona::run(&mut s) == corona::EXHAUSTED;
+        loose = s.deep;
+        nodes += s.nodes;
+    }
+    Verdict { kind: kind, coronas: depth, refuted: refuted, loose: loose, nodes: nodes,
+              copies: copies, patch: cells }
+}

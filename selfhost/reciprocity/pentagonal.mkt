@@ -1,0 +1,91 @@
+// Euler's pentagonal expansion has term (-1)^k q^(k(3k-1)/2)
+// for each k in Z. Check a change of variables u = step*k + offset:
+// u^2 = 24*k(3k-1)/2 + 1, coefficient by coefficient.
+fn change(step: i64, offset: i64) -> bool {
+    if step < -12 || step > 12 || offset < -12 || offset > 12 { return false; }
+    return step*step == 36 && 2*step*offset == -12 && offset*offset == 1;
+}
+
+// Include both signs of u. Lifting k by 2 changes u by +/-12.
+// Each admitted residue must have a unique choice of sign and parity.
+fn sign(w: usize, step: i64, offset: i64) -> i64 {
+    let mut value = 0i64;
+    for j in 0usize..2 {
+        let u = (j as i64)*step+offset;
+        for i in 0usize..2 {
+            let z = if i == 0 { u } else { -u };
+            if (z-(w as i64))%12 == 0 {
+                if value != 0 { return 0; }
+                value = if j == 0 { 1i64 } else { -1i64 };
+            }
+        }
+    }
+    value
+}
+
+// With u=2x+y, v=y we have u^2+d*v^2 = 4*N(x+y*w).
+// For p coprime to 6, N=6p implies N=6 or 30 mod 36. The residues
+// of x,y mod 36 determine both Euler signs and the primes over 2,3.
+// Check *every* admissible class, independently of the size of p.
+pub fn weights(d: usize, step: i64, offset: i64, table: &[i64]) -> bool {
+    if d > 61 || (d+1)%24 != 0 || !change(step, offset) || table.len() != 4 { return false; }
+    let h = (d+1)/4;
+    if 4usize*h != d+1 { return false; }
+    let mut covered = [false; 4];
+    for x in 0usize..36 {
+        for y in 0usize..36 {
+            let norm = (x*x+x*y+h*y*y)%36;
+            if norm != 6 && norm != 30 { continue; }
+            let left = sign((2*x+y)%12, step, offset);
+            let right = sign(y%12, step, offset);
+            if left == 0 || right == 0 { return false; }
+            let mut choices = 0usize;
+            for i in 0usize..2 {
+                for j in 0usize..2 {
+                    if (x+i*y)%2 == 0 && (x+j*y)%3 == 0 {
+                        if table[2*i+j] != left*right { return false; }
+                        covered[2*i+j] = true;
+                        choices += 1;
+                    }
+                }
+            }
+            if choices != 1 { return false; }
+        }
+    }
+    for i in 0usize..4 {
+        if !covered[i] { return false; }
+    }
+    true
+}
+
+// Independent evaluation at the finitely many excluded primes. Truncating
+// after q^n is exact because the discarded factors start in higher degree.
+pub fn small(n: usize, d: usize) -> i64 {
+    assert n <= 61 && d >= 23 && d <= 61 && (1+d)%24 == 0;
+    let mut v = [0i64; 62];
+    v[(1+d)/24] = 1;
+    for i in 0usize..2 {
+        let step = if i == 0 { 1usize } else { d };
+        let mut degree = step;
+        while degree <= n {
+            let mut k = n+1;
+            while k > degree {
+                k -= 1;
+                v[k] -= v[k-degree];
+            }
+            degree += step;
+        }
+    }
+    v[n]
+}
+
+#[test]
+fn check_sign_change() {
+    let mut table = [1i64,-1,-1,1];
+    assert weights(23, 6, -1, &table);
+    assert weights(23, -6, 1, &table);
+    assert !weights(23, 6, 1, &table);
+    table[2] = 1;
+    assert !weights(23, 6, -1, &table);
+    assert small(2, 23) == -1 && small(3, 23) == -1 && small(23, 23) == 1;
+}

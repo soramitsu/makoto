@@ -1,0 +1,214 @@
+// The documents of crates/ofuda/src/testutil.rs, for the certificate tests.
+
+use cert_value::Doc;
+use cert_value::member;
+use cert_value::put_array;
+use cert_value::put_integer;
+use cert_value::put_table;
+use cert_value::put_text;
+
+/// The digest that stands for object number n.
+pub fn d(n: u32) -> Vec<u8> uses alloc {
+    let mut bytes: Vec<u8> = vec_new();
+    cert_text::byte(&mut bytes,((n >> 24) & 255) as u8);
+    cert_text::byte(&mut bytes,((n >> 16) & 255) as u8);
+    cert_text::byte(&mut bytes,((n >> 8) & 255) as u8);
+    cert_text::byte(&mut bytes,(n & 255) as u8);
+    cert_digest::of(b"goal",&bytes)
+}
+
+pub fn put_digest(m: &mut Doc, parent: usize, name: &[u8], n: u32) uses alloc {
+    let words = d(n);
+    put_text(&mut m,parent,&name,&words);
+}
+
+pub fn put_toolchain(m: &mut Doc, root: usize) -> usize uses alloc {
+    let t = put_table(&mut m,root,b"toolchain");
+    put_text(&mut m,t,b"makoto",b"0.1.0");
+    put_digest(&mut m,t,b"build",100);
+    let k = put_table(&mut m,t,b"kernel");
+    put_text(&mut m,k,b"name",b"lean4");
+    put_text(&mut m,k,b"version",b"4.30.0");
+    put_digest(&mut m,k,b"build",101);
+    put_digest(&mut m,t,b"prelude",102);
+    put_digest(&mut m,t,b"proof_library",103);
+    put_text(&mut m,t,b"portfolio",b"ukehi_auto/1");
+    put_integer(&mut m,t,b"ukehi_rules",1);
+    put_text(&mut m,t,b"saniwa_profile",b"saniwa/0.1");
+    t
+}
+
+/// A lock without dependencies and obligations.
+pub fn empty_lock(m: &mut Doc) -> usize uses alloc {
+    let root = cert_value::table(&mut m);
+    put_integer(&mut m,root,b"lock",1);
+    let t = put_toolchain(&mut m,root);
+    let trees = put_table(&mut m,root,b"dependencies");
+    let list = put_array(&mut m,root,b"obligation");
+    root
+}
+
+pub fn lock_entry(m: &mut Doc, list: usize, id: &[u8], goal: u32, words: &[u8]) uses alloc {
+    let n = cert_value::table(&mut m);
+    cert_value::push(&mut m,list,n);
+    put_text(&mut m,n,b"id",&id);
+    put_digest(&mut m,n,b"goal",goal);
+    if words.len() > 0 { put_text(&mut m,n,b"proof",&words); }
+}
+
+/// The sample lock of lock.rs, with its entries out of order.
+pub fn lock(m: &mut Doc) -> usize uses alloc {
+    let root = empty_lock(&mut m);
+    let list = cert_value::find(&m,root,b"obligation");
+    let script = d(3);
+    lock_entry(&mut m,list,b"main::main#s2.overflow.1",1,b"portfolio/ukehi_auto/1");
+    lock_entry(&mut m,list,b"main::f#s0.bounds.1",2,&script);
+    lock_entry(&mut m,list,b"main::f#d.spec_wf.1",4,b"");
+    root
+}
+
+/// Give the value at a path new contents.
+pub fn rewrite(m: &mut Doc, root: usize, path: &[u8], words: &[u8]) uses alloc {
+    let n = cert_value::at(&m,root,&path);
+    let fresh = cert_value::string(&mut m,&words);
+    cert_value::replace(&mut m,n,fresh);
+}
+
+// The sample certificate and the edits that make it a 0.2 service. `@n` is
+// d(n), `@en` the digest of evidence object n, `@sn` that of source file n
+// and `@t` that of the source tree.
+const OFUDA: [u8; 2690] = b"{\"artifact\":{\"digest\":\"@22\",\"name\":\"ledger\",\"size\":33608},\"assumptions\":[],\"base\":\"@12\",\"capabilities\":{\"granted\":[\"io\"],\"reachable\":[\"io\"],\"used\":[\"io\"]},\"codegen\":{\"evidence_kind\":\"trusted-native-rebuild\",\"generated_c\":\"@20\",\"recipe\":{\"digest\":\"@21\",\"id\":\"cc-macos-arm64/1\"},\"reproducible\":true,\"target\":\"arm64-apple-macos\",\"tools\":{\"cc\":{\"digest\":\"@30\",\"version\":\"Apple clang 21.0.0\"},\"linker\":{\"digest\":\"@31\",\"version\":\"ld-1167\"},\"sdk\":{\"digest\":\"@32\",\"version\":\"MacOSX26.1.sdk\"}}},\"core\":\"@10\",\"definitions\":\"@11\",\"edition\":\"2027\",\"entry_points\":[\"main::main\"],\"environment\":[\"E-HW\",\"E-OS\",\"E-STACK\",\"E-IO\",\"E-CC\"],\"examples\":[{\"exempt\":null,\"function\":\"main::get\",\"negative\":[{\"example\":\"main::@example2\",\"goals\":[\"main::@example2#d.example.1\"]}],\"positive\":[{\"example\":\"main::@example1\",\"goals\":[\"main::@example1#d.example.1\",\"main::@example1#d.example.2\"]}]},{\"exempt\":\"singleton outcome\",\"function\":\"main::log\",\"negative\":[],\"positive\":[{\"example\":\"main::@example3\",\"goals\":[\"main::@example3#d.example.1\"]}]}],\"interfaces\":[{\"digest\":\"@9\",\"module\":\"main\"}],\"obligations\":[{\"axioms\":[\"propext\"],\"class\":\"overflow\",\"depends_on\":[],\"evidence\":\"@e0\",\"goal\":\"@1\",\"id\":\"main::main#s0.overflow.1\",\"span\":\"src/main.mkt:3:13\",\"status\":\"proved\"},{\"axioms\":[],\"class\":\"bounds\",\"depends_on\":[],\"evidence\":\"@e1\",\"goal\":\"@2\",\"id\":\"main::get#s1.bounds.1\",\"span\":\"src/main.mkt:7:5\",\"status\":\"proved\"},{\"axioms\":[],\"class\":\"example\",\"depends_on\":[],\"evidence\":\"@e2\",\"goal\":\"@3\",\"id\":\"main::@example1#d.example.1\",\"span\":\"src/main.spec.mkt:4:1\",\"status\":\"proved\"},{\"axioms\":[],\"class\":\"example\",\"depends_on\":[],\"evidence\":\"@e2\",\"goal\":\"@4\",\"id\":\"main::@example1#d.example.2\",\"span\":\"src/main.spec.mkt:4:1\",\"status\":\"proved\"},{\"axioms\":[\"Classical.choice\",\"Quot.sound\",\"propext\"],\"class\":\"example\",\"depends_on\":[],\"evidence\":\"@e3\",\"goal\":\"@5\",\"id\":\"main::@example2#d.example.1\",\"span\":\"src/main.spec.mkt:5:1\",\"status\":\"proved\"},{\"axioms\":[],\"class\":\"example\",\"depends_on\":[],\"evidence\":\"@e4\",\"goal\":\"@6\",\"id\":\"main::@example3#d.example.1\",\"span\":\"src/main.spec.mkt:9:1\",\"status\":\"proved\"}],\"ofuda\":1,\"package\":{\"kind\":\"bin\",\"name\":\"ledger\",\"version\":\"0.1.0\"},\"package_policy\":{\"digest\":\"@23\",\"verdict\":\"pass\"},\"sources\":{\"files\":[{\"digest\":\"@s0\",\"path\":\"Kamotsu.toml\",\"role\":\"manifest\"},{\"digest\":\"@s1\",\"path\":\"src/main.mkt\",\"role\":\"module\"},{\"digest\":\"@s2\",\"path\":\"src/main.spec.mkt\",\"role\":\"spec\"}],\"tree\":\"@t\"},\"stage\":\"S0\",\"summary\":{\"assumed\":0,\"open\":0,\"proved\":6,\"total\":6},\"toolchain\":{\"build\":\"@100\",\"kernel\":{\"build\":\"@101\",\"name\":\"lean4\",\"version\":\"4.30.0\"},\"makoto\":\"0.1.0\",\"portfolio\":\"ukehi_auto/1\",\"prelude\":\"@102\",\"proof_library\":\"@103\",\"saniwa_profile\":\"saniwa/0.1\",\"ukehi_rules\":1}}";
+const SERVICE: [u8; 882] = b"set toolchain.makoto \"0.2.0\"\nset toolchain.ukehi_rules 2\nset toolchain.saniwa_profile \"saniwa/0.2\"\nset toolchain.std \"@200\"\nset toolchain.intrinsic_contracts \"@201\"\nset capabilities.granted [\"alloc\",\"io\",\"net\",\"thread\"]\nset capabilities.used [\"alloc\",\"io\",\"net\",\"thread\"]\nset capabilities.reachable [\"alloc\",\"io\",\"net\",\"thread\"]\nadd obligations {\"axioms\":[],\"class\":\"disjoint\",\"depends_on\":[],\"evidence\":\"@e1\",\"goal\":\"@7\",\"id\":\"main::swap<u64>#s0.disjoint.1\",\"span\":\"src/main.mkt:9:5\",\"status\":\"proved\"}\nset summary.total 7\nset summary.proved 7\nset intrinsics [{\"contract\":\"@202\",\"name\":\"os_recv\"},{\"contract\":\"@203\",\"name\":\"vec_try_reserve<u8>\"}]\nset partial [\"main::main\",\"main::serve\"]\nset runtime {\"components\":[{\"digest\":\"@210\",\"id\":\"allocator\"},{\"digest\":\"@211\",\"id\":\"host-runtime/2\"},{\"digest\":\"@212\",\"id\":\"scheduler/1\"}],\"max_handles\":65536,\"task_stack_kib\":256,\"workers\":0}";
+
+/// The canonical bytes of evidence object n.
+pub fn evidence(n: usize) -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(b"{\"evidence\":1,\"n\":");
+    cert_text::number(&mut out,n as u64);
+    cert_text::byte(&mut out,125);
+    out
+}
+
+fn put_object(out: &mut Vec<u8>, kind: u8, n: usize) uses alloc {
+    if kind == 101 {
+        let bytes = evidence(n);
+        let words = cert_digest::of(b"evidence",&bytes);
+        cert_text::put(&mut out,&words);
+    } else if kind == 115 {
+        let name = cert_text::word(b"manifest main spec",n);
+        let words = cert_digest::of(b"source",&name);
+        cert_text::put(&mut out,&words);
+    } else {
+        let words = d(n as u32);
+        cert_text::put(&mut out,&words);
+    }
+}
+
+/// The text with every `@` abbreviation written out.
+pub fn expand(s: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while i < s.len() {
+        let mut at = i+1;
+        let mut kind = 0u8;
+        if s[i] == 64 && at+1 < s.len() && (s[at] == 101 || s[at] == 115) { kind = s[at]; at += 1; }
+        if s[i] != 64 || at == s.len() || !cert_text::is_digit(s[at]) {
+            cert_text::byte(&mut out,s[i]);
+            i += 1;
+            continue;
+        }
+        let mut n = 0usize;
+        while at < s.len() && cert_text::is_digit(s[at]) {
+            n = n*10+((s[at]-48) as usize);
+            at += 1;
+        }
+        put_object(&mut out,kind,n);
+        i = at;
+    }
+    out
+}
+
+fn literal(m: &mut Doc, s: &[u8]) -> usize uses alloc {
+    let words = expand(&s);
+    let mut problem: Vec<u8> = vec_new();
+    let n = cert_json::read(&words,&mut m,&mut problem);
+    assert n != cert_value::NONE;
+    n
+}
+
+fn seal_tree(m: &mut Doc, root: usize) uses alloc {
+    let files = cert_value::canonical(&m,cert_value::at(&m,root,b"sources.files"));
+    let tree = cert_digest::of(b"source-tree",&files);
+    rewrite(&mut m,root,b"sources.tree",&tree);
+}
+
+pub fn ofuda(m: &mut Doc) -> usize uses alloc {
+    let root = literal(&mut m,&OFUDA);
+    seal_tree(&mut m,root);
+    root
+}
+
+pub fn ofuda_02(m: &mut Doc) -> usize uses alloc {
+    let root = ofuda(&mut m);
+    edits(&mut m,root,&SERVICE);
+    root
+}
+
+pub fn edits(m: &mut Doc, root: usize, lines: &[u8]) uses alloc {
+    let mut i = 0usize;
+    while true {
+        let line = cert_text::line(&lines,i);
+        if line.len() == 0 { return; }
+        edit(&mut m,root,&line);
+        i += 1;
+    }
+}
+
+fn gap(s: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i < s.len() && s[i] != 32 { i += 1; }
+    i
+}
+
+/// One change of a document. `path` is dotted and VALUE is canonical JSON.
+///   set path VALUE     put a member, or replace a value
+///   add path VALUE     one more element at the end of a list
+///   del path           remove a member or element
+///   dup path i         one more copy of element i at the end
+///   swap path i j      exchange two elements
+pub fn edit(m: &mut Doc, root: usize, line: &[u8]) uses alloc {
+    let a = gap(&line,0);
+    let b = gap(&line,a+1);
+    let rest = if b < line.len() { b+1 } else { b };
+    let verb = cert_text::copy(&line[0..a]);
+    let path = cert_text::copy(&line[a+1..b]);
+    let mut split = path.len();
+    while split > 0 && path[split-1] != 46 { split -= 1; }
+    let parent = if split == 0 { root } else { cert_value::at(&m,root,&path[0..split-1]) };
+    let name = cert_text::copy(&path[split..path.len()]);
+    let n = cert_value::at(&m,root,&path);
+    if verb == b"set" {
+        let value = literal(&mut m,&line[rest..line.len()]);
+        if n == cert_value::NONE { cert_value::member(&mut m,parent,&name,value); } else { cert_value::replace(&mut m,n,value); }
+    } else if verb == b"add" {
+        let value = literal(&mut m,&line[rest..line.len()]);
+        cert_value::push(&mut m,n,value);
+    } else if verb == b"del" {
+        assert n != cert_value::NONE;
+        cert_value::remove(&mut m,parent,n);
+    } else {
+        let mut nodes = cert_value::children(&m,n);
+        let i = (line[rest]-48) as usize;
+        if verb == b"dup" {
+            let source = cert_value::canonical(&m,nodes[i]);
+            let value = literal(&mut m,&source);
+            cert_value::push(&mut m,n,value);
+        } else {
+            assert verb == b"swap";
+            let j = (line[rest+2]-48) as usize;
+            let was = nodes[i];
+            nodes[i] = nodes[j];
+            nodes[j] = was;
+            cert_value::refill(&mut m,n,&nodes);
+        }
+    }
+}

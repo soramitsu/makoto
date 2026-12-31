@@ -1,0 +1,190 @@
+// Discrete actions on unsigned records. The caller chooses what each
+// byte label means. Only the selected path may read the supplied row.
+pub const OK: u8 = 0;
+pub const INVALID: u8 = 1;
+pub const CONFLICT: u8 = 2;
+pub const PARENTS: u8 = 3;
+pub const SCANS: u8 = 4;
+pub const INCOMPLETE: u8 = 5;
+pub const TESTS: u8 = 6;
+pub const NO_TREE: u8 = 7;
+pub const REPLAY: u8 = 8;
+pub const BITS: u8 = 9;
+pub const RANGE: u8 = 10;
+
+#[derive(Copy)]
+pub struct Report {
+    pub status: u8,
+}
+
+pub fn report() -> Report { Report { status: INVALID } }
+
+#[derive(Copy)]
+pub struct Test {
+    pub column: usize,
+    pub mask: u64,
+    pub threshold: bool,
+}
+
+pub struct Action {
+    pub tests: Vec<Test>,
+    pub tree: Vec<u64>,
+}
+
+fn evaluate(test: Test, row: &[u64]) -> Option<bool> {
+    if test.column >= row.len() || test.mask == 0 { return None; }
+    let x = row[test.column];
+    if test.threshold { return Some(x >= test.mask); }
+    Some((x & test.mask) != 0)
+}
+
+// A postorder tree has strictly decreasing child indices. A constant
+// action works on an empty row, as does a leaf reached before any
+// missing field would have been needed.
+pub fn predict(model: &Action, row: &[u64]) -> Option<u64> {
+    if model.tree.len() == 0 { return None; }
+    let n = model.tree[0] as usize;
+    if n == 0 || n > 511 || model.tree.len() != 1+4*n { return None; }
+    let mut id = n-1;
+    for i in 0usize..9 {
+        let at = 1+4*id;
+        let feature = model.tree[at] as usize;
+        let value = model.tree[at+1];
+        if feature == 255 {
+            if value > 255 { return None; }
+            return Some(value);
+        }
+        if feature >= model.tests.len() || value != 0 { return None; }
+        let high = evaluate(model.tests[feature],&row)?;
+        let child = if high { model.tree[at+3] } else { model.tree[at+2] };
+        if child >= id as u64 { return None; }
+        id = child as usize;
+    }
+    None
+}
+
+// Transpose straight into feature bitmaps. Thresholds x >= 2^bit for
+// full words come first, breaking ties before raw bit tests. The packed
+// tail still counts toward the discovery budget, including its padding.
+fn features(rows: &[u64], widths: &[usize], labels: &[u64], tests: &mut Vec<Test>) -> u8 uses alloc {
+    let n = labels.len();
+    let m = widths.len();
+    if n == 0 || n > 65536 || m == 0 || m > 131072 || rows.len() != n*m { return INVALID; }
+    let mut raw = 0usize;
+    let mut counters = 0usize;
+    for j in 0usize..m {
+        let width = widths[j];
+        if width == 0 || width > 64 { return INVALID; }
+        if width == 64 { counters += 64; }
+        raw += width;
+    }
+    let bits = if counters == 0 { raw } else { counters+64*((raw+63)/64) };
+    let words = (n+63)/64;
+    if bits > 131072 || bits > 8388608/words { return BITS; }
+    for i in 0usize..n { if labels[i] > 255 { return RANGE; } }
+    let mut columns: Vec<u64> = vec_new();
+    let mut active: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut columns,bits*words) || !vec_try_reserve(&mut active,bits) { return INVALID; }
+    for i in 0usize..(bits*words) { vec_push(&mut columns,0u64); }
+    for j in 0usize..bits { vec_push(&mut active,0u64); }
+    for i in 0usize..n {
+        let flag = 1u64 << ((i%64) as u32);
+        let mut prefix = 0usize;
+        let mut offset = counters;
+        for j in 0usize..m {
+            let mut x = rows[i*m+j];
+            let width = widths[j];
+            if x > (u64::MAX >> ((64-width) as u32)) { return RANGE; }
+            let mut bit = 0usize;
+            while x != 0 {
+                if width == 64 { columns[(prefix+bit)*words+i/64] |= flag; }
+                if (x & 1) != 0 { columns[(offset+bit)*words+i/64] |= flag; }
+                bit += 1;
+                x = x >> 1;
+            }
+            if width == 64 { prefix += 64; }
+            offset += width;
+        }
+    }
+    let code = support::infer(&columns,&labels,8,&mut active);
+    if code != OK { return code; }
+    if !vec_try_reserve(&mut tests,16) { return INVALID; }
+    let mut index = 0usize;
+    for pass in 0usize..2 {
+        for j in 0usize..m {
+            if pass == 0 && widths[j] != 64 { continue; }
+            for bit in 0usize..widths[j] {
+                if active[index] != 0 {
+                    if tests.len() >= 16 { return TESTS; }
+                    let t = Test { column: j, mask: 1u64 << (bit as u32), threshold: pass == 0 };
+                    vec_push(&mut tests,t);
+                }
+                index += 1;
+            }
+        }
+    }
+    OK
+}
+
+// Store each distinct projection once. The first test is the most
+// significant bit, so ascending keys give lexicographic feature order.
+fn projected(rows: &[u64], m: usize, labels: &[u64], tests: &[Test],
+             tree: &mut [u64]) -> u8 uses alloc {
+    let width = tests.len();
+    if width == 0 { nodes::leaf(&mut tree,labels[0] as u8); return OK; }
+    let size = 1usize << (width as u32);
+    let mut table: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut table,size) { return INVALID; }
+    for k in 0usize..size { vec_push(&mut table,256u64); }
+    for i in 0usize..labels.len() {
+        let mut key = 0usize;
+        for j in 0usize..width {
+            let high = match evaluate(tests[j],&rows[i*m..(i+1)*m]) {
+                Some(b) => b, None => { return INVALID; },
+            };
+            key *= 2;
+            if high { key += 1; }
+        }
+        if table[key] != 256 && table[key] != labels[i] { return CONFLICT; }
+        table[key] = labels[i];
+    }
+    let mut keys: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut keys,labels.len()) { return INVALID; }
+    for k in 0usize..size { if table[k] != 256 { vec_push(&mut keys,k); } }
+    partition::permute(&mut keys);
+    let mut x: Vec<u8> = vec_new();
+    let mut y: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut x,width*keys.len()) || !vec_try_reserve(&mut y,keys.len()) { return INVALID; }
+    for i in 0usize..keys.len() {
+        let key = keys[i];
+        vec_push(&mut y,table[key] as u8);
+        for j in 0usize..width {
+            let bit = (key >> ((width-1-j) as u32)) & 1;
+            vec_push(&mut x,bit as u8);
+        }
+    }
+    if !selection::exact(&x,&y,width,&mut tree) { return NO_TREE; }
+    OK
+}
+
+pub fn fit(rows: &[u64], widths: &[usize], labels: &[u64], info: &mut Report) -> Option<Action> uses alloc {
+    let mut tests: Vec<Test> = vec_new();
+    info.status = features(&rows,&widths,&labels,&mut tests);
+    if info.status != OK { return None; }
+    let mut tree = [0u64;2045];
+    info.status = projected(&rows,widths.len(),&labels,&tests,&mut tree);
+    if info.status != OK { return None; }
+    let n = 1+4*(tree[0] as usize);
+    let mut frozen: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut frozen,n) { info.status = INVALID; return None; }
+    for i in 0usize..n { vec_push(&mut frozen,tree[i]); }
+    let model = Action { tests: tests, tree: frozen };
+    let m = widths.len();
+    info.status = REPLAY;
+    for i in 0usize..labels.len() {
+        let label = predict(&model,&rows[i*m..(i+1)*m])?;
+        if label != labels[i] { return None; }
+    }
+    info.status = OK;
+    Some(model)
+}

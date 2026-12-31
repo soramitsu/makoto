@@ -1,0 +1,70 @@
+// The local counts constrain the Artin symbols after checking that 2
+// and 3 split in the quadratic field. Only unramified constructs this.
+#[derive(Copy)]
+pub struct Extension {
+    pub d: usize,
+    pub at_two: i64,
+    pub at_three: i64,
+}
+
+pub fn roots(b: i64, c: i64, p: usize) -> i64 {
+    let mut n = 0i64;
+    for i in 0usize..p {
+        let x = i as i64;
+        if (x*x*x+b*x+c)%(p as i64) == 0 { n += 1; }
+    }
+    n
+}
+
+// At the only possible ramified rational prime, witness the factorization
+// (X-r)(X-s)^2. An inertia element must preserve each reduction. No
+// nonidentity rotation does so, even after renumbering the roots.
+fn inertia(b: i64, c: i64, d: i64, r: i64, s: i64) -> bool {
+    if r < 0 || s < 0 || r >= d || s >= d || r == s { return false; }
+    if (r+2*s)%d != 0 || (2*r*s+s*s-b)%d != 0 || (r*s*s+c)%d != 0 { return false; }
+    for single in 0usize..3 {
+        let mut reductions = [s; 3];
+        reductions[single] = r;
+        for t in 1usize..3 {
+            let mut preserves = true;
+            for i in 0usize..3 {
+                if reductions[i] != reductions[action::apply(t, i)] { preserves = false; }
+            }
+            if preserves { return false; }
+        }
+    }
+    true
+}
+
+// A rootless reduction of a monic cubic proves irreducibility over Q.
+// Transitivity forces 3 | |G|. The negative discriminant forces an odd
+// element, hence G = S3. The fixed field of the rotations is Q(sqrt(-d)).
+// Away from d all three reductions are distinct. At d we check inertia
+// separately. The quadratic field is imaginary, so there is no real place.
+pub fn unramified(b: i64, c: i64, q: i64, bad: &[i64]) -> Option<Extension> {
+    if b < -32 || b > 32 || c < -32 || c > 32 || bad.len() != 3 { return None; }
+    if q < 2 || q > 61 || !lift::prime(q as usize) || roots(b, c, q as usize) != 0 {
+        return None;
+    }
+    let d = 4*b*b*b+27*c*c;
+    if d <= 3 || d > 61 || d%4 != 3 || !lift::prime(d as usize) || d != bad[0] {
+        return None;
+    }
+    if !action::splitting_group() || !inertia(b, c, d, bad[1], bad[2]) { return None; }
+    Some(Extension { d: d as usize, at_two: roots(b,c,2), at_three: roots(b,c,3) })
+}
+
+#[test]
+fn splitting_field_hypotheses() {
+    let mut bad = [23i64,3,10];
+    let expected = Extension { d: 23, at_two: 0, at_three: 0 };
+    assert unramified(-1, -1, 2, &bad) == Some(expected);
+    assert unramified(-1, -1, 5, &bad) == None;
+    assert unramified(-1, 0, 2, &bad) == None;
+    assert unramified(-1, 1, 2, &bad) == None;
+    bad[1] = 20;
+    bad[2] = 13;
+    assert unramified(-1, 1, 2, &bad) == Some(expected);
+    bad[1] = 13;
+    assert unramified(-1, 1, 2, &bad) == None;
+}

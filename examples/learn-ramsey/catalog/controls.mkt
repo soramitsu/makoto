@@ -1,0 +1,89 @@
+// Concatenate after overlap.mkt for a test-only build.
+// Compare every possible red mask in every deletion bin with a
+// direct count on a freshly renumbered graph, in both colours.
+fn compare_all(g: &[u64], k: usize) uses alloc {
+    let mut rows = [0u64;128];
+    flip::load(8,&g,&mut rows);
+    let s = sweep(8,&rows,k);
+    let mut total = 0u64;
+    for j in 0usize..s.bins.len()/4 {
+        let b = bin(&s.bins,j);
+        let mut core = [0u64;64];
+        let mut v = [0usize;8];
+        let mut n = 0usize;
+        for i in 0usize..8 {
+            if b.mask & bit(i) == 0 { v[n] = i; n += 1; }
+        }
+        for i in 0usize..n {
+            for r in 0usize..n {
+                if g[v[i]] & bit(v[r]) != 0 { core[i] = core[i] | bit(r); }
+            }
+        }
+        let mut changed = 0usize;
+        for x in 0u64..bit(n) {
+            let mut q = [0u64;64];
+            diverse::grow(n,&core,x,&mut q);
+            let good = direct::total(n+1,&q) == Some(0u64);
+            let mut full = 0u64;
+            for i in 0usize..n { if x & bit(i) != 0 { full = full | bit(v[i]); } }
+            let mut same = false;
+            for i in 0usize..8 {
+                if b.mask & bit(i) != 0 && g[i] & (255u64^b.mask) == full { same = true; }
+            }
+            let mut p = b.head;
+            let mut hits = 0usize;
+            while p > 0 {
+                if s.links[p-2] == full { hits += 1; }
+                p = s.links[p-1] as usize;
+            }
+            if good { total += 1; }
+            if good && !same { assert hits == 1; changed += 1; }
+            else { assert hits == 0; }
+        }
+        assert b.count == changed;
+    }
+    assert total == s.valid;
+    let b = bin(&s.bins,s.bins.len()/4-1);
+    let mut out = diverse::store(8);
+    let mut t = [0u64;2];
+    join(&mut rows,255^b.mask,0,b.mask,&s.links,b.head,&mut out,0,&mut t);
+    assert brute(8,&g,k,&mut out) == t[0];
+}
+
+
+#[test]
+fn both_colours_blocked() uses alloc {
+    let mut g = [0u64;64];
+    for i in 0usize..8 {
+        for j in 0usize..8 {
+            if i == j { continue; }
+            let a = i == 0 || i == 1 || i == 4;
+            let b = j == 0 || j == 1 || j == 4;
+            if (a && (b || j >= 6)) || (b && i >= 6)
+              || (i == 5 && (j == 2 || j == 3)) || (j == 5 && (i == 2 || i == 3)) {
+                g[i] = g[i] | bit(j);
+            }
+        }
+    }
+    assert direct::total(8,&g) == Some(0u64);
+    let mut rows = [0u64;128];
+    flip::load(8,&g,&mut rows);
+    let blank = Side { chosen:0, block:0 };
+    let mut red = blank;
+    let mut blue = blank;
+    let order = [0usize,1,2,3,4,6];
+    let mut left = 255u64;
+    for i in 0usize..6 {
+        let x = bit(order[i]);
+        left = left ^ x;
+        if i < 2 || i == 4 { red = add(&rows,0,red,x,left); }
+        else { blue = add(&rows,64,blue,x,left); }
+    }
+    assert red.block & blue.block & left == bit(7);
+    let mut t = setup(8,1);
+    visit(&rows,left,red,blue,0,1,2,&mut t);
+    assert t.accounted == 4 && t.valid == 2;
+    for k in 1usize..5 { compare_all(&g,k); }
+    for i in 0usize..8 { g[i] = 255^g[i]^bit(i); }
+    for k in 1usize..5 { compare_all(&g,k); }
+}

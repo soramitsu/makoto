@@ -1,0 +1,140 @@
+// Spelling of TOML keys and strings in canonical files. A string is a basic
+// string when nothing in it needs an escape, otherwise the first of a
+// literal, a multi-line basic and a multi-line literal string that can hold
+// it as it is, otherwise a string with escapes.
+use cert_text::byte;
+use cert_text::put;
+
+struct Shape { quotes: usize, doubles: usize, codes: bool, escape: bool, newline: bool }
+
+fn shape(s: &[u8]) -> Shape {
+    let mut m = Shape { quotes: 0, doubles: 0, codes: false, escape: false, newline: false };
+    let mut a = 0usize;
+    let mut b = 0usize;
+    let mut i = 0usize;
+    while i < s.len() decreases s.len()-i {
+        let c = s[i];
+        if c == 39 { a += 1; if a > m.quotes { m.quotes = a; } } else { a = 0; }
+        if c == 34 { b += 1; if b > m.doubles { m.doubles = b; } } else { b = 0; }
+        if c == 92 { m.escape = true; }
+        else if c == 10 { m.newline = true; }
+        else if (c < 32 && c != 9) || c == 127 { m.codes = true; }
+        i += 1;
+    }
+    m
+}
+
+fn escaped(out: &mut Vec<u8>, s: &[u8], many: bool) uses alloc {
+    let digits = b"0123456789ABCDEF";
+    let mut run = 0usize;
+    let mut i = 0usize;
+    while i < s.len() decreases s.len()-i {
+        let c = s[i];
+        if c == 34 { run += 1; } else { run = 0; }
+        if c == 34 {
+            if !many || run > 2 { byte(&mut out,92); run = 0; }
+            byte(&mut out,34);
+        } else if c == 8 { put(&mut out,b"\\b"); }
+        else if c == 9 { put(&mut out,b"\\t"); }
+        else if c == 10 && !many { put(&mut out,b"\\n"); }
+        else if c == 12 { put(&mut out,b"\\f"); }
+        else if c == 13 { put(&mut out,b"\\r"); }
+        else if c == 92 { put(&mut out,b"\\\\"); }
+        else if (c < 32 && c != 10) || c == 127 {
+            put(&mut out,b"\\u00");
+            byte(&mut out,digits[(c/16) as usize]);
+            byte(&mut out,digits[(c%16) as usize]);
+        } else { byte(&mut out,c); }
+        i += 1;
+    }
+}
+
+pub fn put_text(out: &mut Vec<u8>, s: &[u8]) uses alloc {
+    let m = shape(&s);
+    let plain = !m.codes && !m.escape;
+    if plain && m.doubles == 0 && !m.newline {
+        byte(&mut out,34);
+        escaped(&mut out,&s,false);
+        byte(&mut out,34);
+    } else if !m.codes && m.quotes == 0 && !m.newline {
+        byte(&mut out,39);
+        put(&mut out,&s);
+        byte(&mut out,39);
+    } else if plain && m.doubles <= 2 {
+        put(&mut out,b"\"\"\"");
+        if m.newline { byte(&mut out,10); }
+        escaped(&mut out,&s,true);
+        put(&mut out,b"\"\"\"");
+    } else if !m.codes && m.quotes <= 2 {
+        put(&mut out,b"'''");
+        if m.newline { byte(&mut out,10); }
+        put(&mut out,&s);
+        put(&mut out,b"'''");
+    } else if m.newline {
+        put(&mut out,b"\"\"\"\n");
+        escaped(&mut out,&s,true);
+        put(&mut out,b"\"\"\"");
+    } else {
+        byte(&mut out,34);
+        escaped(&mut out,&s,false);
+        byte(&mut out,34);
+    }
+}
+
+pub fn put_key(out: &mut Vec<u8>, s: &[u8]) uses alloc {
+    let mut bare = s.len() > 0;
+    let mut i = 0usize;
+    while i < s.len() decreases s.len()-i {
+        if !cert_text::is_letter(s[i]) && !cert_text::is_digit(s[i]) && s[i] != 45 && s[i] != 95 { bare = false; }
+        i += 1;
+    }
+    if bare { put(&mut out,&s); return; }
+    let m = shape(&s);
+    if !m.codes && !m.newline && m.quotes == 0 && (m.escape || m.doubles > 0) {
+        byte(&mut out,39);
+        put(&mut out,&s);
+        byte(&mut out,39);
+    } else {
+        byte(&mut out,34);
+        escaped(&mut out,&s,false);
+        byte(&mut out,34);
+    }
+}
+
+// Why bytes are not UTF-8, in the words of the original reader.
+pub fn put_invalid(out: &mut Vec<u8>, s: &[u8]) uses alloc {
+    let mut at = 0usize;
+    while at < s.len() decreases s.len()-at {
+        let mut n = 1usize;
+        if s[at] >= 128 { n = cert_text::scalar_size(&s,at); }
+        if n == 0 || n > s.len()-at || !std::utf8::valid(&s[at..at+n]) { break; }
+        at += n;
+    }
+    // The longest prefix that some character starts with counts as one error.
+    let left = s.len()-at;
+    let b = s[at];
+    let mut need = 1usize;
+    if b >= 194 && b <= 223 { need = 2; } else if b >= 224 && b <= 239 { need = 3; } else if b >= 240 && b <= 244 { need = 4; }
+    let mut have = 1usize;
+    while have < need && have < left && next_ok(b,have,s[at+have]) decreases need-have { have += 1; }
+    if have == left && have < need {
+        put(&mut out,b"incomplete utf-8 byte sequence from index ");
+    } else {
+        put(&mut out,b"invalid utf-8 sequence of ");
+        cert_text::number(&mut out,have as u64);
+        put(&mut out,b" bytes from index ");
+    }
+    cert_text::number(&mut out,at as u64);
+}
+
+fn next_ok(first: u8, index: usize, c: u8) -> bool {
+    let mut low = 128u8;
+    let mut high = 191u8;
+    if index == 1 {
+        if first == 224 { low = 160; }
+        if first == 237 { high = 159; }
+        if first == 240 { low = 144; }
+        if first == 244 { high = 143; }
+    }
+    c >= low && c <= high
+}

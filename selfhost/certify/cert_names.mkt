@@ -1,0 +1,370 @@
+// Syntax of the names in certificates: identifiers, item names, package
+// paths, versions, tokens, source locations and obligation ids, with the
+// fixed name tables of languages, stages, capabilities, classes and families
+// (kotowari/04-verification.md section 1, 05-toolchain.md sections 3 and 11).
+//
+// Interface
+//   is_*(text) -> bool             one predicate for each kind of name
+//   parse_decimal(text)            u32 numeral without sign or leading zeros
+//   version(text)                  its three components
+//   path_problem(text)             empty for a normalized package path
+//   module_source(path)            MODULE, SPEC, PROOF, or 0
+//   id_problem(text)               empty for an obligation id
+//   id_class, id_item, id_is_01    parts of a valid id
+//   CLASSES, FAMILIES, STAGES, CAPABILITIES, LANGUAGES
+//                                  tables for cert_text::word and word_index
+//   family_of, class_is_02, is_host, needs_runtime
+//
+// An obligation id is <module>::<item>#s<site>.<class>.<n> or
+// <module>::<item>#d.<class>.<n>. A 0.2 item name may contain `#`, so an id
+// is split at its last one.
+
+use std::bytes::equal;
+use cert_text::is_digit;
+use cert_text::is_letter;
+use cert_text::fill;
+use cert_text::put_escaped;
+use cert_text::word_index;
+
+pub const EDITION: [u8; 4] = b"2027";
+pub const STAGES: [u8; 14] = b"S0 S1 S2 S3 S4";
+// The assurance stage of this toolchain, as an index into STAGES. A verifier
+// uses its own stage, never the one a certificate names.
+pub const TOOLCHAIN_STAGE: usize = 0;
+pub const LANGUAGES: [u8; 11] = b"0.1.0 0.2.0";
+// Ascending, which is the order of capability sets in canonical forms.
+pub const CAPABILITIES: [u8; 36] = b"alloc env fs io net rand thread time";
+pub const ALLOC: usize = 0;
+pub const ENV: usize = 1;
+pub const IO: usize = 3;
+pub const THREAD: usize = 6;
+// Named by the specification for a later language.
+pub const FUTURE_01: [u8; 40] = b"alloc fs net time rand env thread ffi hw";
+pub const FUTURE_02: [u8; 6] = b"ffi hw";
+pub const FAMILIES: [u8; 109] = b"memory_safety arithmetic_safety functional_correctness termination spec_wellformedness specification_evidence";
+// The first three exist only in 0.2.
+pub const CLASSES: [u8; 188] = b"variant disjoint impl_contract bounds overflow div_zero shift unreachable precondition postcondition invariant_entry invariant_preserved refinement assert lemma termination spec_wf example";
+pub const CLASS_COUNT: usize = 18;
+pub const EXAMPLE: usize = 17;
+
+pub fn class_is_02(class: usize) -> bool { class < 3 }
+
+/// The family of a class, as an index into FAMILIES.
+pub fn family_of(class: usize) -> usize {
+    if class == 0 || class == 1 || class == 3 { return 0; }
+    if class >= 4 && class <= 6 { return 1; }
+    if class == 15 { return 3; }
+    if class == 16 { return 4; }
+    if class == EXAMPLE { return 5; }
+    2
+}
+
+/// Whether a capability is charged by an operation of the host runtime.
+pub fn is_host(capability: usize) -> bool {
+    capability == ENV || capability == 2 || capability == 4 || capability == 5 || capability == 7
+}
+
+pub fn needs_runtime(capability: usize) -> bool { capability == THREAD || is_host(capability) }
+
+fn is_word(b: u8) -> bool { is_digit(b) || is_letter(b) || b == 95 }
+
+pub fn is_identifier(s: &[u8]) -> bool {
+    if s.len() == 0 || is_digit(s[0]) || (s.len() == 1 && s[0] == 95) { return false; }
+    for i in 0usize..s.len() { if !is_word(s[i]) { return false; } }
+    true
+}
+
+pub fn parse_decimal(s: &[u8]) -> Option<u32> {
+    if s.len() == 0 || s.len() > 10 || (s.len() > 1 && s[0] == 48) { return None; }
+    let mut v = 0u64;
+    for i in 0usize..s.len() {
+        if !is_digit(s[i]) { return None; }
+        v = v*10+((s[i]-48) as u64);
+    }
+    if v > 4294967295 { return None; }
+    Some(v as u32)
+}
+
+fn is_numeral(s: &[u8], least: u32) -> bool {
+    match parse_decimal(&s) { Some(v) => v >= least, None => false, }
+}
+
+fn starts(s: &[u8], part: &[u8]) -> bool {
+    if part.len() > s.len() { return false; }
+    equal(&s[0..part.len()],&part)
+}
+
+pub fn is_example_item(s: &[u8]) -> bool {
+    starts(&s,b"@example") && is_numeral(&s[8..s.len()],1)
+}
+
+pub fn is_item_name(s: &[u8]) -> bool { is_identifier(&s) || is_example_item(&s) }
+
+// The position of the first `::`, or the length of the text.
+fn separator(s: &[u8]) -> usize {
+    let mut i = 0usize;
+    while i+1 < s.len() {
+        if s[i] == 58 && s[i+1] == 58 { return i; }
+        i += 1;
+    }
+    s.len()
+}
+
+fn has_module(s: &[u8], at: usize) -> bool { at < s.len() && is_identifier(&s[0..at]) }
+
+/// module::item, where the item may be an example.
+pub fn is_qualified_name(s: &[u8]) -> bool {
+    let at = separator(&s);
+    has_module(&s,at) && is_item_name(&s[at+2..s.len()])
+}
+
+pub fn is_function_name(s: &[u8]) -> bool {
+    let at = separator(&s);
+    has_module(&s,at) && is_identifier(&s[at+2..s.len()])
+}
+
+pub fn is_example_name(s: &[u8]) -> bool {
+    let at = separator(&s);
+    has_module(&s,at) && is_example_item(&s[at+2..s.len()])
+}
+
+/// module::item of a 0.2 program. Every 0.1 function name is one.
+pub fn is_function_name_02(s: &[u8]) -> bool uses alloc {
+    let at = separator(&s);
+    has_module(&s,at) && is_item_name_02(&s[at+2..s.len()])
+}
+
+// The end of {closure#<decimal>} or {fn#<16 hexadecimal digits>} at a brace,
+// or 0 for anything else.
+fn synthetic(s: &[u8], at: usize) -> usize {
+    let mut end = at;
+    while end < s.len() && s[end] != 125 { end += 1; }
+    if end == s.len() { return 0; }
+    if starts(&s[at..end],b"{closure#") {
+        if is_numeral(&s[at+9..end],0) { return end+1; }
+        return 0;
+    }
+    if !starts(&s[at..end],b"{fn#") || end-at != 20 { return 0; }
+    for i in at+4..end { if !is_digit(s[i]) && (s[i] < 97 || s[i] > 102) { return 0; } }
+    end+1
+}
+
+/// An item name of a 0.2 program: an identifier, an instance name<A,B>, a
+/// method <T as module::Trait>::method or T::method, a closure, a function
+/// type, and combinations. The check is syntactic: brackets nest, spaces
+/// occur only in ` as ` inside angle brackets.
+pub fn is_item_name_02(s: &[u8]) -> bool uses alloc {
+    if is_identifier(&s) { return true; }
+    let n = s.len();
+    if n == 0 || s[0] == 58 || s[n-1] == 58 || s[0] == 32 || s[n-1] == 32 { return false; }
+    if cert_text::has(&s,b":::") { return false; }
+    // The open brackets are open[0..depth].
+    let mut open: Vec<u8> = vec_new();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    let mut letters = false;
+    while i < n {
+        let c = s[i];
+        if is_letter(c) { letters = true; }
+        if c == 123 {
+            let end = synthetic(&s,i);
+            if end == 0 { return false; }
+            letters = true;
+            i = end;
+            continue;
+        }
+        if c == 32 {
+            if !starts(&s[i..n],b" as ") || depth == 0 || open[depth-1] != 60 { return false; }
+            i += 4;
+            continue;
+        }
+        if c == 60 || c == 91 || c == 40 {
+            if depth == open.len() { cert_text::byte(&mut open,c); } else { open[depth] = c; }
+            depth += 1;
+        }
+        else if c == 62 || c == 93 || c == 41 {
+            let wanted = if c == 62 { 60u8 } else if c == 93 { 91u8 } else { 40u8 };
+            if depth == 0 || open[depth-1] != wanted { return false; }
+            depth -= 1;
+        } else if !is_word(c) && c != 58 && c != 44 && c != 59 { return false; }
+        i += 1;
+    }
+    depth == 0 && letters
+}
+
+/// The name of an intrinsic with its canonical type arguments, if any.
+pub fn is_intrinsic_name(s: &[u8]) -> bool uses alloc {
+    let mut at = 0usize;
+    while at < s.len() && s[at] != 60 { at += 1; }
+    if at == s.len() { return is_identifier(&s); }
+    if !is_identifier(&s[0..at]) || s[s.len()-1] != 62 || cert_text::has(&s,b" ") { return false; }
+    is_item_name_02(&s)
+}
+
+/// It names the artifact file, so nothing else is accepted.
+pub fn is_package_name(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 64 || !is_letter(s[0]) { return false; }
+    for i in 0usize..s.len() { if !is_word(s[i]) && s[i] != 45 { return false; } }
+    true
+}
+
+#[derive(Copy)]
+pub struct Version { pub major: u32, pub minor: u32, pub patch: u32 }
+
+pub fn version(s: &[u8]) -> Option<Version> {
+    let mut a = 0usize;
+    while a < s.len() && s[a] != 46 { a += 1; }
+    if a == s.len() { return None; }
+    let mut b = a+1;
+    while b < s.len() && s[b] != 46 { b += 1; }
+    if b == s.len() { return None; }
+    let major = parse_decimal(&s[0..a])?;
+    let minor = parse_decimal(&s[a+1..b])?;
+    let patch = parse_decimal(&s[b+1..s.len()])?;
+    Some(Version { major: major, minor: minor, patch: patch })
+}
+
+pub fn is_version(s: &[u8]) -> bool { match version(&s) { Some(_) => true, None => false, } }
+
+/// Kernel names and versions, profiles, recipes and targets.
+pub fn is_token(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 128 { return false; }
+    for i in 0usize..s.len() {
+        let c = s[i];
+        if !is_word(c) && c != 46 && c != 47 && c != 43 && c != 45 { return false; }
+    }
+    true
+}
+
+/// One line of free text, such as the version of a C compiler.
+pub fn is_line_text(s: &[u8]) -> bool {
+    if s.len() == 0 || s[0] == 32 || s[s.len()-1] == 32 { return false; }
+    let mut i = 0usize;
+    while i < s.len() {
+        if cert_text::is_control(cert_text::scalar(&s,i)) { return false; }
+        i += cert_text::scalar_size(&s,i);
+    }
+    true
+}
+
+/// Ledger entries, axioms and reviewer keys: no space and no control.
+pub fn is_opaque_name(s: &[u8]) -> bool {
+    if s.len() == 0 { return false; }
+    let mut i = 0usize;
+    while i < s.len() {
+        let c = cert_text::scalar(&s,i);
+        if cert_text::is_control(c) || cert_text::is_space(c) { return false; }
+        i += cert_text::scalar_size(&s,i);
+    }
+    true
+}
+
+/// Why a text is not a normalized package path, or nothing. An accepted path
+/// cannot leave the package and has exactly one spelling.
+pub fn path_problem(s: &[u8]) -> Vec<u8> uses alloc {
+    if s.len() == 0 { return cert_text::copy(b"empty path"); }
+    if s[0] == 47 { return fill(b"`{}` is absolute",&s,b"",b""); }
+    let mut i = 0usize;
+    while i < s.len() {
+        let c = cert_text::scalar(&s,i);
+        if cert_text::is_control(c) || c == 92 || c == 58 {
+            let mut shown: Vec<u8> = vec_new();
+            put_escaped(&mut shown,&s);
+            let mut mark: Vec<u8> = vec_new();
+            cert_text::put_debug_char(&mut mark,c);
+            return fill(b"`{}` contains the character {}",&shown,&mark,b"");
+        }
+        i += cert_text::scalar_size(&s,i);
+    }
+    let mut start = 0usize;
+    for j in 0usize..s.len()+1 {
+        if j < s.len() && s[j] != 47 { continue; }
+        if j == start { return fill(b"`{}` has an empty component",&s,b"",b""); }
+        if equal(&s[start..j],b".") || equal(&s[start..j],b"..") {
+            return fill(b"`{}` has a `{}` component",&s,&s[start..j],b"");
+        }
+        start = j+1;
+    }
+    vec_new()
+}
+
+pub fn is_package_path(s: &[u8]) -> bool uses alloc {
+    let problem = path_problem(&s);
+    problem.len() == 0
+}
+
+pub const MODULE: usize = 1;
+pub const SPEC: usize = 2;
+pub const PROOF: usize = 3;
+
+/// The kind of a source file src/<module>.mkt, src/<module>.spec.mkt or
+/// src/<module>.proof.mkt, or 0 for any other path.
+pub fn module_source(s: &[u8]) -> usize {
+    if s.len() < 9 || !starts(&s,b"src/") || !equal(&s[s.len()-4..s.len()],b".mkt") { return 0; }
+    let end = s.len()-4;
+    if end > 9 && equal(&s[end-5..end],b".spec") { if is_identifier(&s[4..end-5]) { return SPEC; } return 0; }
+    if end > 10 && equal(&s[end-6..end],b".proof") { if is_identifier(&s[4..end-6]) { return PROOF; } return 0; }
+    if is_identifier(&s[4..end]) { return MODULE; }
+    0
+}
+
+/// path:line:column, both from 1.
+pub fn is_location(s: &[u8]) -> bool uses alloc {
+    let mut b = s.len();
+    while b > 0 && s[b-1] != 58 { b -= 1; }
+    if b == 0 { return false; }
+    let mut a = b-1;
+    while a > 0 && s[a-1] != 58 { a -= 1; }
+    if a == 0 { return false; }
+    is_numeral(&s[b..s.len()],1) && is_numeral(&s[a..b-1],1) && is_package_path(&s[0..a-1])
+}
+
+fn hash(s: &[u8]) -> usize {
+    let mut at = s.len();
+    while at > 0 && s[at-1] != 35 { at -= 1; }
+    at
+}
+
+// The dot at or after a position, or the length of the text.
+fn dot(s: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i < s.len() && s[i] != 46 { i += 1; }
+    i
+}
+
+fn bad(s: &[u8], why: &[u8]) -> Vec<u8> uses alloc {
+    let mut shown: Vec<u8> = vec_new();
+    put_escaped(&mut shown,&s);
+    fill(b"`{}` is not an obligation id: {}",&shown,&why,b"")
+}
+
+pub fn id_problem(s: &[u8]) -> Vec<u8> uses alloc {
+    let at = hash(&s);
+    if at == 0 { return bad(&s,b"no `#`"); }
+    let named = is_qualified_name(&s[0..at-1]) || is_function_name_02(&s[0..at-1]);
+    if !named { return bad(&s,b"expected `<module>::<item>` before `#`"); }
+    let a = dot(&s,at);
+    let b = if a < s.len() { dot(&s,a+1) } else { s.len() };
+    if b == s.len() || dot(&s,b+1) != s.len() {
+        return bad(&s,b"expected `s<site>.<class>.<n>` or `d.<class>.<n>` after `#`");
+    }
+    let mut site = equal(&s[at..a],b"d");
+    if !site && a > at && s[at] == 115 { site = is_numeral(&s[at+1..a],0); }
+    if !site { return bad(&s,b"the site must be `s` followed by a decimal numeral, or `d`"); }
+    let known = match word_index(&CLASSES,&s[a+1..b]) { Some(_) => true, None => false, };
+    if !known || a+1 == b { return bad(&s,b"unknown obligation class"); }
+    if !is_numeral(&s[b+1..s.len()],1) { return bad(&s,b"the ordinal must be a decimal numeral from 1"); }
+    vec_new()
+}
+
+/// The class of a valid id, as an index into CLASSES.
+pub fn id_class(s: &[u8]) -> usize {
+    let a = dot(&s,hash(&s));
+    match word_index(&CLASSES,&s[a+1..dot(&s,a+1)]) { Some(c) => c, None => CLASS_COUNT, }
+}
+
+/// The length of module::item in a valid id.
+pub fn id_item(s: &[u8]) -> usize { hash(&s)-1 }
+
+/// Whether a 0.1 program can have this valid id.
+pub fn id_is_01(s: &[u8]) -> bool { is_qualified_name(&s[0..id_item(&s)]) && !class_is_02(id_class(&s)) }

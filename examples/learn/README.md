@@ -1,23 +1,27 @@
 # Learning a channel conversion and a search index
 
 This Makoto 0.1 library starts with two exact functions and two wrappers that call
-them. `kamotsu learn` fits an integer divisor for each wrapper and writes a new
+them. A learner fits an integer divisor for each wrapper and writes a new
 checked source package. The original functions remain available for comparison
 and fallback. Applications run ordinary Makoto code with no training step.
 
 ## Inspect the generated functions
 
-Build both tools from the same checkout. Run these commands from the repository
-root using the [native prerequisites](../../README.md#build-from-source).
+Run these commands from the repository root. The [Makoto learner](../../selfhost/learn/general/learn.sh)
+fits the channel conversion with the [self-hosted tools](../../selfhost/README.md)
+and a C11 compiler. The search index still needs the Rust package manager and its
+[native prerequisites](../../README.md#build-from-source).
 
 ```sh
+sh selfhost/bootstrap.sh --snapshot
+out="$(mktemp -d)"
+sh selfhost/learn/general/learn.sh examples/learn \
+  --item tone::exact --as tone::preview --max-error 1 \
+  --compare --out "$out/tone"
+
 export CARGO_TARGET_DIR="$PWD/target/learn-demo"
 cargo build --locked --release -p kamotsu -p makotoc
 tools="$CARGO_TARGET_DIR/release"
-out="$(mktemp -d)"
-"$tools/kamotsu" --package examples/learn learn \
-  --item tone::exact --as tone::preview --max-error 1 \
-  --optimize latency --out "$out/tone"
 "$tools/kamotsu" --package "$out/tone" learn \
   --item search::binary_search --as search::lookup --keys examples/learn/keys.json \
   --optimize latency --out "$out/both"
@@ -33,8 +37,8 @@ describe their respective fits.
 ## Use your own functions
 
 Start with an editable standalone package without dependencies, a source pin
-or a generator. Use `--item` for a public, total, pure reference function
-with a sealed contract and checked examples. Omit `--as` to add a function
+or a generator. Use `--item` for a total, pure reference function
+with a contract. Omit `--as` to add a function
 with the suffix `_learned` to the output package. To choose a name, pass
 `--as` with a fresh name in the same module. To specify the contract
 yourself, use the name of a second checked function with the same signature.
@@ -46,7 +50,7 @@ These two examples use specialized models. See the
 models, decision trees and ReLU networks, including record and array inputs.
 
 * **`--max-error N --architecture scale`** accepts `fn(u16) -> u8` with no preconditions and an
-  absolute error limit. This is the default for this signature. Kamotsu executes the teacher on every
+  absolute error limit. This is the default for this signature. The learner executes the teacher on every
   input, fits `floor(x / d)` for `256 <= d <= 65535`, then compares the actual
   candidate with all 65,536 teacher outputs. Among feasible divisors the
   fitter prefers powers of two, then less total absolute error, then smaller
@@ -63,15 +67,17 @@ models, decision trees and ReLU networks, including record and array inputs.
   [search.spec.mkt](src/search.spec.mkt). Weak contracts can allow different
   results outside the probes.
 
-`--optimize latency` is the default and uses the preferences above. The
-command proposes one candidate in these specialized modes and measures it
-against the teacher with Clang. Add `--architecture auto` to the channel
-command to time competing families. Use `--selection static` to skip timing.
-If a fit is impossible, a proof fails or a test disagrees, nothing is published.
-The numeric budget is an additional check. The checker still enforces any
-stronger postcondition you wrote.
+`--optimize latency` is the default and uses the preferences above. Both
+commands propose one candidate in these specialized modes. Add
+`--architecture auto` to the channel command to compare the other families.
+The Makoto learner runs the finished conversion on all 65,536 inputs with
+contract checks. `kamotsu` replays a proof of the lookup and measures it
+against the teacher with Clang. Use `--selection static` to skip that timing.
+If a fit is impossible or a check fails, nothing is published.
+The numeric budget is an additional check. Any stronger postcondition you
+wrote still applies.
 
-Paths passed to `--keys` and `--out` are relative to the working directory.
+The rest of this section describes the `--keys` command. Paths passed to `--keys` and `--out` are relative to the working directory.
 By default the output is `target/learn/M-G` under the selected package for
 `--as M::G`. The output contains the source inventory with the selected body
 replaced. It omits the old `Kamotsu.lock`, so the manifest or default selects
@@ -117,7 +123,7 @@ examples/learn/benchmark.sh \
   --report "$out/timings.json"
 ```
 
-[The benchmark](benchmark.sh) repeats both learning commands in temporary
+[The benchmark](benchmark.sh) learns both functions with `kamotsu` in temporary
 directories, checks the manifest and contracts for changes and runs the
 native tests. In separate copies it requires the checker to reject a preview
 divisor of 260 and a lookup that always reports absence. It compiles both

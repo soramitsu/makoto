@@ -1,0 +1,148 @@
+// A history has a required reading and at most seven optional ones.
+// Each optional reading needs both a presence bit and a value, so nine
+// readings would exceed the search limit of sixteen coordinates.
+use std::bytes::append;
+use std::bytes::equal;
+
+const MAX_DEPTH: usize = 8;
+const MAX_ROWS: usize = 4096;
+
+pub struct Table {
+    pub values: Vec<u8>,
+    pub offsets: Vec<usize>,
+    pub width: usize,
+}
+
+pub fn empty() -> Table uses alloc {
+    Table { values: vec_new(), offsets: vec_new(), width: 0 }
+}
+
+// Keep readings in traversal order for the objective. The digest instead
+// visits keys in sorted order, with each nested tail before its value.
+fn node(doc: &[u8], at: usize, depth: usize, table: &mut Table,
+        canonical: &mut Vec<u8>) -> Option<usize> uses alloc
+    decreases depth
+{
+    if depth == 0 || at >= doc.len() || doc[at] != 123 { return None; }
+    let mut value = 0usize;
+    let mut end = 0usize;
+    let mut tail = 0usize;
+    let mut tail_end = 0usize;
+    let mut p = at+1;
+    for i in 0usize..2 {
+        let m = std::json::member(&doc,p)?;
+        // Five Unicode escapes plus quotes and a colon suffice for "value".
+        if m.value-m.key > 33 { return None; }
+        let name = std::json_value::string(&doc,m.key)?;
+        if value == 0 && equal(&name,b"value") { value = m.value; end = m.limit; }
+        else if tail == 0 && equal(&name,b"tail") { tail = m.value; tail_end = m.limit; }
+        else { return None; }
+        p = m.next;
+    }
+    if p >= doc.len() || doc[p] != 125 { return None; }
+    let x = std::decimal::canonical_u64(&doc[value..end])?;
+    if x > 255 || !vec_try_reserve(&mut table.values,1) { return None; }
+    vec_push(&mut table.values,x as u8);
+    vec_extend_from_slice(&mut canonical,b"{\"tail\":");
+    if std::json::is_value(&doc,tail,b"null") {
+        vec_extend_from_slice(&mut canonical,b"null");
+    } else {
+        let after = node(&doc,tail,depth-1,&mut table,&mut canonical)?;
+        if after != tail_end { return None; }
+    }
+    vec_extend_from_slice(&mut canonical,b",\"value\":");
+    vec_extend_from_slice(&mut canonical,&doc[value..end]);
+    vec_push(&mut canonical,125u8);
+    Some(p+1)
+}
+
+// Only observed paths are columns. Expand after reading the whole pool
+// so that a longer final history also extends every preceding row.
+fn features(table: &Table, rows: &mut Vec<BigInt>) -> bool uses alloc {
+    let count = table.offsets.len()-1;
+    if !vec_try_reserve(&mut rows,count*table.width) { return false; }
+    for i in 0usize..count {
+        let start = table.offsets[i];
+        let stop = table.offsets[i+1];
+        vec_push(&mut rows,table.values[start] as BigInt);
+        for j in 0usize..table.width/2 {
+            let index = start+1+j;
+            if index < stop {
+                vec_push(&mut rows,1BigInt);
+                vec_push(&mut rows,table.values[index] as BigInt);
+            } else {
+                vec_push(&mut rows,0BigInt);
+                vec_push(&mut rows,0BigInt);
+            }
+        }
+    }
+    true
+}
+
+pub fn load(raw: &[u8], table: &mut Table, rows: &mut Vec<BigInt>) -> Option<Vec<u8>> uses alloc {
+    if raw.len() > 16777216 || rows.len() != 0 || table.width != 0 || table.values.len() != 0
+        || table.offsets.len() != 0 { return None; }
+    let doc = std::json_text::compact(&raw)?;
+    // Decoding escaped keys cannot increase the size of a valid row.
+    let mut canonical: Vec<u8> = vec_new();
+    if doc.len() < 2 || doc[0] != 91 || !vec_try_reserve(&mut canonical,doc.len())
+        || !vec_try_reserve(&mut table.offsets,1) { return None; }
+    vec_push(&mut table.offsets,0usize);
+    vec_push(&mut canonical,91u8);
+    let mut p = 1usize;
+    while p < doc.len() && doc[p] != 93 {
+        if table.offsets.len() > MAX_ROWS || !vec_try_reserve(&mut table.offsets,1) { return None; }
+        if table.offsets.len() > 1 { vec_push(&mut canonical,44u8); }
+        let start = table.values.len();
+        let after = node(&doc,p,MAX_DEPTH,&mut table,&mut canonical)?;
+        let stop = table.values.len();
+        let width = (stop-start)*2-1;
+        if width > table.width { table.width = width; }
+        vec_push(&mut table.offsets,stop);
+        p = after;
+        if p < doc.len() && doc[p] == 44 { p += 1; }
+    }
+    if p+1 != doc.len() || table.offsets.len() < 3 || !features(&table,&mut rows) { return None; }
+    vec_push(&mut canonical,93u8);
+    std::makoto_digest::v1(b"source",&canonical)
+}
+
+pub fn describe(id: &mut Vec<u8>, width: usize) -> bool uses alloc {
+    if width%2 == 0 || width >= 2*MAX_DEPTH { return false; }
+    let mut path: Vec<u8> = vec_new();
+    if !append(&mut path,b"root")
+        || !append(&mut id,b"\"kind\":\"recursive\",\"features\":[\"root.value\"") { return false; }
+    for i in 0usize..width/2 {
+        if !append(&mut path,b".tail") || !append(&mut id,b",\"") || !append(&mut id,&path)
+            || !append(&mut id,b"?\",\"") || !append(&mut id,&path)
+            || !append(&mut id,b".value\"") { return false; }
+    }
+    if !append(&mut id,b"],\"feature_min\":[0") { return false; }
+    for i in 1usize..width {
+        if !append(&mut id,b",0") { return false; }
+    }
+    append(&mut id,b"]")
+}
+
+fn check_rows() -> Option<usize> uses alloc {
+    let mut table = empty();
+    let mut rows: Vec<BigInt> = vec_new();
+    let raw = b"[ {\"value\":7,\"tail\":null}, {\"tail\":{\"value\":0,\"tail\":null},\"value\":7}, {\"value\":1,\"tail\":{\"t\\u0061il\":{\"tail\":null,\"value\":255},\"value\":2}} ]";
+    let digest = load(&raw,&mut table,&mut rows)?;
+    assert equal(&digest,b"sha256:fd4841b5886a58339bb0cc65621cc28ab8e6fc8b21c2775a876153fbfcb9f0a5");
+    assert table.width == 5 && table.values.len() == 6 && table.offsets.len() == 4;
+    assert table.offsets[0] == 0 && table.offsets[1] == 1 && table.offsets[2] == 3 && table.offsets[3] == 6;
+    assert table.values[3] == 1 && table.values[4] == 2 && table.values[5] == 255;
+    let expected = [7u64,0,0,0,0, 7,1,0,0,0, 1,1,2,1,255];
+    assert rows.len() == expected.len();
+    for i in 0usize..expected.len() { assert rows[i] == expected[i] as BigInt; }
+    let mut id: Vec<u8> = vec_new();
+    assert describe(&mut id,table.width);
+    assert equal(&id,b"\"kind\":\"recursive\",\"features\":[\"root.value\",\"root.tail?\",\"root.tail.value\",\"root.tail.tail?\",\"root.tail.tail.value\"],\"feature_min\":[0,0,0,0,0]");
+    Some(rows.len())
+}
+
+#[test]
+fn history_presence_and_canonical_digest() uses alloc {
+    assert check_rows() == Some(15usize);
+}

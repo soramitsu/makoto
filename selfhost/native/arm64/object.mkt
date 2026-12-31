@@ -1,0 +1,243 @@
+// Write a relocatable Mach-O object for arm64 macOS. It has one unnamed
+// segment with the sections __text, __const and __bss, and a symbol for
+// every function, data item and global, for the entry point and for every
+// runtime function in use.
+use flow::Program;
+use generate::Code;
+
+// The header and load commands: 32 + 72 + 3 * 80 + 24 + 24 + 80 bytes.
+const HEADER: usize = 472;
+
+/// The limits of the format: the offset of a relocation is a signed word,
+/// offsets in the file are unsigned ones, and symbol numbers have 24 bits.
+const TEXT: usize = 0x7fffffff;
+const FILE: usize = 0xffffffff;
+const SYMBOLS: usize = 0xffffff;
+
+fn bytes(out: &mut Vec<u8>, value: usize, size: usize) uses alloc {
+    let ready = vec_try_reserve(&mut out, size);
+    assert ready;
+    let mut rest = value;
+    for _i in 0usize..size {
+        vec_push(&mut out, rest as% u8);
+        rest = rest >> 8;
+    }
+    assert rest == 0;
+}
+
+fn word(out: &mut Vec<u8>, value: usize) uses alloc { bytes(&mut out, value, 4); }
+
+fn wide(out: &mut Vec<u8>, value: usize) uses alloc { bytes(&mut out, value, 8); }
+
+fn zeros(out: &mut Vec<u8>, count: usize) uses alloc { flow::fill_bytes(&mut out, count, 0); }
+
+// A segment or section name occupies 16 bytes.
+fn title(out: &mut Vec<u8>, name: &[u8]) uses alloc {
+    flow::push_bytes(&mut out, &name);
+    zeros(&mut out, 16 - name.len());
+}
+
+// A decimal number and the zero byte that ends a name.
+fn suffix(out: &mut Vec<u8>, n: usize) uses alloc {
+    let mut digits = [0u8; 21];
+    let mut from = 20usize;
+    let mut rest = n;
+    for _i in 0usize..20 {
+        if from == 20 || rest > 0 {
+            from -= 1;
+            digits[from] = 48 + (rest % 10) as u8;
+            rest = rest / 10;
+        }
+    }
+    flow::push_bytes(&mut out, &digits[from..21]);
+}
+
+// One entry of the symbol table. The name follows at the end of strings.
+fn symbol(table: &mut Vec<u8>, strings: &[u8], kind: usize, section: usize, address: usize) uses alloc {
+    word(&mut table, strings.len());
+    bytes(&mut table, kind, 1);
+    bytes(&mut table, section, 1);
+    bytes(&mut table, 0, 2);
+    wide(&mut table, address);
+}
+
+const LOCAL: usize = 0x0e;
+const EXPORTED: usize = 0x0f;
+const UNDEFINED: usize = 1;
+
+// The undefined symbols in order: the fault exit and the runtime functions.
+fn import(strings: &mut Vec<u8>, n: usize) uses alloc {
+    if n == 0 { flow::push_bytes(&mut strings, b"_mk_fault\0"); }
+    if n == 1 { flow::push_bytes(&mut strings, b"_mk_print_int\0"); }
+    if n == 2 { flow::push_bytes(&mut strings, b"_mk_print_uint\0"); }
+    if n == 3 { flow::push_bytes(&mut strings, b"_mk_print_bool\0"); }
+    if n == 4 { flow::push_bytes(&mut strings, b"_mk_println\0"); }
+    if n == 5 { flow::push_bytes(&mut strings, b"_mk_print_bytes\0"); }
+    if n == 6 { flow::push_bytes(&mut strings, b"_mk_eprint_bytes\0"); }
+    if n == 7 { flow::push_bytes(&mut strings, b"_mk_read_byte\0"); }
+    if n == 8 { flow::push_bytes(&mut strings, b"_realloc\0"); }
+    if n == 9 { flow::push_bytes(&mut strings, b"_free\0"); }
+    if n == 10 { flow::push_bytes(&mut strings, b"_memcpy\0"); }
+    if n == 11 { flow::push_bytes(&mut strings, b"_memmove\0"); }
+}
+
+// A word of a relocation: the symbol, then from bit 24 the pc-relative bit,
+// the length of 4 bytes, the external bit and the type.
+fn relocation(kind: usize, symbol: usize) -> usize {
+    if kind == generate::BRANCH26 { return symbol + 0x2d000000; }
+    if kind == generate::PAGE21 { return symbol + 0x3d000000; }
+    assert kind == generate::PAGEOFF12;
+    symbol + 0x4c000000
+}
+
+fn aligned(n: usize, to: usize) -> usize { (n + to - 1) / to * to }
+
+fn refuse(line: usize) -> bool uses io {
+    flow::refuse(line, b"a limit of the object format is exceeded");
+    false
+}
+
+/// Append the object to out. Return false if it would exceed a limit of the
+/// format. line is for that message.
+pub fn write(c: &Code, p: &Program, line: usize, out: &mut Vec<u8>) -> bool uses io, alloc {
+    let functions = c.starts.len() - 1;
+    let items = p.data_ends.len();
+    let globals = p.globals.len();
+    if c.text.len() > TEXT || functions + items + globals + 13 > SYMBOLS { return refuse(line); }
+    let mut table: Vec<u8> = vec_new();
+    let mut strings: Vec<u8> = vec_new();
+    let mut constants: Vec<u8> = vec_new();
+    flow::push_bytes(&mut strings, b"\0");
+    for id in 0usize..functions {
+        symbol(&mut table, &strings, LOCAL, 1, c.starts[id]);
+        flow::push_bytes(&mut strings, b"_mk_f");
+        suffix(&mut strings, id);
+    }
+    let mut from = 0usize;
+    for k in 0usize..items {
+        let end = p.data_ends[k];
+        symbol(&mut table, &strings, LOCAL, 2, c.text.len() + constants.len());
+        flow::push_bytes(&mut strings, b"_mk_d");
+        suffix(&mut strings, k);
+        flow::push_bytes(&mut constants, &p.data[from..end]);
+        // The linker divides the section at symbols. Keep them distinct.
+        if from == end { zeros(&mut constants, 1); }
+        from = end;
+    }
+    let bss = aligned(c.text.len() + constants.len(), 16);
+    for k in 0usize..globals {
+        symbol(&mut table, &strings, LOCAL, 3, bss + p.global_starts[k]);
+        flow::push_bytes(&mut strings, b"_mk_g");
+        suffix(&mut strings, k);
+    }
+    let locals = functions + items + globals;
+    symbol(&mut table, &strings, EXPORTED, 1, c.starts[functions]);
+    flow::push_bytes(&mut strings, b"_mk_entry\0");
+    // The symbol of every runtime function in use, the fault exit first.
+    let mut numbers = [0usize; 12];
+    let mut undefined = 0usize;
+    for n in 0usize..12 {
+        if n == 0 || (c.runtime >> ((n - 1) as u32)) & 1 == 1 {
+            numbers[n] = locals + 1 + undefined;
+            undefined += 1;
+            symbol(&mut table, &strings, UNDEFINED, 0, 0);
+            import(&mut strings, n);
+        }
+    }
+
+    let content = c.text.len() + constants.len();
+    let relocated = aligned(HEADER + content, 8);
+    let count = c.relocations.len() / 2;
+    let listed = relocated + count * 8;
+    let named = listed + table.len();
+    if named + strings.len() > FILE { return refuse(line); }
+
+    // mach_header_64. The flag lets the linker divide sections at symbols.
+    word(&mut out, 0xfeedfacf);
+    word(&mut out, 0x0100000c);
+    word(&mut out, 0);
+    word(&mut out, 1);
+    word(&mut out, 4);
+    word(&mut out, HEADER - 32);
+    word(&mut out, 0x2000);
+    word(&mut out, 0);
+    // LC_SEGMENT_64
+    word(&mut out, 0x19);
+    word(&mut out, 312);
+    title(&mut out, b"");
+    wide(&mut out, 0);
+    wide(&mut out, bss + p.globals_size);
+    wide(&mut out, HEADER);
+    wide(&mut out, content);
+    word(&mut out, 7);
+    word(&mut out, 7);
+    word(&mut out, 3);
+    word(&mut out, 0);
+    title(&mut out, b"__text");
+    title(&mut out, b"__TEXT");
+    wide(&mut out, 0);
+    wide(&mut out, c.text.len());
+    word(&mut out, HEADER);
+    word(&mut out, 2);
+    word(&mut out, relocated);
+    word(&mut out, count);
+    word(&mut out, 0x80000400);
+    zeros(&mut out, 12);
+    title(&mut out, b"__const");
+    title(&mut out, b"__TEXT");
+    wide(&mut out, c.text.len());
+    wide(&mut out, constants.len());
+    word(&mut out, HEADER + c.text.len());
+    zeros(&mut out, 28);
+    // The section of zeros has no bytes in the file. Its type is 1.
+    title(&mut out, b"__bss");
+    title(&mut out, b"__DATA");
+    wide(&mut out, bss);
+    wide(&mut out, p.globals_size);
+    word(&mut out, 0);
+    word(&mut out, 4);
+    word(&mut out, 0);
+    word(&mut out, 0);
+    word(&mut out, 1);
+    zeros(&mut out, 12);
+    // LC_BUILD_VERSION: macOS 11.0, the first release for arm64.
+    word(&mut out, 0x32);
+    word(&mut out, 24);
+    word(&mut out, 1);
+    word(&mut out, 0x000b0000);
+    word(&mut out, 0x000b0000);
+    word(&mut out, 0);
+    // LC_SYMTAB
+    word(&mut out, 2);
+    word(&mut out, 24);
+    word(&mut out, listed);
+    word(&mut out, locals + 1 + undefined);
+    word(&mut out, named);
+    word(&mut out, strings.len());
+    // LC_DYSYMTAB: the local, exported and undefined ranges.
+    word(&mut out, 11);
+    word(&mut out, 80);
+    word(&mut out, 0);
+    word(&mut out, locals);
+    word(&mut out, locals);
+    word(&mut out, 1);
+    word(&mut out, locals + 1);
+    word(&mut out, undefined);
+    zeros(&mut out, 48);
+
+    flow::push_bytes(&mut out, &c.text);
+    flow::push_bytes(&mut out, &constants);
+    zeros(&mut out, relocated - HEADER - content);
+    let bases = [0usize, functions, functions + items, 0];
+    for i in 0usize..count {
+        let what = c.relocations[2 * i + 1];
+        let class = what / 4 % 4;
+        let item = what / 16;
+        let number = if class == generate::TO_RUNTIME { numbers[item] } else { bases[class] + item };
+        word(&mut out, c.relocations[2 * i]);
+        word(&mut out, relocation(what % 4, number));
+    }
+    flow::push_bytes(&mut out, &table);
+    flow::push_bytes(&mut out, &strings);
+    true
+}

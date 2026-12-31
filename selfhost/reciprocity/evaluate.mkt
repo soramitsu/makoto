@@ -1,0 +1,336 @@
+// Translate the successful numeric paths of terms.mkt::evaluate to HOL.
+// Slot tests are specialized by unrolling k=0..6. For soundness a
+// successful path may come from any matching slot, even if an earlier
+// slot would also match. The power loop itself is never unrolled.
+// Check the entire body before emitting anything, including all of the failure exits.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::skip;
+use prooflex::token;
+
+fn locate(s: &[u8]) -> Option<usize> {
+    let mut p = Scan { at: 0 };
+    let mut depth = 0usize;
+    let mut found = 0usize;
+    let mut limit = false;
+    while p.at < s.len() {
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        if depth == 0 && matches(&s,&mut p,b"const MAX_NUM") {
+            if limit || !matches(&s,&mut p,b":usize=999999999999999999;") { return None; }
+            limit = true;
+        } else if depth == 0 && matches(&s,&mut p,b"fn evaluate") {
+            if found != 0 { return None; }
+            found = p.at;
+        } else {
+            let i = token(&s,&mut p)?;
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+        }
+    }
+    if depth != 0 || found == 0 || !limit { return None; }
+    Some(found)
+}
+
+const M: usize = 0;
+const N: usize = 1;
+const R: usize = 2;
+const ZERO: usize = 3;
+const ONE: usize = 4;
+const K: usize = 8;
+fn slot(s: &[u8], p: &mut Scan, high: usize) -> Option<usize> {
+    let i = token(&s,&mut p)?;
+    if p.at != i+1 || s[i] < 48 || s[i] > 55 { return None; }
+    let n = (s[i]-48) as usize;
+    if n > high { return None; }
+    Some(n)
+}
+fn index(s: &[u8], p: &mut Scan, high: usize) -> Option<usize> {
+    if matches(&s,&mut p,b"k") { return Some(K); }
+    slot(&s,&mut p,high)
+}
+fn arg(s: &[u8], p: &mut Scan, loop_var: bool) -> Option<usize> {
+    if matches(&s,&mut p,b"m") { return Some(M); }
+    if matches(&s,&mut p,b"n") { return Some(N); }
+    if loop_var && matches(&s,&mut p,b"r") { return Some(R); }
+    if matches(&s,&mut p,b"0") { return Some(ZERO); }
+    if matches(&s,&mut p,b"1") { return Some(ONE); }
+    None
+}
+fn arithmetic(s: &[u8], p: &mut Scan) -> Option<usize> {
+    if matches(&s,&mut p,b"+") { return Some(0usize); }
+    if matches(&s,&mut p,b"*") { return Some(1usize); }
+    if matches(&s,&mut p,b"-") { return Some(2usize); }
+    None
+}
+struct Expr { x: usize, op: usize, y: usize }
+fn expr(s: &[u8], p: &mut Scan) -> Option<Expr> {
+    let x = arg(&s,&mut p,false)?;
+    let op = arithmetic(&s,&mut p)?;
+    let y = arg(&s,&mut p,false)?;
+    Some(Expr { x: x, op: op, y: y })
+}
+struct Test { nz: usize, lhs: usize, divisor: usize }
+fn guard(s: &[u8], p: &mut Scan, loop_var: bool) -> Option<Test> {
+    if !matches(&s,&mut p,b"if") { return None; }
+    let nz = arg(&s,&mut p,loop_var)?;
+    if !matches(&s,&mut p,b"!=0&&") { return None; }
+    let lhs = arg(&s,&mut p,loop_var)?;
+    if !matches(&s,&mut p,b">MAX_NUM/") { return None; }
+    let divisor = arg(&s,&mut p,loop_var)?;
+    if !matches(&s,&mut p,b"{return Some(0usize);}") { return None; }
+    Some(Test { nz: nz, lhs: lhs, divisor: divisor })
+}
+fn arm(s: &[u8], p: &mut Scan) -> Option<usize> {
+    if !matches(&s,&mut p,b"if k==") { return None; }
+    let k = slot(&s,&mut p,5)?;
+    if !matches(&s,&mut p,b"{") { return None; }
+    Some(k)
+}
+struct Code {
+    succ: usize, op: usize, flag: usize, negate: bool, a: bool, b: bool, m: bool, n: bool,
+    add: usize, mul: usize, pow: usize, sub: usize, le: usize,
+    bound: usize, minus: usize, sum: Expr, test: Test, product: Expr,
+    limit: usize, start: usize, count: usize, check: Test, step: Expr,
+    large: usize, small: usize, diff: Expr, yes: usize, no: usize,
+}
+fn input(s: &[u8], p: &mut Scan) -> Option<bool> {
+    if !matches(&s,&mut p,b"head(&g,&mut l,&mut w,") { return None; }
+    let x = matches(&s,&mut p,b"x");
+    if !x && !matches(&s,&mut p,b"y") { return None; }
+    if !matches(&s,&mut p,b",depth+1)?;") { return None; }
+    Some(x)
+}
+fn payload(s: &[u8], p: &mut Scan) -> Option<bool> {
+    if !matches(&s,&mut p,b"first(&w,") { return None; }
+    let a = matches(&s,&mut p,b"a");
+    if !a && !matches(&s,&mut p,b"b") { return None; }
+    if !matches(&s,&mut p,b");") { return None; }
+    Some(a)
+}
+fn parse(s: &[u8]) -> Option<()> uses io {
+    let start = locate(&s)?;
+    let mut p = Scan { at: start };
+    if !matches(&s,&mut p,b"(g:&Graph,l:&mut Levels,w:&mut Work,t:usize,depth:usize)->Option<usize> uses alloc {")
+        || !matches(&s,&mut p,b"let f=first(&w,t);let y=second(&w,t);")
+        || !matches(&s,&mut p,b"if kind(&w,f)==CST&&first(&w,f)==w.succ&&kind(&w,y)==NUM{")
+        || !matches(&s,&mut p,b"let a=first(&w,y);if a<MAX_NUM{return intern(&mut w,NUM,a+") { return None; }
+    let succ = slot(&s,&mut p,1)?;
+    if !matches(&s,&mut p,b",0,0);}}if kind(&w,f)!=APP{return Some(0usize);}")
+        || !matches(&s,&mut p,b"let c=node(&w,first(&w,f));if c.tag!=CST{return Some(0usize);}")
+        || !matches(&s,&mut p,b"for k in 0usize..6{if c.x==w.ops[") { return None; }
+    let op = index(&s,&mut p,7)?;
+    if !matches(&s,&mut p,b"]&&") { return None; }
+    let neg = matches(&s,&mut p,b"!");
+    if !matches(&s,&mut p,b"w.fast[") { return None; }
+    let flag = index(&s,&mut p,5)?;
+    if !matches(&s,&mut p,b"]{let x=second(&w,f);let a=") { return None; }
+    let a = input(&s,&mut p)?;
+    if !matches(&s,&mut p,b"if kind(&w,a)!=NUM{return Some(0usize);}let b=") { return None; }
+    let b = input(&s,&mut p)?;
+    if !matches(&s,&mut p,b"if kind(&w,b)!=NUM{return Some(0usize);}let m=") { return None; }
+    let m = payload(&s,&mut p)?;
+    if !matches(&s,&mut p,b"let n=") { return None; }
+    let n = payload(&s,&mut p)?;
+    if !matches(&s,&mut p,b"let mut r=0usize;") { return None; }
+    let add = arm(&s,&mut p)?;
+    if !matches(&s,&mut p,b"if") { return None; }
+    let bound = arg(&s,&mut p,false)?;
+    if !matches(&s,&mut p,b">MAX_NUM-") { return None; }
+    let minus = arg(&s,&mut p,false)?;
+    if !matches(&s,&mut p,b"{return Some(0usize);}r=") { return None; }
+    let sum = expr(&s,&mut p)?;
+    if !matches(&s,&mut p,b";}else") { return None; }
+    let mul = arm(&s,&mut p)?;
+    let test = guard(&s,&mut p,false)?;
+    if !matches(&s,&mut p,b"r=") { return None; }
+    let product = expr(&s,&mut p)?;
+    if !matches(&s,&mut p,b";}else") { return None; }
+    let pow = arm(&s,&mut p)?;
+    if !matches(&s,&mut p,b"if") { return None; }
+    let limit = arg(&s,&mut p,false)?;
+    if !matches(&s,&mut p,b">64{return Some(0usize);}r=") { return None; }
+    let init = arg(&s,&mut p,false)?;
+    if !matches(&s,&mut p,b";for j in 0usize..") { return None; }
+    let count = arg(&s,&mut p,false)?;
+    if !matches(&s,&mut p,b"{") { return None; }
+    let check = guard(&s,&mut p,true)?;
+    if !matches(&s,&mut p,b"r") { return None; }
+    let action = arithmetic(&s,&mut p)?;
+    if !matches(&s,&mut p,b"=") { return None; }
+    let factor = arg(&s,&mut p,true)?;
+    if !matches(&s,&mut p,b";}}else") { return None; }
+    let sub = arm(&s,&mut p)?;
+    if !matches(&s,&mut p,b"if") { return None; }
+    let large = arg(&s,&mut p,false)?;
+    if !matches(&s,&mut p,b">") { return None; }
+    let small = arg(&s,&mut p,false)?;
+    if !matches(&s,&mut p,b"{r=") { return None; }
+    let diff = expr(&s,&mut p)?;
+    if !matches(&s,&mut p,b";}}else{let id=if m==n||(k==") { return None; }
+    let le = slot(&s,&mut p,5)?;
+    if !matches(&s,&mut p,b"&&m<n){w.ops[") { return None; }
+    let yes = slot(&s,&mut p,7)?;
+    if !matches(&s,&mut p,b"]}else{w.ops[") { return None; }
+    let no = slot(&s,&mut p,7)?;
+    if !matches(&s,&mut p,b"]};return intern(&mut w,CST,id,0,0);}")
+        || !matches(&s,&mut p,b"return intern(&mut w,NUM,r,0,0);}}Some(0usize)}") { return None; }
+    let c = Code { succ: succ, op: op, flag: flag, negate: neg, a: a, b: b, m: m, n: n,
+        add: add, mul: mul, pow: pow, sub: sub, le: le, bound: bound, minus: minus,
+        sum: sum, test: test, product: product, limit: limit, start: init, count: count,
+        check: check, step: Expr { x: R, op: action, y: factor }, large: large,
+        small: small, diff: diff, yes: yes, no: no };
+    emit(&c);
+    Some(())
+}
+
+// Mathematical word interpretation: subtraction on its defined domain,
+// addition and multiplication before imposing the word bound, and div
+// abstracted as the map x -> MAX_NUM/x. K denotes MAX_NUM itself.
+// The proof supplies bounds for every successful numeric result.
+fn write_arg(i: usize) uses io {
+    if i == M { print_str("m"); }
+    else if i == N { print_str("n"); }
+    else if i == R { print_str("r"); }
+    else if i == ZERO { print_str("VEmpty"); }
+    else { print_str("ANOne"); }
+}
+fn write_expr(e: &Expr) uses io {
+    if e.op == 0 { print_str("(ANAdd "); }
+    else if e.op == 1 { print_str("(ANMul "); }
+    else { print_str("(ANSub "); }
+    write_arg(e.x);
+    print_str(" ");
+    write_arg(e.y);
+    print_str(")");
+}
+fn write_guard(g: &Test) uses io {
+    print_str("(Not (And (Not (VEq ");
+    write_arg(g.nz);
+    print_str(" VEmpty)) (mem (div ");
+    write_arg(g.divisor);
+    print_str(") ");
+    write_arg(g.lhs);
+    print_str(")))");
+}
+fn number(k: usize) uses io {
+    for i in 0usize..k { print_str("(VNext "); }
+    print_str("VEmpty");
+    for i in 0usize..k { print_str(")"); }
+}
+fn item(k: usize, i: usize) uses io {
+    if i == K { number(k); } else { number(i); }
+}
+fn binary(c: &Code) uses io {
+    print_str("(def EvAdd (-> V V V V Prop) (fn K V m V n V out V\n  (And (Not (mem (ANSub K ");
+    write_arg(c.minus);
+    print_str(") ");
+    write_arg(c.bound);
+    print_str(")) (VEq ");
+    write_expr(&c.sum);
+    print_str(" out))))\n");
+    print_str("(def EvMul (-> ANFn V V V Prop) (fn div ANFn m V n V out V\n  (And ");
+    write_guard(&c.test);
+    print_str(" (VEq ");
+    write_expr(&c.product);
+    print_str(" out))))\n");
+    print_str("(def EvStep (-> ANFn V V VNRel Prop) (fn div ANFn m V n V P VNRel\n  (Pi i V r V (-> (P i r) ");
+    write_guard(&c.check);
+    print_str(" (P (VNext i) ");
+    write_expr(&c.step);
+    print_str(")))))\n");
+    print_str("(def EvPow (-> ANFn V V V Prop) (fn div ANFn m V n V out V\n  (And (Not (mem ");
+    number(64);
+    print_str(" ");
+    write_arg(c.limit);
+    print_str("))\n    (Pi P VNRel (-> (P VEmpty ");
+    write_arg(c.start);
+    print_str(") (EvStep div m n P) (P ");
+    write_arg(c.count);
+    print_str(" out))))))\n");
+    print_str("(def EvSub (-> V V V Prop) (fn m V n V out V\n  (let test (mem ");
+    write_arg(c.small);
+    print_str(" ");
+    write_arg(c.large);
+    print_str(") (Or (And test (VEq ");
+    write_expr(&c.diff);
+    print_str(" out)) (And (Not test) (VEq VEmpty out))))))\n");
+    print_str("(def EvSelect (-> Prop ANFn V Prop) (fn test Prop ops ANFn out V\n  (Or (And test (VEq out (ops ");
+    number(c.yes);
+    print_str("))) (And (Not test) (VEq out (ops ");
+    number(c.no);
+    print_str("))))))\n");
+}
+fn emit(c: &Code) uses io {
+    print_str("(def EvSucc (-> V V V Prop) (fn K V a V out V (And (mem a K) (VEq ");
+    if c.succ == 1 { print_str("(VNext a)"); } else { print_str("a"); }
+    print_str(" out))))\n");
+    binary(&c);
+    print_str("(def EvCases (-> V ANFn ANFn (-> V Prop) V V V V Prop)\n");
+    print_str("  (fn K V div ANFn ops ANFn fast (-> V Prop) op V m V n V out V (Pi G Prop (->\n");
+    for k in 0usize..6 {
+        print_str("    (-> (VEq op (ops ");
+        item(k,c.op);
+        print_str(")) ");
+        if c.negate { print_str("(Not "); }
+        print_str("(fast ");
+        item(k,c.flag);
+        print_str(") ");
+        if c.negate { print_str(") "); }
+        if k == c.add { print_str("(EvAdd K m n out)"); }
+        else if k == c.mul { print_str("(EvMul div m n out)"); }
+        else if k == c.pow { print_str("(EvPow div m n out)"); }
+        else if k == c.sub { print_str("(EvSub m n out)"); }
+        else if k == c.le { print_str("(EvSelect (Or (VEq m n) (mem m n)) ops out)"); }
+        else { print_str("(EvSelect (VEq m n) ops out)"); }
+        print_str(" G)\n");
+    }
+    print_str("    G))))\n");
+    print_str("(def EvCall (-> V ANFn ANFn (-> V Prop) VNRel V V V V Prop)\n");
+    print_str("  (fn K V div ANFn ops ANFn fast (-> V Prop) head VNRel op V x V y V out V\n");
+    print_str("    (Pi G Prop (-> (Pi a V b V (-> (head ");
+    if c.a { print_str("x"); } else { print_str("y"); }
+    print_str(" a) (head ");
+    if c.b { print_str("x"); } else { print_str("y"); }
+    print_str(" b) (EvCases K div ops fast op ");
+    if c.m { print_str("a "); } else { print_str("b "); }
+    if c.n { print_str("a "); } else { print_str("b "); }
+    print_str("out) G)) G))))\n");
+}
+fn main() -> u8 uses io, alloc {
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    if parse(&s) == None { return 1; }
+    0
+}
+
+#[test]
+fn loop_guard_and_dispatch_slots() {
+    let mut p = Scan { at: 0 };
+    let test = b"if m != 0 && r > MAX_NUM/m { return Some(0usize); }";
+    match guard(&test,&mut p,true) {
+        Some(g) => { assert g.nz == M && g.lhs == R && g.divisor == M; },
+        None => { assert false; },
+    }
+    assert p.at == test.len();
+    p.at = 0;
+    assert guard(&test,&mut p,false) == None;
+    p.at = 0;
+    assert arm(b"if k==5 {",&mut p) == Some(5usize);
+    p.at = 0;
+    assert arm(b"if k==6 {",&mut p) == None;
+    p.at = 0;
+    assert arm(b"if k==05 {",&mut p) == None;
+}

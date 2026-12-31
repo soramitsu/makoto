@@ -1,0 +1,315 @@
+// Recover the outside occurrences of --further without using its
+// interpolations, witness endpoints or final graph as inputs.
+fn harvest(data: &mut [usize], all: &mut Vec<BigInt>, origins: &mut Vec<usize>) uses alloc, io {
+    let mut prior: Vec<BigInt> = vec_new();
+    let mut labels: Vec<usize> = vec_new();
+    further::harvest(&mut data,&mut prior,&mut labels);
+    let mut graph: Vec<usize> = vec_new();
+    let mut links = [0usize;3];
+    arrivals::links(&prior,&mut graph,&mut links);
+    let n = prior.len()/2;
+    let mut stats = [0usize;8];
+    print_str("# outside,source,further_trial,value"); println();
+    for id in 0usize..labels.len() {
+        let i = 2*id;
+        for j in (i+1)..n {
+            if graph[i*n+j] == 0 { continue; }
+            for k in (j+1)..n {
+                if !arrivals::allowed(i,j,k,n,&graph) { continue; }
+                let mut three: Vec<BigInt> = vec_new();
+                arrivals::triple(&prior,i,j,k,&mut three);
+                stats[0] += 1;
+                let mut hits: Vec<BigInt> = vec_new();
+                powers::bounded(&three,powers::triple_limit(&three),&mut data,&mut hits,&mut stats[1..5]);
+                for h in 0usize..hits.len()/2 {
+                    let x = sixths::get(&hits,h);
+                    if arrivals::same(&prior,x) { continue; }
+                    assert reseed::meets(&three,x);
+                    stats[5] += 1;
+                    print_str("outside,"); print_uint(labels[id] as u64); print_str(",");
+                    print_uint((stats[0]+1) as u64); print_str(","); sixths::show(x); println();
+                    let u = arrivals::unsigned(x);
+                    if arrivals::same(&all,u) { continue; }
+                    arrivals::insert(&mut all,u);
+                    arrivals::insert(&mut all,interpolate::Ratio { n: -u.n, d: u.d });
+                    assert vec_try_reserve(&mut origins,1);
+                    vec_push(&mut origins,labels[id]);
+                }
+            }
+        }
+    }
+    assert stats[0] == 1070 && stats[4] == 1662 && stats[5] == 419;
+    for j in 0usize..n { arrivals::insert(&mut all,sixths::get(&prior,j)); }
+    stats[6] = origins.len(); stats[7] = all.len()/2;
+    assert stats[7] == n+2*stats[6];
+    print_str("# third,triples,classes,probes,primitive,hits,outside,new_abs,signed"); println();
+    print_str("third,"); triangles::show(&stats);
+}
+
+// Generate the vertices of a common graph. Include every bounded
+// fourth, including those already present, before adding regular ones.
+fn generate(all: &[BigInt], origins: &[usize], data: &mut [usize], pool: &mut Vec<BigInt>) uses alloc, io {
+    let mut graph: Vec<usize> = vec_new();
+    let mut links = [0usize;3];
+    arrivals::links(&all,&mut graph,&mut links);
+    print_str("# global,pairs,passes,edges"); println();
+    print_str("global,"); triangles::show(&links);
+    pooled::include(&mut pool,&all);
+    let n = all.len()/2;
+    let mut stats = [0usize;9];
+    let mut bench = [0usize;9];
+    let mut rng = [42u64];
+    print_str("# next,source,trial,value"); println();
+    print_str("# triple,source,trial,a,b,c,direct,common,inputs"); println();
+    for id in 0usize..origins.len() {
+        let i = 2*id;
+        for j in (i+1)..n {
+            if graph[i*n+j] == 0 { continue; }
+            for k in (j+1)..n {
+                if !arrivals::allowed(i,j,k,n,&graph) { continue; }
+                let mut three: Vec<BigInt> = vec_new();
+                arrivals::triple(&all,i,j,k,&mut three);
+                stats[0] += 1;
+                if j < 2*origins.len() { stats[1] += 1; }
+                let trial = stats[0]+1;
+                let mut common: Vec<BigInt> = vec_new();
+                for h in 0usize..n {
+                    if graph[i*n+h]+graph[j*n+h]+graph[k*n+h] == 3 { arrivals::insert(&mut common,sixths::get(&all,h)); }
+                }
+                stats[2] += common.len()/2;
+                let mut vals: Vec<BigInt> = vec_new();
+                powers::bounded(&three,100000,&mut data,&mut vals,&mut stats[3..7]);
+                let count = vals.len()/2;
+                for h in 0usize..count {
+                    let x = sixths::get(&vals,h);
+                    assert reseed::meets(&three,x);
+                    if arrivals::same(&common,x) { continue; }
+                    stats[7] += 1;
+                    print_str("next,"); print_uint(origins[id] as u64); print_str(",");
+                    print_uint(trial as u64); print_str(","); sixths::show(x); println();
+                }
+                reseed::seeds(&three,&common,&mut vals);
+                stats[8] += vals.len()/2;
+                reseed::probe(&three,&vals,&mut rng,&mut bench);
+                pooled::include(&mut pool,&vals);
+                print_str("triple,"); print_uint(origins[id] as u64); print_str(",");
+                print_uint(trial as u64); print_str(",");
+                for h in 0usize..3 { sixths::show(sixths::get(&three,h)); print_str(","); }
+                print_uint(count as u64); print_str(","); print_uint((common.len()/2) as u64);
+                print_str(","); print_uint((vals.len()/2) as u64); println();
+            }
+        }
+    }
+    print_str("# trials,triples,multiple_new,common,classes,probes,primitive,direct,outside,inputs"); println();
+    print_str("trials,"); triangles::show(&stats);
+    print_str("# probes,pools,learn,shuffle,height,formula,learn_two,shuffle_two,height_two,formula_two"); println();
+    print_str("probes,"); triangles::show(&bench);
+}
+
+// Test P6 for every five. For the smaller fives also solve P4 and
+// P5 on every subset and independently search a complete height box.
+fn extensions(five: &[BigInt], cap: usize, data: &mut [usize], out: &mut Vec<BigInt>, stats: &mut [usize]) uses alloc {
+    let mut vals: Vec<BigInt> = vec_new();
+    sixths::propose(&five,5,&mut vals);
+    let main = vals.len()/2;
+    stats[0] += 1;
+    stats[1] += main;
+    if cap > 0 {
+        stats[2] += 1;
+        sixths::propose(&five,4,&mut vals);
+        sixths::propose(&five,3,&mut vals);
+    }
+    stats[3] += vals.len()/2-main;
+    for i in 0usize..vals.len()/2 {
+        let x = sixths::get(&vals,i);
+        let mut good = true;
+        for j in 0usize..5 {
+            if !sixths::edge(x,sixths::get(&five,j)) { good = false; break; }
+        }
+        if !good { continue; }
+        assert sixths::audit(&five,x) == 15;
+        if i < main { stats[4] += 1; } else { stats[5] += 1; }
+        arrivals::insert(&mut out,x);
+    }
+    if cap == 0 { return; }
+    let mut direct: Vec<BigInt> = vec_new();
+    powers::bounded(&five,cap,&mut data,&mut direct,&mut stats[6..10]);
+    for i in 0usize..out.len()/2 {
+        let x = sixths::get(&out,i);
+        if triangles::height(x) <= cap as BigInt { assert arrivals::same(&direct,x); }
+    }
+    for i in 0usize..direct.len()/2 {
+        let x = sixths::get(&direct,i);
+        if !arrivals::same(&out,x) { stats[10] += 1; }
+        arrivals::insert(&mut out,x);
+    }
+}
+
+// For an ascending signed five, the first single magnitude determines
+// which orientation to retain. Opposite pairs form adjacent positions.
+fn positive(ids: &[usize]) -> bool {
+    if ids[0]/2 != ids[1]/2 { return ids[0]%2 == 0; }
+    if ids[2]/2 != ids[3]/2 { return ids[2]%2 == 0; }
+    ids[4]%2 == 0
+}
+
+pub fn walk(pool: &[BigInt], bits: &[u64], words: usize, ids: &mut [usize], depth: usize, list: &[usize], data: &mut [usize], extra: &mut Vec<BigInt>, stats: &mut [usize]) uses alloc, io {
+    if depth == 5 {
+        if !positive(&ids) { return; }
+        let mut five: Vec<BigInt> = vec_new();
+        let mut cap = 10000000usize;
+        for i in 0usize..5 {
+            let x = pooled::value(&pool,ids[i]);
+            if triangles::height(x) > 10000000000 { cap = 0; }
+            arrivals::insert(&mut five,x);
+        }
+        let mut hits: Vec<BigInt> = vec_new();
+        extensions(&five,cap,&mut data,&mut hits,&mut stats);
+        if hits.len() == 0 { return; }
+        stats[11] += 1;
+        for i in 0usize..hits.len()/2 {
+            let x = sixths::get(&hits,i);
+            print_str("sixth,"); print_uint(stats[0] as u64); print_str(",");
+            for j in 0usize..5 { sixths::show(sixths::get(&five,j)); print_str(","); }
+            sixths::show(x); println();
+            let u = arrivals::unsigned(x);
+            if !arrivals::same(&pool,u) { arrivals::insert(&mut extra,u); }
+        }
+        return;
+    }
+    if list.len() < 5-depth { return; }
+    for i in 0usize..list.len() {
+        ids[depth] = list[i];
+        let mut next: Vec<usize> = vec_new();
+        assert vec_try_reserve(&mut next,list.len()-i);
+        for j in (i+1)..list.len() {
+            if pooled::edge(&bits,words,list[i],list[j]) { vec_push(&mut next,list[j]); }
+        }
+        walk(&pool,&bits,words,&mut ids,depth+1,&next,&mut data,&mut extra,&mut stats);
+    }
+}
+
+// Every fresh five has a fresh first magnitude. A representative in
+// the chosen orientation necessarily contains its positive sign.
+fn find(pool: &[BigInt], fresh: usize, data: &mut [usize], extra: &mut Vec<BigInt>) uses alloc, io {
+    let words = (pool.len()+63)/64;
+    let mut bits: Vec<u64> = vec_new();
+    let mut info = [0usize;4];
+    pooled::build(&pool,words,&mut bits,&mut info);
+    print_str("# pooled,signed,pair_orbits,passes,edges"); println();
+    print_str("pooled,"); triangles::show(&info);
+    let mut stats = [0usize;13];
+    print_str("# sixth,index,a,b,c,d,e,value"); println();
+    for h in 0usize..fresh {
+        let mut ids = [0usize;5];
+        let i = 2*h;
+        ids[0] = i;
+        let mut list: Vec<usize> = vec_new();
+        for j in (i+1)..pool.len() {
+            if pooled::edge(&bits,words,i,j) {
+                assert vec_try_reserve(&mut list,1);
+                vec_push(&mut list,j);
+            }
+        }
+        walk(&pool,&bits,words,&mut ids,1,&list,&mut data,&mut extra,&mut stats);
+    }
+    stats[12] = extra.len()/2;
+    print_str("# fives,count,p6,small,other,p6_hits,other_hits,classes,probes,primitive,direct,direct_extra,successful,new_abs"); println();
+    print_str("fives,"); triangles::show(&stats);
+    if extra.len() == 0 {
+        let mut joined = [0usize;5];
+        pooled::search(&pool,&bits,words,&mut joined);
+        print_str("# join,oriented_fives,oriented_sixes,t20,t21,known20"); println();
+        print_str("join,"); triangles::show(&joined);
+    }
+}
+
+pub fn run() uses alloc, io {
+    let mut data = [0usize;45100];
+    let mut all: Vec<BigInt> = vec_new();
+    let mut origins: Vec<usize> = vec_new();
+    harvest(&mut data,&mut all,&mut origins);
+    let mut pool: Vec<BigInt> = vec_new();
+    generate(&all,&origins,&mut data,&mut pool);
+    let mut extra: Vec<BigInt> = vec_new();
+    find(&pool,origins.len(),&mut data,&mut extra);
+    if extra.len() > 0 {
+        pooled::include(&mut pool,&extra);
+        pooled::run(&pool);
+    }
+}
+
+#[test]
+fn all_signed_five_representatives() {
+    // With four magnitudes, choose every five-element signed subset.
+    // Compare against its simultaneous sign reversal as bit masks.
+    let mut count = 0usize;
+    for mask in 0usize..256 {
+        let mut ids = [0usize;8];
+        let mut rev = [0usize;8];
+        let other = (mask&85)*2+(mask&170)/2;
+        let mut n = 0usize;
+        let mut m = 0usize;
+        for i in 0usize..8 {
+            if mask & (1usize << (i as u32)) != 0 { ids[n] = i; n += 1; }
+            if other & (1usize << (i as u32)) != 0 { rev[m] = i; m += 1; }
+        }
+        assert n == m;
+        if n != 5 { continue; }
+        assert positive(&ids) != positive(&rev);
+        if positive(&ids) { count += 1; }
+    }
+    assert count == 28;
+    let a = [0usize,1,2,3,5];
+    let b = [0usize,1,3,4,5];
+    assert !positive(&a) && !positive(&b);
+}
+
+#[test]
+fn regular_and_direct_union() uses alloc {
+    let mut five: Vec<BigInt> = vec_new();
+    parabola::core(parabola::start(false),&mut five);
+    let mut data = [0usize;45100];
+    let mut stats = [0usize;13];
+    let mut hits: Vec<BigInt> = vec_new();
+    extensions(&five,166599,&mut data,&mut hits,&mut stats);
+    let x = interpolate::Ratio { n: 100, d: 333 };
+    let y = interpolate::Ratio { n: 166600, d: 37 };
+    assert hits.len() == 4 && arrivals::same(&hits,x) && arrivals::same(&hits,y);
+    assert stats[4]+stats[5] == 2 && stats[9] == 1 && stats[10] == 0;
+    assert !sixths::edge(x,y);
+    let mut six: Vec<BigInt> = vec_new();
+    triangles::merge(&mut six,&five);
+    arrivals::insert(&mut six,x);
+    assert sixths::audit(&six,y) == 20;
+    let bad = interpolate::Ratio { n: y.n+1, d: y.d };
+    assert !arrivals::same(&hits,bad) && sixths::audit(&six,bad) < 20;
+    let mut short: Vec<BigInt> = vec_new();
+    let mut check = [0usize;13];
+    extensions(&five,0,&mut data,&mut short,&mut check);
+    assert check[2] == 0 && check[3] == 0 && check[9] == 0;
+    assert check[4] == stats[4] && check[1] == stats[1];
+    for i in 0usize..short.len()/2 { assert arrivals::same(&hits,sixths::get(&short,i)); }
+}
+
+#[test]
+fn two_hidden_sixths() uses alloc {
+    let mut row: Vec<BigInt> = vec_new();
+    triangles::reference(24,&mut row);
+    let mut data = [0usize;45100];
+    let mut stats = [0usize;13];
+    let mut hits: Vec<BigInt> = vec_new();
+    extensions(&row[0..10],2000000,&mut data,&mut hits,&mut stats);
+    assert stats[9] == 2;
+    for i in 5usize..7 { assert arrivals::same(&hits,sixths::get(&row,i)); }
+    let mut direct: Vec<BigInt> = vec_new();
+    let mut d = [0usize;4];
+    projective::search(&row[0..10],2000000,&mut data,&mut direct,&mut d);
+    assert direct.len() == 4;
+    for i in 0usize..2 { assert arrivals::same(&hits,sixths::get(&direct,i)); }
+    let mut pool: Vec<BigInt> = vec_new();
+    pooled::include(&mut pool,&row[0..10]);
+    pooled::include(&mut pool,&hits);
+    assert pool.len() >= 14;
+    assert !sixths::edge(sixths::get(&row,5),sixths::get(&row,6));
+}

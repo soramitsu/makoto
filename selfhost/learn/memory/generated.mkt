@@ -1,0 +1,76 @@
+// Link this client with the functions emitted by the learner. Refit from
+// the same initial data before looking at either validation stream.
+mod model;
+mod oracle;
+mod cache;
+mod dictionary;
+mod regions;
+mod memory;
+mod fixtures;
+mod panels;
+
+fn candidate(kind: usize, row: &[u64]) -> u64 {
+    let x = row[0];
+    if kind == oracle::QUADRATIC { return quadratic(x as u8) as u64; }
+    if kind == oracle::THRESHOLD { return threshold(x as u32) as u64; }
+    if kind == oracle::HIDDEN { return hidden(x as u8) as u64; }
+    if kind == oracle::GUARD { return guard(x as u32, row[2] as u32, row[3] != 0) as u64; }
+    if kind == oracle::REVERSED { return reverse(row[2] as u32, x as u32, row[3] != 0) as u64; }
+    if kind == oracle::CONSTANT { return constant(x as u8, row[1] as u8) as u64; }
+    if kind == oracle::INVERT { return invert(x); }
+    if kind == oracle::CANCEL { return cancel(x != 0, row[1] != 0) as u64; }
+    assert kind == oracle::LARGE_OFFSET;
+    alternating(x as u8)
+}
+
+fn validate(kind: usize) -> Option<bool> uses alloc, io {
+    let mut t = oracle::make(kind);
+    let b = fixtures::training(kind, &t);
+    let mut info = memory::report();
+    let m = memory::learn(&b.x, &b.widths, &b.y, b.output, &mut t, &mut info)?;
+    let n = b.widths.len();
+    let mut work = model::workspace(&m);
+    for i in 0usize..b.y.len() {
+        assert candidate(kind, &b.x[i*n..(i+1)*n]) == b.y[i];
+    }
+    let mut row = [0u64;4];
+    let tags = [0usize];
+    for panel in 0usize..2 {
+        let mut state = if panel == 0 { panels::RANDOM } else { panels::BOUNDARY };
+        let count = if panel == 0 { 4096usize } else { 512 };
+        for i in 0usize..count {
+            assert panels::row(&b.widths, &tags[0..0], &mut state, panel != 0, &mut row[0..n]);
+            let y = candidate(kind, &row[0..n]);
+            let predicted = model::evaluate(&m, &row[0..n], false, &mut work)?;
+            assert predicted == y && y == oracle::label(&t, &row[0..n]);
+            for j in 0usize..n { print_uint(row[j]); print_str(" "); }
+            print_uint(y);
+            println();
+        }
+    }
+    Some(true)
+}
+
+fn main() uses alloc, io {
+    for kind in 1usize..10 {
+        match validate(kind) { Some(ok) => { assert ok; }, None => { assert false; }, }
+    }
+    for i in 0u32..256 {
+        let x = i as u8;
+        assert quadratic(x) == (i*i+109*i+67)%251;
+        let expected = if i == 197 { 4u8 } else { x };
+        assert hidden(x) == expected;
+        let high = if i%2 == 0 { u64::MAX } else { 0u64 };
+        assert alternating(x) == high;
+    }
+    assert threshold(0) == 0 && threshold(1000002) == 0;
+    assert threshold(1000003) == 901 && threshold(u32::MAX) == 901;
+    assert invert(0) == u64::MAX && invert(u64::MAX) == 0;
+    for i in 0u32..32 {
+        let a = 1u32 << i;
+        assert invert(a as u64) == u64::MAX - (a as u64);
+        assert guard(a, a, false) == a && reverse(a, a, false) == a;
+        assert guard(a, a, true) == 0 && reverse(a, a, true) == 0;
+        assert guard(a, !a, true) == a && reverse(a, !a, true) == a;
+    }
+}

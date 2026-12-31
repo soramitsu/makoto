@@ -1,0 +1,111 @@
+// Frobenius in a monic quartic quotient. A lift h(T) satisfies h^2=d
+// and T^m=1 over Z. At a root z of the quartic in the algebraic closure
+// of F_p, h(z)^p = h(z^(p mod m)). This decides both roots at once.
+pub fn prime(n: usize) -> bool {
+    if n < 2 { return false; }
+    for k in 2usize..n {
+        if n%k == 0 { return false; }
+    }
+    true
+}
+
+fn coprime(a: usize, b: usize) -> bool {
+    for k in 2usize..b+1 {
+        if a%k == 0 && b%k == 0 { return false; }
+    }
+    true
+}
+
+// Replace T^k by -sum f[j] T^(k-4+j) from high to low.
+// At most 21 steps, each at most doubling the largest coefficient.
+fn reduce(a: &mut [i64], f: &[i64]) {
+    let mut n = 25usize;
+    while n > 4 {
+        n -= 1;
+        for j in 0usize..4 { a[n-4+j] -= a[n]*f[j]; }
+        a[n] = 0;
+    }
+}
+
+fn identities(d: i64, m: usize, f: &[i64], h: &[i64]) -> bool {
+    let mut power = [0i64; 25];
+    let mut square = [0i64; 25];
+    power[m] = 1;
+    power[0] = -1;
+    square[0] = -d;
+    for i in 0usize..4 {
+        for j in 0usize..4 { square[i+j] += h[i]*h[j]; }
+    }
+    reduce(&mut power, &f);
+    reduce(&mut square, &f);
+    for j in 0usize..4 {
+        if power[j] != 0 || square[j] != 0 { return false; }
+    }
+    true
+}
+
+fn frobenius(m: usize, r: usize, count: i64, f: &[i64], h: &[i64]) -> bool {
+    if count != 0 && count != 2 { return false; }
+    let mut difference = [0i64; 25];
+    for i in 0usize..4 {
+        difference[(r*i)%m] += h[i];
+        difference[i] -= (count-1)*h[i];
+    }
+    reduce(&mut difference, &f);
+    for j in 0usize..4 {
+        if difference[j] != 0 { return false; }
+    }
+    true
+}
+
+pub fn check(d: i64, m: usize, counts: &[i64], f: &[i64], h: &[i64]) -> bool {
+    if d < 1 || d > 24 || m < 2 || m > 24 || m%2 != 0 || m%(d as usize) != 0
+        || f.len() != 4 || h.len() != 4 || counts.len() != m { return false; }
+    for j in 0usize..4 {
+        if f[j] < -1 || f[j] > 1 || h[j] < -8 || h[j] > 8 { return false; }
+    }
+    if !identities(d, m, &f, &h) { return false; }
+    for r in 0usize..m {
+        if coprime(r, m) {
+            if !frobenius(m, r, counts[r], &f, &h) { return false; }
+        } else {
+            // A prime not coprime to m must itself divide m.
+            let p = if r == 0 { m } else { r };
+            let mut answer = -1i64;
+            if prime(p) && m%p == 0 {
+                answer = 0;
+                for x in 0usize..p {
+                    if x*x%p == (d as usize)%p { answer += 1; }
+                }
+            }
+            if counts[r] != answer { return false; }
+        }
+    }
+    true
+}
+
+#[test]
+fn another_lift() {
+    // T^4 = -1, (T-T^3)^2 = 2. The prime 2 has one root.
+    let f = [1i64,0,0,0];
+    let h = [0i64,1,0,-1];
+    let mut counts = [-1i64,2,1,0,-1,0,-1,2];
+    assert check(2, 8, &counts, &f, &h);
+    assert !check(3, 8, &counts, &f, &h);
+    assert !check(2, 8, &counts[0..7], &f, &h);
+    counts[3] = 2;
+    assert !check(2, 8, &counts, &f, &h);
+    counts[3] = 0;
+    counts[2] = 0;
+    assert !check(2, 8, &counts, &f, &h);
+}
+
+#[test]
+fn reject_partial_lift() {
+    // The square identity alone is insufficient. T^4-1 admits h=1
+    // everywhere, but T^6 is not identically one in this quotient.
+    let f = [-1i64,0,0,0];
+    let h = [1i64,0,0,0];
+    let counts = [-1i64,2,1,2,-1,2];
+    assert !check(1, 6, &counts, &f, &h);
+}

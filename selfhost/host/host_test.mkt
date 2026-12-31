@@ -1,0 +1,139 @@
+// Exercises host.mkt. check.sh supplies the expected text, which comes from
+// the shell and the POSIX utilities.
+use std::file_args::path_argument;
+use std::bytes::equal;
+
+fn shell(script: &[u8]) -> host::Command uses alloc {
+    let mut c = host::command(b"/bin/sh");
+    host::arg(&mut c,b"-c");
+    host::arg(&mut c,&script);
+    c
+}
+
+fn attempt(c: &host::Command, input: &[u8], timeout_ms: u64, limit: usize) uses alloc,env,fs,io,time {
+    let o = host::run(&c,&input,timeout_ms,limit);
+    print_int(o.status);
+    print_bytes(b" [");
+    print_bytes(&o.out);
+    print_bytes(b"] [");
+    print_bytes(&o.err);
+    print_bytes(b"]\n");
+}
+
+fn number(n: i64) uses io { print_int(n); println(); }
+
+fn programs(work: &[u8]) uses alloc,env,fs,io,time {
+    let a = shell(b"printf out; printf err >&2; exit 3");
+    attempt(&a,b"",60000,1024);
+    let b = shell(b"cat; printf '|%s' \"$#\" \"$0\"");
+    attempt(&b,b"fed\n",60000,1024);
+    let mut c = shell(b"pwd -P; env | sort | grep -v '^PWD=\\|^SHLVL=\\|^_='");
+    host::directory(&mut c,&work);
+    host::set(&mut c,b"B=2");
+    host::set(&mut c,b"A=1");
+    host::set(&mut c,b"B=x=y");
+    attempt(&c,b"",60000,4096);
+    let mut d = shell(b"env | grep '^HOST_' | sort");
+    host::inherit(&mut d);
+    host::remove(&mut d,b"HOST_DROP");
+    host::set(&mut d,b"HOST_NEW=n");
+    attempt(&d,b"",60000,1024);
+    let e = shell(b"kill -TERM $$");
+    attempt(&e,b"",60000,1024);
+    // The sleep keeps the shell's output open after the shell is stopped.
+    let f = shell(b"printf partial; exec sleep 30");
+    attempt(&f,b"",700,1024);
+    let g = shell(b"while :; do printf 0123456789; done");
+    attempt(&g,b"",60000,100000);
+    let h = host::command(b"/nonexistent/program");
+    attempt(&h,b"",60000,1024);
+    let i = host::command(&work);
+    attempt(&i,b"",60000,1024);
+    let mut j = shell(b"for x; do printf '<%s>' \"$x\"; done");
+    host::args(&mut j,b"sh one  two");
+    host::arg(&mut j,b"");
+    host::arg(&mut j,b"a b=c");
+    attempt(&j,b"",60000,1024);
+    host::arg(&mut j,b"bad\0byte");
+    attempt(&j,b"",60000,1024);
+    let mut k = shell(b"cd /");
+    host::directory(&mut k,b"/nonexistent");
+    attempt(&k,b"",60000,1024);
+}
+
+fn at(work: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&work,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn files(work: &[u8]) -> Option<()> uses alloc,env,fs,io {
+    let deep = at(&work,b"a/b/c")?;
+    number(host::create_directories(&deep));
+    number(host::create_directories(&deep));
+    let one = at(&work,b"a/one")?;
+    number(host::publish(&one,b"first"));
+    number(host::write_new(&one,b"again",0o644));
+    number(host::create_directories(&one));
+    let exe = at(&work,b"a/b/exe")?;
+    number(host::write_new(&exe,b"#!/bin/sh\n",0o755));
+    let link = at(&work,b"a/link")?;
+    number(host_calls::sys_symlink(b"one",&link));
+    number(host::publish(&link,b"never"));
+    let mut target = [0u8;64];
+    let n = host_calls::sys_readlink(&link,&mut target);
+    assert n == 3 && equal(&target[0..3],b"one");
+    let same = match host::canonical(&link) { Ok(p) => p, Err(_) => { return None; }, };
+    let own = match host::canonical(&one) { Ok(p) => p, Err(_) => { return None; }, };
+    assert equal(&same,&own);
+    match host::look(&link,false) { Ok(f) => { assert f.kind == host::LINK; }, Err(_) => { return None; }, }
+    match host::look(&link,true) {
+        Ok(f) => { assert f.kind == host::REGULAR && f.size == 5; },
+        Err(_) => { return None; },
+    }
+    match host::look(&exe,false) { Ok(f) => { print_uint(f.mode); println(); }, Err(_) => { return None; }, }
+    // A private file stays private when it is replaced.
+    let secret = at(&work,b"a/private")?;
+    number(host::write_new(&secret,b"old",0o600));
+    number(host::publish(&secret,b"new"));
+    match host::look(&secret,false) { Ok(f) => { print_uint(f.mode); println(); }, Err(_) => { return None; }, }
+    let moved = at(&work,b"a/moved")?;
+    number(host_calls::sys_rename(&deep,&moved,true));
+    number(host_calls::sys_rename(&one,&secret,true));
+    let private = match host::work_directory(&work,b"run-") { Ok(p) => p, Err(_) => { return None; }, };
+    match host::look(&private,false) {
+        Ok(f) => { assert f.kind == host::DIRECTORY && f.mode == 0o700; },
+        Err(_) => { return None; },
+    }
+    number(host::remove_tree(&private,4));
+    // Removal deletes the link and leaves what it points at.
+    let outside = at(&work,b"keep")?;
+    number(host::create_directories(&outside));
+    let inside = at(&work,b"keep/file")?;
+    number(host::publish(&inside,b"kept"));
+    let tree = at(&work,b"a")?;
+    let escape = at(&work,b"a/moved/escape")?;
+    number(host_calls::sys_symlink(&outside,&escape));
+    number(host::remove_tree(&tree,1));
+    number(host::remove_tree(&tree,8));
+    assert !host::present(&tree) && host::present(&inside);
+    number(host::remove_tree(&tree,8));
+    number(host::publish(&outside,b"x"));
+    number(host::publish(b"",b"x"));
+    let dots = at(&work,b"keep/..")?;
+    number(host::publish(&dots,b"x"));
+    Some(())
+}
+
+fn words(code: i64) uses alloc,env,io {
+    let text = host::message(code);
+    print_bytes(&text);
+    println();
+}
+
+fn main() uses alloc,env,fs,io,time {
+    let work = match path_argument(1) { Some(p) => p, None => { return; }, };
+    programs(&work);
+    words(-2);
+    words(-21);
+    words(0);
+    match files(&work) { Some(_) => {}, None => { assert false; }, }
+}

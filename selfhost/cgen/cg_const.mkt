@@ -1,0 +1,454 @@
+// Constants of one function: single immutable definitions, literal inputs,
+// lookup tables in read-only storage, fixed subscripts and call results
+// that go straight into the binding that follows the call.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use image::payload;
+use cg_unit::Unit;
+use cg_unit::push;
+use cg_unit::zeros;
+use cg_walk::Flat;
+use cg_text::lit;
+use cg_text::num;
+use cg_text::named;
+use cg_text::f1;
+use cg_text::f2;
+use core_ids::ARG_MUT;
+use core_ids::ARRAYTY_0;
+use core_ids::ARRAYTY_1;
+use core_ids::BINOP_ADD;
+use core_ids::BINOP_ADDWRAP;
+use core_ids::BINOP_BITAND;
+use core_ids::BINOP_REM;
+use core_ids::FIELDDEF_TY;
+use core_ids::INTTY_USIZE;
+use core_ids::PATTERN_SOME;
+use core_ids::PROJ_FIELD;
+use core_ids::PROJ_INDEX;
+use core_ids::RVALUE_ARRAY;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_LEN;
+use core_ids::RVALUE_LOAD;
+use core_ids::RVALUE_USE;
+use core_ids::STMTASSIGN_PLACE;
+use core_ids::STMTBOUNDSCHECK_DST;
+use core_ids::STMTBOUNDSCHECK_INDEX;
+use core_ids::STMTBOUNDSCHECK_PLACE;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::SWITCHARM_PATTERN;
+use core_ids::TYPEDEF_STRUCT;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BOOL;
+use core_ids::TY_INT;
+use core_ids::TY_SLICE;
+use core_ids::TY_STRUCT;
+
+// ---- Definitions -----------------------------------------------------------
+
+// The entry of a slot that is never written, and of one with a mutable or
+// ambiguous value. Any other entry is the address of its Let plus two.
+pub const UNWRITTEN: u64 = 0;
+pub const AMBIGUOUS: u64 = 1;
+
+pub fn producers(p: &Image, f: u64, flat: &Flat) -> Vec<u64> uses alloc {
+    let mut defs: Vec<u64> = vec_new();
+    let count = cg_core::local_count(&p,f);
+    zeros(&mut defs,count);
+    for i in 0usize..flat.stmt.len() {
+        let s = flat.stmt[i];
+        let k = cg_core::kind(&p,s);
+        if k == STMTKIND_LET {
+            let id = cg_core::dst(&p,s) as usize;
+            defs[id] = if defs[id] == UNWRITTEN { s+2 } else { AMBIGUOUS };
+        } else if k == STMTKIND_ASSIGN {
+            defs[cg_core::place_local(&p,get(&p,cg_core::part(&p,s),STMTASSIGN_PLACE)) as usize] = AMBIGUOUS;
+        } else if k == STMTKIND_BOUNDSCHECK {
+            defs[get(&p,cg_core::part(&p,s),STMTBOUNDSCHECK_DST) as usize] = AMBIGUOUS;
+        } else if k == STMTKIND_CALL {
+            let to = cg_core::call_dst(&p,s);
+            if to != 0 { defs[(to-1) as usize] = AMBIGUOUS; }
+            let args = cg_core::args(&p,s);
+            for j in 0usize..len(&p,args) {
+                let arg = item(&p,args,j);
+                if tag(&p,arg) == ARG_MUT { defs[cg_core::place_local(&p,payload(&p,arg)) as usize] = AMBIGUOUS; }
+            }
+        } else if k == STMTKIND_SWITCH {
+            let arms = get(&p,cg_core::part(&p,s),STMTSWITCH_ARMS);
+            for j in 0usize..len(&p,arms) {
+                let pattern = get(&p,item(&p,arms,j),SWITCHARM_PATTERN);
+                if tag(&p,pattern) == PATTERN_SOME && payload(&p,pattern) != 0 { defs[(payload(&p,pattern)-1) as usize] = AMBIGUOUS; }
+            }
+        }
+    }
+    for i in 0usize..count { if defs[i] != UNWRITTEN && cg_core::is_mutable(&p,f,i as u64) { defs[i] = AMBIGUOUS; } }
+    defs
+}
+
+// The one Let of a slot plus one, or 0.
+pub fn definition(defs: &[u64], id: u64) -> u64 {
+    let v = defs[id as usize];
+    if v < 2 { 0 } else { v-1 }
+}
+
+// The Let plus one of an immutable slot that is no parameter, or 0.
+fn producer(p: &Image, f: u64, defs: &[u64], id: u64) -> u64 {
+    if (id as usize) < cg_core::param_count(&p,f) || cg_core::is_mutable(&p,f,id) || cg_core::is_ghost(&p,f,id) { return 0; }
+    definition(&defs,id)
+}
+
+const MAX_DEPTH: usize = 32;
+
+fn word(p: &Image, o: u64) -> Option<u64> {
+    let v = cg_core::int_value(&p,o)?;
+    if v < 0 || v > 18446744073709551615 { return None; }
+    Some(v as u64)
+}
+
+// The unsigned value of an operand that immutable copies make a literal.
+pub fn literal(p: &Image, f: u64, defs: &[u64], o: u64) -> Option<u64> {
+    let mut value = o;
+    let mut left = MAX_DEPTH+1;
+    while left > 0 {
+        left -= 1;
+        if cg_core::is_const(&p,value) { return word(&p,value); }
+        if !cg_core::is_copy(&p,value) { return None; }
+        let s = producer(&p,f,&defs,payload(&p,value));
+        if s == 0 || !cg_core::is_let(&p,s-1,RVALUE_USE) { return None; }
+        value = cg_core::rv(&p,s-1);
+    }
+    None
+}
+
+// An inclusive bound on an unsigned index. `left` bounds the visits on both
+// sides of every sum or mask together.
+fn upper(p: &Image, f: u64, defs: &[u64], o: u64, left: &mut u64, fuel: usize) -> Option<u64> decreases fuel {
+    if fuel == 0 { return None; }
+    if !cg_core::is_copy(&p,o) { return literal(&p,f,&defs,o); }
+    if *left == 0 { return None; }
+    *left -= 1;
+    let id = payload(&p,o);
+    let ty = cg_core::local_type(&p,f,id);
+    if tag(&p,ty) != TY_INT || payload(&p,ty) != INTTY_USIZE { return None; }
+    let at = producer(&p,f,&defs,id);
+    if at == 0 { return None; }
+    let s = at-1;
+    if cg_core::is_let(&p,s,RVALUE_USE) { return upper(&p,f,&defs,cg_core::rv(&p,s),&mut left,fuel-1); }
+    if !cg_core::is_let(&p,s,RVALUE_BINARY) { return None; }
+    let op = cg_core::binop(&p,s);
+    let a = cg_core::lhs(&p,s);
+    let b = cg_core::rhs(&p,s);
+    if op == BINOP_BITAND {
+        // A mask exceeds neither operand, so one bound suffices.
+        let x = upper(&p,f,&defs,a,&mut left,fuel-1);
+        let y = upper(&p,f,&defs,b,&mut left,fuel-1);
+        match x {
+            Some(m) => { match y { Some(n) => { return Some(if n < m { n } else { m }); }, None => { return Some(m); }, } },
+            None => { return y; },
+        }
+    }
+    if op == BINOP_REM {
+        let n = literal(&p,f,&defs,b)?;
+        if n == 0 { return None; }
+        match upper(&p,f,&defs,a,&mut left,fuel-1) {
+            Some(m) => { return Some(if m < n-1 { m } else { n-1 }); },
+            None => { return Some(n-1); },
+        }
+    }
+    if op == BINOP_ADD || op == BINOP_ADDWRAP {
+        let x = upper(&p,f,&defs,a,&mut left,fuel-1)?;
+        let y = upper(&p,f,&defs,b,&mut left,fuel-1)?;
+        if x > u64::MAX-y { return None; }
+        return Some(x+y);
+    }
+    None
+}
+
+pub fn index_bound(p: &Image, f: u64, defs: &[u64], o: u64) -> Option<u64> {
+    let mut left = 66u64;
+    upper(&p,f,&defs,o,&mut left,68)
+}
+
+// ---- Fixed subscripts ------------------------------------------------------
+
+// The length plus one of an array place, or 0.
+fn fixed_length(p: &Image, f: u64, place: u64) -> u64 {
+    let mut ty = cg_core::local_type(&p,f,cg_core::place_local(&p,place));
+    let list = cg_core::projections(&p,place);
+    for i in 0usize..len(&p,list) {
+        let proj = item(&p,list,i);
+        if tag(&p,proj) == PROJ_FIELD {
+            if tag(&p,ty) != TY_STRUCT { return 0; }
+            let def = cg_core::type_def(&p,payload(&p,ty));
+            if tag(&p,def) != TYPEDEF_STRUCT { return 0; }
+            let fields = get(&p,payload(&p,def),STRUCTDEF_FIELDS);
+            if payload(&p,proj) as usize >= len(&p,fields) { return 0; }
+            ty = get(&p,item(&p,fields,payload(&p,proj) as usize),FIELDDEF_TY);
+        } else if tag(&p,proj) == PROJ_INDEX {
+            if tag(&p,ty) == TY_ARRAY { ty = get(&p,payload(&p,ty),ARRAYTY_0); }
+            else if tag(&p,ty) == TY_SLICE { ty = payload(&p,ty); }
+            else { return 0; }
+        } else { return 0; }
+    }
+    if tag(&p,ty) != TY_ARRAY { return 0; }
+    get(&p,payload(&p,ty),ARRAYTY_1)+1
+}
+
+fn is_usize(p: &Image, f: u64, id: u64) -> bool {
+    let ty = cg_core::local_type(&p,f,id);
+    tag(&p,ty) == TY_INT && payload(&p,ty) == INTTY_USIZE
+}
+
+// Fill `u.cur.fixed` and `u.cur.bounded`. A services unit keeps the slot of
+// a literal subscript, because its other uses read it.
+pub fn subscripts(p: &Image, u: &mut Unit, flat: &Flat, defs: &[u64]) uses alloc {
+    let f = u.cur.f;
+    let mut bound = false;
+    let mut found = false;
+    for i in 0usize..flat.stmt.len() {
+        let s = flat.stmt[i];
+        let k = cg_core::kind(&p,s);
+        if k == STMTKIND_LET && is_usize(&p,f,cg_core::dst(&p,s)) {
+            if cg_core::is_let(&p,s,RVALUE_USE) { if cg_core::is_const(&p,cg_core::rv(&p,s)) { bound = true; } }
+            else if cg_core::is_let(&p,s,RVALUE_BINARY) {
+                let op = cg_core::binop(&p,s);
+                if op == BINOP_BITAND || op == BINOP_REM || op == BINOP_ADD || op == BINOP_ADDWRAP { bound = true; }
+            }
+        }
+        if k != STMTKIND_BOUNDSCHECK { continue; }
+        let r = cg_core::part(&p,s);
+        let index = get(&p,r,STMTBOUNDSCHECK_INDEX);
+        // Checked Core defines a copied index before its use.
+        if !bound && cg_core::is_copy(&p,index) { continue; }
+        let size = fixed_length(&p,f,get(&p,r,STMTBOUNDSCHECK_PLACE));
+        if size == 0 { continue; }
+        let n = size-1;
+        match literal(&p,f,&defs,index) {
+            Some(v) => {
+                if u.profile_02 { if v < n { push(&mut u.cur.bounded,cg_core::site(&p,s)); } continue; }
+                let mut fixed = v;
+                if v >= n {
+                    // A checked build keeps the fault at its site.
+                    if !u.release { continue; }
+                    fixed = if n == 0 { 0 } else { v % n };
+                }
+                u.cur.fixed[get(&p,r,STMTBOUNDSCHECK_DST) as usize] = fixed+1;
+                found = true;
+            },
+            None => {
+                match index_bound(&p,f,&defs,index) {
+                    Some(max) => { if max < n { push(&mut u.cur.bounded,cg_core::site(&p,s)); } },
+                    None => {},
+                }
+            },
+        }
+    }
+    if !found { return; }
+    // A subscript that is also read as a value keeps its slot.
+    let mut reads: Vec<u64> = vec_new();
+    for i in 0usize..flat.stmt.len() {
+        cg_walk::inputs(&p,flat.stmt[i],&mut reads);
+        for j in 0usize..reads.len() { if reads[j] % 2 == 0 { u.cur.fixed[(reads[j]/2) as usize] = 0; } }
+    }
+}
+
+// ---- Call results ----------------------------------------------------------
+
+// Fill `u.cur.targets`: a scalar result whose only use is the binding right
+// after its call is stored there directly.
+pub fn results(p: &Image, u: &mut Unit, flat: &Flat) uses alloc {
+    let f = u.cur.f;
+    let mut found: Vec<u64> = vec_new();
+    for i in 0usize..flat.stmt.len() {
+        let s = flat.stmt[i];
+        if !cg_core::is_call(&p,s) || cg_core::call_dst(&p,s) == 0 || flat.at[i]+1 >= len(&p,flat.block[i]) { continue; }
+        let from = cg_core::call_dst(&p,s)-1;
+        let next = item(&p,flat.block[i],flat.at[i]+1);
+        if !cg_core::is_let(&p,next,RVALUE_USE) || !cg_core::copies(&p,cg_core::rv(&p,next),from) { continue; }
+        let to = cg_core::dst(&p,next);
+        let k = tag(&p,cg_core::local_type(&p,f,to));
+        if k == TY_INT || k == TY_BOOL { push(&mut found,from); push(&mut found,to); }
+    }
+    if found.len() == 0 { return; }
+    let mut uses_of: Vec<u64> = vec_new();
+    zeros(&mut uses_of,cg_core::local_count(&p,f));
+    let mut reads: Vec<u64> = vec_new();
+    for i in 0usize..flat.stmt.len() {
+        cg_walk::inputs(&p,flat.stmt[i],&mut reads);
+        for j in 0usize..reads.len() { uses_of[(reads[j]/2) as usize] += 1; }
+    }
+    let mut k = 0usize;
+    while k < found.len() {
+        if uses_of[found[k] as usize] == 1 { u.cur.targets[found[k] as usize] = found[k+1]+1; }
+        k += 2;
+    }
+}
+
+// ---- Lookup tables ---------------------------------------------------------
+
+// The integer type plus one of an array of at least 32 bytes, or 0. A few
+// scalar immediates are cheaper in the C compiler's own code.
+fn table_type(p: &Image, ty: u64) -> u64 {
+    if tag(&p,ty) != TY_ARRAY { return 0; }
+    let e = get(&p,payload(&p,ty),ARRAYTY_0);
+    if tag(&p,e) != TY_INT { return 0; }
+    let i = payload(&p,e);
+    if get(&p,payload(&p,ty),ARRAYTY_1)*(cg_types::bits(i)/8) < 32 { return 0; }
+    i+1
+}
+
+fn same_values(p: &Image, a: u64, b: u64) -> bool {
+    if a == b { return true; }
+    if len(&p,a) != len(&p,b) { return false; }
+    for i in 0usize..len(&p,a) {
+        let x = item(&p,a,i);
+        let y = item(&p,b,i);
+        if cg_core::int_text(&p,x) == cg_core::int_text(&p,y) { continue; }
+        match cg_core::int_value(&p,x) {
+            Some(m) => { match cg_core::int_value(&p,y) { Some(n) => { if m != n { return false; } }, None => { return false; }, } },
+            None => { return false; },
+        }
+    }
+    true
+}
+
+// Give each immutable constant array of a function that is only read by
+// element a table number. `u.tables` holds a type and a value list for each
+// table, and `u.bound` a function, a slot and its table plus one.
+pub fn bind_tables(p: &Image, u: &mut Unit, index: u64) uses alloc {
+    let f = cg_core::func(&p,index);
+    if !cg_core::has_body(&p,f) { return; }
+    let count = cg_core::local_count(&p,f);
+    let params = cg_core::param_count(&p,f);
+    let mut any = false;
+    for i in params..count {
+        let id = i as u64;
+        if !cg_core::is_ghost(&p,f,id) && !cg_core::is_mutable(&p,f,id) && table_type(&p,cg_core::local_type(&p,f,id)) != 0 { any = true; break; }
+    }
+    if !any { return; }
+    let flat = cg_walk::flatten(&p,cg_core::body(&p,f));
+    let defs = producers(&p,f,&flat);
+    // 0 is no candidate, 1 a candidate and 2 one with an element read.
+    let mut state: Vec<u64> = vec_new();
+    zeros(&mut state,count);
+    any = false;
+    for i in params..count {
+        let s = definition(&defs,i as u64);
+        if s == 0 || !cg_core::is_let(&p,s-1,RVALUE_ARRAY) { continue; }
+        let t = table_type(&p,cg_core::local_type(&p,f,i as u64));
+        if t == 0 { continue; }
+        let list = cg_core::rv(&p,s-1);
+        let mut constant = true;
+        for j in 0usize..len(&p,list) {
+            let v = item(&p,list,j);
+            if !cg_core::is_int(&p,v) || cg_core::int_type(&p,v)+1 != t { constant = false; break; }
+        }
+        if constant { state[i] = 1; any = true; }
+    }
+    if !any { return; }
+    let mut reads: Vec<u64> = vec_new();
+    for i in 0usize..flat.stmt.len() {
+        let s = flat.stmt[i];
+        let mut allowed = 0u64;
+        if cg_core::kind(&p,s) == STMTKIND_BOUNDSCHECK {
+            let place = get(&p,cg_core::part(&p,s),STMTBOUNDSCHECK_PLACE);
+            if cg_core::is_whole(&p,place) { allowed = cg_core::place_local(&p,place)+1; }
+        } else if cg_core::is_let(&p,s,RVALUE_LEN) {
+            let place = cg_core::rv(&p,s);
+            if cg_core::is_whole(&p,place) { allowed = cg_core::place_local(&p,place)+1; }
+        } else if cg_core::is_let(&p,s,RVALUE_LOAD) {
+            let place = cg_core::rv(&p,s);
+            if cg_core::is_indexed(&p,place) {
+                let id = cg_core::place_local(&p,place);
+                allowed = id+1;
+                if state[id as usize] == 1 { state[id as usize] = 2; }
+            }
+        }
+        cg_walk::inputs(&p,s,&mut reads);
+        for j in 0usize..reads.len() { if reads[j]/2+1 != allowed { state[(reads[j]/2) as usize] = 0; } }
+    }
+    for i in params..count {
+        if state[i] != 2 { continue; }
+        let ty = table_type(&p,cg_core::local_type(&p,f,i as u64))-1;
+        let list = cg_core::rv(&p,definition(&defs,i as u64)-1);
+        let mut fits = true;
+        for j in 0usize..len(&p,list) {
+            match cg_core::int_value(&p,item(&p,list,j)) { Some(v) => {}, None => { fits = false; }, }
+        }
+        if !fits { continue; }
+        let mut slot = 0usize;
+        while slot*2 < u.tables.len() && !(u.tables[slot*2] == ty && same_values(&p,u.tables[slot*2+1],list)) { slot += 1; }
+        if slot*2 == u.tables.len() { push(&mut u.tables,ty); push(&mut u.tables,list); }
+        push(&mut u.bound,index);
+        push(&mut u.bound,i as u64);
+        push(&mut u.bound,(slot as u64)+1);
+    }
+}
+
+// Set the table slots of the current function.
+pub fn use_tables(u: &mut Unit) {
+    let mut i = 0usize;
+    while i < u.bound.len() {
+        if u.bound[i] == u.cur.index { u.cur.tables[u.bound[i+1] as usize] = u.bound[i+2]; }
+        i += 3;
+    }
+}
+
+// Whether table a comes before table b: by type, then by its values.
+fn before(p: &Image, u: &Unit, a: usize, b: usize) -> bool {
+    if u.tables[a*2] != u.tables[b*2] { return u.tables[a*2] < u.tables[b*2]; }
+    let x = u.tables[a*2+1];
+    let y = u.tables[b*2+1];
+    for i in 0usize..len(&p,x) {
+        if i == len(&p,y) { return false; }
+        let m = match cg_core::int_value(&p,item(&p,x,i)) { Some(v) => v, None => 0, };
+        let n = match cg_core::int_value(&p,item(&p,y,i)) { Some(v) => v, None => 0, };
+        if m != n { return m < n; }
+    }
+    len(&p,x) < len(&p,y)
+}
+
+// Append the table definitions, ordered by type and value.
+pub fn table_text(p: &Image, u: &mut Unit, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let count = u.tables.len()/2;
+    let mut done: Vec<u64> = vec_new();
+    zeros(&mut done,count);
+    for round in 0usize..count {
+        let mut best = count;
+        for i in 0usize..count {
+            if done[i] == 1 { continue; }
+            if best == count { best = i; continue; }
+            let earlier = before(&p,&u,i,best);
+            if earlier { best = i; }
+        }
+        done[best] = 1;
+        let list = u.tables[best*2+1];
+        let ty = u.tables[best*2];
+        let element = cg_types::machine(&mut u.ty,ty);
+        let array = cg_types::make(&mut u.ty,TY_ARRAY,element,len(&p,list) as u64);
+        let c = cg_layout::name(&p,&mut u,array)?;
+        let n = num(&mut u.t,best as u64);
+        let head = f2(&mut u.t,b"static const # mk_table# = { .data = {",c,n);
+        cg_text::puts(&mut out,&u.t,head);
+        for i in 0usize..len(&p,list) {
+            if i > 0 { cg_text::put(&mut out,b","); }
+            // Long tables stay within the C limit on the length of a line.
+            if i % 8 == 0 { cg_text::put(&mut out,b"\n   "); }
+            cg_text::put(&mut out,b" ");
+            match cg_int::literal(&mut u.t,&p,ty,cg_core::int_text(&p,item(&p,list,i))) {
+                Some(v) => { cg_text::puts(&mut out,&u.t,v); },
+                None => { cg_unit::bad(&mut u,b"invalid table element"); return None; },
+            }
+        }
+        cg_text::put(&mut out,b"\n} };\n");
+    }
+    Some(())
+}

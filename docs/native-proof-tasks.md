@@ -11,6 +11,113 @@ after native replay. For this profile, Lean checks the entire regenerated packag
 when the embedded checker cannot admit its definitions. The machine-code audits
 in `formal/native` have their own Lean dependencies.
 
+## Standalone dependent kernel soundness
+
+The [independent Makoto checker](../selfhost/reciprocity/meta.mkt)
+checks higher-order natural deduction without the theorem archive or
+Lean. The [soundness ledger](../selfhost/reciprocity/metatheory.md)
+describes the assumptions, source translations and open work.
+The checked model covers semantic typing and conversion, consistency,
+declaration chains, binder traversal, level graphs, primitive types and
+selected successful program paths. The first open implementation step
+is to derive the row, signature and call-tree invariants from actual
+production input and state transitions. The full implementation proof
+remains open for both kernels and joint replay.
+
+```sh
+PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh metatheory
+SANITIZE=1 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh metatheory
+```
+
+The sanitizer run replayed 774 theorems with 204 required conclusions
+and rejected 73 invalid inputs.
+
+## Standalone prime root counts
+
+[Native dependent replay](../selfhost/reciprocity/native.md) accepted
+`SquareForAll` and `CubicForAll` for all primes, `EulerForAll` and
+`EulerEta` at every degree, and both unramified Artin theorems.
+The [field and ideal proofs](../examples/learn-reciprocity/native/fields.md)
+supply all hypotheses of the split-prime reduction. The final
+[theorem](../examples/learn-reciprocity/native/conclusion.proof) takes
+only a natural number and its primality proof. The independent checker
+requires the [reviewed proof data](../examples/learn-reciprocity/README.md).
+The all-prime command is `native`. The names `joint` and `cubic` call
+the same check.
+
+```sh
+PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh square
+PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh pentagonal
+PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh inert
+PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh dependent
+PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh export-euler
+PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh artin
+PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native
+```
+
+The [scope pass](../selfhost/reciprocity/universe.md) checked 20,932,419
+expressions in the Artin export and 933,935 in the Euler export. Use
+`sh examples/learn-reciprocity/check.sh scope` with the exports present.
+The Makoto [term checker](../selfhost/reciprocity/terms.mkt) replayed
+all 1,540 inductive blocks and 113,906 declaration bodies in the Artin
+closure, including the ordinary and norm-kernel theorems. It also checked
+455 blocks and 11,192 bodies in the independent Euler export. These
+checks use local proof data, the Makoto seed and the C11 compiler.
+The joint environment added 2,757 native declarations and 49 required
+conclusions for 116,712 checked bodies in total. A replay on macOS
+ARM64 with the local seed and system C11 compiler took 228 seconds
+and reached 1,078,411,264 bytes maximum resident size. The driver
+rejected a copy replacing `CubicForAll` with the identity proof of
+`CubicReciprocity → CubicReciprocity` at the required conclusion.
+The smaller checker replayed 1,506 theorems and 708 definitions with
+35 conclusions. Run the following to repeat its 64 refusal cases
+under AddressSanitizer and UndefinedBehaviorSanitizer.
+
+```sh
+SANITIZE=1 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh dependent
+```
+
+The [Makoto replay rules](../selfhost/reciprocity/README.md) for
+`makoto-prime-laws/1` accepted both universal goals in
+[prime.laws](../examples/learn-reciprocity/prime.laws). The pinned seed
+reproduced the 266-byte certificate, accepted alternate witnesses and
+a second theorem pair, and rejected 42 invalid requests. Both fits
+also matched all 1,061 held-out primes.
+
+```sh
+PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh
+PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh verify examples/learn-reciprocity/prime.proof
+```
+
+The [foundational replay](../selfhost/reciprocity/foundations.md)
+adds `makoto-series/1` for Euler's pentagonal identity. The native
+induction checker accepted the 1,311-byte certificate and an alternate
+derivation, and rejected 22 invalid inputs. The combined profile
+`makoto-prime-foundations/1` also requires fresh kernel verification of
+the Artin map, its norm kernel and an independent Euler proof. The
+ordinary tests check the Artin source generator only.
+
+On macOS ARM64 with the pinned Makoto seed, Apple Clang 21 and Lean
+4.36.0, the independent kernel accepted the two exported dependency
+graphs. The Artin graph includes 91,934 theorem declarations and the
+Euler graph 7,831. The only axioms in either were `propext`,
+`Classical.choice` and `Quot.sound`. Makoto reconstructed both exported
+types, refused eight malformed type graphs and detected a changed
+conclusion under the same theorem name. The checker refused a changed
+axiom boundary and the kernel rejected an ill-typed final proof with
+the original type.
+
+```sh
+sh examples/learn-reciprocity/prepare.sh
+sh examples/learn-reciprocity/check.sh rebuild
+sh examples/learn-reciprocity/check.sh foundations
+```
+
+Source obligations, package profiles and release pins are unchanged.
+The older specialized prime profile still relies on its written soundness
+arguments. The independent dependent proofs apply to the particular
+polynomials and products above. Support for general eta products remains open.
+
 ## Repository generators in Makoto
 
 Build Kamotsu from this checkout to pick up [byte operations](../std/bytes.spec.mkt),
@@ -115,7 +222,7 @@ for pkg in tools/bench examples/learn-minimize/scaling/bench formal/native/relea
 done
 out=$(mktemp -d)
 examples/learn-generalize-tree/benchmark.sh --all-inputs --trials 2 --report "$out/tree.json"
-examples/learn-geometry/benchmark.sh --probes 19 --report "$out/geometry.json"
+sh examples/learn-geometry/benchmark.sh --probes 19 --report "$out/geometry.json"
 ```
 
 The local Darwin ARM64 run used the reviewed Norito release export.
@@ -28397,13 +28504,16 @@ output bytes on 14 chains. The explicit stack requires immutable
 partial sums in the helper. A native run on 262,144 nodes checked
 524,289 positions for both implementations on a 64 KiB stack.
 
-Use the [setup](learn.md#try-an-example) and run
+Use the [package setup](learn.md#try-an-example) for the proof tests and
+a [bootstrapped seed](../selfhost/README.md#start-without-rust) for the
+standalone stream benchmark.
 
 ```sh
 cargo test --release --locked --offline -p makoto-learn sequence
 cargo test --release --locked --offline -p kamotsu --lib commands::learn
 cargo test --release --locked --offline -p kamotsu --test learn -- stream:: counts::
-cargo run --release --locked --offline -p makoto-learn --example stream -- --jsonl
+sh selfhost/learn/hidden-build.sh target/selfhost/makoto-seed stream "$out/stream"
+"$out/stream" --jsonl
 examples/learn-stream-count/benchmark.sh --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/clock.json"
 for suite in learn-stream-graph learn-stream-tree; do
@@ -28470,14 +28580,17 @@ with 949 µs in a previous run that selected the two-traversal variant.
 The two measurements came from separate runs. The new paired speedup
 against the teacher was 1.11× on that chain and 0.96× at depth 8,192.
 
-Use the [setup](learn.md#try-an-example) and run
+Use the [package setup](learn.md#try-an-example) for the proof tests and
+a [bootstrapped seed](../selfhost/README.md#start-without-rust) for the
+standalone stopping benchmark.
 
 ```sh
 cargo test --release --locked --offline -p makoto-learn sequence::stop
 cargo test --release --locked --offline -p makoto-core
 cargo test --release --locked --offline -p kamotsu --lib commands::learn::proof
 cargo test --release --locked --offline -p kamotsu --test learn -- stop:: counts::
-cargo run --release --locked --offline -p makoto-learn --example stop -- --jsonl
+sh selfhost/learn/hidden-build.sh target/selfhost/makoto-seed stop "$out/stop"
+"$out/stop" --jsonl
 examples/learn-stream-count/benchmark.sh --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/clock.json"
 for suite in learn-stop-graph learn-stop-tree; do
@@ -28549,8 +28662,8 @@ modes. Each workload used 16 randomized pairs and included vector
 allocation, copying and freeing. Compilations shared the machine.
 The graph countdown now copies saturated zeros in blocks of 64.
 The one-vertex workload with a budget of 131,073 fell from 61.9 µs to
-5.3 µs in separate runs. The Rust benchmark exercises six training
-tasks and thirteen pairs of inference paths.
+5.3 µs in separate runs. The [Makoto benchmark](../selfhost/learn/predicate/study.mkt)
+exercises six training tasks and thirteen pairs of inference paths.
 
 The seven acceptance fixtures replayed 317/317 goals. The pinned
 Norito tree replayed 2,804/2,804 goals in coverage mode. No changes
@@ -28560,7 +28673,9 @@ indexed decoder against a recurrent loop remain open.
 The bounded learner can miss larger Boolean functions. A supplied
 predicate need not eventually fire, so the hard step limit still applies.
 
-Use the [setup](learn.md#try-an-example), then run
+Use the [package setup](learn.md#try-an-example) for the proof tests and
+a [bootstrapped seed](../selfhost/README.md#start-without-rust) for the
+standalone predicate benchmark.
 
 ```sh
 cargo test --release --locked --offline -p makoto-learn
@@ -28568,7 +28683,8 @@ cargo test --release --locked --offline -p makoto-core
 cargo test --release --locked --offline -p makoto-interp --lib
 cargo test --release --locked --offline -p kamotsu --lib commands::learn
 cargo test --release --locked --offline -p kamotsu --test learn -- predicate:: custom_stop:: fusion::
-cargo run --release --locked --offline -p makoto-learn --example predicate -- --jsonl
+sh selfhost/learn/hidden-build.sh target/selfhost/makoto-seed predicate "$out/predicate"
+"$out/predicate" --jsonl
 for suite in learn-predicate-graph learn-predicate-tree learn-fusion; do
     "examples/$suite/benchmark.sh" --kamotsu "$tools/kamotsu" \
         --makotoc "$tools/makotoc" --report "$out/$suite.json" || break
@@ -28657,8 +28773,8 @@ deadline models were close to parity. Fusing the inner loops measured
 1.02× and fusing both axes measured 1.09×. The retry measured 1.00×.
 Compilations shared the machine. Some tree and fusion workloads
 remained slower than the teacher. Native tree checks reached 262,144
-levels on a 64 KiB stack. The Rust benchmark covers four fits and eight
-pairs of streaming and bulk predictions.
+levels on a 64 KiB stack. The [Makoto benchmark](../selfhost/learn/function/study.mkt)
+covers four fits and eight pairs of streaming and bulk predictions.
 
 The seven acceptance fixtures replayed 317/317 goals. Pinned Norito
 replayed 2,804/2,804 in coverage mode. A disposable graph executable
@@ -28670,7 +28786,9 @@ arbitrary extrapolation, fusion with loop-carried feedback, or equivalence
 under unrelated allocator streams. The strict checker can still reject
 equivalent loops with changed push counts or indexed materialization.
 
-Use the [tool setup](learn.md#try-an-example), then run
+Use the [tool setup](learn.md#try-an-example) for the proof tests and
+a [bootstrapped seed](../selfhost/README.md#start-without-rust) for the
+standalone full-position benchmark.
 
 ```sh
 cargo test --release --locked --offline -p makoto-learn
@@ -28678,7 +28796,8 @@ cargo test --release --locked --offline -p makoto-core
 cargo test --release --locked --offline -p makoto-interp --lib
 cargo test --release --locked --offline -p kamotsu --lib commands::learn
 cargo test --release --locked --offline -p kamotsu --test learn
-cargo run --release --locked --offline -p makoto-learn --example function -- --jsonl
+sh selfhost/learn/hidden-build.sh target/selfhost/makoto-seed function "$out/function"
+"$out/function" --jsonl
 for suite in function-graph function-table custom-stop; do
     "examples/learn-$suite/benchmark.sh" --kamotsu "$tools/kamotsu" \
         --makotoc "$tools/makotoc" --report "$out/$suite.json" || break
@@ -28865,7 +28984,7 @@ the flat and nested checks replayed 63/63 and 71/71 source goals.
 The successful allocation workloads measured 3.66× and 2.62×.
 Forced failures measured 1.00× and 32.19× respectively. The compiler
 can eliminate unused work on a failure path. The
-[Rust benchmark](../crates/makoto-learn/examples/generalize.rs) covers
+[Makoto benchmark](../selfhost/learn/function/generalize.mkt) covers
 four fits and eleven streaming versus bulk comparisons, including
 a rule that ignores an evolving second output channel.
 
@@ -28881,7 +29000,9 @@ proving a short-circuiting fold equivalent to a complete traversal
 on arbitrary trees, and fusing offset or loop-carried dependencies.
 A fitted rule can still overfit unseen states.
 
-Use the [tool setup](learn.md#try-an-example), then run
+Use the [tool setup](learn.md#try-an-example) for the proof tests and
+a [bootstrapped seed](../selfhost/README.md#start-without-rust) for the
+standalone generalization benchmark.
 
 ```sh
 cargo test --release --locked --offline -p makoto-learn
@@ -28889,7 +29010,8 @@ cargo test --release --locked --offline -p makoto-core
 cargo test --release --locked --offline -p makoto-interp --lib
 cargo test --release --locked --offline -p kamotsu --lib commands::learn
 cargo test --release --locked --offline -p kamotsu --test learn
-cargo run --release --locked --offline -p makoto-learn --example generalize -- --jsonl
+sh selfhost/learn/hidden-build.sh target/selfhost/makoto-seed generalize "$out/generalize"
+"$out/generalize" --jsonl
 run_learn_benchmark() {
     driver="examples/learn-$1/benchmark"
     report="$out/$2.json"
@@ -32776,7 +32898,9 @@ and 567 dependency reports with Lean 4.30.0 and `leanchecker`.
 Set `v` to the extracted `7f2d9dfc-delta-push` directory. Use a
 trusted checkout with matching Apple ARM64 tools, LLVM, Lean
 binaries in `LEAN_BIN`, frozen release tools in `TOOLS` and fresh
-output paths.
+output paths. The standalone [interpreter tests](../formal/native/reconciliation/refill_words/test.sh)
+use the [self-hosted bootstrap](rust-retirement.md#receipt-interpreters).
+The original toolchain is still needed to rebuild the bounded caller.
 
 ```sh
 audit=formal/native/reconciliation
@@ -32839,7 +32963,9 @@ Compare 421 proof files, including all 393 inherited files.
 Set `v` to the extracted `7f2d9dfc-delta-refill` directory. Use a
 trusted checkout with matching Apple ARM64 tools, LLVM, Lean
 binaries in `LEAN_BIN`, frozen release tools in `TOOLS` and fresh
-output paths.
+output paths. Bootstrap the [Makoto receipt interpreters](rust-retirement.md#receipt-interpreters)
+first. The archive reader checks fresh and historical report bytes
+against their respective pins.
 
 ```sh
 audit=formal/native/reconciliation
@@ -33019,7 +33145,11 @@ proof reader changes, 16 image changes, 19 report changes, 17 altered
 executions and four targeted failures in Lean.
 
 Set `v` to the extracted `7f2d9dfc-delta-seeded`. Use a trusted checkout,
-Lean 4.30.0 with `leanchecker`, LLVM, rustc and fresh output paths.
+Lean 4.30.0 with `leanchecker`, LLVM and fresh output paths.
+The [standalone replay](../formal/native/reconciliation/seed_words/test.sh)
+and the generator probe now use the [self-hosted tools](rust-retirement.md#receipt-interpreters).
+The historical report keeps its interpreter hash. Fresh replay checks
+all one million rows against the independent model and records the Makoto source hash.
 
 ```sh
 audit=formal/native/reconciliation

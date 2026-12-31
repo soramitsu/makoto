@@ -7,10 +7,8 @@ dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 trap 'exit 1' HUP INT TERM
 build() {
-    mkdir "$dir/$1"
-    cp -R "$here/../$1/src" "$here/../$1/Kamotsu.toml" "$dir/$1/"
-    "${KAMOTSU:-kamotsu}" --package "$dir/$1" build >&2
-    echo "$dir/$1/target/debug/$1"
+    sh "$here/../receipt_build.sh" "$1" "$dir/$1" || return 1
+    echo "$dir/$1"
 }
 bin=${1:-$(build measured_code)}
 rows=${2:-$(build capture_rows)}

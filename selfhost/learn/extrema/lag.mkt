@@ -1,12 +1,15 @@
 // Learn which signed offsets from an observed code predict extremes, then
 // follow the strongest unread offsets of the readings so far.
-const OFFSETS: usize = 18;
-const BINS: usize = 65;
+pub const OFFSETS: usize = 18;
+pub const BINS: usize = 65;
 const PRIOR: usize = 4096;
 pub const CELLS: usize = 1170;
 const SCALE: u64 = 0x426d1a94a2000000;
 const CENTER: u64 = 2199023255552;
-const LATEST: u64 = 1023;
+const LATEST: u64 = 131071;
+// Rates count in eighths, so that some sources can weigh more.
+pub const WHOLE: u64 = 8;
+const MIDDLE: u64 = 17592186044416;
 
 // Offsets run -1, 1, -2, 2 and so on up to -256, 256.
 fn distance(offset: usize) -> usize { 1usize << ((offset / 2) as u32) }
@@ -80,77 +83,125 @@ pub fn code(minimum: bool, sorted: &[u64], value: u64) -> u64 {
     if minimum { 4 + rank } else { 251 - rank }
 }
 
-// Higher rates first, then targets in preferred regions, then the earliest
-// observation. Each observation has one pending proposal at a time.
-fn proposal(ranked: &[u64], group: usize, step: usize, order: usize, ties: bool) -> u64 {
-    let rate = ranked[group * OFFSETS + step] / 32;
-    let favored = if ties { 1u64 } else { 0 };
-    (rate * 2 + favored) * (LATEST + 1) + (LATEST - order as u64)
+// The rank of an offset after an observation whose positive rates weigh
+// `scale` eighths. Zero and negative rates keep their size.
+pub fn weigh(rate: u64, scale: u64) -> u64 {
+    if rate > CENTER { MIDDLE + (rate - CENTER) * scale } else { MIDDLE - (CENTER - rate) * WHOLE }
 }
 
-fn inside(time: usize, offset: usize, len: usize) -> usize {
+// Entry `step` of a group's ranking as a shifted rate and an offset.
+pub fn rate(ranked: &[u64], group: usize, step: usize) -> u64 { ranked[group * OFFSETS + step] / 32 }
+pub fn offset(ranked: &[u64], group: usize, step: usize) -> usize { (ranked[group * OFFSETS + step] % 32) as usize }
+
+// The time an offset leads to, or len if it leaves the recording.
+pub fn inside(time: usize, offset: usize, len: usize) -> usize {
     let d = distance(offset);
     if forward(offset) { return if time + d < len { time + d } else { len }; }
     if time >= d { time - d } else { len }
 }
 
-// Extend a pilot in trace[0..pilot] to the whole of trace. Codes come from
-// the sorted pilot readings alone. The region breaks ties if asked.
-pub fn follow(minimum: bool, ranked: &[u64], row: &[u64], pilot: usize, sorted: &[u64], trace: &mut [usize], ties: bool, feature: usize, mask: &[u64]) uses alloc {
-    let len = row.len();
-    let budget = trace.len();
-    assert pilot > 0 && budget <= len && (budget as u64) < LATEST;
-    let mut seen = draws::table(budget);
+// Preferred targets, which come first among equal rates.
+pub struct Ties { pub on: bool, pub feature: usize, pub mask: Vec<u64> }
+
+pub fn untied() -> Ties uses alloc {
+    let mask: Vec<u64> = vec_new();
+    Ties { on: false, feature: 0, mask: mask }
+}
+
+// The readings so far. Each has one pending proposal at a time.
+pub struct Chase {
+    len: usize,
+    live: usize,
+    made: usize,
+    seen: Vec<usize>,
+    pending: Vec<u64>,
+    groups: Vec<usize>,
+    steps: Vec<usize>,
+    scales: Vec<u64>,
+}
+
+pub fn chase(len: usize, budget: usize) -> Chase uses alloc {
+    assert budget <= len && (budget as u64) < LATEST;
+    let seen = draws::table(budget);
     let mut pending: Vec<u64> = vec_new();
     let mut groups: Vec<usize> = vec_new();
     let mut steps: Vec<usize> = vec_new();
+    let mut scales: Vec<u64> = vec_new();
     assert vec_try_reserve(&mut pending, budget) && vec_try_reserve(&mut groups, budget);
-    assert vec_try_reserve(&mut steps, budget);
+    assert vec_try_reserve(&mut steps, budget) && vec_try_reserve(&mut scales, budget);
     for i in 0usize..budget {
         vec_push(&mut pending, 0u64);
         vec_push(&mut groups, 0usize);
         vec_push(&mut steps, 0usize);
+        vec_push(&mut scales, WHOLE);
     }
-    let mut live = 0usize;
-    let mut made = 0usize;
-    while made < budget {
-        let mut time = len;
-        if made < pilot { time = trace[made]; }
-        while time == len {
-            // An offset of one always joins a read time to an unread one.
-            assert live > 0;
-            let from = (LATEST - (pending[0] & LATEST)) as usize;
-            let group = groups[from];
-            let step = steps[from];
-            live -= 1;
-            heap::drop_root(&mut pending, live);
-            if step + 1 < OFFSETS {
-                steps[from] = step + 1;
-                let offset = (ranked[group * OFFSETS + step + 1] % 32) as usize;
-                let target = inside(trace[from], offset, len);
-                let liked = ties && target < len && mask[region::bin(feature, target, len)] != 0;
-                heap::raise(&mut pending, live, proposal(&ranked, group, step + 1, from, liked));
-                live += 1;
-            }
-            let offset = (ranked[group * OFFSETS + step] % 32) as usize;
-            time = inside(trace[from], offset, len);
-            if time < len {
-                let slot = draws::locate(&seen, time);
-                if seen[slot] != 0 { time = len; }
-            }
+    Chase { len: len, live: 0, made: 0, seen: seen, pending: pending, groups: groups, steps: steps, scales: scales }
+}
+
+pub fn unread(c: &Chase, time: usize) -> bool {
+    let slot = draws::locate(&c.seen, time);
+    c.seen[slot] == 0
+}
+
+// Higher rates first, then targets in preferred regions, then the earliest
+// observation.
+fn propose(c: &mut Chase, ranked: &[u64], from: usize, time: usize, ties: &Ties) {
+    let group = c.groups[from];
+    let step = c.steps[from];
+    let target = inside(time, offset(&ranked, group, step), c.len);
+    let liked = ties.on && target < c.len && ties.mask[region::bin(ties.feature, target, c.len)] != 0;
+    let favored = if liked { 1u64 } else { 0 };
+    let first = weigh(rate(&ranked, group, step), c.scales[from]) * 2 + favored;
+    let live = c.live;
+    heap::raise(&mut c.pending, live, first * (LATEST + 1) + (LATEST - from as u64));
+    c.live = live + 1;
+}
+
+// Record a new reading and the weight of its proposals in eighths.
+pub fn note(c: &mut Chase, ranked: &[u64], time: usize, group: usize, scale: u64, ties: &Ties) {
+    let slot = draws::locate(&c.seen, time);
+    assert c.seen[slot] == 0;
+    c.seen[slot] = time + 1;
+    let made = c.made;
+    c.groups[made] = group;
+    c.scales[made] = scale;
+    propose(&mut c, &ranked, made, time, &ties);
+    c.made = made + 1;
+}
+
+// The unread time with the best rank. The trace holds the times so far.
+pub fn next(c: &mut Chase, ranked: &[u64], trace: &[usize], ties: &Ties) -> usize {
+    let len = c.len;
+    let mut time = len;
+    while time == len {
+        // An offset of one always joins a read time to an unread one.
+        assert c.live > 0;
+        let from = (LATEST - (c.pending[0] & LATEST)) as usize;
+        let found = offset(&ranked, c.groups[from], c.steps[from]);
+        let live = c.live - 1;
+        heap::drop_root(&mut c.pending, live);
+        c.live = live;
+        if c.steps[from] + 1 < OFFSETS {
+            c.steps[from] = c.steps[from] + 1;
+            propose(&mut c, &ranked, from, trace[from], &ties);
         }
-        let slot = draws::locate(&seen, time);
-        assert seen[slot] == 0;
-        seen[slot] = time + 1;
-        trace[made] = time;
+        time = inside(trace[from], found, len);
+        if time < len && !unread(&c, time) { time = len; }
+    }
+    time
+}
+
+// Extend a pilot in trace[0..pilot] to the whole of trace. Codes come from
+// the sorted pilot readings alone.
+pub fn follow(minimum: bool, ranked: &[u64], row: &[u64], pilot: usize, sorted: &[u64], trace: &mut [usize], ties: &Ties) uses alloc {
+    let budget = trace.len();
+    assert pilot > 0;
+    let mut c = chase(row.len(), budget);
+    for i in 0usize..budget {
+        let time = if i < pilot { trace[i] } else { next(&mut c, &ranked, &trace, &ties) };
+        trace[i] = time;
         let group = (code(minimum, &sorted, row[time]) / 4) as usize;
-        groups[made] = group;
-        let offset = (ranked[group * OFFSETS] % 32) as usize;
-        let target = inside(time, offset, len);
-        let liked = ties && target < len && mask[region::bin(feature, target, len)] != 0;
-        heap::raise(&mut pending, live, proposal(&ranked, group, 0, made, liked));
-        live += 1;
-        made += 1;
+        note(&mut c, &ranked, time, group, WHOLE, &ties);
     }
 }
 

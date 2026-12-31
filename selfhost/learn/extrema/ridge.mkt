@@ -1,0 +1,370 @@
+// Predict the error of eight starting strides from pilot features. Training
+// keeps only sums per group, so leaving a group out needs no new searches.
+use prefix::Memo;
+use cohort::Cohort;
+
+pub const STRIDES: usize = 8;
+const N: usize = 11;
+// Means of the features and costs, then of features times features and of
+// features times costs.
+const COSTS: usize = 11;
+const SQUARES: usize = 19;
+const CROSS: usize = 140;
+pub const MOMENTS: usize = 228;
+// Feature means, scales, mean costs and slopes.
+const SCALES: usize = 11;
+const LEVEL: usize = 22;
+const SLOPES: usize = 30;
+const MODEL: usize = 118;
+
+const FIRST_SEED: u64 = 1000;
+pub const SEEDS: usize = 512;
+
+pub fn stride(choice: usize) -> usize { 16usize << (choice as u32) }
+
+fn zeros(n: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, n);
+    for i in 0usize..n { vec_push(&mut out, 0u64); }
+    out
+}
+
+pub fn blank(n: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut out, n);
+    for i in 0usize..n { vec_push(&mut out, 0usize); }
+    out
+}
+
+pub fn pilot(budget: usize) -> usize { (budget + 3) / 4 }
+
+fn accumulate(out: &mut [u64], weight: u64, x: &[u64], costs: &[u64]) {
+    for i in 0usize..N {
+        let part = real::mul(weight, x[i]);
+        out[i] = real::add(out[i], part);
+        for j in 0usize..N {
+            let at = SQUARES + i * N + j;
+            out[at] = real::add(out[at], real::mul(part, x[j]));
+        }
+        for j in 0usize..STRIDES {
+            let at = CROSS + i * STRIDES + j;
+            out[at] = real::add(out[at], real::mul(part, costs[j]));
+        }
+    }
+    for j in 0usize..STRIDES {
+        out[COSTS + j] = real::add(out[COSTS + j], real::mul(weight, costs[j]));
+    }
+}
+
+// Simulate all eight continuations of the same pilot on recordings from..to
+// of one group. Costs are gaps as shares of the range. Recordings weigh
+// equally. A constant recording costs nothing whatever the stride.
+pub fn measure(m: &mut Memo, c: &Cohort, from: usize, to: usize, minimum: bool, budget: usize, design: usize, seeds: usize, out: &mut [u64]) uses alloc {
+    assert from < to && seeds > 0 && budget > 1 && out.len() == MOMENTS;
+    let size = pilot(budget);
+    let weight = real::div(real::div(real::f(1), real::f(to - from)), real::f(seeds));
+    let mut trace = blank(budget);
+    let mut start = blank(size);
+    let mut read = zeros(size);
+    for i in 0usize..MOMENTS { out[i] = 0; }
+    for r in from..to {
+        let base = c.starts[r];
+        let end = c.starts[r + 1];
+        let len = end - base;
+        let t = score::truth(&c, r, minimum);
+        if t.span != 0 && budget < len {
+            for k in 0usize..seeds {
+                prefix::positions(design, len, FIRST_SEED + k as u64, &mut start);
+                for i in 0usize..size { read[i] = c.values[base + start[i]]; }
+                let mut costs = [0u64; 8];
+                for j in 0usize..STRIDES {
+                    for i in 0usize..size { trace[i] = start[i]; }
+                    let best = walk::refine(minimum, &c.ranks[base..end], size, stride(j), &mut trace);
+                    costs[j] = real::div(real::abs(real::sub(t.optimum, c.values[base + best])), t.span);
+                }
+                let mut x = [0u64; 11];
+                prefix::describe(&mut m, design, minimum, len, &start, &read, true, &mut x);
+                accumulate(&mut out, weight, &x, &costs);
+            }
+        }
+    }
+}
+
+// Average rows of moments. A mean of means gives each field one vote.
+fn mean(rows: &[u64], groups: &[usize], skip: usize, out: &mut [u64]) {
+    let mut count = 0usize;
+    for g in 0usize..groups.len() { if g != skip { count += 1; } }
+    assert count > 0;
+    let n = real::f(count);
+    for i in 0usize..MOMENTS {
+        let mut sum = 0u64;
+        for g in 0usize..groups.len() {
+            if g != skip { sum = real::add(sum, real::div(rows[groups[g] * MOMENTS + i], n)); }
+        }
+        out[i] = sum;
+    }
+}
+
+// Ridge regressions on standardized features with a penalty of 1/2 and no
+// penalty on the mean costs. The basic model ignores the last feature.
+fn regress(g: &[u64], correlated: bool, out: &mut [u64]) {
+    let n = if correlated { N } else { prefix::BASIC };
+    let mut a = [0u64; 121];
+    let mut b = [0u64; 88];
+    for i in 0usize..MODEL { out[i] = 0; }
+    for i in 0usize..N {
+        let excess = real::sub(g[SQUARES + i * N + i], real::mul(g[i], g[i]));
+        out[i] = g[i];
+        out[SCALES + i] = real::max(real::sqrt(real::max(excess, 0)), real::frac(2, 100));
+    }
+    for j in 0usize..STRIDES { out[LEVEL + j] = g[COSTS + j]; }
+    for i in 0usize..n {
+        let scale = out[SCALES + i];
+        for j in 0usize..n {
+            let shared = real::sub(g[SQUARES + i * N + j], real::mul(g[i], g[j]));
+            a[i * N + j] = real::div(shared, real::mul(scale, out[SCALES + j]));
+        }
+        a[i * N + i] = real::add(a[i * N + i], real::frac(1, 2));
+        for j in 0usize..STRIDES {
+            let shared = real::sub(g[CROSS + i * STRIDES + j], real::mul(g[i], g[COSTS + j]));
+            b[i * STRIDES + j] = real::div(shared, scale);
+        }
+    }
+    // The penalty keeps every pivot positive. One elimination serves all
+    // eight right-hand sides.
+    for i in 0usize..n {
+        let pivot = a[i * N + i];
+        for j in 0usize..n { a[i * N + j] = real::div(a[i * N + j], pivot); }
+        for j in 0usize..STRIDES { b[i * STRIDES + j] = real::div(b[i * STRIDES + j], pivot); }
+        for k in 0usize..n {
+            if k != i {
+                let factor = a[k * N + i];
+                for j in 0usize..n { a[k * N + j] = real::sub(a[k * N + j], real::mul(factor, a[i * N + j])); }
+                for j in 0usize..STRIDES {
+                    b[k * STRIDES + j] = real::sub(b[k * STRIDES + j], real::mul(factor, b[i * STRIDES + j]));
+                }
+            }
+        }
+    }
+    for i in 0usize..n * STRIDES { out[SLOPES + i] = b[i]; }
+}
+
+// The predicted cost of one stride. Inputs stay within three standard
+// deviations of their training means.
+fn cost(model: &[u64], x: &[u64], choice: usize) -> u64 {
+    let three = real::f(3);
+    let mut sum = model[LEVEL + choice];
+    for i in 0usize..N {
+        let z = real::div(real::sub(x[i], model[i]), model[SCALES + i]);
+        let limited = real::max(real::min(z, three), real::neg(three));
+        sum = real::add(sum, real::mul(limited, model[SLOPES + i * STRIDES + choice]));
+    }
+    sum
+}
+
+// The first model learns from all groups. Each of the others omits one, in
+// order, and the first `split` of them belong to the first field.
+pub struct Fit { pub correlated: bool, models: Vec<u64>, split: usize, count: usize }
+
+// Rows of moments for the listed groups. The first `split` groups form one
+// field and the rest, if any, another. Every field needs two groups.
+pub fn fit(rows: &[u64], groups: &[usize], split: usize, correlated: bool) -> Fit uses alloc {
+    let count = groups.len();
+    let pair = split < count;
+    assert split > 1 && split <= count && (!pair || count - split > 1);
+    let mut models = zeros((count + 1) * MODEL);
+    let mut whole = zeros(2 * MOMENTS);
+    let mut part = zeros(2 * MOMENTS);
+    let mut pooled = zeros(MOMENTS);
+    let both = [0usize, 1];
+    let fields = if pair { 2usize } else { 1 };
+    mean(&rows, &groups[0..split], count, &mut whole[0..MOMENTS]);
+    if pair { mean(&rows, &groups[split..count], count, &mut whole[MOMENTS..2 * MOMENTS]); }
+    mean(&whole, &both[0..fields], 2, &mut pooled);
+    regress(&pooled, correlated, &mut models[0..MODEL]);
+    for g in 0usize..count {
+        for i in 0usize..2 * MOMENTS { part[i] = whole[i]; }
+        if g < split { mean(&rows, &groups[0..split], g, &mut part[0..MOMENTS]); }
+        else { mean(&rows, &groups[split..count], g - split, &mut part[MOMENTS..2 * MOMENTS]); }
+        mean(&part, &both[0..fields], 2, &mut pooled);
+        regress(&pooled, correlated, &mut models[(g + 1) * MODEL..(g + 2) * MODEL]);
+    }
+    Fit { correlated: correlated, models: models, split: split, count: count }
+}
+
+// The stride with the lowest mean training cost, as an index.
+pub fn fixed(f: &Fit) -> usize {
+    let mut best = 0usize;
+    for j in 1usize..STRIDES { if real::lt(f.models[LEVEL + j], f.models[LEVEL + best]) { best = j; } }
+    best
+}
+
+// The proposal has the lowest predicted cost. Gain is its predicted
+// advantage over the fixed choice, as a share of the range, and error the
+// group jackknife standard error of that advantage.
+#[derive(Copy)]
+pub struct Decision { pub choice: usize, pub proposed: usize, pub gain: u64, pub error: u64 }
+
+// When guarded, accept a proposal only if its gain exceeds twice its error.
+// This measures how stable the training is, not how likely success is.
+pub fn decide(f: &Fit, x: &[u64], guarded: bool) -> Decision {
+    let base = fixed(&f);
+    let mut best = 0usize;
+    let mut costs = [0u64; 8];
+    for j in 0usize..STRIDES {
+        costs[j] = cost(&f.models[0..MODEL], &x, j);
+        if real::lt(costs[j], costs[best]) { best = j; }
+    }
+    let gain = real::sub(costs[base], costs[best]);
+    // Compare the same pair of strides in every refit.
+    let mut variance = 0u64;
+    if best != base {
+        for field in 0usize..2 {
+            let from = if field == 0 { 0 } else { f.split };
+            let to = if field == 0 { f.split } else { f.count };
+            let mut mean = 0u64;
+            let mut sum = 0u64;
+            for g in from..to {
+                let model = (g + 1) * MODEL;
+                let kept = cost(&f.models[model..model + MODEL], &x, base);
+                let change = real::sub(kept, cost(&f.models[model..model + MODEL], &x, best));
+                let away = real::sub(change, mean);
+                mean = real::add(mean, real::div(away, real::f(g - from + 1)));
+                sum = real::add(sum, real::mul(away, real::sub(change, mean)));
+            }
+            if to > from {
+                let n = real::f(to - from);
+                variance = real::add(variance, real::div(real::mul(sum, real::f(to - from - 1)), n));
+            }
+        }
+    }
+    let error = real::sqrt(real::max(variance, 0));
+    let accept = !guarded || real::gt(gain, real::mul(real::f(2), error));
+    Decision { choice: if accept { best } else { base }, proposed: best, gain: gain, error: error }
+}
+
+fn near(a: u64, b: u64) -> bool { real::lt(real::abs(real::sub(a, b)), real::frac(1, 1000000000000)) }
+
+// Two equally likely pilots with a gap of zero or one. The fixed choice is
+// 16 rows. `low` and `high` are the costs of 16 and 32 rows times the gap.
+fn group(costs: [u64; 2], low: u64, high: u64, out: &mut [u64]) {
+    let half = real::frac(1, 2);
+    out[0] = half;
+    out[SQUARES] = half;
+    for j in 0usize..STRIDES {
+        out[COSTS + j] = real::f(1);
+        out[CROSS + j] = half;
+    }
+    out[COSTS] = costs[0];
+    out[COSTS + 1] = costs[1];
+    out[CROSS] = low;
+    out[CROSS + 1] = high;
+}
+
+#[test]
+fn a_group_jackknife_blocks_unstable_gains() uses alloc {
+    let mut rows = zeros(3 * MOMENTS);
+    let costs = [real::frac(2, 5), real::frac(1, 2)];
+    group(costs, real::frac(2, 5), real::frac(1, 20), &mut rows[0..MOMENTS]);
+    group(costs, real::frac(1, 5), real::frac(1, 4), &mut rows[MOMENTS..2 * MOMENTS]);
+    let mut x = [0u64; 11];
+    x[0] = real::f(1);
+    let mixed = [0usize, 1];
+    let steady = [0usize, 0];
+    let a = fit(&rows, &mixed, 2, false);
+    let b = fit(&rows, &steady, 2, false);
+    assert fixed(&a) == 0 && stride(fixed(&a)) == 16;
+    let unsure = decide(&a, &x, true);
+    assert unsure.choice == 0 && unsure.proposed == 1 && real::gt(unsure.gain, 0);
+    // Half the absolute difference between the two gains.
+    assert near(unsure.error, real::div(real::frac(2, 5), real::frac(3, 2)));
+    assert decide(&a, &x, false).choice == 1;
+    let sure = decide(&b, &x, true);
+    assert sure.choice == 1 && sure.error == 0;
+    // A second field without variation has half the weight.
+    let pair = [0usize, 1, 0, 0, 0];
+    let c = fit(&rows, &pair, 2, false);
+    let balanced = decide(&c, &x, true);
+    assert near(balanced.error, real::div(unsure.error, real::f(2)));
+    assert near(balanced.gain, real::div(real::add(unsure.gain, sure.gain), real::f(2)));
+}
+
+#[test]
+fn moments_hold_the_losses_of_matched_searches() uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    assert vec_try_reserve(&mut text, 8000);
+    for r in 0usize..3 {
+        vec_push(&mut text, 65 + r as u8);
+        for i in 0usize..700 {
+            assert vec_try_reserve(&mut text, 4);
+            vec_push(&mut text, 44);
+            if r == 2 { vec_push(&mut text, 55); }
+            else {
+                // The second recording equals the first.
+                vec_push(&mut text, 48 + ((i * i) % 9) as u8);
+                vec_push(&mut text, 48 + ((i * 7) % 10) as u8);
+            }
+        }
+        assert vec_try_reserve(&mut text, 1);
+        vec_push(&mut text, 10);
+    }
+    let c = cohort::read(&text, 3, 1);
+    assert c.count == 3;
+    let mut m = prefix::memo();
+    for design in 0usize..4 {
+        let mut one = zeros(MOMENTS);
+        let mut two = zeros(MOMENTS);
+        let mut flat = zeros(MOMENTS);
+        measure(&mut m, &c, 0, 1, false, 64, design, 4, &mut one);
+        measure(&mut m, &c, 0, 2, false, 64, design, 4, &mut two);
+        measure(&mut m, &c, 2, 3, false, 64, design, 4, &mut flat);
+        let t = score::truth(&c, 0, false);
+        for j in 0usize..STRIDES {
+            let mut sum = 0u64;
+            for k in 0u64..4 {
+                let mut trace = blank(64);
+                prefix::positions(design, 700, FIRST_SEED + k, &mut trace[0usize..16]);
+                let best = walk::refine(false, &c.ranks[0usize..700], 16, stride(j), &mut trace);
+                sum = real::add(sum, real::div(real::sub(t.optimum, c.values[best]), t.span));
+            }
+            assert near(one[COSTS + j], real::div(sum, real::f(4)));
+        }
+        for i in 0usize..MOMENTS { assert near(one[i], two[i]) && flat[i] == 0; }
+    }
+}
+
+// Expected values come from a separate program that solves the weighted
+// regressions sample by sample instead of from moments.
+#[test]
+fn decisions_match_an_independent_reference() uses alloc {
+    let mut rows = zeros(5 * MOMENTS);
+    for g in 0usize..5 { for s in 0usize..12 {
+        let mut x = [0u64; 11];
+        let mut y = [0u64; 8];
+        for i in 0usize..N { x[i] = real::frac((s * (i * 7 + 3) + g * 5 + i * i) % 17, 17); }
+        // This feature varies less than the smallest scale.
+        x[4] = real::add(real::frac(1, 2), real::frac(s % 2, 200));
+        for j in 0usize..STRIDES { y[j] = real::frac((s * (j * 3 + 1) + g * (j + 2) + j * j) % 13, 13); }
+        accumulate(&mut rows[g * MOMENTS..(g + 1) * MOMENTS], real::frac(1, 12), &x, &y);
+    } }
+    let all = [0usize, 1, 2, 3, 4];
+    let proposals = [2usize, 7, 2, 7, 4, 7, 4, 7];
+    let gains = [86978763104usize, 144676960325, 60638611181, 123983403648, 0, 118612558539, 0, 163445285603];
+    let errors = [227595719450usize, 253352714596, 233319127358, 263116414905, 0, 200824589503, 0, 148740679452];
+    for test in 0usize..2 {
+        let mut x = [0u64; 11];
+        for i in 0usize..N { x[i] = real::frac(((if test == 0 { 5 } else { 25 }) + i * 3) % 11, 11); }
+        // Far beyond three standard deviations.
+        x[4] = real::f(2);
+        for kind in 0usize..4 {
+            let f = fit(&rows, &all, if kind < 2 { 5 } else { 2 }, kind % 2 == 1);
+            let free = decide(&f, &x, false);
+            let kept = decide(&f, &x, true);
+            assert fixed(&f) == 4 && free.proposed == proposals[4 * test + kind] && free.choice == free.proposed;
+            // Every gain here is below twice its error.
+            assert kept.choice == 4 && kept.proposed == free.proposed && kept.gain == free.gain;
+            assert near(free.gain, real::frac(gains[4 * test + kind], 1000000000000));
+            assert near(free.error, real::frac(errors[4 * test + kind], 1000000000000));
+        }
+    }
+}

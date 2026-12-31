@@ -9,9 +9,11 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-extrema-check.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 jobs=''
-for mode in tests panel transits policies windows open open_policies; do
+for mode in tests panel transits policies windows sensors open open_policies; do
     sh "$here/build.sh" "$seed" "$tmp/$mode" "$mode" & jobs="$jobs $!"
 done
+cp "$here/panel.mkt" "$tmp/own.mkt"
+sh "$here/build.sh" "$seed" "$tmp/own" "$tmp/own.mkt" & jobs="$jobs $!"
 for job in $jobs; do wait "$job"; done
 
 "$tmp/tests" & tests=$!
@@ -19,7 +21,12 @@ for job in $jobs; do wait "$job"; done
 "$tmp/windows" > "$tmp/windows.csv" & windows=$!
 "$tmp/panel" > "$tmp/panel.out"
 "$tmp/panel" --csv > "$tmp/panel.csv"
+"$tmp/own" | cmp - "$tmp/panel.out"
 "$tmp/transits" > "$tmp/transits.out"
+for calls in 8 32 64 256 1024; do
+    "$tmp/sensors" max "$calls" > "$tmp/max.$calls"
+    "$tmp/sensors" min "$calls" > "$tmp/min.$calls"
+done
 "$tmp/open" "$data" > "$tmp/open.out" 2> "$tmp/credit"
 "$tmp/open_policies" "$data" > "$tmp/open.csv" 2> "$tmp/credit2"
 for job in "$tests" "$policies" "$windows"; do wait "$job"; done
@@ -70,6 +77,26 @@ tides,uniform,512.00,1.569,50.77
 END
 [ "$(wc -l < "$tmp/policies.csv")" -eq 97 ]
 
+# Learned plans for packed sensor readings at five budgets. A separate
+# program computed the same plans. Minima mirror maxima exactly.
+for calls in 8 32 64 256 1024; do cmp "$tmp/max.$calls" "$tmp/min.$calls"; done
+sed -n '/^policy,/,$p' "$tmp/max.256" > "$tmp/sensors.csv"
+cmp "$tmp/sensors.csv" - <<'END'
+policy,uniform_calls,searches,exact,top_1pct
+uniform,256,101,6,94
+region,0,101,5,99
+lag,192,101,6,98
+combined,0,101,2,100
+tiebreak,192,101,6,98
+weighted,128,101,6,97
+half_lag,128,101,6,97
+tuned,128,101,6,97
+phased,64,101,101,101
+learned_phases,16,101,2,101
+weighted_phases,16,101,2,101
+END
+[ "$(cat "$tmp/max.8" "$tmp/max.32" "$tmp/max.64" "$tmp/max.256" "$tmp/max.1024" | cksum)" = "2903969897 4686" ]
+
 # The reports on open recordings, checked the same way as the panel. The
 # checksum covers all 252 rows without their times.
 grep -q 'ODC-By 1.0' "$tmp/credit"
@@ -116,6 +143,11 @@ reject "$tmp/policies" 0
 reject "$tmp/policies" 6x
 reject "$tmp/policies" 10000
 reject "$tmp/policies" 3 3
+reject "$tmp/sensors" mid
+reject "$tmp/sensors" max 0
+reject "$tmp/sensors" max 8193
+reject "$tmp/sensors" max 8x
+reject "$tmp/sensors" max 8 8
 reject "$tmp/open"
 reject "$tmp/open_policies" "$data" extra
 mkdir "$tmp/bad" "$tmp/bad/astronomy" "$tmp/bad/seismology" "$tmp/bad/neuroscience"

@@ -1,0 +1,186 @@
+// Independent small-grid check for all three snapshots. Assign a row
+// to one of four groups by its two branch decisions. The high bit is
+// the root decision, the low bit the optional child decision.
+const ROWS: usize = 16;
+
+// Recompute each residual from the original target and every current
+// contribution. This also checks the incremental residual updates.
+fn residual(targets: &[i64], groups: &[u8], values: &[i64], stages: usize, row: usize) -> i64 {
+    let mut error = targets[row];
+    for stage in 0usize..stages {
+        let group = groups[stage*ROWS+row] as usize;
+        error -= values[4*stage+group];
+    }
+    error
+}
+
+// Truncate first, then adjust only when the remainder exceeds half.
+fn rounded(sum: i64, count: i64) -> i64 {
+    let quotient = sum/count;
+    let remainder = sum-quotient*count;
+    if remainder > count/2 { return quotient+1; }
+    if remainder < -(count/2) { return quotient-1; }
+    quotient
+}
+
+fn revise(targets: &[i64], groups: &[u8], values: &mut [i64], stages: usize) -> bool {
+    for pass in 0usize..8 {
+        let mut changed = false;
+        for j in 0usize..stages {
+            let stage = stages-1-j;
+            for group in 0usize..4 {
+                let mut sum = 0i64;
+                let mut count = 0i64;
+                for row in 0usize..ROWS {
+                    if groups[stage*ROWS+row] != group as u8 { continue; }
+                    sum += residual(&targets,&groups,&values,stages,row);
+                    count += 1;
+                }
+                if count != 0 {
+                    let adjustment = rounded(sum,count);
+                    values[4*stage+group] += adjustment;
+                    if adjustment != 0 { changed = true; }
+                }
+            }
+        }
+        if !changed { return pass != 0; }
+    }
+    true
+}
+
+// Try each of the three boundaries on the domain {0,1,2,3}. Recount
+// both sides from scratch for every candidate. Multiple boundaries in
+// the same empty gap give identical assignments on the training rows.
+fn split(x: &[u8], width: usize, errors: &[i64], groups: &mut [u8], group: u8, bit: u8) -> bool {
+    let mut low = i64::MAX;
+    let mut high = i64::MIN;
+    for row in 0usize..ROWS {
+        if groups[row] != group { continue; }
+        if errors[row] < low { low = errors[row]; }
+        if errors[row] > high { high = errors[row]; }
+    }
+    if low >= high { return false; }
+    let mut best_feature = 0usize;
+    let mut best_cut = 0u8;
+    let mut best_score = -1i128;
+    let mut best_balance = 0usize;
+    for feature in 0usize..width {
+        for cut in 0usize..3 {
+            let mut left = 0i128;
+            let mut right = 0i128;
+            let mut left_count = 0usize;
+            let mut right_count = 0usize;
+            for row in 0usize..ROWS {
+                if groups[row] != group { continue; }
+                if x[row*width+feature] <= cut as u8 {
+                    left += errors[row] as i128;
+                    left_count += 1;
+                } else {
+                    right += errors[row] as i128;
+                    right_count += 1;
+                }
+            }
+            if left_count == 0 || right_count == 0 { continue; }
+            let score = left*left*65536/(left_count as i128)+right*right*65536/(right_count as i128);
+            let balance = if left_count < right_count { left_count } else { right_count };
+            if score > best_score || (score == best_score && balance > best_balance) {
+                best_feature = feature;
+                best_cut = cut as u8;
+                best_score = score;
+                best_balance = balance;
+            }
+        }
+    }
+    if best_score < 0 { return false; }
+    for row in 0usize..ROWS {
+        if groups[row] == group && x[row*width+best_feature] > best_cut { groups[row] += bit; }
+    }
+    true
+}
+
+fn check_snapshot(model: &[u64], x: &[u8], width: usize, targets: &[i64],
+                  groups: &[u8], scaled: &[i64], stages: usize) {
+    let mut values = [0i64;32];
+    for stage in 0usize..stages {
+        let first = 4*stage;
+        for j in 0usize..4 { values[first+j] = rounded(scaled[first+j]-scaled[first],64); }
+    }
+    revise(&targets,&groups,&mut values,stages);
+    let mut low = i64::MAX;
+    let mut high = i64::MIN;
+    for row in 0usize..ROWS {
+        let error = residual(&targets,&groups,&values,stages,row);
+        if error < low { low = error; }
+        if error > high { high = error; }
+    }
+    let midpoint = low+(high-low)/2;
+    let mut bias = midpoint;
+    for stage in 0usize..stages { bias += values[4*stage]; }
+    assert model[0] as% i64 == bias;
+    for row in 0usize..ROWS {
+        let error = residual(&targets,&groups,&values,stages,row);
+        let expected = targets[row]-error+midpoint;
+        assert ensemble::predict(&model,&x[row*width..(row+1)*width]) == expected;
+    }
+}
+
+fn compare(x: &[u8], labels: &[u8], width: usize, depth: usize, offset: u8) {
+    let mut targets = [0i64;16];
+    let mut scaled_targets = [0i64;16];
+    for row in 0usize..ROWS {
+        targets[row] = (labels[row] as i64)-(offset as i64);
+        scaled_targets[row] = 64*targets[row];
+    }
+    let mut models = [0u64;702];
+    assert ensemble::path(&x,&labels,width,offset,depth,&mut models);
+    let mut scaled = [0i64;32];
+    let mut groups = [0u8;128];
+    let mut stopped = false;
+    let mut stages = 0usize;
+    let budgets = [2usize,4,8];
+    for k in 0usize..3 {
+        while !stopped && stages < budgets[k] {
+            let mut errors = [0i64;16];
+            for row in 0usize..ROWS {
+                errors[row] = residual(&scaled_targets,&groups,&scaled,stages,row);
+            }
+            let start = ROWS*stages;
+            if !split(&x,width,&errors,&mut groups[start..start+ROWS],0,2) {
+                stopped = true;
+                break;
+            }
+            if depth == 2 {
+                split(&x,width,&errors,&mut groups[start..start+ROWS],0,1);
+                split(&x,width,&errors,&mut groups[start..start+ROWS],2,1);
+            }
+            stages += 1;
+            stopped = !revise(&scaled_targets,&groups,&mut scaled,stages);
+        }
+        let start = k*ensemble::MODEL;
+        check_snapshot(&models[start..start+ensemble::MODEL],&x,width,&targets,&groups,&scaled,stages);
+    }
+}
+
+#[test]
+fn brute_force_splits_and_recomputed_residuals() {
+    // Use the high bits of a fixed sequence so failures are reproducible.
+    let mut state = 0xaa3e8b2915774df3u64;
+    let mut x = [0u8;96];
+    let mut labels = [0u8;16];
+    for width in 1usize..7 {
+        for trial in 0usize..32 {
+            for i in 0usize..(ROWS*width) {
+                state = state*% 6364136223846793005 +% 1;
+                x[i] = (state >> 62) as u8;
+            }
+            for i in 0usize..ROWS {
+                state = state*% 6364136223846793005 +% 1;
+                labels[i] = (state >> 56) as u8;
+            }
+            for depth in 1usize..3 {
+                compare(&x[0..ROWS*width],&labels,width,depth,0);
+                compare(&x[0..ROWS*width],&labels,width,depth,128);
+            }
+        }
+    }
+}

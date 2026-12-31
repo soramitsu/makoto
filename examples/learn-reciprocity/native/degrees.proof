@@ -1,0 +1,305 @@
+; The two pentagonal exponents at absolute index x + 1. Start at
+; 1 and 2, then use consecutive differences 3x + 4 for the first.
+(def EuA (-> Nat Nat)
+  (rec (fn k Nat Nat) 1
+    (fn x Nat a Nat (add a (add (succ x) (add (succ x) (succ (succ x))))))))
+(def EuB (-> Nat Nat)
+  (fn x Nat (add (EuA x) (succ x))))
+(def EuParity (-> Nat Nat)
+  (rec (fn k Nat Nat) 0 (fn x Nat i Nat (CbIfZero i 1 0))))
+
+(thm EuEvenOrOdd
+  (Pi x Nat (Or (E (EuParity x) 0) (E (EuParity x) 1)))
+  (let P (fn i Nat (Or (E i 0) (E i 1)))
+  (let flip (fn i Nat (CbIfZero i 1 0))
+    (ind (fn i Nat (P (EuParity i))) (inl (E 0 0) (E 0 1) (R 0))
+      (fn i Nat ih (P (EuParity i))
+        (let a (EuParity i)
+          (ih (P (flip a))
+            (fn h (E a 0) (inr (E (flip a) 0) (E (flip a) 1) (C flip a 0 h)))
+            (fn h (E a 1) (inl (E (flip a) 0) (E (flip a) 1) (C flip a 1 h))))))))))
+
+(thm EuLtAdd (Pi x Nat a Nat (-> (Lt x a) (Pi b Nat (Lt x (add a b)))))
+  (fn x Nat a Nat h (Lt x a)
+    (ind (fn b Nat (Lt x (add a b))) h
+      (fn b Nat ih (Lt x (add a b)) (ltMore x (add a b) ih)))))
+
+(thm EuAbove (Pi x Nat (Lt x (EuA x)))
+  (ind (fn x Nat (Lt x (EuA x))) (ltZero 0)
+    (fn x Nat h (Lt x (EuA x))
+      (ltSucc x (add (EuA x) (add (succ x) (add (succ x) (succ x))))
+        (EuLtAdd x (EuA x) h (add (succ x) (add (succ x) (succ x))))))))
+
+; Normalize offsets a*q + b in the four slots of one block.
+(def EuOffset (-> Nat Nat Nat Nat)
+  (fn q Nat a Nat b Nat (add (mul a q) b)))
+(def EuForm (-> Nat Nat Nat Nat)
+  (fn q Nat a Nat b Nat (add (mul 6 (mul q q)) (EuOffset q a b))))
+
+(thm EuOffsetSum
+  (Pi q Nat a Nat b Nat c Nat d Nat
+    (E (add (EuOffset q a b) (EuOffset q c d)) (EuOffset q (add a c) (add b d))))
+  (fn q Nat a Nat b Nat c Nat d Nat
+    (let x (mul a q)
+    (let y (mul c q)
+    (let z (mul (add a c) q)
+    (let u (add x b)
+    (let v (add x y)
+    (let last (add z (add b d))
+    (T (add u (add y d)) (add (add u y) d) last
+      (S (add (add u y) d) (add u (add y d)) (plusAssoc u y d))
+      (T (add (add u y) d) (add (add v b) d) last
+        (C (fn i Nat (add i d)) (add u y) (add v b) (plusSwap x b y))
+        (T (add (add v b) d) (add v (add b d)) last (plusAssoc v b d)
+          (C (fn i Nat (add i (add b d))) v z (S z v (addTimes a c q))))))))))))))
+
+(thm EuFormSum
+  (Pi q Nat a Nat b Nat c Nat d Nat
+    (E (add (EuForm q a b) (EuOffset q c d)) (EuForm q (add a c) (add b d))))
+  (fn q Nat a Nat b Nat c Nat d Nat
+    (let x (mul 6 (mul q q))
+    (let y (EuOffset q a b)
+    (let z (EuOffset q c d)
+    (T (add (add x y) z) (add x (add y z)) (EuForm q (add a c) (add b d))
+      (plusAssoc x y z)
+      (C (add x) (add y z) (EuOffset q (add a c) (add b d))
+        (EuOffsetSum q a b c d))))))))
+
+(thm EuSquareStep
+  (Pi q Nat (E (mul (succ q) (succ q)) (add (mul q q) (EuOffset q 2 1))))
+  (fn q Nat
+    (let sq (mul q q)
+    (let x (mul (succ q) q)
+    (let twice
+      (T (mul 2 q) (add (mul 1 q) q) (add q q) (timesSucc 1 q)
+        (C (fn i Nat (add i q)) (mul 1 q) q (oneTimes q)))
+    (C succ (add x q) (add sq (mul 2 q))
+      (T (add x q) (add (add sq q) q) (add sq (mul 2 q))
+        (C (fn i Nat (add i q)) x (add sq q) (timesSucc q q))
+        (T (add (add sq q) q) (add sq (add q q)) (add sq (mul 2 q))
+          (plusAssoc sq q q)
+          (C (add sq) (add q q) (mul 2 q) (S (mul 2 q) (add q q) twice))))))))))
+
+(thm EuBaseAdvance
+  (Pi q Nat (E (mul 6 (mul (succ q) (succ q))) (EuForm q 12 6)))
+  (fn q Nat
+    (let sq (mul q q)
+    (let inc (EuOffset q 2 1)
+    (let next (mul (succ q) (succ q))
+    (let goal (EuForm q 12 6)
+    (T (mul 6 next) (mul 6 (add sq inc)) goal
+      (C (mul 6) next (add sq inc) (EuSquareStep q))
+      (T (mul 6 (add sq inc)) (add (mul 6 sq) (mul 6 inc)) goal
+        (timesAdd 6 sq inc)
+        (C (add (mul 6 sq)) (mul 6 inc) (EuOffset q 12 6)
+          (C (fn i Nat (add i 6)) (mul 6 (mul 2 q)) (mul 12 q)
+            (S (mul 12 q) (mul 6 (mul 2 q)) (timesAssoc 6 2 q))))))))))))
+
+(thm EuAdvance
+  (Pi q Nat a Nat b Nat
+    (E (EuForm (succ q) a b) (EuForm q (add 12 a) (add 6 (add a b)))))
+  (fn q Nat a Nat b Nat
+    (T (EuForm (succ q) a b)
+       (add (EuForm q 12 6) (EuOffset q a (add a b)))
+       (EuForm q (add 12 a) (add 6 (add a b)))
+       (plusZip (mul 6 (mul (succ q) (succ q))) (EuOffset (succ q) a b)
+          (EuForm q 12 6) (EuOffset q a (add a b)) (EuBaseAdvance q)
+          (plusAssoc (mul a q) a b))
+       (EuFormSum q 12 6 a (add a b)))))
+
+; Growth of EuA at x = 2q + d expressed in the same block coordinates.
+(thm EuGrowth
+  (Pi q Nat a Nat b Nat d Nat
+    (let x (EuOffset q 2 d)
+    (let u (succ d)
+    (let v (add u (add u (succ u)))
+      (-> (E (EuA x) (EuForm q a b))
+          (E (EuA (succ x)) (EuForm q (add a 6) (add b v))))))))
+  (fn q Nat a Nat b Nat d Nat
+    (let x (EuOffset q 2 d)
+    (let u (succ d)
+    (let v (add u (add u (succ u)))
+    (let r (succ x)
+    (let s (add r (succ r))
+    (let t (EuOffset q 4 (add u (succ u)))
+    (let inc
+      (T (add r s) (add r t) (EuOffset q 6 v)
+        (C (add r) s t (EuOffsetSum q 2 u 2 (succ u)))
+        (EuOffsetSum q 2 u 4 (add u (succ u))))
+    (fn h (E (EuA x) (EuForm q a b))
+      (T (EuA (succ x)) (add (EuForm q a b) (EuOffset q 6 v))
+         (EuForm q (add a 6) (add b v))
+         (plusZip (EuA x) (add r s) (EuForm q a b) (EuOffset q 6 v) h inc)
+         (EuFormSum q a b 6 v))))))))))))
+
+(thm EuAEven (Pi q Nat (E (EuA (mul 2 q)) (EuForm q 5 1)))
+  (ind (fn q Nat (E (EuA (mul 2 q)) (EuForm q 5 1))) (R 1)
+    (fn q Nat h (E (EuA (mul 2 q)) (EuForm q 5 1))
+      (T (EuA (mul 2 (succ q))) (EuForm q 17 12) (EuForm (succ q) 5 1)
+        (EuGrowth q 11 5 1 (EuGrowth q 5 1 0 h))
+        (S (EuForm (succ q) 5 1) (EuForm q 17 12) (EuAdvance q 5 1))))))
+
+(thm EuAOdd (Pi q Nat (E (EuA (succ (mul 2 q))) (EuForm q 11 5)))
+  (fn q Nat (EuGrowth q 5 1 0 (EuAEven q))))
+
+(thm EuBEven (Pi q Nat (E (EuB (mul 2 q)) (EuForm q 7 2)))
+  (fn q Nat
+    (let x (mul 2 q)
+      (T (EuB x) (add (EuForm q 5 1) (succ x)) (EuForm q 7 2)
+        (C (fn i Nat (add i (succ x))) (EuA x) (EuForm q 5 1) (EuAEven q))
+        (EuFormSum q 5 1 2 1)))))
+
+(thm EuBOdd (Pi q Nat (E (EuB (succ (mul 2 q))) (EuForm (succ q) 1 0)))
+  (fn q Nat
+    (let x (succ (mul 2 q))
+      (T (EuB x) (add (EuForm q 11 5) (succ x)) (EuForm (succ q) 1 0)
+        (C (fn i Nat (add i (succ x))) (EuA x) (EuForm q 11 5) (EuAOdd q))
+        (T (add (EuForm q 11 5) (succ x)) (EuForm q 13 7) (EuForm (succ q) 1 0)
+          (EuFormSum q 11 5 2 2)
+          (S (EuForm (succ q) 1 0) (EuForm q 13 7) (EuAdvance q 1 0)))))))
+
+; Two steps per absolute index and four steps per block. Track the
+; phase and block together so each successor proof is a substitution.
+(def EuIndex (-> Nat Nat) (fn q Nat (mul 2 (mul 2 q))))
+(def EuSlot (-> Nat Nat Nat Prop)
+  (fn k Nat q Nat i Nat (And (E (CbBlock k) q) (E (CbPhase k) i))))
+
+(thm EuSlotStep
+  (Pi k Nat q Nat i Nat
+    (-> (EuSlot k q i)
+        (EuSlot (succ k) (CbPick4 q q q (succ q) i) (CbPick4 1 2 3 0 i))))
+  (fn k Nat q Nat i Nat h (EuSlot k q i)
+    (let b (CbBlock k)
+    (let j (CbPhase k)
+    (let P (fn a Nat r Nat (EuSlot (succ k) (CbPick4 a a a (succ a) r) (CbPick4 1 2 3 0 r)))
+    (h (P q i)
+      (fn a (E b q) r (E j i)
+        (subst Nat j i (P q) r
+          (subst Nat b q (fn v Nat (P v j)) a
+            (pair (E (CbBlock (succ k)) (CbBlock (succ k)))
+                  (E (CbPhase (succ k)) (CbPhase (succ k)))
+                  (R (CbBlock (succ k))) (R (CbPhase (succ k)))))))))))))
+
+(thm EuPhaseZero (Pi q Nat (EuSlot (EuIndex q) q 0))
+  (ind (fn q Nat (EuSlot (EuIndex q) q 0))
+    (pair (E 0 0) (E 0 0) (R 0) (R 0))
+    (fn q Nat h (EuSlot (EuIndex q) q 0)
+      (let k (EuIndex q)
+        (EuSlotStep (add k 3) q 3
+          (EuSlotStep (add k 2) q 2
+            (EuSlotStep (succ k) q 1 (EuSlotStep k q 0 h))))))))
+
+(thm EuOne (Pi q Nat (EuSlot (succ (EuIndex q)) q 1))
+  (fn q Nat (EuSlotStep (EuIndex q) q 0 (EuPhaseZero q))))
+(thm EuTwo (Pi q Nat (EuSlot (add (EuIndex q) 2) q 2))
+  (fn q Nat (EuSlotStep (succ (EuIndex q)) q 1 (EuOne q))))
+(thm EuThree (Pi q Nat (EuSlot (add (EuIndex q) 3) q 3))
+  (fn q Nat (EuSlotStep (add (EuIndex q) 2) q 2 (EuTwo q))))
+
+(thm EuValue
+  (Pi k Nat q Nat i Nat
+    (-> (EuSlot k q i) (E (CbPentagon k) (EuForm q (CbOffset i) (CbStart i)))))
+  (fn k Nat q Nat i Nat h (EuSlot k q i)
+    (let b (CbBlock k)
+    (let j (CbPhase k)
+    (let P (fn a Nat r Nat (E (CbPentagon k) (EuForm a (CbOffset r) (CbStart r))))
+    (h (P q i)
+      (fn a (E b q) r (E j i)
+        (subst Nat j i (P q) r
+          (subst Nat b q (fn v Nat (P v j)) a (R (CbPentagon k)))))))))))
+
+(thm EuSlotSign
+  (Pi k Nat q Nat i Nat (-> (EuSlot k q i) (E (CbParity (CbPhase k)) (CbParity i))))
+  (fn k Nat q Nat i Nat h (EuSlot k q i)
+    (C CbParity (CbPhase k) i (right (E (CbBlock k) q) (E (CbPhase k) i) h))))
+
+(thm EuPairSign (Pi q Nat (E (EuParity (mul 2 q)) 0))
+  (ind (fn q Nat (E (EuParity (mul 2 q)) 0)) (R 0)
+    (fn q Nat h (E (EuParity (mul 2 q)) 0)
+      (C (fn i Nat (CbIfZero (CbIfZero i 1 0) 1 0)) (EuParity (mul 2 q)) 0 h))))
+
+(thm EuOddSign (Pi q Nat (E (EuParity (succ (mul 2 q))) 1))
+  (fn q Nat
+    (C (fn i Nat (CbIfZero i 1 0)) (EuParity (mul 2 q)) 0 (EuPairSign q))))
+
+(def EuSplit (-> Nat Prop)
+  (fn x Nat (Pi P Prop
+    (-> (Pi q Nat (-> (E x (mul 2 q)) P))
+        (Pi q Nat (-> (E x (succ (mul 2 q))) P))
+        P))))
+(thm EuEveryPair (Pi x Nat (EuSplit x))
+  (ind EuSplit
+    (fn P Prop even (Pi q Nat (-> (E 0 (mul 2 q)) P))
+        odd (Pi q Nat (-> (E 0 (succ (mul 2 q))) P)) (even 0 (R 0)))
+    (fn x Nat h (EuSplit x) P Prop even (Pi q Nat (-> (E (succ x) (mul 2 q)) P))
+        odd (Pi q Nat (-> (E (succ x) (succ (mul 2 q))) P))
+      (h P
+        (fn q Nat e (E x (mul 2 q)) (odd q (C succ x (mul 2 q) e)))
+        (fn q Nat e (E x (succ (mul 2 q)))
+          (even (succ q) (C succ x (succ (mul 2 q)) e)))))))
+(thm EuCases (Pi P (-> Nat Prop)
+    (-> (Pi q Nat (P (mul 2 q))) (Pi q Nat (P (succ (mul 2 q)))) (Pi x Nat (P x))))
+  (fn P (-> Nat Prop) even (Pi q Nat (P (mul 2 q)))
+      odd (Pi q Nat (P (succ (mul 2 q)))) x Nat
+    (EuEveryPair x (P x)
+      (fn q Nat e (E x (mul 2 q)) (subst Nat (mul 2 q) x P (S x (mul 2 q) e) (even q)))
+      (fn q Nat e (E x (succ (mul 2 q)))
+        (subst Nat (succ (mul 2 q)) x P (S x (succ (mul 2 q)) e) (odd q))))))
+
+(thm EuFirst (Pi x Nat (E (CbPentagon (succ (mul 2 x))) (EuA x)))
+  (EuCases (fn x Nat (E (CbPentagon (succ (mul 2 x))) (EuA x)))
+    (fn q Nat
+      (let k (succ (EuIndex q))
+      (let x (mul 2 q)
+        (T (CbPentagon k) (EuForm q 5 1) (EuA x)
+          (EuValue k q 1 (EuOne q))
+          (S (EuA x) (EuForm q 5 1) (EuAEven q))))))
+    (fn q Nat
+      (let k (add (EuIndex q) 3)
+      (let x (succ (mul 2 q))
+        (T (CbPentagon k) (EuForm q 11 5) (EuA x)
+          (EuValue k q 3 (EuThree q))
+          (S (EuA x) (EuForm q 11 5) (EuAOdd q))))))))
+
+(thm EuSecond (Pi x Nat (E (CbPentagon (succ (succ (mul 2 x)))) (EuB x)))
+  (EuCases (fn x Nat (E (CbPentagon (succ (succ (mul 2 x)))) (EuB x)))
+    (fn q Nat
+      (let k (add (EuIndex q) 2)
+      (let x (mul 2 q)
+        (T (CbPentagon k) (EuForm q 7 2) (EuB x)
+          (EuValue k q 2 (EuTwo q))
+          (S (EuB x) (EuForm q 7 2) (EuBEven q))))))
+    (fn q Nat
+      (let k (EuIndex (succ q))
+      (let x (succ (mul 2 q))
+        (T (CbPentagon k) (EuForm (succ q) 1 0) (EuB x)
+          (EuValue k (succ q) 0 (EuPhaseZero (succ q)))
+          (S (EuB x) (EuForm (succ q) 1 0) (EuBOdd q))))))))
+
+(thm EuSignFirst
+  (Pi x Nat (E (CbParity (CbPhase (succ (mul 2 x)))) (EuParity (succ x))))
+  (EuCases (fn x Nat (E (CbParity (CbPhase (succ (mul 2 x)))) (EuParity (succ x))))
+    (fn q Nat
+      (let k (succ (EuIndex q))
+      (let i (EuParity (succ (mul 2 q)))
+        (T (CbParity (CbPhase k)) 1 i
+          (EuSlotSign k q 1 (EuOne q)) (S i 1 (EuOddSign q))))))
+    (fn q Nat
+      (let k (add (EuIndex q) 3)
+      (let i (EuParity (mul 2 (succ q)))
+        (T (CbParity (CbPhase k)) 0 i
+          (EuSlotSign k q 3 (EuThree q)) (S i 0 (EuPairSign (succ q)))))))))
+
+(thm EuSignSecond
+  (Pi x Nat (E (CbParity (CbPhase (succ (succ (mul 2 x))))) (EuParity (succ x))))
+  (EuCases (fn x Nat (E (CbParity (CbPhase (succ (succ (mul 2 x))))) (EuParity (succ x))))
+    (fn q Nat
+      (let k (add (EuIndex q) 2)
+      (let i (EuParity (succ (mul 2 q)))
+        (T (CbParity (CbPhase k)) 1 i
+          (EuSlotSign k q 2 (EuTwo q)) (S i 1 (EuOddSign q))))))
+    (fn q Nat
+      (let k (EuIndex (succ q))
+      (let i (EuParity (mul 2 (succ q)))
+        (T (CbParity (CbPhase k)) 0 i
+          (EuSlotSign k (succ q) 0 (EuPhaseZero (succ q))) (S i 0 (EuPairSign (succ q)))))))))

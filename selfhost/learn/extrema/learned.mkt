@@ -2,6 +2,7 @@
 // Only the order of probes uses rank codes. Results are scored in the
 // original units, so differences inside one code still matter.
 use cohort::Cohort;
+use lag::Ties;
 
 pub const UNIFORM: usize = 0;
 pub const STRATIFIED: usize = 1;
@@ -14,8 +15,7 @@ pub const METHODS: usize = 7;
 
 pub struct Model {
     pub minimum: bool,
-    pub feature: usize,
-    pub mask: Vec<u64>,
+    pub region: Ties,
     pub ranked: Vec<u64>,
 }
 
@@ -56,7 +56,8 @@ pub fn fit(minimum: bool, codes: &[u64], starts: &[usize], rows: &[usize]) -> Mo
     let mut ranked = zeros(lag::CELLS);
     let feature = region::fit(minimum, &codes, &starts, &rows, &mut mask);
     lag::fit(minimum, &codes, &starts, &rows, &mut ranked);
-    Model { minimum: minimum, feature: feature, mask: mask, ranked: ranked }
+    let region = Ties { on: true, feature: feature, mask: mask };
+    Model { minimum: minimum, region: region, ranked: ranked }
 }
 
 // Fill trace with the distinct times read by one search of a new recording.
@@ -75,11 +76,11 @@ pub fn probe(m: &Model, method: usize, row: &[u64], seed: u64, trace: &mut [usiz
         return;
     }
     if method == REGION {
-        region::draw(m.feature, &m.mask, len, budget, seed, &mut trace);
+        region::draw(m.region.feature, &m.region.mask, len, budget, seed, &mut trace);
         return;
     }
     if method == COMBINED {
-        region::draw(m.feature, &m.mask, len, pilot, seed, &mut trace[0..pilot]);
+        region::draw(m.region.feature, &m.region.mask, len, pilot, seed, &mut trace[0..pilot]);
     } else {
         let mut order = draws::new(len, pilot, seed);
         for i in 0usize..pilot { trace[i] = draws::next(&mut order); }
@@ -87,7 +88,11 @@ pub fn probe(m: &Model, method: usize, row: &[u64], seed: u64, trace: &mut [usiz
     let mut sorted = zeros(pilot);
     for i in 0usize..pilot { sorted[i] = row[trace[i]]; }
     heap::sort(&mut sorted);
-    lag::follow(m.minimum, &m.ranked, &row, pilot, &sorted, &mut trace, method == TIEBREAK, m.feature, &m.mask);
+    if method == TIEBREAK { lag::follow(m.minimum, &m.ranked, &row, pilot, &sorted, &mut trace, &m.region); }
+    else {
+        let plain = lag::untied();
+        lag::follow(m.minimum, &m.ranked, &row, pilot, &sorted, &mut trace, &plain);
+    }
 }
 
 // Tied readings around zero in recordings of different lengths.

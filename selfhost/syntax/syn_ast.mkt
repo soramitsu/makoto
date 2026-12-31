@@ -1,0 +1,975 @@
+// The syntax tree of Makoto 0.1 and 0.2: the interface between the parser and
+// every later piece. Names, numbers and field order here are fixed.
+//
+// REPRESENTATION. One `Ast` holds the trees of any number of files. A node is
+// a `usize` reference into `cells`, valid as long as the Ast. References are
+// unique over all files and stay below `size(&a)`, so they can index a side
+// table. The cells of node n are
+//
+//   n      kind | file << 8
+//   n + 1  lo | hi << 32        (byte range in that file)
+//   n + 2  the first field, then the others in the order given with the kind
+//
+// Read them with `kind(&a, n)`, `span(&a, n)` and `get(&a, n, BINARY_LEFT)`.
+// Each takes constant time. A field constant belongs to the kinds it is
+// listed with. `get` cannot see that a field of another kind is meant.
+//
+// FIELDS. The letters after a kind below, also given by `layout`, say what a
+// field holds:
+//
+//   n  a node, always present
+//   o  an optional node. 0 means absent. No node has reference 0.
+//   l  a list of nodes. 0 is the empty list.
+//   t  a text: `a.texts[id]` is its UTF-8, or the bytes of a string literal.
+//      Equal texts have equal ids, so names compare as numbers. Id 0 is ""
+//      and ids 1 to WORDS are the reserved words.
+//   v  a number, flag (0 or 1) or one of the codes below
+//   s  a second span in the same file: `span_field(&a, n, UNARY_AT)`
+//
+// LISTS. Walk a list field like this. An empty list needs no special case.
+//
+//   let params = syn_ast::get(&a, f, syn_ast::FN_PARAMS);
+//   for i in 0usize..syn_ast::len(&a, params) {
+//       let p = syn_ast::item(&a, params, i);
+//   }
+//
+// OPTIONAL FIELDS. Test for 0 before use.
+//
+//   let ret = syn_ast::get(&a, f, syn_ast::FN_RET);
+//   if ret != 0 { check_type(&mut c, &a, ret); }
+//
+// An optional keyword is a MARK whose span is the keyword, or 0.
+//
+// SPANS. `diag::Span` with the file id of `diag::Sources`. Every node has
+// one. The source spelling of a literal or name is the text under its span.
+//
+// SHARED NODES. A wrapper that adds nothing has no node of its own:
+//   * a PATH is a type or an expression, according to the field it is in,
+//   * a BLOCK, IF or INT node is the expression itself,
+//   * a specification expression is its expression. Fields marked "spec"
+//     are parsed in specification mode, and so is everything below them.
+//     Call arguments of executable code are neutral (kotowari/01, 2.2).
+//
+// PROFILE. The parser accepts 0.2. `beyond_0_1(kind)` is the number of the
+// code with which 0.1 refuses every node of a kind, or 0. These nodes exist in
+// 0.1 and are refused only because of a field:
+//   FN_ITEM        FN_CONST E0100, FN_PARTIAL E0219
+//   SPEC_FN_ITEM   without FN_BODY E0100
+//   STRUCT_ITEM    STRUCT_TUPLE E0201
+//   VARIANT        with a payload E0202
+//   CONST_ITEM     a STR value E0216
+//   USE_ITEM       USE_GROUP E0100
+//   ATTR           derives other than Copy on a struct, `linear`,
+//                  `err_only_on_alloc_failure`, `clear_registers` E0117
+//   USES           effects other than `io` E0228
+//   PATH, USE_MODULE, PAT_VARIANT  a prefix `std::m` E0224
+//   PATH           a prefix `Self` or a built-in type E0206
+//   TY_INT, INT, INT_BOUND  128-bit and arbitrary-precision types E0218
+//   CALL           CALL_GENERICS E0204
+//   STR            except as the argument of `print_str` E0216
+//   ARG, BORROW_ITER  a borrowed element or subslice E0213
+//   STRUCT_LIT     STRUCT_LIT_BASE E0100
+//   IF, WHILE      a pattern (`if let`, `while let`) E0100
+//   LET_PATTERN    E0121 or the code of its pattern, `else` E0100
+//   PAT_SOME       a nested pattern E0121
+// TY_INSTANCE is E0203 for `Result`, E0215 for `Box`, `Vec` and `String`, and
+// E0204 for the rest. The members of a trait or impl are not looked at, and
+// the reference does not refuse WHILE_UNROLL. `syn_profile` reports all of
+// them with the messages of 0.1.
+//
+// DEPTH. The parser refuses more than 64 levels (E0129), so recursion over a
+// tree is bounded.
+use diag::Span;
+
+// ---- Kinds and their fields ------------------------------------------------
+
+// Parts that several constructs share.
+pub const IDENT: usize = 1; // t
+pub const IDENT_TEXT: usize = 2;
+// `name` or `prefix::name`. The prefix `std::m` is one IDENT over both words.
+pub const PATH: usize = 2; // on
+pub const PATH_PREFIX: usize = 2;
+pub const PATH_NAME: usize = 3;
+// Only a span: a keyword, the braces of an import group, a doc line.
+pub const MARK: usize = 3;
+pub const FILE: usize = 4; // vl
+pub const FILE_ROLE: usize = 2; // ROLE_IMPL, ROLE_SPEC or ROLE_PROOF
+pub const FILE_ITEMS: usize = 3;
+// `#[name(args)]`. Arguments are IDENT. Quoted ones are STR in ATTR_CASES.
+pub const ATTR: usize = 5; // nll
+pub const ATTR_NAME: usize = 2;
+pub const ATTR_ARGS: usize = 3;
+pub const ATTR_CASES: usize = 4;
+// One MARK for each line, over the text after `///` without trailing space.
+pub const DOC: usize = 6; // l
+pub const DOC_LINES: usize = 2;
+// 0.2. The text has no quote.
+pub const LABEL: usize = 7; // t
+pub const LABEL_TEXT: usize = 2;
+// 0.2. TYPE_PARAM and CONST_PARAM, never empty.
+pub const GENERICS: usize = 8; // l
+pub const GENERICS_PARAMS: usize = 2;
+pub const TYPE_PARAM: usize = 9; // nl
+pub const TYPE_PARAM_NAME: usize = 2;
+pub const TYPE_PARAM_BOUNDS: usize = 3; // TRAIT_REF or FN_BOUND
+pub const CONST_PARAM: usize = 10; // n
+pub const CONST_PARAM_NAME: usize = 2;
+pub const TRAIT_REF: usize = 11; // no
+pub const TRAIT_REF_PATH: usize = 2;
+pub const TRAIT_REF_ARGS: usize = 3; // GENERIC_ARGS
+// `Fn(A, B) -> C` and the two other closure traits.
+pub const FN_BOUND: usize = 12; // vlo
+pub const FN_BOUND_TRAIT: usize = 2; // CLOSURE_FN, CLOSURE_FN_MUT, CLOSURE_FN_ONCE
+pub const FN_BOUND_PARAMS: usize = 3;
+pub const FN_BOUND_RET: usize = 4;
+// 0.2, never empty. An argument is a type, or the expression INT, UNARY or
+// BLOCK. A name is always a type here.
+pub const GENERIC_ARGS: usize = 13; // l
+pub const GENERIC_ARGS_LIST: usize = 2;
+pub const SELF_PARAM: usize = 14; // v
+pub const SELF_PARAM_MODE: usize = 2; // SELF_BY_VALUE, SELF_BY_REF, SELF_BY_MUT
+pub const PARAM: usize = 15; // onn
+pub const PARAM_GHOST: usize = 2;
+pub const PARAM_NAME: usize = 3;
+pub const PARAM_TYPE: usize = 4;
+pub const FIELD_DECL: usize = 16; // onn
+pub const FIELD_DECL_PUB: usize = 2;
+pub const FIELD_DECL_NAME: usize = 3;
+pub const FIELD_DECL_TYPE: usize = 4;
+pub const VARIANT: usize = 17; // nvl
+pub const VARIANT_NAME: usize = 2;
+pub const VARIANT_SHAPE: usize = 3; // SHAPE_UNIT, SHAPE_TUPLE or SHAPE_NAMED
+pub const VARIANT_FIELDS: usize = 4; // types, or FIELD_DECL when named
+pub const STRUCT_INVARIANT: usize = 18; // nn
+pub const STRUCT_INVARIANT_BINDER: usize = 2;
+pub const STRUCT_INVARIANT_PRED: usize = 3; // spec
+
+// Clauses of functions and loops, in source order in their lists.
+pub const REQUIRES: usize = 20; // n
+pub const ENSURES: usize = 21; // n
+pub const INVARIANT: usize = 22; // n
+pub const CLAUSE_EXPR: usize = 2; // spec
+pub const DECREASES: usize = 23; // l
+pub const USES: usize = 24; // l, the effects as IDENT
+pub const CLAUSE_LIST: usize = 2; // spec
+pub const WRITES: usize = 25; // nnn, `writes buf[lo..hi]`
+pub const WRITES_BUFFER: usize = 2;
+pub const WRITES_LO: usize = 3; // spec
+pub const WRITES_HI: usize = 4; // spec
+pub const EXAMPLE_ARG: usize = 26; // no
+pub const EXAMPLE_ARG_BEFORE: usize = 2; // spec
+pub const EXAMPLE_ARG_AFTER: usize = 3; // spec, after `=>`
+// Its span is that of the comparison word or operator.
+pub const EXAMPLE_OUTCOME: usize = 27; // vn
+pub const EXAMPLE_OUTCOME_TEST: usize = 2; // ADMITS, FORBIDS, EQUALS or DIFFERS
+pub const EXAMPLE_OUTCOME_VALUE: usize = 3; // spec
+
+// Items. All begin with the same five fields. ITEM_NAME is 0 for `example`,
+// `use` and `impl`. ITEM_GENERICS is 0.2.
+pub const ITEM_DOC: usize = 2; // DOC
+pub const ITEM_ATTRS: usize = 3;
+pub const ITEM_PUB: usize = 4; // MARK
+pub const ITEM_NAME: usize = 5;
+pub const ITEM_GENERICS: usize = 6;
+// The four callables have the same fields.
+pub const FN_ITEM: usize = 32; // olooo ololooo
+pub const SPEC_FN_ITEM: usize = 33;
+pub const LEMMA_ITEM: usize = 34;
+pub const AXIOM_ITEM: usize = 35;
+pub const FN_SELF: usize = 7; // 0.2, SELF_PARAM
+pub const FN_PARAMS: usize = 8;
+pub const FN_RET: usize = 9; // always present for a spec fn
+pub const FN_CLAUSES: usize = 10;
+pub const FN_BODY: usize = 11; // BLOCK, for a lemma PROOF_BLOCK
+pub const FN_CONST: usize = 12; // 0.2, MARK
+pub const FN_PARTIAL: usize = 13; // 0.2, MARK
+pub const STRUCT_ITEM: usize = 36; // olooo llo
+pub const STRUCT_FIELDS: usize = 7; // FIELD_DECL, empty for a tuple struct
+pub const STRUCT_TUPLE: usize = 8; // 0.2, types. Empty for named fields.
+pub const STRUCT_PREDICATE: usize = 9; // 0.2, STRUCT_INVARIANT
+pub const ENUM_ITEM: usize = 37; // olooo l
+pub const ENUM_VARIANTS: usize = 7;
+pub const TYPE_ITEM: usize = 38; // olooo nol
+pub const ALIAS_TYPE: usize = 7;
+pub const ALIAS_WHERE: usize = 8; // spec
+pub const ALIAS_CLAUSES: usize = 9; // 0.2, of a contracted TY_FN
+pub const CONST_ITEM: usize = 39; // olooo nn
+pub const CONST_TYPE: usize = 7;
+pub const CONST_VALUE: usize = 8;
+pub const EXAMPLE_ITEM: usize = 40; // olooo nlo
+pub const EXAMPLE_CALLEE: usize = 7; // PATH
+pub const EXAMPLE_ARGS: usize = 8;
+pub const EXAMPLE_RESULT: usize = 9; // EXAMPLE_OUTCOME
+pub const USE_ITEM: usize = 41; // olooo nlo
+pub const USE_MODULE: usize = 7; // IDENT, may be `std::m`
+pub const USE_NAMES: usize = 8;
+pub const USE_GROUP: usize = 9; // MARK over the braces, also for one name
+pub const MOD_ITEM: usize = 42; // olooo
+pub const TRAIT_ITEM: usize = 43; // olooo ll
+pub const TRAIT_BOUNDS: usize = 7;
+pub const TRAIT_ITEMS: usize = 8; // FN_ITEM, SPEC_FN_ITEM or LEMMA_ITEM
+pub const IMPL_ITEM: usize = 44; // olooo onl
+pub const IMPL_TRAIT: usize = 7; // TRAIT_REF of `impl T for S`
+pub const IMPL_TYPE: usize = 8;
+pub const IMPL_ITEMS: usize = 9;
+
+// Types. A PATH is a type too: a struct, enum, alias or type parameter.
+pub const TY_BOOL: usize = 48;
+pub const TY_INT: usize = 49; // v
+pub const TY_INT_TYPE: usize = 2; // I8 to I128
+pub const TY_UNIT: usize = 50;
+pub const TY_ARRAY: usize = 51; // nn
+pub const TY_REF: usize = 52; // nv
+pub const TY_SLICE: usize = 53; // nv, `&[T]` or `&mut [T]`
+pub const TY_OPTION: usize = 54; // n
+pub const TY_SEQ: usize = 55; // n
+pub const TY_ELEMENT: usize = 2; // of the five above, the referent for TY_REF
+pub const TY_ARRAY_LEN: usize = 3; // an executable constant expression
+pub const TY_MUTABLE: usize = 3; // of TY_REF and TY_SLICE
+pub const TY_MATH_INT: usize = 56; // `int`
+pub const TY_NAT: usize = 57;
+pub const TY_TUPLE: usize = 58; // l, two or more
+pub const TY_TUPLE_ELEMENTS: usize = 2;
+pub const TY_INSTANCE: usize = 59; // nn
+pub const TY_INSTANCE_PATH: usize = 2;
+pub const TY_INSTANCE_ARGS: usize = 3; // GENERIC_ARGS
+pub const TY_FN: usize = 60; // olo
+pub const TY_FN_PARTIAL: usize = 2;
+pub const TY_FN_PARAMS: usize = 3; // FN_TYPE_PARAM
+pub const TY_FN_RET: usize = 4;
+pub const TY_SELF: usize = 61;
+pub const TY_STR: usize = 62;
+pub const FN_TYPE_PARAM: usize = 63; // on
+pub const FN_TYPE_PARAM_NAME: usize = 2;
+pub const FN_TYPE_PARAM_TYPE: usize = 3;
+
+// Statements and blocks. A BLOCK is an expression too. In a spec block every
+// statement is a LET without `mut` and BLOCK_TAIL is present.
+pub const BLOCK: usize = 72; // lo
+pub const BLOCK_STATEMENTS: usize = 2;
+pub const BLOCK_TAIL: usize = 3;
+// The three have the same fields. Only LET can have LET_MUT.
+pub const LET: usize = 73; // onon
+pub const GHOST_LET: usize = 74;
+pub const PROOF_LET: usize = 75;
+pub const LET_MUT: usize = 2;
+pub const LET_NAME: usize = 3;
+pub const LET_TYPE: usize = 4;
+pub const LET_VALUE: usize = 5; // spec for GHOST_LET and PROOF_LET
+pub const LET_PATTERN: usize = 76; // noon
+pub const LET_PATTERN_PATTERN: usize = 2;
+pub const LET_PATTERN_ELSE: usize = 3; // BLOCK
+pub const LET_PATTERN_TYPE: usize = 4;
+pub const LET_PATTERN_VALUE: usize = 5;
+pub const ASSIGN: usize = 77; // vsnn
+pub const ASSIGN_OP: usize = 2; // 0 for `=`, or the operator OP_... of `+=`
+pub const ASSIGN_AT: usize = 3;
+pub const ASSIGN_PLACE: usize = 4;
+pub const ASSIGN_VALUE: usize = 5;
+pub const EXPR_STATEMENT: usize = 78; // nv
+pub const EXPR_STATEMENT_EXPR: usize = 2;
+pub const EXPR_STATEMENT_SEMI: usize = 3; // 0 only after IF, MATCH and BLOCK
+// The three loops begin with the same fields.
+pub const WHILE: usize = 79; // olnnov
+pub const LOOP: usize = 80; // oln
+pub const FOR: usize = 81; // olnnn
+pub const LOOP_LABEL: usize = 2;
+pub const LOOP_CLAUSES: usize = 3;
+pub const LOOP_BODY: usize = 4;
+pub const WHILE_COND: usize = 5; // the scrutinee of `while let`
+pub const WHILE_PATTERN: usize = 6; // 0.2
+pub const WHILE_UNROLL: usize = 7; // 0.2, `#[unroll]`
+pub const FOR_PATTERN: usize = 5; // IDENT, FOR_NAMES or PAT_WILDCARD
+pub const FOR_ITER: usize = 6; // RANGE_ITER, BORROW_ITER or an expression
+pub const FOR_NAMES: usize = 82; // l
+pub const FOR_NAMES_LIST: usize = 2;
+pub const RANGE_ITER: usize = 83; // nnv
+pub const RANGE_ITER_LO: usize = 2;
+pub const RANGE_ITER_HI: usize = 3;
+pub const RANGE_ITER_INCLUSIVE: usize = 4;
+pub const BORROW_ITER: usize = 84; // nv
+pub const BORROW_ITER_PLACE: usize = 2;
+pub const BORROW_ITER_MUTABLE: usize = 3;
+pub const RETURN: usize = 85; // o
+pub const RETURN_VALUE: usize = 2;
+pub const BREAK: usize = 86; // o
+pub const CONTINUE: usize = 87; // o
+pub const JUMP_LABEL: usize = 2;
+// Statements of code and steps of a proof block alike.
+pub const ASSERT: usize = 88; // no
+pub const ASSERT_EXPR: usize = 2; // spec
+pub const ASSERT_HINT: usize = 3; // HINT_... or PROOF_BLOCK
+pub const ASSUME: usize = 89; // n
+pub const ASSUME_EXPR: usize = 2; // spec
+pub const PROOF_STATEMENT: usize = 90; // n
+pub const PROOF_STATEMENT_BLOCK: usize = 2;
+
+// Proof blocks. Steps are ASSERT, ASSUME, PROOF_LET, PROOF_CALL, PROOF_IF and
+// PROOF_MATCH.
+pub const PROOF_BLOCK: usize = 96; // l
+pub const PROOF_BLOCK_STEPS: usize = 2;
+pub const PROOF_CALL: usize = 97; // nl
+pub const PROOF_CALL_CALLEE: usize = 2; // PATH
+pub const PROOF_CALL_ARGS: usize = 3; // spec
+pub const PROOF_IF: usize = 98; // nno
+pub const PROOF_IF_COND: usize = 2; // spec
+pub const PROOF_IF_THEN: usize = 3; // PROOF_BLOCK
+pub const PROOF_IF_ELSE: usize = 4; // PROOF_IF or PROOF_BLOCK
+pub const PROOF_MATCH: usize = 99; // nl
+pub const PROOF_MATCH_VALUE: usize = 2; // spec
+pub const PROOF_MATCH_ARMS: usize = 3;
+pub const PROOF_ARM: usize = 100; // nnv, the fields of ARM
+pub const HINT_AUTO: usize = 101;
+pub const HINT_ARITH: usize = 102;
+pub const HINT_BITS: usize = 103;
+pub const HINT_COMPUTE: usize = 104;
+pub const HINT_UNFOLD: usize = 105; // l, PATH, never empty
+pub const HINT_UNFOLD_PATHS: usize = 2;
+
+// Expressions. PATH, BLOCK and those below.
+pub const INT: usize = 112; // tvv
+pub const INT_VALUE: usize = 2; // decimal, without leading zeros
+pub const INT_RADIX: usize = 3; // 2, 8, 10 or 16
+pub const INT_SUFFIX: usize = 4; // 0, I8 to I128, BIG_INT or BIG_UINT
+pub const BOOL: usize = 113; // v
+pub const BOOL_VALUE: usize = 2;
+pub const STR: usize = 114; // t
+pub const BYTE_STR: usize = 115; // t
+pub const STR_BYTES: usize = 2;
+pub const UNIT: usize = 116;
+pub const CALL: usize = 117; // nol
+pub const CALL_CALLEE: usize = 2; // PATH
+pub const CALL_GENERICS: usize = 3; // 0.2, GENERIC_ARGS
+pub const CALL_ARGS: usize = 4; // ARG
+pub const ARG: usize = 118; // nv
+pub const ARG_EXPR: usize = 2;
+pub const ARG_BORROW: usize = 3; // BORROW_NONE, BORROW_SHARED or BORROW_MUT
+pub const INT_BOUND: usize = 119; // vv, `u8::MAX`
+pub const INT_BOUND_TYPE: usize = 2;
+pub const INT_BOUND_MAX: usize = 3; // 0 for MIN, 1 for MAX
+pub const ARRAY: usize = 120; // l
+pub const ARRAY_ELEMENTS: usize = 2;
+pub const REPEAT: usize = 121; // nn
+pub const REPEAT_ELEMENT: usize = 2;
+pub const REPEAT_LEN: usize = 3;
+pub const STRUCT_LIT: usize = 122; // nlo
+pub const STRUCT_LIT_PATH: usize = 2;
+pub const STRUCT_LIT_FIELDS: usize = 3; // FIELD_INIT
+pub const STRUCT_LIT_BASE: usize = 4; // 0.2, `..base`
+pub const FIELD_INIT: usize = 123; // nn
+pub const FIELD_INIT_NAME: usize = 2;
+pub const FIELD_INIT_VALUE: usize = 3;
+pub const NONE: usize = 124;
+pub const UNREACHABLE: usize = 125;
+pub const RESULT: usize = 126; // spec only
+pub const SELF_VALUE: usize = 127;
+pub const SEQ_EMPTY: usize = 128; // spec only
+// One operand each.
+pub const PAREN: usize = 129; // n
+pub const SOME: usize = 130; // n
+pub const OLD: usize = 131; // n, spec only
+pub const LEN: usize = 132; // n, `e.len()`
+pub const TRY: usize = 133; // n, 0.2
+pub const DEREF: usize = 134; // n, 0.2
+pub const VIEW: usize = 135; // n, 0.2, spec only
+pub const OPERAND: usize = 2;
+pub const IF: usize = 136; // nnoo
+pub const IF_COND: usize = 2; // the scrutinee of `if let`
+pub const IF_THEN: usize = 3; // BLOCK
+pub const IF_ELSE: usize = 4; // IF or BLOCK
+pub const IF_PATTERN: usize = 5; // 0.2
+pub const MATCH: usize = 137; // nl
+pub const MATCH_VALUE: usize = 2;
+pub const MATCH_ARMS: usize = 3;
+pub const ARM: usize = 138; // nnv
+pub const ARM_PATTERN: usize = 2;
+pub const ARM_BODY: usize = 3;
+pub const ARM_COMMA: usize = 4; // layout only
+// Every selection begins with its base.
+pub const BASE: usize = 2;
+pub const FIELD: usize = 139; // nn
+pub const FIELD_NAME: usize = 3;
+pub const TUPLE_FIELD: usize = 140; // nvs, 0.2
+pub const TUPLE_FIELD_INDEX: usize = 3;
+pub const TUPLE_FIELD_AT: usize = 4;
+pub const INDEX: usize = 141; // nn
+pub const INDEX_VALUE: usize = 3;
+pub const SUBSLICE: usize = 142; // noo, 0.2
+pub const SUBSLICE_LO: usize = 3;
+pub const SUBSLICE_HI: usize = 4;
+pub const SEQ_UPDATE: usize = 143; // nnn, spec only
+pub const SEQ_UPDATE_INDEX: usize = 3;
+pub const SEQ_UPDATE_VALUE: usize = 4;
+pub const SEQ_SUBRANGE: usize = 144; // nnn, spec only
+pub const SEQ_SUBRANGE_LO: usize = 3;
+pub const SEQ_SUBRANGE_HI: usize = 4;
+pub const SEQ_PUSH: usize = 145; // nn, spec only
+pub const SEQ_CONCAT: usize = 146; // nn, spec only
+pub const SEQ_OTHER: usize = 3;
+pub const METHOD_CALL: usize = 147; // nnol, 0.2
+pub const METHOD_NAME: usize = 3;
+pub const METHOD_GENERICS: usize = 4;
+pub const METHOD_ARGS: usize = 5;
+pub const UNARY: usize = 148; // nvs
+pub const UNARY_OPERAND: usize = 2;
+pub const UNARY_NOT: usize = 3; // 0 for `-`, 1 for `!`
+pub const UNARY_AT: usize = 4;
+pub const BINARY: usize = 149; // nnvs
+pub const BINARY_LEFT: usize = 2;
+pub const BINARY_RIGHT: usize = 3;
+pub const BINARY_OP: usize = 4; // OP_...
+pub const BINARY_AT: usize = 5;
+// A comparison chain with two or more CHAIN_LINK, spec only.
+pub const CHAIN: usize = 150; // nl
+pub const CHAIN_FIRST: usize = 2;
+pub const CHAIN_LINKS: usize = 3;
+pub const CHAIN_LINK: usize = 151; // nvs, from the operator to its operand
+pub const CHAIN_LINK_OPERAND: usize = 2;
+pub const CHAIN_LINK_OP: usize = 3;
+pub const CHAIN_LINK_AT: usize = 4;
+pub const CAST: usize = 152; // nnvs
+pub const CAST_EXPR: usize = 2;
+pub const CAST_TYPE: usize = 3;
+pub const CAST_WRAP: usize = 4; // 1 for `as%`
+pub const CAST_AT: usize = 5;
+pub const QUANT: usize = 153; // vln, spec only
+pub const QUANT_EXISTS: usize = 2;
+pub const QUANT_BINDERS: usize = 3;
+pub const QUANT_BODY: usize = 4;
+pub const TYPED_BINDER: usize = 154; // nn
+pub const RANGE_BINDER: usize = 155; // nnn
+pub const BINDER_NAME: usize = 2;
+pub const BINDER_TYPE: usize = 3;
+pub const BINDER_LO: usize = 3;
+pub const BINDER_HI: usize = 4;
+pub const TUPLE: usize = 156; // l, 0.2, two or more
+pub const TUPLE_ELEMENTS: usize = 2;
+pub const CLOSURE: usize = 157; // ololn, 0.2
+pub const CLOSURE_MOVE: usize = 2;
+pub const CLOSURE_PARAMS: usize = 3;
+pub const CLOSURE_RET: usize = 4; // when present, the body is a BLOCK
+pub const CLOSURE_CLAUSES: usize = 5;
+pub const CLOSURE_BODY: usize = 6;
+pub const CLOSURE_PARAM: usize = 158; // no
+pub const CLOSURE_PARAM_NAME: usize = 2;
+pub const CLOSURE_PARAM_TYPE: usize = 3;
+
+// Patterns.
+pub const PAT_WILDCARD: usize = 176;
+pub const PAT_NONE: usize = 177;
+// The payload is an IDENT (`Some(x)`), a PAT_WILDCARD or, in 0.2, any pattern.
+pub const PAT_SOME: usize = 178; // n
+pub const PAT_SOME_PAYLOAD: usize = 2;
+pub const PAT_VARIANT: usize = 179; // nn, `Enum::Variant`, both IDENT
+pub const PAT_VARIANT_ENUM: usize = 2;
+pub const PAT_VARIANT_NAME: usize = 3;
+pub const PAT_INT: usize = 180; // nv
+pub const PAT_INT_LITERAL: usize = 2; // INT
+pub const PAT_INT_NEGATIVE: usize = 3;
+pub const PAT_BOOL: usize = 181; // v
+pub const PAT_BOOL_VALUE: usize = 2;
+pub const PAT_BINDING: usize = 182; // on, 0.2
+pub const PAT_BINDING_MUT: usize = 2;
+pub const PAT_BINDING_NAME: usize = 3;
+pub const PAT_TUPLE_STRUCT: usize = 183; // nl, 0.2
+pub const PAT_STRUCT: usize = 184; // nlv, 0.2
+pub const PAT_PATH: usize = 2;
+pub const PAT_FIELDS: usize = 3; // patterns, or FIELD_PATTERN for PAT_STRUCT
+pub const PAT_REST: usize = 4; // 1 when `..` ends a PAT_STRUCT
+pub const FIELD_PATTERN: usize = 185; // no
+pub const FIELD_PATTERN_NAME: usize = 2;
+pub const FIELD_PATTERN_PATTERN: usize = 3; // 0 binds the name of the field
+pub const PAT_TUPLE: usize = 186; // l, 0.2, two or more
+pub const PAT_OR: usize = 187; // l, 0.2, two or more
+pub const PAT_LIST: usize = 2;
+pub const PAT_RANGE: usize = 188; // nn, 0.2, inclusive, both PAT_INT
+pub const PAT_RANGE_LO: usize = 2;
+pub const PAT_RANGE_HI: usize = 3;
+
+// ---- Codes -----------------------------------------------------------------
+
+pub const ROLE_IMPL: usize = 0;
+pub const ROLE_SPEC: usize = 1;
+pub const ROLE_PROOF: usize = 2;
+pub const CLOSURE_FN: usize = 0;
+pub const CLOSURE_FN_MUT: usize = 1;
+pub const CLOSURE_FN_ONCE: usize = 2;
+pub const SELF_BY_VALUE: usize = 0;
+pub const SELF_BY_REF: usize = 1;
+pub const SELF_BY_MUT: usize = 2;
+pub const SHAPE_UNIT: usize = 0;
+pub const SHAPE_TUPLE: usize = 1;
+pub const SHAPE_NAMED: usize = 2;
+pub const ADMITS: usize = 0;
+pub const FORBIDS: usize = 1;
+pub const EQUALS: usize = 2;
+pub const DIFFERS: usize = 3;
+pub const BORROW_NONE: usize = 0;
+pub const BORROW_SHARED: usize = 1;
+pub const BORROW_MUT: usize = 2;
+
+// Integer types. The last two are suffixes only.
+pub const I8: usize = 1;
+pub const I16: usize = 2;
+pub const I32: usize = 3;
+pub const I64: usize = 4;
+pub const U8: usize = 5;
+pub const U16: usize = 6;
+pub const U32: usize = 7;
+pub const U64: usize = 8;
+pub const USIZE: usize = 9;
+pub const U128: usize = 10;
+pub const I128: usize = 11;
+pub const BIG_INT: usize = 12;
+pub const BIG_UINT: usize = 13;
+
+// Binary operators, from the lowest level to the highest.
+pub const OP_IFF: usize = 1;
+pub const OP_IMPLIES: usize = 2;
+pub const OP_OR: usize = 3;
+pub const OP_AND: usize = 4;
+pub const OP_EQ: usize = 5;
+pub const OP_NE: usize = 6;
+pub const OP_LT: usize = 7;
+pub const OP_LE: usize = 8;
+pub const OP_GT: usize = 9;
+pub const OP_GE: usize = 10;
+pub const OP_BIT_OR: usize = 11;
+pub const OP_BIT_XOR: usize = 12;
+pub const OP_BIT_AND: usize = 13;
+pub const OP_SHL: usize = 14;
+pub const OP_SHR: usize = 15;
+pub const OP_SHL_WRAP: usize = 16;
+pub const OP_ADD: usize = 17;
+pub const OP_SUB: usize = 18;
+pub const OP_ADD_WRAP: usize = 19;
+pub const OP_SUB_WRAP: usize = 20;
+pub const OP_MUL: usize = 21;
+pub const OP_DIV: usize = 22;
+pub const OP_REM: usize = 23;
+pub const OP_MUL_WRAP: usize = 24;
+
+// Cells before the first field.
+pub const HEADER: usize = 2;
+
+pub struct Ast { pub cells: Vec<usize>, pub texts: Vec<Vec<u8>>, slots: Vec<usize> }
+
+// ---- Reading ---------------------------------------------------------------
+
+pub fn kind(a: &Ast, n: usize) -> usize {
+    a.cells[n] & 255
+}
+
+pub fn file(a: &Ast, n: usize) -> usize {
+    a.cells[n] >> 8
+}
+
+pub fn get(a: &Ast, n: usize, field: usize) -> usize {
+    a.cells[n + field]
+}
+
+pub fn span_field(a: &Ast, n: usize, field: usize) -> Span {
+    let packed = a.cells[n + field];
+    diag::span(a.cells[n] >> 8, packed & 4294967295, packed >> 32)
+}
+
+pub fn span(a: &Ast, n: usize) -> Span {
+    span_field(&a, n, 1)
+}
+
+pub fn lo(a: &Ast, n: usize) -> usize {
+    a.cells[n + 1] & 4294967295
+}
+
+pub fn hi(a: &Ast, n: usize) -> usize {
+    a.cells[n + 1] >> 32
+}
+
+pub fn len(a: &Ast, list: usize) -> usize {
+    a.cells[list]
+}
+
+pub fn item(a: &Ast, list: usize, i: usize) -> usize {
+    assert i < a.cells[list];
+    a.cells[list + 1 + i]
+}
+
+// One more than the largest reference in use.
+pub fn size(a: &Ast) -> usize {
+    a.cells.len()
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut i = 0usize;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub fn text_is(a: &Ast, id: usize, text: &[u8]) -> bool {
+    same(&a.texts[id], &text)
+}
+
+// The text id of an IDENT.
+pub fn name(a: &Ast, ident: usize) -> usize {
+    a.cells[ident + IDENT_TEXT]
+}
+
+// Whether an IDENT has this spelling.
+pub fn named(a: &Ast, ident: usize, text: &[u8]) -> bool {
+    same(&a.texts[a.cells[ident + IDENT_TEXT]], &text)
+}
+
+pub fn is_item(kind: usize) -> bool {
+    kind >= FN_ITEM && kind <= IMPL_ITEM
+}
+
+pub fn is_type(kind: usize) -> bool {
+    kind == PATH || kind >= TY_BOOL && kind <= TY_STR
+}
+
+pub fn is_expression(kind: usize) -> bool {
+    kind == PATH || kind == BLOCK
+        || kind >= INT && kind <= CLOSURE && kind != ARG && kind != FIELD_INIT && kind != ARM
+            && kind != CHAIN_LINK && kind != TYPED_BINDER && kind != RANGE_BINDER
+}
+
+pub fn is_pattern(kind: usize) -> bool {
+    kind >= PAT_WILDCARD && kind <= PAT_RANGE && kind != FIELD_PATTERN
+}
+
+fn letter(row: &[u8], i: usize) -> u8 {
+    if i < row.len() { row[i] } else { 0 }
+}
+
+fn part_layout(k: usize, i: usize) -> u8 {
+    if k == IDENT { return letter(b"t", i); }
+    if k == PATH { return letter(b"on", i); }
+    if k == FILE { return letter(b"vl", i); }
+    if k == ATTR { return letter(b"nll", i); }
+    if k == DOC { return letter(b"l", i); }
+    if k == LABEL { return letter(b"t", i); }
+    if k == GENERICS { return letter(b"l", i); }
+    if k == TYPE_PARAM { return letter(b"nl", i); }
+    if k == CONST_PARAM { return letter(b"n", i); }
+    if k == TRAIT_REF { return letter(b"no", i); }
+    if k == FN_BOUND { return letter(b"vlo", i); }
+    if k == GENERIC_ARGS { return letter(b"l", i); }
+    if k == SELF_PARAM { return letter(b"v", i); }
+    if k == PARAM { return letter(b"onn", i); }
+    if k == FIELD_DECL { return letter(b"onn", i); }
+    if k == VARIANT { return letter(b"nvl", i); }
+    if k == STRUCT_INVARIANT { return letter(b"nn", i); }
+    if k == REQUIRES || k == ENSURES || k == INVARIANT { return letter(b"n", i); }
+    if k == DECREASES || k == USES { return letter(b"l", i); }
+    if k == WRITES { return letter(b"nnn", i); }
+    if k == EXAMPLE_ARG { return letter(b"no", i); }
+    if k == EXAMPLE_OUTCOME { return letter(b"vn", i); }
+    0
+}
+
+fn item_layout(k: usize, i: usize) -> u8 {
+    if i < 5 { return letter(b"olooo", i); }
+    let j = i - 5;
+    if k <= AXIOM_ITEM { return letter(b"ololooo", j); }
+    if k == STRUCT_ITEM { return letter(b"llo", j); }
+    if k == ENUM_ITEM { return letter(b"l", j); }
+    if k == TYPE_ITEM { return letter(b"nol", j); }
+    if k == CONST_ITEM { return letter(b"nn", j); }
+    if k == EXAMPLE_ITEM || k == USE_ITEM { return letter(b"nlo", j); }
+    if k == TRAIT_ITEM { return letter(b"ll", j); }
+    if k == IMPL_ITEM { return letter(b"onl", j); }
+    0
+}
+
+fn type_layout(k: usize, i: usize) -> u8 {
+    if k == TY_INT { return letter(b"v", i); }
+    if k == TY_ARRAY { return letter(b"nn", i); }
+    if k == TY_REF || k == TY_SLICE { return letter(b"nv", i); }
+    if k == TY_OPTION || k == TY_SEQ { return letter(b"n", i); }
+    if k == TY_TUPLE { return letter(b"l", i); }
+    if k == TY_INSTANCE { return letter(b"nn", i); }
+    if k == TY_FN { return letter(b"olo", i); }
+    if k == FN_TYPE_PARAM { return letter(b"on", i); }
+    0
+}
+
+fn statement_layout(k: usize, i: usize) -> u8 {
+    if k == BLOCK { return letter(b"lo", i); }
+    if k == LET || k == GHOST_LET || k == PROOF_LET { return letter(b"onon", i); }
+    if k == LET_PATTERN { return letter(b"noon", i); }
+    if k == ASSIGN { return letter(b"vsnn", i); }
+    if k == EXPR_STATEMENT { return letter(b"nv", i); }
+    if k == WHILE { return letter(b"olnnov", i); }
+    if k == LOOP { return letter(b"oln", i); }
+    if k == FOR { return letter(b"olnnn", i); }
+    if k == FOR_NAMES { return letter(b"l", i); }
+    if k == RANGE_ITER { return letter(b"nnv", i); }
+    if k == BORROW_ITER { return letter(b"nv", i); }
+    if k == RETURN || k == BREAK || k == CONTINUE { return letter(b"o", i); }
+    if k == ASSERT { return letter(b"no", i); }
+    if k == ASSUME || k == PROOF_STATEMENT { return letter(b"n", i); }
+    if k == PROOF_BLOCK || k == HINT_UNFOLD { return letter(b"l", i); }
+    if k == PROOF_CALL || k == PROOF_MATCH { return letter(b"nl", i); }
+    if k == PROOF_IF { return letter(b"nno", i); }
+    if k == PROOF_ARM { return letter(b"nnv", i); }
+    0
+}
+
+fn expression_layout(k: usize, i: usize) -> u8 {
+    if k == INT { return letter(b"tvv", i); }
+    if k == BOOL { return letter(b"v", i); }
+    if k == STR || k == BYTE_STR { return letter(b"t", i); }
+    if k == CALL { return letter(b"nol", i); }
+    if k == ARG { return letter(b"nv", i); }
+    if k == INT_BOUND { return letter(b"vv", i); }
+    if k == ARRAY || k == TUPLE { return letter(b"l", i); }
+    if k == REPEAT || k == FIELD_INIT || k == TYPED_BINDER { return letter(b"nn", i); }
+    if k == STRUCT_LIT { return letter(b"nlo", i); }
+    if k >= PAREN && k <= VIEW { return letter(b"n", i); }
+    if k == IF { return letter(b"nnoo", i); }
+    if k == MATCH || k == CHAIN { return letter(b"nl", i); }
+    if k == ARM { return letter(b"nnv", i); }
+    if k == FIELD || k == INDEX || k == SEQ_PUSH || k == SEQ_CONCAT { return letter(b"nn", i); }
+    if k == TUPLE_FIELD || k == UNARY || k == CHAIN_LINK { return letter(b"nvs", i); }
+    if k == SUBSLICE { return letter(b"noo", i); }
+    if k == SEQ_UPDATE || k == SEQ_SUBRANGE || k == RANGE_BINDER { return letter(b"nnn", i); }
+    if k == METHOD_CALL { return letter(b"nnol", i); }
+    if k == BINARY || k == CAST { return letter(b"nnvs", i); }
+    if k == QUANT { return letter(b"vln", i); }
+    if k == CLOSURE { return letter(b"ololn", i); }
+    if k == CLOSURE_PARAM { return letter(b"no", i); }
+    0
+}
+
+fn pattern_layout(k: usize, i: usize) -> u8 {
+    if k == PAT_SOME { return letter(b"n", i); }
+    if k == PAT_VARIANT || k == PAT_RANGE { return letter(b"nn", i); }
+    if k == PAT_INT { return letter(b"nv", i); }
+    if k == PAT_BOOL { return letter(b"v", i); }
+    if k == PAT_BINDING { return letter(b"on", i); }
+    if k == PAT_TUPLE_STRUCT { return letter(b"nl", i); }
+    if k == PAT_STRUCT { return letter(b"nlv", i); }
+    if k == FIELD_PATTERN { return letter(b"no", i); }
+    if k == PAT_TUPLE || k == PAT_OR { return letter(b"l", i); }
+    0
+}
+
+// What the i-th field of a kind holds, counting from 0, as one of the letters
+// above in ASCII, or 0 when there is no such field. A pass that treats every
+// kind alike can walk any tree with it.
+pub fn layout(kind: usize, i: usize) -> u8 {
+    if kind >= PAT_WILDCARD { return pattern_layout(kind, i); }
+    if kind >= INT { return expression_layout(kind, i); }
+    if kind >= BLOCK { return statement_layout(kind, i); }
+    if kind >= TY_BOOL { return type_layout(kind, i); }
+    if kind >= FN_ITEM { return item_layout(kind, i); }
+    part_layout(kind, i)
+}
+
+// See PROFILE above.
+pub fn beyond_0_1(kind: usize) -> usize {
+    if kind == TY_TUPLE || kind == TUPLE || kind == TUPLE_FIELD || kind == PAT_TUPLE { return 201; }
+    if kind == PAT_TUPLE_STRUCT || kind == PAT_STRUCT { return 202; }
+    // E0203 for `Result`, E0215 for `Box`, `Vec` and `String`.
+    if kind == GENERICS || kind == TY_INSTANCE { return 204; }
+    if kind == TRAIT_ITEM { return 205; }
+    if kind == IMPL_ITEM || kind == SELF_PARAM || kind == TY_SELF || kind == METHOD_CALL { return 206; }
+    if kind == TY_FN || kind == CLOSURE { return 207; }
+    if kind == FOR { return 208; }
+    if kind == LOOP { return 209; }
+    if kind == BREAK { return 210; }
+    if kind == CONTINUE { return 211; }
+    if kind == SUBSLICE { return 213; }
+    if kind == TY_STR { return 216; }
+    if kind == LABEL { return 227; }
+    if kind == STRUCT_INVARIANT || kind == WRITES || kind == TRY || kind == DEREF || kind == VIEW { return 100; }
+    if kind == PAT_BINDING || kind == PAT_OR || kind == PAT_RANGE { return 121; }
+    0
+}
+
+// The level of kotowari/01, 2.1. A higher level binds tighter.
+pub fn op_level(op: usize) -> usize {
+    if op <= OP_AND { return op + 1; }
+    if op <= OP_GE { return 6; }
+    if op <= OP_BIT_AND { return op - 4; }
+    if op <= OP_SHL_WRAP { return 10; }
+    if op <= OP_SUB_WRAP { return 11; }
+    12
+}
+
+pub fn is_comparison(op: usize) -> bool {
+    op >= OP_EQ && op <= OP_GE
+}
+
+// ---- Building --------------------------------------------------------------
+
+fn cell(out: &mut Vec<usize>, value: usize) uses alloc {
+    let room = vec_try_reserve(&mut out, 1);
+    assert room;
+    vec_push(&mut out, value);
+}
+
+// The words of a line, each followed by a space.
+fn enter_words(a: &mut Ast, line: &[u8]) uses alloc {
+    let mut from = 0usize;
+    let mut i = 0usize;
+    while i < line.len() {
+        if line[i] == 32 {
+            let id = intern(&mut a, &line[from..i]);
+            assert id + 1 == a.texts.len();
+            from = i + 1;
+        }
+        i += 1;
+    }
+}
+
+// The reserved words of kotowari/01, section 1, take ids 1 to WORDS, in the
+// order in which `syn_lex` numbers its keyword tokens.
+pub const WORDS: usize = 75;
+
+pub fn ast() -> Ast uses alloc {
+    let mut a = Ast { cells: vec_new(), texts: vec_new(), slots: vec_new() };
+    // Cell 0 is the length of the empty list.
+    cell(&mut a.cells, 0);
+    let none = intern(&mut a, b"");
+    assert none == 0;
+    enter_words(&mut a, b"as assert assume axiom by const decreases else ensures enum example ");
+    enter_words(&mut a, b"exists false fn forall ghost if in invariant lemma let match mod mut ");
+    enter_words(&mut a, b"old proof pub requires result return self spec struct true type ");
+    enter_words(&mut a, b"unreachable use uses where while bool i8 i16 i32 i64 u8 u16 u32 u64 ");
+    enter_words(&mut a, b"usize int nat Option Seq Some None _ break continue extern for impl ");
+    enter_words(&mut a, b"loop partial trait trusted move Self isize i128 u128 char str f32 f64 ");
+    a
+}
+
+fn home(text: &[u8], n: usize) -> usize {
+    let mut h = 14695981039346656037u64;
+    let mut i = 0usize;
+    while i < text.len() {
+        h = (h ^ (text[i] as u64)) *% 1099511628211;
+        i += 1;
+    }
+    (h as usize) % n
+}
+
+// Slots hold ids plus one. The table stays at most half full.
+fn place(a: &mut Ast, id: usize) {
+    let n = a.slots.len();
+    let mut at = home(&a.texts[id], n);
+    while a.slots[at] != 0 { at = if at + 1 == n { 0usize } else { at + 1 }; }
+    a.slots[at] = id + 1;
+}
+
+fn grow(a: &mut Ast) uses alloc {
+    let n = if a.slots.len() == 0 { 64usize } else { a.slots.len() * 2 };
+    let mut fresh: Vec<usize> = vec_new();
+    let room = vec_try_reserve(&mut fresh, n);
+    assert room;
+    let mut i = 0usize;
+    while i < n {
+        vec_push(&mut fresh, 0);
+        i += 1;
+    }
+    a.slots = fresh;
+    i = 0;
+    while i < a.texts.len() {
+        place(&mut a, i);
+        i += 1;
+    }
+}
+
+// The id of a text, entered on first use.
+pub fn intern(a: &mut Ast, text: &[u8]) -> usize uses alloc {
+    if a.texts.len() * 2 >= a.slots.len() { grow(&mut a); }
+    let n = a.slots.len();
+    let mut at = home(&text, n);
+    while a.slots[at] != 0 {
+        let id = a.slots[at] - 1;
+        if same(&a.texts[id], &text) { return id; }
+        at = if at + 1 == n { 0usize } else { at + 1 };
+    }
+    let id = a.texts.len();
+    a.slots[at] = id + 1;
+    let mut copy: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut copy, text.len());
+    assert room;
+    vec_extend_from_slice(&mut copy, &text);
+    let entry = vec_try_reserve(&mut a.texts, 1);
+    assert entry;
+    vec_push(&mut a.texts, copy);
+    id
+}
+
+pub fn pack(lo: usize, hi: usize) -> usize {
+    lo | hi << 32
+}
+
+// A node without fields. `node1` to `node6` add that many. Wider nodes are
+// completed with `field`, in order, before any other node is started.
+pub fn node(a: &mut Ast, kind: usize, place: Span) -> usize uses alloc {
+    let n = a.cells.len();
+    cell(&mut a.cells, kind | place.file << 8);
+    cell(&mut a.cells, pack(place.lo, place.hi));
+    n
+}
+
+pub fn field(a: &mut Ast, value: usize) uses alloc {
+    cell(&mut a.cells, value);
+}
+
+pub fn node1(a: &mut Ast, kind: usize, place: Span, f: usize) -> usize uses alloc {
+    let n = node(&mut a, kind, place);
+    cell(&mut a.cells, f);
+    n
+}
+
+pub fn node2(a: &mut Ast, kind: usize, place: Span, f: usize, g: usize) -> usize uses alloc {
+    let n = node1(&mut a, kind, place, f);
+    cell(&mut a.cells, g);
+    n
+}
+
+pub fn node3(a: &mut Ast, kind: usize, place: Span, f: usize, g: usize, h: usize) -> usize uses alloc {
+    let n = node2(&mut a, kind, place, f, g);
+    cell(&mut a.cells, h);
+    n
+}
+
+pub fn node4(a: &mut Ast, kind: usize, place: Span, f: usize, g: usize, h: usize, i: usize) -> usize uses alloc {
+    let n = node3(&mut a, kind, place, f, g, h);
+    cell(&mut a.cells, i);
+    n
+}
+
+pub fn node5(a: &mut Ast, kind: usize, place: Span, f: usize, g: usize, h: usize, i: usize, j: usize) -> usize uses alloc {
+    let n = node4(&mut a, kind, place, f, g, h, i);
+    cell(&mut a.cells, j);
+    n
+}
+
+pub fn node6(a: &mut Ast, kind: usize, place: Span, f: usize, g: usize, h: usize, i: usize, j: usize, k: usize) -> usize uses alloc {
+    let n = node5(&mut a, kind, place, f, g, h, i, j);
+    cell(&mut a.cells, k);
+    n
+}
+
+// A list of the references from `first` on in a stack of finished nodes.
+pub fn list(a: &mut Ast, nodes: &[usize], first: usize) -> usize uses alloc {
+    if first >= nodes.len() { return 0; }
+    let n = a.cells.len();
+    cell(&mut a.cells, nodes.len() - first);
+    let mut i = first;
+    while i < nodes.len() {
+        cell(&mut a.cells, nodes[i]);
+        i += 1;
+    }
+    n
+}
+
+pub fn set(a: &mut Ast, n: usize, field: usize, value: usize) {
+    a.cells[n + field] = value;
+}

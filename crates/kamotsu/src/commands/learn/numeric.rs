@@ -91,7 +91,6 @@ impl Numeric {
             objective,
             sampling,
             probes,
-            band_prior,
             ..
         } = task
         else {
@@ -157,14 +156,7 @@ impl Numeric {
             labels,
             steps,
             probes,
-        } = data.acquire(
-            p,
-            teacher,
-            &shape,
-            *probes,
-            config.architecture,
-            *band_prior,
-        )?;
+        } = data.acquire(p, teacher, &shape, *probes)?;
         let ordered = encoding.as_ref().is_some_and(|e| e.kind == "sequence");
         let searches = Self::search(&shape, &data.rows, &labels, config, ordered)?;
         Ok(Self {
@@ -184,16 +176,7 @@ impl Numeric {
         if architecture == Architecture::Scale && !shape.is_channel() {
             return Err("scale expects fn(u16) -> u8".into());
         }
-        if matches!(architecture, Architecture::Radial | Architecture::Conic)
-            && shape.outputs().len() != 1
-        {
-            return Err(format!("{} requires a single output", architecture.name()));
-        }
-        match architecture {
-            Architecture::Radial => makoto_learn::radial::domain(&shape.inputs()),
-            Architecture::Conic => makoto_learn::conic::domain(&shape.inputs()),
-            _ => Ok(()),
-        }
+        Ok(())
     }
 
     fn search(
@@ -574,25 +557,6 @@ pub(super) fn parameters(m: &Model) -> Json {
             "bias": bias,
             "trees": trees.iter().map(branch).collect::<Vec<_>>(),
         }),
-        Model::Radial(cut) => json!({
-            "center":cut.center,"degree":cut.degree,"thresholds":cut.thresholds,"values":cut.values
-        }),
-        Model::Conic(cut) => json!({
-            "center":cut.center,"weights":cut.weights,"threshold":cut.threshold,
-            "below":cut.below,"above":cut.above
-        }),
-        Model::Geometry { coordinates, tree } => {
-            let axes: Vec<_> = coordinates
-                .iter()
-                .map(|axis| {
-                    json!({
-                        "first": coefficients(&axis.first),
-                        "second": axis.second.as_ref().map(coefficients),
-                    })
-                })
-                .collect();
-            json!({"coordinates":axes,"tree":branch(tree)})
-        }
     }
 }
 
@@ -623,20 +587,6 @@ pub(super) fn mark_columns(model: &Model, used: &mut [bool]) {
         Model::Boosted { trees, .. } => {
             for tree in trees {
                 visit(tree, used);
-            }
-        }
-        Model::Radial(_) => used.fill(true),
-        Model::Conic(cut) => {
-            let [a, b, c] = cut.weights;
-            used[0] |= a != 0 || b != 0;
-            used[1] |= b != 0 || c != 0;
-        }
-        Model::Geometry { coordinates, .. } => {
-            for axis in coordinates {
-                mark(&axis.first);
-                if let Some(second) = &axis.second {
-                    mark(second);
-                }
             }
         }
         Model::Affine { linear, .. } => mark(linear),

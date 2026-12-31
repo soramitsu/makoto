@@ -5,6 +5,7 @@ use domain::Axis;
 use journal::Journal;
 use score::Source;
 use saved::Review;
+use std::byte_writer::Writer;
 
 pub struct Summary {
     pub calls: usize,
@@ -15,6 +16,9 @@ pub struct Summary {
     pub value: BigInt,
     pub index: Option<usize>,
     pub spans: Vec<u8>,
+    pub predictions: usize,
+    pub proposals: usize,
+    pub improvements: usize,
 }
 
 fn recheck(s: &mut Source, review: &Review, bounds: &[Axis], prior: &[BigInt],
@@ -73,14 +77,22 @@ fn begin(j: &mut Journal, save: &[u8], resume: &[u8], raw: &[u8]) -> Option<()> 
     Some(())
 }
 
+// The objective counts its own calls. Cross-check against the solver
+// before reporting a result, excluding saved rows and guide predictions.
+fn accounted(s: &Source, calls: usize, reused: usize, checks: usize, budget: usize) -> bool {
+    if reused > calls || s.calls < checks { return false; }
+    calls-reused <= budget && calls-reused == s.calls-checks
+}
+
 // The caller supplies any immutable objective prefix in data and reads
 // the winning coordinates from point. The fresh budget excludes rechecks.
 pub fn search(source: Source, id: &[u8], axes: &[Axis], output: &Axis,
               requested: &[Axis], budget: usize, target: Option<BigInt>,
               resume: &[u8], save: &[u8], data: &mut Vec<BigInt>,
-              point: &mut Vec<BigInt>) -> Option<Summary> uses alloc, time, io, fs, rand {
+              point: &mut Vec<BigInt>, proposal: &mut Vec<BigInt>,
+              detailed: bool, out: &mut Writer) -> Option<Summary> uses alloc, time, io, fs, rand {
     let d = axes.len();
-    if d == 0 || budget == 0 || data.len() != source.prefix || point.len() != 0 { return None; }
+    if d == 0 || budget == 0 || data.len() != source.prefix || point.len() != 0 || proposal.len() != 0 { return None; }
     if requested.len() != 0 && requested.len() != d { return None; }
     let raw = previous(&resume)?;
     let mut bounds: Vec<Axis> = vec_new();
@@ -102,6 +114,16 @@ pub fn search(source: Source, id: &[u8], axes: &[Axis], output: &Axis,
     }
     if budget > usize::MAX-prior.len()/(d+1) { return None; }
     let spans = exact::spans(&bounds,&prior[0..0],d)?;
+    let machine = fixed::eligible(&source,&axes,&output,&resume,&save);
+    if detailed { model::begin(&mut out,&id,&bounds,&spans,machine,budget)?; }
+    if machine {
+        let found = fixed::search(&mut measured,&bounds,&output,budget,target,&data,&mut point,detailed,&mut out)?;
+        if !accounted(&measured,found.calls,0,0,budget) { return None; }
+        if detailed { model::bounded(&mut out); }
+        return Some(Summary { calls: found.calls, reused: 0, excluded: 0, rechecks: 0, spans: spans,
+                              predictions: 0, proposals: 0, improvements: 0,
+                              stop: found.stop, value: found.value, index: found.index });
+    }
     let mut start: Vec<BigInt> = vec_new();
     if !vec_try_reserve(&mut start,d) { return None; }
     for j in 0usize..d {
@@ -114,27 +136,63 @@ pub fn search(source: Source, id: &[u8], axes: &[Axis], output: &Axis,
     if !ready { return None; }
     recording(&mut r.journal,&save,&resume,&raw,&id,&bounds,&prior,&outside)?;
     if r.stop == run::ACTIVE {
-        let stop = joint::explore(&mut r,&bounds,&mut data,&start);
+        let stop = joint::search(&mut r,&bounds,&mut data,&start,&mut proposal);
     }
+    score::disconnect(&mut r.source);
     let written = journal::finish(&mut r.journal);
     if !written || r.calls == 0 || r.stop == run::FAILED || r.stop == run::INVALID
-        || r.stop == run::ACTIVE { return None; }
+        || r.stop == run::ACTIVE || !accounted(&r.source,r.calls,r.reused,checks,budget) { return None; }
     run::point(&r,&data,r.best,&mut point);
+    if detailed { model::exact_box(&mut out,&r,&bounds,&data)?; }
     Some(Summary { calls: r.calls-r.reused, reused: r.reused, excluded: outside.len()/(d+1),
+                   predictions: r.evaluations, proposals: r.proposals, improvements: r.improvements,
                    spans: spans, rechecks: checks, stop: r.stop, value: run::value(&r,&data,r.best), index: None })
+}
+
+// Score the whole pool before replay, as in an uninterrupted search.
+// The guide can omit a proposal. Only the objective can supply a cost.
+fn rank(source: &Source, c: &mut candidates::Search, rows: &[BigInt], d: usize,
+        table: &score::Inputs, start: &mut Vec<BigInt>) -> Option<()> uses alloc {
+    if !score::guided(&source) { return Some(()); }
+    let n = rows.len()/d;
+    let mut ids: Vec<usize> = vec_new();
+    let mut scores: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut ids,n) || !vec_try_reserve(&mut scores,n) { return None; }
+    let mut worker = source;
+    for k in 0usize..n {
+        let at = k*d;
+        match score::estimate_row(&mut worker,&rows[at..at+d],&table,k) {
+            Some(y) => { vec_push(&mut ids,k); vec_push(&mut scores,y); },
+            None => {},
+        }
+    }
+    score::disconnect(&mut worker);
+    if !candidates::guide(&mut c,&ids,&scores) { return None; }
+    match c.start {
+        Some(k) => {
+            if k >= n || !vec_try_reserve(&mut start,d) { return None; }
+            for j in 0usize..d { vec_push(&mut start,rows[k*d+j]); }
+        },
+        None => {},
+    }
+    Some(())
 }
 
 // Encoded pools use features for ranking and the original row index
 // for every call. Their history carries only indices and measured costs.
 pub fn pool(source: Source, id: &[u8], axes: &[Axis], output: &Axis,
-               rows: &[BigInt], table: &sequence::Table, budget: usize, target: Option<BigInt>,
-               resume: &[u8], save: &[u8], data: &[BigInt],
-               point: &mut Vec<BigInt>) -> Option<Summary> uses alloc, time, io, fs, rand {
-    let d = if source.encoded { sequence::WIDTH } else { axes.len() };
+            rows: &[BigInt], table: &score::Inputs, budget: usize, target: Option<BigInt>,
+            resume: &[u8], save: &[u8], data: &[BigInt],
+            point: &mut Vec<BigInt>, proposal: &mut Vec<BigInt>,
+            detailed: bool, out: &mut Writer) -> Option<Summary> uses alloc, time, io, fs, rand {
+    let d = score::width(&source,&axes,&table)?;
     let width = axes.len();
-    if source.encoded && (width != 0 || table.offsets.len() != rows.len()/d+1) { return None; }
-    if d == 0 || budget == 0 || data.len() != source.prefix || point.len() != 0
+    if d == 0 || budget == 0 || data.len() != source.prefix || point.len() != 0 || proposal.len() != 0
         || rows.len() == 0 || rows.len()%d != 0 { return None; }
+    if (source.encoding == score::SEQUENCE || source.encoding == score::SIGNED)
+        && table.sequences.offsets.len() != rows.len()/d+1 { return None; }
+    if source.encoding == score::GRAPH && table.graphs.roots.len() != rows.len()/d { return None; }
+    if source.encoding == score::RECURSIVE && table.histories.offsets.len() != rows.len()/d+1 { return None; }
     let raw = previous(&resume)?;
     let mut prior: Vec<usize> = vec_new();
     let mut costs: Vec<BigInt> = vec_new();
@@ -152,9 +210,21 @@ pub fn pool(source: Source, id: &[u8], axes: &[Axis], output: &Axis,
             None => {},
         }
     }
-    let floor = if output.lower { Some(output.lo) } else { None };
     let spans = exact::spans(&axes,&rows,d)?;
+    let machine = fixed::eligible(&source,&axes,&output,&resume,&save);
+    if detailed { model::begin(&mut out,&id,&axes[0..0],&spans,machine,budget)?; }
+    if machine {
+        let found = fixed::pool(&mut measured,&axes,&output,&rows,d,&table,budget,target,
+                                &data,&mut point,detailed,&mut out)?;
+        if !accounted(&measured,found.calls,0,0,budget) { return None; }
+        if detailed { model::bounded(&mut out); }
+        return Some(Summary { calls: found.calls, reused: 0, excluded: 0, rechecks: 0, spans: spans,
+                              predictions: 0, proposals: 0, improvements: 0,
+                              stop: found.stop, value: found.value, index: found.index });
+    }
+    let floor = if output.lower { Some(output.lo) } else { None };
     let mut c = candidates::new(&rows,d,budget,target,floor);
+    rank(&measured,&mut c,&rows,d,&table,&mut proposal)?;
     let mut ids: Vec<usize> = vec_new();
     let mut values: Vec<BigInt> = vec_new();
     if !candidates::resume(&mut c,&rows,&prior,&costs,&mut ids,&mut values) { return None; }
@@ -179,10 +249,19 @@ pub fn pool(source: Source, id: &[u8], axes: &[Axis], output: &Axis,
         if !journal::append(&mut log,Some(k),&rows[at..at+width],y) { c.stop = run::FAILED; break; }
     }
     if !journal::finish(&mut log) || c.calls == 0 || c.stop == run::FAILED
-        || c.stop == run::INVALID || c.stop == run::ACTIVE { return None; }
+        || c.stop == run::INVALID || c.stop == run::ACTIVE
+        || !accounted(&measured,c.calls,c.reused,checks,budget) { return None; }
     let k = ids[c.best];
+    if detailed {
+        for i in 0usize..c.calls {
+            let at = ids[i]*d;
+            model::row(&mut out,i,Some(ids[i]),width==0,&rows[at..at+d],values[i])?;
+        }
+        model::bounded(&mut out);
+    }
     if !vec_try_reserve(&mut point,width) { return None; }
     for j in 0usize..width { vec_push(&mut point,rows[k*d+j]); }
     Some(Summary { calls: c.calls-c.reused, reused: c.reused, excluded: 0, rechecks: checks, spans: spans,
+                   predictions: c.evaluations, proposals: c.proposals, improvements: c.improvements,
                    stop: c.stop, value: values[c.best], index: Some(k) })
 }

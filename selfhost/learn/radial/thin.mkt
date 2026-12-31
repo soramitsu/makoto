@@ -1,0 +1,117 @@
+// Search for eight thin bands on a byte square. Each row gives the number
+// of probes, the first different output, how many probes had each reason
+// and the errors of the fitted function on the whole square.
+//
+//   thin [--trace]
+//
+// --trace writes every probe to standard error.
+mod draw;
+mod heap;
+mod plan;
+mod real;
+mod rings;
+mod votes;
+mod audit;
+mod probe;
+mod order;
+mod clipped;
+mod band;
+use band::Step;
+
+// Center, degree, both cutoffs, output on the band, order, budget and shift.
+const FIELDS: usize = 10;
+const CASES: [u64; 80] = [
+    187, 182, 2, 3906, 3937, 1, 0, 512, 0, 0,
+    100, 120, 4, 24010000, 27984100, 1, 0, 1024, 0, 0,
+    40, 90, 2, 2450, 2475, 0, 1, 1024, 0, 0,
+    128, 128, 6, 1000000000000, 1100000000000, 1, 0, 700, 9, 250,
+    58, 121, 4, 28398241, 28789260, 0, 0, 2048, 14, 254,
+    123, 104, 2, 8649, 8695, 0, 1, 2048, 0, 0,
+    164, 133, 2, 3087, 3143, 0, 1, 1024, 0, 0,
+    139, 111, 2, 11130, 11183, 1, 1, 1024, 0, 0,
+];
+
+fn order_of(from: usize) -> Vec<u64> uses alloc {
+    if CASES[from + 6] == 1 { return band::clipped(); }
+    band::subunit(CASES[from + 8] as usize, CASES[from + 9] as usize)
+}
+
+fn label(pow: &[u64], from: usize, i: usize) -> u64 {
+    let row = (CASES[from + 2] / 2 - 1) * 256;
+    let z = rings::score(&pow, row as usize, CASES[from] as usize, CASES[from + 1] as usize, i % 256, i / 256);
+    if z > CASES[from + 3] && z <= CASES[from + 4] { CASES[from + 5] } else { 1 - CASES[from + 5] }
+}
+
+fn column(value: usize) uses io { print_str(","); print_uint(value as u64); }
+
+fn put(out: &mut Vec<u8>, value: usize, end: &[u8]) uses alloc {
+    assert std::bytes::append_decimal(&mut out, value as u64);
+    assert vec_try_reserve(&mut out, 1);
+    vec_push(&mut out, end[0]);
+}
+
+fn study(pow: &[u64], id: usize, trace: bool) uses alloc, io {
+    let from = id * FIELDS;
+    let area = rings::square(256);
+    let order = order_of(from);
+    let mut s = band::start(&order, CASES[from + 7] as usize);
+    let mut steps: Vec<Step> = vec_new();
+    while s.stop == band::ASKING {
+        let answer = label(&pow, from, s.next);
+        band::tell(&mut s, &mut steps, answer);
+    }
+    let mut kinds = [0usize; 4];
+    let mut first = 0usize;
+    let start = steps[0];
+    let mut log: Vec<u8> = vec_new();
+    for i in 0usize..steps.len() {
+        let step = steps[i];
+        kinds[step.kind] = kinds[step.kind] + 1;
+        if first == 0 && step.label != start.label { first = i + 1; }
+        if trace {
+            put(&mut log, id, b",");
+            put(&mut log, step.index, b",");
+            put(&mut log, step.label as usize, b",");
+            put(&mut log, step.kind, b",");
+            put(&mut log, step.candidates, b",");
+            put(&mut log, step.votes, b",");
+            put(&mut log, step.scale, b"\n");
+        }
+    }
+    eprint_bytes(&log);
+    let mut wrong = 0usize;
+    let mut scratch = rings::numbers(steps.len());
+    let mut profile = rings::numbers(rings::STRIDE);
+    let mut axis = 0usize;
+    if s.data.values.len() > 1 {
+        axis = rings::fit(&pow, area, &s.data, &mut scratch);
+        assert axis != rings::NONE;
+        rings::describe(&pow, area, axis, &s.data.points, &mut scratch, &mut profile, 0);
+    }
+    for i in 0usize..65536 {
+        let class = rings::predict(&pow, &profile, i % 256, i / 256);
+        if s.data.values[class] != label(&pow, from, i) { wrong += 1; }
+    }
+    print_uint(id as u64);
+    column(steps.len());
+    column(first);
+    for k in 0usize..4 { column(kinds[k]); }
+    if s.stop == band::AGREEMENT { print_str(",minimal-agreement"); } else { print_str(",budget"); }
+    column(wrong);
+    print_str("\n");
+}
+
+fn main() -> u8 uses alloc, env, io {
+    let mut arg = [0u8; 8];
+    let n = os_arg(1, &mut arg);
+    let trace = n == 7 && std::bytes::equal(&arg[0usize..7], b"--trace");
+    if (n != -2 && !trace) || os_arg(2, &mut arg) != -2 {
+        eprint_bytes(b"usage: thin [--trace]\n");
+        return 2;
+    }
+    let pow = rings::powers();
+    print_str("case,probes,first,cover,split,boundary,fit,stop,errors\n");
+    if trace { eprint_bytes(b"case,index,label,kind,candidates,votes,scale\n"); }
+    for id in 0usize..8 { study(&pow, id, trace); }
+    0
+}

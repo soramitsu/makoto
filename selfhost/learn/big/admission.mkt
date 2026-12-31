@@ -1,0 +1,367 @@
+// Admit objectives and measurements on the locked stream. Only a
+// measurement can rely on preconditions checked at each supplied call.
+use lex::at;
+use lex::end;
+use lex::next;
+use lex::ident;
+use shape::Objective;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+// Measurement can select private definitions without a companion.
+// Ignore specifications, examples, attributes and nested bodies.
+fn definition(s: &[u8], path: &[u8]) -> Option<usize> {
+    let sep = end(&path,0);
+    let item = end(&path,sep);
+    if !ident(&path,0) || !at(&path,sep,b"::") || !ident(&path,item)
+        || end(&path,item) != path.len() { return None; }
+    let mut found = s.len();
+    let mut selected = false;
+    let mut p = lex::skip(&s,0);
+    while p < s.len() {
+        let step = next(&s,p);
+        if at(&s,p,b"#") {
+            if at(&s,step,b"spec") || at(&s,step,b"proof") { break; }
+            if at(&s,step,b"file") { selected = at(&s,next(&s,step),&path[0..sep]); }
+        }
+        if selected && at(&s,p,b"fn") && at(&s,step,&path[item..path.len()]) {
+            if found != s.len() { return None; }
+            found = step;
+        }
+        if tokens::opener(&s,p) { p = next(&s,tokens::closing(&s,p)); }
+        else { p = step; }
+    }
+    // A private spec fn can occur among implementations. Only a
+    // declaration resolved as executable at this exact offset qualifies.
+    let empty = [0u64;1];
+    if found == s.len() || symbols::find_fn(&empty[0..0],&s,found) != found { return None; }
+    Some(found)
+}
+
+// Require a nonempty list of integer values. The guide may return a
+// different integer type but each input type must match in order.
+fn signature(s: &[u8], name: usize, reference: usize) -> bool {
+    let mut p = next(&s,next(&s,name));
+    let mut q = next(&s,next(&s,reference));
+    let mut count = 0usize;
+    while p < s.len() && !at(&s,p,b")") {
+        if count == 256 || !ident(&s,p) || !at(&s,next(&s,p),b":") || !ident(&s,q) { return false; }
+        let ty = symbols::param_annotation(&s,p);
+        let other = symbols::param_annotation(&s,q);
+        if !shape::integer(&s,ty) || !lex::same_token(&s,ty,other) { return false; }
+        count += 1;
+        p = next(&s,ty);
+        q = next(&s,other);
+        if at(&s,p,b",") { p = next(&s,p); }
+        if at(&s,q,b",") { q = next(&s,q); }
+    }
+    let arrow = next(&s,p);
+    return count > 0 && at(&s,p,b")") && at(&s,q,b")")
+        && at(&s,arrow,b"->") && shape::integer(&s,next(&s,arrow));
+}
+
+// For direct recursion the private compiler checks the decreasing
+// argument before entering the next body. Use an unsigned scalar so
+// its runtime comparison has exactly the order of the source type.
+fn descent(s: &[u8], name: usize, key: usize) -> bool {
+    if !ident(&s,key) || at(&s,next(&s,key),b"-") { return false; }
+    let mut p = next(&s,next(&s,name));
+    while p < key && !at(&s,p,b")") {
+        let ty = symbols::param_annotation(&s,p);
+        if ty <= p || ty >= key { return false; }
+        if lex::same_token(&s,p,key) {
+            return at(&s,ty,b"u8") || at(&s,ty,b"u16") || at(&s,ty,b"u32")
+                || at(&s,ty,b"u64") || at(&s,ty,b"usize") || at(&s,ty,b"u128");
+        }
+        p = next(&s,ty);
+        if at(&s,p,b",") { p = next(&s,p); }
+    }
+    false
+}
+
+// A companion can mark an otherwise ordinary implementation partial
+// or impose a precondition. Check both declarations independently.
+fn clauses(s: &[u8], owner: usize, name: usize, measuring: bool, recursive: bool) -> bool {
+    let start = symbols::clauses_start(&s,name);
+    if !measuring && !at(&s,start,b"{") { return false; }
+    if recursive && !at(&s,start,b"{") {
+        let stop = symbols::body_start(&s,name);
+        let mut p = start;
+        while p < stop {
+            if at(&s,p,b"decreases") { return descent(&s,name,next(&s,p)); }
+            if tokens::opener(&s,p) { p = tokens::closing(&s,p); }
+            p = next(&s,p);
+        }
+        return false;
+    }
+    let empty = [0u64;1];
+    let file = symbols::section_named(&empty[0..0],&s,owner,b"spec");
+    if file >= s.len() { return !recursive; }
+    let mut p = next(&s,file);
+    while p < s.len() {
+        let step = next(&s,p);
+        if at(&s,p,b"#") && !at(&s,step,b"[") { break; }
+        if at(&s,p,b"fn") && lex::same_token(&s,step,name) {
+            if !shape::ordinary(&s,file,step) { return false; }
+            let mut clause = symbols::clauses_start(&s,step);
+            let mut measured = false;
+            while clause < s.len() && !at(&s,clause,b";") {
+                if (!measuring && at(&s,clause,b"requires")) || at(&s,clause,b"uses") { return false; }
+                if at(&s,clause,b"decreases") { measured = descent(&s,step,next(&s,clause)); }
+                if tokens::opener(&s,clause) { clause = tokens::closing(&s,clause); }
+                clause = next(&s,clause);
+            }
+            return clause < s.len() && (!recursive || measured);
+        }
+        if tokens::opener(&s,p) { p = next(&s,tokens::closing(&s,p)); }
+        else { p = step; }
+    }
+    !recursive
+}
+
+// A lookup alone can return a same-named function in a different file.
+// Apply the compiler's visibility check to the original call site.
+fn callee(s: &[u8], caller: usize, path: usize, member: usize) -> Option<usize> {
+    let empty = [0u64;1];
+    if symbols::host_name(&s,member) { return None; }
+    let target = symbols::find_fn(&empty[0..0],&s,path);
+    if target >= s.len() || !lex::same_token(&s,target,member) { return None; }
+    if path == member {
+        if !modules::visible(&empty[0..0],&s,caller,target) { return None; }
+    } else if !modules::qualified(&empty[0..0],&s,caller,path,target) { return None; }
+    Some(target)
+}
+
+// Unmetered optimizer invocations have a static ceiling on range iterations.
+// Count both branches and every call site. This is independent of the
+// search budget and does not estimate interpreter steps.
+const ITERATIONS: usize = 65536;
+
+#[derive(Copy)]
+struct Cost {
+    name: usize,
+    iterations: usize,
+}
+
+fn endpoint(s: &[u8], p: usize) -> Option<u64> {
+    // number_value alone cannot distinguish an invalid literal from zero.
+    let t = number::number_type(&s,p);
+    if t != 3 && t != 4 && t != 5 && t != 6 && t != 9 && t != 27 { return None; }
+    Some(number::number_value(&s,p))
+}
+
+// The compiler checks the unsigned index type and evaluates each
+// bound once. Accept only a pair of literal endpoints followed by the
+// body, so the header cannot hide a call or a dynamic trip count.
+#[derive(Copy)]
+struct Range {
+    open: usize,
+    count: usize,
+}
+
+fn repetitions(s: &[u8], p: usize) -> Option<Range> {
+    let index = next(&s,p);
+    let keyword = next(&s,index);
+    let low = next(&s,keyword);
+    let dots = next(&s,low);
+    let high = next(&s,dots);
+    let open = next(&s,high);
+    if !ident(&s,index) || !at(&s,keyword,b"in") || !at(&s,dots,b"..")
+        || !at(&s,open,b"{") { return None; }
+    let a = endpoint(&s,low)?;
+    let b = endpoint(&s,high)?;
+    let count = if b > a { b-a } else { 0u64 };
+    if count > ITERATIONS as u64 { return None; }
+    Some(Range { open: open, count: count as usize })
+}
+
+// The checked compiler tests a supplied measure on every loop edge.
+// Do not admit an unrestricted while on the strength of the meter alone.
+fn decreasing(s: &[u8], start: usize, stop: usize) -> bool {
+    let mut clause = tokens::boundary(&s,start,stop);
+    while clause < stop && at(&s,clause,b"invariant") {
+        let after = tokens::loop_boundary(&s,next(&s,clause),stop,false);
+        if after <= clause { return false; }
+        clause = after;
+    }
+    clause < stop && at(&s,clause,b"decreases")
+}
+
+// Inspect untaken branches and empty ranges too. Only completed
+// subgraphs may be reused. Charge each cached cost again at the call
+// site, including every iteration of the surrounding ranges.
+fn visit(s: &[u8], name: usize, forbidden: usize, measuring: bool, depth: usize, active: &mut [usize],
+         done: &mut Vec<Cost>) -> Option<usize> uses alloc {
+    if name == forbidden { return None; }
+    for i in 0usize..done.len() {
+        if done[i].name == name { return Some(done[i].iterations); }
+    }
+    if depth >= active.len() || done.len()+depth >= 256 { return None; }
+    for i in 0usize..depth {
+        if active[i] == name { return None; }
+    }
+    active[depth] = name;
+    let empty = [0u64;1];
+    let owner = modules::declaration_module(&empty[0..0],&s,name);
+    if owner == s.len() || !shape::ordinary(&s,owner,name)
+        || symbols::function_effects(&empty[0..0],&s,name) != 0
+        || !clauses(&s,owner,name,measuring,false) { return None; }
+    let start = symbols::body_start(&s,name);
+    let stop = tokens::body_close(&s,start);
+    if stop >= s.len() { return None; }
+    let mut ends = [0usize;128];
+    let mut outer = [0usize;128];
+    let mut level = 0usize;
+    let mut times = 1usize;
+    let mut total = 0usize;
+    let mut predicate_end = 0usize;
+    let mut p = next(&s,start);
+    while p < stop {
+        if level > 0 && ends[level-1] == p {
+            level -= 1;
+            times = outer[level];
+        }
+        // A metered measurement charges reached guards and iterations
+        // at run time. Still visit all tokens of both endpoint expressions.
+        if !measuring && at(&s,p,b"for") {
+            if level == ends.len() { return None; }
+            let range = repetitions(&s,p)?;
+            let close = tokens::body_close(&s,range.open);
+            // Both factors are at most ITERATIONS and usize is 64 bits.
+            if close >= stop || range.count*times > ITERATIONS-total { return None; }
+            ends[level] = close;
+            outer[level] = times;
+            level += 1;
+            times = times*range.count;
+            total += times;
+            p = range.open;
+        }
+        if at(&s,p,b".") {
+            // The checked compiler resolves field access and the built-in
+            // zero-argument length operation. Reject all other methods.
+            let field = next(&s,p);
+            if !measuring || !ident(&s,field) { return None; }
+            p = next(&s,field);
+            if at(&s,p,b"(") {
+                if !at(&s,field,b"len") || !at(&s,next(&s,p),b")") { return None; }
+                p = next(&s,next(&s,p));
+            }
+            continue;
+        }
+        if at(&s,p,b"while") && (!measuring || !decreasing(&s,next(&s,p),stop)) { return None; }
+        // The checked reader resolves calls in assertions and loop
+        // clauses against their companion specifications. Keep their
+        // argument scans and never extend model lookup into the body.
+        if measuring && at(&s,p,b"assert") {
+            predicate_end = tokens::assertion_end(&s,next(&s,p),stop);
+            if predicate_end >= stop { return None; }
+        }
+        if measuring && (at(&s,p,b"invariant") || at(&s,p,b"decreases")) {
+            predicate_end = tokens::loop_boundary(&s,next(&s,p),stop,false);
+            if predicate_end >= stop { return None; }
+        }
+        if at(&s,p,b"loop")
+            || at(&s,p,b"spawn") || at(&s,p,b"lock") || at(&s,p,b"scratch")
+            || at(&s,p,b"::") || at(&s,p,b"#") { return None; }
+        let mut member = p;
+        let sep = next(&s,p);
+        if at(&s,sep,b"::") {
+            member = next(&s,sep);
+            if !ident(&s,member) { return None; }
+        }
+        let step = next(&s,member);
+        let group = measuring && (at(&s,p,b"if") || at(&s,p,b"return") || at(&s,p,b"assert"));
+        if !group && ident(&s,member) && at(&s,step,b"(") {
+            if p < predicate_end && !symbols::host_name(&s,member) {
+                let mut model = s.len();
+                if p == member { model = modules::spec_target(&empty[0..0],&s,name,p); }
+                else { model = modules::qualified_value(&empty[0..0],&s,name,p,true); }
+                if model < s.len() {
+                    p = step;
+                    continue;
+                }
+            }
+            let target = callee(&s,name,p,member)?;
+            if measuring && target == name {
+                if !signature(&s,name,name) || !clauses(&s,owner,name,true,true) { return None; }
+                // Visit the arguments and the rest of this same function.
+                // The active-set test below still rejects mutual recursion.
+                p = step;
+                continue;
+            }
+            let cost = visit(&s,target,forbidden,measuring,depth+1,&mut active,&mut done)?;
+            if cost*times > ITERATIONS-total { return None; }
+            total += cost*times;
+        }
+        p = step;
+    }
+    if level != 0 || !vec_try_reserve(&mut done,1) { return None; }
+    vec_push(&mut done,Cost { name: name, iterations: total });
+    Some(total)
+}
+
+fn eligible(s: &[u8], name: usize, forbidden: usize, measuring: bool) -> Option<()> uses alloc {
+    let mut done: Vec<Cost> = vec_new();
+    let mut active = [0usize;64];
+    let cost = visit(&s,name,forbidden,measuring,0,&mut active,&mut done)?;
+    Some(())
+}
+
+fn objective(s: &[u8], name: usize) -> Objective {
+    let empty = [0u64;1];
+    let owner = modules::declaration_module(&empty[0..0],&s,name);
+    let arrow = next(&s,tokens::closing(&s,next(&s,name)));
+    Objective { module_name: owner, name: name, output: next(&s,arrow), encoding: shape::NUMERIC }
+}
+
+// Only the saved-call linker may use this path. Its generated bridge
+// requires the private checked compiler with per-invocation metering.
+pub fn metered_measurement(s: &[u8], item: &[u8]) -> Option<Objective> uses alloc {
+    if !lex::valid_source(&s) || !at(&s,lex::skip(&s,0),b"mod") { return None; }
+    let name = definition(&s,&item)?;
+    eligible(&s,name,s.len(),true)?;
+    let f = objective(&s,name);
+    let arrow = next(&s,tokens::closing(&s,next(&s,name)));
+    if !at(&s,arrow,b"->") || f.output >= s.len() { return None; }
+    Some(f)
+}
+
+// Both the standalone check and the optimizer use this exact selection.
+pub fn select(s: &[u8], first: usize) -> Option<Vec<Objective>> uses env, alloc {
+    let mut item = [0u8;512];
+    let mut guide = [0u8;512];
+    let n = os_arg(first,&mut item);
+    let m = os_arg(first+1,&mut guide);
+    if n <= 0 || (m != -2 && m <= 0) || !lex::valid_source(&s)
+        || !at(&s,lex::skip(&s,0),b"mod") { return None; }
+    let name = definition(&s,&item[0..n as usize])?;
+    if !signature(&s,name,name) { return None; }
+    eligible(&s,name,s.len(),false)?;
+    let mut items: Vec<Objective> = vec_new();
+    if !vec_try_reserve(&mut items,2) { return None; }
+    vec_push(&mut items,objective(&s,name));
+    if m > 0 {
+        if os_arg(first+2,&mut item) != -2 { return None; }
+        let target = definition(&s,&guide[0..m as usize])?;
+        if !signature(&s,target,name) { return None; }
+        eligible(&s,target,name,false)?;
+        vec_push(&mut items,objective(&s,target));
+    }
+    Some(items)
+}
+
+pub fn check(s: &[u8]) -> Option<Vec<u8>> uses env, alloc {
+    let items = select(&s,2)?;
+    let mut out = writer();
+    put(&mut out,b"eligible ");
+    let item = items[0];
+    shape::path(&mut out,&s,&item);
+    if items.len() == 2 {
+        put(&mut out,b" with guide ");
+        let guide = items[1];
+        shape::path(&mut out,&s,&guide);
+    }
+    put(&mut out,b"\n");
+    finish(out)
+}

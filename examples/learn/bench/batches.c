@@ -72,38 +72,6 @@ static void measure(batch_fn call, const void *expected, size_t count, size_t wi
 #define REPEAT(data) for (size_t j = domain_size; j < pixels; j += domain_size) \
     memcpy(data + j, data, domain_size * sizeof *data)
 
-#ifdef PHOTOMETRY
-static uint8_t red[pixels], green[pixels], bands[pixels], distances[pixels];
-static uint16_t scores[pixels], calibrated[pixels];
-#define BRIDGE(module) static void run_##module(unsigned side, void *out, size_t n) { \
-    (side ? fitted_##module : reference_##module)(red, green, out, n); \
-}
-BRIDGE(exposure)
-BRIDGE(contrast)
-BRIDGE(meter)
-BRIDGE(calibration)
-
-static void run_batches(void) {
-    for (size_t i = 0; i < domain_size; ++i) {
-        red[i] = next_input();
-        green[i] = next_input();
-        bands[i] = next_input();
-        distances[i] = next_input();
-        scores[i] = next_input();
-        calibrated[i] = next_input();
-    }
-    REPEAT(red);
-    REPEAT(green);
-    REPEAT(bands);
-    REPEAT(distances);
-    REPEAT(scores);
-    REPEAT(calibrated);
-    measure(run_exposure, bands, pixels, 1);
-    measure(run_contrast, distances, pixels, 1);
-    measure(run_meter, scores, pixels, 2);
-    measure(run_calibration, calibrated, pixels, 2);
-}
-#else
 static uint16_t channel[pixels];
 static uint8_t tone_answer[pixels];
 static uint32_t keys[key_count], queries[requests];
@@ -142,7 +110,6 @@ static void run_batches(void) {
         measure(lookup, answers, requests, 8);
     }
 }
-#endif
 
 int main(void) {
     uint64_t pairs = next_input();

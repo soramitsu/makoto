@@ -1,0 +1,265 @@
+// Check the local seven-position argument independently of graph search.
+// Walk entries are vertex labels, indexed in cyclic order. Edges of a
+// position graph use the same bit format as edges of a vertex graph.
+fn bit(i: usize) -> u64 { 1u64 << (i as u32) }
+
+fn edge(i: usize, j: usize) -> u64 {
+    if i == j { return 0; }
+    let a = if i < j { i } else { j };
+    let b = if i < j { j } else { i };
+    bit(b*(b-1)/2+a)
+}
+
+fn cycle() -> u64 {
+    let mut e = 0u64;
+    for i in 0usize..7 { e = e | edge(i,(i+1)%7); }
+    e
+}
+
+fn legal(p: &[usize]) -> bool {
+    for i in 0usize..7 {
+        if p[i] == p[(i+1)%7] { return false; }
+        if i < 5 && i%2 == 0 && p[i] == p[i+2] { return false; }
+        for j in i+1..7 {
+            if p[i] == p[j] { continue; }
+            for k in j+1..7 {
+                if p[i] != p[k] { continue; }
+                for l in k+1..7 {
+                    if p[j] == p[l] { return false; }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn noncrossing(e: u64) -> bool {
+    for a in 0usize..7 {
+        for b in a+1..7 {
+            for c in b+1..7 {
+                if (edge(a,c) & e) == 0 { continue; }
+                for d in c+1..7 {
+                    if (edge(b,d) & e) != 0 { return false; }
+                }
+            }
+        }
+    }
+    true
+}
+
+// Return zero on loops. Parallel copies represent the same constraint.
+fn graph(p: &[usize], chords: u64) -> u64 {
+    let e = chords | cycle();
+    let mut g = 0u64;
+    for i in 0usize..7 {
+        for j in i+1..7 {
+            if (e & edge(i,j)) == 0 { continue; }
+            if p[i] == p[j] { return 0; }
+            g = g | edge(p[i],p[j]);
+        }
+    }
+    g
+}
+
+fn hits(p: &[usize], s: u64) -> bool {
+    for i in 0usize..3 {
+        let m = bit(p[2*i]) | bit(p[2*i+1]) | bit(p[2*i+2]);
+        if (m & s) == 0 { return false; }
+    }
+    true
+}
+
+fn independent(g: u64, s: u64) -> bool {
+    for i in 0usize..7 {
+        if (s & bit(i)) == 0 { continue; }
+        for j in 0usize..i {
+            if (s & bit(j)) != 0 && (g & edge(i,j)) != 0 { return false; }
+        }
+    }
+    true
+}
+
+// One local witness consists of two disjoint independent sets meeting
+// each triple. Unused vertices can be colored individually.
+fn pair(p: &[usize], n: usize, g: u64) -> bool {
+    for a in 1u64..bit(n) {
+        if !hits(&p,a) || !independent(g,a) { continue; }
+        for b in 1u64..a {
+            if (a & b) == 0 && hits(&p,b) && independent(g,b) { return true; }
+        }
+    }
+    false
+}
+
+// Independent test by restricted-growth enumeration of all proper vertex
+// partitions. Compute intersection of the three palettes directly.
+fn colors(p: &[usize], n: usize, g: u64, c: &mut [usize], at: usize, used: usize) -> usize {
+    if at == n {
+        let a = bit(c[p[0]]) | bit(c[p[1]]) | bit(c[p[2]]);
+        let b = bit(c[p[2]]) | bit(c[p[3]]) | bit(c[p[4]]);
+        let d = bit(c[p[4]]) | bit(c[p[5]]) | bit(c[p[6]]);
+        let x = a & b & d;
+        return if x != 0 && (x & (x-1)) != 0 { 1usize } else { 0usize };
+    }
+    let mut count = 0usize;
+    for v in 0usize..used+1 {
+        let mut ok = true;
+        for i in 0usize..at {
+            if c[i] == v && (g & edge(i,at)) != 0 { ok = false; }
+        }
+        if !ok { continue; }
+        c[at] = v;
+        let next = if v == used { used+1 } else { used };
+        count += colors(&p,n,g,&mut c,at+1,next);
+    }
+    count
+}
+
+fn permits(p: &[usize], n: usize, g: u64) -> bool {
+    assert g != 0;
+    let mut c = [0usize;7];
+    let found = colors(&p,n,g,&mut c,0,0) > 0;
+    assert pair(&p,n,g) == found;
+    found
+}
+
+fn choose(e: u64, depth: usize, next: usize, out: &mut [u64], start: usize) -> usize {
+    if depth == 4 {
+        for i in 0usize..start { assert out[i] != e; }
+        out[start] = e;
+        return start+1;
+    }
+    let mut n = start;
+    for i in 0usize..7 {
+        for j in i+2..7 {
+            if j-i == 6 || 7*i+j < next { continue; }
+            let trial = e | edge(i,j);
+            if noncrossing(trial) {
+                n = choose(trial,depth+1,7*i+j+1,&mut out,n);
+            }
+        }
+    }
+    n
+}
+
+fn first() -> u64 { edge(0,4) | edge(0,5) | edge(1,3) | edge(1,4) }
+fn second() -> u64 { edge(1,6) | edge(2,5) | edge(2,6) | edge(3,5) }
+
+// If both augmentations collapse chords into loops, the only possible
+// repeated positions are 035, 135 or 136. Reflect 136 into 035. With
+// w as the repeated vertex, the three other pairs are pq, qr, rs.
+// Keep the triangle incident to w and permute the two pendant edges.
+fn repeat(p: &[usize], n: usize) -> u64 {
+    assert n == 5;
+    let mut q = [0usize;7];
+    for i in 0usize..7 { q[i] = if p[1] == p[6] { p[6-i] } else { p[i] }; }
+    let w = q[3];
+    assert q[5] == w && (q[0] == w || q[1] == w);
+    let a = if q[0] == w { q[1] } else { q[0] };
+    let b = q[2];
+    let c = q[4];
+    let d = q[6];
+    let mut vertices = 0u64;
+    for i in 0usize..7 { vertices = vertices | bit(p[i]); }
+    assert vertices == (bit(a)|bit(b)|bit(c)|bit(d)|bit(w));
+    let orig = graph(&p,0);
+    let extra = edge(b,c) | edge(b,d) | edge(a,c);
+    if q[0] == w {
+        // w a b w d w c
+        let order = [w,a,b,w,d,w,c];
+        let chords = edge(2,6) | edge(2,4) | edge(1,6);
+        assert noncrossing(chords) && graph(&order,0) == orig;
+        assert graph(&order,chords) == (orig|extra);
+    } else {
+        // w a d w b w c
+        let order = [w,a,d,w,b,w,c];
+        let chords = edge(4,6) | edge(2,4) | edge(1,6);
+        assert noncrossing(chords) && graph(&order,0) == orig;
+        assert graph(&order,chords) == (orig|extra);
+    }
+    orig | extra
+}
+
+fn audit(p: &[usize], n: usize, all: &[u64], sums: &mut [usize]) uses io {
+    let g = graph(&p,0);
+    sums[0] += 1;
+    if permits(&p,n,g) { sums[1] += 1; }
+    let mut ways = 0usize;
+    for i in 0usize..all.len() {
+        let h = graph(&p,all[i]);
+        if h == 0 { continue; }
+        sums[2] += 1;
+        if !permits(&p,n,h) {
+            if n == 7 { assert all[i] == first() || all[i] == second(); }
+            ways += 1;
+            sums[3] += 1;
+        }
+    }
+    if n == 7 { assert ways == 2; }
+    let f = graph(&p,first());
+    let s = graph(&p,second());
+    if f != 0 || s != 0 {
+        if f != 0 { assert !permits(&p,n,f); }
+        if s != 0 { assert !permits(&p,n,s); }
+        sums[4] += 1;
+    } else {
+        assert !permits(&p,n,repeat(&p,n));
+        sums[5] += 1;
+    }
+    if ways == 0 { sums[6] += 1; }
+    assert (ways == 0) == (f == 0 && s == 0);
+    for i in 0usize..7 { print_uint(p[i] as u64); }
+    print_str(" "); print_uint(ways as u64);
+    if f == 0 && s == 0 { print_str(" reorder"); }
+    println();
+}
+
+fn enumerate(p: &mut [usize], i: usize, n: usize, all: &[u64], sums: &mut [usize]) uses io {
+    if i == 7 {
+        if legal(&p) { audit(&p,n,&all,&mut sums); }
+        return;
+    }
+    for v in 0usize..n+1 {
+        p[i] = v;
+        enumerate(&mut p,i+1,if v == n { n+1 } else { n },&all,&mut sums);
+    }
+}
+
+fn main() -> u8 uses io {
+    let mut p = [0usize;7];
+    let mut totals = [0usize;7];
+    let mut all = [0u64;42];
+    assert choose(0,0,0,&mut all,0) == 42;
+    enumerate(&mut p,0,0,&all,&mut totals);
+    assert totals[0] == 21 && totals[1] == 21 && totals[2] == 549 && totals[3] == 74;
+    assert totals[4] == 18 && totals[5] == 3 && totals[6] == 3;
+    print_str("# walks baseline_permits valid_triangulations exclude first_or_mirror reorder no_fixed_order_triangulation"); println();
+    for i in 0usize..7 {
+        if i > 0 { print_str(" "); }
+        print_uint(totals[i] as u64);
+    }
+    println();
+    0
+}
+
+#[test]
+fn controls() {
+    let p = [0usize,1,2,3,4,5,6];
+    assert noncrossing(first()) && noncrossing(second());
+    assert !noncrossing(edge(0,4)|edge(1,5));
+    assert legal(&p) && permits(&p,7,cycle());
+    let duplicate = [0usize,1,0,2,3,4,5];
+    let crossing = [0usize,1,2,3,0,1,4];
+    assert !legal(&duplicate) && !legal(&crossing);
+    let shared = [0usize,1,2,0,3,0,4];
+    assert legal(&shared) && graph(&shared,first()) == 0 && graph(&shared,second()) == 0;
+    assert !permits(&shared,5,repeat(&shared,5));
+    assert !permits(&p,7,graph(&p,first()));
+    assert !permits(&p,7,graph(&p,second()));
+    for i in 0usize..7 {
+        for j in i+1..7 {
+            let e = edge(i,j);
+            if (first() & e) != 0 { assert permits(&p,7,graph(&p,first()-e)); }
+        }
+    }
+}

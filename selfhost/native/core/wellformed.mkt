@@ -1,0 +1,552 @@
+// Check the rules of kotowari/03-core.md that apply to the subset. The
+// checker reads Core only. It assumes nothing about who built it, so
+// every index is tested before it is used.
+use core::Core;
+use core::NONE;
+
+pub const FINE: usize = 0;
+pub const INDEX: usize = 1;
+pub const SHAPE: usize = 2;
+pub const SPAN: usize = 3;
+pub const TYPE: usize = 4;
+pub const RANGE: usize = 5;
+pub const ARGUMENTS: usize = 6;
+pub const EFFECT: usize = 7;
+pub const IMMUTABLE: usize = 8;
+pub const UNSET: usize = 9;
+pub const REBOUND: usize = 10;
+pub const DEAD: usize = 11;
+pub const RESULT: usize = 12;
+pub const SITE: usize = 13;
+pub const INTRINSIC: usize = 14;
+pub const ENTRY: usize = 15;
+pub const MEASURE: usize = 16;
+
+pub fn explain(fault: usize) uses io {
+    if fault == INDEX { eprint_bytes(b"reference to a missing record"); }
+    else if fault == SHAPE { eprint_bytes(b"malformed record or shared block"); }
+    else if fault == SPAN { eprint_bytes(b"span outside its function"); }
+    else if fault == TYPE { eprint_bytes(b"operand of the wrong type"); }
+    else if fault == RANGE { eprint_bytes(b"constant out of range"); }
+    else if fault == ARGUMENTS { eprint_bytes(b"wrong arguments or result of a call"); }
+    else if fault == EFFECT { eprint_bytes(b"effect not declared"); }
+    else if fault == IMMUTABLE { eprint_bytes(b"assignment to an immutable local"); }
+    else if fault == UNSET { eprint_bytes(b"local read before it is bound"); }
+    else if fault == REBOUND { eprint_bytes(b"local bound twice"); }
+    else if fault == DEAD { eprint_bytes(b"statement after one that never completes"); }
+    else if fault == RESULT { eprint_bytes(b"missing or wrong return"); }
+    else if fault == SITE { eprint_bytes(b"sites are not dense in preorder"); }
+    else if fault == INTRINSIC { eprint_bytes(b"wrong intrinsic declaration"); }
+    else if fault == ENTRY { eprint_bytes(b"wrong entry function"); }
+    else { eprint_bytes(b"malformed loop measure"); }
+}
+
+// What is known of a local at one point of a function. A local that only
+// some paths have bound can be neither read nor bound again.
+const NEVER: u64 = 0;
+const MAYBE: u64 = 1;
+const BOUND: u64 = 2;
+
+struct Check {
+    fault: usize,
+    // The next statement in preorder.
+    site: usize,
+    // The number of blocks reached.
+    blocks: usize,
+    state: Vec<u64>,
+    // Earlier states of changed locals, as pairs, for undoing a branch.
+    trail: Vec<u64>,
+    changes: usize,
+    // The changes of a finished branch, as pairs.
+    saved: Vec<u64>,
+    kept: usize,
+    // The state of each local in saved, while two branches are joined.
+    other: Vec<u64>,
+    // Which blocks have been reached.
+    seen: Vec<u64>,
+}
+
+fn fail(k: &mut Check, fault: usize) -> bool {
+    if k.fault == FINE { k.fault = fault; }
+    return false;
+}
+
+fn mark(k: &mut Check, l: usize, value: u64) uses alloc {
+    if k.state[l] == value { return; }
+    let earlier = k.state[l] as usize;
+    let top = k.changes;
+    core::put(&mut k.trail, top, l);
+    core::put(&mut k.trail, top + 1, earlier);
+    k.changes += 2;
+    k.state[l] = value;
+}
+
+// Undo the changes since the trail had length start. Keep them in saved.
+fn rewind(k: &mut Check, start: usize) uses alloc {
+    while k.changes > start
+        decreases k.changes
+    {
+        k.changes -= 2;
+        let l = k.trail[k.changes] as usize;
+        let earlier = k.trail[k.changes + 1];
+        let new = k.state[l] as usize;
+        let top = k.kept;
+        core::put(&mut k.saved, top, l);
+        core::put(&mut k.saved, top + 1, new);
+        k.kept += 2;
+        k.state[l] = earlier;
+    }
+}
+
+// Every change since start may or may not have happened.
+fn weaken(k: &mut Check, start: usize) uses alloc {
+    let stop = k.changes;
+    let mut i = start;
+    while i < stop
+        decreases stop - i
+    {
+        let l = k.trail[i] as usize;
+        if k.trail[i + 1] != BOUND { mark(&mut k, l, MAYBE); }
+        i += 2;
+    }
+}
+
+// Join the state with the changes in saved from base on. Both paths
+// reach this point.
+fn merge(k: &mut Check, start: usize, base: usize) uses alloc {
+    let mut i = base;
+    while i < k.kept
+        decreases k.kept - i
+    {
+        let l = k.saved[i] as usize;
+        if k.saved[i + 1] > k.other[l] { k.other[l] = k.saved[i + 1]; }
+        i += 2;
+    }
+    let stop = k.changes;
+    i = start;
+    while i < stop
+        decreases stop - i
+    {
+        let l = k.trail[i] as usize;
+        if k.trail[i + 1] != BOUND && k.other[l] != BOUND { mark(&mut k, l, MAYBE); }
+        i += 2;
+    }
+    i = base;
+    while i < k.kept
+        decreases k.kept - i
+    {
+        let l = k.saved[i] as usize;
+        if k.state[l] == NEVER { mark(&mut k, l, MAYBE); }
+        k.other[l] = 0;
+        i += 2;
+    }
+}
+
+// Apply the changes in saved. The current path does not continue.
+fn restore(k: &mut Check, base: usize) uses alloc {
+    let mut i = base;
+    while i < k.kept
+        decreases k.kept - i
+    {
+        let l = k.saved[i] as usize;
+        let value = k.saved[i + 1];
+        if value > k.state[l] { mark(&mut k, l, value); }
+        i += 2;
+    }
+}
+
+// Operands.
+
+fn in_range(value: u64, ty: usize) -> bool {
+    if value <= core::maximum(ty) { return true; }
+    return core::signed(ty) && 0u64 -% value <= core::maximum(ty) + 1;
+}
+
+// The type of an operand that is ready to be read, or zero.
+fn read(c: &Core, k: &mut Check, f: usize, o: usize) -> usize {
+    if o >= core::operand_count(&c) {
+        let _ = fail(&mut k, INDEX);
+        return 0;
+    }
+    let what = core::operand_kind(&c, o);
+    let mut fault = FINE;
+    if what == core::COPY {
+        let l = core::operand_local(&c, o);
+        if l >= core::local_count(&c, f) { fault = INDEX; }
+        else if k.state[l] != BOUND { fault = UNSET; }
+    } else if what == core::CONST_BOOL {
+        if core::operand_value(&c, o) > 1 { fault = RANGE; }
+    } else if what == core::CONST_INT {
+        if !core::integer(core::operand_int(&c, o)) { fault = TYPE; }
+        else if !in_range(core::operand_value(&c, o), core::operand_int(&c, o)) { fault = RANGE; }
+    } else { fault = SHAPE; }
+    if fault != FINE {
+        let _ = fail(&mut k, fault);
+        return 0;
+    }
+    return core::operand_type(&c, f, o);
+}
+
+fn expect(c: &Core, k: &mut Check, f: usize, o: usize, ty: usize) -> bool {
+    let own = read(&c, &mut k, f, o);
+    if own == 0 { return false; }
+    if own != ty { return fail(&mut k, TYPE); }
+    return true;
+}
+
+// Whether local l can be bound here.
+fn fresh(c: &Core, k: &mut Check, f: usize, l: usize) -> bool {
+    if l >= core::local_count(&c, f) { return fail(&mut k, INDEX); }
+    if k.state[l] != NEVER { return fail(&mut k, REBOUND); }
+    return true;
+}
+
+// Right-hand sides.
+
+fn binary_type(op: usize, left: usize, right: usize) -> usize {
+    if op == core::SHL || op == core::SHL_WRAP || op == core::SHR {
+        if core::integer(left) && right == core::U32 { return left; }
+        return 0;
+    }
+    if left != right { return 0; }
+    if op == core::EQ || op == core::NE { return core::BOOL; }
+    if !core::integer(left) { return 0; }
+    if op >= core::LT && op <= core::GE { return core::BOOL; }
+    if op >= core::ADD && op <= core::BIT_XOR { return left; }
+    return 0;
+}
+
+fn value_type(c: &Core, k: &mut Check, f: usize, x: usize) -> usize {
+    let what = core::rvalue(&c, x);
+    let op = core::op(&c, x);
+    let ty = read(&c, &mut k, f, core::lhs(&c, x));
+    if ty == 0 { return 0; }
+    if what == core::USE { return ty; }
+    let mut result_type: usize = 0;
+    if what == core::UNARY {
+        if op == core::NEG && core::signed(ty) { result_type = ty; }
+        else if op == core::NOT && ty == core::BOOL { result_type = ty; }
+        else if op == core::BIT_NOT && core::integer(ty) { result_type = ty; }
+    } else if what == core::BINARY {
+        let right = read(&c, &mut k, f, core::rhs(&c, x));
+        if right == 0 { return 0; }
+        result_type = binary_type(op, ty, right);
+    } else if what == core::CAST {
+        if core::integer(ty) && core::integer(op) { result_type = op; }
+    } else {
+        let _ = fail(&mut k, SHAPE);
+        return 0;
+    }
+    if result_type == 0 { let _ = fail(&mut k, TYPE); }
+    return result_type;
+}
+
+fn call(c: &Core, k: &mut Check, f: usize, x: usize, size: usize) -> bool uses alloc {
+    let g = core::callee(&c, x);
+    if g >= core::func_count(&c) { return fail(&mut k, INDEX); }
+    if core::func_io(&c, g) && !core::func_io(&c, f) { return fail(&mut k, EFFECT); }
+    let count = core::arg_count(&c, x);
+    if !core::args_exist(&c, x) { return fail(&mut k, INDEX); }
+    if g == core::PRINT_STR {
+        if count != 1 { return fail(&mut k, ARGUMENTS); }
+        let o = core::arg(&c, x, 0);
+        if o >= core::operand_count(&c) { return fail(&mut k, INDEX); }
+        if core::operand_kind(&c, o) != core::CONST_BYTES { return fail(&mut k, ARGUMENTS); }
+        let first = core::operand_first(&c, o);
+        let limit = core::operand_limit(&c, o);
+        if limit > size || first >= limit || limit - first < 2 { return fail(&mut k, SPAN); }
+    } else {
+        if count != core::param_count(&c, g) { return fail(&mut k, ARGUMENTS); }
+        let mut i: usize = 0;
+        while i < count
+            decreases count - i
+        {
+            if !expect(&c, &mut k, f, core::arg(&c, x, i), core::param_type(&c, g, i)) { return false; }
+            i += 1;
+        }
+    }
+    let l = core::dst(&c, x);
+    if core::func_ret(&c, g) == core::UNIT {
+        if l != NONE { return fail(&mut k, ARGUMENTS); }
+        return true;
+    }
+    if l == NONE { return fail(&mut k, ARGUMENTS); }
+    if !fresh(&c, &mut k, f, l) { return false; }
+    if !core::is_temp(&c, f, l) || core::local_type(&c, f, l) != core::func_ret(&c, g) { return fail(&mut k, ARGUMENTS); }
+    mark(&mut k, l, BOUND);
+    return true;
+}
+
+// Loop measures. Arguments come before the expression that uses them.
+fn measure(c: &Core, k: &mut Check, f: usize, e: usize, bound: usize, fuel: usize) -> bool {
+    if fuel == 0 || e >= bound { return fail(&mut k, MEASURE); }
+    let what = core::spec_kind(&c, e);
+    let ty = core::spec_type(&c, e);
+    let a = core::spec_a(&c, e);
+    if what == core::SPEC_INT {
+        if ty != core::INT { return fail(&mut k, MEASURE); }
+        return true;
+    }
+    if what == core::SPEC_LOCAL {
+        if a >= core::local_count(&c, f) { return fail(&mut k, INDEX); }
+        if k.state[a] != BOUND { return fail(&mut k, UNSET); }
+        if !core::integer(ty) || core::is_temp(&c, f, a) || core::local_type(&c, f, a) != ty { return fail(&mut k, MEASURE); }
+        return true;
+    }
+    if !measure(&c, &mut k, f, a, e, fuel - 1) { return false; }
+    if what == core::SPEC_LIFT {
+        if ty != core::INT || !core::integer(core::spec_type(&c, a)) { return fail(&mut k, MEASURE); }
+        return true;
+    }
+    if core::spec_type(&c, a) != core::INT { return fail(&mut k, MEASURE); }
+    if what == core::SPEC_CAST {
+        if !core::integer(ty) { return fail(&mut k, MEASURE); }
+        return true;
+    }
+    if what != core::SPEC_BINARY || ty != core::INT { return fail(&mut k, MEASURE); }
+    let op = core::spec_op(&c, e);
+    if op != core::ADD && op != core::SUB && op != core::MUL { return fail(&mut k, MEASURE); }
+    let b = core::spec_b(&c, e);
+    if !measure(&c, &mut k, f, b, e, fuel - 1) { return false; }
+    if core::spec_type(&c, b) != core::INT { return fail(&mut k, MEASURE); }
+    return true;
+}
+
+// Statements. LEAVES means that control never reaches the end.
+const STOPS: usize = 0;
+const FALLS: usize = 1;
+const LEAVES: usize = 2;
+
+fn statement(c: &Core, k: &mut Check, f: usize, x: usize, size: usize, fuel: usize) -> usize uses alloc {
+    let what = core::kind(&c, x);
+    let l = core::dst(&c, x);
+    if what == core::LET {
+        let ty = value_type(&c, &mut k, f, x);
+        if ty == 0 || !fresh(&c, &mut k, f, l) { return STOPS; }
+        if core::local_type(&c, f, l) != ty {
+            let _ = fail(&mut k, TYPE);
+            return STOPS;
+        }
+        mark(&mut k, l, BOUND);
+        return FALLS;
+    }
+    if what == core::ASSIGN {
+        let mut fault = FINE;
+        if l >= core::local_count(&c, f) { fault = INDEX; }
+        else if core::is_temp(&c, f, l) || !core::local_mutable(&c, f, l) { fault = IMMUTABLE; }
+        else if k.state[l] != BOUND { fault = UNSET; }
+        if fault != FINE {
+            let _ = fail(&mut k, fault);
+            return STOPS;
+        }
+        if !expect(&c, &mut k, f, core::src(&c, x), core::local_type(&c, f, l)) { return STOPS; }
+        return FALLS;
+    }
+    if what == core::CALL {
+        if !call(&c, &mut k, f, x, size) { return STOPS; }
+        return FALLS;
+    }
+    if what == core::RETURN {
+        let ret = core::func_ret(&c, f);
+        let o = core::value(&c, x);
+        if ret == core::UNIT || o == NONE {
+            if ret == core::UNIT && o == NONE { return LEAVES; }
+            let _ = fail(&mut k, RESULT);
+            return STOPS;
+        }
+        if !expect(&c, &mut k, f, o, ret) { return STOPS; }
+        return LEAVES;
+    }
+    if what == core::IF {
+        if !expect(&c, &mut k, f, core::cond(&c, x), core::BOOL) { return STOPS; }
+        let start = k.changes;
+        let base = k.kept;
+        let then = block(&c, &mut k, f, core::then_block(&c, x), size, fuel);
+        if then == STOPS { return STOPS; }
+        rewind(&mut k, start);
+        let other = block(&c, &mut k, f, core::else_block(&c, x), size, fuel);
+        if other == STOPS { return STOPS; }
+        if then == FALLS && other == FALLS { merge(&mut k, start, base); }
+        else if then == FALLS {
+            weaken(&mut k, start);
+            restore(&mut k, base);
+        } else {
+            // Nothing that the first arm bound is bound here, but a
+            // second binding of the same local would still be one.
+            let mut i = base;
+            while i < k.kept
+                decreases k.kept - i
+            {
+                let bound = k.saved[i] as usize;
+                if k.state[bound] == NEVER { mark(&mut k, bound, MAYBE); }
+                i += 2;
+            }
+        }
+        k.kept = base;
+        if then == FALLS || other == FALLS { return FALLS; }
+        return LEAVES;
+    }
+    if what == core::WHILE {
+        let e = core::measure(&c, x);
+        if e != NONE {
+            if !measure(&c, &mut k, f, e, core::spec_count(&c), 256) { return STOPS; }
+            if core::spec_type(&c, e) != core::INT {
+                let _ = fail(&mut k, MEASURE);
+                return STOPS;
+            }
+        }
+        let head = block(&c, &mut k, f, core::head(&c, x), size, fuel);
+        if head == STOPS { return STOPS; }
+        if head == LEAVES {
+            let _ = fail(&mut k, DEAD);
+            return STOPS;
+        }
+        if !expect(&c, &mut k, f, core::cond(&c, x), core::BOOL) { return STOPS; }
+        let start = k.changes;
+        if block(&c, &mut k, f, core::body(&c, x), size, fuel) == STOPS { return STOPS; }
+        weaken(&mut k, start);
+        return FALLS;
+    }
+    let _ = fail(&mut k, SHAPE);
+    return STOPS;
+}
+
+fn block(c: &Core, k: &mut Check, f: usize, b: usize, size: usize, fuel: usize) -> usize uses alloc {
+    if b >= core::block_count(&c) {
+        let _ = fail(&mut k, INDEX);
+        return STOPS;
+    }
+    if fuel == 0 || k.seen[b] != 0 {
+        let _ = fail(&mut k, SHAPE);
+        return STOPS;
+    }
+    k.seen[b] = 1;
+    k.blocks += 1;
+    let mut status = FALLS;
+    let mut last = NONE;
+    let mut x = core::block_first(&c, b);
+    let base = core::stmt_base(&c, f);
+    let count = core::site_count(&c, f);
+    while x != NONE
+        decreases count - k.site
+    {
+        let mut fault = FINE;
+        if status == LEAVES { fault = DEAD; }
+        else if k.site >= count || x < base || x - base != k.site || core::site(&c, x) != k.site { fault = SITE; }
+        else if core::first(&c, x) >= core::limit(&c, x) || core::first(&c, x) < core::func_first(&c, f)
+            || core::limit(&c, x) > core::func_limit(&c, f) { fault = SPAN; }
+        if fault != FINE {
+            let _ = fail(&mut k, fault);
+            return STOPS;
+        }
+        k.site += 1;
+        status = statement(&c, &mut k, f, x, size, fuel - 1);
+        if status == STOPS { return STOPS; }
+        last = x;
+        x = core::next(&c, x);
+    }
+    if core::block_last(&c, b) != last {
+        let _ = fail(&mut k, SHAPE);
+        return STOPS;
+    }
+    return status;
+}
+
+fn declared(c: &Core, k: &mut Check, f: usize, size: usize) -> bool {
+    let first = core::func_name_first(&c, f);
+    let limit = core::func_name_limit(&c, f);
+    if core::func_first(&c, f) >= first || first >= limit || limit > core::func_limit(&c, f)
+        || core::func_limit(&c, f) > size { return fail(&mut k, SPAN); }
+    let ret = core::func_ret(&c, f);
+    if ret != core::UNIT && ret != core::BOOL && !core::integer(ret) { return fail(&mut k, TYPE); }
+    let count = core::local_count(&c, f);
+    let params = core::param_count(&c, f);
+    if params > count { return fail(&mut k, SHAPE); }
+    let mut l: usize = 0;
+    while l < count
+        decreases count - l
+    {
+        let ty = core::local_type(&c, f, l);
+        if ty != core::BOOL && !core::integer(ty) { return fail(&mut k, TYPE); }
+        if core::local_mutable(&c, f, l) && (l < params || core::is_temp(&c, f, l)) { return fail(&mut k, IMMUTABLE); }
+        if l < params && (core::is_temp(&c, f, l) || core::param_type(&c, f, l) != ty) { return fail(&mut k, TYPE); }
+        if core::local_first(&c, f, l) < core::func_first(&c, f) || core::local_first(&c, f, l) >= core::local_limit(&c, f, l)
+            || core::local_limit(&c, f, l) > core::func_limit(&c, f) { return fail(&mut k, SPAN); }
+        l += 1;
+    }
+    return true;
+}
+
+fn intrinsic(c: &Core, f: usize) -> bool {
+    if core::func_ret(&c, f) != core::UNIT || !core::func_io(&c, f) || core::func_body(&c, f) != NONE
+        || core::site_count(&c, f) != 0 { return false; }
+    let count = core::param_count(&c, f);
+    if f == core::PRINT_STR || f == core::PRINTLN { return count == 0; }
+    if count != 1 { return false; }
+    let ty = core::param_type(&c, f, 0);
+    if f == core::PRINT_INT { return ty == core::I64; }
+    if f == core::PRINT_UINT { return ty == core::U64; }
+    return ty == core::BOOL;
+}
+
+// Clear the first count words of a table.
+fn zeros(v: &mut Vec<u64>, count: usize) uses alloc {
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        core::put(&mut v, i, 0);
+        i += 1;
+    }
+}
+
+// Zero for well-formed Core of a source of the given size, or the first
+// fault.
+pub fn check(c: &Core, size: usize) -> usize uses alloc {
+    let count = core::func_count(&c);
+    if !core::tables_exist(&c) { return SHAPE; }
+    if count <= core::INTRINSICS { return ENTRY; }
+    let mut f: usize = 0;
+    while f < core::INTRINSICS
+        decreases core::INTRINSICS - f
+    {
+        if !intrinsic(&c, f) { return INTRINSIC; }
+        f += 1;
+    }
+    if c.entry < core::INTRINSICS || c.entry >= count || core::param_count(&c, c.entry) != 0 { return ENTRY; }
+    if core::func_ret(&c, c.entry) != core::UNIT && core::func_ret(&c, c.entry) != core::U8 { return ENTRY; }
+    let mut k = Check {
+        fault: FINE, site: 0, blocks: 0, state: vec_new(), trail: vec_new(), changes: 0, saved: vec_new(), kept: 0,
+        other: vec_new(), seen: vec_new(),
+    };
+    let blocks = core::block_count(&c);
+    zeros(&mut k.seen, blocks);
+    let mut total: usize = 0;
+    while f < count
+        decreases count - f
+    {
+        if !declared(&c, &mut k, f, size) { return k.fault; }
+        let locals = core::local_count(&c, f);
+        zeros(&mut k.state, locals);
+        zeros(&mut k.other, locals);
+        k.changes = 0;
+        k.kept = 0;
+        k.site = 0;
+        let params = core::param_count(&c, f);
+        let mut l: usize = 0;
+        while l < params
+            decreases params - l
+        {
+            k.state[l] = BOUND;
+            l += 1;
+        }
+        let status = block(&c, &mut k, f, core::func_body(&c, f), size, 1024);
+        if status == STOPS { return k.fault; }
+        if status == FALLS { return RESULT; }
+        if k.site != core::site_count(&c, f) { return SITE; }
+        total += k.site;
+        f += 1;
+    }
+    if total != core::stmt_count(&c) || k.blocks != core::block_count(&c) { return SHAPE; }
+    return FINE;
+}

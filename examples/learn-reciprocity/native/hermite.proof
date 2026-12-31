@@ -1,0 +1,197 @@
+; Signed division and uniqueness of small representatives. The moduli
+; in the two coordinates can be arbitrary positive integers.
+(def HnPt (-> Zi Zi CyOrder) (AtVec Zi))
+(def HnX (-> CyOrder Zi) (AtU Zi))
+(def HnY (-> CyOrder Zi) (AtV Zi))
+(def HnMinus (-> CyOrder CyOrder CyOrder) (fn x CyOrder y CyOrder (CyPlus x (CyNeg y))))
+(def HnBox (-> Nat Nat CyOrder) (fn i Nat j Nat (HnPt (ZiCast i) (ZiCast j))))
+(def HnAxis (-> Nat CyOrder) (fn d Nat (HnBox d 0)))
+(def HnOther (-> Zi Nat CyOrder) (fn t Zi e Nat (HnPt t (ZiCast e))))
+(def HnLinear (-> CyOrder CyOrder Zi Zi CyOrder) (SpLin Zi ZiAdd ZiMul))
+(def HnSpan (-> CyOrder CyOrder CyOrder Prop) (IdSpan Zi ZiAdd ZiMul))
+(def HnBasis (-> (-> CyOrder Prop) CyOrder CyOrder Prop) (IdBasis Zi ZiAdd ZiMul))
+(def HnIdeal (-> (-> CyOrder Prop) Prop) (IdIdeal Zi ZiCast ZiAdd ZiMul ZiNeg))
+(thm HnAdd (ExLift Zi ZiCast ZiAdd add)
+  (ExCastAdd Zi ZiZero ZiOne ZiAdd ZiAddZero ZiAddAssoc))
+(thm HnMod (Pi d Nat x Nat y Nat
+    (-> (Lt 0 d) (CbIff (ModEq d x y) (CiDiv d (CiDiff (ZiCast x) (ZiCast y))))))
+  (fn d Nat x Nat y Nat
+    (SpCongruence Zi ZiZero ZiOne ZiAdd ZiMul ZiNeg ZiRing d x y ZiFaithful ZiSigned HnAdd TrCastMul)))
+(thm HnSmall (Pi d Nat x Nat y Nat v Zi
+    (-> (Lt 0 d) (Lt x d) (Lt y d)
+        (ZiEq (CiDiff (ZiCast x) (ZiCast y)) (ZiMul (ZiCast d) v)) (E x y)))
+  (fn d Nat x Nat y Nat v Zi pos (Lt 0 d) hx (Lt x d) hy (Lt y d)
+    (let z (CiDiff (ZiCast x) (ZiCast y))
+    (fn h (ZiEq z (ZiMul (ZiCast d) v))
+      (let same (CbBack (ModEq d x y) (CiDiv d z) (HnMod d x y pos)
+                   (witness Zi (fn t Zi (ZiEq z (ZiMul (ZiCast d) t))) v h))
+        (T x (CbMod d x) y (S (CbMod d x) x (modSmall d x hx))
+          (T (CbMod d x) (CbMod d y) y same (modSmall d y hy))))))))
+(def HnRem (-> Nat Zi Prop)
+  (fn d Nat a Zi (Pi G Prop
+    (-> (Pi i Nat u Zi (-> (Lt i d) (ZiEq (CiDiff a (ZiCast i)) (ZiMul (ZiCast d) u)) G)) G))))
+(thm HnTake (Pi d Nat a Zi i Nat (-> (Lt i d) (CiDiv d (CiDiff a (ZiCast i))) (HnRem d a)))
+  (fn d Nat a Zi i Nat small (Lt i d) dv (CiDiv d (CiDiff a (ZiCast i)))
+    G Prop use (Pi j Nat v Zi (-> (Lt j d) (ZiEq (CiDiff a (ZiCast j)) (ZiMul (ZiCast d) v)) G))
+    (dv G (fn u Zi h (ZiEq (CiDiff a (ZiCast i)) (ZiMul (ZiCast d) u)) (use i u small h)))))
+(thm HnDivision (Pi d Nat (-> (Lt 0 d) (Pi a Zi (HnRem d a))))
+  (fn d Nat pos (Lt 0 d) a Zi
+    (let C ZiCast (let B CiDiff (let m (CbMod d)
+    (ZiSigned a (HnRem d)
+      (fn n Nat
+        (HnTake d (C n) (m n) (modBound d pos n)
+          (CbFwd (ModEq d n (m n)) (CiDiv d (B (C n) (C (m n)))) (HnMod d n (m n) pos)
+            (S (m (m n)) (m n) (modIdem d pos n)))))
+      (fn n Nat
+        (let i (m (CbNeg d n))
+        (let sum (add n i)
+        (let z (ZiAdd (C n) (C i))
+        (let mod (CbFwd (ModEq d (CbNeg d n) i) (ModEq d sum 0) (SpNegMod d n i pos)
+                   (S (m (m (CbNeg d n))) i (modIdem d pos (CbNeg d n))))
+        (let dv (CbFwd (ModEq d sum 0) (CiDiv d (B (C sum) ZiZero)) (HnMod d sum 0 pos) mod)
+        (let q (ZiT (B (C sum) ZiZero) (C sum) z
+                 (HnSubZero Zi ZiZero ZiOne ZiAdd ZiMul ZiNeg ZiRing (C sum)) (HnAdd n i))
+        (let eq (HnNegRem Zi ZiZero ZiOne ZiAdd ZiMul ZiNeg ZiRing (C n) (C i))
+          (HnTake d (ZiNeg (C n)) i (modBound d pos (CbNeg d n))
+            ((ZiS (B (ZiNeg (C n)) (C i)) (ZiNeg z) eq) (CiDiv d)
+              (CiDivNeg d z (q (CiDiv d) dv))))))))))))))))))
+
+; First reduce the second coordinate, then subtract v*t before
+; reducing the first. The quotient witnesses are lattice coordinates.
+(def HnBoxUse (-> Nat Nat Zi CyOrder Prop Prop)
+  (fn d Nat e Nat t Zi x CyOrder G Prop
+    (Pi i Nat j Nat
+      (-> (Lt i d) (Lt j e)
+          (HnSpan (HnAxis d) (HnOther t e) (HnMinus x (HnBox i j))) G))))
+(thm HnBoxExists (Pi d Nat e Nat t Zi
+    (-> (Lt 0 d) (Lt 0 e) (Pi x CyOrder G Prop (-> (HnBoxUse d e t x G) G))))
+  (fn d Nat e Nat t Zi pd (Lt 0 d) pe (Lt 0 e) x CyOrder G Prop use (HnBoxUse d e t x G)
+    (let a (HnX x) (let b (HnY x)
+    (let A (HnAxis d) (let B (HnOther t e)
+    (let D (ZiCast d) (let E (ZiCast e)
+      (HnDivision e pe b G
+        (fn j Nat v Zi hj (Lt j e) y (ZiEq (CiDiff b (ZiCast j)) (ZiMul E v))
+          (let w (ZiMul v t)
+          (let z (CiDiff a w)
+            (HnDivision d pd z G
+              (fn i Nat u Zi hi (Lt i d) h (ZiEq (CiDiff z (ZiCast i)) (ZiMul D u))
+                (let p (HnMinus x (HnBox i j)) (let q (HnLinear A B u v)
+                (let k (ZiT (CiDiff z (ZiCast i)) (ZiMul D u) (ZiMul u D) h (ZiMulComm D u))
+                  (use i j hi hj
+                    (IdSpanIntro Zi ZiAdd ZiMul A B p u v
+                      (SpExt Zi Zi p q
+                        (ZiT (HnX p) (ZiAdd (CiDiff z (ZiCast i)) w) (HnX q)
+                          (HnReduce Zi ZiZero ZiOne ZiAdd ZiMul ZiNeg ZiRing a (ZiCast i) t v)
+                          (cong Zi Zi (fn r Zi (ZiAdd r w)) (CiDiff z (ZiCast i)) (ZiMul u D) k))
+                        (ZiT (HnY p) (ZiMul E v) (HnY q) y
+                          (HnReduceY Zi ZiZero ZiOne ZiAdd ZiMul ZiNeg ZiRing E u v))))))))))))))))))))))
+(thm HnZeroV (Pi e Nat j Nat s Nat v Zi
+    (-> (Lt 0 e) (E j s)
+        (ZiEq (CiDiff (ZiCast j) (ZiCast s)) (ZiMul (ZiCast e) v))
+        (ZiEq v ZiZero)))
+  (fn e Nat j Nat s Nat v Zi pe (Lt 0 e) same (E j s)
+      h (ZiEq (CiDiff (ZiCast j) (ZiCast s)) (ZiMul (ZiCast e) v))
+    (let E (ZiCast e)
+    (let z (subst Nat j s (fn k Nat (ZiEq (CiDiff (ZiCast k) (ZiCast s)) (ZiMul E v))) same h)
+    (let nonzero (fn q (ZiEq E ZiZero) (TrNe 0 e pe (S e 0 (ZiFaithful e 0 q))))
+      (CiCancel E v ZiZero nonzero
+        (ZiT (ZiMul E v) (CiDiff (ZiCast s) (ZiCast s)) (ZiMul E ZiZero)
+              (ZiS (CiDiff (ZiCast s) (ZiCast s)) (ZiMul E v) z)
+              (ZiT (CiDiff (ZiCast s) (ZiCast s)) ZiZero (ZiMul E ZiZero)
+                (HnDiff Zi ZiZero ZiOne ZiAdd ZiMul ZiNeg ZiRing (ZiCast s))
+                (ZiS (ZiMul E ZiZero) ZiZero (HnMulZero Zi ZiZero ZiOne ZiAdd ZiMul ZiNeg ZiRing E))))))))))
+(thm HnBoxUnique (Pi d Nat e Nat t Zi i Nat j Nat r Nat s Nat
+    (-> (Lt 0 d) (Lt 0 e) (Lt i d) (Lt j e) (Lt r d) (Lt s e)
+        (HnSpan (HnAxis d) (HnOther t e) (HnMinus (HnBox i j) (HnBox r s)))
+        (And (E i r) (E j s))))
+  (fn d Nat e Nat t Zi i Nat j Nat r Nat s Nat
+      pd (Lt 0 d) pe (Lt 0 e) hi (Lt i d) hj (Lt j e) hr (Lt r d) hs (Lt s e)
+    (let p (HnMinus (HnBox i j) (HnBox r s))
+    (let A (HnAxis d) (let B (HnOther t e)
+    (let D (ZiCast d) (let E0 (ZiCast e)
+      (fn span (HnSpan A B p)
+        (span (And (E i r) (E j s))
+          (fn u Zi v Zi h (CyEq p (HnLinear A B u v))
+            (let q (HnLinear A B u v)
+            (let y (ZiT (HnY p) (HnY q) (ZiMul E0 v)
+              (cong CyOrder Zi HnY p q h)
+              (HnCancelV Zi ZiZero ZiOne ZiAdd ZiMul ZiNeg ZiRing E0 u v))
+            (let same (HnSmall e j s v pe hj hs y)
+            (let z (HnZeroV e j s v pe same y)
+            (let f (fn w Zi (HnX (HnLinear A B u w)))
+            (let x (ZiT (HnX p) (HnX q) (ZiMul D u)
+              (cong CyOrder Zi HnX p q h)
+              (ZiT (HnX q) (f ZiZero) (ZiMul D u)
+                (cong Zi Zi f v ZiZero z)
+                (HnCancelU Zi ZiZero ZiOne ZiAdd ZiMul ZiNeg ZiRing D t u)))
+              (pair (E i r) (E j s) (HnSmall d i r u pd hi hr x) same)))))))))))))))))
+
+; The span of two elements of an ideal lies in the ideal. Integer
+; scaling is multiplication by (u,0) in the order.
+(def HnSumClosed (-> (-> CyOrder Prop) Prop)
+  (fn J (-> CyOrder Prop) (Pi x CyOrder y CyOrder (-> (J x) (J y) (J (CyPlus x y))))))
+(def HnMulClosed (-> (-> CyOrder Prop) Prop)
+  (fn J (-> CyOrder Prop) (Pi s CyOrder x CyOrder (-> (J x) (J (CyTimes s x))))))
+(thm HnScaling (Pi x CyOrder u Zi
+    (CyEq (CyTimes (CyInteger u) x) (AtScale Zi ZiMul u x)))
+  (fn x CyOrder u Zi
+    (SpExt Zi Zi (CyTimes (CyInteger u) x) (AtScale Zi ZiMul u x)
+      (HnSpanU Zi ZiZero ZiOne ZiAdd ZiMul ZiNeg ZiRing (HnX x) (HnY x) u)
+      (HnSpanV Zi ZiZero ZiOne ZiAdd ZiMul ZiNeg ZiRing (HnX x) (HnY x) u))))
+(thm HnInside (Pi J (-> CyOrder Prop) x CyOrder y CyOrder
+    (-> (HnIdeal J) (J x) (J y) (Pi z CyOrder (-> (HnSpan x y z) (J z)))))
+  (fn J (-> CyOrder Prop) x CyOrder y CyOrder ideal (HnIdeal J) a (J x) b (J y)
+      z CyOrder span (HnSpan x y z)
+    (let add (left (HnSumClosed J) (HnMulClosed J) ideal)
+    (let mul (right (HnSumClosed J) (HnMulClosed J) ideal)
+    (let scale (fn p CyOrder u Zi h (J p)
+      (subst CyOrder (CyTimes (CyInteger u) p) (AtScale Zi ZiMul u p) J
+        (HnScaling p u) (mul (CyInteger u) p h)))
+      (span (J z)
+        (fn u Zi v Zi h (CyEq z (HnLinear x y u v))
+          (subst CyOrder (HnLinear x y u v) z J (symm CyOrder z (HnLinear x y u v) h)
+            (add (AtScale Zi ZiMul u x) (AtScale Zi ZiMul v y) (scale x u a) (scale y v b))))))))))
+(thm HnDifference (Pi J (-> CyOrder Prop)
+    (-> (HnIdeal J) (Pi x CyOrder y CyOrder (-> (J x) (J y) (J (HnMinus x y))))))
+  (fn J (-> CyOrder Prop) ideal (HnIdeal J) x CyOrder y CyOrder a (J x) b (J y)
+    (let add (left (HnSumClosed J) (HnMulClosed J) ideal)
+    (let mul (right (HnSumClosed J) (HnMulClosed J) ideal)
+    (let z (CyNeg CyOne)
+    (let eq (trans CyOrder (CyTimes z y) (CyNeg (CyTimes CyOne y)) (CyNeg y)
+      (CyMinus CyOrder CyZero CyOne CyPlus CyTimes CyNeg CyRing CyOne y)
+      (cong CyOrder CyOrder CyNeg (CyTimes CyOne y) y
+        (CyUnit CyOrder CyZero CyOne CyPlus CyTimes CyNeg CyRing y)))
+      (add x (CyNeg y) a (subst CyOrder (CyTimes z y) (CyNeg y) J eq (mul z y b)))))))))
+(def HnLeastX (-> (-> CyOrder Prop) Nat Prop)
+  (fn J (-> CyOrder Prop) d Nat (Pi i Nat (-> (Lt i d) (J (HnAxis i)) (E i 0)))))
+(def HnLeastY (-> (-> CyOrder Prop) Nat Prop)
+  (fn J (-> CyOrder Prop) e Nat (Pi j Nat u Zi (-> (Lt j e) (J (HnOther u j)) (E j 0)))))
+(thm HnBasisOf
+  (Pi J (-> CyOrder Prop) d Nat e Nat t Zi
+    (-> (Lt 0 d) (Lt 0 e) (HnIdeal J) (J (HnAxis d)) (J (HnOther t e))
+        (HnLeastX J d) (HnLeastY J e) (HnBasis J (HnAxis d) (HnOther t e))))
+  (fn J (-> CyOrder Prop) d Nat e Nat t Zi pd (Lt 0 d) pe (Lt 0 e)
+      ideal (HnIdeal J) x (J (HnAxis d)) y (J (HnOther t e))
+      minimalI (HnLeastX J d) minimalJ (HnLeastY J e) z CyOrder
+    (let S (HnSpan (HnAxis d) (HnOther t e))
+    (let inside (HnInside J (HnAxis d) (HnOther t e) ideal x y)
+      (pair (-> (J z) (S z)) (-> (S z) (J z))
+        (fn member (J z)
+          (HnBoxExists d e t pd pe z (S z)
+            (fn i Nat j Nat hi (Lt i d) hj (Lt j e) span (S (HnMinus z (HnBox i j)))
+              (let b (HnBox i j)
+              (let w (HnMinus z b)
+              (let box (subst CyOrder (HnMinus z w) b J
+                (HnRecover CyOrder CyZero CyOne CyPlus CyTimes CyNeg CyRing z b)
+                (HnDifference J ideal z w member (inside w span)))
+              (let j0 (minimalJ j (ZiCast i) hj box)
+              (let axis (subst Nat j 0 (fn s Nat (J (HnBox i s))) j0 box)
+              (let i0 (minimalI i hi axis)
+              (let eq (trans CyOrder b (HnAxis i) CyZero
+                (cong Nat CyOrder (HnBox i) j 0 j0)
+                (cong Nat CyOrder HnAxis i 0 i0))
+              (let recover (trans CyOrder w (HnMinus z CyZero) z
+                (cong CyOrder CyOrder (HnMinus z) b CyZero eq)
+                (HnSubZero CyOrder CyZero CyOne CyPlus CyTimes CyNeg CyRing z))
+                (subst CyOrder w z S recover span))))))))))))
+        (inside z))))))

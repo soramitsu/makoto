@@ -1,0 +1,93 @@
+
+// Exercise the linked command through its actual report writer. Parse
+// the whole document, then check every observation against f(x) = 2x.
+fn falling(text: &[u8], bounded: bool) -> Option<bool> uses alloc, io, fs, rand, time {
+    let name = b"sample::twice";
+    let source = score::select(&name)?;
+    let mut axes: Vec<Axis> = vec_new();
+    let sig = score::signature(&source,&mut axes)?;
+    let bounds = exact::bounds(&sig,&axes,&text)?;
+    let mut out = std::byte_writer::writer();
+    let status = render(&mut out,&name,b"",source,&sig,&axes,24,None,&bounds,b"",b"",b"",true)?;
+    assert status == 0;
+    let bytes = std::byte_writer::finish(out)?;
+    let doc = std::json_object::checked(&bytes)?;
+    let root = std::json_object::index(&doc,0)?;
+    let at = std::json_object::get(&root,b"report")?;
+    let report = std::json_object::index(&doc,at)?;
+    let model_at = std::json_object::get(&report,b"model")?;
+    let fields = std::json_object::index(&doc,model_at)?;
+    let list = std::json_object::get(&fields,b"observations")?;
+    let rows = array_offsets(&doc,list)?;
+    let count = std::json_object::get(&report,b"evaluations")?;
+    assert rows.len() == 24 && std::json_value::unsigned(&doc,count) == Some(24u64);
+    let mut best = 0BigInt;
+    let mut last = 0BigInt;
+    let mut records = 0u64;
+    for i in 0usize..rows.len() {
+        let entry = std::json_object::index(&doc,rows[i])?;
+        let index = std::json_object::get(&entry,b"index")?;
+        assert std::json::is_value(&doc,index,b"null");
+        let args = std::json_object::get(&entry,b"input")?;
+        let cells = array_offsets(&doc,args)?;
+        assert cells.len() == 1;
+        let input = std::json_value::string(&doc,cells[0])?;
+        let x = saved::decimal(&input)?;
+        let val = std::json_object::get(&entry,b"value")?;
+        let cost = std::json_value::string(&doc,val)?;
+        let y = saved::decimal(&cost)?;
+        assert y == x+x;
+        if bounded { assert x >= -5000; }
+        if i == 0 || y < best {
+            best = y;
+            if -x > last+last { last = -x; records += 1; }
+        }
+    }
+    let winner_at = std::json_object::get(&report,b"best")?;
+    let winner = std::json_object::index(&doc,winner_at)?;
+    let value_at = std::json_object::get(&winner,b"value")?;
+    let value = std::json_value::string(&doc,value_at)?;
+    assert saved::decimal(&value) == Some(best);
+    let evidence = std::json_object::get(&report,b"unbounded_evidence")?;
+    if bounded {
+        assert best == -10000 && std::json::is_value(&doc,evidence,b"null");
+    } else {
+        let details = std::json_object::index(&doc,evidence)?;
+        let coords = std::json_object::get(&details,b"coordinates")?;
+        let falling_axes = array_offsets(&doc,coords)?;
+        assert falling_axes.len() == 1 && std::json_value::unsigned(&doc,falling_axes[0]) == Some(0u64);
+        let steps = std::json_object::get(&details,b"improvements")?;
+        assert records >= 4 && std::json_value::unsigned(&doc,steps) == Some(records);
+    }
+    Some(true)
+}
+
+#[test]
+fn falling_cost_only_warns_on_an_open_side() uses alloc, io, fs, rand, time {
+    assert falling(b"",false) == Some(true);
+    assert falling(b"[[-5000,null]]",true) == Some(true);
+}
+
+// Both solvers used the same SplitMix64 stream in the original library.
+// Check the state as well as the output, including after wraparound.
+fn solver_words() -> Option<bool> uses alloc {
+    let source = score::select(b"calibration::level")?;
+    let mut axes: Vec<Axis> = vec_new();
+    let sig = score::signature(&source,&mut axes)?;
+    let mut r = run::new(source,&axes,1,0);
+    let mut state = [0x6d616b6f746fu64];
+    for i in 0usize..4096 {
+        let draw = fixed_history::word(&mut state);
+        let other = run::word(&mut r);
+        assert draw == other && state[0] == r.rng;
+        if i == 0 { assert draw == 0xd67b7dd83b8e9224u64; }
+        if i == 1 { assert draw == 0xc19ad493208a9c6eu64; }
+        if i == 4095 { assert draw == 0xf7e62878ab7b20ebu64; }
+    }
+    Some(r.rng == 0x779c05561330c46fu64)
+}
+
+#[test]
+fn fixed_and_exact_solver_words_agree() uses alloc {
+    assert solver_words() == Some(true);
+}

@@ -1,0 +1,88 @@
+// Independent check for the degree-constrained walk. Read the two face
+// tables directly and search integer labels in one fixed vertex order.
+// No graph masks, saturation rule, shared coloring routines or cutoff.
+const N: usize = 28;
+const SIDE: usize = 784;
+
+fn adjacent(t: &[usize], x: usize, y: usize) -> bool {
+    t[N*x+y] != 0 || t[SIDE+N*x+y] != 0
+}
+
+fn order(t: &[usize]) -> [usize;28] {
+    let mut selected = [0usize;28];
+    let mut list = [0usize;28];
+    for i in 0usize..N {
+        let mut best = 0usize;
+        for v in 0usize..N {
+            if selected[v] != 0 { continue; }
+            let mut weight = 1usize;
+            for w in 0usize..N {
+                if adjacent(&t,v,w) { weight += 1+N*selected[w]; }
+            }
+            if weight > best { best = weight; list[i] = v; }
+        }
+        selected[list[i]] = 1;
+    }
+    list
+}
+
+// Try each partition of the vertex list into at most k independent
+// classes once, naming the classes by their first position in the list.
+pub fn partition(t: &[usize], list: &[usize], labels: &mut [usize], k: usize,
+             used: usize, left: usize) -> bool decreases left {
+    if left == 0 { return true; }
+    let i = N-left;
+    let v = list[i];
+    for c in 0usize..k {
+        if c > used { break; }
+        let mut fits = true;
+        for j in 0usize..i {
+            if labels[j] == c && adjacent(&t,v,list[j]) { fits = false; break; }
+        }
+        if !fits { continue; }
+        labels[i] = c;
+        let next = if c == used { used+1 } else { used };
+        if partition(&t,&list,&mut labels,k,next,left-1) { return true; }
+    }
+    false
+}
+
+// The caller separately validates the embeddings. Require two disjoint
+// layers, minimum degree nine, a proper upper witness and no smaller one.
+pub fn exact(t: &[usize], colors: &[usize], k: usize) -> bool {
+    if t.len() != 2*SIDE || colors.len() != N || k == 0 || k > 12 { return false; }
+    for u in 0usize..N {
+        if colors[u] >= k { return false; }
+        let mut degree = 0usize;
+        for v in 0usize..N {
+            if t[u*N+v] != 0 && t[SIDE+u*N+v] != 0 { return false; }
+            if adjacent(&t,u,v) {
+                if colors[u] == colors[v] { return false; }
+                degree += 1;
+            }
+        }
+        if degree < 9 { return false; }
+    }
+    let list = order(&t);
+    let mut labels = [0usize;28];
+    !partition(&t,&list,&mut labels,k-1,0,N)
+}
+
+#[test]
+fn reject_wrong_bound_or_broken_coloring() {
+    // Complete ten-partite graph as an arithmetic control only. These
+    // adjacency entries are not being represented as planar embeddings.
+    let mut t = [0usize;1568];
+    let mut labels = [0usize;28];
+    for i in 0usize..N {
+        labels[i] = i%10;
+        for j in 0usize..N { if i%10 != j%10 { t[i*N+j] = 1; } }
+    }
+    assert exact(&t,&labels,10);
+    assert !exact(&t,&labels,11) && !exact(&t,&labels,9);
+    labels[0] = 1;
+    assert !exact(&t,&labels,10);
+    labels[0] = 0;
+    t[SIDE+1] = 1;
+    assert !exact(&t,&labels,10);
+}

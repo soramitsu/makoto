@@ -1,0 +1,298 @@
+// Twelve wide-word teachers per seed. Replay each stream by ordinal so
+// choosing an individual fixture cannot change any later fixture.
+use pairs::Pair;
+
+fn seed(trial: usize) -> u64 {
+    let seeds = [73u64,937,5197,8279];
+    seeds[trial%4]
+}
+
+fn mask(width: usize) -> u64 {
+    u64::MAX >> ((64-width) as u32)
+}
+
+fn advance(initial: u64, count: usize) -> u64 {
+    let mut state = initial;
+    for i in 0usize..count { let skipped = pairs::draw(&mut state,u64::MAX); }
+    state
+}
+
+fn shift(trial: usize, width: usize) -> u64 {
+    let mut state = advance(0x452821e638d01377,trial);
+    let mut choices = [0u64;52];
+    let mut n = 0usize;
+    for k in 9usize..(width-3) {
+        if (k & (k-1)) == 0 { continue; }
+        choices[n] = k as u64;
+        n += 1;
+    }
+    choices[(pairs::draw(&mut state,u64::MAX) % (n as u64)) as usize]
+}
+
+fn power(state: &mut u64, width: usize) -> u64 {
+    let bit = 9+pairs::draw(&mut state,u64::MAX)%((width-11) as u64);
+    (1u64 << (bit as u32))-1+pairs::draw(&mut state,u64::MAX)%3
+}
+
+// Each accepted proposal consumes a variable number of draws. Replay
+// the rejection test on training x alone, continuing across word widths.
+fn hidden(trial: usize, band: bool) -> u64 {
+    let mut state = if band { 0x9216d5d98979fb1bu64 } else { 0x3f84d5b5b5470917u64 };
+    let mut rows = [0u64;128];
+    let mut accepted = 0u64;
+    for i in 0usize..(trial+1) {
+        let width = if i < 4 { 32usize } else { 64usize };
+        let max = mask(width);
+        let span = 1u64 << ((width-10) as u32);
+        pairs::inputs(width,seed(i),&mut rows);
+        accepted = 0;
+        for attempt in 0usize..1024 {
+            let value = pairs::draw(&mut state,u64::MAX);
+            let lo = if band { 1+value%(max-span) } else { max-(2+value%999999) };
+            let hi = if band { lo+span-1 } else { max };
+            let mut seen = false;
+            for j in 0usize..64 {
+                let x = rows[2*j];
+                if lo <= x && x <= hi { seen = true; break; }
+            }
+            if !seen { accepted = lo; break; }
+        }
+        assert accepted != 0;
+    }
+    accepted
+}
+
+pub fn fixture(index: usize) -> Pair {
+    assert index < 96;
+    let trial = index/12;
+    let width = if trial < 4 { 32usize } else { 64usize };
+    let max = mask(width);
+    let k = 4+index%12;
+    let mut a = 0u64;
+    let mut b = 0u64;
+    if k == 5 { a = 1; }
+    else if k == 6 { a = max; }
+    else if k == 7 { a = 137; b = 91; }
+    else if k == 8 || k == 9 {
+        // Each trial draws two small coordinates before the two full words.
+        let skip = if k == 8 { 4*trial } else { 4*trial+2 };
+        let mut state = advance(0x9e3779b97f4a7c15,skip);
+        if k == 8 {
+            a = 1+pairs::draw(&mut state,u64::MAX)%255;
+            b = 1+pairs::draw(&mut state,u64::MAX)%255;
+        } else {
+            a = pairs::draw(&mut state,max);
+            b = pairs::draw(&mut state,max);
+        }
+    } else if k == 10 { a = 2; }
+    else if k == 11 { a = shift(trial,width); }
+    else if k == 12 {
+        let mut state = advance(0xbe5466cf34e90c6c,4*trial);
+        a = power(&mut state,width);
+        b = power(&mut state,width);
+    } else if k == 13 {
+        let mut state = advance(0xc0ac29b7c97c50dd,2*trial);
+        a = max-(2+pairs::draw(&mut state,u64::MAX)%63);
+        b = max-(2+pairs::draw(&mut state,u64::MAX)%63);
+    } else if k >= 14 {
+        a = hidden(trial,k == 15);
+        b = if k == 14 { max } else { a+(1u64 << ((width-10) as u32))-1 };
+    }
+    pairs::wide(width,seed(trial),k,a,b)
+}
+
+// The check stream advances by 512 shifted words followed by 256
+// threshold pairs and 256 band pairs for every seed.
+fn check_stream(p: &Pair) -> u64 {
+    let mut trial = if p.width == 32 { 0usize } else { 4usize };
+    while seed(trial) != p.seed { trial += 1; assert trial < 8; }
+    let offset = if p.kind == 11 { 0usize } else if p.kind == 14 { 512usize } else { 1024usize };
+    advance(0xd1310ba698dfb5ac,1536*trial+offset)
+}
+
+pub fn panel(p: &Pair, rows: &mut [u64]) -> usize {
+    let k = p.kind;
+    assert k >= 4 && k <= 15;
+    let max = mask(p.width);
+    let a = pairs::coordinate(&p,0);
+    let b = pairs::coordinate(&p,1);
+    // Quarter checks precede the common panel and reuse its x draws.
+    let offset = if k == 10 { 2048usize } else { 0usize };
+    let end = rows.len();
+    let mut n = pairs::base_panel(p.width,&mut rows[2*offset..end]);
+    if k == 10 {
+        for i in 0usize..1024 {
+            let x = rows[2*(offset+3+5*i)];
+            rows[4*i] = x;
+            rows[4*i+1] = x >> 2;
+            rows[4*i+2] = x;
+            rows[4*i+3] = (x >> 2)+1;
+        }
+        return offset+n;
+    }
+    if k == 8 || k == 9 { pairs::push(&mut rows,&mut n,a,b); }
+    else if k == 11 {
+        let mut state = check_stream(&p);
+        let first = 1u64 << (a as u32);
+        for i in 0usize..512 {
+            let x = first+pairs::draw(&mut state,u64::MAX)%(max-first+1);
+            let y = x >> (a as u32);
+            pairs::push(&mut rows,&mut n,x,y);
+            pairs::push(&mut rows,&mut n,x,y-1);
+            pairs::push(&mut rows,&mut n,x,y+1);
+        }
+    } else if k == 12 || k == 13 {
+        for i in 0usize..3 {
+            for j in 0usize..3 { pairs::push(&mut rows,&mut n,a-1+(i as u64),b-1+(j as u64)); }
+        }
+    } else if k >= 14 {
+        let mut state = check_stream(&p);
+        for i in 0usize..256 {
+            let x = a+pairs::draw(&mut state,u64::MAX)%(b-a+1);
+            let y = pairs::draw(&mut state,max);
+            pairs::push(&mut rows,&mut n,x,y);
+            pairs::push(&mut rows,&mut n,a,y);
+            pairs::push(&mut rows,&mut n,a-1,y);
+            pairs::push(&mut rows,&mut n,b,y);
+            if b < max { pairs::push(&mut rows,&mut n,b+1,y); }
+        }
+    }
+    n
+}
+
+fn contains(xs: &[u64], v: u64) -> bool {
+    for i in 0usize..xs.len() { if xs[i] == v { return true; } }
+    false
+}
+
+// Both sorted scalar rosters contain the first 56 distractors. Only
+// the assisted roster includes the eight full-word point coordinates.
+pub fn roster(width: usize, unrelated: bool, out: &mut [u64]) {
+    assert (width == 32 || width == 64) && out.len() == 64;
+    let max = mask(width);
+    let mut state = 0x243f6a8885a308d3u64 ^ (width as u64);
+    let mut ids = [0u64;8];
+    let offset = if width == 32 { 0usize } else { 48usize };
+    for i in 0usize..4 {
+        let p = fixture(offset+12*i+5);
+        ids[2*i] = pairs::coordinate(&p,0);
+        ids[2*i+1] = pairs::coordinate(&p,1);
+    }
+    let mut n = 0usize;
+    while n < 64 {
+        let x = pairs::draw(&mut state,max);
+        if x == 0 || contains(&ids,x) || contains(&out[0..n],x) { continue; }
+        out[n] = x;
+        n += 1;
+    }
+    if !unrelated { for i in 0usize..8 { out[56+i] = ids[i]; } }
+    for i in 1usize..64 {
+        let x = out[i];
+        let mut j = i;
+        while j > 0 && out[j-1] > x { out[j] = out[j-1]; j -= 1; }
+        out[j] = x;
+    }
+}
+
+fn order(left: u64, right: u64) -> u64 {
+    if left < right { 1 } else if left == right { 2 } else { 3 }
+}
+
+fn trace(p: &Pair, x: u64, y: u64) -> u64 {
+    if p.kind == 4 { return order(x,y); }
+    if p.kind == 5 { return order(y,1); }
+    if p.kind == 6 { return order(x,mask(p.width)); }
+    if p.kind >= 14 { return 0; }
+    let a = pairs::coordinate(&p,0);
+    if p.kind == 10 || p.kind == 11 { return order(y,x >> (a as u32)); }
+    if x != a { return order(x,a); }
+    2+4*order(y,pairs::coordinate(&p,1))
+}
+
+#[test]
+fn checked_wide_labels_and_comparison_feedback() {
+    let sizes = [5123usize,5123,5123,5123,5124,5124,7171,6659,5132,5132,6147,6403];
+    // Range endpoints are static guidance only. A shift distance is
+    // internal to the expression being compared and supplies no hint.
+    let hints = [0usize,1,1,2,2,2,0,0,2,2,1,2];
+    let mut values = [0u64;32];
+    let mut rows = [0u64;14400];
+    for i in 0usize..96 {
+        let p = fixture(i);
+        let graph = comparisons::build(&p);
+        let n = comparisons::values(&graph,&mut values);
+        assert n == hints[i%12];
+        for j in 0usize..n { assert values[j] == pairs::coordinate(&p,j); }
+        for pass in 0usize..2 {
+            let mut count = 64usize;
+            if pass == 0 { pairs::training(&p,&mut rows); }
+            else {
+                count = panel(&p,&mut rows);
+                assert count == sizes[i%12];
+            }
+            for j in 0usize..count {
+                let x = rows[2*j];
+                let y = rows[2*j+1];
+                let mut orders = u64::MAX;
+                let label = comparisons::run(&graph,x,y,&mut orders);
+                assert label == pairs::teacher(&p,x,y) && orders == trace(&p,x,y);
+                if pass == 0 && p.kind >= 14 { assert label == 0; }
+            }
+        }
+    }
+}
+
+#[test]
+fn targeted_panel_streams_and_boundaries() {
+    let shifts = [27u64,20,27,26,17,47,44,49];
+    let mut rows = [0u64;14400];
+    for i in 0usize..8 {
+        let q = fixture(12*i+6);
+        let quarters = panel(&q,&mut rows);
+        assert rows[4096] == 137 && rows[4097] == 91;
+        assert rows[0] == rows[4102] && rows[1] == rows[0]/4 && rows[3] == rows[1]+1;
+        let s = fixture(12*i+7);
+        assert pairs::coordinate(&s,0) == shifts[i];
+        let shifted = panel(&s,&mut rows);
+        let x = rows[10246];
+        assert rows[10247] == x >> (shifts[i] as u32);
+        assert rows[10249]+1 == rows[10247] && rows[10251] == rows[10247]+1;
+        if i == 0 { assert x == 0x9738e1c7; }
+        if i == 7 { assert x == 0x2de22831fc53897a; }
+        for j in 10usize..12 {
+            let p = fixture(12*i+j);
+            let lo = pairs::coordinate(&p,0);
+            let hi = pairs::coordinate(&p,1);
+            let n = panel(&p,&mut rows);
+            assert rows[10248] == lo && rows[10250] == lo-1 && rows[10252] == hi;
+            if j == 11 { assert rows[10254] == hi+1; }
+            if i == 7 && j == 10 { assert lo == 0xfffffffffffe0c76 && rows[10246] == 0xfffffffffffe1ae9; }
+            if i == 7 && j == 11 { assert lo == 0xadc35d77d8fbc35e && rows[2*n-1] == 0x308f60aec3ef52d7; }
+        }
+    }
+}
+
+#[test]
+fn roster_replaces_eight_full_words_only() {
+    let mut ids = [0u64;64];
+    let mut control = [0u64;64];
+    for i in 0usize..2 {
+        let width = if i == 0 { 32usize } else { 64usize };
+        roster(width,false,&mut ids);
+        roster(width,true,&mut control);
+        let mut shared = 0usize;
+        for j in 0usize..64 {
+            if j > 0 { assert ids[j-1] < ids[j] && control[j-1] < control[j]; }
+            if contains(&control,ids[j]) { shared += 1; }
+        }
+        assert shared == 56;
+        for j in 0usize..4 {
+            let p = fixture(i*48+12*j+5);
+            for k in 0usize..2 {
+                let word = pairs::coordinate(&p,k);
+                assert contains(&ids,word) && !contains(&control,word);
+            }
+        }
+    }
+    assert ids[0] == 0x8d7857681bb4513 && control[0] == 0x6fd5f0377abf8b8;
+}

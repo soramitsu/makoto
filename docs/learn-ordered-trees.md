@@ -64,8 +64,8 @@ every feature and different second elements.
 
 ## Trees
 
-The [Rust comparison](../crates/makoto-learn/examples/tree_budget.rs)
-counts fits with an actual maximum depth of two. It checks the error-tree
+The [Makoto comparison](../selfhost/learn/trees/study.mkt)
+counts fits of depth at most two. It checks the error-tree
 trial even when the selector discarded it as a duplicate. An independent
 partition search checks feasibility on every eight-input table.
 
@@ -79,7 +79,7 @@ The original automatic search could already fit every table at some
 capacity. The new tree beat the previous automatic winner on estimated
 longest-path cost on 14,676 of the 65,536 tables. In 3,465 of those cases
 both maximum and total absolute error stayed the same or improved.
-See the [survey](learn-algorithms.md#comparison-with-the-greedy-rust-fitter)
+See the [survey](learn-algorithms.md#comparison-with-the-greedy-fitter)
 for the test families and pruning control.
 
 The [CLI driver](../examples/learn-general/tree_budget.py) compares the
@@ -114,7 +114,14 @@ in this run. Faster inference can cost more during learning.
 
 ## Reproduce
 
-Run from the repository root with Cargo, Python 3 and Clang installed.
+To reproduce the tree counts from the repository root, use a
+[bootstrapped seed](../selfhost/README.md#start-without-rust).
+
+```sh
+sh selfhost/learn/trees/check.sh target/selfhost/makoto-seed
+```
+
+The separate CLI comparisons require Cargo, Python 3 and Clang.
 Use separate build directories and keep both executables fixed for the
 comparison. The JSON reports retain the models, verification counts,
 command durations and raw paired timings. Both drivers warm up four times,
@@ -131,8 +138,6 @@ git archive c6591479 Cargo.toml Cargo.lock .cargo crates formal std |
     --target-dir "$work/base-target" -p kamotsu)
 cargo build --release --locked --offline --target-dir "$work/new-target" \
     -p kamotsu -p makotoc
-cargo run --release --locked --offline --target-dir "$work/new-target" \
-    -p makoto-learn --example tree_budget
 before="$work/base-target/release/kamotsu"
 tools="$work/new-target/release"
 python3 -B examples/learn-shapes/ordered.py --baseline "$before" \

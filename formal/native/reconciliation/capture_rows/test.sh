@@ -6,9 +6,8 @@ dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 0 ]; then
-    cp -R "$here/src" "$here/Kamotsu.toml" "$dir/"
-    "${KAMOTSU:-kamotsu}" --package "$dir" build >&2
-    bin=$dir/target/debug/capture_rows
+    bin=$dir/capture_rows
+    sh "$here/../receipt_build.sh" capture_rows "$bin"
 else
     bin=$1
 fi
@@ -44,12 +43,20 @@ jq -r '.cc_flags[]' "$dir/pins" | cmp "$dir/args" -
 "$bin" rust-flags >"$dir/args"
 jq -r '.flags[]' "$dir/pins" | cmp "$dir/args" -
 mkdir "$dir/run" "$dir/checked"
+reject 'capture probe missing or indirect main.rs' inputs "$dir/run"
 reject 'capture probe missing or indirect main.rs' snapshot "$dir/run" "$dir/checked"
 ln -s "$here/report.json" "$dir/run/main.rs"
+reject 'capture probe missing or indirect main.rs' inputs "$dir/run"
 reject 'capture probe missing or indirect main.rs' snapshot "$dir/run" "$dir/checked"
 rm "$dir/run/main.rs"
-cp "$here/report.json" "$dir/run/main.rs"
+cp "$here/report.json" "$dir/wrong.json"
+ln "$dir/wrong.json" "$dir/run/main.rs"
+reject 'capture probe different main.rs' inputs "$dir/run"
 reject 'capture probe different main.rs' snapshot "$dir/run" "$dir/checked"
+if CAPTURE_ROWS="$bin" bash "$here/../capture_probe.sh" --run "$dir/run" \
+    --report "$here/report.json" --independent --controls >"$dir/out" 2>"$dir/error"; then exit 1; fi
+grep -Fxq 'capture probe different main.rs' "$dir/error"
+test ! -s "$dir/out"
 
 # Golden stream from the independent reference, including raw live bytes,
 # capacities, growth cases, prefix ledgers, defects and both retries.
@@ -68,6 +75,20 @@ tail -c 24944 "$dir/columns" | cmp "$here/report.json" -
 jq -S -c . "$dir/chunks" >"$dir/ordered"
 test "$(digest "$dir/ordered")" = c76679c82f707f3d82c4cd092ee915dddc744be6ee7e1b13fbf745fc67b3363e
 if "$bin" check-chunks "$dir/columns"; then exit 1; fi
+
+# Repack the pinned columns independently of the reader's batch offsets.
+tools=${MAKOTO_TOOLS:-$here/../../../../target/selfhost}
+"$tools/makoto-seed" <"$here/pack.mkt" >"$dir/pack.c"
+cc -std=c11 -O2 -fwrapv -fno-strict-aliasing -Werror=return-type \
+    -Werror=incompatible-pointer-types "$dir/pack.c" -o "$dir/pack"
+"$dir/pack" <"$dir/columns" >"$dir/batches"
+"$bin" check-chunks "$dir/batches" >"$dir/observed"
+cmp "$dir/chunks" "$dir/observed"
+# Change the first live kind byte while preserving every header and length.
+printf '\377' | dd of="$dir/batches" bs=1 seek=72 conv=notrunc 2>/dev/null
+if "$bin" check-chunks "$dir/batches" >"$dir/out"; then exit 1; fi
+test ! -s "$dir/out"
+
 "$bin" summary "$here/report.json" >"$dir/summary"
 grep -qx 'Checked 576 edge cases and 1000000 retail rows' "$dir/summary"
 grep -qx 'Checked 26 defects with retries and 2 unchanged payments' "$dir/summary"

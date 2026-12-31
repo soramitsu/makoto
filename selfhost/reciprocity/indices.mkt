@@ -1,0 +1,173 @@
+// Integer coefficients in the order 1, x, y, z, x², xy, xz, y², yz, z².
+// The variables range over all naturals. The bound limits the polynomial
+// representation alone. Check valid before using equality as evidence.
+#[derive(Copy)]
+pub struct Index {
+    pub c: [i64; 10],
+}
+
+const LIMIT: i64 = 1000000;
+
+fn invalid() -> Index {
+    Index { c: [LIMIT+1; 10] }
+}
+
+pub fn valid(a: &Index) -> bool {
+    for i in 0usize..10 {
+        if a.c[i] < -LIMIT || a.c[i] > LIMIT { return false; }
+    }
+    true
+}
+
+pub fn constant(n: i64) -> Index {
+    if n < -LIMIT || n > LIMIT { return invalid(); }
+    let mut value = Index { c: [0i64; 10] };
+    value.c[0] = n;
+    value
+}
+
+pub fn variable(i: usize) -> Index {
+    if i >= 3 { return invalid(); }
+    let mut value = constant(0);
+    value.c[i+1] = 1;
+    value
+}
+
+// Sufficient certificate on natural inputs. Negative coefficients leave
+// the obligation open even if the polynomial happens to be nonnegative.
+pub fn nonnegative(a: &Index) -> bool {
+    if !valid(&a) { return false; }
+    for i in 0usize..10 {
+        if a.c[i] < 0 { return false; }
+    }
+    true
+}
+
+fn combine(a: &Index, b: &Index, sign: i64) -> Index {
+    if !valid(&a) || !valid(&b) { return invalid(); }
+    let mut out = constant(0);
+    for i in 0usize..10 { out.c[i] = a.c[i]+sign*b.c[i]; }
+    if !valid(&out) { return invalid(); }
+    out
+}
+
+pub fn plus(a: &Index, b: &Index) -> Index {
+    combine(&a, &b, 1)
+}
+
+pub fn sub(a: &Index, b: &Index) -> Index {
+    combine(&a, &b, -1)
+}
+
+fn degree(a: &Index) -> usize {
+    for i in 4usize..10 {
+        if a.c[i] != 0 { return 2; }
+    }
+    for i in 1usize..4 {
+        if a.c[i] != 0 { return 1; }
+    }
+    0
+}
+
+// Each output coefficient is a sum of at most four products, with
+// magnitude at most 4 * LIMIT². No higher terms may be discarded.
+pub fn times(a: &Index, b: &Index) -> Index {
+    if !valid(&a) || !valid(&b) || degree(&a)+degree(&b) > 2 { return invalid(); }
+    let mut out = constant(0);
+    out.c[0] = a.c[0]*b.c[0];
+    for i in 1usize..10 {
+        out.c[i] = a.c[0]*b.c[i]+a.c[i]*b.c[0];
+    }
+    let mut k = 4usize;
+    for i in 1usize..4 {
+        for j in i..4 {
+            out.c[k] += a.c[i]*b.c[j];
+            if i != j { out.c[k] += a.c[j]*b.c[i]; }
+            k += 1;
+        }
+    }
+    if !valid(&out) { return invalid(); }
+    out
+}
+
+// Simultaneous substitution. Skip absent monomials so a quadratic
+// replacement is allowed wherever the original variable occurs linearly.
+pub fn subst(a: &Index, x: &Index, y: &Index, z: &Index) -> Index {
+    if !valid(&a) || !valid(&x) || !valid(&y) || !valid(&z) { return invalid(); }
+    let v = [Index { c: x.c }, Index { c: y.c }, Index { c: z.c }];
+    let mut out = constant(a.c[0]);
+    let mut k = 4usize;
+    for i in 0usize..3 {
+        let scalar = constant(a.c[i+1]);
+        let left = v[i];
+        let term = times(&scalar, &left);
+        out = plus(&out, &term);
+        for j in i..3 {
+            if a.c[k] != 0 {
+                let right = v[j];
+                let pair = times(&left, &right);
+                let weight = constant(a.c[k]);
+                let product = times(&weight, &pair);
+                out = plus(&out, &product);
+            }
+            k += 1;
+        }
+    }
+    out
+}
+
+#[test]
+fn coefficient_order() {
+    let a = Index { c: [1i64,2,3,-4,0,0,0,0,0,0] };
+    let b = Index { c: [5i64,6,-7,8,0,0,0,0,0,0] };
+    let expected = Index { c: [5i64,16,8,-12,12,4,-8,-21,52,-32] };
+    assert times(&a, &b) == expected && times(&b, &a) == expected;
+    let x = variable(0);
+    let y = variable(1);
+    let z = variable(2);
+    assert subst(&expected, &x, &y, &z) == expected;
+    let swapped = Index { c: [5i64,-12,8,16,-32,52,-8,-21,4,12] };
+    assert subst(&expected, &z, &y, &x) == swapped;
+    let zero = constant(0);
+    assert subst(&x, &expected, &zero, &zero) == expected;
+    assert sub(&expected, &expected) == zero;
+    assert !nonnegative(&expected) && nonnegative(&zero);
+}
+
+#[test]
+fn pentagonal_step() {
+    // 2E(x) = 3x²−x. The difference 2E(x+1)−2E(x) is 6x+2.
+    let e = Index { c: [0i64,-1,0,0,3,0,0,0,0,0] };
+    let x = variable(0);
+    let one = constant(1);
+    let next = plus(&x, &one);
+    let shifted = subst(&e, &next, &x, &x);
+    let delta = sub(&shifted, &e);
+    let expected = Index { c: [2i64,6,0,0,0,0,0,0,0,0] };
+    assert delta == expected && nonnegative(&delta);
+}
+
+#[test]
+fn reject_unrepresentable() {
+    let zero = constant(0);
+    let one = constant(1);
+    let high = constant(LIMIT);
+    let low = constant(-LIMIT);
+    assert valid(&high) && valid(&low);
+    let large = plus(&high, &one);
+    let small = sub(&low, &one);
+    let excessive = times(&high, &high);
+    assert !valid(&large) && !valid(&small) && !valid(&excessive);
+    let x = variable(0);
+    let square = times(&x, &x);
+    let cube = times(&square, &x);
+    let fourth = subst(&square, &square, &zero, &zero);
+    assert !valid(&cube) && !valid(&fourth);
+    let missing = variable(3);
+    let bad = Index { c: [i64::MAX; 10] };
+    let canceled = sub(&bad, &bad);
+    let scaled = times(&zero, &cube);
+    let ignored = subst(&one, &zero, &missing, &zero);
+    assert !valid(&missing) && !nonnegative(&bad);
+    assert !valid(&canceled) && !valid(&scaled) && !valid(&ignored);
+}

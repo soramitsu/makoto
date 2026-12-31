@@ -1,0 +1,237 @@
+// Interpolate y^2 = F(x) = (1+ax)(1+bx)(1+cx) by a quadratic through
+// three signed ordinates. The fourth intersection follows from Vieta.
+// The signs of the three ordinates matter only up to simultaneous reversal.
+#[derive(Copy)]
+pub struct Ratio { pub n: BigInt, pub d: BigInt }
+
+#[derive(Copy)]
+pub struct Node { x: fraction::Q, y: BigInt }
+
+// sqrt((n*p+d*q)*d*q) when (1+n*p/(d*q)) is a rational square.
+pub fn scaled_root(a: fraction::Q, x: fraction::Q) -> BigInt {
+    let d = a.d*x.d;
+    let n = d+a.n*x.n;
+    let g = fraction::gcd(n,d);
+    let r = fraction::root(n/g);
+    let s = fraction::root(d/g);
+    assert r >= 0 && s >= 0;
+    (g as BigInt)*(r as BigInt)*(s as BigInt)
+}
+
+// Store y = D*q^2*sqrt(F(p/q)), where D is the product of denominators
+// of a,b,c. Its square is integral and the root is rational.
+pub fn node(triple: &[u64], x: fraction::Q) -> Node {
+    let mut product = 1BigInt;
+    for i in 0usize..3 { product *= scaled_root(fraction::read(&triple,i),x); }
+    let q = x.d as BigInt;
+    assert product%q == 0;
+    Node { x: x, y: product/q }
+}
+
+pub fn signed(t: Node, neg: bool) -> Node {
+    Node { x: t.x, y: if neg { -t.y } else { t.y } }
+}
+
+fn determinant(x: Node, y: Node) -> BigInt {
+    (x.x.n*y.x.d-x.x.d*y.x.n) as BigInt
+}
+
+fn cross(x: Node, y: Node) -> BigInt {
+    (x.x.n*y.x.d+x.x.d*y.x.n) as BigInt
+}
+
+fn bottom(x: Node, y: Node) -> BigInt { (x.x.d*y.x.d) as BigInt }
+
+pub fn cubic(triple: &[u64]) -> Ratio {
+    let mut n = 1BigInt;
+    let mut d = 1BigInt;
+    for i in 0usize..3 {
+        let a = fraction::read(&triple,i);
+        n *= a.n as BigInt;
+        d *= a.d as BigInt;
+    }
+    Ratio { n: n, d: d }
+}
+
+pub fn fourth(abc: Ratio, x: Node, y: Node, z: Node) -> Ratio {
+    let xy = determinant(x,y);
+    let xz = determinant(x,z);
+    let yz = determinant(y,z);
+    let delta = xy*xz*yz;
+    assert delta != 0;
+    // Lagrange interpolation gives Q(t)=(U*t^2 - V*t + C)/(D*delta).
+    let a = x.y*yz;
+    let b = y.y*xz;
+    let c = z.y*xy;
+    let u = a*bottom(y,z)-b*bottom(x,z)+c*bottom(x,y);
+    if u == 0 { return Ratio { n: 0, d: 0 }; }
+    let v = a*cross(y,z)-b*cross(x,z)+c*cross(x,y);
+    let den = bottom(x,y)*(z.x.d as BigInt);
+    let num = cross(x,y)*(z.x.d as BigInt)+bottom(x,y)*(z.x.n as BigInt);
+    let sum = abc.n*abc.d*delta*delta+2*u*v;
+    Ratio { n: sum*den-u*u*num, d: u*u*den }
+}
+
+// Match the constant, linear and quadratic terms at one node instead.
+// With X=(p+t)/q, clear the common denominator of F(X) to get H(t).
+// If Y^2=H(0), then Q(t)=Y+h1*t/(2Y)+theta*t^2/(8Y^3) makes
+// Q(t)^2-H(t) vanish to order three. The remaining root is rational.
+pub fn osculate(triple: &[u64], x: fraction::Q) -> Ratio {
+    let a = fraction::read(&triple,0);
+    let b = fraction::read(&triple,1);
+    let c = fraction::read(&triple,2);
+    let u = (a.d*x.d+a.n*x.n) as BigInt;
+    let v = (b.d*x.d+b.n*x.n) as BigInt;
+    let w = (c.d*x.d+c.n*x.n) as BigInt;
+    let r = a.n as BigInt;
+    let s = b.n as BigInt;
+    let t = c.n as BigInt;
+    let h0 = u*v*w;
+    let h1 = r*v*w+u*s*w+u*v*t;
+    let h2 = r*s*w+r*v*t+u*s*t;
+    let h3 = r*s*t;
+    let theta = 4*h0*h2-h1*h1;
+    if theta == 0 || h0 == 0 { return Ratio { n: 0, d: 0 }; }
+    let shift = 64*h0*h0*h0*h3-8*h0*h1*theta;
+    Ratio { n: (x.n as BigInt)*theta*theta+shift, d: (x.d as BigInt)*theta*theta }
+}
+
+pub fn member(x: Ratio, a: fraction::Q) -> bool {
+    x.n*(a.d as BigInt) == x.d*(a.n as BigInt)
+}
+
+// Early stopping is safe: any nonzero remainder still bounds the gcd.
+pub fn large(x: Ratio) -> bool {
+    let mut a = if x.n < 0 { -x.n } else { x.n };
+    let mut b = x.d;
+    let top = if a < b { b } else { a };
+    while b != 0 {
+        if b*1000000 < top { return true; }
+        let r = a%b;
+        a = b;
+        b = r;
+    }
+    a*1000000 < top
+}
+
+pub fn reduced(x: Ratio) -> Ratio {
+    let mut a = if x.n < 0 { -x.n } else { x.n };
+    let mut b = x.d;
+    while b != 0 {
+        let r = a%b;
+        a = b;
+        b = r;
+    }
+    Ratio { n: x.n/a, d: x.d/a }
+}
+
+pub fn root(x: BigInt) -> BigInt {
+    if x < 0 { return -1; }
+    if x <= 1 { return x; }
+    let mut bits = 1u32;
+    while (x >> (2*bits)) != 0 { bits += 16; }
+    let mut a = 1BigInt << bits;
+    while true {
+        let b = (a+x/a) >> 1;
+        if b >= a { break; }
+        a = b;
+    }
+    if a*a == x { a } else { -1 }
+}
+
+pub fn square(x: BigInt) -> bool { root(x) >= 0 }
+
+// A/B is a rational square exactly when A*B is an integer square.
+pub fn edge(x: Ratio, a: fraction::Q, masks: &[u64]) -> bool {
+    let d = x.d*(a.d as BigInt);
+    let n = d+x.n*(a.n as BigInt);
+    if n < 0 { return false; }
+    let product = n*d;
+    for i in 0usize..masks.len() {
+        let p = masks[i] >> 56;
+        let r = (product%(p as BigInt)) as u32;
+        if (masks[i] & (1u64 << r)) == 0 { return false; }
+    }
+    square(product)
+}
+
+// Recheck finalists by cancelling the two cross factors first and testing
+// numerator and denominator separately with binary search.
+pub fn binary_square(x: BigInt) -> bool {
+    if x < 0 { return false; }
+    let mut lo = 0BigInt;
+    let mut hi = 1BigInt;
+    while hi*hi <= x { hi = hi << 1; }
+    while hi-lo > 1 {
+        let mid = (lo+hi) >> 1;
+        if mid*mid <= x { lo = mid; } else { hi = mid; }
+    }
+    lo*lo == x
+}
+
+pub fn confirm(x: Ratio, a: fraction::Q) -> bool {
+    let magnitude = fraction::abs(a.n);
+    let g = fraction::gcd((x.n%(a.d as BigInt)) as i128,a.d);
+    let h = fraction::gcd((x.d%(magnitude as BigInt)) as i128,magnitude);
+    let d = (x.d/(h as BigInt))*((a.d/g) as BigInt);
+    let n = d+(x.n/(g as BigInt))*((a.n/h) as BigInt);
+    binary_square(d) && binary_square(n)
+}
+
+pub fn filters() -> Vec<u64> uses alloc {
+    let p = [53usize,47,43,41,37,31,29,23,19,17,13,11];
+    let mut masks: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut masks,12);
+    for i in 0usize..12 {
+        let mut mask = (p[i] as u64) << 56;
+        for j in 0usize..p[i] { mask = mask | (1u64 << ((j*j%p[i]) as u32)); }
+        vec_push(&mut masks,mask);
+    }
+    masks
+}
+
+#[test]
+fn big_squares() uses alloc {
+    let a = (1BigInt << 190)-123;
+    assert square(a*a) && !square(a*a-1) && !square(-1) && square(0);
+    assert !large(Ratio { n: 1000000*a, d: a });
+    assert large(Ratio { n: a, d: 1000001*a });
+    let m = filters();
+    assert edge(Ratio { n: 8*a, d: a },fraction::reduced(3,1),&m);
+    assert !edge(Ratio { n: 7*a, d: a },fraction::reduced(3,1),&m);
+}
+
+#[test]
+fn independent_linear_coefficient() {
+    // Anchors 1,3,120 have ordinates 1,465,1307039 at 0,8,1680.
+    // Independently solve for A,B in Q=1+A*t^2+B*t and compare via the
+    // linear term of Q^2-F, rather than the cubic term used by fourth.
+    let triple = [1u64,1,3,1,120,1];
+    let x = node(&triple,fraction::zero());
+    let y = node(&triple,fraction::reduced(8,1));
+    let z = node(&triple,fraction::reduced(1680,1));
+    assert x.y == 1 && y.y == 465 && z.y == 1307039;
+    let den = 8BigInt*1680*1672;
+    for s in 0usize..4 {
+        let b = signed(y,s%2 == 1);
+        let c = signed(z,s >= 2);
+        let a_num = 8*(c.y-1)-1680*(b.y-1);
+        let b_num = 1672*1680*(b.y-1)-8*a_num;
+        let hit = reduced(fourth(cubic(&triple),x,b,c));
+        assert hit.n*8*1680*a_num*a_num == hit.d*den*(124*den-2*b_num);
+        for j in 0usize..3 { assert confirm(hit,fraction::read(&triple,j)); }
+    }
+}
+
+#[test]
+fn contact_and_mixed_signs() {
+    // For 1,3,8 at zero, (1+6t-t^2/2)^2 - F(t) = t^3*(t-120)/4.
+    let anchors = [1u64,1,3,1,8,1];
+    let hit = reduced(osculate(&anchors,fraction::zero()));
+    assert hit.n == 120 && hit.d == 1;
+    let mut seed = [0u64;12];
+    assert families::olive(28,19,&mut seed);
+    let point = reduced(osculate(&seed[0..6],fraction::read(&seed,3)));
+    assert point.n > (1BigInt << 62) || point.n < -(1BigInt << 62) || point.d > (1BigInt << 62);
+    for j in 0usize..3 { assert confirm(point,fraction::read(&seed,j)); }
+}

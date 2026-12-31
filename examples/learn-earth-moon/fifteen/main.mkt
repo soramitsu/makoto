@@ -1,0 +1,240 @@
+// D is the triangle-free component of the complement of a
+// fourteen-vertex critical graph. Omit its three isolates.
+fn bit(i: usize) -> u64 { 1u64 << (i as u32) }
+
+fn count(s: u64) -> usize {
+    let mut m = s;
+    let mut n = 0usize;
+    while m != 0 {
+        m = m & (m-1);
+        n += 1;
+    }
+    n
+}
+
+fn insert(g: &mut [u64], a: usize, b: usize) {
+    g[a] = g[a] | bit(b);
+    g[b] = g[b] | bit(a);
+}
+
+// The C5 plus K3,3 form of the equality case in FIFTEEN.md.
+fn component(r: usize, g: &mut [u64]) {
+    for i in 0usize..5 { insert(&mut g,i,(i+1)%5); }
+    for a in 5usize..8 {
+        insert(&mut g,a,0);
+        insert(&mut g,a,2);
+        for b in 8usize..11 { insert(&mut g,a,b); }
+    }
+    for b in 8usize..11 {
+        insert(&mut g,b,1);
+        insert(&mut g,b,if b < 8+r { 3usize } else { 4usize });
+    }
+}
+
+fn independent(g: &[u64], eligible: u64, k: usize) -> bool {
+    if k == 0 { return true; }
+    if count(eligible) < k { return false; }
+    let mut rest = eligible;
+    for i in 0usize..g.len() {
+        if (rest & bit(i)) == 0 { continue; }
+        rest = rest ^ bit(i);
+        if independent(&g,rest & (4095 ^ g[i]),k-1) { return true; }
+    }
+    false
+}
+
+// Pair all but one of the eleven vertices. Every pair in an
+// extendible partition is an obstruction to being rainbow.
+fn pair(g: &[u64], free: u64, t: u64, extend: bool, possible: &mut [u64]) -> usize {
+    if free == 0 { return if extend { 1usize } else { 0usize }; }
+    let mut a = 0usize;
+    while (free & bit(a)) == 0 { a += 1; }
+    let rest = free ^ bit(a);
+    let mut ways = 0usize;
+    for b in a+1..11 {
+        if (g[a] & rest & bit(b)) == 0 { continue; }
+        let ok = extend || ((t & bit(a)) != 0 && (t & bit(b)) != 0);
+        let n = pair(&g,rest ^ bit(b),t,ok,&mut possible);
+        if n > 0 { insert(&mut possible,a,b); }
+        ways += n;
+    }
+    ways
+}
+
+fn clashes(g: &[u64], t: u64, possible: &mut [u64]) -> usize {
+    let mut ways = 0usize;
+    for u in 0usize..11 {
+        let join = (t & bit(u)) != 0;
+        let n = pair(&g,2047 ^ bit(u),t,join,&mut possible);
+        if join {
+            assert n > 0;
+            insert(&mut possible,u,11);
+        }
+        ways += n;
+    }
+    ways
+}
+
+// Reference. Assign six colors directly to the original graph,
+// starting with the added vertex. No matching or pruning by K9.
+fn compatible(g: &[u64], i: usize, j: usize, t: u64) -> bool {
+    if i == 11 { return (t & bit(j)) != 0; }
+    if j == 11 { return (t & bit(i)) != 0; }
+    (g[i] & bit(j)) != 0
+}
+
+fn colors(g: &[u64], t: u64, left: usize, used: usize, c: &mut [usize], out: &mut [u64], singles: &mut [u64]) -> usize {
+    if left == 0 {
+        assert used == 6;
+        for i in 0usize..12 {
+            let mut alone = true;
+            for j in 0usize..12 {
+                if i != j && c[i] == c[j] { alone = false; out[i] = out[i] | bit(j); }
+            }
+            if alone { singles[0] = singles[0] | bit(i); }
+        }
+        return 1;
+    }
+    let v = left-1;
+    let stop = if used == 6 { 6usize } else { used+1 };
+    let mut total = 0usize;
+    for color in 0usize..stop {
+        let mut ok = true;
+        for j in left..12 {
+            if c[j] == color && !compatible(&g,v,j,t) { ok = false; break; }
+        }
+        if !ok { continue; }
+        c[v] = color;
+        let n = if color == used { used+1 } else { used };
+        total += colors(&g,t,v,n,&mut c,&mut out,&mut singles);
+    }
+    total
+}
+
+fn clique(g: &[u64], t: u64) -> bool {
+    // Try each possible omission among the six neighbors in the component.
+    for skip in 0usize..11 {
+        if (t & bit(skip)) != 0 { continue; }
+        let mut ok = true;
+        for i in 0usize..11 {
+            if i == skip || (t & bit(i)) != 0 { continue; }
+            for j in i+1..11 {
+                if j != skip && (t & bit(j)) == 0 && compatible(&g,i,j,t) { ok = false; }
+            }
+        }
+        if ok { return true; }
+    }
+    false
+}
+
+fn audit(g: &[u64], t: u64, totals: &mut [usize]) {
+    let mut possible = [0u64;12];
+    let ways = clashes(&g,t,&mut possible);
+    let mut c = [0usize;12];
+    let mut direct = [0u64;12];
+    let mut singles = [0u64;1];
+    let n = colors(&g,t,12,0,&mut c,&mut direct,&mut singles);
+    assert n >= ways && ways > 0;
+    let mut unseen = 0usize;
+    for v in 0usize..12 {
+        assert possible[v] == direct[v];
+        unseen += count(g[v] & (4095 ^ possible[v]));
+    }
+    let forbidden = clique(&g,t);
+    assert forbidden == independent(&g,2047 ^ t,5);
+    totals[0] += 1;
+    if unseen > 0 { totals[1] += 1; }
+    if forbidden { totals[2] += 1; return; }
+    totals[3] += 1;
+    totals[4] += ways;
+    totals[5] += n;
+    if unseen > 0 { totals[6] += 1; }
+    if independent(&possible,4095,6) { totals[7] += 1; }
+}
+
+
+// The 22-edge problem requires two vertices of T which cannot
+// be singletons after extension. Here T has size six, not five.
+fn required(g: &[u64], t: u64, totals: &mut [usize]) {
+    let mut blocked = 0u64;
+    for y in 0usize..11 {
+        if (bit(y) & t) == 0 { continue; }
+        let mut temp = [0u64;12];
+        if pair(&g,2047 ^ bit(y),t,false,&mut temp) == 0 {
+            blocked = blocked | bit(y);
+        }
+    }
+    let mut c = [0usize;12];
+    let mut direct = [0u64;12];
+    let mut singles = [0u64;1];
+    assert colors(&g,t,12,0,&mut c,&mut direct,&mut singles) > 0;
+    assert (t & (4095 ^ singles[0])) == blocked;
+    totals[0] += 1;
+    let eligible = 2047 ^ t;
+    let mut edges = 0usize;
+    for v in 0usize..11 {
+        if (bit(v) & eligible) != 0 { edges += count(g[v] & eligible); }
+    }
+    assert (edges == 0) == independent(&g,eligible,5);
+    if edges == 0 { totals[1] += 1; return; }
+    if blocked == 0 { totals[2] += 1; }
+    if count(blocked) == 1 { totals[3] += 1; }
+    if count(blocked) >= 2 { totals[4] += 1; }
+}
+
+fn row(r: usize, totals: &[usize]) uses io {
+    print_uint(r as u64);
+    for i in 0usize..totals.len() { print_str(" "); print_uint(totals[i] as u64); }
+    println();
+}
+
+fn main() -> u8 uses io {
+    print_str("# r choices lost_before_K9 K9 admissible matchings extensions lost_after_K9 rainbow"); println();
+    for r in 0usize..4 {
+        let mut g = [0u64;12];
+        component(r,&mut g);
+        let mut totals = [0usize;8];
+        for t in 1u64..2048 {
+            if count(t) == 5 { audit(&g,t,&mut totals); }
+        }
+        row(r,&totals);
+        assert totals[0] == 462 && totals[6] == 0 && totals[7] == 0;
+    }
+    print_str("# r choices K9 zero_blocked one_blocked multiple_blocked"); println();
+    for r in 0usize..4 {
+        let mut g = [0u64;12];
+        component(r,&mut g);
+        let mut totals = [0usize;5];
+        for t in 1u64..2048 {
+            if count(t) == 6 { required(&g,t,&mut totals); }
+        }
+        row(r,&totals);
+        assert totals[0] == 462 && totals[3] > 0 && totals[4] == 0;
+    }
+    0
+}
+
+#[test]
+fn controls() {
+    let mut g = [0u64;12];
+    component(0,&mut g);
+    let mut total = 0usize;
+    for i in 0usize..11 {
+        assert count(g[i]) <= 5;
+        total += count(g[i]);
+        for j in 0usize..11 {
+            if (g[i] & bit(j)) != 0 { assert (g[i] & g[j]) == 0; }
+        }
+    }
+    assert total == 52;
+    let mut c = [0u64;12];
+    // This deliberately inadmissible attachment has a pair that
+    // cannot share a color, as well as a forbidden nine-clique.
+    assert clique(&g,118);
+    assert clashes(&g,118,&mut c) > 0;
+    assert (g[2] & bit(7)) != 0 && (c[2] & bit(7)) == 0;
+    assert independent(&c,4095,6);
+    let mut totals = [0usize;8];
+    audit(&g,31,&mut totals);
+    assert totals[3] == 1 && totals[6] == 0 && totals[7] == 0;
+}

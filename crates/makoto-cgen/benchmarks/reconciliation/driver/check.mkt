@@ -1,0 +1,556 @@
+// The package self-check: exhaustive boundary sets, targeted defects and
+// randomized ledgers. Each comparison holds the kernel against the receipt
+// rules, the column rules and plain sums.
+use corpus::Columns;
+use corpus::Receipt;
+use corpus::Rng;
+use corpus::Sums;
+use reference::Stop;
+use port::Window;
+
+pub struct Tally { pub cases: u64, pub failures: u64 }
+
+fn expect(t: &mut Tally, ok: bool, what: &[u8]) uses io {
+    t.cases += 1;
+    if !ok {
+        t.failures += 1;
+        if t.failures <= 12 {
+            print_str("MISMATCH ");
+            print_bytes(&what);
+            println();
+        }
+    }
+}
+
+fn stops(a: &Stop, accepted: usize, code: u8) -> bool { a.accepted == accepted && a.code == code }
+
+fn fits(a: u128, b: u128) -> bool { a <= corpus::MAX128 - b }
+
+// One ledger recorded three ways from empty totals and closed into an
+// empty window. A position marks the only injected defect.
+fn ledger(t: &mut Tally, rows: &[Receipt], chunk: usize, defect: Option<usize>) uses alloc, io {
+    let cols = corpus::columns(&rows);
+    let zero = corpus::zero();
+    let mut words = native::totals(&zero);
+    let got = native::record_all(&mut words, &cols, chunk);
+    let mk = native::sums(&words);
+    let mut book = corpus::zero();
+    let port = port::record(&mut book, &rows);
+    let mut sums = corpus::zero();
+    let want = reference::record(reference::ORIGINAL, &mut sums, &cols, 0, rows.len());
+    expect(&mut t, stops(&got, port.accepted, port.code) && corpus::same(&mk, &book), b"ledger against receipts");
+    expect(&mut t, stops(&got, want.accepted, want.code) && corpus::same(&mk, &sums), b"ledger against columns");
+    let mut n = got.accepted;
+    if n > rows.len() { n = rows.len(); }
+    let prefix = corpus::prefix(&rows, n);
+    expect(&mut t, corpus::same(&mk, &prefix), b"ledger against its accepted prefix");
+    match defect {
+        Some(pos) => { expect(&mut t, got.accepted == pos && got.code != 0, b"ledger defect position"); }
+        None => {}
+    }
+    expect(&mut t, mk.collected + mk.waived == mk.scheduled, b"ledger conservation");
+    let mut window = [0u64; 7];
+    let mut book_window = Window { collected: 0, waived: 0 };
+    let closed = port::close(&book, &mut book_window);
+    let ok = native::close(&words, &mut window);
+    let mut fine = ok == closed;
+    if fine && ok {
+        let collected = native::wide(window[3], window[4]);
+        let waived = native::wide(window[5], window[6]);
+        fine = collected == book_window.collected && waived == book_window.waived && fits(collected, waived)
+            && collected + waived == native::wide(window[1], window[2]) && window[0] == 1;
+    }
+    expect(&mut t, fine, b"ledger window");
+}
+
+fn sums(m: u64, s: u128, c: u128, w: u128, p: u64, q: u128, f: u128) -> Sums {
+    Sums { maintenance: m, scheduled: s, collected: c, waived: w, payments: p, qualifying: q, fees: f }
+}
+
+// Record from empty totals. Returns the sums and the stop.
+fn fresh(rows: &[Receipt], after: &mut Sums) -> Stop uses alloc {
+    let cols = corpus::columns(&rows);
+    let mut words = [0u64; 12];
+    let got = native::record_all(&mut words, &cols, 65535);
+    let mk = native::sums(&words);
+    corpus::store(&mut after, &mk);
+    got
+}
+
+fn refusal(t: &mut Tally, extra: &mut Tally, row: &[Receipt], code: u8) uses alloc, io {
+    let none = corpus::zero();
+    let mut mk = corpus::zero();
+    let got = fresh(&row, &mut mk);
+    let mut book = corpus::zero();
+    let port = port::record(&mut book, &row);
+    expect(&mut t, stops(&got, 0, code) && corpus::same(&mk, &none), b"rejected vector");
+    expect(&mut extra, stops(&got, port.accepted, port.code), b"rejected vector in the receipt rules");
+}
+
+fn clip(t: &mut Tally, block: u64, expires: u64, valid: bool) uses io {
+    let m = corpus::MONTH;
+    let e = corpus::MONTH_END;
+    let ok = native::payment_window(m, e, block, expires, corpus::TTL) == valid
+        && port::payment_window(m, e, block, expires, corpus::TTL) == valid;
+    expect(&mut t, ok, b"month clip vector");
+}
+
+fn life(t: &mut Tally, expires: u64, block: u64, valid: bool) uses io {
+    let ok = native::lifetime(expires, block, corpus::TTL) == valid
+        && port::lifetime(expires, block, corpus::TTL) == valid;
+    expect(&mut t, ok, b"lifetime vector");
+}
+
+// The cases of the production unit tests. The later vectors count
+// separately, so the total stays comparable with the archived runs.
+fn vectors(t: &mut Tally, extra: &mut Tally) uses alloc, io {
+    let upkeep = [corpus::maintenance(100, 30), corpus::maintenance(100, 0)];
+    let mut mk = corpus::zero();
+    let got = fresh(&upkeep, &mut mk);
+    let want = sums(2, 200, 30, 170, 0, 0, 0);
+    expect(&mut t, stops(&got, 2, 0) && corpus::same(&mk, &want), b"maintenance vectors");
+    let cols = corpus::columns(&upkeep);
+    let mut rf = corpus::zero();
+    let stop = reference::record(reference::ORIGINAL, &mut rf, &cols, 0, 2);
+    expect(&mut extra, stops(&stop, 2, 0) && corpus::same(&rf, &mk), b"reference waived credit");
+    let fees = [corpus::payment(20, 3), corpus::payment(0, 3)];
+    let mut paid = corpus::zero();
+    let end = fresh(&fees, &mut paid);
+    let due = sums(0, 0, 0, 0, 2, 6, 20);
+    expect(&mut t, stops(&end, 2, 0) && corpus::same(&paid, &due), b"payment vectors");
+    let mut waived = corpus::payment(10, 3);
+    waived.scheduled = 20;
+    waived.waived = 10;
+    let waived_row = [waived];
+    refusal(&mut t, &mut extra, &waived_row, 3);
+    let mut short = corpus::maintenance(100, 30);
+    short.scheduled = 99;
+    let short_row = [short];
+    refusal(&mut t, &mut extra, &short_row, 1);
+    let mut hashed = corpus::maintenance(100, 30);
+    hashed.hash = true;
+    let hashed_row = [hashed];
+    refusal(&mut t, &mut extra, &hashed_row, 2);
+    let m = corpus::MONTH;
+    life(&mut t, m, m, false);
+    life(&mut t, m - 1, m, false);
+    life(&mut t, m + 1, m, true);
+    life(&mut t, m + corpus::TTL, m, true);
+    life(&mut t, m + corpus::TTL + 1, m, false);
+    life(&mut t, corpus::MAX64, corpus::MAX64 - 1, true);
+    let e = corpus::MONTH_END;
+    clip(&mut t, e - 1, e, true);
+    clip(&mut t, e, e, false);
+    clip(&mut t, e - 1, e + 1, false);
+}
+
+// One row from empty totals through both kernel entries and both rules.
+fn single(t: &mut Tally, k: u8, s: u64, c: u64, w: u64, n: u64, ac: u64, af: u64, f: u8,
+          with_port: bool, variant: u64) uses io {
+    let ck = [k];
+    let cs = [s];
+    let cc = [c];
+    let cw = [w];
+    let cn = [n];
+    let ca = [ac];
+    let cg = [af];
+    let cf = [f];
+    let mut batch = [0u64; 12];
+    let got = native::raw(&mut batch, &ck, &cs, &cc, &cw, &cn, &ca, &cg, &cf);
+    let mut one = [0u64; 12];
+    let code = native::one(&mut one, k, s, c, w, n, ac, af, f);
+    let mut equal = code == got.code;
+    for i in 0usize..12 { if one[i] != batch[i] { equal = false; } }
+    expect(&mut t, equal, b"single entry against batch");
+    let mk = native::sums(&batch);
+    let mut rf = corpus::zero();
+    let want = reference::rows(&mut rf, reference::ORIGINAL, &ck, &cs, &cc, &cw, &cn, &ca, &cg, &cf);
+    expect(&mut t, stops(&got, want.accepted, want.code) && corpus::same(&mk, &rf), b"single row against columns");
+    let accepted = got.accepted == 1;
+    let conserved = k <= 1 && (c as u128) + (w as u128) == (s as u128);
+    expect(&mut t, (got.code == 0) == accepted && (got.code != 0 || conserved), b"accepted without conservation");
+    if with_port {
+        let row = [corpus::of_row(k, s, c, w, n, ac, af, f, variant)];
+        let mut book = corpus::zero();
+        let port = port::record(&mut book, &row);
+        expect(&mut t, stops(&got, port.accepted, port.code) && corpus::same(&mk, &book), b"single row against receipts");
+    }
+}
+
+fn singles(t: &mut Tally) -> u64 uses io {
+    let amounts = [0u64, 1, 2, 99, 100, 0xfffffffffffffffe, 0xffffffffffffffff];
+    let counts = [0u64, 1, 3, 0xffffffffffffffff];
+    let mut rows = 0u64;
+    for k in 0u8..2 {
+        for f in 0u8..16 {
+            for si in 0usize..7 {
+                for ci in 0usize..7 {
+                    for wi in 0usize..7 {
+                        for ni in 0usize..4 {
+                            for shape in 0u64..4 {
+                                let n = counts[ni];
+                                let c = amounts[ci];
+                                let ac = n +% (shape >> 1);
+                                let af = c ^ (shape & 1);
+                                single(&mut t, k, amounts[si], c, amounts[wi], n, ac, af, f, true, rows);
+                                rows += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Unknown kinds, and flag bytes whose four high bits carry no meaning.
+    let kinds = [0u8, 1, 2, 3, 255];
+    let small = [0u64, 1, 0xffffffffffffffff];
+    for ki in 0usize..5 {
+        for flag in 0u64..256 {
+            for si in 0usize..3 {
+                for ci in 0usize..3 {
+                    for wi in 0usize..3 {
+                        for n in 0u64..2 {
+                            let k = kinds[ki];
+                            let c = small[ci];
+                            single(&mut t, k, small[si], c, small[wi], n, n, c, flag as u8, k <= 1, rows);
+                            rows += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
+
+// Column i keeps lengths[i] rows.
+fn shaped(c: &Columns, seed: &Sums, lengths: &[usize], words: &mut [u64]) -> Stop {
+    let start = native::totals(&seed);
+    for i in 0usize..12 { words[i] = start[i]; }
+    native::raw(&mut words, &c.kind[0..lengths[0]], &c.scheduled[0..lengths[1]], &c.collected[0..lengths[2]],
+                &c.waived[0..lengths[3]], &c.count[0..lengths[4]], &c.assessed_count[0..lengths[5]],
+                &c.assessed_fee[0..lengths[6]], &c.flags[0..lengths[7]])
+}
+
+fn shapes(t: &mut Tally, rng: &mut Rng) uses alloc, io {
+    let seed = sums(5, 500, 400, 100, 6, 9, 60);
+    let mut c = corpus::empty();
+    for i in 0usize..65536 {
+        let r = corpus::receipt(&mut rng);
+        corpus::push(&mut c, &r);
+    }
+    let mut words = [0u64; 12];
+    let none = [0usize; 8];
+    let got = shaped(&c, &seed, &none, &mut words);
+    let mk = native::sums(&words);
+    expect(&mut t, stops(&got, 0, 0) && corpus::same(&mk, &seed), b"empty batch");
+    let full = [65535usize; 8];
+    let got = shaped(&c, &seed, &full, &mut words);
+    let mk = native::sums(&words);
+    let mut rf = corpus::snapshot(&seed);
+    let want = reference::record(reference::ORIGINAL, &mut rf, &c, 0, 65535);
+    expect(&mut t, stops(&got, want.accepted, want.code) && corpus::same(&mk, &rf) && got.code == 0, b"65,535-row batch");
+    let over = [65536usize; 8];
+    let got = shaped(&c, &seed, &over, &mut words);
+    let mk = native::sums(&words);
+    expect(&mut t, stops(&got, 0, 7) && corpus::same(&mk, &seed), b"65,536-row batch must be refused whole");
+    for short in 0usize..8 {
+        let mut lengths = [100usize; 8];
+        lengths[short] = 99;
+        let got = shaped(&c, &seed, &lengths, &mut words);
+        let mk = native::sums(&words);
+        expect(&mut t, stops(&got, 0, 7) && corpus::same(&mk, &seed), b"short column must be refused whole");
+    }
+}
+
+fn wide(edge: u64) -> u128 {
+    if edge == 0 { return 0; }
+    if edge == 1 { return corpus::MAX128 - 100; }
+    corpus::MAX128
+}
+
+fn counter(edge: u64) -> u64 {
+    if edge == 0 { return 0; }
+    if edge == 1 { return corpus::MAX64 - 1; }
+    corpus::MAX64
+}
+
+struct Overflow { refused: u64, uneven: u64 }
+
+fn overflow(t: &mut Tally) -> Overflow uses alloc, io {
+    let max = corpus::MAX64;
+    let receipts = [corpus::maintenance(100, 30), corpus::maintenance(1, 1), corpus::maintenance(1, 0),
+                    corpus::maintenance(max, max), corpus::maintenance(0, 0), corpus::payment(20, 3),
+                    corpus::payment(0, 1), corpus::payment(max, max)];
+    let mut seen = Overflow { refused: 0, uneven: 0 };
+    for i in 0u64..2187 {
+        let seed = sums(counter(i % 3), wide(i / 3 % 3), wide(i / 9 % 3), wide(i / 27 % 3),
+                        counter(i / 81 % 3), wide(i / 243 % 3), wide(i / 729 % 3));
+        for j in 0usize..8 {
+            let cols = corpus::columns(&receipts[j..j + 1]);
+            let mut words = native::totals(&seed);
+            let got = native::record(&mut words, &cols, 0, 1);
+            let mut one = native::totals(&seed);
+            let code = native::one(&mut one, cols.kind[0], cols.scheduled[0], cols.collected[0], cols.waived[0],
+                                   cols.count[0], cols.assessed_count[0], cols.assessed_fee[0], cols.flags[0]);
+            let mut equal = code == got.code;
+            for k in 0usize..12 { if one[k] != words[k] { equal = false; } }
+            expect(&mut t, equal, b"seeded single entry against batch");
+            let mk = native::sums(&words);
+            let mut rf = corpus::snapshot(&seed);
+            let want = reference::record(reference::ORIGINAL, &mut rf, &cols, 0, 1);
+            expect(&mut t, stops(&got, want.accepted, want.code) && corpus::same(&mk, &rf), b"seeded row against columns");
+            expect(&mut t, got.code == 0 || corpus::same(&mk, &seed), b"totals changed by a refused receipt");
+            let mut book = corpus::snapshot(&seed);
+            let port = port::record(&mut book, &receipts[j..j + 1]);
+            expect(&mut t, got.code == port.code && (port.code != 0 || corpus::same(&mk, &book)), b"seeded row against receipts");
+            if port.code != 0 {
+                seen.refused += 1;
+                if !corpus::same(&book, &seed) { seen.uneven += 1; }
+            }
+        }
+    }
+    seen
+}
+
+fn boundary(i: u64) -> u128 {
+    if i == 0 { return 0; }
+    if i == 1 { return 1; }
+    if i == 2 { return 0xffffffffffffffff; }
+    if i == 3 { return 1u128 << 64; }
+    if i == 4 { return 1u128 << 127; }
+    if i == 5 { return corpus::MAX128 - 1; }
+    corpus::MAX128
+}
+
+fn high(x: u128) -> u64 { (x >> 64) as u64 }
+
+fn low(x: u128) -> u64 { (x & 0xffffffffffffffff) as u64 }
+
+struct Closes { cases: u64, stricter: u64 }
+
+fn close(t: &mut Tally, r: &mut Closes, p: &Sums, wc: u128, ww: u128, wd: u128, periods: u64) uses io {
+    r.cases += 1;
+    let max = corpus::MAX128;
+    let words = native::totals(&p);
+    let before = [periods, high(wd), low(wd), high(wc), low(wc), high(ww), low(ww)];
+    let mut window = before;
+    let ok = native::close(&words, &mut window);
+    // Five exact sums, or nothing changes.
+    let mut possible = periods != corpus::MAX64 && fits(p.collected, p.fees) && fits(p.scheduled, p.fees)
+        && fits(ww, p.waived);
+    if possible { possible = fits(wd, p.scheduled + p.fees) && fits(wc, p.collected + p.fees); }
+    if possible {
+        expect(&mut t, ok && window[0] == periods + 1
+               && native::wide(window[1], window[2]) == wd + (p.scheduled + p.fees)
+               && native::wide(window[3], window[4]) == wc + (p.collected + p.fees)
+               && native::wide(window[5], window[6]) == ww + p.waived, b"window sums");
+    } else {
+        let mut unchanged = !ok;
+        for i in 0usize..7 { if window[i] != before[i] { unchanged = false; } }
+        expect(&mut t, unchanged, b"window must be refused unchanged");
+    }
+    let mut book = Window { collected: wc, waived: ww };
+    let port = port::close(&p, &mut book);
+    let initial = [0u64, 27, high(wc), low(wc), high(ww), low(ww)];
+    let mut report = initial;
+    let code = native::report(&mut report, &words);
+    let mut wanted = 0u8;
+    if !fits(p.collected, p.fees) { wanted = 1; } else if !port { wanted = 2; }
+    let mut same = code == wanted;
+    if port {
+        if native::wide(report[0], report[1]) != p.collected + p.fees { same = false; }
+        if native::wide(report[2], report[3]) != book.collected || native::wide(report[4], report[5]) != book.waived { same = false; }
+    } else {
+        for i in 0usize..6 { if report[i] != initial[i] { same = false; } }
+    }
+    expect(&mut t, same, b"period report");
+    let collected = native::wide(window[3], window[4]);
+    let waived = native::wide(window[5], window[6]);
+    if ok {
+        expect(&mut t, port && book.collected == collected && book.waived == waived, b"window against the receipt rules");
+    } else if port {
+        r.stricter += 1;
+        let mut debit = max;
+        if fits(p.scheduled, p.fees) { debit = p.scheduled + p.fees; }
+        expect(&mut t, !fits(wd, debit) || !fits(p.scheduled, p.fees) || periods == corpus::MAX64,
+               b"refused without a debit or counter overflow");
+    }
+    // Boundary cases can have individually valid but unbalanced totals. The
+    // archived runs compare the pairs modulo 2^128. An exact pair that is
+    // balanced must also stay exact.
+    if ok && p.collected +% p.waived == p.scheduled && wc +% ww == wd {
+        let mut kept = collected +% waived == native::wide(window[1], window[2]);
+        if fits(p.collected, p.waived) && fits(wc, ww) && !fits(collected, waived) { kept = false; }
+        expect(&mut t, kept, b"a balanced period unbalanced a balanced window");
+    }
+}
+
+fn closes(t: &mut Tally) -> Closes uses io {
+    let mut r = Closes { cases: 0, stricter: 0 };
+    for i in 0u64..823543 {
+        let p = sums(1, boundary(i % 7), boundary(i / 7 % 7), boundary(i / 49 % 7), 1, 1, boundary(i / 343 % 7));
+        let wc = boundary(i / 2401 % 7);
+        let ww = boundary(i / 16807 % 7);
+        let wd = boundary(i / 117649 % 7);
+        close(&mut t, &mut r, &p, wc, ww, wd, 0);
+        close(&mut t, &mut r, &p, wc, ww, wd, corpus::MAX64 - 1);
+        close(&mut t, &mut r, &p, wc, ww, wd, corpus::MAX64);
+    }
+    r
+}
+
+fn lifetime(t: &mut Tally, e: u64, b: u64, ttl: u64) uses io {
+    let got = native::lifetime(e, b, ttl);
+    expect(&mut t, got == port::lifetime(e, b, ttl) && got == port::exact_lifetime(e, b, ttl), b"lifetime");
+}
+
+fn payment_window(t: &mut Tally, start: u64, end: u64, block: u64, e: u64, ttl: u64) uses io {
+    let got = native::payment_window(start, end, block, e, ttl);
+    expect(&mut t, got == port::payment_window(start, end, block, e, ttl)
+           && got == port::exact_payment_window(start, end, block, e, ttl), b"payment window");
+}
+
+fn maintenance_window(t: &mut Tally, start: u64, end: u64, block: u64, e: u64) uses io {
+    let got = native::maintenance_window(start, end, block, e);
+    expect(&mut t, got == port::maintenance_window(start, end, block, e)
+           && got == port::exact_maintenance_window(start, end, block, e), b"maintenance window");
+}
+
+fn times(t: &mut Tally) -> u64 uses io {
+    let b = [0u64, 1, 2, 99, 100, 101, 999, 1000, 1001,
+             0xfffffffffffffffd, 0xfffffffffffffffe, 0xffffffffffffffff];
+    let ttls = [0u64, 1, 2, 900, 60000, 0xfffffffffffffffe, 0xffffffffffffffff];
+    let mut n = 0u64;
+    for x in 0usize..12 {
+        for y in 0usize..12 {
+            for l in 0usize..7 {
+                lifetime(&mut t, b[x], b[y], ttls[l]);
+                n += 1;
+            }
+            for z in 0usize..12 {
+                for v in 0usize..12 {
+                    maintenance_window(&mut t, b[x], b[y], b[z], b[v]);
+                    n += 1;
+                    for l in 0usize..7 {
+                        payment_window(&mut t, b[x], b[y], b[z], b[v], ttls[l]);
+                        n += 1;
+                    }
+                }
+            }
+        }
+    }
+    n
+}
+
+fn add_or_max(a: u64, b: u64) -> u64 {
+    if a > corpus::MAX64 - b { return corpus::MAX64; }
+    a + b
+}
+
+// Time rules around one random block time.
+fn moment(t: &mut Tally, rng: &mut Rng) uses io {
+    let m = corpus::MONTH;
+    let ttl = corpus::TTL;
+    let class = corpus::draw(&mut rng) % 3;
+    let mut block = corpus::draw(&mut rng);
+    if class == 1 { block = corpus::MAX64 - block % 100000; }
+    if class == 2 { block = m + block % (corpus::MONTH_END - m); }
+    let mut start = m;
+    if corpus::draw(&mut rng) % 2 != 0 { start = block -% corpus::draw(&mut rng) % 100; }
+    let mut end = corpus::MONTH_END;
+    if corpus::draw(&mut rng) % 2 != 0 { end = block +% corpus::draw(&mut rng) % 100000; }
+    let near = (block +% corpus::draw(&mut rng) % (2 * ttl)) -% ttl / 2;
+    let ends = [block -% 1, block, block +% 1, add_or_max(block, ttl), add_or_max(block, ttl + 1), near,
+                end, end +% 1];
+    let ttls = [60000u64, 0, 0xffffffffffffffff];
+    for i in 0usize..8 {
+        let e = ends[i];
+        for j in 0usize..3 {
+            lifetime(&mut t, e, block, ttls[j]);
+            payment_window(&mut t, start, end, block, e, ttls[j]);
+        }
+        maintenance_window(&mut t, start, end, block, e);
+    }
+}
+
+fn line(parts: u64) uses io { print_uint(parts); }
+
+// Returns whether every comparison agreed.
+pub fn run(ledgers: u64, tuples: u64) -> bool uses alloc, io {
+    let mut t = Tally { cases: 0, failures: 0 };
+    let mut rng = corpus::seeded(0xa0761d6478bd642f);
+    let mut extra = Tally { cases: 0, failures: 0 };
+    vectors(&mut t, &mut extra);
+    let unit = t.cases;
+    let rows = singles(&mut t);
+    shapes(&mut t, &mut rng);
+    let over = overflow(&mut t);
+    let closed = closes(&mut t);
+    let time = times(&mut t);
+    // Every defect class at the first two rows, around the 65,535-row
+    // boundary and at the last row of a 70,000-receipt ledger.
+    let n = 70000usize;
+    let mut base: Vec<Receipt> = vec_new();
+    assert vec_try_reserve(&mut base, n);
+    for i in 0usize..n { vec_push(&mut base, corpus::receipt(&mut rng)); }
+    let positions = [0usize, 1, 65534, 65535, 65536, 69999];
+    let mut targeted = 0u64;
+    for defect in 0u64..corpus::DEFECTS {
+        for i in 0usize..6 {
+            let pos = positions[i];
+            let saved = base[pos];
+            let mut changed = base[pos];
+            corpus::corrupt(&mut changed, defect);
+            base[pos] = changed;
+            ledger(&mut t, &base, 65535, Some(pos));
+            base[pos] = saved;
+            targeted += 1;
+        }
+    }
+    let exhaustive = t.cases - unit;
+    let mut receipts = 0u64;
+    let mut injected = 0u64;
+    for round in 0u64..ledgers {
+        let mut n = 200000u64;
+        if round % 6 == 1 { n = 65536; }
+        if round % 6 == 2 { n = 65535; }
+        if round % 6 > 2 { n = corpus::draw(&mut rng) % 3000; }
+        let mut sheet: Vec<Receipt> = vec_new();
+        assert vec_try_reserve(&mut sheet, n as usize);
+        for i in 0u64..n { vec_push(&mut sheet, corpus::receipt(&mut rng)); }
+        let mut defects = 0u64;
+        if n != 0 { defects = corpus::draw(&mut rng) % 4; }
+        for i in 0u64..defects {
+            let at = (corpus::draw(&mut rng) % n) as usize;
+            let mut changed = sheet[at];
+            corpus::corrupt(&mut changed, corpus::draw(&mut rng));
+            sheet[at] = changed;
+            injected += 1;
+        }
+        let mut chunk = 65535usize;
+        if round % 2 != 0 { chunk = (1 + corpus::draw(&mut rng) % 5000) as usize; }
+        ledger(&mut t, &sheet, chunk, None);
+        receipts += n;
+    }
+    for i in 0u64..tuples { moment(&mut t, &mut rng); }
+    let random = t.cases - unit - exhaustive;
+    print_str("unit-test vectors: "); line(unit); print_str(" checks\n");
+    print_str("exhaustive boundary sets: "); line(exhaustive); print_str(" checks\n  ");
+    line(rows); print_str(" single-receipt ledgers (every flag combination, boundary amounts, unknown kinds)\n");
+    print_str("  batch shapes: empty, 65,535 rows, 65,536 rows, each of the 8 columns one row short\n");
+    print_str("  2187 seeded totals at the counter and 128-bit limits x 8 receipts: "); line(over.refused);
+    print_str(" refusals; after "); line(over.uneven);
+    print_str(" of them the receipt rules left their totals partly updated (kernel: never)\n  ");
+    line(closed.cases); print_str(" window roll-ups at the 128-bit limits; "); line(closed.stricter);
+    print_str(" accepted by both report_period and the receipt rules but refused by close_period\n  ");
+    line(time); print_str(" time-predicate tuples over a 12-value boundary set\n  ");
+    line(targeted); print_str(" ledgers of 70,000 receipts: each of 13 defect classes at 6 positions\n");
+    print_str("randomized: "); line(random); print_str(" checks ("); line(ledgers); print_str(" ledgers, ");
+    line(receipts); print_str(" receipts, "); line(injected); print_str(" injected defects; "); line(tuples);
+    print_str(" block times x 56 time predicates)\n");
+    print_str("total "); line(t.cases); print_str(" checks, "); line(t.failures); print_str(" mismatches\n");
+    print_str("later reference vectors: "); line(extra.cases); print_str(" checks, "); line(extra.failures);
+    print_str(" mismatches\n");
+    t.failures == 0 && extra.failures == 0
+}

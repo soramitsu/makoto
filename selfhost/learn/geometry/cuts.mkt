@@ -1,0 +1,293 @@
+// Choose which rows of a pool to measure. The sampler assumes that one cut
+// of one simple coordinate explains both outputs, and each question divides
+// the cuts that remain as evenly as possible. For two inputs it then looks
+// for other directions that fit the outputs as well.
+use forms::Form;
+use forms::Gap;
+use forms::NONE;
+use report::encoded;
+
+pub const ASKING: usize = 0;
+pub const BUDGET: usize = 1;
+// Every cut that remains gives the same outputs on the whole pool.
+pub const AGREEMENT: usize = 2;
+// No cut is left, or a third output appeared. `views` can go on from here.
+pub const INTERPOLATION: usize = 3;
+
+pub struct State {
+    pub stop: usize,
+    // The row to measure while `stop` is ASKING.
+    pub next: usize,
+    pub order: Vec<usize>,
+    pub outputs: Vec<u64>,
+    // Simple cuts left after each measurement, in both orientations.
+    pub remaining: Vec<usize>,
+    // Questions that only distinguish inferred directions.
+    pub refinements: usize,
+    budget: usize,
+    features: usize,
+    other: usize,
+    seen: Vec<u64>,
+    votes: Vec<u64>,
+    // One column per different order of the rows, with `places` thresholds.
+    // From position `from`, `ranks` counts those below each value of the
+    // coordinate, starting with the shifted value `least`.
+    forms: Vec<Form>,
+    places: Vec<u64>,
+    least: Vec<u64>,
+    from: Vec<usize>,
+    ranks: Vec<u64>,
+    // Thresholds that put the first output below, then above.
+    low_from: Vec<u64>,
+    low_to: Vec<u64>,
+    high_from: Vec<u64>,
+    high_to: Vec<u64>,
+    tally: Vec<u64>,
+}
+
+fn numbers(count: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, count);
+    for i in 0usize..count { vec_push(&mut out, 0u64); }
+    out
+}
+
+fn empty(count: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut out, count);
+    out
+}
+
+fn lookup(form: &Form, pool: &[u64], at: usize, least: u64, from: usize) -> usize {
+    let z = forms::value(&form, &pool, at);
+    from + ((encoded(z) - least) as usize)
+}
+
+// Rank the rows along each coordinate and drop repeated orders. Return the
+// widest range of one coordinate.
+fn rank(pool: &[u64], features: usize, kept: &mut Vec<Form>, places: &mut Vec<u64>, least: &mut Vec<u64>, from: &mut Vec<usize>, ranks: &mut Vec<u64>) -> usize uses alloc {
+    let mut all: Vec<Form> = vec_new();
+    forms::simple(features, &mut all);
+    let mut widest = 0usize;
+    for k in 0usize..all.len() {
+        let form = all[k];
+        let mut low = u64::MAX;
+        let mut high = 0u64;
+        let mut at = 0usize;
+        while at < pool.len() {
+            let z = encoded(forms::value(&form, &pool, at));
+            if z < low { low = z; }
+            if z > high { high = z; }
+            at += features;
+        }
+        let range = (high - low + 1) as usize;
+        assert range <= 16777216;
+        let mut table = numbers(range);
+        at = 0;
+        while at < pool.len() {
+            let place = lookup(&form, &pool, at, low, 0);
+            table[place] = 1;
+            at += features;
+        }
+        // Count the different values below each one.
+        let mut below = 0u64;
+        for i in 0usize..range {
+            let present = table[i];
+            table[i] = below;
+            below += present;
+        }
+        // An earlier column may put the rows in the same order.
+        let mut fresh = below > 1;
+        for c in 0usize..places.len() {
+            if fresh && places[c] == below - 1 {
+                let other = kept[c];
+                let mut same = true;
+                at = 0;
+                while same && at < pool.len() {
+                    let u = lookup(&form, &pool, at, low, 0);
+                    let v = lookup(&other, &pool, at, least[c], from[c]);
+                    same = table[u] == ranks[v];
+                    at += features;
+                }
+                if same { fresh = false; }
+            }
+        }
+        if fresh {
+            assert vec_try_reserve(&mut kept, 1) && vec_try_reserve(&mut places, 1);
+            assert vec_try_reserve(&mut least, 1) && vec_try_reserve(&mut from, 1) && vec_try_reserve(&mut ranks, range);
+            vec_push(&mut kept, form);
+            vec_push(&mut places, below - 1);
+            vec_push(&mut least, low);
+            vec_push(&mut from, ranks.len());
+            for i in 0usize..range { vec_push(&mut ranks, table[i]); }
+            if range > widest { widest = range; }
+        }
+    }
+    widest
+}
+
+// The first row is the smallest, comparing the first input first.
+fn smallest(pool: &[u64], features: usize) -> usize {
+    let mut best = 0usize;
+    for i in 1usize..pool.len() / features {
+        for j in 0usize..features {
+            let u = pool[i * features + j];
+            let v = pool[best * features + j];
+            if u < v { best = i; }
+            if u != v { break; }
+        }
+    }
+    best
+}
+
+// Measure at most `budget` rows. The rows must be different.
+pub fn start(pool: &[u64], features: usize, budget: usize) -> State uses alloc {
+    let rows = pool.len() / features;
+    assert features >= 1 && features <= 16 && rows * features == pool.len();
+    assert budget >= 2 && budget <= 256 && budget <= rows;
+    let mut forms: Vec<Form> = vec_new();
+    let mut places: Vec<u64> = vec_new();
+    let mut least: Vec<u64> = vec_new();
+    let mut from: Vec<usize> = vec_new();
+    let mut ranks: Vec<u64> = vec_new();
+    let widest = rank(&pool, features, &mut forms, &mut places, &mut least, &mut from, &mut ranks);
+    let count = places.len();
+    let next = smallest(&pool, features);
+    let mut low_to = numbers(count);
+    let mut high_to = numbers(count);
+    for k in 0usize..count { low_to[k] = places[k]; high_to[k] = places[k]; }
+    let order = empty(budget);
+    let outputs = numbers(0);
+    let remaining = empty(budget);
+    let seen = numbers(rows);
+    let votes = numbers(rows);
+    let low_from = numbers(count);
+    let high_from = numbers(count);
+    let tally = numbers(widest);
+    let s = State { stop: ASKING, next: next, order: order, outputs: outputs, remaining: remaining, refinements: 0,
+        budget: budget, features: features, other: NONE, seen: seen, votes: votes,
+        forms: forms, places: places, least: least, from: from, ranks: ranks,
+        low_from: low_from, low_to: low_to, high_from: high_from, high_to: high_to, tally: tally };
+    s
+}
+
+fn span(lo: u64, hi: u64) -> u64 { if hi > lo { hi - lo } else { 0 } }
+fn below(lo: u64, hi: u64, rank: u64) -> u64 { if hi < rank { span(lo, hi) } else { span(lo, rank) } }
+
+// Remove the cuts of one column that contradict a measured row. The others
+// vote on whether each row gives another output than the first one did.
+fn count(s: &mut State, pool: &[u64], c: usize, row: usize, same: bool) -> u64 {
+    if s.places[c] == 0 { return 0; }
+    let form = s.forms[c];
+    let least = s.least[c];
+    let base = s.from[c];
+    let r = s.ranks[lookup(&form, &pool, row * s.features, least, base)];
+    if same {
+        if r > s.low_from[c] { s.low_from[c] = r; }
+        if r < s.high_to[c] { s.high_to[c] = r; }
+    } else {
+        if r > s.high_from[c] { s.high_from[c] = r; }
+        if r < s.low_to[c] { s.low_to[c] = r; }
+    }
+    let from = s.low_from[c];
+    let to = s.low_to[c];
+    let start = s.high_from[c];
+    let end = s.high_to[c];
+    let total = span(from, to) + span(start, end);
+    if total == 0 { s.places[c] = 0; return 0; }
+    let end_of = if c + 1 < s.from.len() { s.from[c + 1] } else { s.ranks.len() };
+    for i in base..end_of {
+        let rank = s.ranks[i];
+        s.tally[i - base] = below(from, to, rank) + span(start, end) - below(start, end, rank);
+    }
+    let mut at = 0usize;
+    for i in 0usize..s.votes.len() {
+        let place = lookup(&form, &pool, at, least, 0);
+        s.votes[i] += s.tally[place];
+        at += s.features;
+    }
+    total
+}
+
+// Let every separating direction vote with each whole offset in its gap,
+// next to the simple cuts that remain. Return the number of voters.
+fn refine(s: &mut State, pool: &[u64], simple: u64) -> u64 uses alloc {
+    let mut low: Vec<u64> = vec_new();
+    let mut high: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut low, 512) && vec_try_reserve(&mut high, 512);
+    for k in 0usize..s.order.len() {
+        let at = 2 * s.order[k];
+        for j in 0usize..2 {
+            if s.outputs[k] == s.outputs[0] { vec_push(&mut low, pool[at + j]); }
+            else { vec_push(&mut high, pool[at + j]); }
+        }
+    }
+    let mut gaps: Vec<Gap> = vec_new();
+    forms::separators(&low, &high, &mut gaps);
+    let mut total = simple;
+    for k in 0usize..gaps.len() {
+        let gap = gaps[k];
+        let form = gap.form;
+        let lo = if gap.first < gap.second { gap.first } else { gap.second };
+        let hi = if gap.first < gap.second { gap.second } else { gap.first };
+        total += (hi - lo) as u64;
+        for i in 0usize..s.votes.len() {
+            let mut z = forms::value(&form, &pool, 2 * i);
+            if z < lo { z = lo; }
+            if z > hi { z = hi; }
+            s.votes[i] += forms::size(z - gap.first) as u64;
+        }
+    }
+    total
+}
+
+// The row that divides the voters most evenly, or NONE when they agree.
+// Before the second output appears, ask where most cuts would change it.
+fn divide(s: &State, total: u64) -> usize {
+    let mut best = 0u64;
+    let mut out = NONE;
+    for i in 0usize..s.votes.len() {
+        let mut score = s.votes[i];
+        if s.other != NONE && total - score < score { score = total - score; }
+        if s.seen[i] == 0 && score > best { best = score; out = i; }
+    }
+    out
+}
+
+pub fn tell(s: &mut State, pool: &[u64], output: u64) uses alloc {
+    assert s.stop == ASKING;
+    let row = s.next;
+    let slot = s.order.len();
+    assert s.seen[row] == 0 && vec_try_reserve(&mut s.outputs, 1);
+    s.seen[row] = 1;
+    vec_push(&mut s.order, row);
+    vec_push(&mut s.outputs, output);
+    let same = output == s.outputs[0];
+    if !same && s.other == NONE { s.other = slot; }
+    if !same && s.outputs[s.other] != output {
+        vec_push(&mut s.remaining, 0usize);
+        s.stop = INTERPOLATION;
+        return;
+    }
+    for i in 0usize..s.votes.len() { s.votes[i] = 0; }
+    let mut total = 0u64;
+    for c in 0usize..s.places.len() {
+        let left = count(&mut s, &pool, c, row, same);
+        total += left;
+    }
+    vec_push(&mut s.remaining, total as usize);
+    let mut next = divide(&s, total);
+    if next == NONE {
+        if s.other != NONE && s.features == 2 {
+            total = refine(&mut s, &pool, total);
+            next = divide(&s, total);
+        }
+        if next == NONE {
+            s.stop = if total == 0 { INTERPOLATION } else { AGREEMENT };
+            return;
+        }
+        if slot + 1 < s.budget { s.refinements += 1; }
+    }
+    s.next = next;
+    if slot + 1 == s.budget { s.stop = BUDGET; }
+}

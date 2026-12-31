@@ -1,0 +1,643 @@
+// Independent patch and tiling checks. Nothing here uses the search's
+// offsets, levels, Euler counts or orientation table. Symmetries are signed
+// permutations of the cube coordinates (q, r, -q-r), and holes are found by
+// flooding the complement. Coordinates arrive as nonnegative (q,r) pairs at
+// any common offset.
+fn coord(cells: &[usize], i: usize) -> i64 { cells[i] as i64 }
+
+fn axis(q: i64, r: i64, which: usize) -> i64 {
+    if which == 0 { q } else if which == 1 { r } else { 0-q-r }
+}
+
+fn image(q: i64, r: i64, map: usize, second: bool) -> i64 {
+    let first = map % 3;
+    let step = if (map/3) % 2 == 0 { 1usize } else { 2usize };
+    let value = axis(q, r, if second { (first+step)%3 } else { first });
+    if map >= 6 { 0-value } else { value }
+}
+
+fn listed(cells: &[usize], from: usize, n: usize, q: i64, r: i64) -> bool {
+    for i in from..from+n { if coord(&cells, 2*i) == q && coord(&cells, 2*i+1) == r { return true; } }
+    false
+}
+
+// Validate even keys supplied outside the free-shape generator.
+fn connected(key: u128, n: usize) -> bool {
+    if n == 0 || n > 16 || (n < 16 && (key >> ((8*n) as u32)) != 0) { return false; }
+    let mut seen = [false;16];
+    seen[0] = true;
+    let mut total = 1usize;
+    for i in 0usize..n {
+        for j in 0usize..i {
+            if hex::cell(key,i) == hex::cell(key,j) { return false; }
+        }
+    }
+    for pass in 1usize..n {
+        for i in 0usize..n {
+            if seen[i] { continue; }
+            for j in 0usize..n {
+                if !seen[j] { continue; }
+                let q = hex::cell_q(key,i)-hex::cell_q(key,j);
+                let r = hex::cell_r(key,i)-hex::cell_r(key,j);
+                if q*q+q*r+r*r == 1 {
+                    seen[i] = true;
+                    total += 1;
+                    break;
+                }
+            }
+        }
+        if total == n { break; }
+    }
+    total == n
+}
+
+// Cells from..from+n form a copy of the key, reflections allowed.
+pub fn congruent(key: u128, n: usize, cells: &[usize], from: usize) -> bool {
+    if !connected(key,n) || from > cells.len()/2 || n > cells.len()/2-from { return false; }
+    for i in from..from+n {
+        if listed(&cells, i+1, from+n-i-1, coord(&cells, 2*i), coord(&cells, 2*i+1)) { return false; }
+    }
+    let q0 = hex::cell_q(key, 0);
+    let r0 = hex::cell_r(key, 0);
+    for map in 0usize..12 {
+        for j in from..from+n {
+            let dq = coord(&cells, 2*j) - image(q0, r0, map, false);
+            let dr = coord(&cells, 2*j+1) - image(q0, r0, map, true);
+            let mut same = true;
+            for i in 0usize..n {
+                let q = hex::cell_q(key, i);
+                let r = hex::cell_r(key, i);
+                if !listed(&cells, from, n, image(q, r, map, false)+dq, image(q, r, map, true)+dr) {
+                    same = false;
+                    break;
+                }
+            }
+            if same { return true; }
+        }
+    }
+    false
+}
+
+// Accept exactly when tile 0 has depth complete successive coronas in the
+// list, every tile belongs to one of them, and every patch is a disk.
+pub fn patch(key: u128, n: usize, cells: &[usize], depth: usize) -> bool uses alloc {
+    if n == 0 || n > 16 || cells.len() == 0 || cells.len() % (2*n) != 0 { return false; }
+    let count = cells.len()/(2*n);
+    let mut low_q = coord(&cells, 0);
+    let mut high_q = coord(&cells, 0);
+    let mut low_r = coord(&cells, 1);
+    let mut high_r = coord(&cells, 1);
+    for i in 0usize..count*n {
+        let q = coord(&cells, 2*i);
+        let r = coord(&cells, 2*i+1);
+        if q < low_q { low_q = q; }
+        if q > high_q { high_q = q; }
+        if r < low_r { low_r = r; }
+        if r > high_r { high_r = r; }
+    }
+    // Two empty margins keep every neighbour in range and join the outside.
+    let wide = (high_q - low_q + 5) as usize;
+    let tall = (high_r - low_r + 5) as usize;
+    if wide > 1024 || tall > 1024 { return false; }
+    let size = wide*tall;
+    let mut owner: Vec<usize> = vec_new();
+    let mut flood: Vec<usize> = vec_new();
+    let mut queue: Vec<usize> = vec_new();
+    let mut level: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut owner, size) && vec_try_reserve(&mut flood, size);
+    assert vec_try_reserve(&mut queue, size) && vec_try_reserve(&mut level, count);
+    for i in 0usize..size {
+        vec_push(&mut owner, 0usize);
+        vec_push(&mut flood, 0usize);
+        vec_push(&mut queue, 0usize);
+    }
+    for t in 0usize..count {
+        vec_push(&mut level, usize::MAX);
+        if !congruent(key, n, &cells, t*n) { return false; }
+        for i in t*n..(t+1)*n {
+            let x = ((coord(&cells, 2*i) - low_q + 2) as usize) + wide*((coord(&cells, 2*i+1) - low_r + 2) as usize);
+            if owner[x] != 0 { return false; }
+            owner[x] = t+1;
+        }
+    }
+    let steps = [1usize, wide, wide-1, 0usize-%1, 0usize-%wide, 1usize-%wide];
+    level[0] = 0;
+    let mut deepest = 0usize;
+    for l in 0usize..depth+1 {
+        for t in 0usize..count {
+            if level[t] != l { continue; }
+            deepest = l;
+            for i in t*n..(t+1)*n {
+                let x = ((coord(&cells, 2*i) - low_q + 2) as usize) + wide*((coord(&cells, 2*i+1) - low_r + 2) as usize);
+                for k in 0usize..6 {
+                    let other = owner[x +% steps[k]];
+                    // A tile inside the last corona must be fully covered.
+                    if other == 0 && l < depth { return false; }
+                    if other != 0 && level[other-1] == usize::MAX { level[other-1] = l+1; }
+                }
+            }
+        }
+    }
+    if deepest != depth { return false; }
+    for t in 0usize..count { if level[t] > depth { return false; } }
+    for l in 0usize..depth+1 {
+        let mut inside = 0usize;
+        for t in 0usize..count { if level[t] <= l { inside += n; } }
+        let mut head = 0usize;
+        let mut tail = 1usize;
+        queue[0] = 0;
+        flood[0] = l+1;
+        while head < tail {
+            let x = queue[head];
+            head += 1;
+            for k in 0usize..6 {
+                let column = x % wide;
+                let row = x / wide;
+                if (column == 0 && (k == 2 || k == 3)) || (column+1 == wide && (k == 0 || k == 5)) ||
+                   (row == 0 && k >= 4) || (row+1 == tall && (k == 1 || k == 2)) { continue; }
+                let y = x +% steps[k];
+                if flood[y] == l+1 || (owner[y] != 0 && level[owner[y]-1] <= l) { continue; }
+                flood[y] = l+1;
+                queue[tail] = y;
+                tail += 1;
+            }
+        }
+        if tail + inside != size { return false; }
+    }
+    true
+}
+
+// The listed copies meet every class of the lattice (a,0), (b,d) once.
+pub fn periodic(key: u128, n: usize, cells: &[usize], a: usize, b: usize, d: usize) -> bool {
+    if n == 0 || n > 16 || a == 0 || d == 0 || a > cells.len()/2/d || cells.len() != 2*a*d || (a*d) % n != 0 { return false; }
+    for t in 0usize..a*d/n { if !congruent(key, n, &cells, t*n) { return false; } }
+    for i in 0usize..a*d {
+        for j in 0usize..i {
+            let r = coord(&cells, 2*i+1) - coord(&cells, 2*j+1);
+            if r % (d as i64) != 0 { continue; }
+            let q = coord(&cells, 2*i) - coord(&cells, 2*j) - (b as i64)*(r/(d as i64));
+            if q % (a as i64) == 0 { return false; }
+        }
+    }
+    true
+}
+
+#[test]
+fn reject_disconnected_keys() uses alloc {
+    let gap = [0usize,0,2,0];
+    let pair = [0usize,0,1,0];
+    assert patch(0x0100,2,&pair,0);
+    assert !patch(0x0200,2,&gap,0);
+    assert !patch(0,2,&pair,0);
+    assert !periodic(0x0200,2,&gap,2,0,1);
+    assert !congruent(0x0100,2,&pair,1);
+}
+
+fn meets(places: &[usize], n: usize, x: usize, y: usize) -> bool {
+    for i in x*n..(x+1)*n {
+        if listed(&places, y*n, n, coord(&places, 2*i), coord(&places, 2*i+1)) { return true; }
+    }
+    false
+}
+
+// Gaps a corona may leave: any, only ones with room for whole tiles, none.
+const ANY: usize = 0;
+const WHOLE: usize = 1;
+const NONE: usize = 2;
+
+// Every bounded empty region left by the centre and the chosen tiles must
+// have room for whole tiles, or must not exist at all when none is true.
+fn roomy(shape: &[usize], places: &[usize], n: usize, chosen: &[usize], used: usize,
+         none: bool) -> bool uses alloc {
+    let side = 128usize;
+    let mut full: Vec<bool> = vec_new();
+    let mut queue: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut full, side*side) && vec_try_reserve(&mut queue, side*side);
+    for i in 0usize..side*side { vec_push(&mut full, false); vec_push(&mut queue, 0usize); }
+    for i in 0usize..n { full[shape[2*i] + side*shape[2*i+1]] = true; }
+    for k in 0usize..used {
+        for i in chosen[k]*n..(chosen[k]+1)*n { full[places[2*i] + side*places[2*i+1]] = true; }
+    }
+    for start in 0usize..side*side {
+        if full[start] { continue; }
+        full[start] = true;
+        queue[0] = start;
+        let mut head = 0usize;
+        let mut tail = 1usize;
+        while head < tail {
+            let column = queue[head] % side;
+            let row = queue[head] / side;
+            head += 1;
+            for dq in 0usize..3 {
+                for dr in 0usize..3 {
+                    if dq+dr == 0 || dq+dr == 4 || column+dq == 0 || row+dr == 0 ||
+                       column+dq > side || row+dr > side { continue; }
+                    let y = column+dq-1 + side*(row+dr-1);
+                    if full[y] { continue; }
+                    full[y] = true;
+                    queue[tail] = y;
+                    tail += 1;
+                }
+            }
+        }
+        // The first region starts in a corner and is the outside.
+        if start != 0 && (none || tail % n != 0) { return false; }
+    }
+    true
+}
+
+// touch[p*n+i] is the border index of cell i of placement p, or none. A
+// placement is available while no chosen tile overlaps it.
+fn wrap(shape: &[usize], places: &[usize], n: usize, touch: &[usize], width: usize,
+        blocked: &mut [usize], done: &mut [usize], gaps: usize, chosen: &mut [usize],
+        used: usize) -> bool uses alloc {
+    if gaps != ANY && !roomy(&shape, &places, n, &chosen, used, false) { return false; }
+    let mut counts = [0usize; 80];
+    for p in 0usize..blocked.len() {
+        if blocked[p] != 0 { continue; }
+        for i in p*n..(p+1)*n { if touch[i] < width { counts[touch[i]] += 1; } }
+    }
+    let mut pick = width;
+    for e in 0usize..width {
+        if done[e] == 0 && (pick == width || counts[e] < counts[pick]) { pick = e; }
+    }
+    if pick == width { return gaps != NONE || roomy(&shape, &places, n, &chosen, used, true); }
+    for p in 0usize..blocked.len() {
+        if blocked[p] != 0 { continue; }
+        let mut covers = false;
+        for i in p*n..(p+1)*n { if touch[i] == pick { covers = true; } }
+        if !covers { continue; }
+        for i in p*n..(p+1)*n { if touch[i] < width { done[touch[i]] = 1; } }
+        for q in 0usize..blocked.len() { if meets(&places, n, p, q) { blocked[q] += 1; } }
+        chosen[used] = p;
+        if wrap(&shape, &places, n, &touch, width, &mut blocked, &mut done, gaps, &mut chosen, used+1) { return true; }
+        for q in 0usize..blocked.len() { if meets(&places, n, p, q) { blocked[q] -= 1; } }
+        for i in p*n..(p+1)*n { if touch[i] < width { done[touch[i]] = 0; } }
+    }
+    false
+}
+
+// A second exhaustive answer to whether one corona exists, holes allowed.
+// It works from an explicit list of placements and their overlaps.
+pub fn surrounded(key: u128, n: usize) -> bool uses alloc { ring_exists(key, n, ANY) }
+
+// The same with room for whole tiles in every gap, as any tiling needs.
+pub fn enclosed(key: u128, n: usize) -> bool uses alloc { ring_exists(key, n, WHOLE) }
+
+// The same without gaps, so that the patch is a disk.
+pub fn ringed(key: u128, n: usize) -> bool uses alloc { ring_exists(key, n, NONE) }
+
+fn ring_exists(key: u128, n: usize, gaps: usize) -> bool uses alloc {
+    let mut ring: Vec<usize> = vec_new();
+    let mut places: Vec<usize> = vec_new();
+    let mut shape: Vec<usize> = vec_new();
+    let mut touch: Vec<usize> = vec_new();
+    let mut blocked: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut ring, 12*n) && vec_try_reserve(&mut shape, 2*n);
+    for i in 0usize..n {
+        vec_push(&mut shape, (hex::cell_q(key, i) + 64) as usize);
+        vec_push(&mut shape, (hex::cell_r(key, i) + 64) as usize);
+    }
+    for i in 0usize..n {
+        for dq in 0usize..3 {
+            for dr in 0usize..3 {
+                // The six neighbours have offsets with sum -1, 0 or 1.
+                if dq+dr == 0 || dq+dr == 4 { continue; }
+                let q = coord(&shape, 2*i) + (dq as i64) - 1;
+                let r = coord(&shape, 2*i+1) + (dr as i64) - 1;
+                if listed(&shape, 0, n, q, r) || listed(&ring, 0, ring.len()/2, q, r) { continue; }
+                vec_push(&mut ring, q as usize);
+                vec_push(&mut ring, r as usize);
+            }
+        }
+    }
+    let width = ring.len()/2;
+    for map in 0usize..12 {
+        for j in 0usize..n {
+            for e in 0usize..width {
+                let dq = coord(&ring, 2*e) - image(coord(&shape, 2*j), coord(&shape, 2*j+1), map, false);
+                let dr = coord(&ring, 2*e+1) - image(coord(&shape, 2*j), coord(&shape, 2*j+1), map, true);
+                let from = places.len();
+                let mut clear = true;
+                assert vec_try_reserve(&mut places, 2*n) && vec_try_reserve(&mut touch, n);
+                for i in 0usize..n {
+                    let q = image(coord(&shape, 2*i), coord(&shape, 2*i+1), map, false) + dq;
+                    let r = image(coord(&shape, 2*i), coord(&shape, 2*i+1), map, true) + dr;
+                    if listed(&shape, 0, n, q, r) { clear = false; break; }
+                }
+                if !clear { continue; }
+                // Keep the placement once, at the first border cell it meets.
+                for f in 0usize..e {
+                    for i in 0usize..n {
+                        let q = image(coord(&shape, 2*i), coord(&shape, 2*i+1), map, false) + dq;
+                        let r = image(coord(&shape, 2*i), coord(&shape, 2*i+1), map, true) + dr;
+                        if coord(&ring, 2*f) == q && coord(&ring, 2*f+1) == r { clear = false; }
+                    }
+                }
+                if !clear { continue; }
+                for i in 0usize..n {
+                    let q = image(coord(&shape, 2*i), coord(&shape, 2*i+1), map, false) + dq;
+                    let r = image(coord(&shape, 2*i), coord(&shape, 2*i+1), map, true) + dr;
+                    vec_push(&mut places, q as usize);
+                    vec_push(&mut places, r as usize);
+                    let mut index = usize::MAX;
+                    for f in 0usize..width {
+                        if coord(&ring, 2*f) == q && coord(&ring, 2*f+1) == r { index = f; }
+                    }
+                    vec_push(&mut touch, index);
+                }
+                assert places.len() == from + 2*n && vec_try_reserve(&mut blocked, 1);
+                vec_push(&mut blocked, 0usize);
+            }
+        }
+    }
+    let mut done = [0usize; 80];
+    let mut chosen = [0usize; 80];
+    wrap(&shape, &places, n, &touch, width, &mut blocked, &mut done, gaps, &mut chosen, 0)
+}
+
+// Checks for shapes of up to 200 cells and for tiles with marked edges. A
+// shape is a list of cells, not a key. A plain cell is two numbers, q and r.
+// A marked cell is eight: q, r and one mark for each neighbour, starting at
+// (q+1,r) and turning towards (q,r+1). Marks are 0 bump, 1 dent, 2 left,
+// 3 right and 4 for an edge inside the tile.
+const WIDEST: usize = 200;
+const PLAIN: usize = 2;
+const MARKED: usize = 8;
+
+fn toward(k: usize, second: bool) -> i64 {
+    let around = [1i64, 0, 0, 1, 0-1, 1, 0-1, 0, 0, 0-1, 1, 0-1];
+    if second { around[2*k+1] } else { around[2*k] }
+}
+
+fn opposite(k: usize) -> usize { if k < 3 { k+3 } else { k-3 } }
+
+fn meet(a: usize, b: usize) -> bool { if a <= 1 { a+b == 1 } else { a == b && a < 4 } }
+
+// Distinct connected cells, with inner marks exactly on shared edges.
+fn sound(shape: &[usize], wide: usize) -> bool {
+    let n = shape.len()/wide;
+    if n == 0 || n > WIDEST || shape.len() != n*wide { return false; }
+    for i in 0usize..n {
+        for j in 0usize..i {
+            if shape[wide*i] == shape[wide*j] && shape[wide*i+1] == shape[wide*j+1] { return false; }
+        }
+    }
+    let mut seen = [false; 200];
+    let mut stack = [0usize; 200];
+    seen[0] = true;
+    let mut reached = 0usize;
+    let mut end = 1usize;
+    while reached < end {
+        let i = stack[reached];
+        reached += 1;
+        for k in 0usize..6 {
+            let mut other = n;
+            for j in 0usize..n {
+                if coord(&shape, wide*j) == coord(&shape, wide*i)+toward(k, false) &&
+                   coord(&shape, wide*j+1) == coord(&shape, wide*i+1)+toward(k, true) { other = j; }
+            }
+            if wide == MARKED && (shape[wide*i+2+k] > 4 || (shape[wide*i+2+k] == 4) != (other < n)) { return false; }
+            if other < n && !seen[other] { seen[other] = true; stack[end] = other; end += 1; }
+        }
+    }
+    end == n
+}
+
+// Position of every listed cell. index holds the cell number plus one.
+struct Board {
+    clear: bool,
+    low_q: i64,
+    low_r: i64,
+    wide: usize,
+    tall: usize,
+    index: Vec<usize>,
+}
+
+fn at(b: &Board, q: i64, r: i64) -> usize {
+    let x = q - b.low_q;
+    let y = r - b.low_r;
+    if x < 0 || y < 0 || x >= b.wide as i64 || y >= b.tall as i64 { return 0; }
+    b.index[(x as usize) + b.wide*(y as usize)]
+}
+
+fn board(cells: &[usize], wide: usize) -> Board uses alloc {
+    let mut b = Board { clear: false, low_q: 0, low_r: 0, wide: 0, tall: 0, index: vec_new() };
+    if cells.len() == 0 || cells.len() % wide != 0 { return b; }
+    let mut low_q = coord(&cells, 0);
+    let mut high_q = low_q;
+    let mut low_r = coord(&cells, 1);
+    let mut high_r = low_r;
+    for i in 0usize..cells.len()/wide {
+        let q = coord(&cells, wide*i);
+        let r = coord(&cells, wide*i+1);
+        if q < low_q { low_q = q; }
+        if q > high_q { high_q = q; }
+        if r < low_r { low_r = r; }
+        if r > high_r { high_r = r; }
+    }
+    // Two empty margins join the outside and keep neighbours in range.
+    if high_q-low_q > 1019 || high_r-low_r > 1019 { return b; }
+    b.low_q = low_q-2;
+    b.low_r = low_r-2;
+    b.wide = (high_q-low_q+5) as usize;
+    b.tall = (high_r-low_r+5) as usize;
+    assert vec_try_reserve(&mut b.index, b.wide*b.tall);
+    for i in 0usize..b.wide*b.tall { vec_push(&mut b.index, 0usize); }
+    for i in 0usize..cells.len()/wide {
+        let x = ((coord(&cells, wide*i)-b.low_q) as usize) + b.wide*((coord(&cells, wide*i+1)-b.low_r) as usize);
+        if b.index[x] != 0 { return b; }
+        b.index[x] = i+1;
+    }
+    b.clear = true;
+    b
+}
+
+// Tile t of the board is a copy of the shape. A map can only place the copy
+// so that the first cells by q, then r, fall together.
+fn copy(shape: &[usize], wide: usize, mirror: bool, cells: &[usize], b: &Board, t: usize) -> bool {
+    let n = shape.len()/wide;
+    let mut first = t*n;
+    for i in t*n..(t+1)*n {
+        let q = coord(&cells, wide*i) - coord(&cells, wide*first);
+        if q < 0 || (q == 0 && coord(&cells, wide*i+1) < coord(&cells, wide*first+1)) { first = i; }
+    }
+    for map in 0usize..12 {
+        let improper = (map/3) % 2 == 1;
+        if improper && !mirror { continue; }
+        let mut lead = 0usize;
+        for i in 1usize..n {
+            let dq = image(coord(&shape, wide*i), coord(&shape, wide*i+1), map, false)
+                   - image(coord(&shape, wide*lead), coord(&shape, wide*lead+1), map, false);
+            let dr = image(coord(&shape, wide*i), coord(&shape, wide*i+1), map, true)
+                   - image(coord(&shape, wide*lead), coord(&shape, wide*lead+1), map, true);
+            if dq < 0 || (dq == 0 && dr < 0) { lead = i; }
+        }
+        let dq = coord(&cells, wide*first) - image(coord(&shape, wide*lead), coord(&shape, wide*lead+1), map, false);
+        let dr = coord(&cells, wide*first+1) - image(coord(&shape, wide*lead), coord(&shape, wide*lead+1), map, true);
+        let mut same = true;
+        for i in 0usize..n {
+            let c = at(&b, image(coord(&shape, wide*i), coord(&shape, wide*i+1), map, false)+dq,
+                       image(coord(&shape, wide*i), coord(&shape, wide*i+1), map, true)+dr);
+            if c == 0 || (c-1)/n != t { same = false; break; }
+            if wide != MARKED { continue; }
+            for k in 0usize..6 {
+                let x = image(toward(k, false), toward(k, true), map, false);
+                let y = image(toward(k, false), toward(k, true), map, true);
+                let mut turned = 6usize;
+                for e in 0usize..6 { if toward(e, false) == x && toward(e, true) == y { turned = e; } }
+                let m = shape[wide*i+2+k];
+                let want = if improper && (m == 2 || m == 3) { 5-m } else { m };
+                if turned == 6 || cells[wide*(c-1)+2+turned] != want { same = false; }
+            }
+        }
+        if same { return true; }
+    }
+    false
+}
+
+// Tile 0 has depth complete coronas, no tile lies outside them, and every
+// patch is a disk.
+fn crowned(cells: &[usize], wide: usize, n: usize, b: &Board, depth: usize) -> bool uses alloc {
+    let count = cells.len()/wide/n;
+    let mut level: Vec<usize> = vec_new();
+    let mut line: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut level, count) && vec_try_reserve(&mut line, count);
+    for t in 0usize..count { vec_push(&mut level, usize::MAX); }
+    level[0] = 0;
+    vec_push(&mut line, 0usize);
+    let mut head = 0usize;
+    while head < line.len() {
+        let t = line[head];
+        head += 1;
+        for i in t*n..(t+1)*n {
+            for k in 0usize..6 {
+                let c = at(&b, coord(&cells, wide*i)+toward(k, false), coord(&cells, wide*i+1)+toward(k, true));
+                if c == 0 {
+                    if level[t] < depth { return false; }
+                    continue;
+                }
+                if level[(c-1)/n] == usize::MAX {
+                    level[(c-1)/n] = level[t]+1;
+                    vec_push(&mut line, (c-1)/n);
+                }
+            }
+        }
+    }
+    // Tiles were reached in order of level, so the last one is deepest.
+    if line.len() != count || level[line[count-1]] != depth { return false; }
+    let size = b.wide*b.tall;
+    let mut flood: Vec<usize> = vec_new();
+    let mut queue: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut flood, size) && vec_try_reserve(&mut queue, size);
+    for i in 0usize..size { vec_push(&mut flood, 0usize); vec_push(&mut queue, 0usize); }
+    for l in 0usize..depth+1 {
+        let mut total = 1usize;
+        for t in 0usize..count { if level[t] <= l { total += n; } }
+        let mut next = 0usize;
+        let mut end = 1usize;
+        queue[0] = 0;
+        flood[0] = l+1;
+        while next < end {
+            let q = (queue[next] % b.wide) as i64;
+            let r = (queue[next] / b.wide) as i64;
+            next += 1;
+            for k in 0usize..6 {
+                let x = q+toward(k, false);
+                let y = r+toward(k, true);
+                if x < 0 || y < 0 || x >= b.wide as i64 || y >= b.tall as i64 { continue; }
+                let z = (x as usize) + b.wide*(y as usize);
+                let c = b.index[z];
+                if flood[z] == l+1 || (c != 0 && level[(c-1)/n] <= l) { continue; }
+                flood[z] = l+1;
+                queue[end] = z;
+                end += 1;
+                total += 1;
+            }
+        }
+        if total != size { return false; }
+    }
+    true
+}
+
+fn copies(shape: &[usize], wide: usize, mirror: bool, cells: &[usize], b: &Board) -> bool {
+    let n = shape.len()/wide;
+    if !b.clear || cells.len() % shape.len() != 0 { return false; }
+    for t in 0usize..cells.len()/shape.len() { if !copy(&shape, wide, mirror, &cells, &b, t) { return false; } }
+    true
+}
+
+// The same promise as patch, for up to 200 cells.
+pub fn covered(shape: &[usize], cells: &[usize], depth: usize) -> bool uses alloc {
+    if !sound(&shape, PLAIN) { return false; }
+    let b = board(&cells, PLAIN);
+    copies(&shape, PLAIN, true, &cells, &b) && crowned(&cells, PLAIN, shape.len()/PLAIN, &b, depth)
+}
+
+// Marked tiles as well, where edges shared by two tiles must match. Without
+// mirror every copy has to be a rotation.
+pub fn matched(shape: &[usize], mirror: bool, cells: &[usize], depth: usize) -> bool uses alloc {
+    if !sound(&shape, MARKED) { return false; }
+    let n = shape.len()/MARKED;
+    let b = board(&cells, MARKED);
+    if !copies(&shape, MARKED, mirror, &cells, &b) { return false; }
+    for i in 0usize..cells.len()/MARKED {
+        for k in 0usize..6 {
+            let c = at(&b, coord(&cells, MARKED*i)+toward(k, false), coord(&cells, MARKED*i+1)+toward(k, true));
+            if c != 0 && (c-1)/n != i/n && !meet(cells[MARKED*i+2+k], cells[MARKED*(c-1)+2+opposite(k)]) { return false; }
+        }
+    }
+    crowned(&cells, MARKED, n, &b, depth)
+}
+
+// Class of a position under the lattice (a,0), (b,d).
+fn class(q: i64, r: i64, a: usize, b: usize, d: usize) -> usize {
+    let mut row = r % (d as i64);
+    if row < 0 { row += d as i64; }
+    let mut column = (q - (b as i64)*((r-row)/(d as i64))) % (a as i64);
+    if column < 0 { column += a as i64; }
+    (column as usize) + a*(row as usize)
+}
+
+fn repeats(shape: &[usize], wide: usize, mirror: bool, cells: &[usize], a: usize, b: usize,
+           d: usize) -> bool uses alloc {
+    if !sound(&shape, wide) || a == 0 || d == 0 || a > 65536 || d > 65536 || cells.len() != wide*a*d { return false; }
+    let n = shape.len()/wide;
+    let place = board(&cells, wide);
+    if !copies(&shape, wide, mirror, &cells, &place) { return false; }
+    let mut used: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut used, a*d);
+    for i in 0usize..a*d { vec_push(&mut used, 0usize); }
+    for i in 0usize..a*d {
+        let x = class(coord(&cells, wide*i), coord(&cells, wide*i+1), a, b, d);
+        if used[x] != 0 { return false; }
+        used[x] = i+1;
+    }
+    if wide != MARKED { return true; }
+    for i in 0usize..a*d {
+        for k in 0usize..6 {
+            let m = cells[wide*i+2+k];
+            if m == 4 { continue; }
+            let c = used[class(coord(&cells, wide*i)+toward(k, false), coord(&cells, wide*i+1)+toward(k, true), a, b, d)];
+            if c == 0 || !meet(m, cells[wide*(c-1)+2+opposite(k)]) { return false; }
+        }
+    }
+    true
+}
+
+// The listed copies tile the plane under the lattice (a,0), (b,d).
+pub fn covered_periodic(shape: &[usize], cells: &[usize], a: usize, b: usize, d: usize) -> bool uses alloc {
+    repeats(&shape, PLAIN, true, &cells, a, b, d)
+}
+
+pub fn matched_periodic(shape: &[usize], mirror: bool, cells: &[usize], a: usize, b: usize,
+                        d: usize) -> bool uses alloc {
+    repeats(&shape, MARKED, mirror, &cells, a, b, d)
+}
+
+// No bounded empty region and one connected piece.
+pub fn disk(shape: &[usize]) -> bool uses alloc {
+    if !sound(&shape, PLAIN) { return false; }
+    let b = board(&shape, PLAIN);
+    b.clear && crowned(&shape, PLAIN, shape.len()/PLAIN, &b, 0)
+}

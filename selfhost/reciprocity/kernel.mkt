@@ -1,0 +1,796 @@
+// makoto-dependent/1. The core uses de Bruijn indices under binders and
+// fresh, typed local constants outside them. All checked expressions are
+// closed with respect to bound indices. Zero is never a term handle.
+const SORT: usize = 1;
+const BOUND: usize = 2;
+const LOCAL: usize = 3;
+const NAT: usize = 4;
+const LIT: usize = 5;
+const SUCC: usize = 6;
+const REC: usize = 7;
+const PI: usize = 8;
+const LAM: usize = 9;
+const APP: usize = 10;
+const LET: usize = 11;
+const SEALED: usize = 12;
+const PRIM: usize = 13;
+const BUCKETS: usize = 2097169;
+const STRIDE: usize = 8;
+
+// Rows: tag, first, second, loose bound, newest local, weak head,
+// inferred type, collision link. Interning always compares the whole key.
+struct Arena {
+    data: Vec<usize>,
+    buckets: Vec<usize>,
+    rules: Vec<usize>,
+    fresh: usize,
+    budget: usize,
+    want: usize,
+    got: usize,
+    site: usize,
+}
+
+fn tag(a: &Arena, t: usize) -> usize { a.data[t] }
+fn first(a: &Arena, t: usize) -> usize { a.data[t+1] }
+fn second(a: &Arena, t: usize) -> usize { a.data[t+2] }
+
+fn node(a: &mut Arena, k: usize, x: usize, y: usize) -> Option<usize> uses alloc {
+    if a.budget == 0 { return None; }
+    a.budget -= 1;
+    let h = ((k*65537 + x%BUCKETS)*104729+y%BUCKETS)%BUCKETS;
+    let mut p = a.buckets[h];
+    while p != 0 {
+        if tag(&a,p) == k && first(&a,p) == x && second(&a,p) == y { return Some(p); }
+        p = a.data[p+7];
+    }
+    let t = a.data.len();
+    if t >= 160000000 || !vec_try_reserve(&mut a.data,STRIDE) { return None; }
+    let mut loose = 0usize;
+    let mut free = 0usize;
+    if k == BOUND { loose = x+1; }
+    if k == LOCAL { free = x; }
+    if k == PI || k == LAM || k == APP || k == LET {
+        loose = a.data[y+3];
+        if k != APP && loose > 0 { loose -= 1; }
+        if a.data[x+3] > loose { loose = a.data[x+3]; }
+        free = a.data[y+4];
+        if a.data[x+4] > free { free = a.data[x+4]; }
+    }
+    let link = a.buckets[h];
+    vec_push(&mut a.data,k);
+    vec_push(&mut a.data,x);
+    vec_push(&mut a.data,y);
+    vec_push(&mut a.data,loose);
+    vec_push(&mut a.data,free);
+    vec_push(&mut a.data,0);
+    vec_push(&mut a.data,0);
+    vec_push(&mut a.data,link);
+    a.buckets[h] = t;
+    Some(t)
+}
+
+fn initialize(a: &mut Arena) -> Option<()> uses alloc {
+    if !vec_try_reserve(&mut a.buckets,BUCKETS) || !vec_try_reserve(&mut a.data,STRIDE) { return None; }
+    for i in 0usize..BUCKETS { vec_push(&mut a.buckets,0); }
+    for i in 0usize..STRIDE { vec_push(&mut a.data,0); }
+    Some(())
+}
+
+fn fresh(a: &mut Arena, k: usize, ty: usize) -> Option<usize> uses alloc {
+    a.fresh += 1;
+    let id = a.fresh;
+    node(&mut a,k,id,ty)
+}
+
+// Open a body with an index-closed expression, or abstract a fresh free
+// variable in a type. A binder scopes only its second child. A local
+// constant's type is metadata and never itself substituted into syntax.
+fn replace(a: &mut Arena, t: usize, arg: usize, depth: usize, close: bool, fuel: usize) -> Option<usize> uses alloc {
+    if a.budget == 0 || fuel == 0 { return None; }
+    a.budget -= 1;
+    let k = tag(&a,t);
+    let x = first(&a,t);
+    if close {
+        if a.data[t+4] < first(&a,arg) { return Some(t); }
+        if t == arg { return node(&mut a,BOUND,depth,0); }
+    } else {
+        if a.data[t+3] <= depth { return Some(t); }
+        if k == BOUND && x == depth { return Some(arg); }
+    }
+    if k != PI && k != LAM && k != APP && k != LET { return Some(t); }
+    let y = second(&a,t);
+    let next = if k == APP { depth } else { depth+1 };
+    let u = replace(&mut a,x,arg,depth,close,fuel-1)?;
+    let v = replace(&mut a,y,arg,next,close,fuel-1)?;
+    if x == u && y == v { return Some(t); }
+    node(&mut a,k,u,v)
+}
+
+fn open_body(a: &mut Arena, body: usize, arg: usize) -> Option<usize> uses alloc {
+    if a.data[body+3] > 1 || a.data[arg+3] != 0 { return None; }
+    replace(&mut a,body,arg,0,false,4096)
+}
+
+// Return the head symbol only at exactly this arity.
+fn spine(a: &Arena, t: usize, n: usize) -> usize {
+    let mut h = t;
+    for i in 0usize..n {
+        if tag(&a,h) != APP { return 0; }
+        h = first(&a,h);
+    }
+    if tag(&a,h) != PRIM { return 0; }
+    first(&a,h)
+}
+
+// Compute the head of an application. Primitive recursion unfolds only
+// on zero and successor, never on an arbitrary neutral natural.
+fn head(a: &mut Arena, t: usize, depth: usize) -> Option<usize> uses alloc {
+    if depth > 4096 || a.budget == 0 || a.data[t+3] != 0 { return None; }
+    a.budget -= 1;
+    if a.data[t+5] != 0 { return Some(a.data[t+5]); }
+    let k = tag(&a,t);
+    let x = first(&a,t);
+    let y = second(&a,t);
+    let mut out = t;
+    if k == LET {
+        let z = open_body(&mut a,y,x)?;
+        let r = head(&mut a,z,depth+1)?;
+        out = r;
+    } else if k == APP {
+        let f = head(&mut a,x,depth+1)?;
+        if tag(&a,f) == LAM {
+            let body = second(&a,f);
+            let z = open_body(&mut a,body,y)?;
+            let r = head(&mut a,z,depth+1)?;
+            out = r;
+        } else if tag(&a,f) == SUCC {
+            let n = head(&mut a,y,depth+1)?;
+            if tag(&a,n) == LIT {
+                let v = first(&a,n);
+                if v >= 1000000000 { return None; }
+                let r = node(&mut a,LIT,v+1,0)?;
+                out = r;
+            } else {
+                let r = node(&mut a,APP,f,n)?;
+                out = r;
+            }
+        } else {
+            let rebuilt = node(&mut a,APP,f,y)?;
+            out = rebuilt;
+            // A projection or eliminator reduces only on its own
+            // constructor. An unknown member or pair stays neutral.
+            let op = spine(&a,f,2);
+            let elim = spine(&a,f,4);
+            let member = op == 3 || op == 4 || elim == 5;
+            let product = op == 9 || op == 10 || elim == 11;
+            if member || product {
+                let v = head(&mut a,y,depth+1)?;
+                let ctor = spine(&a,v,4);
+                if (member && ctor == 2) || (product && ctor == 8) {
+                    let point = second(&a,first(&a,v));
+                    let evidence = second(&a,v);
+                    let mut reduced = if op == 3 || op == 9 { point } else { evidence };
+                    if elim == 5 || elim == 11 {
+                        let step = second(&a,f);
+                        let body = node(&mut a,APP,step,point)?;
+                        let term = node(&mut a,APP,body,evidence)?;
+                        reduced = term;
+                    }
+                    let normal = head(&mut a,reduced,depth+1)?;
+                    out = normal;
+                }
+            }
+            if tag(&a,f) == APP {
+                let bases = first(&a,f);
+                if tag(&a,bases) == APP {
+                    let motive = first(&a,bases);
+                    if tag(&a,motive) == APP && tag(&a,first(&a,motive)) == REC {
+                        let v = head(&mut a,y,depth+1)?;
+                        if tag(&a,v) == LIT && first(&a,v) == 0 {
+                            let z = second(&a,bases);
+                            let r = head(&mut a,z,depth+1)?;
+                            out = r;
+                        } else if tag(&a,v) == LIT || (tag(&a,v) == APP && tag(&a,first(&a,v)) == SUCC) {
+                            let mut pred = second(&a,v);
+                            if tag(&a,v) == LIT {
+                                let i = first(&a,v);
+                                let m = node(&mut a,LIT,i-1,0)?;
+                                pred = m;
+                            }
+                            let step = second(&a,f);
+                            let s = node(&mut a,APP,step,pred)?;
+                            let ih = node(&mut a,APP,f,pred)?;
+                            let z = node(&mut a,APP,s,ih)?;
+                            let r = head(&mut a,z,depth+1)?;
+                            out = r;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    a.data[t+5] = out;
+    Some(out)
+}
+
+// Beta, zeta and natural recursion conversion. Definitions expand at
+// lookup. There is no type-in-type, equality reflection or proof oracle.
+fn equal(a: &mut Arena, l: usize, r: usize, depth: usize) -> Option<bool> uses alloc {
+    compare(&mut a,l,r,depth,3)
+}
+
+// Congruence can avoid expanding a large function on two convertible
+// arguments. A failed argument comparison tells us nothing about the
+// results (the function may ignore that argument). In that case continue
+// with ordinary conversion. Bound nested speculative comparisons.
+fn compare(a: &mut Arena, l: usize, r: usize, depth: usize, tries: usize) -> Option<bool> uses alloc {
+    if depth > 2048 || a.budget == 0 { return None; }
+    a.budget -= 1;
+    if l == r { return Some(true); }
+    if tries > 0 && tag(&a,l) == APP && tag(&a,r) == APP {
+        let mut s = l;
+        let mut t = r;
+        for i in 0usize..16 {
+            if tag(&a,s) != APP || tag(&a,t) != APP { break; }
+            s = first(&a,s);
+            t = first(&a,t);
+            if s == t { break; }
+        }
+        if s == t {
+            let mut x = l;
+            let mut y = r;
+            while x != s {
+                let arg = second(&a,x);
+                let other = second(&a,y);
+                if !compare(&mut a,arg,other,depth+1,tries-1)? { break; }
+                x = first(&a,x);
+                y = first(&a,y);
+            }
+            if x == s { return Some(true); }
+        }
+    }
+    let u = head(&mut a,l,0)?;
+    let v = head(&mut a,r,0)?;
+    if u == v { return Some(true); }
+    let k = tag(&a,u);
+    if k != tag(&a,v) || (k != PI && k != LAM && k != APP) { return Some(false); }
+    let x = first(&a,u);
+    let y = first(&a,v);
+    let agree = compare(&mut a,x,y,depth+1,tries)?;
+    if !agree { return Some(false); }
+    let w = second(&a,u);
+    let z = second(&a,v);
+    if k == APP { return compare(&mut a,w,z,depth+1,tries); }
+    let local = fresh(&mut a,LOCAL,x)?;
+    let left = open_body(&mut a,w,local)?;
+    let right = open_body(&mut a,z,local)?;
+    compare(&mut a,left,right,depth+1,tries)
+}
+
+// For either motive universe, P, z, s are bound from left to right.
+// (P : Nat -> Sort u) -> P 0 -> ((k : Nat) -> P k -> P (succ k))
+// -> (n : Nat) -> P n
+fn rec_type(a: &mut Arena, u: usize) -> Option<usize> uses alloc {
+    let naturals = node(&mut a,NAT,0,0)?;
+    let universe = node(&mut a,SORT,u,0)?;
+    let motive = node(&mut a,PI,naturals,universe)?;
+    let p0 = node(&mut a,BOUND,0,0)?;
+    let p1 = node(&mut a,BOUND,1,0)?;
+    let p2 = node(&mut a,BOUND,2,0)?;
+    let p3 = node(&mut a,BOUND,3,0)?;
+    let zero = node(&mut a,LIT,0,0)?;
+    let succ = node(&mut a,SUCC,0,0)?;
+    let base = node(&mut a,APP,p0,zero)?;
+    let ih = node(&mut a,APP,p2,p0)?;
+    let next = node(&mut a,APP,succ,p1)?;
+    let step_goal = node(&mut a,APP,p3,next)?;
+    let step_ih = node(&mut a,PI,ih,step_goal)?;
+    let step = node(&mut a,PI,naturals,step_ih)?;
+    let goal = node(&mut a,APP,p3,p0)?;
+    let on_n = node(&mut a,PI,naturals,goal)?;
+    let on_s = node(&mut a,PI,step,on_n)?;
+    let on_z = node(&mut a,PI,base,on_s)?;
+    node(&mut a,PI,motive,on_z)
+}
+
+fn sort_of(a: &mut Arena, ty: usize) -> Option<usize> uses alloc {
+    let u = head(&mut a,ty,0)?;
+    if tag(&a,u) != SORT { return None; }
+    Some(first(&a,u))
+}
+
+fn synth(a: &mut Arena, t: usize, depth: usize) -> Option<usize> uses alloc {
+    if depth > 2048 || a.budget == 0 || a.data[t+3] != 0 { return None; }
+    a.budget -= 1;
+    if a.data[t+6] != 0 { return Some(a.data[t+6]); }
+    let k = tag(&a,t);
+    let x = first(&a,t);
+    let y = second(&a,t);
+    let mut out = 0usize;
+    if k == SORT {
+        if x >= 128 { return None; }
+        let s = node(&mut a,SORT,x+1,0)?;
+        out = s;
+    } else if k == LOCAL || k == SEALED { out = y; }
+    else if k == PRIM {
+        if x == 0 || x > a.rules.len() { return None; }
+        out = a.rules[x-1];
+    }
+    else if k == NAT {
+        let s = node(&mut a,SORT,1,0)?;
+        out = s;
+    } else if k == LIT {
+        let s = node(&mut a,NAT,0,0)?;
+        out = s;
+    } else if k == SUCC {
+        let n = node(&mut a,NAT,0,0)?;
+        let s = node(&mut a,PI,n,n)?;
+        out = s;
+    } else if k == REC {
+        let s = rec_type(&mut a,x)?;
+        out = s;
+    } else if k == APP {
+        let ft = synth(&mut a,x,depth+1)?;
+        let f = head(&mut a,ft,0)?;
+        if tag(&a,f) != PI { a.site = t; a.got = f; return None; }
+        let domain = first(&a,f);
+        let body = second(&a,f);
+        let arg = synth(&mut a,y,depth+1)?;
+        let ok = equal(&mut a,domain,arg,0)?;
+        if !ok { a.site = t; a.want = domain; a.got = arg; return None; }
+        let inferred = open_body(&mut a,body,y)?;
+        out = inferred;
+    } else if k == LET {
+        let value_ty = synth(&mut a,x,depth+1)?;
+        let body = open_body(&mut a,y,x)?;
+        let s = synth(&mut a,body,depth+1)?;
+        out = s;
+    } else if k == PI || k == LAM {
+        let atype = synth(&mut a,x,depth+1)?;
+        let u = sort_of(&mut a,atype)?;
+        let local = fresh(&mut a,LOCAL,x)?;
+        let body = open_body(&mut a,y,local)?;
+        let btype = synth(&mut a,body,depth+1)?;
+        if k == PI {
+            let v = sort_of(&mut a,btype)?;
+            let w = if v != 0 && u > v { u } else { v };
+            let s = node(&mut a,SORT,w,0)?;
+            out = s;
+        } else {
+            let abstraction = replace(&mut a,btype,local,0,true,4096)?;
+            let s = node(&mut a,PI,x,abstraction)?;
+            out = s;
+        }
+    } else { return None; }
+    if out == 0 || a.data[out+3] != 0 { return None; }
+    a.data[t+6] = out;
+    Some(out)
+}
+
+// One source slice contains a succession of closed declarations. No
+// include paths, foreign calls or syntax for admitting a constant.
+struct Reader {
+    cursor: usize,
+    names: Vec<usize>,
+    used: usize,
+    globals: usize,
+    declarations: usize,
+    proofs: usize,
+    checks: usize,
+    offset: usize,
+    limit: usize,
+}
+
+fn skip(s: &[u8], p: &mut Reader) {
+    while p.cursor < s.len() {
+        let v = s[p.cursor];
+        if v == 59 {
+            while p.cursor < s.len() && s[p.cursor] != 10 { p.cursor += 1; }
+        } else if v == 32 || v == 9 || v == 10 || v == 13 { p.cursor += 1; }
+        else { break; }
+    }
+}
+
+fn accept(s: &[u8], p: &mut Reader, token: u8) -> bool {
+    skip(&s,&mut p);
+    if p.cursor >= s.len() || s[p.cursor] != token { return false; }
+    p.cursor += 1;
+    true
+}
+
+fn word(s: &[u8], p: &mut Reader) -> Option<usize> {
+    skip(&s,&mut p);
+    let start = p.cursor;
+    while p.cursor < s.len() {
+        let v = s[p.cursor];
+        if v <= 32 || v == 40 || v == 41 || v == 59 { break; }
+        if v > 126 || p.cursor-start >= 160 { return None; }
+        p.cursor += 1;
+    }
+    if p.cursor == start { return None; }
+    Some(start)
+}
+
+fn same(x: &[u8], y: &[u8]) -> bool {
+    if x.len() != y.len() { return false; }
+    for i in 0usize..x.len() {
+        if x[i] != y[i] { return false; }
+    }
+    true
+}
+
+fn keyword(x: &[u8]) -> usize {
+    if same(&x,b"Pi") { return PI; }
+    if same(&x,b"fn") { return LAM; }
+    if same(&x,b"let") { return LET; }
+    if same(&x,b"->") { return 99; }
+    0
+}
+
+fn builtin(x: &[u8]) -> bool {
+    same(&x,b"Nat") || same(&x,b"Prop") || same(&x,b"Type") || same(&x,b"Type1")
+        || same(&x,b"Type2") || same(&x,b"succ") || same(&x,b"rec") || same(&x,b"ind")
+        || (x[0] >= 48 && x[0] <= 57) || keyword(&x) != 0 || primitive(&x) != 0
+}
+
+fn primitive(x: &[u8]) -> usize {
+    if same(&x,b"Sub") { return 1; }
+    if same(&x,b"pack") { return 2; }
+    if same(&x,b"val") { return 3; }
+    if same(&x,b"sat") { return 4; }
+    if same(&x,b"subInd") { return 5; }
+    if same(&x,b"proofIrrel") { return 6; }
+    if same(&x,b"Prod") { return 7; }
+    if same(&x,b"mkPair") { return 8; }
+    if same(&x,b"fst") { return 9; }
+    if same(&x,b"snd") { return 10; }
+    if same(&x,b"prodInd") { return 11; }
+    0
+}
+
+// Track declaration kind separately from its expanded value. A definition
+// that aliases a sealed proof cannot satisfy a check of a theorem name.
+fn add_name(p: &mut Reader, start: usize, end: usize, t: usize, theorem: bool) -> Option<()> uses alloc {
+    if p.used >= 200000 { return None; }
+    let i = 4*p.used;
+    let flag = if theorem { 1usize } else { 0usize };
+    if i == p.names.len() {
+        if !vec_try_reserve(&mut p.names,4) { return None; }
+        vec_push(&mut p.names,start);
+        vec_push(&mut p.names,end);
+        vec_push(&mut p.names,t);
+        vec_push(&mut p.names,flag);
+    } else {
+        p.names[i] = start;
+        p.names[i+1] = end;
+        p.names[i+2] = t;
+        p.names[i+3] = flag;
+    }
+    p.used += 1;
+    Some(())
+}
+
+fn lookup(s: &[u8], p: &Reader, name: &[u8]) -> usize {
+    let mut i = p.used;
+    while i > 0 {
+        i -= 1;
+        let start = p.names[4*i];
+        let end = p.names[4*i+1];
+        if same(&s[start..end],&name) { return i; }
+    }
+    p.used
+}
+
+fn atom(s: &[u8], p: &Reader, a: &mut Arena, name: &[u8]) -> Option<usize> uses alloc {
+    let id = primitive(&name);
+    if id != 0 { return node(&mut a,PRIM,id,0); }
+    if same(&name,b"Prop") { return node(&mut a,SORT,0,0); }
+    if same(&name,b"Type") { return node(&mut a,SORT,1,0); }
+    if same(&name,b"Type1") { return node(&mut a,SORT,2,0); }
+    if same(&name,b"Type2") { return node(&mut a,SORT,3,0); }
+    if same(&name,b"Nat") { return node(&mut a,NAT,0,0); }
+    if same(&name,b"succ") { return node(&mut a,SUCC,0,0); }
+    if same(&name,b"ind") { return node(&mut a,REC,0,0); }
+    if same(&name,b"rec") { return node(&mut a,REC,1,0); }
+    if name[0] >= 48 && name[0] <= 57 {
+        if name.len() > 9 || (name[0] == 48 && name.len() > 1) { return None; }
+        let mut v = 0usize;
+        for i in 0usize..name.len() {
+            if name[i] < 48 || name[i] > 57 { return None; }
+            v = v*10+((name[i]-48) as usize);
+        }
+        return node(&mut a,LIT,v,0);
+    }
+    let i = lookup(&s,&p,&name);
+    if i >= p.used { return None; }
+    if i < p.globals { return Some(p.names[4*i+2]); }
+    node(&mut a,BOUND,p.used-1-i,0)
+}
+
+// A binder introduces its name after its domain. The arrow notation
+// introduces a nameless binder, keeping all outer indices correct.
+fn parse(s: &[u8], p: &mut Reader, a: &mut Arena, mode: usize, depth: usize) -> Option<usize> uses alloc {
+    if depth > 1024 { return None; }
+    skip(&s,&mut p);
+    if p.cursor >= s.len() { return None; }
+    if mode != 0 {
+        let mut start = 0usize;
+        let mut end = 0usize;
+        if mode == 99 || mode == 98 {
+            let domain = parse(&s,&mut p,&mut a,0,depth+1)?;
+            skip(&s,&mut p);
+            if mode == 98 && p.cursor < s.len() && s[p.cursor] == 41 { return Some(domain); }
+            add_name(&mut p,0,0,0,false)?;
+            let codomain = parse(&s,&mut p,&mut a,98,depth+1)?;
+            p.used -= 1;
+            return node(&mut a,PI,domain,codomain);
+        } else {
+            let v = word(&s,&mut p)?;
+            start = v;
+            end = p.cursor;
+            if builtin(&s[start..end]) { return None; }
+        }
+        let ty = parse(&s,&mut p,&mut a,0,depth+1)?;
+        add_name(&mut p,start,end,0,false)?;
+        skip(&s,&mut p);
+        let saved = p.cursor;
+        if saved >= s.len() { return None; }
+        let mut last = mode == LET;
+        if s[saved] == 40 { last = true; }
+        if !last {
+            let check = word(&s,&mut p)?;
+            skip(&s,&mut p);
+            last = p.cursor < s.len() && s[p.cursor] == 41;
+            p.cursor = saved;
+        }
+        let next = if last { 0usize } else { mode };
+        let body = parse(&s,&mut p,&mut a,next,depth+1)?;
+        p.used -= 1;
+        return node(&mut a,mode,ty,body);
+    }
+    if !accept(&s,&mut p,40) {
+        let start = word(&s,&mut p)?;
+        return atom(&s,&p,&mut a,&s[start..p.cursor]);
+    }
+    skip(&s,&mut p);
+    if p.cursor >= s.len() { return None; }
+    if s[p.cursor] != 40 {
+        let start = word(&s,&mut p)?;
+        let k = keyword(&s[start..p.cursor]);
+        if k != 0 {
+            let term = parse(&s,&mut p,&mut a,k,depth+1)?;
+            if !accept(&s,&mut p,41) { return None; }
+            return Some(term);
+        }
+        p.cursor = start;
+    }
+    let mut t = parse(&s,&mut p,&mut a,0,depth+1)?;
+    let mut n = 0usize;
+    while !accept(&s,&mut p,41) {
+        if n >= 1024 { return None; }
+        let arg = parse(&s,&mut p,&mut a,0,depth+1)?;
+        let applied = node(&mut a,APP,t,arg)?;
+        t = applied;
+        n += 1;
+    }
+    if n == 0 { return None; }
+    Some(t)
+}
+
+fn check(a: &mut Arena, value: usize, ty: usize) -> Option<()> uses alloc {
+    let actual = synth(&mut a,value,0)?;
+    let ok = equal(&mut a,ty,actual,0)?;
+    if !ok { a.want = ty; a.got = actual; return None; }
+    Some(())
+}
+
+fn declaration(s: &[u8], p: &mut Reader, a: &mut Arena) -> Option<()> uses alloc {
+    if !accept(&s,&mut p,40) { return None; }
+    let pos = word(&s,&mut p)?;
+    let sealed = same(&s[pos..p.cursor],b"thm");
+    let check = same(&s[pos..p.cursor],b"check");
+    if !check && !sealed && !same(&s[pos..p.cursor],b"def") { return None; }
+    let start = word(&s,&mut p)?;
+    let end = p.cursor;
+    p.offset = start;
+    p.limit = end;
+    if builtin(&s[start..end]) { return None; }
+    let id = lookup(&s,&p,&s[start..end]);
+    if (id != p.used) != check { return None; }
+    let ty = parse(&s,&mut p,&mut a,0,0)?;
+    let tyty = synth(&mut a,ty,0)?;
+    let level = sort_of(&mut a,tyty)?;
+    if (sealed || check) && level != 0 { return None; }
+    let mut value = 0usize;
+    if check {
+        if p.names[4*id+3] != 1 { return None; }
+        value = p.names[4*id+2];
+        if tag(&a,value) != SEALED { return None; }
+    } else {
+        let body = parse(&s,&mut p,&mut a,0,0)?;
+        value = body;
+    }
+    if !accept(&s,&mut p,41) || p.used != p.globals { return None; }
+    if a.data[ty+4] != 0 || a.data[value+4] != 0 { return None; }
+    check(&mut a,value,ty)?;
+    if check {
+        p.checks += 1;
+        return Some(());
+    }
+    if sealed {
+        let opaque = fresh(&mut a,SEALED,ty)?;
+        value = opaque;
+        p.proofs += 1;
+    }
+    add_name(&mut p,start,end,value,sealed)?;
+    p.globals += 1;
+    p.declarations += 1;
+    Some(())
+}
+
+fn decimal(n: usize) uses io {
+    let mut digits = [0u8; 20];
+    let mut i = 20usize;
+    let mut rest = n;
+    while i > 0 {
+        i -= 1;
+        digits[i] = 48u8+((rest%10) as u8);
+        rest /= 10;
+        if rest == 0 { break; }
+    }
+    eprint_bytes(&digits[i..20]);
+}
+
+fn describe(s: &[u8], p: &Reader, a: &Arena, t: usize, depth: usize) uses io {
+    if depth == 0 { eprint_bytes(b"..."); return; }
+    for i in 0usize..p.globals {
+        if p.names[4*i+2] == t {
+            eprint_bytes(&s[p.names[4*i]..p.names[4*i+1]]);
+            return;
+        }
+    }
+    let k = tag(&a,t);
+    let x = first(&a,t);
+    let y = second(&a,t);
+    if k == APP || k == PI || k == LAM || k == LET {
+        eprint_bytes(b"(");
+        if k == PI { eprint_bytes(b"Pi "); }
+        if k == LAM { eprint_bytes(b"fn "); }
+        if k == LET { eprint_bytes(b"let "); }
+        describe(&s,&p,&a,x,depth-1);
+        eprint_bytes(b" ");
+        describe(&s,&p,&a,y,depth-1);
+        eprint_bytes(b")");
+    } else if k == NAT { eprint_bytes(b"Nat"); }
+    else if k == SUCC { eprint_bytes(b"succ"); }
+    else {
+        if k == SORT { eprint_bytes(b"Sort"); }
+        if k == LOCAL { eprint_bytes(b"$"); }
+        if k == BOUND { eprint_bytes(b"#"); }
+        if k == REC { eprint_bytes(b"rec"); }
+        decimal(x);
+    }
+}
+
+// Fixed telescopes only. Parse and type-check these before any user input.
+// No user declaration may introduce a new primitive.
+fn telescope(a: &mut Arena, s: &[u8]) -> Option<()> uses alloc {
+    let mut p = Reader { cursor: 0, names: vec_new(), used: 0, globals: 0,
+        declarations: 0, proofs: 0, checks: 0, offset: 0, limit: 0 };
+    let ty = parse(&s,&mut p,&mut a,0,0)?;
+    if p.cursor != s.len() || p.used != 0 { return None; }
+    let inferred = synth(&mut a,ty,0)?;
+    let universe = sort_of(&mut a,inferred)?;
+    if !vec_try_reserve(&mut a.rules,1) { return None; }
+    vec_push(&mut a.rules,ty);
+    Some(())
+}
+
+fn primitives(a: &mut Arena) -> Option<()> uses alloc {
+    telescope(&mut a,b"(Pi A Type P (-> A Prop) Type)")?;
+    telescope(&mut a,b"(Pi A Type P (-> A Prop) x A (-> (P x) (Sub A P)))")?;
+    telescope(&mut a,b"(Pi A Type P (-> A Prop) (-> (Sub A P) A))")?;
+    telescope(&mut a,b"(Pi A Type P (-> A Prop) u (Sub A P) (P (val A P u)))")?;
+    telescope(&mut a,b"(Pi A Type P (-> A Prop) Q (-> (Sub A P) Prop) (-> (Pi x A h (P x) (Q (pack A P x h))) (Pi u (Sub A P) (Q u))))")?;
+    telescope(&mut a,b"(Pi P Prop x P y P Q (-> P Prop) (-> (Q x) (Q y)))")?;
+    telescope(&mut a,b"(Pi A Type B Type Type)")?;
+    telescope(&mut a,b"(Pi A Type B Type (-> A B (Prod A B)))")?;
+    telescope(&mut a,b"(Pi A Type B Type (-> (Prod A B) A))")?;
+    telescope(&mut a,b"(Pi A Type B Type (-> (Prod A B) B))")?;
+    telescope(&mut a,b"(Pi A Type B Type Q (-> (Prod A B) Prop) (-> (Pi x A y B (Q (mkPair A B x y))) (Pi u (Prod A B) (Q u))))")
+}
+
+// In certificate mode the trusted statement vocabulary comes first,
+// followed by untrusted evidence, then the caller's required conclusions.
+// Separate each with NUL. Scope cannot extend across an input boundary,
+// even through a comment. Only checks may appear in the final section.
+fn run(s: &[u8], cert: bool) -> u8 uses io, alloc {
+    let mut stops = [0usize; 3];
+    for j in 0usize..3 { stops[j] = s.len(); }
+    let mut markers = 0usize;
+    for i in 0usize..s.len() {
+        if s[i] == 0 {
+            if !cert || markers >= 2 { return 1; }
+            stops[markers] = i;
+            markers += 1;
+        }
+    }
+    if cert && markers != 2 { return 1; }
+    let mut a = Arena { data: vec_new(), buckets: vec_new(), rules: vec_new(), fresh: 0,
+        budget: 200000000, want: 0, got: 0, site: 0 };
+    if initialize(&mut a) == None || primitives(&mut a) == None { return 1; }
+    let mut p = Reader { cursor: 0, names: vec_new(), used: 0, globals: 0,
+        declarations: 0, proofs: 0, checks: 0, offset: 0, limit: 0 };
+    let mut segment = 0usize;
+    while true {
+        let stop = stops[segment];
+        skip(&s[0..stop],&mut p);
+        if p.cursor == stop {
+            if segment == markers { break; }
+            segment += 1;
+            p.cursor += 1;
+            continue;
+        }
+        let checks = p.checks;
+        if declaration(&s[0..stop],&mut p,&mut a) == None {
+            let mut line = 1usize;
+            for i in 0usize..p.cursor { if s[i] == 10 { line += 1; } }
+            eprint_bytes(b"open dependent obligation ");
+            eprint_bytes(&s[p.offset..p.limit]);
+            eprint_bytes(b" at line "); decimal(line);
+            eprint_bytes(b" after "); decimal(a.data.len()/STRIDE);
+            eprint_bytes(b" nodes\n");
+            if a.site != 0 { eprint_bytes(b"application "); describe(&s,&p,&a,a.site,10); eprint_bytes(b"\n"); }
+            if a.want != 0 { eprint_bytes(b"expected "); describe(&s,&p,&a,a.want,10); eprint_bytes(b"\n"); }
+            if a.got != 0 { eprint_bytes(b"inferred "); describe(&s,&p,&a,a.got,10); eprint_bytes(b"\n"); }
+            return 1;
+        }
+        if cert && (segment == 2) != (p.checks > checks) { return 1; }
+    }
+    if p.proofs == 0 || (cert && p.checks == 0) { return 1; }
+    print_str("makoto-dependent/1: ");
+    print_uint(p.proofs as u64);
+    print_str(" theorems, ");
+    print_uint((p.declarations-p.proofs) as u64);
+    print_str(" definitions, ");
+    print_uint(p.checks as u64);
+    print_str(" checked conclusions\n");
+    0
+}
+
+fn main() -> u8 uses io, alloc, env {
+    let mut option = [0u8; 8];
+    let len = os_arg(1,&mut option);
+    let cert = len == 4 && same(&option[0..4],b"cert");
+    if (!cert && len != -2) || os_arg(2,&mut option) != -2 { return 2; }
+    let mut buf: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            Some(c) => {
+                if buf.len() >= 33554432 || !vec_try_reserve(&mut buf,1) { return 1; }
+                vec_push(&mut buf,c);
+            },
+            None => { break; },
+        }
+    }
+    run(&buf,cert)
+}
+
+#[test]
+fn closed_and_open() uses alloc {
+    let mut a = Arena { data: vec_new(), buckets: vec_new(), rules: vec_new(), fresh: 0,
+        budget: 50000, want: 0, got: 0, site: 0 };
+    assert initialize(&mut a) == Some(());
+    assert primitives(&mut a) == Some(());
+    let x = a.data.len();
+    assert node(&mut a,BOUND,47,0) == Some(x);
+    assert synth(&mut a,x,0) == None;
+    assert open_body(&mut a,x,x) == None;
+    let y = a.data.len();
+    assert node(&mut a,LIT,37,0) == Some(y);
+    assert node(&mut a,LIT,37+BUCKETS,0) != Some(y);
+    assert node(&mut a,LIT,37,0) == Some(y);
+    a.budget = 0;
+    assert equal(&mut a,y,y,0) == None;
+    assert synth(&mut a,y,0) == None;
+}

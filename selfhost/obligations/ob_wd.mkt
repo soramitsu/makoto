@@ -1,0 +1,701 @@
+// Well-definedness of specification expressions: each partial operation
+// raises an obligation under the facts that hold where it is evaluated.
+use core_ids::BINDER_ID;
+use core_ids::BINDER_NAME;
+use core_ids::BINDER_RANGE;
+use core_ids::BINDER_TY;
+use core_ids::CLAUSE_PROP;
+use core_ids::MACHINEOP_CAST;
+use core_ids::MACHINEOP_SHL;
+use core_ids::MACHINEOP_SHLWRAP;
+use core_ids::MACHINEOP_SHR;
+use core_ids::QUANTIFIER_0;
+use core_ids::QUANTIFIER_1;
+use core_ids::SPECARM_BODY;
+use core_ids::SPECARM_PATTERN;
+use core_ids::SPECBINARY_0;
+use core_ids::SPECBINARY_1;
+use core_ids::SPECBINARY_2;
+use core_ids::SPECBIND_BINDERS;
+use core_ids::SPECBIND_VARIANT;
+use core_ids::SPECBINOP_AND;
+use core_ids::SPECBINOP_DIV;
+use core_ids::SPECBINOP_IMPLIES;
+use core_ids::SPECBINOP_MOD;
+use core_ids::SPECBINOP_OR;
+use core_ids::SPECCALL_0;
+use core_ids::SPECCALL_1;
+use core_ids::SPECFN_DECREASES;
+use core_ids::SPECFN_LOCALS;
+use core_ids::SPECFN_NAME;
+use core_ids::SPECFN_PARAMS;
+use core_ids::SPECFN_REQUIRES;
+use core_ids::SPECFN_RET;
+use core_ids::SPECKIND_BINARY;
+use core_ids::SPECKIND_BOOL;
+use core_ids::SPECKIND_BOUND;
+use core_ids::SPECKIND_CALL;
+use core_ids::SPECKIND_COERCE;
+use core_ids::SPECKIND_EXISTS;
+use core_ids::SPECKIND_FORALL;
+use core_ids::SPECKIND_IF;
+use core_ids::SPECKIND_INT;
+use core_ids::SPECKIND_INTMAX;
+use core_ids::SPECKIND_INTMIN;
+use core_ids::SPECKIND_LET;
+use core_ids::SPECKIND_LOCAL;
+use core_ids::SPECKIND_MACHINE;
+use core_ids::SPECKIND_MAPEMPTY;
+use core_ids::SPECKIND_MATCH;
+use core_ids::SPECKIND_NONE;
+use core_ids::SPECKIND_OLD;
+use core_ids::SPECKIND_RESULT;
+use core_ids::SPECKIND_SELFVALUE;
+use core_ids::SPECKIND_SEQEMPTY;
+use core_ids::SPECKIND_SEQINDEX;
+use core_ids::SPECKIND_SEQSUBRANGE;
+use core_ids::SPECKIND_SEQUPDATE;
+use core_ids::SPECKIND_SETEMPTY;
+use core_ids::SPECKIND_UNIT;
+use core_ids::SPECLET_0;
+use core_ids::SPECLET_1;
+use core_ids::SPECLET_2;
+use core_ids::SPECMACHINE_0;
+use core_ids::SPECMACHINE_1;
+use core_ids::SPECMACHINE_2;
+use core_ids::SPECMATCH_0;
+use core_ids::SPECMATCH_1;
+use core_ids::SPECPAIR_0;
+use core_ids::SPECPAIR_1;
+use core_ids::SPECPATTERN_BIND;
+use core_ids::SPECPATTERN_BOOL;
+use core_ids::SPECPATTERN_INT;
+use core_ids::SPECPATTERN_NONE;
+use core_ids::SPECPATTERN_SOME;
+use core_ids::SPECPATTERN_VARIANT;
+use core_ids::SPECTRIPLE_0;
+use core_ids::SPECTRIPLE_1;
+use core_ids::SPECTRIPLE_2;
+use core_ids::SPEC_KIND;
+use core_ids::SPEC_SPAN;
+use core_ids::SPEC_TY;
+use core_ids::TY_ENUM;
+use core_ids::TY_OPTION;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use ob_render::Env;
+use ob_render::FUEL;
+use ob_render::bind;
+use ob_render::carrier_of;
+use ob_render::const_count;
+use ob_render::datum;
+use ob_render::elements;
+use ob_render::has_variant;
+use ob_render::is_bool;
+use ob_render::missing_preds;
+use ob_render::payload_of;
+use ob_render::pred_claim;
+use ob_render::proposition;
+use ob_render::range_claim;
+use ob_render::spec_fn_term;
+use ob_render::spec_ty;
+use ob_render::unbind;
+use ob_render::word_value;
+use ob_state::DECL;
+use ob_state::Exec;
+use ob_state::REFINEMENT;
+use ob_state::SPEC_WF;
+use ob_state::State;
+use ob_state::TERMINATION;
+use ob_state::descent_claim;
+use ob_state::fact;
+use ob_state::raise;
+use ob_state::restore;
+use ob_state::same;
+use ob_state::say1;
+use ob_state::say2;
+use ob_state::say3;
+use ob_state::wf_fact;
+use ob_term::BFALSE;
+use ob_term::BTRUE;
+use ob_term::INT_C;
+use ob_term::app;
+use ob_term::call1;
+use ob_term::conj_keep;
+use ob_term::eq;
+use ob_term::le;
+use ob_term::leaf;
+use ob_term::lt;
+use ob_term::not;
+use ob_term::num;
+use ob_term::open;
+use ob_term::push;
+use ob_term::seq_len;
+use ob_term::t1;
+use ob_term::t2;
+use ob_term::t3;
+use ob_term::var;
+use ob_world::World;
+use ob_world::numeral;
+use ob_world::shape;
+use ob_world::table;
+
+fn show_spec(w: &mut World, x: &Exec, s: &[u8], e: u64) -> u64 uses alloc { say1(&mut w,&x,&s,e) }
+
+pub fn wd_top(w: &mut World, x: &Exec, st: &mut State, e: &mut Env, s: u64, key: u64) -> Option<()> uses alloc {
+    let m = same(&st);
+    let mark = e.ids.len();
+    wd(&mut w,&x,&mut st,&mut e,s,key,FUEL)?;
+    restore(&mut st,m);
+    unbind(&mut e,mark);
+    Some(())
+}
+
+fn wd_all(w: &mut World, x: &Exec, st: &mut State, e: &mut Env, list: u64, key: u64, fuel: usize) -> Option<()> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    for i in 0usize..len(&w.p,list) {
+        let s = item(&w.p,list,i);
+        wd(&mut w,&x,&mut st,&mut e,s,key,fuel-1)?;
+    }
+    Some(())
+}
+
+fn atomic_spec(k: u64) -> bool {
+    k == SPECKIND_LOCAL || k == SPECKIND_BOUND || k == SPECKIND_SELFVALUE || k == SPECKIND_RESULT || k == SPECKIND_INT
+        || k == SPECKIND_BOOL || k == SPECKIND_UNIT || k == SPECKIND_INTMIN || k == SPECKIND_INTMAX
+        || k == SPECKIND_SEQEMPTY || k == SPECKIND_NONE || k == SPECKIND_MAPEMPTY || k == SPECKIND_SETEMPTY
+}
+
+pub fn wd(w: &mut World, x: &Exec, st: &mut State, e: &mut Env, s: u64, key: u64, fuel: usize) -> Option<()> uses alloc decreases fuel {
+    if fuel == 0 { shape(&mut w,0,b"an expression that is too deep"); return None; }
+    let node = get(&w.p,s,SPEC_KIND);
+    let span = get(&w.p,s,SPEC_SPAN);
+    let ty = get(&w.p,s,SPEC_TY);
+    let k = tag(&w.p,node);
+    let v = payload(&w.p,node);
+    if atomic_spec(k) { return Some(()); }
+    if k == SPECKIND_OLD {
+        let saved = e.in_old;
+        e.in_old = true;
+        wd(&mut w,&x,&mut st,&mut e,v,key,fuel-1)?;
+        e.in_old = saved;
+        return Some(());
+    }
+    if k == SPECKIND_COERCE {
+        wd(&mut w,&x,&mut st,&mut e,v,key,fuel-1)?;
+        let t = datum(&mut w,&mut e,v)?;
+        let what = say2(&mut w,&x,b"`%e` has type `%t`",v,ty);
+        let from = spec_ty(&w,v);
+        coerce(&mut w,&x,&mut st,from,ty,t,key,span,what)?;
+        let origin = show_spec(&mut w,&x,b"established by the coercion of `%e`",v);
+        return wf_fact(&mut w,&mut st,ty,t,origin,span);
+    }
+    if k == SPECKIND_BINARY {
+        let op = get(&w.p,v,SPECBINARY_0);
+        let a = get(&w.p,v,SPECBINARY_1);
+        let b = get(&w.p,v,SPECBINARY_2);
+        wd(&mut w,&x,&mut st,&mut e,a,key,fuel-1)?;
+        if op == SPECBINOP_AND || op == SPECBINOP_IMPLIES || op == SPECBINOP_OR {
+            let m = same(&st);
+            let pa = proposition(&mut w,&mut e,a)?;
+            if op == SPECBINOP_OR {
+                let why = show_spec(&mut w,&x,b"the left operand of `||` is false: `%e`",a);
+                let g = not(pa,&mut w.t);
+                fact(&mut w,&mut st,g,why);
+            } else {
+                let why = show_spec(&mut w,&x,b"the left operand holds: `%e`",a);
+                fact(&mut w,&mut st,pa,why);
+            }
+            wd(&mut w,&x,&mut st,&mut e,b,key,fuel-1)?;
+            restore(&mut st,m);
+            return Some(());
+        }
+        wd(&mut w,&x,&mut st,&mut e,b,key,fuel-1)?;
+        if op == SPECBINOP_DIV || op == SPECBINOP_MOD {
+            let t = datum(&mut w,&mut e,b)?;
+            let what = show_spec(&mut w,&x,b"divisor of `%e` is not zero",s);
+            let claim = t1(b"(!= $0 0)",t,&mut w.t);
+            raise(&mut w,&x,&st,key,SPEC_WF,span,what,claim);
+        }
+        return Some(());
+    }
+    if k == SPECKIND_MACHINE { return wd_machine(&mut w,&x,&mut st,&mut e,s,key,fuel-1); }
+    if k == SPECKIND_SEQINDEX || k == SPECKIND_SEQUPDATE {
+        let q = if k == SPECKIND_SEQINDEX { get(&w.p,v,SPECPAIR_0) } else { get(&w.p,v,SPECTRIPLE_0) };
+        let i = if k == SPECKIND_SEQINDEX { get(&w.p,v,SPECPAIR_1) } else { get(&w.p,v,SPECTRIPLE_1) };
+        wd(&mut w,&x,&mut st,&mut e,q,key,fuel-1)?;
+        wd(&mut w,&x,&mut st,&mut e,i,key,fuel-1)?;
+        if k == SPECKIND_SEQUPDATE {
+            let u = get(&w.p,v,SPECTRIPLE_2);
+            wd(&mut w,&x,&mut st,&mut e,u,key,fuel-1)?;
+        }
+        let qt = datum(&mut w,&mut e,q)?;
+        let it = datum(&mut w,&mut e,i)?;
+        let from = spec_ty(&w,q);
+        let xs = elements(&mut w,from,qt);
+        let size = seq_len(xs,&mut w.t);
+        let claim = t2(b"(& (<= 0 $0) (< $0 $1))",it,size,&mut w.t);
+        let what = show_spec(&mut w,&x,b"index of `%e` is in range",s);
+        raise(&mut w,&x,&st,key,SPEC_WF,span,what,claim);
+        return Some(());
+    }
+    if k == SPECKIND_SEQSUBRANGE {
+        let q = get(&w.p,v,SPECTRIPLE_0);
+        let a = get(&w.p,v,SPECTRIPLE_1);
+        let b = get(&w.p,v,SPECTRIPLE_2);
+        wd(&mut w,&x,&mut st,&mut e,q,key,fuel-1)?;
+        wd(&mut w,&x,&mut st,&mut e,a,key,fuel-1)?;
+        wd(&mut w,&x,&mut st,&mut e,b,key,fuel-1)?;
+        let qt = datum(&mut w,&mut e,q)?;
+        let at = datum(&mut w,&mut e,a)?;
+        let bt = datum(&mut w,&mut e,b)?;
+        let from = spec_ty(&w,q);
+        let xs = elements(&mut w,from,qt);
+        let size = seq_len(xs,&mut w.t);
+        let c1 = t1(b"(<= 0 $0)",at,&mut w.t);
+        let parts = [c1, le(at,bt,&mut w.t), le(bt,size,&mut w.t)];
+        let claim = conj_keep(&parts,&mut w.t);
+        let what = show_spec(&mut w,&x,b"bounds of `%e` are in range",s);
+        raise(&mut w,&x,&st,key,SPEC_WF,span,what,claim);
+        return Some(());
+    }
+    if k == SPECKIND_CALL { return wd_call(&mut w,&x,&mut st,&mut e,s,key,fuel-1); }
+    if k == SPECKIND_IF {
+        let c = get(&w.p,v,SPECTRIPLE_0);
+        let a = get(&w.p,v,SPECTRIPLE_1);
+        let b = get(&w.p,v,SPECTRIPLE_2);
+        wd(&mut w,&x,&mut st,&mut e,c,key,fuel-1)?;
+        let ct = proposition(&mut w,&mut e,c)?;
+        let m = same(&st);
+        let holds = show_spec(&mut w,&x,b"the condition holds: `%e`",c);
+        fact(&mut w,&mut st,ct,holds);
+        wd(&mut w,&x,&mut st,&mut e,a,key,fuel-1)?;
+        restore(&mut st,m);
+        let fails = show_spec(&mut w,&x,b"the condition fails: `%e`",c);
+        let nc = not(ct,&mut w.t);
+        fact(&mut w,&mut st,nc,fails);
+        wd(&mut w,&x,&mut st,&mut e,b,key,fuel-1)?;
+        restore(&mut st,m);
+        return Some(());
+    }
+    if k == SPECKIND_MATCH {
+        let q = get(&w.p,v,SPECMATCH_0);
+        let arms = get(&w.p,v,SPECMATCH_1);
+        wd(&mut w,&x,&mut st,&mut e,q,key,fuel-1)?;
+        let sv = datum(&mut w,&mut e,q)?;
+        let mut tests: Vec<u64> = vec_new();
+        for i in 0usize..len(&w.p,arms) {
+            let arm = item(&w.p,arms,i);
+            let m = same(&st);
+            let mark = e.ids.len();
+            let specarm_pattern = get(&w.p,arm,SPECARM_PATTERN);
+            open_arm(&mut w,&x,&mut st,&mut e,q,sv,specarm_pattern,&mut tests,span)?;
+            let specarm_body = get(&w.p,arm,SPECARM_BODY);
+            wd(&mut w,&x,&mut st,&mut e,specarm_body,key,fuel-1)?;
+            restore(&mut st,m);
+            unbind(&mut e,mark);
+        }
+        return Some(());
+    }
+    if k == SPECKIND_LET {
+        let b = get(&w.p,v,SPECLET_0);
+        let value = get(&w.p,v,SPECLET_1);
+        let body = get(&w.p,v,SPECLET_2);
+        wd(&mut w,&x,&mut st,&mut e,value,key,fuel-1)?;
+        let t = datum(&mut w,&mut e,value)?;
+        let mark = e.ids.len();
+        bind(&mut e,get(&w.p,b,BINDER_ID),t);
+        wd(&mut w,&x,&mut st,&mut e,body,key,fuel-1)?;
+        unbind(&mut e,mark);
+        return Some(());
+    }
+    if k == SPECKIND_FORALL || k == SPECKIND_EXISTS {
+        let bs = get(&w.p,v,QUANTIFIER_0);
+        let body = get(&w.p,v,QUANTIFIER_1);
+        let m = same(&st);
+        let mark = e.ids.len();
+        open_spec_binders(&mut w,&x,&mut st,&mut e,bs,key,span,fuel-1)?;
+        wd(&mut w,&x,&mut st,&mut e,body,key,fuel-1)?;
+        restore(&mut st,m);
+        unbind(&mut e,mark);
+        return Some(());
+    }
+    // Every other operation is total: only its operands count.
+    let mut parts: Vec<u64> = vec_new();
+    core_types::spec_children(&w.p,s,&mut parts);
+    for i in 0usize..parts.len() { wd(&mut w,&x,&mut st,&mut e,parts[i],key,fuel-1)?; }
+    Some(())
+}
+
+fn wd_machine(w: &mut World, x: &Exec, st: &mut State, e: &mut Env, s: u64, key: u64, fuel: usize) -> Option<()> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let v = payload(&w.p,get(&w.p,s,SPEC_KIND));
+    let span = get(&w.p,s,SPEC_SPAN);
+    let op = get(&w.p,v,SPECMACHINE_0);
+    let kt = get(&w.p,v,SPECMACHINE_1);
+    let args = get(&w.p,v,SPECMACHINE_2);
+    wd_all(&mut w,&x,&mut st,&mut e,args,key,fuel-1)?;
+    if op == MACHINEOP_CAST {
+        if len(&w.p,args) == 0 { shape(&mut w,span,b"cast without operand"); return None; }
+        let entry = item(&w.p,args,0);
+        let a = datum(&mut w,&mut e,entry)?;
+        let what = say1(&mut w,&x,b"cast is representable in `%i`",kt);
+        let claim = range_claim(&mut w,a,kt);
+        raise(&mut w,&x,&st,key,SPEC_WF,span,what,claim);
+    }
+    if op == MACHINEOP_SHL || op == MACHINEOP_SHLWRAP || op == MACHINEOP_SHR {
+        if len(&w.p,args) < 2 { shape(&mut w,span,b"shift with fewer than two operands"); return None; }
+        let a = item(&w.p,args,0);
+        let c = item(&w.p,args,1);
+        let bits = core_types::int_bits(kt) as u64;
+        let ct = datum(&mut w,&mut e,c)?;
+        let what = say2(&mut w,&x,b"shift count of `%e` is below %d",s,bits);
+        let top = num(bits,&mut w.t);
+        let claim = lt(ct,top,&mut w.t);
+        raise(&mut w,&x,&st,key,SPEC_WF,span,what,claim);
+        if op == MACHINEOP_SHL {
+            let at = datum(&mut w,&mut e,a)?;
+            let mut known = 0u64;
+            if tag(&w.p,get(&w.p,c,SPEC_KIND)) == SPECKIND_INT { known = const_count(&w,ct,kt); }
+            let xs = [at, ct];
+            let r = word_value(&mut w,op,kt,&xs,known,span)?;
+            let fits = say2(&mut w,&x,b"`%e` is representable in `%i`",s,kt);
+            let within = range_claim(&mut w,r,kt);
+            raise(&mut w,&x,&st,key,SPEC_WF,span,fits,within);
+        }
+    }
+    Some(())
+}
+
+// A table of `size` locals with the given parameters bound to arguments.
+pub fn bind_params(w: &mut World, x: &Exec, size: usize, params: u64, args: &[u64], span: u64) -> Option<usize> uses alloc {
+    let at = table(&mut w,size);
+    for i in 0usize..len(&w.p,params) {
+        let l = item(&w.p,params,i);
+        if l >= size as u64 { shape(&mut w,span,b"spec function parameter out of range"); return None; }
+        w.heap[at+(l as usize)] = args[i];
+    }
+    Some(at)
+}
+
+fn wd_call(w: &mut World, x: &Exec, st: &mut State, e: &mut Env, s: u64, key: u64, fuel: usize) -> Option<()> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let v = payload(&w.p,get(&w.p,s,SPEC_KIND));
+    let span = get(&w.p,s,SPEC_SPAN);
+    let id = get(&w.p,v,SPECCALL_0);
+    let args = get(&w.p,v,SPECCALL_1);
+    wd_all(&mut w,&x,&mut st,&mut e,args,key,fuel-1)?;
+    let f = ob_world::spec_fn(&mut w,id,span)?;
+    let params = get(&w.p,f,SPECFN_PARAMS);
+    if len(&w.p,params) != len(&w.p,args) {
+        shape(&mut w,span,b"spec function call with the wrong number of arguments");
+        return None;
+    }
+    let mut ts: Vec<u64> = vec_new();
+    for i in 0usize..len(&w.p,args) {
+        let entry = item(&w.p,args,i);
+        let t = datum(&mut w,&mut e,entry)?;
+        push(&mut ts,t);
+    }
+    let size = len(&w.p,get(&w.p,f,SPECFN_LOCALS));
+    let at = bind_params(&mut w,&x,size,params,&ts,span)?;
+    let q = get(&w.p,f,SPECFN_NAME);
+    let needs = get(&w.p,f,SPECFN_REQUIRES);
+    for j in 0usize..len(&w.p,needs) {
+        let mut inner = ob_render::scope(at,at,size);
+        let clause_prop = get(&w.p,item(&w.p,needs,j),CLAUSE_PROP);
+        let claim = proposition(&mut w,&mut inner,clause_prop)?;
+        let what = say3(&mut w,&x,b"`%e` satisfies requires clause %d of `%q`",s,(j+1) as u64,q);
+        raise(&mut w,&x,&st,key,SPEC_WF,span,what,claim);
+    }
+    let head = spec_fn_term(&mut w,id,span)?;
+    let ret = get(&w.p,f,SPECFN_RET);
+    let mut r = app(head,&ts,&mut w.t);
+    if is_bool(&w,ret) { r = call1(b"Makoto.toBool",r,&mut w.t); }
+    let origin = say1(&mut w,&x,b"result of `%q`, under its domain",q);
+    wf_fact(&mut w,&mut st,ret,r,origin,span)
+}
+
+pub fn open_spec_binders(w: &mut World, x: &Exec, st: &mut State, e: &mut Env, bs: u64, key: u64, span: u64, fuel: usize) -> Option<()> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    for i in 0usize..len(&w.p,bs) {
+        let b = item(&w.p,bs,i);
+        let limits = get(&w.p,b,BINDER_RANGE);
+        let mut low = 0u64;
+        let mut high = 0u64;
+        if limits != 0 {
+            let lo = get(&w.p,limits-1,SPECPAIR_0);
+            let hi = get(&w.p,limits-1,SPECPAIR_1);
+            wd(&mut w,&x,&mut st,&mut e,lo,key,fuel-1)?;
+            wd(&mut w,&x,&mut st,&mut e,hi,key,fuel-1)?;
+            low = datum(&mut w,&mut e,lo)?;
+            high = datum(&mut w,&mut e,hi)?;
+        }
+        open_variable(&mut w,&x,&mut st,&mut e,b,low,high,b"bound variable `%s`",span)?;
+    }
+    Some(())
+}
+
+// Open one variable. A range is given by its rendered ends.
+fn open_variable(w: &mut World, x: &Exec, st: &mut State, e: &mut Env, b: u64, low: u64, high: u64, what: &[u8], span: u64) -> Option<()> uses alloc {
+    let id = get(&w.p,b,BINDER_ID);
+    let text = get(&w.p,b,BINDER_NAME);
+    let label = ob_world::bound_name(&mut w,id,text,span)?;
+    let source = say1(&mut w,&x,&what,text);
+    if low != 0 {
+        let c = leaf(INT_C,&mut w.t);
+        let bv = open(&mut w,&mut st,label,c,source);
+        let t = var(bv,&mut w.t);
+        bind(&mut e,id,t);
+        let within = t3(b"(& (<= $0 $1) (< $1 $2))",low,t,high,&mut w.t);
+        let origin = say1(&mut w,&x,b"range of `%s`",text);
+        fact(&mut w,&mut st,within,origin);
+        return Some(());
+    }
+    let ty = get(&w.p,b,BINDER_TY);
+    let c = carrier_of(&mut w,ty,span)?;
+    let bv = open(&mut w,&mut st,label,c,source);
+    let t = var(bv,&mut w.t);
+    bind(&mut e,id,t);
+    let origin = say1(&mut w,&x,b"well-formedness of `%s`",text);
+    wf_fact(&mut w,&mut st,ty,t,origin,span)
+}
+
+// The measure decreases at every self-call of a recursive definition.
+pub fn self_calls(w: &mut World, x: &Exec, st: &mut State, e: &mut Env, s: u64, me: u64, fuel: usize) -> Option<()> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let node = get(&w.p,s,SPEC_KIND);
+    let span = get(&w.p,s,SPEC_SPAN);
+    let k = tag(&w.p,node);
+    let v = payload(&w.p,node);
+    if k == SPECKIND_CALL {
+        let args = get(&w.p,v,SPECCALL_1);
+        if get(&w.p,v,SPECCALL_0) == me {
+            let f = ob_world::spec_fn(&mut w,me,span)?;
+            let params = get(&w.p,f,SPECFN_PARAMS);
+            if len(&w.p,params) != len(&w.p,args) {
+                shape(&mut w,span,b"self-call with the wrong number of arguments");
+                return None;
+            }
+            let mut ts: Vec<u64> = vec_new();
+            for i in 0usize..len(&w.p,args) {
+                let entry = item(&w.p,args,i);
+                let t = datum(&mut w,&mut e,entry)?;
+                push(&mut ts,t);
+            }
+            let size = len(&w.p,get(&w.p,f,SPECFN_LOCALS));
+            let at = bind_params(&mut w,&x,size,params,&ts,span)?;
+            let steps = get(&w.p,f,SPECFN_DECREASES);
+            let mut now: Vec<u64> = vec_new();
+            let mut before: Vec<u64> = vec_new();
+            let mut inner = ob_render::scope(at,at,size);
+            let mut outer = ob_render::scope(x.entry,x.entry,x.size);
+            for i in 0usize..len(&w.p,steps) {
+                let m = item(&w.p,steps,i);
+                let a = datum(&mut w,&mut inner,m)?;
+                let b = datum(&mut w,&mut outer,m)?;
+                push(&mut now,a);
+                push(&mut before,b);
+            }
+            let specfn_name = get(&w.p,f,SPECFN_NAME);
+            let what = say2(&mut w,&x,b"the measure of `%q` decreases at the self-call `%e`",specfn_name,s);
+            let claim = descent_claim(&mut w,&now,&before);
+            raise(&mut w,&x,&st,DECL,TERMINATION,span,what,claim);
+        }
+        for i in 0usize..len(&w.p,args) { let entry_2 = item(&w.p,args,i); self_calls(&mut w,&x,&mut st,&mut e,entry_2,me,fuel-1)?; }
+        return Some(());
+    }
+    if k == SPECKIND_BINARY {
+        let op = get(&w.p,v,SPECBINARY_0);
+        if op == SPECBINOP_AND || op == SPECBINOP_IMPLIES || op == SPECBINOP_OR {
+            let a = get(&w.p,v,SPECBINARY_1);
+            let b = get(&w.p,v,SPECBINARY_2);
+            self_calls(&mut w,&x,&mut st,&mut e,a,me,fuel-1)?;
+            let mut pa = proposition(&mut w,&mut e,a)?;
+            let m = same(&st);
+            if op == SPECBINOP_OR { pa = not(pa,&mut w.t); }
+            let why = say1(&mut w,&x,b"evaluation context of `%e`",b);
+            fact(&mut w,&mut st,pa,why);
+            self_calls(&mut w,&x,&mut st,&mut e,b,me,fuel-1)?;
+            restore(&mut st,m);
+            return Some(());
+        }
+    }
+    if k == SPECKIND_IF {
+        let c = get(&w.p,v,SPECTRIPLE_0);
+        self_calls(&mut w,&x,&mut st,&mut e,c,me,fuel-1)?;
+        let ct = proposition(&mut w,&mut e,c)?;
+        let m = same(&st);
+        let holds = say1(&mut w,&x,b"the condition holds: `%e`",c);
+        fact(&mut w,&mut st,ct,holds);
+        let spectriple_1 = get(&w.p,v,SPECTRIPLE_1);
+        self_calls(&mut w,&x,&mut st,&mut e,spectriple_1,me,fuel-1)?;
+        restore(&mut st,m);
+        let fails = say1(&mut w,&x,b"the condition fails: `%e`",c);
+        let nc = not(ct,&mut w.t);
+        fact(&mut w,&mut st,nc,fails);
+        let spectriple_2 = get(&w.p,v,SPECTRIPLE_2);
+        self_calls(&mut w,&x,&mut st,&mut e,spectriple_2,me,fuel-1)?;
+        restore(&mut st,m);
+        return Some(());
+    }
+    if k == SPECKIND_MATCH {
+        let q = get(&w.p,v,SPECMATCH_0);
+        let arms = get(&w.p,v,SPECMATCH_1);
+        self_calls(&mut w,&x,&mut st,&mut e,q,me,fuel-1)?;
+        let sv = datum(&mut w,&mut e,q)?;
+        let mut tests: Vec<u64> = vec_new();
+        for i in 0usize..len(&w.p,arms) {
+            let arm = item(&w.p,arms,i);
+            let m = same(&st);
+            let mark = e.ids.len();
+            let specarm_pattern = get(&w.p,arm,SPECARM_PATTERN);
+            open_arm(&mut w,&x,&mut st,&mut e,q,sv,specarm_pattern,&mut tests,span)?;
+            let specarm_body = get(&w.p,arm,SPECARM_BODY);
+            self_calls(&mut w,&x,&mut st,&mut e,specarm_body,me,fuel-1)?;
+            restore(&mut st,m);
+            unbind(&mut e,mark);
+        }
+        return Some(());
+    }
+    if k == SPECKIND_LET {
+        let value = get(&w.p,v,SPECLET_1);
+        self_calls(&mut w,&x,&mut st,&mut e,value,me,fuel-1)?;
+        let t = datum(&mut w,&mut e,value)?;
+        let mark = e.ids.len();
+        bind(&mut e,get(&w.p,get(&w.p,v,SPECLET_0),BINDER_ID),t);
+        let speclet_2 = get(&w.p,v,SPECLET_2);
+        self_calls(&mut w,&x,&mut st,&mut e,speclet_2,me,fuel-1)?;
+        unbind(&mut e,mark);
+        return Some(());
+    }
+    if k == SPECKIND_FORALL || k == SPECKIND_EXISTS {
+        let bs = get(&w.p,v,QUANTIFIER_0);
+        let m = same(&st);
+        let mark = e.ids.len();
+        for i in 0usize..len(&w.p,bs) {
+            let b = item(&w.p,bs,i);
+            let limits = get(&w.p,b,BINDER_RANGE);
+            let mut low = 0u64;
+            let mut high = 0u64;
+            if limits != 0 {
+                let lo = get(&w.p,limits-1,SPECPAIR_0);
+                let hi = get(&w.p,limits-1,SPECPAIR_1);
+                self_calls(&mut w,&x,&mut st,&mut e,lo,me,fuel-1)?;
+                self_calls(&mut w,&x,&mut st,&mut e,hi,me,fuel-1)?;
+                low = datum(&mut w,&mut e,lo)?;
+                high = datum(&mut w,&mut e,hi)?;
+            }
+            open_variable(&mut w,&x,&mut st,&mut e,b,low,high,b"bound variable `%s`",span)?;
+        }
+        let quantifier_1 = get(&w.p,v,QUANTIFIER_1);
+        self_calls(&mut w,&x,&mut st,&mut e,quantifier_1,me,fuel-1)?;
+        restore(&mut st,m);
+        unbind(&mut e,mark);
+        return Some(());
+    }
+    let mut parts: Vec<u64> = vec_new();
+    core_types::spec_children(&w.p,s,&mut parts);
+    for i in 0usize..parts.len() { self_calls(&mut w,&x,&mut st,&mut e,parts[i],me,fuel-1)?; }
+    Some(())
+}
+
+// The facts under which one arm of a match is evaluated.
+pub fn open_arm(w: &mut World, x: &Exec, st: &mut State, e: &mut Env, s: u64, sv: u64, pat: u64, tests: &mut Vec<u64>, span: u64) -> Option<()> uses alloc {
+    let sty = spec_ty(&w,s);
+    let test = spec_tag(&mut w,sv,sty,pat,&tests,span)?;
+    push(&mut tests,test);
+    let why = say1(&mut w,&x,b"`%e` matches the arm's pattern",s);
+    fact(&mut w,&mut st,test,why);
+    let origin = say1(&mut w,&x,b"payload of `%e`",s);
+    spec_binds(&mut w,&x,&mut st,&mut e,sv,sty,pat,origin,true,span)
+}
+
+// Bind the variables of a pattern. `named` states the well-formedness of
+// each payload under its name, else under `origin`.
+pub fn spec_binds(w: &mut World, x: &Exec, st: &mut State, e: &mut Env, sv: u64, sty: u64, pat: u64, origin: u64, own: bool, span: u64) -> Option<()> uses alloc {
+    let pk = tag(&w.p,pat);
+    let pv = payload(&w.p,pat);
+    let at = core_types::base(&w.p,sty);
+    if pk == SPECPATTERN_SOME && pv != 0 {
+        if tag(&w.p,at) != TY_OPTION { shape(&mut w,span,b"`Some` pattern on a non-Option"); return None; }
+        let ty = payload(&w.p,at);
+        let t = pattern_variable(&mut w,&x,&mut st,&mut e,pv-1,ty,span)?;
+        let t2_part = t2(b"(= $0 (some $1))",sv,t,&mut w.t);
+        fact(&mut w,&mut st,t2_part,origin);
+        return payload_wf(&mut w,&x,&mut st,pv-1,ty,t,origin,own,span);
+    }
+    if pk != SPECPATTERN_BIND { return Some(()); }
+    let n = get(&w.p,pv,SPECBIND_VARIANT);
+    let slots = get(&w.p,pv,SPECBIND_BINDERS);
+    for i in 0usize..len(&w.p,slots) {
+        let slot = item(&w.p,slots,i);
+        if slot == 0 { continue; }
+        let part = payload_of(&mut w,sty,sv,n,i as u64,span)?;
+        let t = pattern_variable(&mut w,&x,&mut st,&mut e,slot-1,part.b,span)?;
+        let mut fits = eq(t,part.a,&mut w.t);
+        if tag(&w.p,at) == TY_OPTION { fits = t2(b"(= $0 (some $1))",sv,t,&mut w.t); }
+        fact(&mut w,&mut st,fits,origin);
+        payload_wf(&mut w,&x,&mut st,slot-1,part.b,t,origin,true,span)?;
+    }
+    Some(())
+}
+
+fn pattern_variable(w: &mut World, x: &Exec, st: &mut State, e: &mut Env, b: u64, ty: u64, span: u64) -> Option<u64> uses alloc {
+    let id = get(&w.p,b,BINDER_ID);
+    let text = get(&w.p,b,BINDER_NAME);
+    let label = ob_world::bound_name(&mut w,id,text,span)?;
+    let c = carrier_of(&mut w,ty,span)?;
+    let source = say1(&mut w,&x,b"pattern variable `%s`",text);
+    let bv = open(&mut w,&mut st,label,c,source);
+    let t = var(bv,&mut w.t);
+    bind(&mut e,id,t);
+    Some(t)
+}
+fn payload_wf(w: &mut World, x: &Exec, st: &mut State, b: u64, ty: u64, t: u64, origin: u64, own: bool, span: u64) -> Option<()> uses alloc {
+    let mut why = origin;
+    if own { let binder_name = get(&w.p,b,BINDER_NAME); why = say1(&mut w,&x,b"well-formedness of the payload `%s`",binder_name); }
+    wf_fact(&mut w,&mut st,ty,t,why,span)
+}
+
+pub fn spec_tag(w: &mut World, sv: u64, sty: u64, pat: u64, earlier: &[u64], span: u64) -> Option<u64> uses alloc {
+    let pk = tag(&w.p,pat);
+    let pv = payload(&w.p,pat);
+    if pk == SPECPATTERN_SOME { return Some(t1(b"(= (Option.isSome $0) true)",sv,&mut w.t)); }
+    if pk == SPECPATTERN_NONE { return Some(t1(b"(= (Option.isSome $0) false)",sv,&mut w.t)); }
+    if pk == SPECPATTERN_VARIANT {
+        if tag(&w.p,core_types::base(&w.p,sty)) != TY_ENUM { shape(&mut w,span,b"variant pattern on a non-enum"); return None; }
+        return has_variant(&mut w,sty,sv,pv,span);
+    }
+    if pk == SPECPATTERN_INT {
+        let n = numeral(&mut w,pv,span)?;
+        return Some(eq(sv,n,&mut w.t));
+    }
+    if pk == SPECPATTERN_BOOL {
+        let b = leaf(if pv == 1 { BTRUE } else { BFALSE },&mut w.t);
+        return Some(eq(sv,b,&mut w.t));
+    }
+    if pk == SPECPATTERN_BIND { let specbind_variant = get(&w.p,pv,SPECBIND_VARIANT); return has_variant(&mut w,sty,sv,specbind_variant,span); }
+    let mut parts: Vec<u64> = vec_new();
+    for i in 0usize..earlier.len() { push(&mut parts,not(earlier[i],&mut w.t)); }
+    Some(conj_keep(&parts,&mut w.t))
+}
+
+// The predicates that a value of type `from` lacks at type `to`.
+pub fn coerce(w: &mut World, x: &Exec, st: &mut State, from: u64, to: u64, v: u64, key: u64, span: u64, what: u64) -> Option<()> uses alloc {
+    let preds = missing_preds(&mut w,from,to,span)?;
+    let m = same(&st);
+    for i in 0usize..preds.len() {
+        let q = preds[i];
+        let claim = pred_claim(&mut w,q,v,span,FUEL)?;
+        let text = say2(&mut w,&x,b"%n: predicate of `%x`",what,q);
+        raise(&mut w,&x,&st,key,REFINEMENT,span,text,claim);
+        let origin = say1(&mut w,&x,b"predicate of `%x`, just established",q);
+        fact(&mut w,&mut st,claim,origin);
+    }
+    restore(&mut st,m);
+    Some(())
+}

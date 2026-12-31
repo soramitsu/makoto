@@ -1,0 +1,78 @@
+// A decision log kept in memory and saved to a new file. The seed checks
+// the lemmas behind std::bytes::append at run time by copying the text, so
+// long logs append here instead.
+use std::float_shortest::shortest;
+
+pub struct Log { pub on: bool, file: i64, out: Vec<u8> }
+
+// An empty path turns the log off. Any other path must name a new file,
+// which stays open so that a long study cannot fail on it at the end.
+pub fn open(path: &[u8]) -> Log uses alloc, fs {
+    let out: Vec<u8> = vec_new();
+    let file = if path.len() == 0 { -1i64 } else { os_open(&path, path.len(), 1) };
+    Log { on: path.len() > 0, file: file, out: out }
+}
+
+// Text to show instead of a file.
+pub fn memory() -> Log uses alloc {
+    let out: Vec<u8> = vec_new();
+    Log { on: false, file: -1i64, out: out }
+}
+
+fn refuse() -> bool uses io {
+    eprint_bytes(b"cannot write a new decision file\n");
+    false
+}
+
+pub fn ready(log: &Log) -> bool uses io { !log.on || log.file >= 0 || refuse() }
+
+pub fn put(log: &mut Log, text: &[u8]) uses alloc {
+    assert vec_try_reserve(&mut log.out, text.len());
+    for i in 0usize..text.len() { vec_push(&mut log.out, text[i]); }
+}
+
+pub fn number(log: &mut Log, value: usize) uses alloc {
+    let mut digits = [0u8; 20];
+    let mut at = 20usize;
+    let mut rest = value;
+    while at == 20 || rest > 0 {
+        at -= 1;
+        digits[at] = 48 + (rest % 10) as u8;
+        rest = rest / 10;
+    }
+    put(&mut log, &digits[at..20]);
+}
+
+// The shortest decimal that parses back to the same value.
+pub fn real(log: &mut Log, bits: u64) uses alloc {
+    let text = shortest(bits);
+    match text { Some(t) => { put(&mut log, &t); }, None => { assert false; }, }
+}
+
+pub fn show(log: &Log) uses io { print_bytes(&log.out); }
+
+pub fn save(log: &Log) -> bool uses fs, io {
+    if !log.on { return true; }
+    let mut at = 0usize;
+    let mut good = true;
+    while good && at < log.out.len() {
+        let n = os_write(log.file, &log.out, at, log.out.len() - at);
+        if n <= 0 { good = false; } else { at += n as usize; }
+    }
+    let closed = os_close(log.file);
+    (good && closed >= 0) || refuse()
+}
+
+#[test]
+fn numbers_print_in_full() uses alloc, fs {
+    let mut log = open(b"");
+    assert !log.on;
+    number(&mut log, 0);
+    put(&mut log, b",");
+    number(&mut log, 18446744073709551615);
+    put(&mut log, b",");
+    real(&mut log, real::frac(5, 4));
+    let expected = b"0,18446744073709551615,1.25";
+    assert log.out.len() == expected.len();
+    for i in 0usize..expected.len() { assert log.out[i] == expected[i]; }
+}

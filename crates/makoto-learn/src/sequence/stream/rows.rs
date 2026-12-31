@@ -108,18 +108,6 @@ impl<'a> Rows<'a> {
         }
         Some(out)
     }
-
-    pub(super) fn collect_rows(self) -> Option<Vec<Vec<u8>>> {
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(self.remaining).ok()?;
-        for row in self {
-            let mut bytes = Vec::new();
-            bytes.try_reserve_exact(row.as_ref().len()).ok()?;
-            bytes.extend_from_slice(row.as_ref());
-            rows.push(bytes);
-        }
-        Some(rows)
-    }
 }
 
 impl Iterator for Rows<'_> {

@@ -1,0 +1,329 @@
+// Refinement that learns from its own readings. After each stage, fit the
+// local correlation length around the best reading and choose the next
+// stride. Nothing is read twice.
+use prefix::Memo;
+
+pub const LOCAL: usize = 0;
+// Split the widest unread gap while the stride is coarse, then refine.
+pub const COVERAGE: usize = 1;
+// The same gaps with the ordinary strides.
+pub const EVEN: usize = 2;
+const ORDER: u64 = 4294967295;
+// Fit at most this many readings.
+const WINDOW: usize = 24;
+
+// A decision after `calls` readings. A length of zero means none was found.
+#[derive(Copy)]
+pub struct Step { pub calls: usize, pub current: usize, pub nominal: usize, pub next: usize, pub length: u64 }
+
+fn apart(a: usize, b: usize) -> usize { if a > b { a - b } else { b - a } }
+
+// The nearest half of the readings around the winner, from 8 to 24 of them,
+// scaled to their own range. Equal distances prefer the earlier row.
+pub fn local_length(m: &mut Memo, times: &[usize], values: &[u64], winner: usize) -> u64 {
+    let total = times.len();
+    if total < 8 { return 0; }
+    let half = (total + 1) / 2;
+    let n = if half < 8 { 8 } else if half > WINDOW { WINDOW } else { half };
+    let mut near = [0usize; 24];
+    let mut read = [0u64; 24];
+    let mut kept = 0usize;
+    for i in 0usize..total {
+        let time = times[i];
+        let away = apart(time, winner);
+        let mut j = kept;
+        while j > 0 && (away < apart(near[j - 1], winner) || (away == apart(near[j - 1], winner) && time < near[j - 1])) { j -= 1; }
+        if j < n {
+            if kept < n { kept += 1; }
+            let mut k = kept - 1;
+            while k > j {
+                near[k] = near[k - 1];
+                read[k] = read[k - 1];
+                k -= 1;
+            }
+            near[j] = time;
+            read[j] = values[i];
+        }
+    }
+    let mut low = read[0];
+    let mut high = read[0];
+    for i in 1usize..n {
+        let time = near[i];
+        let value = read[i];
+        low = real::min(low, value);
+        high = real::max(high, value);
+        let mut j = i;
+        while j > 0 && near[j - 1] > time {
+            near[j] = near[j - 1];
+            read[j] = read[j - 1];
+            j -= 1;
+        }
+        near[j] = time;
+        read[j] = value;
+    }
+    if real::eq(low, high) { return 0; }
+    let span = real::sub(high, low);
+    for i in 0usize..n { read[i] = real::div(real::sub(read[i], low), span); }
+    prefix::estimate(&mut m, &near[0usize..n], &read[0usize..n])
+}
+
+// Keep larger steps on smooth neighborhoods and approach a short scale
+// sooner. The last stage always compares adjacent rows.
+pub fn adapt(current: usize, nominal: usize, length: u64) -> usize {
+    if length != 0 {
+        if nominal > 1 && real::ge(length, real::f(current)) { return current / 2; }
+        if nominal > 4 && real::lt(length, real::frac(nominal, 2)) { return current / 8; }
+    }
+    nominal
+}
+
+// Unread gaps as heap keys, wider first and then earlier.
+fn gap(heap: &mut [u64], live: usize, from: usize, to: usize) -> usize {
+    if from == to { return live; }
+    heap::raise(&mut heap, live, (((to - from) as u64) << 32) | (ORDER - from as u64));
+    live + 1
+}
+
+// Collect the gaps between the readings.
+fn gaps(heap: &mut [u64], len: usize, times: &[usize]) -> usize uses alloc {
+    let mut sorted: Vec<u64> = vec_new();
+    let count = times.len();
+    assert vec_try_reserve(&mut sorted, count);
+    for i in 0usize..count { vec_push(&mut sorted, times[i] as u64); }
+    heap::sort(&mut sorted);
+    let mut live = 0usize;
+    let mut from = 0usize;
+    for i in 0usize..count {
+        live = gap(&mut heap, live, from, sorted[i] as usize);
+        from = sorted[i] as usize + 1;
+    }
+    gap(&mut heap, live, from, len)
+}
+
+// Fill the trace from a uniform quarter and staged refinement. Returns the
+// number of decisions, which is zero for the fixed control.
+pub fn search(m: &mut Memo, mode: usize, minimum: bool, row: &[u64], values: &[u64], first: usize, seed: u64, trace: &mut [usize], steps: &mut [Step]) -> usize uses alloc {
+    let len = row.len();
+    let cap = trace.len();
+    let pilot = (cap + 3) / 4;
+    assert cap > 0 && cap <= len;
+    let resolution = len / cap;
+    let mut order = draws::new(len, pilot, seed);
+    let mut w = walk::new(len, cap);
+    let mut read: Vec<u64> = vec_new();
+    let mut open: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut read, cap);
+    assert vec_try_reserve(&mut open, cap + 1);
+    for i in 0usize..cap { vec_push(&mut read, 0u64); }
+    for i in 0usize..cap + 1 { vec_push(&mut open, 0u64); }
+    let mut live = 0usize;
+    let mut split = false;
+    let mut count = 0usize;
+    let mut fitted = pilot;
+    let mut best = 0usize;
+    let mut top = 0u64;
+    for i in 0usize..cap {
+        let mut time = len;
+        if i < pilot { time = draws::next(&mut order); }
+        else if i == pilot { walk::stage(&mut w, first, cap - pilot); }
+        while time == len {
+            let current = w.step;
+            if walk::over(&w, cap - i) {
+                let nominal = walk::quarter(current);
+                let mut next = nominal;
+                if mode != EVEN {
+                    // A skipped stage adds no evidence, so keep its stride.
+                    let length = if i > fitted { local_length(&mut m, &trace[0..i], &read[0..i], best) } else { 0 };
+                    fitted = i;
+                    next = adapt(current, nominal, length);
+                    steps[count] = Step { calls: i, current: current, nominal: nominal, next: next, length: length };
+                    count += 1;
+                }
+                walk::stage(&mut w, next, cap - i);
+            } else if mode != LOCAL && current > 1 && current > resolution {
+                if !split {
+                    live = gaps(&mut open, len, &trace[0..i]);
+                    split = true;
+                }
+                assert live > 0;
+                let key = open[0];
+                let from = (ORDER - (key & ORDER)) as usize;
+                let width = (key >> 32) as usize;
+                live -= 1;
+                heap::drop_root(&mut open, live);
+                time = from + width / 2;
+                live = gap(&mut open, live, from, time);
+                live = gap(&mut open, live, time + 1, from + width);
+            } else { time = walk::next(&mut w, &trace, cap - i); }
+        }
+        trace[i] = time;
+        read[i] = values[time];
+        let s = walk::score(minimum, len, row[time]);
+        if s > top {
+            top = s;
+            best = time;
+        }
+        walk::record(&mut w, i, time, s);
+    }
+    count
+}
+
+fn blank(n: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut out, n);
+    for i in 0usize..n { vec_push(&mut out, 0usize); }
+    out
+}
+
+fn zeros(n: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, n);
+    for i in 0usize..n { vec_push(&mut out, 0u64); }
+    out
+}
+
+#[test]
+fn every_mode_spends_the_budget_once() uses alloc {
+    let mut m = prefix::memo();
+    let budgets = [1usize, 2, 12, 19, 33, 64];
+    let lens = [1usize, 7, 25, 19, 37, 4097];
+    let strides = [1usize, 16, 1024, 32768];
+    for mode in 0usize..3 { for a in 0usize..6 { for b in 0usize..4 {
+        let len = lens[a];
+        let cap = budgets[a];
+        let mut row = zeros(len);
+        let mut values = zeros(len);
+        for i in 0usize..len {
+            row[i] = i as u64 + 1;
+            values[i] = real::f(i);
+        }
+        let mut trace = blank(cap);
+        let none = Step { calls: 0, current: 0, nominal: 0, next: 0, length: 0 };
+        let mut steps = [none; 16];
+        let count = search(&mut m, mode, true, &row, &values, strides[b], 25, &mut trace, &mut steps);
+        let mut seen = blank(len);
+        for i in 0usize..cap {
+            assert seen[trace[i]] == 0;
+            seen[trace[i]] = 1;
+        }
+        let pilot = (cap + 3) / 4;
+        let mut order = draws::new(len, pilot, 25);
+        for i in 0usize..pilot { assert trace[i] == draws::next(&mut order); }
+        assert mode != EVEN || count == 0;
+        for i in 0usize..count {
+            let s = steps[i];
+            assert s.calls >= pilot && s.calls < cap && s.next < s.current && s.next & (s.next - 1) == 0;
+            assert i == 0 || (steps[i - 1].next == s.current && steps[i - 1].calls <= s.calls);
+            // A stage without readings keeps the ordinary schedule.
+            let start = if i == 0 { pilot } else { steps[i - 1].calls };
+            assert s.calls > start || (s.length == 0 && s.next == s.nominal);
+        }
+        assert count == 0 || steps[count - 1].next == 1 || steps[count - 1].calls == cap - 1;
+    } } }
+}
+
+#[test]
+fn later_readings_cannot_change_an_earlier_decision() uses alloc {
+    // The uniform pilot reads zeros everywhere. Only the first stage or
+    // only the rows after it differ between runs.
+    let len = 8192usize;
+    let mut m = prefix::memo();
+    let none = Step { calls: 0, current: 0, nominal: 0, next: 0, length: 0 };
+    let mut row = zeros(len);
+    let mut values = zeros(len);
+    for i in 0usize..len { row[i] = 2; }
+    let mut flat = blank(64);
+    let mut flats = [none; 16];
+    search(&mut m, LOCAL, false, &row, &values, 1024, 1, &mut flat, &mut flats);
+    assert flats[0].calls == 24 && flats[0].length == 0 && flats[0].next == 256;
+    // Worse than the pilot, so the order of the neighbors stays.
+    for i in 16usize..24 {
+        row[flat[i]] = 1;
+        values[flat[i]] = real::neg(real::f(1));
+    }
+    let mut changed = blank(64);
+    let mut steps = [none; 16];
+    search(&mut m, LOCAL, false, &row, &values, 1024, 1, &mut changed, &mut steps);
+    for i in 0usize..24 { assert changed[i] == flat[i]; }
+    assert steps[0].length != 0 && steps[0].next != 256 && changed[24] != flat[24];
+    for i in 24usize..64 {
+        row[changed[i]] = 3;
+        values[changed[i]] = real::f(100);
+    }
+    let mut altered = blank(64);
+    let mut later = [none; 16];
+    search(&mut m, LOCAL, false, &row, &values, 1024, 1, &mut altered, &mut later);
+    for i in 0usize..25 { assert altered[i] == changed[i]; }
+    assert later[0].length == steps[0].length && later[0].next == steps[0].next;
+}
+
+#[test]
+fn coverage_splits_the_widest_gaps_then_returns_to_the_winner() uses alloc {
+    let mut open = zeros(8);
+    let times = [7usize, 3];
+    let mut live = gaps(&mut open, 11, &times);
+    let expected = [1usize, 5, 9];
+    assert live == 3;
+    for i in 0usize..3 {
+        let from = (ORDER - (open[0] & ORDER)) as usize;
+        let width = (open[0] >> 32) as usize;
+        live -= 1;
+        heap::drop_root(&mut open, live);
+        let mid = from + width / 2;
+        assert mid == expected[i];
+        live = gap(&mut open, live, from, mid);
+        live = gap(&mut open, live, mid + 1, from + width);
+    }
+    // Strides 1,024 and 256 split gaps of 8,192 rows. Stride 64 does not.
+    let mut m = prefix::memo();
+    let none = Step { calls: 0, current: 0, nominal: 0, next: 0, length: 0 };
+    let mut row = zeros(8192);
+    let values = zeros(8192);
+    for i in 0usize..8192 { row[i] = 1; }
+    let mut a = blank(64);
+    let mut b = blank(64);
+    let mut steps = [none; 16];
+    let mut unused = [none; 16];
+    assert search(&mut m, COVERAGE, false, &row, &values, 1024, 5, &mut a, &mut steps) == 5;
+    assert search(&mut m, EVEN, false, &row, &values, 1024, 5, &mut b, &mut unused) == 0;
+    for i in 0usize..64 { assert a[i] == b[i]; }
+    for i in 0usize..5 { assert steps[i].calls == 24 + 8 * i; }
+    assert a[32] == a[0] - 64;
+    // With 128 rows per read, a stride of 128 already visits neighbors.
+    search(&mut m, EVEN, false, &row, &values, 128, 5, &mut b, &mut unused);
+    assert apart(b[16], b[0]) == 128;
+}
+
+#[test]
+fn windows_keep_the_nearest_readings_in_row_units() uses alloc {
+    let mut m = prefix::memo();
+    let mut times = blank(60);
+    let mut values = zeros(60);
+    for i in 0usize..60 {
+        times[i] = i;
+        values[i] = elementary::cos(real::mul(0x401921fb54442d18, real::frac(i % 19, 19)));
+    }
+    let length = local_length(&mut m, &times, &values, 0);
+    assert real::gt(length, real::f(1));
+    for i in 24usize..60 { values[i] = real::f(1000000); }
+    assert local_length(&mut m, &times, &values, 0) == length;
+    // The farthest reading of the window still sets its range.
+    let last = values[23];
+    values[23] = real::f(1000000);
+    assert local_length(&mut m, &times, &values, 0) != length;
+    values[23] = last;
+    for i in 0usize..60 {
+        times[i] = 4 * i;
+        values[i] = real::neg(values[i]);
+    }
+    assert local_length(&mut m, &times, &values, 0) == real::mul(real::f(4), length);
+    assert local_length(&mut m, &times[0usize..7], &values[0usize..7], 0) == 0;
+}
+
+#[test]
+fn lengths_move_the_next_stride() {
+    assert adapt(1024, 256, 0) == 256 && adapt(1024, 256, real::f(1024)) == 512;
+    assert adapt(1024, 256, real::f(512)) == 256 && adapt(1024, 256, real::f(128)) == 256;
+    assert adapt(1024, 256, real::f(64)) == 128;
+    assert adapt(4, 1, real::f(2048)) == 1 && adapt(16, 4, real::f(1)) == 4;
+}

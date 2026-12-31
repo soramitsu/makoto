@@ -1,0 +1,254 @@
+// Read twelve sphere triangulations directly. The six family sizes and
+// outsider degrees are fixed here, never taken from the certificates.
+fn order(family:usize)->usize {
+    if family<=2 || family==5 {return 13;}
+    if family==4 {return 15;}
+    14
+}
+fn outsider(v:usize)->bool {v==5 || v>=12}
+fn core_degree(family:usize,v:usize)->usize {
+    if family==1 && v==5 {return 9;}
+    if family==2 || ((family==3 || family==5) && v==5) {return 8;}
+    7
+}
+fn byte()->usize uses io {
+    match read_byte(){
+        Some(b)=>b as usize,
+        None=>256usize,
+    }
+}
+// Reject noncanonical integers, signs and separators other than the
+// specified single space or LF. Labels 15 and above are invalid.
+fn vertex(end:usize)->usize uses io {
+    let a=byte();
+    if a<48 || a>57 {return 15;}
+    let b=byte();
+    if b==end {return a-48;}
+    if a!=49 || b<48 || b>52 || byte()!=end {return 15;}
+    10usize+(b-48)
+}
+fn bit(i:usize)->usize {1usize << (i as u32)}
+fn size(s:usize)->usize {
+    let mut mask=s;
+    let mut c=0usize;
+    while mask!=0 {c+=1;mask=mask&(mask-1);}
+    c
+}
+fn connected(g:&[usize],s:usize)->bool {
+    if s==0 {return false;}
+    let mut seen=s^(s&(s-1));
+    while true {
+        let prev=seen;
+        for v in 0usize..g.len() {
+            if (prev&bit(v))!=0 {seen=seen|(s&g[v]);}
+        }
+        if seen==prev {return seen==s;}
+    }
+    false
+}
+fn sphere(n:usize,faces:&[usize],g:&mut [usize])->bool {
+    if n<13 || n>15 || faces.len()!=6*n-12 {return false;}
+    for i in 0usize..n {g[i]=0;}
+    let mut links=[0usize;225];
+    let nf=faces.len()/3;
+    for f in 0usize..nf {
+        let k=3*f;
+        if faces[k]>=faces[k+1] || faces[k+1]>=faces[k+2] || faces[k+2]>=n {return false;}
+        for j in 0usize..3 {
+            let v=faces[k+j];
+            let a=faces[k+(j+1)%3];
+            let b=faces[k+(j+2)%3];
+            // At v the unordered pair a,b can occur only once.
+            if (links[n*v+a]&bit(b))!=0 {return false;}
+            links[n*v+a]=links[n*v+a]|bit(b);
+            links[n*v+b]=links[n*v+b]|bit(a);
+            g[v]=g[v]|bit(a)|bit(b);
+        }
+    }
+    let mut ne=0usize;
+    for v in 0usize..n {
+        if size(g[v])<3 || (g[v]&bit(v))!=0 {return false;}
+        for a in 0usize..n {
+            let present=(g[v]&bit(a))!=0;
+            if present!=((g[a]&bit(v))!=0) {return false;}
+            if present && v<a {ne+=1;}
+            // The link degree at a counts distinct triangles through va.
+            let count=if present {2usize} else {0usize};
+            if size(links[n*v+a])!=count {return false;}
+        }
+        if !connected(&links[n*v..n*v+n],g[v]) {return false;}
+    }
+    // Closed connected surface with one cycle at every vertex and Euler
+    // characteristic two, so a triangulation of the sphere.
+    n+nf==ne+2 && connected(&g,bit(n)-1)
+}
+fn layer(n:usize,g:&mut [usize])->bool uses io {
+    let mut faces=[0usize;78];
+    let len=6*n-12;
+    for i in 0usize..len {
+        let end=if i%3==2 {10usize} else {32usize};
+        let v=vertex(end);
+        if v>=n {return false;}
+        faces[i]=v;
+    }
+    sphere(n,&faces[0..len],&mut g)
+}
+fn graph(family:usize,red:&[usize],blue:&[usize],g:&mut [usize])->bool {
+    let n=order(family);
+    let core=(bit(12)-1)^bit(5);
+    let mut edges=0usize;
+    for i in 0usize..n {
+        if (red[i]&blue[i])!=0 {return false;}
+        g[i]=red[i]|blue[i];
+        if outsider(i) && size(g[i]&core)!=core_degree(family,i) {return false;}
+        for j in i+1..n {
+            let present=(g[i]&bit(j))!=0;
+            if present {edges+=1;}
+            if outsider(i) && outsider(j) {
+                if present!=(family>=5 && i==5 && j==12) {return false;}
+            } else if !outsider(i) && !outsider(j) {
+                // Six pairwise adjacent hubs joined to an odd cycle force
+                // at least six colors on the hubs and three more on the rim.
+                let required=j>=6 || j==i+1 || (i==0 && j==4);
+                if present!=required {return false;}
+            }
+        }
+    }
+    edges==6*n-12
+}
+fn proper(n:usize,g:&[usize],color:&[usize])->bool {
+    for i in 0usize..n {
+        if color[i]>=9 {return false;}
+        for j in i+1..n {
+            if (g[i]&bit(j))!=0 && color[i]==color[j] {return false;}
+        }
+    }
+    true
+}
+fn nine(n:usize,g:&[usize])->bool {
+    let mut color=[0usize;15];
+    for v in 6usize..12 {color[v]=v-3;}
+    // Color 5 first. In the last two families its only outside neighbor
+    // is 12, with just seven core neighbors. This guarantees a remaining
+    // color at 12 for every choice at 5. Check the full assignment again.
+    for code in 0usize..243 {
+        let mut digits=code;
+        for v in 0usize..5 {color[v]=digits%3;digits=digits/3;}
+        let mut valid=true;
+        for v in 0usize..5 {
+            if color[v]==color[(v+1)%5] {valid=false;}
+        }
+        if !valid {continue;}
+        for v in 5usize..n {
+            if !outsider(v) {continue;}
+            let mut used=0usize;
+            for u in 0usize..12 {
+                if u!=v && (g[v]&bit(u))!=0 {used=used|bit(color[u]);}
+            }
+            color[v]=9;
+            for c in 0usize..9 {
+                if (used&bit(c))==0 {color[v]=c;break;}
+            }
+        }
+        if proper(n,&g,&color) {return true;}
+    }
+    false
+}
+fn read_all()->bool uses io {
+    for family in 1usize..7 {
+        let n=order(family);
+        let mut red=[0usize;15];
+        let mut blue=[0usize;15];
+        let mut union=[0usize;15];
+        if !layer(n,&mut red) || !layer(n,&mut blue) {return false;}
+        if !graph(family,&red,&blue,&mut union) || !nine(n,&union) {return false;}
+    }
+    byte()==256
+}
+fn main()->u8 uses io {
+    if !read_all() {print_str("invalid family");println();return 1;}
+    print_str("families=6 spheres=12 colors=9");println();
+    0
+}
+#[test]
+fn surface_controls(){
+    // Independent spheres formed by coning a polygon on both sides.
+    for n in 13usize..16 {
+        let mut faces=[0usize;78];
+        let mut g=[0usize;15];
+        let len=6*n-12;
+        for i in 0usize..n-2 {
+            let a=if i==n-3 {0usize} else {i};
+            let b=if i==n-3 {i} else {i+1};
+            for j in 0usize..2 {
+                let k=6*i+3*j;
+                faces[k]=a;faces[k+1]=b;faces[k+2]=n-2+j;
+            }
+        }
+        assert sphere(n,&faces[0..len],&mut g);
+        assert !sphere(n,&faces[0..len-3],&mut g);
+        faces[2]=n-1;
+        assert !sphere(n,&faces[0..len],&mut g);
+        faces[2]=n;
+        assert !sphere(n,&faces[0..len],&mut g);
+        faces[2]=n-2;faces[1]=2;
+        assert !sphere(n,&faces[0..len],&mut g);
+    }
+    let cycles=[6usize,5,3,48,40,24];
+    assert connected(&cycles,7) && !connected(&cycles,63);
+}
+fn edge(g:&mut [usize],a:usize,b:usize){
+    g[a]=g[a]|bit(b);g[b]=g[b]|bit(a);
+}
+#[test]
+fn graph_controls(){
+    for family in 1usize..7 {
+        let n=order(family);
+        let mut a=[0usize;15];
+        let mut b=[0usize;15];
+        let mut g=[0usize;15];
+        for i in 0usize..5 {edge(&mut a,i,(i+1)%5);}
+        for i in 6usize..12 {
+            for j in 0usize..i {if j!=5 {edge(&mut a,i,j);}}
+        }
+        for i in 5usize..n {
+            if !outsider(i) {continue;}
+            for j in 0usize..5 {edge(&mut b,i,j);}
+            for j in 0usize..core_degree(family,i)-5 {edge(&mut b,i,6+j);}
+        }
+        if family>=5 {
+            assert !graph(family,&a,&b,&mut g);
+            edge(&mut b,5,12);
+        }
+        assert graph(family,&a,&b,&mut g);
+        assert nine(n,&g);
+        if family==1 {assert !graph(2,&a,&b,&mut g);}
+        edge(&mut b,0,1);
+        assert !graph(family,&a,&b,&mut g);
+        b[0]=b[0]^bit(1);b[1]=b[1]^bit(0);
+        edge(&mut b,0,2);
+        assert !graph(family,&a,&b,&mut g);
+        b[0]=b[0]^bit(2);b[2]=b[2]^bit(0);
+        assert graph(family,&a,&b,&mut g);
+        for j in 6usize..12 {edge(&mut g,5,j);}
+        assert !nine(n,&g);
+        if family<=4 {
+            // Preserve total degrees while breaking independence.
+            b[5]=b[5]^bit(0);b[0]=b[0]^bit(5);
+            b[12]=b[12]^bit(1);b[1]=b[1]^bit(12);
+            edge(&mut b,5,12);
+        } else {
+            b[5]=b[5]^bit(12);b[12]=b[12]^bit(5);
+            if family==5 {
+                // Replacing the outside edge by a core contact yields
+                // another valid family with the same number of edges.
+                edge(&mut b,12,8);
+                assert graph(2,&a,&b,&mut g);
+            } else {
+                // Same core degrees and edge count, wrong outside pair.
+                edge(&mut b,5,13);
+            }
+        }
+        assert !graph(family,&a,&b,&mut g);
+    }
+}

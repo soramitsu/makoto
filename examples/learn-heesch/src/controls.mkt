@@ -1,0 +1,92 @@
+// Positive and negative controls for the patch and tiling checkers, and a
+// comparison of the two corona searches. Only tests use this module.
+fn copied(cells: &[usize]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut out, cells.len());
+    for i in 0usize..cells.len() { vec_push(&mut out, cells[i]); }
+    out
+}
+
+// A bar of three cells. It tiles, so seven coronas exist.
+const BAR: u128 = 0x020100;
+
+#[test]
+fn accepts_seven_coronas_and_refuses_damage() uses alloc {
+    let mut s = corona::new(BAR, 3, 7, 20000, true);
+    assert corona::run(&mut s) == corona::REACHED && s.deep == 7;
+    let mut cells = survey::placed(&s.patch[0..s.kept]);
+    let size = cells.len();
+    assert check::patch(BAR, 3, &cells, 7);
+    // The same patch must not pass for a different number of coronas.
+    assert !check::patch(BAR, 3, &cells, 6) && !check::patch(BAR, 3, &cells, 8);
+    // Three cells around a point are not a bar.
+    assert !check::patch(0x100100, 3, &cells, 7);
+    // Without its last tile the seventh corona is open.
+    assert !check::patch(BAR, 3, &cells[0..size-6], 7);
+    // Without a tile of the first corona an earlier level is open.
+    let mut gap: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut gap, size);
+    for i in 0usize..size { if i < 6 || i >= 12 { vec_push(&mut gap, cells[i]); } }
+    assert !check::patch(BAR, 3, &gap, 7);
+    // A repeated tile overlaps. Moving one cell breaks the copy.
+    let mut twice = copied(&cells);
+    for i in 0usize..6 { twice[size-6+i] = cells[i]; }
+    assert !check::patch(BAR, 3, &twice, 7);
+    cells[size-1] += 1;
+    assert !check::patch(BAR, 3, &cells, 7);
+}
+
+#[test]
+fn refuses_a_hole() uses alloc {
+    // Six cells around an empty one have an unfilled cell. Read as six
+    // single tiles, tile zero also lacks part of its corona.
+    let ring = [6usize, 5, 5, 6, 4, 6, 4, 5, 5, 4, 6, 4];
+    assert !check::patch(0, 1, &ring, 1);
+    // One six-cell ring as a single tile is a copy of itself but no disk.
+    let mut qs = [0i64; 6];
+    let mut rs = [0i64; 6];
+    for i in 0usize..6 { qs[i] = ring[2*i] as i64; rs[i] = ring[2*i+1] as i64; }
+    let key = hex::free(&qs, &rs, 6);
+    assert !hex::hole_free(key, 6);
+    assert check::congruent(key, 6, &ring, 0) && !check::patch(key, 6, &ring, 0);
+    let one = [5usize, 5];
+    assert check::patch(0, 1, &one, 0) && !check::patch(0, 1, &one, 1);
+}
+
+#[test]
+fn tilings_and_lattices() uses alloc {
+    let mut t = torus::new(BAR, 3, 1000);
+    assert torus::find(&mut t, 1);
+    let found = torus::cells(&t);
+    assert check::periodic(BAR, 3, &found, t.a, t.b, t.d);
+    // Cells 0,1,2 of a row repeat under (2,0), but not under (3,0).
+    let row = [4usize, 4, 5, 4, 6, 4];
+    assert check::periodic(BAR, 3, &row, 3, 0, 1) && check::periodic(BAR, 3, &row, 3, 2, 1);
+    assert !check::periodic(BAR, 3, &row, 1, 0, 3);
+    assert !check::periodic(BAR, 3, &row[0..4], 3, 0, 1);
+}
+
+// Compare one corona, holes allowed, with the plain search on every
+// hole-free shape through seven cells. Exhaustion must agree as well.
+#[test]
+fn first_corona_agrees() uses alloc {
+    let mut list: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut list, 2);
+    vec_push(&mut list, 0u64);
+    vec_push(&mut list, 0u64);
+    for n in 1usize..8 {
+        let mut without = 0usize;
+        for i in 0usize..list.len()/2 {
+            let key = point::get(&list, i);
+            if !hex::hole_free(key, n) { continue; }
+            let mut s = corona::new(key, n, 1, 100000, false);
+            assert corona::run(&mut s) != corona::LIMIT;
+            assert (s.deep == 1) == check::surrounded(key, n);
+            if s.deep == 0 { without += 1; }
+        }
+        // Every shape through six cells has a corona. Seven cells do not.
+        assert (without > 0) == (n == 7);
+        let next = hex::grow(&list, n);
+        list = next;
+    }
+}

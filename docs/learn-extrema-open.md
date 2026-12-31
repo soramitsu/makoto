@@ -1,7 +1,6 @@
 # Searching scientific recordings in their original units
 
-The [series API](../crates/makoto-learn/src/extrema/series.rs) accepts
-arbitrary records and a scalar measurement to optimize. The Makoto
+A search can optimize any scalar computed from a record. The Makoto
 [example](../selfhost/learn/extrema/open.mkt) and
 [benchmark](../selfhost/learn/extrema/open_policies.mkt) use three small,
 pinned extracts. Both run offline from the repository root with a
@@ -53,38 +52,59 @@ gives the extraction rules, original files, units and further credits.
 
 ## Choosing a projection
 
-```rust
-use makoto_learn::extrema::{Direction, series::{Goal, Plan, Strategy}};
+Reduce each record to one finite binary64 value, stored as its 64 bits.
+`recorded::ranks` numbers the values from one in ascending order, with ties
+sharing a rank. This program picks the largest difference between two
+channels.
 
-fn main() -> Result<(), String> {
-    // Irregular timestamps and three signed channels.
-    let rows = [(3, [-4i16, 12, 8]), (7, [269, 21, 22]), (19, [8, -2, 0])];
-    let mut plan = Plan::new(Direction::Max, rows.len(), Goal::Best);
-    plan.strategy = Strategy::Sequential;
-    let report = plan.search_by(&rows, |(_, channels)| channels[0])?;
-    assert_eq!(report.best.index, 1);
-    assert_eq!(report.best.record.0, 7);
-    assert_eq!(report.best.value, 269);
-    Ok(())
+```makoto
+mod real;
+mod heap;
+mod draws;
+mod search;
+mod recorded;
+
+fn main() -> u8 uses alloc, io {
+    // Irregular timestamps and two channels.
+    let days = [3usize, 7, 19];
+    let left = [12usize, 269, 8];
+    let right = [16usize, 22, 2];
+    let mut values = [0u64; 3];
+    for i in 0usize..3 { values[i] = real::sub(real::f(left[i]), real::f(right[i])); }
+    let ranks = recorded::ranks(&values);
+    let mut p = search::policy(false, 3, 3, 0);
+    p.order = search::FORWARD;
+    p.limit = 4;
+    let mut trace = [0usize; 3];
+    let r = search::run(&ranks, 0, 3, p, &mut trace);
+    recorded::show(values[r.time]);
+    print_str(" on day ");
+    print_uint(days[r.time] as u64);
+    print_str("\n");
+    0
 }
 ```
 
-`search_by` borrows the winning record. To query a file or device, use
-`plan.search(len, |index| Ok((record, value)))`. The record can also be
-a timestamp, an owned identifier or `()`. A read error aborts immediately.
-Scores may be primitive integers, finite `f32` or `f64`, or
-[big-endian byte arrays](learn-extrema.md#maximizing-a-packed-reading).
-Implement `series::Value` to supply an ordered key for another scale.
-Search compares native keys and keeps the first observation on ties.
-NaN and infinities fail on read or before sampling if used as thresholds.
-Filter missing rows explicitly before choosing a budget. Neighbors and
-blocks refer to row order, so two adjacent Kepler observations can be
-separated by hours or days.
+It prints 247 on day 7. [Build it](learn-extrema.md#running-the-examples)
+like the examples for sensor counts. The limit is one more than the
+highest possible rank, so no reading stops the search early.
 
-The [binary sensor API](learn-extrema.md) still validates counts in
-`0..=256`. Its uniform and refined searches share the series engine.
-Only that specialized path uses physical endpoint stops, count histograms,
-bounded certificates and count-based event scans. These three examples
+Ranks need the whole recording. To query a file or device instead, set the
+limit to `search::NONE - 1` and follow the
+[step-by-step search](learn-extrema.md#binary-sensor-counts). Pass
+`recorded::key(value)` to `search::tell`. Keys sort in the same order as the
+values and take the same decisions as ranks. Neither accepts NaN or
+infinities. For a threshold on a maximum, set `p.threshold` to its key.
+For a minimum, subtract the key from the limit.
+
+Search keeps the first observation on ties. Filter missing rows before
+choosing a budget. Neighbors and blocks refer to row order, so two adjacent
+Kepler observations can be separated by hours or days. For 256-bit values
+see [packed readings](learn-extrema.md#maximizing-a-packed-reading).
+
+The [binary sensor search](learn-extrema.md#binary-sensor-counts) accepts
+counts from 0 to 256. Physical endpoint stops, count histograms, bounded
+certificates and event scans apply only there. These three examples
 provide no guaranteed per-tick change limit. The separate transfer benchmark
 uses relative ranks to apply the count learners across recordings.
 

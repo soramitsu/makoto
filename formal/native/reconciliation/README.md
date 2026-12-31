@@ -2081,15 +2081,23 @@ maintenance errors and 10 payment errors. A second attempt gives the
 same error and unchanged balances in each case. The account 8 and
 revision 2 controls each accept one otherwise valid payment.
 
-The standalone [fixture](capture_rows/test.sh) uses a current Kamotsu
-and `jq`. It checks the independent 50,036,761-byte stream, its
+The standalone [fixture](capture_rows/test.sh) and
+[measured-code test](measured_code/test.sh) use the self-hosted
+[reader build](receipt_build.sh), a C11 compiler and `jq`. The second
+test also uses `xxd`. Run `sh selfhost/bootstrap.sh --snapshot` from
+the repository root or set `MAKOTO_TOOLS` to an existing build.
+The first fixture checks the independent 50,036,761-byte stream, its
 24,944-byte report and all 33 report mutations. The bounded caller's
 reference reads the eight live columns directly from this model.
 The [projection reader](capture_rows/src/projection.mkt) verifies each
 of 16 batch lengths, all eight capacities per batch, the exact live
-column slices and each payload digest. The [probe reader](capture_rows/src/probe.mkt)
-checks the original five input digests and copies the checked bytes to
-a private build directory. The name in the retained CaptureRetail Lean
+column slices and each payload digest. An [independent packer](capture_rows/pack.mkt)
+constructs the batches from the physical columns. Changing the first
+live kind byte must fail. The [probe reader](capture_rows/src/probe.mkt)
+checks the original five input digests. With `--report` it reads the
+sources in place and checks the local observer identity. With `--output`
+it copies the checked bytes to a private build directory for the
+original linked execution. The name in the retained CaptureRetail Lean
 comment refers to the historical observer host.
 The fixture exercises
 the reader with sample image metadata and one targeted word in the
@@ -2190,8 +2198,12 @@ effects of the clock or other intervening calls, or timing independence.
 
 Set `v` to the extracted `7f2d9dfc-delta-seeded` directory. Use a trusted
 checkout and new output paths. Offline checks treat the archive as data.
-The fresh build needs Lean 4.30.0, `leanchecker` and LLVM. The interpreter
-uses a local Rust compiler with overflow checks enabled.
+The fresh proof build needs Lean 4.30.0, `leanchecker` and LLVM.
+For the seed, refill and push probes, first run
+`PATH=/usr/bin:/bin sh selfhost/bootstrap.sh --snapshot` at the repository
+root. The [build script](receipt_build.sh) uses `target/selfhost` or the
+directory named by `MAKOTO_TOOLS`. It compiles only local Makoto sources
+with the seed and the system C11 compiler. The measured images supply data.
 
 ```sh
 audit=formal/native/reconciliation
@@ -2218,21 +2230,21 @@ import only the trusted local rebuild. They check that Lean rejects a changed wo
 lost state propagation, acceptance of unchecked constants and an
 incorrect claim that the first absent timestamp is zero.
 
-The standalone [test](seed_words/test.sh) uses a current Kamotsu,
-`jq`, 133 instruction words and six literals. It checks a 64-row sample
-from the pinned local Rust interpreter and regenerates the million-row
-report. It uses one word in the Lean template to test a source edit.
+The standalone [test](seed_words/test.sh) uses the self-hosted tools,
+`jq`, 133 instruction words and six literals. It checks the original
+64-row sample, runs the million-row trace and independently regenerates
+the archived report. It uses one word in the Lean template to test a source edit.
 The archive checks additionally require the measured executable, its
 identity and fixup checks, the full generated source and the inherited
 proof files.
 
-The [interpreter](seed_probe.rs) executes the extracted words in a
+The [interpreter](seed_probe.mkt) executes the extracted words in a
 separate model with synthetic starting bytes. The [Makoto reference](seed_words/src/model.mkt)
 independently computes expected bytes and states using ordinary remainders.
 The [host](seed_probe.sh) checks the measured image digest and extracts
 the [generator and constants](seed_words/spans.json) from its immutable
 text segment using the native image reader. For a fresh
-`--output`, compiles only the local interpreter. Makoto then
+`--output`, the host compiles the pinned interpreter. Makoto then
 checks all 160 million receipt bytes, including six million padding
 bytes, one million post-receipt states, instruction visits and the
 final 1,048 scratch bytes. It also changes 17 instructions or constants
@@ -2242,6 +2254,16 @@ the expected record without running the interpreter. The measured path
 took 60,340,253 modeled instructions and 3,020,062 draws for 800,218
 payments and 199,782 maintenance receipts, including 20,062 waivers.
 Native S0 replay and timing comparisons remain separate.
+
+The archived seed, refill and push reports retain their Rust source hashes.
+Fresh reports name the Makoto interpreter in `interpreter_sha256` and the
+push report also names refill in `generator_interpreter_sha256`. The
+[seed](seed_words/src/audit.mkt) and [refill](refill_words/src/audit.mkt)
+readers pin both complete encodings. They accept identical pinned bytes or
+an archived report followed by its specific Makoto replay. Reversing that
+pair, combining interpreter versions or changing any other byte fails.
+The [standalone tests](receipt_test.sh) compare the full outputs after
+substituting only the source hashes in a private copy of each fixture.
 
 ## Bounded receipt projection
 
@@ -2564,7 +2586,7 @@ the earlier array model.
 
 ### Independent replay
 
-The [interpreter](refill_probe.rs) executes the extracted instructions
+The [interpreter](refill_probe.mkt) executes the extracted instructions
 twice with different initial scratch bytes. A separate calculation
 using ordinary division predicts the state and each write. The check
 covers the full slot including untouched bytes, write footprint,
@@ -2576,8 +2598,8 @@ produce 800,218 payments and 199,782 maintenance receipts, including
 
 The [Makoto reader](refill_words/src/trace.mkt) checks visit counts,
 balances and scratch patterns in the interpreter's binary trace. It
-uses [ordered SHA-256 ranges](../../../std/sha256_ranges.spec.mkt) to
-hash each column across chunks without copying the column. The
+uses [streaming SHA-256](../../../std/sha256.spec.mkt) to hash each
+column across chunks without copying the column. The
 [archive reader](lifetime_archive.py) passes both earlier observations
 to the [comparison](refill_words/src/audit.mkt). It matches every retail
 chunk and column digest with the compiled observation, and the state
@@ -2627,14 +2649,16 @@ python3.12 -OB "$audit/lifetime_archive.py" --stage refill --archive "$v" \
 python3.12 -OB "$audit/carry_run.py" --variant delta --archive "$base" --tools "$TOOLS" --output native-replay.json
 ```
 
-The standalone script uses [extracted words](refill_words/machine.json),
-the pinned interpreter sources, two compressed Rust samples and the
-two recorded reports. It reuses the generator report's logical fields
-to exercise the comparison in isolation. The archive controls use the
-separate seeded and compiled observations and check both replay files.
-For a fresh run the Python adapter compiles the local Rust source and
-checks each interpreter refusal. Makoto reads a snapshot of the full
-452,322,028-byte trace and constructs the 18,235-byte canonical report.
+The [standalone script](refill_words/test.sh) needs the same self-hosted
+tools as the seed test. It uses [extracted words](refill_words/machine.json),
+two compressed historical samples and the two original reports. It checks
+the generator and push interpreters on all five input lengths and checks
+each predicted refusal. Makoto reads a snapshot of the 452,322,028-byte
+trace and constructs the 18,235-byte canonical report. The standalone
+comparison reuses the generator report's logical fields. The archive
+controls use the separate seeded and compiled observations and check both
+replay files. Rebuilding the bounded caller still requires the original
+toolchain.
 
 Nine modules add 35 checked dependency reports. The complete build
 compares 421 proof files, including 393 inherited files, for 137
@@ -2736,8 +2760,8 @@ earlier array calculation.
 
 ### Independent replay of the helper
 
-The [instruction interpreter](push_probe.rs) takes physical receipt
-slots from the [generator interpreter](refill_probe.rs). The
+The [instruction interpreter](push_probe.mkt) takes physical receipt
+slots from the [generator interpreter](refill_probe.mkt). The
 [Makoto reader](refill_words/src/push.mkt) compares state, decisions, totals and live
 column bytes with the earlier run, including the short last chunk.
 The [image checker](push_image.sh) predicts visit counts separately.

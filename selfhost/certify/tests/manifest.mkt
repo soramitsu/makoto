@@ -1,0 +1,517 @@
+// Tests of cert_toml, cert_schema and cert_manifest. The cases and expected
+// results are those of crates/ofuda/src/{toml_doc,manifest}.rs and
+// manifest/generator.rs.
+
+use cert_expect::codes;
+use cert_expect::contains;
+use cert_expect::marked;
+use cert_expect::replaced;
+use cert_expect::text;
+use cert_expect::that;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::at;
+
+fn main() { }
+
+const GOOD: [u8; 364] = b"[package]\nname = \"ledger\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[toolchain]\nmakoto = \"0.1.0\"\n\n[dependencies]\n\n[verification]\nmemory_safety = \"required\"\narithmetic_safety = \"required\"\nfunctional_correctness = \"required\"\nconcurrency_safety = \"required\"\nverified_dependencies = true\nverified_codegen = false\nallow_unproven_assumptions = false\n\n[capabilities]\nio = true\n";
+const DEFAULTS: [u8; 54] = b"{\"max_handles\":65536,\"task_stack_kib\":256,\"workers\":0}";
+
+fn accepted(source: &[u8], m: &mut Doc) -> usize uses alloc, io {
+    let mut list = diag::diagnostics();
+    let root = cert_manifest::read(&source,0,&mut list,&mut m);
+    if root == NONE {
+        let first = cert_report::message(&list,0);
+        text(&first,b"");
+    }
+    that(root != NONE);
+    root
+}
+
+fn refused(source: &[u8], wanted: &[u8]) -> diag::Diagnostics uses alloc, io {
+    let mut m = cert_value::new();
+    let mut list = diag::diagnostics();
+    let root = cert_manifest::read(&source,0,&mut list,&mut m);
+    let got = codes(&list);
+    if wanted.len() > 0 { text(&got,&wanted); }
+    that(root == NONE && got.len() > 0);
+    list
+}
+
+// Replace one part of the manifest and expect these codes.
+fn edited(from: &[u8], to: &[u8], wanted: &[u8]) uses alloc, io {
+    let source = replaced(&GOOD,&from,&to);
+    let list = refused(&source,&wanted);
+}
+
+fn shows(m: &Doc, root: usize, path: &[u8], wanted: &[u8]) uses alloc, io {
+    let got = cert_value::canonical(&m,at(&m,root,&path));
+    text(&got,&wanted);
+}
+
+fn runs(source: &[u8], wanted: &[u8]) uses alloc, io {
+    let mut m = cert_value::new();
+    let root = accepted(&source,&mut m);
+    let n = cert_manifest::runtime(&mut m,root);
+    if wanted.len() == 0 { that(n == NONE); return; }
+    let got = cert_value::canonical(&m,n);
+    text(&got,&wanted);
+}
+
+fn builds(m: &Doc, root: usize, running: &[u8]) -> bool uses alloc {
+    let mut list = diag::diagnostics();
+    let ok = cert_manifest::check_toolchain(&m,root,0,&running,&mut list);
+    if !ok { that(diag::has_code(&list,0,&cert_codes::TOOLCHAIN_MISMATCH)); }
+    ok
+}
+
+// ---- toml_doc.rs -----------------------------------------------------------
+
+fn parsed(source: &[u8], d: &mut Doc) -> usize uses alloc, io {
+    let r = cert_toml::read(&source,&mut d);
+    text(&r.problem,b"");
+    r.root
+}
+
+#[test]
+fn spans_of_keys_and_values() uses alloc, io {
+    let source = b"[package]\nname = \"x\"\n";
+    let mut d = cert_value::new();
+    let root = parsed(b"[package]\nname = \"x\"\n",&mut d);
+    let n = at(&d,root,b"package.name");
+    that(cert_value::get(&d,n,cert_value::KEY_LO) == 10 && cert_value::get(&d,n,cert_value::KEY_HI) == 14);
+    that(cert_value::get(&d,n,cert_value::LO) == 17 && cert_value::get(&d,n,cert_value::HI) == 20);
+}
+
+#[test]
+fn implicit_tables_and_dotted_keys() uses alloc, io {
+    let mut d = cert_value::new();
+    let root = parsed(b"package.name = \"x\"\n[toolchain.kernel]\nname = \"lean4\"\n",&mut d);
+    that(cert_value::text_is(&d,at(&d,root,b"package.name"),b"x"));
+    that(cert_value::get(&d,at(&d,root,b"package"),cert_value::KEY_LO) == 0);
+    that(at(&d,root,b"toolchain.kernel") != NONE);
+}
+
+#[test]
+fn floats_dates_arrays_and_inline_tables() uses alloc, io {
+    let mut d = cert_value::new();
+    let root = parsed(b"a = 1.5\nb = 1979-05-27\nc = [1, \"x\"]\nd = { e = true }\n[[f]]\ng = 1\n[[f]]\ng = 2\n",&mut d);
+    that(cert_value::kind(&d,at(&d,root,b"a")) == cert_value::FLOAT);
+    that(cert_value::kind(&d,at(&d,root,b"b")) == cert_value::DATETIME);
+    that(cert_value::size(&d,at(&d,root,b"c")) == 2);
+    that(cert_value::get(&d,at(&d,root,b"c.1"),cert_value::LO) == 31);
+    that(cert_value::size(&d,at(&d,root,b"d")) == 1);
+    that(cert_value::size(&d,at(&d,root,b"f")) == 2);
+}
+
+fn not_toml(source: &[u8], lo: usize, wanted: &[u8]) uses alloc, io {
+    let mut d = cert_value::new();
+    let r = cert_toml::read(&source,&mut d);
+    text(&r.problem,&wanted);
+    that(r.root == NONE && r.lo == lo);
+}
+
+// Texts and positions as printed by the reference package manager.
+#[test]
+fn syntax_errors_and_duplicates() uses alloc, io {
+    not_toml(b"a = ",4,b"");
+    not_toml(b"a = x\n",4,b"invalid string\nexpected `\"`, `'`");
+    not_toml(b"a = 1\na = 2\n",6,b"duplicate key `a` in document root");
+    not_toml(b"a = 99999999999999999999\n",4,b"number too large to fit in target type");
+}
+
+#[test]
+fn quoting_round_trips() uses alloc, io {
+    let words = b"\xe6\x9d\xb1\xe4\xba\xac\x08\t\n\x0c\r\xf0\x9f\x8c\xb1 q\"uote back\\slash \x01\x7f";
+    let mut source = cert_text::copy(b"k = \"");
+    cert_toml::put_toml(&mut source,b"\xe6\x9d\xb1\xe4\xba\xac\x08\t\n\x0c\r\xf0\x9f\x8c\xb1 q\"uote back\\slash \x01\x7f");
+    cert_text::put(&mut source,b"\"\n");
+    let mut d = cert_value::new();
+    let root = parsed(&source,&mut d);
+    that(cert_value::text_is(&d,at(&d,root,b"k"),b"\xe6\x9d\xb1\xe4\xba\xac\x08\t\n\x0c\r\xf0\x9f\x8c\xb1 q\"uote back\\slash \x01\x7f"));
+    let mut shown: Vec<u8> = vec_new();
+    cert_toml::put_toml(&mut shown,b"\xc3\xa9\x1a\x7f\n\t\\\"");
+    text(&shown,b"\xc3\xa9\\u001A\\u007F\\n\\t\\\\\\\"");
+}
+
+// ---- manifest.rs -----------------------------------------------------------
+
+#[test]
+fn the_manifest_of_chapter_05() uses alloc, io {
+    let mut m = cert_value::new();
+    let root = accepted(&GOOD,&mut m);
+    shows(&m,root,b"",b"{\"capabilities\":[\"io\"],\"dependencies\":{},\"edition\":\"2027\",\"generator\":null,\"language\":\"0.1.0\",\"library\":null,\"name\":\"ledger\",\"proof_profile\":null,\"public_dependencies\":[],\"runtime\":null,\"strict_dependencies\":false,\"toolchain\":\"0.1.0\",\"verification\":{\"allow_unproven_assumptions\":false,\"arithmetic_safety\":\"required\",\"concurrency_safety\":\"required\",\"functional_correctness\":\"required\",\"memory_safety\":\"required\",\"verified_codegen\":false,\"verified_dependencies\":true},\"version\":\"0.1.0\"}");
+    let n = at(&m,root,b"toolchain");
+    let source = cert_text::copy(&GOOD);
+    text(&source[cert_value::get(&m,n,cert_value::LO)..cert_value::get(&m,n,cert_value::HI)],b"\"0.1.0\"");
+    that(cert_manifest::runtime(&mut m,root) == NONE);
+    that(builds(&m,root,b"0.1.0") && builds(&m,root,b"0.2.0") && !builds(&m,root,b"0.3.0"));
+    let future = replaced(&GOOD,b"makoto = \"0.1.0\"",b"makoto = \"0.3.0\"");
+    let mut f = cert_value::new();
+    let top = accepted(&future,&mut f);
+    shows(&f,top,b"language",b"\"0.1.0\"");
+    that(!builds(&f,top,b"0.1.0") && builds(&f,top,b"0.3.0"));
+}
+
+// The chapter 05 manifest as a 0.2 service.
+fn good_02() -> Vec<u8> uses alloc {
+    let a = replaced(&GOOD,b"makoto = \"0.1.0\"",b"makoto = \"0.2.0\"\nproof_profile = \"makoto-linear/4\"");
+    let b = replaced(&a,b"io = true",b"io = true\nalloc = true\nnet = true\nthread = true\nfs = false");
+    b
+}
+
+fn edited_02(from: &[u8], to: &[u8], wanted: &[u8]) uses alloc, io {
+    let base = good_02();
+    let source = replaced(&base,&from,&to);
+    let list = refused(&source,&wanted);
+}
+
+fn profile_02(name: &[u8], taken: bool) uses alloc, io {
+    let base = good_02();
+    let source = replaced(&base,b"makoto-linear/4",&name);
+    if taken {
+        let mut m = cert_value::new();
+        let root = accepted(&source,&mut m);
+        that(cert_value::text_is(&m,at(&m,root,b"proof_profile"),&name));
+        return;
+    }
+    let list = refused(&source,&cert_codes::PROFILE_01_REQUESTED);
+    let quoted = cert_text::fill(b"\"{}\"",&name,b"",b"");
+    marked(&list,0,&source,&quoted);
+    let words = cert_report::message(&list,0);
+    contains(&words,b"0.1 toolchain");
+}
+
+#[test]
+fn effects_and_profiles_of_02() uses alloc, io {
+    let base = good_02();
+    let mut m = cert_value::new();
+    let root = accepted(&base,&mut m);
+    shows(&m,root,b"language",b"\"0.2.0\"");
+    shows(&m,root,b"proof_profile",b"\"makoto-linear/4\"");
+    shows(&m,root,b"capabilities",b"[\"alloc\",\"io\",\"net\",\"thread\"]");
+    shows(&m,root,b"runtime",b"null");
+    that(builds(&m,root,b"0.1.0") && builds(&m,root,b"0.2.0"));
+    runs(&base,&DEFAULTS);
+    let all = replaced(&base,b"fs = false",b"fs = true\ntime = true\nrand = true\nenv = true");
+    let mut a = cert_value::new();
+    let top = accepted(&all,&mut a);
+    shows(&a,top,b"capabilities",b"[\"alloc\",\"env\",\"fs\",\"io\",\"net\",\"rand\",\"thread\",\"time\"]");
+    profile_02(b"makoto-linear/5",true);
+    profile_02(b"saniwa/0.2",true);
+    let console = replaced(&GOOD,b"makoto = \"0.1.0\"",b"makoto = \"0.2.0\"");
+    runs(&console,b"");
+    let lib = replaced(&base,b"[dependencies]",b"[library]\nmodules = [\"net\"]\n[dependencies]");
+    runs(&lib,b"");
+}
+
+#[test]
+fn the_declared_language_of_text() uses alloc, io {
+    let base = good_02();
+    let old_profile = replaced(&base,b"makoto-linear/4",b"makoto-linear/3");
+    that(!cert_manifest::is_02(&GOOD));
+    that(cert_manifest::is_02(&base));
+    that(cert_manifest::is_02(&old_profile));
+    that(!cert_manifest::is_02(b"[toolchain]\nmakoto = \"0.3.0\"\n"));
+    that(!cert_manifest::is_02(b"[toolchain\n"));
+    that(!cert_manifest::is_02(b""));
+}
+
+#[test]
+fn a_profile_belongs_to_one_language() uses alloc, io {
+    profile_02(b"makoto-linear/3",false);
+    profile_02(b"makoto-linear/2",false);
+    profile_02(b"makoto-linear/1",false);
+    profile_02(b"saniwa/0.1",false);
+    edited_02(b"makoto-linear/4",b"makoto-linear/6",&cert_codes::INVALID_VALUE);
+    edited(b"[toolchain]",b"[toolchain]\nproof_profile = \"makoto-linear/4\"",&cert_codes::INVALID_VALUE);
+    edited(b"[toolchain]",b"[toolchain]\nproof_profile = \"makoto-linear/5\"",&cert_codes::INVALID_VALUE);
+    edited(b"[toolchain]",b"[toolchain]\nproof_profile = \"saniwa/0.2\"",&cert_codes::INVALID_VALUE);
+}
+
+fn unsupported_02(name: &[u8]) uses alloc, io {
+    let base = good_02();
+    let line = cert_text::fill(b"{} = true",&name,b"",b"");
+    let source = replaced(&base,b"fs = false",&line);
+    let list = refused(&source,&cert_codes::UNSUPPORTED);
+    let words = cert_report::message(&list,0);
+    contains(&words,b"not supported in 0.2");
+    marked(&list,0,&source,&name);
+}
+
+#[test]
+fn capability_names_by_language() uses alloc, io {
+    let threads = replaced(&GOOD,b"io = true",b"io = true\nthread = true");
+    let list = refused(&threads,&cert_codes::UNSUPPORTED);
+    let words = cert_report::message(&list,0);
+    contains(&words,b"not supported in 0.1");
+    edited(b"io = true",b"io = true\nnetwork = true",&cert_codes::UNKNOWN_KEY);
+    unsupported_02(b"ffi");
+    unsupported_02(b"hw");
+    edited_02(b"fs = false",b"network = true",&cert_codes::UNKNOWN_CAPABILITY);
+    edited_02(b"fs = false",b"threads = true",&cert_codes::UNKNOWN_CAPABILITY);
+    edited_02(b"fs = false",b"IO = true",&cert_codes::UNKNOWN_CAPABILITY);
+    edited_02(b"fs = false",b"unsafe = true",&cert_codes::UNKNOWN_CAPABILITY);
+    edited_02(b"fs = false",b"fs = \"yes\"",&cert_codes::WRONG_TYPE);
+}
+
+fn with_runtime(table: &[u8]) -> Vec<u8> uses alloc {
+    let base = good_02();
+    let out = cert_text::fill(b"{}\n[runtime]\n{}",&base,&table,b"");
+    out
+}
+
+fn runtime_runs(table: &[u8], wanted: &[u8]) uses alloc, io {
+    let source = with_runtime(&table);
+    runs(&source,&wanted);
+}
+
+fn runtime_refused(table: &[u8], wanted: &[u8]) uses alloc, io {
+    let source = with_runtime(&table);
+    let list = refused(&source,&wanted);
+}
+
+#[test]
+fn the_runtime_table() uses alloc, io {
+    runtime_runs(b"workers = 4\ntask_stack_kib = 512\nmax_handles = 128\n",b"{\"max_handles\":128,\"task_stack_kib\":512,\"workers\":4}");
+    runtime_runs(b"max_handles = 16777216\n",b"{\"max_handles\":16777216,\"task_stack_kib\":256,\"workers\":0}");
+    runtime_runs(b"task_stack_kib = 64\n",b"{\"max_handles\":65536,\"task_stack_kib\":64,\"workers\":0}");
+    runtime_runs(b"",&DEFAULTS);
+    runtime_refused(b"task_stack_kib = 63\n",&cert_codes::RUNTIME_TABLE);
+    runtime_refused(b"task_stack_kib = 8193\n",&cert_codes::RUNTIME_TABLE);
+    runtime_refused(b"max_handles = 127\n",&cert_codes::RUNTIME_TABLE);
+    runtime_refused(b"max_handles = 16777217\n",&cert_codes::RUNTIME_TABLE);
+    runtime_refused(b"workers = -1\n",&cert_codes::RUNTIME_TABLE);
+    runtime_refused(b"workers = 4294967296\n",&cert_codes::RUNTIME_TABLE);
+    runtime_refused(b"stack = 1\n",&cert_codes::RUNTIME_TABLE);
+    runtime_refused(b"workers = \"4\"\n",&cert_codes::WRONG_TYPE);
+    let base = good_02();
+    let scalar = cert_text::fill(b"runtime = 3\n{}",&base,b"",b"");
+    let first = refused(&scalar,&cert_codes::WRONG_TYPE);
+
+    // Not in a library, not without a host effect, and the task settings
+    // only with `thread`.
+    let handles = with_runtime(b"max_handles = 256\n");
+    let lib = replaced(&handles,b"[dependencies]",b"[library]\nmodules = [\"net\"]\n[dependencies]");
+    let second = refused(&lib,&cert_codes::RUNTIME_TABLE);
+    let console = replaced(&handles,b"alloc = true\nnet = true\nthread = true\n",b"alloc = true\n");
+    let third = refused(&console,&cert_codes::RUNTIME_TABLE);
+    let tasks = with_runtime(b"workers = 2\ntask_stack_kib = 128\nmax_handles = 256\n");
+    let no_threads = replaced(&tasks,b"thread = true\n",b"");
+    let fourth = refused(&no_threads,b"O0921 O0921");
+    let host_only = replaced(&handles,b"thread = true\n",b"");
+    runs(&host_only,b"{\"max_handles\":256,\"task_stack_kib\":256,\"workers\":0}");
+    let first_language = cert_text::fill(b"{}\n[runtime]\nworkers = 1\n",&GOOD,b"",b"");
+    let fifth = refused(&first_language,&cert_codes::UNKNOWN_TABLE);
+}
+
+fn profile_01(name: &[u8]) uses alloc, io {
+    let line = cert_text::fill(b"[toolchain]\nproof_profile = \"{}\"",&name,b"",b"");
+    let source = replaced(&GOOD,b"[toolchain]",&line);
+    let mut m = cert_value::new();
+    let root = accepted(&source,&mut m);
+    that(cert_value::text_is(&m,at(&m,root,b"proof_profile"),&name));
+}
+
+#[test]
+fn proof_profiles_of_01() uses alloc, io {
+    profile_01(b"makoto-linear/1");
+    profile_01(b"makoto-linear/2");
+    profile_01(b"makoto-linear/3");
+    profile_01(b"saniwa/0.1");
+    edited(b"[toolchain]",b"[toolchain]\nproof_profile = \"makoto-linear/9999\"",&cert_codes::INVALID_VALUE);
+    edited(b"[toolchain]",b"[toolchain]\nproof_profile = true",&cert_codes::WRONG_TYPE);
+}
+
+#[test]
+fn a_minimal_manifest_denies_capabilities() uses alloc, io {
+    let mut m = cert_value::new();
+    let root = accepted(b"[package]\nname = \"a\"\nversion = \"1.2.3\"\nedition = \"2027\"\n[toolchain]\nmakoto = \"0.1.0\"\n[capabilities]\nio = false\n",&mut m);
+    shows(&m,root,b"verification",b"{}");
+    shows(&m,root,b"capabilities",b"[]");
+}
+
+fn library_refused(source: &[u8], from: &[u8], to: &[u8]) uses alloc, io {
+    let bad = replaced(&source,&from,&to);
+    let list = refused(&bad,b"");
+}
+
+#[test]
+fn a_source_library_with_a_local_dependency() uses alloc, io {
+    let source = replaced(&GOOD,b"[dependencies]",b"[library]\nmodules = [\"decimal\"]\n[dependencies]\nword = { path = \"../word\" }");
+    let mut m = cert_value::new();
+    let root = accepted(&source,&mut m);
+    shows(&m,root,b"library",b"[\"decimal\"]");
+    shows(&m,root,b"dependencies.word",b"{\"path\":\"../word\"}");
+    library_refused(&source,b"[\"decimal\"]",b"[]");
+    library_refused(&source,b"[\"decimal\"]",b"[\"a\", \"a\"]");
+    library_refused(&source,b"[\"decimal\"]",b"[\"main\"]");
+    library_refused(&source,b"../word",b"/absolute/path");
+    library_refused(&source,b"../word",b"https://registry.example/word");
+    library_refused(&source,b"path =",b"version =");
+    library_refused(&source,b"word = {",b"\"bad/name\" = {");
+}
+
+fn registry_accepted(fields: &[u8]) uses alloc, io {
+    let line = cert_text::fill(b"[dependencies]\ncore = { path = \"../core\" }\nword = { {} }",&fields,b"",b"");
+    let source = replaced(&GOOD,b"[dependencies]",&line);
+    let mut m = cert_value::new();
+    let root = accepted(&source,&mut m);
+    shows(&m,root,b"dependencies",b"{\"core\":{\"path\":\"../core\"},\"word\":{\"registry\":\"Example-1\",\"version\":\">=1.2, <2\"}}");
+    let n = at(&m,root,b"dependencies.word");
+    text(&source[cert_value::get(&m,n,cert_value::KEY_LO)..cert_value::get(&m,n,cert_value::KEY_HI)],b"word");
+}
+
+fn registry_refused(fields: &[u8]) uses alloc, io {
+    let line = cert_text::fill(b"[dependencies]\nword = { {} }",&fields,b"",b"");
+    let source = replaced(&GOOD,b"[dependencies]",&line);
+    let list = refused(&source,b"");
+}
+
+#[test]
+fn registry_dependencies_keep_their_origin_and_place() uses alloc, io {
+    registry_accepted(b"registry = \"Example-1\", version = \">=1.2, <2\"");
+    registry_accepted(b"version = \">=1.2, <2\", registry = \"Example-1\"");
+    registry_refused(b"registry = \"../foreign\", version = \"*\"");
+    registry_refused(b"registry = \"example\", version = \"^x.invalid\"");
+    registry_refused(b"registry = \"example\", version = true");
+    registry_refused(b"registry = \"example\"");
+    registry_refused(b"version = \"*\"");
+    registry_refused(b"path = \"../word\", registry = \"example\", version = \"*\"");
+    registry_refused(b"registry = \"example\", version = \"*\", extra = true");
+}
+
+#[test]
+fn claims_that_no_release_can_back_still_parse() uses alloc, io {
+    let mut m = cert_value::new();
+    let codegen = replaced(&GOOD,b"verified_codegen = false",b"verified_codegen = true");
+    let root = accepted(&codegen,&mut m);
+    shows(&m,root,b"verification.verified_codegen",b"true");
+    let assumed = replaced(&GOOD,b"allow_unproven_assumptions = false",b"allow_unproven_assumptions = true");
+    let top = accepted(&assumed,&mut m);
+    shows(&m,top,b"verification.allow_unproven_assumptions",b"true");
+}
+
+const EDGES: [u8; 165] = b"[dependencies]\ncore = { path = \"../core\", visibility = \"public\" }\nword = { registry = \"example\", version = \"^1\", visibility = \"private\" }\nbare = { path = \"../bare\" }";
+
+fn strict_refused(source: &[u8], from: &[u8], to: &[u8], wanted: &[u8]) uses alloc, io {
+    let bad = replaced(&source,&from,&to);
+    let list = refused(&bad,&wanted);
+}
+
+#[test]
+fn strict_dependencies_and_edge_visibility() uses alloc, io {
+    let named = replaced(&GOOD,b"edition = \"2027\"",b"edition = \"2027\"\nstrict_dependencies = true");
+    let strict = replaced(&named,b"[dependencies]",&EDGES);
+    let mut m = cert_value::new();
+    let root = accepted(&strict,&mut m);
+    shows(&m,root,b"strict_dependencies",b"true");
+    shows(&m,root,b"public_dependencies",b"[\"core\"]");
+    shows(&m,root,b"dependencies",b"{\"bare\":{\"path\":\"../bare\"},\"core\":{\"path\":\"../core\"},\"word\":{\"registry\":\"example\",\"version\":\"^1\"}}");
+    let off = replaced(&GOOD,b"edition = \"2027\"",b"edition = \"2027\"\nstrict_dependencies = false");
+    let top = accepted(&off,&mut m);
+    shows(&m,top,b"strict_dependencies",b"false");
+
+    // Without strictness the key changes nothing, so it is refused.
+    let loose = replaced(&GOOD,b"[dependencies]",&EDGES);
+    let list = refused(&loose,b"O0005 O0005");
+    for i in 0usize..2 {
+        marked(&list,i,&loose,b"visibility");
+        let words = cert_report::message(&list,i);
+        contains(&words,b"strict_dependencies = true");
+    }
+    strict_refused(&strict,b"\"public\"",b"\"open\"",&cert_codes::INVALID_VALUE);
+    strict_refused(&strict,b"\"public\"",b"true",&cert_codes::WRONG_TYPE);
+    strict_refused(&strict,b"strict_dependencies = true",b"strict_dependencies = \"yes\"",&cert_codes::WRONG_TYPE);
+    strict_refused(&strict,b"visibility = \"public\"",b"visible = true",&cert_codes::UNKNOWN_KEY);
+}
+
+const OUTLINE: [u8; 403] = b"[package]\nname = \"ledger\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nnorito = \"1.0\"\ncrypto = \"1.0\"\n\n[verification]\nmemory_safety = \"required\"\narithmetic_safety = \"required\"\nfunctional_correctness = \"required\"\nconcurrency_safety = \"required\"\nverified_dependencies = true\nverified_codegen = true\nallow_unproven_assumptions = false\n\n[capabilities]\nnetwork = false\nfilesystem = false\nthreads = true\n";
+
+#[test]
+fn the_outline_manifest_is_refused() uses alloc, io {
+    let list = refused(&OUTLINE,b"");
+    let mut unsupported = 0usize;
+    let mut all: Vec<u8> = vec_new();
+    let mut before = 0usize;
+    for i in 0usize..diag::count(&list) {
+        let words = cert_report::message(&list,i);
+        diag::put_code(&mut all,&list,i);
+        cert_text::put(&mut all,b" ");
+        cert_text::put(&mut all,&words);
+        cert_text::put(&mut all,b"\n");
+        if diag::has_code(&list,i,&cert_codes::UNSUPPORTED) && cert_text::has(&words,b"dependencies") { unsupported += 1; }
+        let place = diag::place(&list,i);
+        that(place.lo >= before);
+        before = place.lo;
+    }
+    that(unsupported == 2);
+    contains(&all,b"O0006 missing table `[toolchain]`");
+    contains(&all,b"O0003 unknown capability `network`");
+    contains(&all,b"O0003 unknown capability `filesystem`");
+    contains(&all,b"O0003 unknown capability `threads`");
+}
+
+#[test]
+fn values_and_types() uses alloc, io {
+    edited(b"memory_safety = \"required\"",b"memory_safety = \"optional\"",&cert_codes::INVALID_VALUE);
+    edited(b"arithmetic_safety = \"required\"",b"arithmetic_safety = true",&cert_codes::WRONG_TYPE);
+    edited(b"functional_correctness = \"required\"",b"functional_correctness = \"Required\"",&cert_codes::INVALID_VALUE);
+    edited(b"concurrency_safety = \"required\"",b"concurrency_safety = \"best-effort\"",&cert_codes::INVALID_VALUE);
+    edited(b"verified_dependencies = true",b"verified_dependencies = false",&cert_codes::INVALID_VALUE);
+    edited(b"verified_codegen = false",b"verified_codegen = \"no\"",&cert_codes::WRONG_TYPE);
+    edited(b"allow_unproven_assumptions = false",b"allow_unproven_assumptions = 0",&cert_codes::WRONG_TYPE);
+    edited(b"edition = \"2027\"",b"edition = \"2021\"",&cert_codes::INVALID_VALUE);
+    edited(b"version = \"0.1.0\"",b"version = \"0.1\"",&cert_codes::INVALID_VALUE);
+    edited(b"name = \"ledger\"",b"name = \"../ledger\"",&cert_codes::INVALID_VALUE);
+    edited(b"makoto = \"0.1.0\"",b"makoto = \">=0.1\"",&cert_codes::INVALID_VALUE);
+    edited(b"io = true",b"io = \"yes\"",&cert_codes::WRONG_TYPE);
+    edited(b"io = true",b"io = 1.0",&cert_codes::WRONG_TYPE);
+    edited(b"version = \"0.1.0\"",b"version = 1979-05-27",&cert_codes::WRONG_TYPE);
+}
+
+#[test]
+fn unknown_tables_keys_and_unsupported_features() uses alloc, io {
+    edited(b"io = true\n",b"io = true\n[workspace]\n",&cert_codes::UNKNOWN_TABLE);
+    edited(b"[toolchain]\n",b"[toolchain]\nchannel = \"x\"\n",&cert_codes::UNKNOWN_KEY);
+    edited(b"io = true",b"io = true\nnet = false",&cert_codes::UNSUPPORTED);
+    edited(b"io = true",b"io = true\nnetwork = false",&cert_codes::UNKNOWN_KEY);
+    edited(b"[dependencies]\n",b"[dependencies]\nnorito = \"1.0\"\n",&cert_codes::UNSUPPORTED);
+    edited(b"verified_codegen = false",b"verified_codegen = false\nterminates = true",&cert_codes::UNKNOWN_KEY);
+    let bare = replaced(&GOOD,b"[capabilities]\nio = true\n",b"");
+    let scalar = cert_text::fill(b"capabilities = 3\n{}",&bare,b"",b"");
+    let first = refused(&scalar,&cert_codes::WRONG_TYPE);
+    edited(b"edition = \"2027\"\n",b"",&cert_codes::MISSING);
+    edited(b"[toolchain]\nmakoto = \"0.1.0\"\n",b"",&cert_codes::MISSING);
+    let hardware = replaced(&GOOD,b"io = true",b"io = true\nhw = true");
+    let list = refused(&hardware,&cert_codes::UNSUPPORTED);
+    marked(&list,0,&hardware,b"hw");
+    let broken = refused(b"[package",&cert_codes::TOML_SYNTAX);
+}
+
+// ---- manifest/generator.rs -------------------------------------------------
+
+const RECIPE: [u8; 374] = b"[package]\nname = \"generated\"\nversion = \"1.0.0\"\nedition = \"2027\"\n[toolchain]\nmakoto = \"0.1.0\"\n[generator]\ntool = \"tools/generate.wasm\"\ntool_sha256 = \"1111111111111111111111111111111111111111111111111111111111111111\"\ninputs = [\"data/one\"]\ninputs_sha256 = \"2222222222222222222222222222222222222222222222222222222222222222\"\noutputs = [\"src/example.spec.mkt\", \"src/example.mkt\"]\n";
+
+fn recipe_refused(from: &[u8], to: &[u8]) uses alloc, io {
+    let source = replaced(&RECIPE,&from,&to);
+    let list = refused(&source,b"");
+}
+
+#[test]
+fn exact_generator_paths_and_pins_are_required() uses alloc, io {
+    let mut m = cert_value::new();
+    let root = accepted(&RECIPE,&mut m);
+    shows(&m,root,b"generator.outputs",b"[\"src/example.mkt\",\"src/example.spec.mkt\"]");
+    recipe_refused(b"data/one",b"../one");
+    recipe_refused(b"tools/generate.wasm",b"/tmp/generate.wasm");
+    recipe_refused(b"data/one",b"data//one");
+    recipe_refused(b"data/one",b"src/Example.mkt");
+    recipe_refused(b"data/one",b"tools/generate.wasm");
+    recipe_refused(b"src/example.mkt",b"other/example.mkt");
+    recipe_refused(b"src/example.mkt",b"src/sub/example.mkt");
+    recipe_refused(b"src/example.mkt",b"Kamotsu.toml");
+    recipe_refused(b"inputs_sha256 =",b"inputs_hash =");
+    recipe_refused(b"1111111111111111111111111111111111111111111111111111111111111111",b"unpinned");
+    recipe_refused(b"[\"src/example.spec.mkt\", \"src/example.mkt\"]",b"[]");
+}

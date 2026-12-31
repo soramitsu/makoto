@@ -1,0 +1,402 @@
+; Global choice is an explicit premise. It assigns the same value to
+; extensionally equal inhabited sets. The quotient construction below
+; uses this one operation for representatives, including at Sort 0.
+(const VChoose (-> V V))
+(def VChoice Prop (Pi A V x V (-> (mem x A) (mem (VChoose A) A))))
+(def VQTruth (-> Prop V) (fn p Prop (VSep (VOne VEmpty) (fn x V p))))
+(thm VQIsProp (-> VTheory (Pi p Prop (mem (VQTruth p) VProp)))
+  (fn t VTheory p Prop
+    (VPowerIn t (VOne VEmpty) (VQTruth p) (VSepBound t (VOne VEmpty) (fn x V p)))))
+(thm VQIn (-> VTheory (Pi p Prop (-> p (mem VEmpty (VQTruth p)))))
+  (fn t VTheory p Prop h p
+    (VSepIn t (VOne VEmpty) (fn x V p) VEmpty (VOneIn t VEmpty) h)))
+(thm VQOut (-> VTheory (Pi p Prop x V (-> (mem x (VQTruth p)) p)))
+  (fn t VTheory p Prop x V (VSepOut t (VOne VEmpty) (fn a V p) x)))
+; A convenient calculation for the two leading parameters of a
+; three-argument curried function.
+(type VQTri (-> V V V V))
+(def VQFn3 (-> V VPDomain (-> V V V) VQTri V)
+  (fn U V D VPDomain E (-> V V V) f VQTri
+    (VFn2 U D (fn a V b V (VLam (E a b) (f a b))))))
+(def VQPi3 (-> V VPDomain (-> V V V) VQTri V)
+  (fn U V D VPDomain E (-> V V V) F VQTri
+    (VPi2 U D (fn a V b V (VProd (E a b) (F a b))))))
+(thm VQIntro3
+  (-> VTheory (Pi U V D VPDomain E (-> V V V) F VQTri f VQTri
+    (-> (Pi a V b V x V (-> (mem a U) (mem b (D a)) (mem x (E a b)) (mem (f a b x) (F a b x))))
+        (mem (VQFn3 U D E f) (VQPi3 U D E F)))))
+  (fn t VTheory U V D VPDomain E (-> V V V) F VQTri f VQTri
+      h (Pi a V b V x V (-> (mem a U) (mem b (D a)) (mem x (E a b)) (mem (f a b x) (F a b x))))
+    (VIntro2 t U D (fn a V b V (VProd (E a b) (F a b))) (fn a V b V (VLam (E a b) (f a b)))
+      (fn a V b V ha (mem a U) hb (mem b (D a))
+        (VIntro t (E a b) (F a b) (f a b)
+          (fn x V (h a b x ha hb)))))))
+(thm VQBeta3
+  (-> VTheory (Pi U V D VPDomain E (-> V V V) f VQTri a V b V x V
+    (-> (mem a U) (mem b (D a)) (mem x (E a b))
+      (VEq (VApply3 (VQFn3 U D E f) a b x) (f a b x)))))
+  (fn t VTheory U V D VPDomain E (-> V V V) f VQTri a V b V x V
+      ha (mem a U) hb (mem b (D a)) hx (mem x (E a b))
+    (let k (fn i V j V (VLam (E i j) (f i j)))
+      (VTrans (VApply3 (VFn2 U D k) a b x) (VApp (k a b) x) (f a b x)
+        (VCong (fn g V (VApp g x)) (VApply2 (VFn2 U D k) a b) (k a b) (VBeta2 t U D k a b ha hb))
+        (VBeta t (E a b) (f a b) x hx)))))
+; Equality, Nonempty and Iff as proof-irrelevant propositions.
+(def VQEqBody VQTri (fn A V x V y V (VQTruth (VEq x y))))
+(def VQEq (-> V V)
+  (fn U V (VQFn3 U (fn A V A) (fn A V x V A) VQEqBody)))
+(def VQSame (-> V V V V V) (fn U V A V x V y V (VApply3 (VQEq U) A x y)))
+(thm VQEqType
+  (-> VTheory (Pi U V (mem (VQEq U) (VProd U (fn A V (VArr A (VArr A VProp)))))))
+  (fn t VTheory U V
+    (VQIntro3 t U (fn A V A) (fn A V x V A) (fn A V x V y V VProp) VQEqBody
+      (fn A V x V y V ha (mem A U) hx (mem x A) hy (mem y A) (VQIsProp t (VEq x y))))))
+(thm VQEqSpec
+  (-> VTheory (Pi U V A V x V y V (-> (mem A U) (mem x A) (mem y A)
+    (VEq (VQSame U A x y) (VQTruth (VEq x y))))))
+  (fn t VTheory U V A V x V y V
+    (VQBeta3 t U (fn B V B) (fn B V a V B) VQEqBody A x y)))
+(thm VQEqIn
+  (-> VTheory (Pi U V A V x V y V (-> (mem A U) (mem x A) (mem y A)
+    (VEq x y) (mem VEmpty (VQSame U A x y)))))
+  (fn t VTheory U V A V x V y V ha (mem A U) hx (mem x A) hy (mem y A) e (VEq x y)
+    (VSym (VQSame U A x y) (VQTruth (VEq x y)) (VQEqSpec t U A x y ha hx hy)
+      (mem VEmpty) (VQIn t (VEq x y) e))))
+(thm VQEqOut
+  (-> VTheory (Pi U V A V x V y V h V (-> (mem A U) (mem x A) (mem y A)
+    (mem h (VQSame U A x y)) (VEq x y))))
+  (fn t VTheory U V A V x V y V h V ha (mem A U) hx (mem x A) hy (mem y A) p (mem h (VQSame U A x y))
+    (VQOut t (VEq x y) h (VQEqSpec t U A x y ha hx hy (mem h) p))))
+(def VQExists (-> V Prop)
+  (fn A V (Pi p Prop (-> (Pi x V (-> (mem x A) p)) p))))
+(def VQNonempty (-> V V) (fn U V (VLam U (fn A V (VQTruth (VQExists A))))))
+(thm VQNonemptyType (-> VTheory (Pi U V (mem (VQNonempty U) (VArr U VProp))))
+  (fn t VTheory U V
+    (VIntro t U (fn A V VProp) (fn A V (VQTruth (VQExists A)))
+      (fn A V ha (mem A U) (VQIsProp t (VQExists A))))))
+(thm VQNonemptyIn (-> VTheory (Pi U V A V x V (-> (mem A U) (mem x A)
+    (mem VEmpty (VApp (VQNonempty U) A)))))
+  (fn t VTheory U V A V x V ha (mem A U) hx (mem x A)
+    (VSym (VApp (VQNonempty U) A) (VQTruth (VQExists A))
+      (VBeta t U (fn B V (VQTruth (VQExists B))) A ha) (mem VEmpty)
+      (VQIn t (VQExists A) (fn p Prop k (Pi y V (-> (mem y A) p)) (k x hx))))))
+(thm VQNonemptyOut (-> VTheory (Pi U V A V h V (-> (mem A U)
+    (mem h (VApp (VQNonempty U) A)) (VQExists A))))
+  (fn t VTheory U V A V h V ha (mem A U) hh (mem h (VApp (VQNonempty U) A))
+    (VQOut t (VQExists A) h (VBeta t U (fn B V (VQTruth (VQExists B))) A ha (mem h) hh))))
+(def VQChoice (-> V V)
+  (fn U V (VFn2 U (VApp (VQNonempty U)) (fn A V h V (VChoose A)))))
+(thm VQChoiceType
+  (-> VTheory VChoice (Pi U V
+    (mem (VQChoice U) (VProd U (fn A V (VArr (VApp (VQNonempty U) A) A))))))
+  (fn t VTheory c VChoice U V
+    (VIntro2 t U (VApp (VQNonempty U)) (fn A V h V A) (fn A V h V (VChoose A))
+      (fn A V h V ha (mem A U) hh (mem h (VApp (VQNonempty U) A))
+        (VQNonemptyOut t U A h ha hh (mem (VChoose A) A) (c A))))))
+(def VQIffBody (-> V V V)
+  (fn P V Q V (VQTruth (Iff (mem VEmpty P) (mem VEmpty Q)))))
+(def VQIff V (VFn2 VProp (fn P V VProp) VQIffBody))
+(thm VQIffType (-> VTheory (mem VQIff (VArr VProp (VArr VProp VProp))))
+  (fn t VTheory
+    (VIntro2 t VProp (fn P V VProp) (fn P V Q V VProp) VQIffBody
+      (fn P V Q V hp (mem P VProp) hq (mem Q VProp)
+        (VQIsProp t (Iff (mem VEmpty P) (mem VEmpty Q)))))))
+(thm VQIffIn
+  (-> VTheory (Pi P V Q V
+    (-> (mem P VProp) (mem Q VProp) (Iff (mem VEmpty P) (mem VEmpty Q))
+      (mem VEmpty (VApply2 VQIff P Q)))))
+  (fn t VTheory P V Q V hp (mem P VProp) hq (mem Q VProp)
+      h (Iff (mem VEmpty P) (mem VEmpty Q))
+    (VSym (VApply2 VQIff P Q) (VQIffBody P Q)
+      (VBeta2 t VProp (fn p V VProp) VQIffBody P Q hp hq) (mem VEmpty)
+      (VQIn t (Iff (mem VEmpty P) (mem VEmpty Q)) h))))
+(thm VQPropextType
+  (-> VTheory (Pi U V (-> (mem VProp U)
+    (mem VEmpty (VPi2 VProp (fn P V VProp)
+      (fn P V Q V (VArr (VApply2 VQIff P Q) (VQSame U VProp P Q))))))))
+  (fn t VTheory U V hu (mem VProp U)
+    (VAllIn2 t VProp (fn P V VProp) (fn P V Q V (VArr (VApply2 VQIff P Q) (VQSame U VProp P Q)))
+      (fn P V Q V hp (mem P VProp) hq (mem Q VProp)
+        (VAllIn t (VApply2 VQIff P Q) (fn h V (VQSame U VProp P Q))
+          (fn h V hh (mem h (VApply2 VQIff P Q))
+            (VQEqIn t U VProp P Q hu hp hq
+              (VPropext t P Q hp hq
+                (VQOut t (Iff (mem VEmpty P) (mem VEmpty Q)) h
+                  (VBeta2 t VProp (fn p V VProp) VQIffBody P Q hp hq (mem h) hh))))))))))
+
+; Two elements are equivalent exactly when every invariant set-valued
+; function agrees on them. This is an equivalence containing r even
+; when r is neither symmetric nor transitive. Every compatible lift
+; is constant on each class by specialization.
+(def VQRel (-> V V) (fn A V (VArr A (VPred A))))
+(def VQInvariant (-> V V (-> V V) Prop)
+  (fn A V r V f (-> V V) (Pi x V y V
+    (-> (mem x A) (mem y A) (mem VEmpty (VApply2 r x y)) (VEq (f x) (f y))))))
+(def VQLink (-> V V V V Prop)
+  (fn A V r V x V y V
+    (Pi f (-> V V) (-> (VQInvariant A r f) (VEq (f x) (f y))))))
+(thm VQLRefl (Pi A V r V x V (VQLink A r x x))
+  (fn A V r V x V f (-> V V) h (VQInvariant A r f) (VRefl (f x))))
+(thm VQLSym (Pi A V r V x V y V (-> (VQLink A r x y) (VQLink A r y x)))
+  (fn A V r V x V y V e (VQLink A r x y) f (-> V V) h (VQInvariant A r f)
+    (VSym (f x) (f y) (e f h))))
+(thm VQLTrans (Pi A V r V x V y V z V
+    (-> (VQLink A r x y) (VQLink A r y z) (VQLink A r x z)))
+  (fn A V r V x V y V z V e (VQLink A r x y) d (VQLink A r y z)
+      f (-> V V) h (VQInvariant A r f)
+    (VTrans (f x) (f y) (f z) (e f h) (d f h))))
+(thm VQLBase
+  (-> VTheory (Pi A V r V x V y V h V
+    (-> (mem r (VQRel A)) (mem x A) (mem y A) (mem h (VApply2 r x y))
+      (VQLink A r x y))))
+  (fn t VTheory A V r V x V y V h V hr (mem r (VQRel A)) hx (mem x A) hy (mem y A)
+      hh (mem h (VApply2 r x y)) f (-> V V) k (VQInvariant A r f)
+    (k x y hx hy
+      (VMove h VEmpty (VApply2 r x y)
+        (VProofEmpty t (VApply2 r x y) h
+          (VElim2 t A (fn a V A) (fn a V b V VProp) r x y hr hx hy) hh) hh))))
+(def VQClass (-> V V V V) (fn A V r V x V (VSep A (VQLink A r x))))
+(def VQRep (-> V V V V) (fn A V r V x V (VChoose (VQClass A r x))))
+(thm VQClassIncl
+  (-> VTheory (Pi A V r V x V y V
+    (-> (VQLink A r x y) (VIncl (VQClass A r x) (VQClass A r y)))))
+  (fn t VTheory A V r V x V y V e (VQLink A r x y) z V hz (mem z (VQClass A r x))
+    (VSepIn t A (VQLink A r y) z (VSepBound t A (VQLink A r x) z hz)
+      (VQLTrans A r y x z (VQLSym A r x y e) (VSepOut t A (VQLink A r x) z hz)))))
+(thm VQRepEq
+  (-> VTheory (Pi A V r V x V y V
+    (-> (VQLink A r x y) (VEq (VQRep A r x) (VQRep A r y)))))
+  (fn t VTheory A V r V x V y V e (VQLink A r x y)
+    (VCong VChoose (VQClass A r x) (VQClass A r y)
+      (VExt t (VQClass A r x) (VQClass A r y)
+        (VQClassIncl t A r x y e) (VQClassIncl t A r y x (VQLSym A r x y e))))))
+(thm VQRepMember
+  (-> VTheory VChoice (Pi A V r V x V (-> (mem x A) (mem (VQRep A r x) (VQClass A r x)))))
+  (fn t VTheory c VChoice A V r V x V hx (mem x A)
+    (c (VQClass A r x) x (VSepIn t A (VQLink A r x) x hx (VQLRefl A r x)))))
+(thm VQRepLink
+  (-> VTheory VChoice (Pi A V r V x V (-> (mem x A) (VQLink A r x (VQRep A r x)))))
+  (fn t VTheory c VChoice A V r V x V hx (mem x A)
+    (VSepOut t A (VQLink A r x) (VQRep A r x) (VQRepMember t c A r x hx))))
+(thm VQRepIn
+  (-> VTheory VChoice (Pi A V r V x V (-> (mem x A) (mem (VQRep A r x) A))))
+  (fn t VTheory c VChoice A V r V x V hx (mem x A)
+    (VSepBound t A (VQLink A r x) (VQRep A r x) (VQRepMember t c A r x hx))))
+
+; Instead of taking a set of classes, take the image of the chosen
+; representatives in A. In particular if A is a proposition then the
+; quotient itself remains a subset of the proof singleton.
+(def VQImage (-> V V V) (fn A V r V (VImage A (VQRep A r))))
+(def VQSort (-> V Prop)
+  (fn U V (Pi A V B V (-> (mem A U) (VIncl B A) (mem B U)))))
+(thm VQSortLarge
+  (-> VTheory (Pi U V (-> (VUniverse U) (VQSort U))))
+  (fn t VTheory U V u (VUniverse U) A V B V ha (mem A U) h (VIncl B A)
+    (VUT U u (VPower A) (VUP U u A ha) B (VPowerIn t A B h))))
+(thm VQSortProp (-> VTheory (VQSort VProp))
+  (fn t VTheory A V B V ha (mem A VProp) h (VIncl B A)
+    (VPowerIn t (VOne VEmpty) B
+      (fn x V hx (mem x B) (VPowerOut t (VOne VEmpty) A ha x (h x hx))))))
+(thm VQIncluded
+  (-> VTheory VChoice (Pi A V r V (VIncl (VQImage A r) A)))
+  (fn t VTheory c VChoice A V r V z V hz (mem z (VQImage A r))
+    (VImageOut t A (VQRep A r) z hz (mem z A)
+      (fn x V hx (mem x A) e (VEq z (VQRep A r x))
+        (VMove (VQRep A r x) z A (VSym z (VQRep A r x) e) (VQRepIn t c A r x hx))))))
+(def VQuot (-> V V) (fn U V (VFn2 U VQRel VQImage)))
+(def VQSpace (-> V V V V) (fn U V (VApply2 (VQuot U))))
+(def VQDomain (-> V V V) (fn A V r V A))
+(def VQMk (-> V V) (fn U V (VQFn3 U VQRel VQDomain VQRep)))
+(def VQPoint (-> V V V V V) (fn U V (VApply3 (VQMk U))))
+(thm VQuotType
+  (-> VTheory VChoice (Pi U V (-> (VQSort U) (mem (VQuot U) (VPi2 U VQRel (fn A V r V U))))))
+  (fn t VTheory c VChoice U V u (VQSort U)
+    (VIntro2 t U VQRel (fn A V r V U) VQImage
+      (fn A V r V ha (mem A U) hr (mem r (VQRel A))
+        (u A (VQImage A r) ha (VQIncluded t c A r))))))
+(thm VQSpaceEq
+  (-> VTheory (Pi U V A V r V
+    (-> (mem A U) (mem r (VQRel A)) (VEq (VQSpace U A r) (VQImage A r)))))
+  (fn t VTheory U V A V r V (VBeta2 t U VQRel VQImage A r)))
+(thm VQSpaceType
+  (-> VTheory VChoice (Pi U V A V r V
+    (-> (VQSort U) (mem A U) (mem r (VQRel A)) (mem (VQSpace U A r) U))))
+  (fn t VTheory c VChoice U V A V r V u (VQSort U) ha (mem A U) hr (mem r (VQRel A))
+    (VElim2 t U VQRel (fn a V b V U) (VQuot U) A r (VQuotType t c U u) ha hr)))
+(thm VQMkType
+  (-> VTheory (Pi U V
+    (mem (VQMk U) (VPi2 U VQRel (fn A V r V (VArr A (VQSpace U A r)))))))
+  (fn t VTheory U V
+    (VQIntro3 t U VQRel VQDomain (fn A V r V x V (VQSpace U A r)) VQRep
+      (fn A V r V x V ha (mem A U) hr (mem r (VQRel A)) hx (mem x A)
+        (VSym (VQSpace U A r) (VQImage A r) (VQSpaceEq t U A r ha hr)
+          (mem (VQRep A r x)) (VImageIn t A (VQRep A r) x hx))))))
+(thm VQPointEq
+  (-> VTheory (Pi U V A V r V x V
+    (-> (mem A U) (mem r (VQRel A)) (mem x A) (VEq (VQPoint U A r x) (VQRep A r x)))))
+  (fn t VTheory U V A V r V x V (VQBeta3 t U VQRel VQDomain VQRep A r x)))
+(thm VQPointIn
+  (-> VTheory (Pi U V A V r V x V
+    (-> (mem A U) (mem r (VQRel A)) (mem x A) (mem (VQPoint U A r x) (VQSpace U A r)))))
+  (fn t VTheory U V A V r V x V ha (mem A U) hr (mem r (VQRel A)) hx (mem x A)
+    (VElim t A (fn a V (VQSpace U A r)) (VApply2 (VQMk U) A r) x
+      (VElim2 t U VQRel (fn a V b V (VArr a (VQSpace U a b))) (VQMk U) A r
+        (VQMkType t U) ha hr) hx)))
+(thm VQPointBase
+  (-> VTheory VChoice (Pi U V A V r V q V
+    (-> (mem A U) (mem r (VQRel A)) (mem q (VQSpace U A r)) (mem q A))))
+  (fn t VTheory c VChoice U V A V r V q V ha (mem A U) hr (mem r (VQRel A))
+      hq (mem q (VQSpace U A r))
+    (VQIncluded t c A r q (VQSpaceEq t U A r ha hr (mem q) hq))))
+
+; Quot.sound has proof value VEmpty.
+(def VQSoundEq (-> V V V V V V)
+  (fn U V A V r V x V y V
+    (VQSame U (VQSpace U A r) (VQPoint U A r x) (VQPoint U A r y))))
+(def VQSoundTy (-> V V)
+  (fn U V (VPi2 U VQRel (fn A V r V
+    (VPi2 A (fn x V A) (fn x V y V (VArr (VApply2 r x y) (VQSoundEq U A r x y))))))))
+(thm VQSoundType
+  (-> VTheory VChoice (Pi U V (-> (VQSort U) (mem VEmpty (VQSoundTy U)))))
+  (fn t VTheory c VChoice U V u (VQSort U)
+    (VAllIn2 t U VQRel (fn A V r V
+        (VPi2 A (fn x V A) (fn x V y V (VArr (VApply2 r x y) (VQSoundEq U A r x y)))))
+      (fn A V r V ha (mem A U) hr (mem r (VQRel A))
+        (VAllIn2 t A (fn x V A) (fn x V y V (VArr (VApply2 r x y) (VQSoundEq U A r x y)))
+          (fn x V y V hx (mem x A) hy (mem y A)
+            (VAllIn t (VApply2 r x y) (fn h V (VQSoundEq U A r x y))
+              (fn h V hh (mem h (VApply2 r x y))
+                (VQEqIn t U (VQSpace U A r) (VQPoint U A r x) (VQPoint U A r y)
+                  (VQSpaceType t c U A r u ha hr)
+                  (VQPointIn t U A r x ha hr hx) (VQPointIn t U A r y ha hr hy)
+                  (VTrans (VQPoint U A r x) (VQRep A r x) (VQPoint U A r y)
+                    (VQPointEq t U A r x ha hr hx)
+                    (VTrans (VQRep A r x) (VQRep A r y) (VQPoint U A r y)
+                      (VQRepEq t A r x y (VQLBase t A r x y h hr hx hy hh))
+                      (VSym (VQPoint U A r y) (VQRep A r y) (VQPointEq t U A r y ha hr hy)))))))))))))
+; Quot.ind eliminates into propositions. A section on representatives
+; suffices because every element in the image has a preimage.
+(def VQStep (-> V V V V V)
+  (fn U V A V r V P V (VProd A (fn x V (VApp P (VQPoint U A r x))))))
+(def VQIndTy (-> V V)
+  (fn U V (VPi2 U VQRel (fn A V r V
+    (VPi2 (VPred (VQSpace U A r)) (VQStep U A r)
+      (fn P V k V (VProd (VQSpace U A r) (VApp P))))))))
+(thm VQStepEmpty
+  (-> VTheory (Pi U V A V r V P V k V x V
+    (-> (mem A U) (mem r (VQRel A)) (mem P (VPred (VQSpace U A r)))
+      (mem k (VQStep U A r P)) (mem x A) (VEq (VApp k x) VEmpty))))
+  (fn t VTheory U V A V r V P V k V x V ha (mem A U) hr (mem r (VQRel A))
+      hp (mem P (VPred (VQSpace U A r))) hk (mem k (VQStep U A r P)) hx (mem x A)
+    (VProofEmpty t (VApp P (VQPoint U A r x)) (VApp k x)
+      (VPredAt t (VQSpace U A r) P (VQPoint U A r x) hp (VQPointIn t U A r x ha hr hx))
+      (VElim t A (fn y V (VApp P (VQPoint U A r y))) k x hk hx))))
+(thm VQIndType
+  (-> VTheory (Pi U V (mem VEmpty (VQIndTy U))))
+  (fn t VTheory U V
+    (VAllIn2 t U VQRel (fn A V r V
+        (VPi2 (VPred (VQSpace U A r)) (VQStep U A r)
+          (fn P V k V (VProd (VQSpace U A r) (VApp P)))))
+      (fn A V r V ha (mem A U) hr (mem r (VQRel A))
+        (let S (VQSpace U A r)
+          (VAllIn2 t (VPred S) (VQStep U A r) (fn P V k V (VProd S (VApp P)))
+            (fn P V k V hp (mem P (VPred S)) hk (mem k (VQStep U A r P))
+              (VAllIn t S (VApp P)
+                (fn q V hq (mem q S)
+                  (VImageOut t A (VQRep A r) q (VQSpaceEq t U A r ha hr (mem q) hq)
+                    (mem VEmpty (VApp P q))
+                    (fn x V hx (mem x A) e (VEq q (VQRep A r x))
+                      (VTrans (VQPoint U A r x) (VQRep A r x) q
+                        (VQPointEq t U A r x ha hr hx) (VSym q (VQRep A r x) e)
+                        (fn z V (mem VEmpty (VApp P z)))
+                        (VMove (VApp k x) VEmpty (VApp P (VQPoint U A r x))
+                          (VQStepEmpty t U A r P k x ha hr hp hk hx)
+                          (VElim t A (fn y V (VApp P (VQPoint U A r y))) k x hk hx))))))))))))))
+(thm VQIndIota
+  (-> VTheory (Pi U V A V r V P V k V x V
+    (-> (mem A U) (mem r (VQRel A)) (mem P (VPred (VQSpace U A r)))
+      (mem k (VQStep U A r P)) (mem x A)
+      (VEq (VApp (VApply4 VEmpty A r P k) (VQPoint U A r x)) (VApp k x)))))
+  (fn t VTheory U V A V r V P V k V x V ha (mem A U) hr (mem r (VQRel A))
+      hp (mem P (VPred (VQSpace U A r))) hk (mem k (VQStep U A r P)) hx (mem x A)
+    (let q (VQPoint U A r x)
+      (VSym (VApply2 VEmpty A r) VEmpty (VEmptyApp2 t A r)
+        (fn f V (VEq (VApp (VApply2 f P k) q) (VApp k x)))
+        (VSym (VApply2 VEmpty P k) VEmpty (VEmptyApp2 t P k)
+          (fn f V (VEq (VApp f q) (VApp k x)))
+          (VTrans (VApp VEmpty q) VEmpty (VApp k x) (VEmptyApp t q)
+            (VSym (VApp k x) VEmpty (VQStepEmpty t U A r P k x ha hr hp hk hx))))))))
+
+; Quot.lift. The representative belongs to A, so f can be evaluated
+; there. Its equality with f x follows from the checked compatibility
+; input, never from an extra computation axiom.
+(def VQRespect (-> V V V V V V)
+  (fn W V A V r V B V f V
+    (VPi2 A (fn x V A)
+      (fn x V y V (VArr (VApply2 r x y) (VQSame W B (VApp f x) (VApp f y)))))))
+(def VQLastTy (-> V V V V V V V)
+  (fn U V W V A V r V B V f V (VArr (VQRespect W A r B f) (VArr (VQSpace U A r) B))))
+(def VQLastFn (-> V V V V V V V)
+  (fn U V W V A V r V B V f V
+    (VFn2 (VQRespect W A r B f) (fn h V (VQSpace U A r)) (fn h V q V (VApp f q)))))
+(def VQLiftTy (-> V V V)
+  (fn U V W V (VPi2 U VQRel (fn A V r V
+    (VPi2 W (VArr A) (VQLastTy U W A r))))))
+(def VQLift (-> V V V)
+  (fn U V W V (VFn2 U VQRel (fn A V r V
+    (VFn2 W (VArr A) (VQLastFn U W A r))))))
+(thm VQLiftType
+  (-> VTheory VChoice (Pi U V W V (mem (VQLift U W) (VQLiftTy U W))))
+  (fn t VTheory c VChoice U V W V
+    (VIntro2 t U VQRel (fn A V r V (VPi2 W (VArr A) (VQLastTy U W A r)))
+      (fn A V r V (VFn2 W (VArr A) (VQLastFn U W A r)))
+      (fn A V r V ha (mem A U) hr (mem r (VQRel A))
+        (VIntro2 t W (VArr A) (VQLastTy U W A r) (VQLastFn U W A r)
+          (fn B V f V hb (mem B W) hf (mem f (VArr A B))
+            (VIntro2 t (VQRespect W A r B f) (fn h V (VQSpace U A r)) (fn h V q V B)
+              (fn h V q V (VApp f q))
+              (fn h V q V hh (mem h (VQRespect W A r B f)) hq (mem q (VQSpace U A r))
+                (VElim t A (fn x V B) f q hf (VQPointBase t c U A r q ha hr hq))))))))))
+(thm VQCompatible
+  (-> VTheory (Pi W V A V r V B V f V h V
+    (-> (mem B W) (mem f (VArr A B)) (mem h (VQRespect W A r B f)) (VQInvariant A r (VApp f)))))
+  (fn t VTheory W V A V r V B V f V h V hb (mem B W) hf (mem f (VArr A B))
+      hh (mem h (VQRespect W A r B f)) x V y V hx (mem x A) hy (mem y A) hr (mem VEmpty (VApply2 r x y))
+    (let a (VApp f x)
+    (let b (VApp f y)
+    (let p (VApply2 h x y)
+      (VQEqOut t W B a b (VApp p VEmpty) hb
+        (VElim t A (fn i V B) f x hf hx) (VElim t A (fn i V B) f y hf hy)
+        (VElim t (VApply2 r x y) (fn d V (VQSame W B a b)) p VEmpty
+          (VElim2 t A (fn i V A)
+            (fn i V j V (VArr (VApply2 r i j) (VQSame W B (VApp f i) (VApp f j))))
+            h x y hh hx hy) hr)))))))
+(thm VQLiftAt
+  (-> VTheory (Pi U V W V A V r V B V f V h V q V
+    (-> (mem A U) (mem r (VQRel A)) (mem B W) (mem f (VArr A B))
+      (mem h (VQRespect W A r B f)) (mem q (VQSpace U A r))
+      (VEq (VApply2 (VApply4 (VQLift U W) A r B f) h q) (VApp f q)))))
+  (fn t VTheory U V W V A V r V B V f V h V q V ha (mem A U) hr (mem r (VQRel A))
+      hb (mem B W) hf (mem f (VArr A B)) hh (mem h (VQRespect W A r B f)) hq (mem q (VQSpace U A r))
+    (let k (fn a V s V (VFn2 W (VArr a) (VQLastFn U W a s)))
+      (VSym (VApply2 (VQLift U W) A r) (k A r) (VBeta2 t U VQRel k A r ha hr)
+        (fn j V (VEq (VApply2 (VApply2 j B f) h q) (VApp f q)))
+        (VSym (VApply2 (k A r) B f) (VQLastFn U W A r B f)
+          (VBeta2 t W (VArr A) (VQLastFn U W A r) B f hb hf)
+          (fn j V (VEq (VApply2 j h q) (VApp f q)))
+          (VBeta2 t (VQRespect W A r B f) (fn i V (VQSpace U A r))
+            (fn i V a V (VApp f a)) h q hh hq))))))
+(thm VQLiftIota
+  (-> VTheory VChoice (Pi U V W V A V r V B V f V h V x V
+    (-> (mem A U) (mem r (VQRel A)) (mem B W) (mem f (VArr A B))
+      (mem h (VQRespect W A r B f)) (mem x A)
+      (VEq (VApply2 (VApply4 (VQLift U W) A r B f) h (VQPoint U A r x)) (VApp f x)))))
+  (fn t VTheory c VChoice U V W V A V r V B V f V h V x V ha (mem A U) hr (mem r (VQRel A))
+      hb (mem B W) hf (mem f (VArr A B)) hh (mem h (VQRespect W A r B f)) hx (mem x A)
+    (let q (VQPoint U A r x)
+      (VTrans (VApply2 (VApply4 (VQLift U W) A r B f) h q) (VApp f q) (VApp f x)
+        (VQLiftAt t U W A r B f h q ha hr hb hf hh (VQPointIn t U A r x ha hr hx))
+        (VTrans (VApp f q) (VApp f (VQRep A r x)) (VApp f x)
+          (VCong (VApp f) q (VQRep A r x) (VQPointEq t U A r x ha hr hx))
+          (VSym (VApp f x) (VApp f (VQRep A r x))
+            (VQRepLink t c A r x hx (VApp f) (VQCompatible t W A r B f h hb hf hh))))))))

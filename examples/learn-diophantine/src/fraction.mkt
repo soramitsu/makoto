@@ -1,0 +1,156 @@
+// A canonical fraction fits in two signed 64-bit words. The zero sentinel
+// represents an unusable vertex (including a pole or height overflow).
+#[derive(Copy)]
+pub struct Q { pub n: i128, pub d: i128 }
+
+pub fn abs(x: i128) -> i128 { if x < 0 { -x } else { x } }
+
+pub fn gcd(a: i128, b: i128) -> i128 {
+    let mut x = abs(a);
+    let mut y = abs(b);
+    while y != 0 {
+        let r = x % y;
+        x = y;
+        y = r;
+    }
+    x
+}
+
+pub fn zero() -> Q { Q { n: 0, d: 1 } }
+
+pub fn height(a: Q) -> i128 {
+    if abs(a.n) > a.d { abs(a.n) } else { a.d }
+}
+
+pub fn reduced(n: i128, d: i128) -> Q {
+    if d == 0 || n == 0 { return zero(); }
+    let h = gcd(n,d);
+    let div = if d < 0 { -h } else { h };
+    let x = Q { n: n/div, d: d/div };
+    if height(x) > (1i128 << 62) { return zero(); }
+    x
+}
+
+pub fn write(out: &mut [u64], i: usize, a: Q) {
+    out[2*i] = (a.n as i64) as% u64;
+    out[2*i+1] = a.d as u64;
+}
+
+pub fn read(values: &[u64], i: usize) -> Q {
+    Q { n: (values[2*i] as% i64) as i128, d: values[2*i+1] as i128 }
+}
+
+pub fn contains(values: &[u64], x: Q) -> bool {
+    for i in 0usize..values.len()/2 {
+        let a = read(&values,i);
+        if x.n == a.n && x.d == a.d { return true; }
+    }
+    false
+}
+
+// Return -1 unless x has an exact nonnegative square root. Newton iteration
+// starts above the root and stops before the first non-decreasing step.
+pub fn root(x: i128) -> i128 {
+    if x < 0 { return -1; }
+    if x <= 1 { return x; }
+    let residue = x%16;
+    if residue != 0 && residue != 1 && residue != 4 && residue != 9 { return -1; }
+    let mut a = 1i128;
+    let mut t = x;
+    while t > 0 { t /= 4; a *= 2; }
+    while true {
+        let b = (a+x/a)/2;
+        if b >= a { break; }
+        a = b;
+    }
+    if a*a == x { a } else { -1 }
+}
+
+pub fn edge(a: Q, b: Q) -> bool {
+    let den = a.d*b.d;
+    let num = a.n*b.n + den;
+    if num < 0 { return false; }
+    let h = gcd(num,den);
+    root(den/h) >= 0 && root(num/h) >= 0
+}
+
+// A second test uses binary search on numerator and denominator after
+// cancelling the two cross factors separately, before adding one.
+fn binary_square(n: i128) -> bool {
+    if n < 0 { return false; }
+    let mut lo = 0i128;
+    let mut hi = 1i128 << 63;
+    while hi-lo > 1 {
+        let m = (hi+lo)/2;
+        if m*m <= n { lo = m; } else { hi = m; }
+    }
+    lo*lo == n
+}
+
+pub fn replay(values: &[u64]) -> i64 {
+    if values.len()%2 != 0 || values.len() > 14 { return -1; }
+    let mut score = 0i64;
+    for i in 0usize..values.len()/2 {
+        let a = read(&values,i);
+        if a.n == 0 || a.d == 0 || height(a) > (1i128 << 62) || gcd(a.n,a.d) != 1 { return -1; }
+        for j in 0usize..i {
+            let b = read(&values,j);
+            if a.n*b.d == b.n*a.d { return -1; }
+            let g = gcd(a.n,b.d);
+            let h = gcd(b.n,a.d);
+            let den = (b.d/g)*(a.d/h);
+            let num = (a.n/g)*(b.n/h) + den;
+            if binary_square(num) && binary_square(den) { score += 1; }
+        }
+    }
+    score
+}
+
+pub fn show(a: Q) uses io {
+    if a.n < 0 { print_str("-"); }
+    print_uint(abs(a.n) as u64);
+    print_str("/");
+    print_uint(a.d as u64);
+}
+
+#[test]
+fn exact_arithmetic() {
+    let a = reduced(6,-8);
+    assert a.n == -3 && a.d == 4;
+    assert edge(a,reduced(4,3));
+    assert !edge(a,reduced(5,3));
+    assert !edge(reduced(1,2),reduced(2,1));
+    assert edge(reduced(1,2),reduced(5,2));
+    assert reduced(1,0).n == 0 && reduced(1i128 << 63,1).n == 0;
+    let high = (1i128 << 62)-1;
+    assert root(high*high) == high && root(high*high-1) == -1;
+    let mut v = [1u64,1,3,1,8,1,120,1];
+    assert replay(&v) == 6;
+    v[6] = 119;
+    assert replay(&v) < 6;
+    v[6] = 8;
+    assert replay(&v) == -1;
+    v[6] = 0;
+    assert replay(&v) == -1;
+    v[6] = 16;
+    v[7] = 2;
+    assert replay(&v) == -1;
+    v[7] = 0;
+    assert replay(&v) == -1;
+}
+
+#[test]
+fn compare_signed_pairs() {
+    let mut pair = [0u64;4];
+    for i in 0usize..136 {
+        let a = reduced((i%17) as i128 - 8,(i/17+1) as i128);
+        if a.n == 0 { continue; }
+        write(&mut pair,0,a);
+        for j in 0usize..i {
+            let b = reduced((j%17) as i128 - 8,(j/17+1) as i128);
+            if b.n == 0 || (a.n == b.n && a.d == b.d) { continue; }
+            write(&mut pair,1,b);
+            assert (replay(&pair) == 1) == edge(a,b);
+        }
+    }
+}

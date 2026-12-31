@@ -1,0 +1,699 @@
+// Learn one cutoff on a centered quadratic form from two observed outputs.
+//
+// For a fixed form and two points with different outputs, the order of
+// their scores is linear in the unknown center. The feasible centers in a
+// column therefore form one interval of integers, kept exactly.
+//
+// Points are offsets from the low corner of the input box and pack
+// x + 256*y. A center lies in the box and the weights add to at most six,
+// so no score leaves the range of six times 255 squared. Outputs are only
+// compared with each other. The caller chooses how to encode them.
+
+pub const NONE: usize = 0xffffffff;
+pub const WIDTH: usize = 256;
+pub const MOST_PROBES: usize = 256;
+
+// Why a search ended. ASKING means that `next` names a point to measure.
+pub const ASKING: usize = 0;
+pub const BUDGET: usize = 1;
+pub const AGREEMENT: usize = 2;
+pub const INFEASIBLE: usize = 3;
+pub const THIRD_OUTPUT: usize = 4;
+
+const LIMIT: usize = 256;
+const ONE: u64 = 1048576;
+// Vote on a subset of a larger pool while many curves remain.
+const SUBSET: usize = 2048;
+
+// Coefficients of the squares and their product, in xx, xy, yy order.
+#[derive(Copy)]
+struct Form { a: i64, b: i64, c: i64 }
+
+// Every y from lo to hi gives a feasible center with this x and form.
+#[derive(Copy)]
+struct Strip { form: usize, x: i64, lo: i64, hi: i64 }
+
+// One center and the closest scores on both sides of its cutoff.
+#[derive(Copy)]
+struct Gap { form: usize, x: i64, y: i64, lo: i64, hi: i64 }
+
+fn size(v: i64) -> i64 { if v < 0 { -v } else { v } }
+fn least(a: usize, b: usize) -> usize { if a < b { a } else { b } }
+
+pub fn pack(x: usize, y: usize) -> u64 { (x + WIDTH * y) as u64 }
+fn px(point: u64) -> i64 { (point % 256) as i64 }
+fn py(point: u64) -> i64 { (point / 256) as i64 }
+
+fn value(f: &Form, x: i64, y: i64) -> i64 { f.a * x * x + f.b * x * y + f.c * y * y }
+fn at(f: &Form, x: i64, y: i64, point: u64) -> i64 { value(&f, px(point) - x, py(point) - y) }
+
+fn squared(p: u64, q: u64) -> u64 {
+    let x = px(p) - px(q);
+    let y = py(p) - py(q);
+    (x * x + y * y) as u64
+}
+
+// Records cannot own a list of records, so forms and strips are packed.
+fn encode(f: &Form) -> u64 { (((f.a + 6) * 13 + f.b + 6) * 13 + f.c + 6) as u64 }
+fn decode(code: u64) -> Form {
+    Form { a: ((code / 169) as i64) - 6, b: ((code / 13 % 13) as i64) - 6, c: ((code % 13) as i64) - 6 }
+}
+fn bind(s: &Strip) -> u64 { ((((s.form as u64) * 256 + (s.x as u64)) * 256 + (s.lo as u64)) * 256) + (s.hi as u64) }
+fn unbind(code: u64) -> Strip {
+    Strip { form: (code / 16777216) as usize, x: (code / 65536 % 256) as i64, lo: (code / 256 % 256) as i64, hi: (code % 256) as i64 }
+}
+
+fn numbers(count: usize, fill: u64) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, count);
+    for i in 0usize..count { vec_push(&mut out, fill); }
+    out
+}
+
+fn room(count: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut out, count);
+    out
+}
+
+fn wanted(f: &Form) -> bool {
+    if size(f.a) + size(f.b) + size(f.c) > 6 || 4 * f.a * f.c == f.b * f.b { return false; }
+    for i in 2usize..7 {
+        let d = i as i64;
+        if f.a % d == 0 && f.b % d == 0 && f.c % d == 0 { return false; }
+    }
+    true
+}
+
+fn circular(f: &Form) -> bool { f.a == f.c && f.b == 0 }
+
+// Coprime nonsingular forms with weights adding to at most six, with both
+// signs because the first output can lie on either side. Prefer circles,
+// then small weights, then a small cross term.
+fn list_forms() -> Vec<u64> uses alloc {
+    let mut out = room(2197);
+    for rank in 0usize..98 {
+        for code in 0u64..2197 {
+            let f = decode(code);
+            let sum = size(f.a) + size(f.b) + size(f.c);
+            let outer = if circular(&f) { 0usize } else { 49 };
+            if wanted(&f) && outer + 7 * (sum as usize) + (size(f.b) as usize) == rank { vec_push(&mut out, code); }
+        }
+    }
+    out
+}
+
+// The feasible curves and the points seen on each side. The form is signed
+// so that the first output scores strictly below the second.
+struct Space {
+    forms: Vec<u64>,
+    strips: Vec<u64>,
+    live: usize,
+    first: Vec<u64>,
+    second: Vec<u64>,
+}
+
+// Start with every center in the box feasible for every form.
+fn everything(width: usize, height: usize, points: usize) -> Space uses alloc {
+    let forms = list_forms();
+    let mut strips = room(forms.len() * width);
+    for f in 0usize..forms.len() {
+        for x in 0usize..width {
+            let strip = Strip { form: f, x: x as i64, lo: 0, hi: (height - 1) as i64 };
+            vec_push(&mut strips, bind(&strip));
+        }
+    }
+    let live = strips.len();
+    let first = room(points);
+    let second = room(points);
+    Space { forms: forms, strips: strips, live: live, first: first, second: second }
+}
+
+fn floor(a: i64, b: i64) -> i64 { if a < 0 { -((b - 1 - a) / b) } else { a / b } }
+
+// Keep the centers that score the lower point strictly below the upper.
+// With the origin at (x, lo) and h = y - lo, that is h * slope <= bound.
+fn restrict(strip: &Strip, f: &Form, lower: u64, upper: u64) -> Strip {
+    let mut out = Strip { form: strip.form, x: strip.x, lo: strip.lo, hi: strip.hi };
+    let ux = px(lower) - out.x;
+    let uy = py(lower) - out.lo;
+    let vx = px(upper) - out.x;
+    let vy = py(upper) - out.lo;
+    let bound = value(&f, vx, vy) - value(&f, ux, uy) - 1;
+    let slope = f.b * (vx - ux) + 2 * f.c * (vy - uy);
+    if slope > 0 {
+        let top = out.lo + floor(bound, slope);
+        if top < out.hi { out.hi = top; }
+    } else if slope < 0 {
+        let rise = -floor(bound, -slope);
+        if rise > 0 { out.lo += rise; }
+    } else if bound < 0 {
+        out.hi = out.lo - 1;
+    }
+    out
+}
+
+// The strips that remain feasible move to the front in the same order.
+fn observe(s: &mut Space, point: u64, class: usize) uses alloc {
+    let count = if class == 0 { s.second.len() } else { s.first.len() };
+    let mut live = s.live;
+    for i in 0usize..count {
+        let lower = if class == 0 { point } else { s.first[i] };
+        let upper = if class == 0 { s.second[i] } else { point };
+        let mut kept = 0usize;
+        for j in 0usize..live {
+            let strip = unbind(s.strips[j]);
+            let form = decode(s.forms[strip.form]);
+            let smaller = restrict(&strip, &form, lower, upper);
+            if smaller.lo <= smaller.hi {
+                s.strips[kept] = bind(&smaller);
+                kept += 1;
+            }
+        }
+        live = kept;
+    }
+    s.live = live;
+    if class == 0 { vec_push(&mut s.first, point); } else { vec_push(&mut s.second, point); }
+}
+
+fn length(s: &Strip) -> usize { (s.hi - s.lo + 1) as usize }
+
+fn centers(s: &Space, live: usize) -> usize {
+    let mut count = 0usize;
+    for i in 0usize..live {
+        let strip = unbind(s.strips[i]);
+        count += length(&strip);
+    }
+    count
+}
+
+fn measure(f: &Form, form: usize, x: i64, y: i64, first: &[u64], second: &[u64]) -> Gap {
+    let mut lo = i64::MIN;
+    let mut hi = i64::MAX;
+    for i in 0usize..first.len() {
+        let z = at(&f, x, y, first[i]);
+        if z > lo { lo = z; }
+    }
+    for i in 0usize..second.len() {
+        let z = at(&f, x, y, second[i]);
+        if z < hi { hi = z; }
+    }
+    Gap { form: form, x: x, y: y, lo: lo, hi: hi }
+}
+
+// Test symmetry around the middle of the box first. A pair of points that
+// contradicts it drops this preference.
+fn centered(s: &Space, cx: usize, cy: usize, points: &[u64], nearest: &[u64]) -> usize {
+    let circle = Form { a: 1, b: 0, c: 1 };
+    let x = cx as i64;
+    let y = cy as i64;
+    let gap = measure(&circle, 0, x, y, &s.first, &s.second);
+    let mut out = NONE;
+    let mut off = i64::MAX;
+    if gap.lo >= gap.hi { return out; }
+    for i in 0usize..points.len() {
+        let z = at(&circle, x, y, points[i]);
+        if gap.lo < z && z < gap.hi {
+            let miss = size(2 * z - gap.lo - gap.hi);
+            if out == NONE || miss < off || (miss == off && nearest[i] > nearest[out]) {
+                out = i;
+                off = miss;
+            }
+        }
+    }
+    out
+}
+
+// Spread at most LIMIT picks evenly over the centers of the first strips.
+fn sample(s: &Space, live: usize, count: usize, out: &mut Vec<Gap>) uses alloc {
+    let n = least(count, LIMIT);
+    let mut made = 0usize;
+    let mut base = 0usize;
+    assert vec_try_reserve(&mut out, n);
+    for i in 0usize..live {
+        let strip = unbind(s.strips[i]);
+        let form = decode(s.forms[strip.form]);
+        let end = base + length(&strip);
+        while made < n && (2 * made + 1) * count / (2 * n) < end {
+            let y = strip.lo + (((2 * made + 1) * count / (2 * n) - base) as i64);
+            let gap = measure(&form, strip.form, strip.x, y, &s.first, &s.second);
+            assert gap.lo < gap.hi;
+            vec_push(&mut out, gap);
+            made += 1;
+        }
+        base = end;
+    }
+}
+
+// How far the votes for a point are from unanimous. Each curve spreads one
+// vote over all of the cutoffs that fit in its gap.
+fn balance(forms: &[Form], gaps: &[Gap], point: u64) -> u64 {
+    let mut votes = 0u64;
+    for j in 0usize..gaps.len() {
+        let gap = gaps[j];
+        let form = forms[j];
+        let mut z = at(&form, gap.x, gap.y, point);
+        if z < gap.lo { z = gap.lo; }
+        if z > gap.hi { z = gap.hi; }
+        votes += ((z - gap.lo) as u64) * ONE / ((gap.hi - gap.lo) as u64);
+    }
+    let total = (gaps.len() as u64) * ONE;
+    if votes < total - votes { votes } else { total - votes }
+}
+
+// Choose the most evenly split point. The result is NONE when every curve
+// that voted agrees on the whole pool.
+fn split(s: &Space, points: &[u64], seen: &[u64], count: usize, measured: usize) -> usize uses alloc {
+    let mut gaps: Vec<Gap> = vec_new();
+    sample(&s, s.live, count, &mut gaps);
+    if count > LIMIT {
+        // Many more tilted forms than circles remain feasible.
+        let mut circles = 0usize;
+        while circles < s.live {
+            let strip = unbind(s.strips[circles]);
+            let form = decode(s.forms[strip.form]);
+            if !circular(&form) { break; }
+            circles += 1;
+        }
+        if circles > 0 { sample(&s, circles, centers(&s, circles), &mut gaps); }
+    }
+    let mut forms: Vec<Form> = vec_new();
+    assert vec_try_reserve(&mut forms, gaps.len());
+    for i in 0usize..gaps.len() {
+        let gap = gaps[i];
+        vec_push(&mut forms, decode(s.forms[gap.form]));
+    }
+    let mut best = 0u64;
+    let mut out = NONE;
+    if points.len() > SUBSET && count > LIMIT {
+        let mut seed = measured as u64;
+        for i in 0usize..SUBSET {
+            seed = seed *% 6364136223846793005 +% 1;
+            let pick = ((seed >> 32) as usize) % points.len();
+            if seen[pick] == 0 {
+                let score = balance(&forms, &gaps, points[pick]);
+                if score > best { best = score; out = pick; }
+            }
+        }
+        if out != NONE { return out; }
+    }
+    // Settle close competitors on the whole pool, including curves that
+    // differ on a single point.
+    for i in 0usize..points.len() {
+        if seen[i] == 0 {
+            let score = balance(&forms, &gaps, points[i]);
+            if score > best { best = score; out = i; }
+        }
+    }
+    out
+}
+
+// Cover the box, reserving room around each point for a small region. The
+// second measurement still spans the box.
+fn coverage(width: usize, height: usize, points: &[u64], seen: &[u64], nearest: &[u64], measured: usize) -> usize {
+    let mut out = NONE;
+    let mut best = 0u64;
+    for i in 0usize..points.len() {
+        if seen[i] == 0 {
+            let x = px(points[i]) as usize;
+            let y = py(points[i]) as usize;
+            let edge = least(least(x, width - 1 - x), least(y, height - 1 - y));
+            let space = ((2 * edge + 1) * (2 * edge + 1)) as u64;
+            let mut radius = nearest[i];
+            if measured > 1 && space < radius { radius = space; }
+            if out == NONE || radius > best || (radius == best && nearest[i] > nearest[out]) {
+                best = radius;
+                out = i;
+            }
+        }
+    }
+    out
+}
+
+// A search in progress. While `stop` is ASKING, measure the pool entry
+// `next` and `tell` its output. The trace keeps every measured entry with
+// its output, and `remaining` the feasible forms and centers after each.
+pub struct Search {
+    width: usize,
+    height: usize,
+    budget: usize,
+    points: Vec<u64>,
+    nearest: Vec<u64>,
+    seen: Vec<u64>,
+    space: Space,
+    pub next: usize,
+    pub stop: usize,
+    pub order: Vec<usize>,
+    pub outputs: Vec<u64>,
+    pub remaining: Vec<usize>,
+}
+
+// The pool lists packed offsets and may repeat them, since equal readings
+// can come from different measurements.
+pub fn start(width: usize, height: usize, pool: &[u64], budget: usize) -> Search uses alloc {
+    assert width >= 1 && width <= WIDTH && height >= 1 && height <= WIDTH;
+    assert pool.len() >= 2 && pool.len() <= 65536;
+    assert budget >= 2 && budget <= MOST_PROBES && budget <= pool.len();
+    let middle = pack((width - 1) / 2, (height - 1) / 2);
+    let mut points = room(pool.len());
+    let mut next = NONE;
+    let mut best = u64::MAX;
+    for i in 0usize..pool.len() {
+        let point = pool[i];
+        assert point < 65536 && (px(point) as usize) < width && (py(point) as usize) < height;
+        vec_push(&mut points, point);
+        let d = squared(point, middle);
+        if d < best { best = d; next = i; }
+    }
+    let nearest = numbers(points.len(), u64::MAX);
+    let seen = numbers(points.len(), 0);
+    let space = everything(width, height, budget);
+    let mut order: Vec<usize> = vec_new();
+    let mut outputs: Vec<u64> = vec_new();
+    let mut remaining: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut order, budget) && vec_try_reserve(&mut outputs, budget) && vec_try_reserve(&mut remaining, budget);
+    Search { width: width, height: height, budget: budget, points: points, nearest: nearest, seen: seen,
+        space: space, next: next, stop: ASKING, order: order, outputs: outputs, remaining: remaining }
+}
+
+// The first output seen, and the first one that differs from it.
+fn class_of(outputs: &[u64], output: u64) -> usize {
+    let mut other = output;
+    for i in 0usize..outputs.len() {
+        if outputs[i] != outputs[0] { other = outputs[i]; break; }
+    }
+    if outputs.len() == 0 || output == outputs[0] { 0 } else if output == other { 1 } else { 2 }
+}
+
+fn choose(s: &Search, count: usize) -> usize uses alloc {
+    let measured = s.order.len();
+    if s.space.second.len() > 0 {
+        let c = centered(&s.space, (s.width - 1) / 2, (s.height - 1) / 2, &s.points, &s.nearest);
+        if c != NONE { return c; }
+        let next = split(&s.space, &s.points, &s.seen, count, measured);
+        // Agreement needs the exhaustive vote of every remaining curve.
+        if next != NONE || count <= LIMIT { return next; }
+    }
+    if measured == s.budget { return NONE; }
+    coverage(s.width, s.height, &s.points, &s.seen, &s.nearest, measured)
+}
+
+pub fn tell(s: &mut Search, output: u64) uses alloc {
+    assert s.stop == ASKING;
+    let class = class_of(&s.outputs, output);
+    let at = s.next;
+    vec_push(&mut s.order, at);
+    vec_push(&mut s.outputs, output);
+    s.next = NONE;
+    if class == 2 { s.stop = THIRD_OUTPUT; return; }
+    let point = s.points[at];
+    s.seen[at] = 1;
+    observe(&mut s.space, point, class);
+    let count = centers(&s.space, s.space.live);
+    vec_push(&mut s.remaining, count);
+    let last = s.order.len() == s.budget;
+    if count == 0 { s.stop = INFEASIBLE; return; }
+    // A sampled vote cannot establish agreement.
+    if last && count > LIMIT { s.stop = BUDGET; return; }
+    for i in 0usize..s.points.len() {
+        let d = squared(point, s.points[i]);
+        if d < s.nearest[i] { s.nearest[i] = d; }
+    }
+    let next = choose(&s, count);
+    if next == NONE && s.space.second.len() > 0 && count <= LIMIT { s.stop = AGREEMENT; }
+    else if last { s.stop = BUDGET; }
+    else { s.next = next; }
+}
+
+pub const NO_FIT: usize = 0;
+pub const CONSTANT: usize = 1;
+pub const CONIC: usize = 2;
+
+// Scores up to and including the threshold give `below`. The center is an
+// offset in the box. A constant fit always gives `below`.
+#[derive(Copy)]
+pub struct Cut {
+    pub kind: usize,
+    pub x: i64,
+    pub y: i64,
+    pub a: i64,
+    pub b: i64,
+    pub c: i64,
+    pub threshold: i64,
+    pub below: u64,
+    pub above: u64,
+}
+
+fn plain(kind: usize, output: u64) -> Cut {
+    Cut { kind: kind, x: 0, y: 0, a: 0, b: 0, c: 0, threshold: 0, below: output, above: output }
+}
+
+pub fn predict(cut: &Cut, point: u64) -> u64 {
+    let f = Form { a: cut.a, b: cut.b, c: cut.c };
+    if at(&f, cut.x, cut.y, point) <= cut.threshold { cut.below } else { cut.above }
+}
+
+// Make the leading weight positive. The cutoff is then the largest
+// measured score on the lower side.
+fn canonical(f: &Form, g: &Gap, low: u64, high: u64) -> Cut {
+    let leading = if f.a != 0 { f.a } else { f.b };
+    if leading > 0 {
+        Cut { kind: CONIC, x: g.x, y: g.y, a: f.a, b: f.b, c: f.c, threshold: g.lo, below: low, above: high }
+    } else {
+        Cut { kind: CONIC, x: g.x, y: g.y, a: -f.a, b: -f.b, c: -f.c, threshold: -g.hi, below: high, above: low }
+    }
+}
+
+// Fit measured points with at most two outputs. Within the preferred form
+// try the middle of the box first, then the widest gap. `lead` names the
+// row whose output counts as the first one, which settles equal forms.
+pub fn fit(width: usize, height: usize, points: &[u64], outputs: &[u64], lead: usize) -> Cut uses alloc {
+    assert points.len() == outputs.len() && lead < points.len();
+    let low = outputs[lead];
+    let mut high = low;
+    let mut first = room(points.len());
+    let mut second = room(points.len());
+    for i in 0usize..points.len() {
+        if outputs[i] == low { vec_push(&mut first, points[i]); }
+        else {
+            if second.len() == 0 { high = outputs[i]; }
+            if outputs[i] != high { return plain(NO_FIT, 0); }
+            vec_push(&mut second, points[i]);
+        }
+    }
+    if second.len() == 0 { return plain(CONSTANT, low); }
+    let mut space = everything(width, height, points.len());
+    let mut rounds = if first.len() > second.len() { first.len() } else { second.len() };
+    if rounds > 64 { rounds = 64; }
+    // Alternate between the outputs to narrow the centers early. The final
+    // check uses every point, so stop once few centers remain.
+    for i in 0usize..rounds {
+        if i < first.len() { observe(&mut space, first[i], 0); }
+        if i < second.len() { observe(&mut space, second[i], 1); }
+        if centers(&space, space.live) <= 64 { break; }
+    }
+    let cx = ((width - 1) / 2) as i64;
+    let cy = ((height - 1) / 2) as i64;
+    let mut best = Gap { form: 0, x: 0, y: 0, lo: 0, hi: 0 };
+    for s in 0usize..space.live {
+        let strip = unbind(space.strips[s]);
+        if best.lo < best.hi && best.form != strip.form { break; }
+        let form = decode(space.forms[strip.form]);
+        for h in 0usize..length(&strip) {
+            let gap = measure(&form, strip.form, strip.x, strip.lo + (h as i64), &first, &second);
+            let middle = gap.x == cx && gap.y == cy;
+            let held = best.x == cx && best.y == cy;
+            let wider = gap.hi - gap.lo > best.hi - best.lo;
+            if gap.hi > gap.lo && (best.lo >= best.hi || (middle && !held) || (middle == held && wider)) { best = gap; }
+        }
+    }
+    if best.lo >= best.hi { return plain(NO_FIT, 0); }
+    let form = decode(space.forms[best.form]);
+    canonical(&form, &best, low, high)
+}
+
+// The learner has always fitted a shuffled copy of its rows. The shuffle
+// decides which row comes first, and nothing else about the fit.
+pub fn lead(rows: usize) -> usize uses alloc {
+    let mut order = numbers(rows, 0);
+    for i in 0usize..rows { order[i] = i as u64; }
+    let mut seed = 0x72616e6b73656564u64;
+    for back in 1usize..rows {
+        let i = rows - back;
+        seed = seed ^ (seed <<% 13);
+        seed = seed ^ (seed >> 7);
+        seed = seed ^ (seed <<% 17);
+        let j = (seed % ((i + 1) as u64)) as usize;
+        let held = order[i];
+        order[i] = order[j];
+        order[j] = held;
+    }
+    order[0] as usize
+}
+
+#[test]
+fn forms_are_nonsingular_coprime_and_start_with_circles() uses alloc {
+    let forms = list_forms();
+    let mut expected = 0usize;
+    for code in 0u64..2197 {
+        let f = decode(code);
+        if wanted(&f) { expected += 1; }
+    }
+    assert forms.len() == expected;
+    for i in 0usize..forms.len() {
+        let f = decode(forms[i]);
+        assert encode(&f) == forms[i] && circular(&f) == (i < 2);
+        for j in 0usize..i { assert forms[j] != forms[i]; }
+    }
+}
+
+// Both slope signs, a zero slope, ties and centers on every edge. The
+// direct test never expands a polynomial.
+#[test]
+fn intervals_keep_exactly_the_separating_centers() uses alloc {
+    let width = 9usize;
+    let height = 8usize;
+    // The points (1,6), (-3,7), (0,8), (3,11), (-1,5) from the corner (-4,5).
+    let points = [261u64, 513, 772, 1543, 3];
+    let classes = [0usize, 1, 0, 1, 1];
+    let mut space = everything(width, height, 5);
+    for n in 0usize..5 {
+        observe(&mut space, points[n], classes[n]);
+        let mut found = numbers(space.forms.len() * width * height, 0);
+        for i in 0usize..space.live {
+            let strip = unbind(space.strips[i]);
+            for h in 0usize..length(&strip) {
+                found[(strip.form * height + (strip.lo as usize) + h) * width + (strip.x as usize)] += 1;
+            }
+        }
+        let mut count = 0usize;
+        for form in 0usize..space.forms.len() {
+            let f = decode(space.forms[form]);
+            for place in 0usize..width * height {
+                let gap = measure(&f, form, (place % width) as i64, (place / width) as i64, &space.first, &space.second);
+                let holds = space.first.len() == 0 || space.second.len() == 0 || gap.lo < gap.hi;
+                let times = if holds { 1u64 } else { 0 };
+                assert found[form * width * height + place] == times;
+                if holds { count += 1; }
+            }
+        }
+        assert centers(&space, space.live) == count;
+    }
+}
+
+fn square(side: usize) -> Vec<u64> uses alloc {
+    let mut out = room(side * side);
+    for i in 0usize..side * side { vec_push(&mut out, pack(i / side, i % side)); }
+    out
+}
+
+fn learned(rule: &Cut, side: usize, budget: usize) -> Search uses alloc {
+    let pool = square(side);
+    let mut s = start(side, side, &pool, budget);
+    while s.stop == ASKING {
+        let point = pool[s.next];
+        for i in 0usize..s.order.len() { assert s.order[i] != s.next; }
+        tell(&mut s, predict(&rule, point));
+    }
+    s
+}
+
+#[test]
+fn queried_curves_hold_on_points_they_never_saw() uses alloc {
+    let rules = [
+        Cut { kind: CONIC, x: 15, y: 15, a: 1, b: 0, c: 1, threshold: 49, below: 9, above: 3 },
+        Cut { kind: CONIC, x: 12, y: 18, a: 2, b: -1, c: 2, threshold: 81, below: 9, above: 3 },
+        Cut { kind: CONIC, x: 9, y: 16, a: 0, b: 1, c: 0, threshold: -8, below: 9, above: 3 },
+    ];
+    let budgets = [12usize, 64, 64];
+    let pool = square(32);
+    for n in 0usize..3 {
+        let rule = rules[n];
+        let s = learned(&rule, 32, budgets[n]);
+        let used = s.order.len();
+        assert used <= budgets[n] && s.outputs.len() == used && s.remaining.len() == used;
+        assert n == 0 || s.stop == AGREEMENT;
+        let mut points = room(used);
+        for i in 0usize..used {
+            vec_push(&mut points, pool[s.order[i]]);
+            assert i == 0 || s.remaining[i] <= s.remaining[i - 1];
+        }
+        let first = lead(used);
+        let cut = fit(32, 32, &points, &s.outputs, first);
+        assert cut.kind == CONIC && cut.x == rule.x && cut.y == rule.y;
+        assert cut.a == rule.a && cut.b == rule.b && cut.c == rule.c;
+        for i in 0usize..pool.len() { assert predict(&cut, pool[i]) == predict(&rule, pool[i]); }
+    }
+}
+
+// A larger limit extends the same measurements. Finding a curve that fits
+// is never a reason to stop.
+#[test]
+fn a_larger_limit_extends_the_same_measurements() uses alloc {
+    let rule = Cut { kind: CONIC, x: 15, y: 15, a: 1, b: 0, c: 1, threshold: 64, below: 0, above: 1 };
+    let short = learned(&rule, 32, 12);
+    let long = learned(&rule, 32, 64);
+    assert short.stop == BUDGET && short.order.len() == 12 && long.stop == AGREEMENT;
+    for i in 0usize..12 {
+        assert short.order[i] == long.order[i] && short.outputs[i] == long.outputs[i];
+        assert short.remaining[i] == long.remaining[i];
+    }
+}
+
+// Repeated points soon leave nothing to ask, while thousands of curves
+// remain. A vote among a sample of them must not end the search.
+#[test]
+fn a_sampled_vote_never_claims_agreement() uses alloc {
+    let pool = [pack(9, 9), pack(200, 40), pack(9, 9), pack(200, 40), pack(9, 9)];
+    let mut s = start(256, 256, &pool, 5);
+    while s.stop == ASKING {
+        let point = pool[s.next];
+        tell(&mut s, point);
+    }
+    assert s.stop == BUDGET && s.order.len() == 5 && s.remaining[4] > LIMIT;
+    assert s.remaining[4] == s.remaining[2];
+}
+
+#[test]
+fn unsuitable_outputs_end_the_search() uses alloc {
+    // A third output, and two outputs for one point.
+    let line = [pack(0, 0), pack(1, 1), pack(2, 2)];
+    let mut s = start(256, 256, &line, 3);
+    let mut told = 0u64;
+    while s.stop == ASKING { tell(&mut s, told); told += 1; }
+    assert s.stop == THIRD_OUTPUT && s.order.len() == 3 && s.remaining.len() == 2;
+    let same = [pack(1, 1), pack(1, 1), pack(1, 1), pack(1, 1)];
+    let mut t = start(256, 256, &same, 4);
+    tell(&mut t, 0);
+    assert t.stop == ASKING;
+    tell(&mut t, 1);
+    assert t.stop == INFEASIBLE && t.remaining[1] == 0;
+    let mut u = start(256, 256, &same, 4);
+    while u.stop == ASKING { tell(&mut u, 7); }
+    assert u.stop == BUDGET && u.order.len() == 4;
+    let first = lead(4);
+    let flat = fit(256, 256, &same, &u.outputs, first);
+    assert flat.kind == CONSTANT && flat.below == 7;
+}
+
+#[test]
+fn fits_refuse_outputs_that_no_curve_separates() uses alloc {
+    // Alternating points on a line cross any one curve at most twice.
+    let row = [pack(0, 0), pack(1, 0), pack(2, 0), pack(3, 0)];
+    let crossed = [0u64, 1, 0, 1];
+    let three = [0u64, 1, 2, 1];
+    let twice = [0u64, 1, 1, 0];
+    let none = fit(4, 1, &row, &crossed, 0);
+    let more = fit(4, 1, &row, &three, 0);
+    assert none.kind == NO_FIT && more.kind == NO_FIT;
+    let cut = fit(4, 2, &row, &twice, 0);
+    assert cut.kind == CONIC;
+    for i in 0usize..4 { assert predict(&cut, row[i]) == twice[i]; }
+}
+
+#[test]
+fn the_shuffle_keeps_its_recorded_first_rows() uses alloc {
+    let sizes = [1usize, 2, 8, 12, 16, 20, 24, 32, 40, 48, 64, 72, 96];
+    let rows = [0usize, 1, 3, 8, 8, 17, 21, 21, 7, 31, 15, 58, 50];
+    for i in 0usize..13 { assert lead(sizes[i]) == rows[i]; }
+}

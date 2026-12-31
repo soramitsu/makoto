@@ -1,0 +1,410 @@
+// Learn from the benchmark fixtures, then derive expected trajectories
+// independently of both the fixture generator and the stopping program.
+fn base(kind: usize) -> Option<Vec<u64>> uses alloc {
+    let mut inputs: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    let mut roots = [0usize;10];
+    let mut lengths = [0usize;10];
+    let mut limits = [0usize;10];
+    let n = workloads::training(kind,&mut inputs,&mut labels,&mut roots,&mut lengths,&mut limits);
+    if kind == workloads::GRAPH {
+        return function::fit_graph(&inputs,&labels,&lengths[0..n],1,0,1,1,1,&limits[0..n]);
+    }
+    function::fit_tree(&inputs,2,2,&roots,&labels,&lengths,2,2,&limits[0..0])
+}
+
+fn guard_is(model: &[u64], expected: &[u64]) {
+    let start = 1+(model[0] as usize)+decoder::WORDS;
+    let mut tests = [0u64;12];
+    assert program::is_symbolic(&model[start..model.len()]);
+    assert program::any_of(&model[start..model.len()],&mut tests) == Some(expected.len()/4);
+    for i in 0usize..expected.len() { assert tests[i] == expected[i]; }
+}
+
+fn minimum(x: usize, y: usize) -> usize {
+    if x < y { return x; }
+    y
+}
+
+// Exercise both bulk materialization and the public stateful iterator.
+// After the terminating row, further reads must stay exhausted.
+fn graph_rows(input: &[u64], model: &[u64], cap: usize, x: u8, n: usize) -> Option<()> uses alloc {
+    let out = function::predict(&input,&model,Some(cap),true,0)?;
+    assert out.len() == n;
+    let end = trials::boundary(&model,3)?;
+    let mut ctx = [0u8;4];
+    let mut state = [0u64;90];
+    let mut row = [0u8;1];
+    assert function::open(&input,&model,Some(cap),&mut ctx,&mut state) == Some(1usize);
+    for i in 0usize..n {
+        assert program::next(&mut state,&ctx[0..1],&model[end..model.len()],&mut row);
+        assert row[0] == x && out[i] == x;
+    }
+    assert !program::next(&mut state,&ctx[0..1],&model[end..model.len()],&mut row);
+    assert !program::next(&mut state,&ctx[0..1],&model[end..model.len()],&mut row);
+    Some(())
+}
+
+fn graph_trajectory() -> Option<()> uses alloc {
+    let mut model = base(workloads::GRAPH)?;
+    // Stop on a zero output or at position 257 + context[0].
+    let expected = [3u64,0,16,0, 7,8,257,0];
+    guard_is(&model,&expected);
+    let caps = [0usize,1,256,257,281,usize::MAX];
+    let mut g = [1u64,1,0,0,0,0,0];
+    for x in 0usize..256 {
+        g[4] = x as u64;
+        let stop = if x == 0 { 0usize } else { 257+x };
+        for i in 0usize..caps.len() {
+            graph_rows(&g,&model,caps[i],x as u8,minimum(stop,caps[i]))?;
+        }
+    }
+    // Two copies of the same loop double the encoder context.
+    let twice = [1u64,2,0,0,95,0,0,0,0];
+    let out = function::predict(&twice,&model,None,true,0)?;
+    assert out.len() == 447;
+    for i in 0usize..out.len() { assert out[i] == 190; }
+
+    // Descend to zero, then require the full table index to stop.
+    g[4] = 9;
+    model[1+sequence::GRAPH+141] = 254;
+    let countdown = function::predict(&g,&model,Some(usize::MAX),true,0)?;
+    assert countdown.len() == 9;
+    for i in 0usize..9 { assert countdown[i] == (9-i) as u8; }
+    let end = trials::boundary(&model,3)?;
+    let table = [10u64,1,1,65537,0,9u64 << 56];
+    for i in 0usize..table.len() { model[end+i] = table[i]; }
+    let mut ctx = [0u8;4];
+    let mut state = [0u64;90];
+    let mut row = [0u8;1];
+    let width = function::open(&g,&model[0..end+table.len()],Some(65538usize),&mut ctx,&mut state)?;
+    assert program::next(&mut state,&ctx[0..width],&table,&mut row) && row[0] == 9;
+    let tail = program::rest(&mut state,&ctx[0..width],&table)?;
+    assert tail.len() == 65536;
+    for i in 0usize..tail.len() { assert tail[i] == (8-minimum(i,8)) as u8; }
+    assert !program::next(&mut state,&ctx[0..width],&table,&mut row);
+    Some(())
+}
+
+#[test]
+fn complete_and_censored_graph_sequences() uses alloc {
+    assert graph_trajectory() == Some(());
+}
+
+fn pairs(bytes: &[u8], x: u8, y: u8, n: usize) {
+    assert bytes.len() == 2*n;
+    for i in 0usize..n { assert bytes[2*i] == x && bytes[2*i+1] == y; }
+}
+
+fn forest_size(input: &[u64], roots: &[usize], model: &[u64], limits: &[usize])
+               -> Option<usize> uses alloc {
+    let mut offsets = [0usize;3];
+    let out = function::predict_forest(&input,&roots,&model,&limits,&mut offsets)?;
+    Some(out.len())
+}
+
+// The parent adds [40,1] to [165,25]. The second deadline wins at 326.
+fn tree_reader(nodes: &[u64], model: &[u64]) -> Option<()> uses alloc {
+    let end = trials::boundary(&model,3)?;
+    let mut ctx = [0u8;4];
+    let mut state = [0u64;90];
+    let mut row = [0u8;2];
+    let width = function::open(&nodes,&model,Some(usize::MAX),&mut ctx,&mut state)?;
+    assert width == 2 && ctx[0] == 205 && ctx[1] == 26;
+    assert !program::next(&mut state,&ctx[0..width],&model[end..model.len()],&mut row[0..1]);
+    assert program::remaining(&state) == 326;
+    for i in 0usize..257 {
+        assert program::next(&mut state,&ctx[0..width],&model[end..model.len()],&mut row);
+        assert row[0] == 205 && row[1] == 26;
+    }
+    assert program::remaining(&state) == 69;
+    let tail = program::rest(&mut state,&ctx[0..width],&model[end..model.len()])?;
+    pairs(&tail,205,26,69);
+    assert program::remaining(&state) == 0;
+    assert !program::next(&mut state,&ctx[0..width],&model[end..model.len()],&mut row);
+    let empty = program::rest(&mut state,&ctx[0..width],&model[end..model.len()])?;
+    assert empty.len() == 0;
+
+    let zero = [0u64,7,u64::MAX,u64::MAX];
+    assert function::open(&zero,&model,None,&mut ctx,&mut state) == Some(width);
+    assert !program::next(&mut state,&ctx[0..width],&model[end..model.len()],&mut row);
+    assert function::open(&nodes,&model,Some(3usize),&mut ctx,&mut state) == Some(width);
+    let capped = program::rest(&mut state,&ctx[0..width],&model[end..model.len()])?;
+    pairs(&capped,205,26,3);
+
+    assert function::open(&nodes,&model,None,&mut ctx,&mut state) == Some(width);
+    assert function::open(&nodes[0..7],&model,Some(0usize),&mut ctx,&mut state) == None;
+    assert program::remaining(&state) == 0;
+    assert !program::next(&mut state,&ctx[0..width],&model[end..model.len()],&mut row);
+    assert function::open(&nodes,&model[0..end],None,&mut ctx,&mut state) == None;
+    assert function::open(&nodes,&model[0..end+3],None,&mut ctx,&mut state) == None;
+    assert function::open(&nodes,&model,None,&mut ctx[0..3],&mut state) == None;
+    assert function::open(&nodes,&model,None,&mut ctx,&mut state[0..89]) == None;
+    Some(())
+}
+
+fn tree_trajectory() -> Option<()> uses alloc {
+    let mut model = base(workloads::TREE)?;
+    let expected = [3u64,0,16,0, 7,8,257,0, 7,9,300,0];
+    guard_is(&model,&expected);
+    let none = u64::MAX;
+    let mut leaf = [0u64,0,none,none];
+    for x in 0usize..256 {
+        leaf[0] = x as u64;
+        for y in 0usize..256 {
+            leaf[1] = y as u64;
+            let n = if x == 0 { 0usize } else { minimum(257+x,300+y) };
+            let out = function::predict(&leaf,&model,None,true,0)?;
+            pairs(&out,x as u8,y as u8,n);
+        }
+    }
+    let mut nodes = [165u64,25,none,none, 40,1,0,none, 242,201,none,none];
+    let roots = [1usize,2];
+    let limits = [usize::MAX,12];
+    let mut offsets = [0usize;3];
+    let out = function::predict_forest(&nodes,&roots,&model,&limits,&mut offsets)?;
+    assert offsets[0] == 0 && offsets[1] == 652 && offsets[2] == 676;
+    pairs(&out[0..652],205,26,326);
+    pairs(&out[652..out.len()],242,201,12);
+    tree_reader(&nodes[0..8],&model)?;
+    let short = [42usize];
+    assert forest_size(&nodes,&roots,&model,&short) == None;
+    nodes[6] = none;
+    assert forest_size(&nodes,&roots,&model,&limits) == None;
+    nodes[6] = 0;
+    nodes[10] = 1;
+    assert forest_size(&nodes,&roots,&model,&limits) == None;
+
+    // Incrementing channel zero forces a dynamic decision. Its clipped
+    // value stabilizes early, but the full index must still reach 326.
+    model[1+sequence::TREE+141] = 256;
+    let end = trials::boundary(&model,3)?;
+    let mut ctx = [0u8;4];
+    let mut state = [0u64;90];
+    let mut row = [0u8;2];
+    let width = function::open(&nodes[0..8],&model,Some(usize::MAX),&mut ctx,&mut state)?;
+    assert program::remaining(&state) == usize::MAX;
+    for i in 0usize..257 {
+        assert program::next(&mut state,&ctx[0..width],&model[end..model.len()],&mut row);
+        assert row[0] == minimum(205+i,255) as u8 && row[1] == 26;
+    }
+    let tail = program::rest(&mut state,&ctx[0..width],&model[end..model.len()])?;
+    pairs(&tail,255,26,69);
+    assert program::remaining(&state) == 0;
+    assert !program::next(&mut state,&ctx[0..width],&model[end..model.len()],&mut row);
+    assert !program::next(&mut state,&ctx[0..width],&model[end..model.len()],&mut row);
+    Some(())
+}
+
+#[test]
+fn independent_tree_thresholds_and_forest_boundaries() uses alloc {
+    assert tree_trajectory() == Some(());
+}
+
+fn fitted_size(caps: &[usize]) -> Option<usize> uses alloc {
+    let graphs = [1u64,1,0,0,1,0,0, 1,1,0,0,1,0,0];
+    let labels = [1u8];
+    let lengths = [0usize,1];
+    let model = function::fit_graph(&graphs,&labels,&lengths,1,0,1,1,1,&caps)?;
+    Some(model.len())
+}
+
+#[test]
+fn inconsistent_or_fully_censored_observations() uses alloc {
+    let mut limits = [0usize,1];
+    assert fitted_size(&limits) == Some(0usize);
+    limits[0] = 1;
+    assert fitted_size(&limits) == Some(0usize);
+    assert fitted_size(&limits[0..1]) == None;
+    limits[1] = 0;
+    assert fitted_size(&limits) == None;
+}
+
+// Keep the fitted encoder and decoder, changing only the rule. This
+// distinguishes a valid horizon too large to collect from a malformed
+// guard, which must fail even when no output is requested.
+fn boundary_cases() -> Option<()> uses alloc {
+    let mut model = base(workloads::GRAPH)?;
+    let at = trials::boundary(&model,3)?;
+    let input = [1u64,1,0,0,1,0,0];
+    let mut ctx = [0u8;4];
+    let mut state = [0u64;90];
+    let cap = Some(usize::MAX);
+    let edge = [7u64,13,usize::MAX as u64,2,0, 1,0,0,0,0, 0,0,0,0,0];
+    for i in 0usize..edge.len() { model[at+i] = edge[i]; }
+    let end = at+edge.len();
+    assert function::open(&input,&model[0..end],cap,&mut ctx,&mut state) == Some(1usize);
+    assert program::remaining(&state) == usize::MAX;
+    let bytes = function::predict(&input,&model[0..end],cap,true,0);
+    match bytes {
+        Some(_) => { return None; },
+        None => {},
+    }
+    model[at+1] = 8;
+    assert function::open(&input,&model[0..end],Some(0usize),&mut ctx,&mut state) == None;
+    assert program::remaining(&state) == 0;
+    model[at] = 9;
+    model[at+1] = 64;
+    model[at+2] = 0;
+    assert function::open(&input,&model[0..end],Some(0usize),&mut ctx,&mut state) == None;
+    let one = 1u64 << 56;
+    let keys = [10u64,1,1, 66001,one,one, 66001,one,one];
+    for i in 0usize..keys.len() { model[at+i] = keys[i]; }
+    graph_rows(&input,&model[0..at+6],usize::MAX,1,66001)?;
+    assert function::open(&input,&model[0..at+9],cap,&mut ctx,&mut state) == None;
+    Some(())
+}
+
+#[test]
+fn fitted_model_respects_machine_bounds_and_rejects_duplicate_keys() uses alloc {
+    assert boundary_cases() == Some(());
+}
+
+fn add_graph(graphs: &mut Vec<u64>, x: usize) uses alloc {
+    let record = [1u64,1,0,0,x as u64,0,0];
+    assert vec_try_reserve(&mut graphs,7);
+    for i in 0usize..7 { vec_push(&mut graphs,record[i]); }
+}
+
+fn periodic() -> Option<()> uses alloc {
+    let values = [2usize,4,6,8,10,12,14,16,24,38,52,66,222,8,28,2];
+    let mut limits = [1024usize;16];
+    limits[13] = 273; limits[14] = 3; limits[15] = 0;
+    let mut graphs: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    let mut lengths = [0usize;16];
+    for i in 0usize..16 {
+        let x = values[i];
+        add_graph(&mut graphs,x);
+        if x%7 != 3 { lengths[i] = minimum(257+2*x,limits[i]); }
+        assert vec_try_reserve(&mut labels,lengths[i]);
+        for j in 0usize..lengths[i] { vec_push(&mut labels,x as u8); }
+    }
+    let mut model = function::fit_graph_generalizing(&graphs,&labels,&lengths,1,0,1,1,1,&limits)?;
+    // Row % 7 == 3, or a deadline using twice the first context byte.
+    let expected = [5u64,0,7,3, 6,257,0,0x0200000000000000];
+    guard_is(&model,&expected);
+    let mut input = [1u64,1,0,0,0,0,0];
+    let mut caps = [0usize,1,0,0,0,usize::MAX];
+    for i in 0usize..128 {
+        let x = 2*i+1;
+        input[4] = x as u64;
+        let hit = if x%7 == 3 { 0usize } else { 257+2*x };
+        caps[2] = if hit == 0 { 0usize } else { hit-1 };
+        caps[3] = hit;
+        caps[4] = hit+1;
+        for j in 0usize..caps.len() {
+            graph_rows(&input,&model,caps[j],x as u8,minimum(hit,caps[j]))?;
+        }
+    }
+    // Change the transition bias to -1. A precomputed hit on a fixed
+    // row is invalid now, since the descending sequence reaches ten.
+    model[1+sequence::GRAPH+141] = 254;
+    input[4] = 13;
+    let out = function::predict(&input,&model,None,true,0)?;
+    assert out.len() == 3 && out[0] == 13 && out[1] == 12 && out[2] == 11;
+    Some(())
+}
+
+#[test]
+fn periodic_stops_and_affine_lengths_on_unseen_odd_bytes() uses alloc {
+    assert periodic() == Some(());
+}
+
+fn two_terms() -> Option<()> uses alloc {
+    let a = [0usize,0,2,2,8,14,22,2,6,30];
+    let b = [0usize,2,0,4,2,18,12,4,8,122];
+    let limits = [600usize,600,600,600,600,600,600,0,2,597];
+    let mut nodes = [u64::MAX;40];
+    let mut roots = [0usize;10];
+    let mut lengths = [0usize;10];
+    let mut labels: Vec<u8> = vec_new();
+    for i in 0usize..10 {
+        nodes[4*i] = a[i] as u64;
+        nodes[4*i+1] = b[i] as u64;
+        roots[i] = i;
+        lengths[i] = minimum(3*a[i]+2*b[i]+263,limits[i]);
+        assert vec_try_reserve(&mut labels,2*lengths[i]);
+        for j in 0usize..lengths[i] {
+            vec_push(&mut labels,a[i] as u8);
+            vec_push(&mut labels,b[i] as u8);
+        }
+    }
+    let model = function::fit_tree_generalizing(&nodes,2,2,&roots,&labels,&lengths,2,2,&limits)?;
+    let expected = [6u64,263,0,0x0302000000000000];
+    guard_is(&model,&expected);
+    let mut offsets = [0usize;11];
+    let replay = function::predict_forest(&nodes,&roots,&model,&limits,&mut offsets)?;
+    assert offsets[0] == 0 && replay.len() == labels.len();
+    for i in 0usize..10 { assert offsets[i+1] == offsets[i]+2*lengths[i]; }
+    for i in 0usize..labels.len() { assert replay[i] == labels[i]; }
+    let mut leaf = [0u64,0,u64::MAX,u64::MAX];
+    let ys = [1usize,31,127,255];
+    for i in 0usize..128 {
+        let x = 2*i+1;
+        leaf[0] = x as u64;
+        for j in 0usize..ys.len() {
+            let y = ys[j];
+            leaf[1] = y as u64;
+            let out = function::predict(&leaf,&model,None,true,0)?;
+            pairs(&out,x as u8,y as u8,3*x+2*y+263);
+        }
+    }
+    Some(())
+}
+
+#[test]
+fn two_context_terms_and_censored_forest() uses alloc {
+    assert two_terms() == Some(());
+}
+
+// Membership uses multiplication modulo 256 before division by 17.
+// Each nonmember is censored after two identical rows. A member
+// contributes a single positive observation at position zero.
+fn membership() -> Option<()> uses alloc {
+    let mut graphs: Vec<u64> = vec_new();
+    let mut labels: Vec<u8> = vec_new();
+    let mut data: Vec<u64> = vec_new();
+    let limits = [2usize;256];
+    let mut lengths = [2usize;256];
+    assert vec_try_reserve(&mut labels,512) && vec_try_reserve(&mut data,2048);
+    for x in 0usize..256 {
+        add_graph(&mut graphs,x);
+        let member = ((73*x)%256)%17 == 0;
+        if member {
+            lengths[x] = 0;
+        } else {
+            vec_push(&mut labels,x as u8);
+            vec_push(&mut labels,x as u8);
+        }
+        let packed = (x as u64) << 56;
+        let samples = if member { 1usize } else { 2usize };
+        for j in 0usize..samples {
+            vec_push(&mut data,j as u64);
+            vec_push(&mut data,packed);
+            vec_push(&mut data,packed);
+            vec_push(&mut data,if member { 1u64 } else { 0u64 });
+        }
+    }
+    let model = function::fit_graph(&graphs,&labels,&lengths,1,0,1,1,1,&limits)?;
+    let at = 1+sequence::GRAPH+decoder::WORDS;
+    assert model.len() == at+3+16*3 && model[at] == 10;
+    assert !program::is_symbolic(&model[at..model.len()]);
+    let restricted = function::fit_graph_generalizing(&graphs,&labels,&lengths,1,0,1,1,1,&limits)?;
+    assert restricted.len() == 0;
+    let mut guard: Vec<u64> = vec_new();
+    assert rules::fit(&data,1,1,false,&mut guard) == Some(true);
+    assert guard.len() == model.len()-at;
+    for i in 0usize..guard.len() { assert guard[i] == model[at+i]; }
+    let mut symbolic: Vec<u64> = vec_new();
+    assert rules::fit(&data,1,1,true,&mut symbolic) == Some(false) && symbolic.len() == 0;
+    for x in 0usize..256 {
+        graph_rows(&graphs[7*x..7*x+7],&model,2,x as u8,lengths[x])?;
+    }
+    Some(())
+}
+
+#[test]
+fn wrapping_membership_requires_an_exact_table() uses alloc {
+    assert membership() == Some(());
+}

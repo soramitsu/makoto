@@ -1,0 +1,181 @@
+// The rules of Flow 2 that need a whole function or the whole program:
+// jump targets, initialization, the size of a frame, calls and the entry
+// function.
+use flow::Program;
+use flow::Body;
+use flow::NONE;
+use flow::refuse;
+
+// Steps the initialization check may take for one function: blocks times
+// groups of 64 registers.
+const STEPS: usize = 0x80000000;
+
+/// The largest frame, one byte below 2 GiB.
+const FRAME: usize = 0x7fffffff;
+
+/// Bytes for the arguments that calls pass on the stack.
+pub fn outgoing(b: &Body) -> usize {
+    if b.most_arguments <= 8 { return 0; }
+    (b.most_arguments - 7) / 2 * 16
+}
+
+/// Bytes for the arguments, one word for every register, and the slots.
+/// The frame record is not part of it.
+pub fn frame(b: &Body) -> usize {
+    outgoing(&b) + (b.types.len() + 1) / 2 * 16 + b.slots_size
+}
+
+// Every successor exists. Block 0 has no predecessors.
+fn targets(b: &Body) -> bool uses io {
+    for n in 0usize..b.blocks.len() {
+        for i in 0usize..2 {
+            let to = b.exits[3 * n + i];
+            if to == 0 { refuse(b.exits[3 * n + 2], b"block 0 is not a jump target"); return false; }
+            if to != NONE && to >= b.blocks.len() { refuse(b.exits[3 * n + 2], b"no such block"); return false; }
+        }
+    }
+    true
+}
+
+// Chain the records of the same group of 64 registers. A chain starts in
+// heads, continues in next and ends with NONE. Records of registers without
+// a number are left out.
+fn chain(records: &[usize], size: usize, numbers: &[usize], heads: &mut [usize], next: &mut Vec<usize>) uses alloc {
+    for i in 0usize..records.len() / size {
+        let number = numbers[records[i * size]];
+        if number == NONE { flow::push(&mut next, NONE); }
+        else {
+            let group = number / 64;
+            flow::push(&mut next, heads[group]);
+            heads[group] = i;
+        }
+    }
+}
+
+fn bit(number: usize) -> usize { 1usize <<% ((number % 64) as u32) }
+
+// Add the registers that may be missing at the start of a block, and list
+// the block for another visit if there are new ones.
+fn spread(to: usize, out: usize, missing: &mut [usize], listed: &mut [u8], work: &mut [usize], count: usize) -> usize {
+    if to == NONE || missing[to] | out == missing[to] { return count; }
+    missing[to] = missing[to] | out;
+    if listed[to] == 1 { return count; }
+    listed[to] = 1;
+    work[count] = to;
+    count + 1
+}
+
+// A register is missing at the start of a block if some path from block 0
+// reaches the block without writing it. This follows such paths for 64
+// registers at a time. A block that no path reaches misses nothing. Only
+// registers that block 0 does not write and that a block uses before it
+// writes them take part. The reader has listed them.
+fn initialized(b: &Body) -> bool uses io, alloc {
+    if b.needs.len() == 0 { return true; }
+    let count = b.blocks.len();
+    let mut numbers: Vec<usize> = vec_new();
+    flow::fill(&mut numbers, b.types.len(), NONE);
+    let mut registers = 0usize;
+    for i in 0usize..b.needs.len() / 3 {
+        if numbers[b.needs[3 * i]] == NONE {
+            numbers[b.needs[3 * i]] = registers;
+            registers += 1;
+        }
+    }
+    let groups = (registers + 63) / 64;
+    if count > STEPS / groups { refuse(b.line, b"the limit on blocks times registers of one function is exceeded"); return false; }
+    let mut use_heads: Vec<usize> = vec_new();
+    let mut use_next: Vec<usize> = vec_new();
+    let mut write_heads: Vec<usize> = vec_new();
+    let mut write_next: Vec<usize> = vec_new();
+    flow::fill(&mut use_heads, groups, NONE);
+    flow::fill(&mut write_heads, groups, NONE);
+    chain(&b.needs, 3, &numbers, &mut use_heads, &mut use_next);
+    chain(&b.writes, 2, &numbers, &mut write_heads, &mut write_next);
+    let mut missing: Vec<usize> = vec_new();
+    let mut written: Vec<usize> = vec_new();
+    let mut listed: Vec<u8> = vec_new();
+    let mut work: Vec<usize> = vec_new();
+    flow::fill(&mut missing, count, 0);
+    flow::fill(&mut written, count, 0);
+    flow::fill_bytes(&mut listed, count, 0);
+    flow::fill(&mut work, count, 0);
+    let mut line = NONE;
+    for group in 0usize..groups {
+        for n in 0usize..count { missing[n] = 0; written[n] = 0; }
+        let mut i = write_heads[group];
+        for _n in 0usize..write_next.len() {
+            if i == NONE { break; }
+            written[b.writes[2 * i + 1]] = written[b.writes[2 * i + 1]] | bit(numbers[b.writes[2 * i]]);
+            i = write_next[i];
+        }
+        let mut waiting = spread(b.exits[0], usize::MAX, &mut missing, &mut listed, &mut work, 0);
+        waiting = spread(b.exits[1], usize::MAX, &mut missing, &mut listed, &mut work, waiting);
+        while waiting > 0 {
+            waiting -= 1;
+            let n = work[waiting];
+            listed[n] = 0;
+            let out = missing[n] & !written[n];
+            waiting = spread(b.exits[3 * n], out, &mut missing, &mut listed, &mut work, waiting);
+            waiting = spread(b.exits[3 * n + 1], out, &mut missing, &mut listed, &mut work, waiting);
+        }
+        i = use_heads[group];
+        for _n in 0usize..use_next.len() {
+            if i == NONE { break; }
+            if missing[b.needs[3 * i + 1]] & bit(numbers[b.needs[3 * i]]) != 0 && b.needs[3 * i + 2] < line {
+                line = b.needs[3 * i + 2];
+            }
+            i = use_next[i];
+        }
+    }
+    if line != NONE { refuse(line, b"register used before it is initialized"); return false; }
+    true
+}
+
+/// Check one function. Report the first violation on standard error.
+pub fn function(b: &Body) -> bool uses io, alloc {
+    if frame(&b) > FRAME { refuse(b.line, b"the limit of 2 GiB for one frame is exceeded"); return false; }
+    targets(&b) && initialized(&b)
+}
+
+fn start(ends: &[usize], i: usize) -> usize {
+    if i == 0 { return 0; }
+    ends[i - 1]
+}
+
+/// Compare every call with the function it names.
+pub fn calls(p: &Program) -> bool uses io {
+    let mut from = 0usize;
+    for i in 0usize..p.calls.len() / 4 {
+        let line = p.calls[4 * i];
+        let callee = p.calls[4 * i + 1];
+        let end = p.calls[4 * i + 3];
+        if callee >= p.results.len() { refuse(line, b"no such function"); return false; }
+        let first = start(&p.parameter_ends, callee);
+        let count = end - from;
+        if count != p.parameter_ends[callee] - first { refuse(line, b"wrong number of arguments"); return false; }
+        for k in 0usize..count {
+            if p.passed[from + k] != p.parameters[first + k] {
+                refuse(line, b"argument of the wrong type");
+                return false;
+            }
+        }
+        if p.calls[4 * i + 2] != p.results[callee] as usize {
+            refuse(line, b"destination does not match the result");
+            return false;
+        }
+        from = end;
+    }
+    true
+}
+
+/// line is that of the entry item.
+pub fn entry(p: &Program, id: usize, line: usize) -> bool uses io {
+    if id >= p.results.len() { refuse(line, b"no such entry function"); return false; }
+    let returns = p.results[id];
+    if start(&p.parameter_ends, id) != p.parameter_ends[id] || (returns != flow::VOID && returns != flow::U8) {
+        refuse(p.lines[id], b"the entry function takes nothing and returns void or u8");
+        return false;
+    }
+    true
+}

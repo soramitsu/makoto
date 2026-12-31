@@ -1,0 +1,376 @@
+// Each snapshot contains a signed bias, a tree count and eight
+// postorder trees. Each tree stores its size followed by up to seven
+// four-word nodes. A leaf has feature 255 and a signed value.
+pub const MODEL: usize = 234;
+const TREE: usize = 29;
+const SCALE: i64 = 64;
+const SWEEPS: usize = 8;
+
+fn push(tree: &mut [u64], feature: u64, value: u64, left: usize, right: usize) {
+    let at = 1+4*(tree[0] as usize);
+    tree[at] = feature;
+    tree[at+1] = value;
+    tree[at+2] = left as u64;
+    tree[at+3] = right as u64;
+    tree[0] += 1;
+}
+
+// Raw prediction on a path snapshot. The caller applies output bounds
+// only after all signed corrections have been added.
+pub fn predict(model: &[u64], row: &[u8]) -> i64 {
+    let mut sum = model[0] as% i64;
+    for i in 0usize..(model[1] as usize) {
+        let base = 2+TREE*i;
+        let mut at = base+1+4*((model[base] as usize)-1);
+        while model[at] != 255 {
+            let x = row[model[at] as usize] as u64;
+            let child = if x <= model[at+1] { model[at+2] } else { model[at+3] };
+            at = base+1+4*(child as usize);
+        }
+        sum += model[at+1] as% i64;
+    }
+    sum
+}
+
+// Residuals are signed multiples of 1/64. Square in i128 and truncate
+// each child's fixed-point energy before adding the two contributions.
+fn energy(sum: i64, n: usize) -> i128 {
+    let wide = sum as i128;
+    ((wide*wide) << 16)/(n as i128)
+}
+
+fn partition(x: &[u8], width: usize, errors: &[i64], ids: &mut [usize],
+             cut: &mut [usize]) -> usize {
+    let n = ids.len();
+    let mut total = 0i64;
+    let mut same = true;
+    for i in 0usize..n {
+        let e = errors[ids[i]];
+        total += e;
+        if e != errors[ids[0]] { same = false; }
+    }
+    if same { return 0; }
+    let mut best = 0i128;
+    let mut balance = 0usize;
+    for f in 0usize..width {
+        let mut counts = [0usize;256];
+        let mut sums = [0i64;256];
+        let mut lo = 255usize;
+        let mut hi = 0usize;
+        for i in 0usize..n {
+            let id = ids[i];
+            let v = x[id*width+f] as usize;
+            counts[v] += 1;
+            sums[v] += errors[id];
+            if v < lo { lo = v; }
+            if v > hi { hi = v; }
+        }
+        let mut a = lo;
+        let mut left = counts[a];
+        let mut sum = sums[a];
+        for b in (lo+1)..(hi+1) {
+            if counts[b] == 0 { continue; }
+            let right = n-left;
+            let score = energy(sum,left)+energy(total-sum,right);
+            let smaller = if left < right { left } else { right };
+            // Ascending feature and key order breaks remaining ties.
+            // Retain even a zero-gain partition to expose interactions.
+            if score > best || (score == best && smaller > balance) {
+                best = score;
+                balance = smaller;
+                cut[0] = f;
+                cut[1] = (a+b)/2;
+            }
+            a = b;
+            left += counts[b];
+            sum += sums[b];
+        }
+    }
+    if balance == 0 { return 0; }
+    let mut mid = 0usize;
+    for i in 0usize..n {
+        let id = ids[i];
+        if x[id*width+cut[0]] as usize <= cut[1] {
+            ids[i] = ids[mid];
+            ids[mid] = id;
+            mid += 1;
+        }
+    }
+    mid
+}
+
+// Assign slots in left-to-right leaf order. Preserve every split until
+// materialization, since a later refit can change either side.
+fn grow(x: &[u8], width: usize, errors: &[i64], ids: &mut [usize], depth: usize,
+        slot: usize, tree: &mut [u64], slots: &mut [u8], counts: &mut [i64]) -> usize
+    decreases depth
+{
+    if depth > 0 {
+        let mut cut = [0usize;2];
+        let mid = partition(&x,width,&errors,&mut ids,&mut cut);
+        if mid != 0 {
+            let n = ids.len();
+            let next = grow(&x,width,&errors,&mut ids[0..mid],depth-1,slot,
+                            &mut tree,&mut slots,&mut counts);
+            let left = (tree[0] as usize)-1;
+            let end = grow(&x,width,&errors,&mut ids[mid..n],depth-1,next,
+                           &mut tree,&mut slots,&mut counts);
+            let right = (tree[0] as usize)-1;
+            push(&mut tree,cut[0] as u64,cut[1] as u64,left,right);
+            return end;
+        }
+    }
+    for i in 0usize..ids.len() { slots[ids[i]] = slot as u8; }
+    counts[slot] = ids.len() as i64;
+    push(&mut tree,255,slot as u64,0,0);
+    slot+1
+}
+
+// Round half-unit ties toward zero. An unused slot never moves.
+fn nearest(sum: i64, count: i64) -> i64 {
+    if count == 0 { return 0; }
+    let half = (count-1)/2;
+    if sum < 0 { return -((-sum+half)/count); }
+    (sum+half)/count
+}
+
+// Revisit the latest tree first on every sweep. Each update minimizes
+// the squared residual with all the other tree values held fixed.
+fn refit(stages: usize, slots: &[u8], counts: &[i64], values: &mut [i64],
+         errors: &mut [i64]) -> bool {
+    let n = errors.len();
+    for sweep in 0usize..SWEEPS {
+        let mut changed = false;
+        for k in 0usize..stages {
+            let stage = stages-1-k;
+            let start = stage*n;
+            let mut delta = [0i64;4];
+            for i in 0usize..n { delta[slots[start+i] as usize] += errors[i]; }
+            let mut update = false;
+            for j in 0usize..4 {
+                let at = 4*stage+j;
+                delta[j] = nearest(delta[j],counts[at]);
+                values[at] += delta[j];
+                if delta[j] != 0 { update = true; }
+            }
+            if update {
+                changed = true;
+                for i in 0usize..n { errors[i] -= delta[slots[start+i] as usize]; }
+            }
+        }
+        if !changed { return sweep != 0; }
+    }
+    true
+}
+
+fn equal(tree: &[u64], a: usize, b: usize) -> bool {
+    let i = 1+4*a;
+    let j = 1+4*b;
+    if tree[i] != tree[j] || tree[i+1] != tree[j+1] { return false; }
+    if tree[i] == 255 { return true; }
+    equal(&tree,tree[i+2] as usize,tree[j+2] as usize)
+        && equal(&tree,tree[i+3] as usize,tree[j+3] as usize)
+}
+
+fn materialize(layout: &[u64], id: usize, leaves: &[i64], tree: &mut [u64]) -> usize {
+    let at = 1+4*id;
+    if layout[at] == 255 {
+        let value = leaves[layout[at+1] as usize]-leaves[0];
+        push(&mut tree,255,value as% u64,0,0);
+    } else {
+        let left = materialize(&layout,layout[at+2] as usize,&leaves,&mut tree);
+        let right = materialize(&layout,layout[at+3] as usize,&leaves,&mut tree);
+        if equal(&tree,left,right) {
+            // Discard the contiguous suffix holding the right subtree.
+            tree[0] = (left+1) as u64;
+            return left;
+        }
+        push(&mut tree,layout[at],layout[at+1],left,right);
+    }
+    (tree[0] as usize)-1
+}
+
+// Preserve the fractional training state. A separate integer refit
+// rounds differences relative to each first leaf, then moves that
+// leaf's common offset into the minimax intercept.
+fn snapshot(y: &[u8], offset: u8, stages: usize, layouts: &[u64], slots: &[u8],
+            counts: &[i64], values: &[i64], model: &mut [u64]) {
+    let n = y.len();
+    let mut errors = [0i64;4096];
+    let mut rounded = [0i64;32];
+    for i in 0usize..n { errors[i] = (y[i] as i64)-(offset as i64); }
+    for stage in 0usize..stages {
+        let base = stage*4;
+        for j in 0usize..4 {
+            rounded[base+j] = nearest(values[base+j]-values[base],SCALE);
+        }
+        for i in 0usize..n {
+            errors[i] -= rounded[base+(slots[stage*n+i] as usize)];
+        }
+    }
+    refit(stages,&slots,&counts,&mut rounded,&mut errors[0..n]);
+    let mut low = errors[0];
+    let mut high = low;
+    for i in 1usize..n {
+        if errors[i] < low { low = errors[i]; }
+        if errors[i] > high { high = errors[i]; }
+    }
+    let mut bias = low+(high-low)/2;
+    for i in 0usize..MODEL { model[i] = 0; }
+    let mut used = 0usize;
+    for stage in 0usize..stages {
+        let base = TREE*stage;
+        let root = (layouts[base] as usize)-1;
+        let mut tree = [0u64;29];
+        bias += rounded[4*stage];
+        materialize(&layouts[base..base+TREE],root,&rounded[4*stage..4*stage+4],&mut tree);
+        if tree[0] == 1 && tree[2] == 0 { continue; }
+        for i in 0usize..(1+4*(tree[0] as usize)) { model[2+TREE*used+i] = tree[i]; }
+        used += 1;
+    }
+    model[0] = bias as% u64;
+    model[1] = used as u64;
+}
+
+// One training path supplies three independent snapshots. Labels are
+// encoded as actual value + offset, so the residuals must stay signed.
+pub fn path(x: &[u8], y: &[u8], width: usize, offset: u8, depth: usize, out: &mut [u64]) -> bool {
+    let n = y.len();
+    if n == 0 || n > 4096 || width == 0 || width > 6 || x.len() != n*width
+        || depth == 0 || depth > 2 || out.len() < 3*MODEL { return false; }
+    let mut errors = [0i64;4096];
+    let mut ids = [0usize;4096];
+    let mut layouts = [0u64;232];
+    let mut slots = [0u8;32768];
+    let mut counts = [0i64;32];
+    let mut values = [0i64;32];
+    for i in 0usize..n {
+        errors[i] = ((y[i] as i64)-(offset as i64))*SCALE;
+        ids[i] = i;
+    }
+    let limits = [2usize,4,8];
+    let mut stages = 0usize;
+    let mut stopped = false;
+    for k in 0usize..3 {
+        while !stopped && stages < limits[k] {
+            let base = TREE*stages;
+            let leaves = grow(&x,width,&errors[0..n],&mut ids[0..n],depth,0,
+                              &mut layouts[base..base+TREE],&mut slots[n*stages..n*(stages+1)],
+                              &mut counts[4*stages..4*stages+4]);
+            if leaves == 1 { stopped = true; break; }
+            stages += 1;
+            stopped = !refit(stages,&slots,&counts,&mut values,&mut errors[0..n]);
+        }
+        snapshot(&y,offset,stages,&layouts,&slots,&counts,&values,&mut out[MODEL*k..MODEL*(k+1)]);
+    }
+    true
+}
+
+fn exact(model: &[u64], x: &[u8], y: &[u8], width: usize, offset: u8) -> bool {
+    for i in 0usize..y.len() {
+        let v = predict(&model,&x[i*width..(i+1)*width]);
+        if v != (y[i] as i64)-(offset as i64) { return false; }
+    }
+    true
+}
+
+#[test]
+fn half_steps_generalize_from_even_patterns() {
+    let mut x = [0u8;384];
+    let mut y = [0u8;64];
+    let mut train = [0u8;192];
+    let mut labels = [0u8;32];
+    let mut n = 0usize;
+    for i in 0usize..64 {
+        for j in 0usize..6 {
+            x[6*i+j] = ((i >> (j as u32)) & 1) as u8;
+            y[i] += x[6*i+j];
+        }
+        if y[i]%2 == 0 {
+            for j in 0usize..6 { train[6*n+j] = x[6*i+j]; }
+            labels[n] = y[i];
+            n += 1;
+        }
+    }
+    let mut out = [0u64;702];
+    assert n == 32 && path(&train,&labels,6,0,1,&mut out);
+    for k in 0usize..3 {
+        let at = k*MODEL;
+        let count = 2+2*k;
+        assert out[at+1] == count as u64;
+        assert exact(&out[at..at+MODEL],&x,&y,6,0) == (k == 2);
+        for j in 0usize..count { assert out[at+2+TREE*j] == 3; }
+    }
+    assert nearest(32,64) == 0 && nearest(-32,64) == 0;
+    assert nearest(33,64) == 1 && nearest(-33,64) == -1;
+}
+
+#[test]
+fn signed_interactions_need_two_levels() {
+    let mut x = [0u8;384];
+    let mut y = [0u8;64];
+    for i in 0usize..64 {
+        let at = 6*i;
+        for j in 0usize..6 { x[at+j] = ((i >> (j as u32)) & 1) as u8; }
+        y[i] = 134+2*x[at]*x[at+1]-5*x[at+2]*x[at+3]+7*x[at+4]*x[at+5];
+    }
+    let mut out = [0u64;702];
+    assert path(&x,&y,6,128,1,&mut out);
+    assert !exact(&out[468..702],&x,&y,6,128);
+    assert path(&x,&y,6,128,2,&mut out);
+    assert !exact(&out[0..234],&x,&y,6,128);
+    assert exact(&out[234..468],&x,&y,6,128);
+    assert out[234] == 6 && out[235] == 3;
+    for i in 0usize..3 { assert out[236+TREE*i] == 5; }
+    for i in 0usize..MODEL { assert out[234+i] == out[468+i]; }
+}
+
+#[test]
+fn correlated_inputs_revise_the_first_stump() {
+    // Three copies of each diagonal point and one of each off-diagonal
+    // point. The first fitted step overestimates its true contrast by 4.
+    let x = [0u8,0, 0,0, 0,0, 0,1, 1,0, 1,1, 1,1, 1,1];
+    let y = [0u8,0,0,8,12,20,20,20];
+    let mut out = [0u64;702];
+    let mut reverse = [0u64;702];
+    assert path(&x,&y,2,3,1,&mut out) && exact(&out[0..MODEL],&x,&y,2,3);
+    let mut rows = [0u8;16];
+    let mut labels = [0u8;8];
+    for i in 0usize..8 {
+        labels[i] = y[7-i];
+        rows[2*i] = x[14-2*i];
+        rows[2*i+1] = x[15-2*i];
+    }
+    assert path(&rows,&labels,2,3,1,&mut reverse);
+    for i in 0usize..702 { assert out[i] == reverse[i]; }
+}
+
+#[test]
+fn wide_energy_and_negative_corrections() {
+    let mut x = [0u8;4096];
+    let mut y = [255u8;4096];
+    x[0] = 255;
+    y[0] = 0;
+    let mut out = [0u64;702];
+    assert path(&x,&y,1,0,2,&mut out);
+    assert out[0] == 255 && out[1] == 1 && out[8] as% i64 == -255;
+    assert exact(&out[468..702],&x,&y,1,0);
+    assert path(&x,&y,1,128,2,&mut out);
+    assert out[0] == 127 && out[8] as% i64 == -255;
+    assert exact(&out[468..702],&x,&y,1,128);
+}
+
+#[test]
+fn collapsed_constant_and_invalid_shapes() {
+    let x = [0u8,0,1,1];
+    let y = [0u8,7,0,7];
+    let mut out = [u64::MAX;702];
+    assert path(&x,&y,1,5,2,&mut out);
+    for i in 0usize..3 {
+        assert out[i*MODEL] as% i64 == -2;
+        for j in 1usize..MODEL { assert out[i*MODEL+j] == 0; }
+    }
+    assert !path(&x,&y,1,0,0,&mut out) && !path(&x,&y,1,0,3,&mut out);
+    assert !path(&x,&y,2,0,1,&mut out) && !path(&x,&y,1,0,1,&mut out[0..701]);
+    assert !path(&x[0..0],&y[0..0],1,0,1,&mut out);
+}

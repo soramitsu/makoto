@@ -1,0 +1,325 @@
+// A comparison is [left channel, <= or >=, operand kind, operand].
+// Operand kinds 0, 1 and 2 select a constant, a channel and a context byte.
+pub fn valid(rule: &[u64], width: usize, channels: usize) -> bool {
+    if rule.len() != 4 || width == 0 || width > 4 || channels == 0 || channels > 8
+        || rule[0] >= channels as u64 || rule[1] > 1 { return false; }
+    if rule[2] == 0 { return rule[3] <= 255; }
+    if rule[2] == 1 { return rule[3] < channels as u64 && rule[3] != rule[0]; }
+    rule[2] == 2 && rule[3] < width as u64
+}
+
+// Each operand must move toward the other by zero or one per step.
+// At least one moves. Neither can saturate before the first crossing.
+fn unit(model: &[u64], rule: &[u64]) -> Option<usize> {
+    let sign = if rule[1] == 0 { 1i64 } else { -1i64 };
+    let a = sign*(255-(model[141+14*(rule[0] as usize)] as i64));
+    let mut b = 0i64;
+    if rule[2] == 1 { b = sign*((model[141+14*(rule[3] as usize)] as i64)-255); }
+    if a < 0 || a > 1 || b < 0 || b > 1 || a+b == 0 { return None; }
+    if !decoder::translations(&model,model[0] as usize,model[1] as usize) { return None; }
+    Some((a+b) as usize)
+}
+
+pub fn stride(model: &[u64], rule: &[u64]) -> Option<usize> {
+    if model.len() != decoder::WORDS || model[0] > 4 || !decoder::valid_readouts(&model,model[0] as usize)
+        || !valid(&rule,model[0] as usize,model[1] as usize) { return None; }
+    unit(&model,&rule)
+}
+
+fn crossing(model: &[u64], ctx: &[u8], rule: &[u64], step: usize) -> usize {
+    let a = decoder::initial(&model,&ctx,rule[0] as usize) as i64;
+    let mut b = rule[3] as i64;
+    if rule[2] == 1 { b = decoder::initial(&model,&ctx,rule[3] as usize) as i64; }
+    if rule[2] == 2 { b = ctx[rule[3] as usize] as i64; }
+    let gap = if rule[1] == 0 { a-b } else { b-a };
+    if gap <= 0 { return 0; }
+    ((gap as usize)+step-1)/step
+}
+
+// A resumable iterator stores the recurrence followed by its channel
+// count, comparison and done flag. Resolve fixed context operands once.
+pub const STATE: usize = 92;
+
+pub fn close(state: &mut [u64]) {
+    if state.len() == STATE { state[91] = 1; }
+}
+
+pub fn new(model: &[u64], ctx: &[u8], rule: &[u64], limit: usize, state: &mut [u64]) -> bool {
+    if state.len() != STATE { return false; }
+    state[91] = 1;
+    if !rows::new(&model,&ctx,limit,&mut state[0..86])
+        || !valid(&rule,ctx.len(),model[1] as usize) { return false; }
+    state[86] = model[1];
+    for i in 0usize..4 { state[87+i] = rule[i]; }
+    if rule[2] == 2 {
+        state[89] = 0;
+        state[90] = ctx[rule[3] as usize] as u64;
+    }
+    state[91] = 0;
+    true
+}
+
+// The unused safety budget is only an upper bound on emitted rows.
+pub fn remaining(state: &[u64]) -> usize {
+    if state.len() != STATE || state[91] != 0 { return 0; }
+    rows::remaining(&state[0..86])
+}
+
+pub fn next(state: &mut [u64], out: &mut [u8]) -> bool {
+    if state.len() != STATE || state[91] != 0 || state[86] > 8 || out.len() < state[86] as usize
+        || state[87] >= state[86] || (state[89] != 0 && state[90] >= state[86]) { return false; }
+    let mut row = [0u8;8];
+    if !rows::current(&state[0..86],&mut row) { return false; }
+    let a = row[state[87] as usize] as u64;
+    let mut b = state[90];
+    if state[89] == 1 { b = row[b as usize] as u64; }
+    if (state[88] == 0 && a <= b) || (state[88] == 1 && a >= b) {
+        state[91] = 1;
+        return false;
+    }
+    rows::next(&mut state[0..86],&mut out)
+}
+
+fn matches(state: &[u64], first: &[u8]) -> bool {
+    let mut row = [0u8;8];
+    if !rows::current(&state[0..86],&mut row) { return false; }
+    for i in 0usize..first.len() {
+        if row[i] != first[i] { return false; }
+    }
+    true
+}
+
+// Grow with the accepted output. A huge safety budget alone cannot
+// justify either a huge reservation or a refusal. For single stepping,
+// check cycles only if a nonterminating result would be unrepresentable.
+pub fn rest(state: &mut [u64], bulk: bool, reserve: usize) -> Option<Vec<u8>> uses alloc {
+    if state.len() != STATE || state[86] == 0 || state[86] > 8 { return None; }
+    let channels = state[86] as usize;
+    let mut out: Vec<u8> = vec_new();
+    if !bulk && (reserve > usize::MAX/2 || !vec_try_reserve(&mut out,reserve)) { return None; }
+    let detect = bulk || remaining(&state) > (usize::MAX/2)/channels;
+    let mut start = 0usize;
+    let mut span = 256usize;
+    let mut steps = 0usize;
+    let mut row = [0u8;8];
+    while next(&mut state,&mut row) {
+        if out.len() > usize::MAX/2-channels || !vec_try_reserve(&mut out,channels) { return None; }
+        vec_extend_from_slice(&mut out,&row[0..channels]);
+        if !detect { continue; }
+        steps += 1;
+        if steps%256 != 0 { continue; }
+        // A repeated row at the same position byte proves the remaining
+        // sequence cannot stop early. Exclude any transient prefix.
+        if matches(&state,&out[start..start+channels]) {
+            let left = remaining(&state);
+            if left > (usize::MAX/2-out.len())/channels { return None; }
+            let size = out.len()+left*channels;
+            if !rows::repeat(&mut out,start,size) { return None; }
+            state[91] = 1;
+            return Some(out);
+        }
+        if steps == span {
+            start = out.len();
+            steps = 0;
+            if span <= usize::MAX/2 { span *= 2; }
+        }
+    }
+    Some(out)
+}
+
+pub fn generate(model: &[u64], ctx: &[u8], rule: &[u64], limit: usize,
+                bulk: bool, reserve: usize) -> Option<Vec<u8>> uses alloc {
+    if bulk {
+        if !decoder::valid_readouts(&model,ctx.len()) || !valid(&rule,ctx.len(),model[1] as usize) {
+            return None;
+        }
+        if limit == 0 { return decoder::generate_count(&model,&ctx,0); }
+        match unit(&model,&rule) {
+            Some(step) => {
+                let n = crossing(&model,&ctx,&rule,step);
+                let count = if n < limit { n } else { limit };
+                return decoder::generate_count(&model,&ctx,count);
+            },
+            None => {},
+        }
+    }
+    let mut state = [0u64;92];
+    if !new(&model,&ctx,&rule,limit,&mut state) { return None; }
+    rest(&mut state,bulk,reserve)
+}
+
+fn countdown(m: &[u64], x: usize, cap: usize) -> Option<()> uses alloc {
+    let rule = [0u64,0,0,3];
+    let ctx = [x as u8];
+    let length = if x > 3 { x-3 } else { 0usize };
+    let n = if length < cap { length } else { cap };
+    let bulk = generate(&m,&ctx,&rule,cap,true,0)?;
+    let single = generate(&m,&ctx,&rule,cap,false,n)?;
+    assert bulk.len() == n && single.len() == n;
+    for i in 0usize..n {
+        assert bulk[i] == (x-i) as u8 && single[i] == bulk[i];
+    }
+    Some(())
+}
+
+#[test]
+fn threshold_before_emission_and_cap() uses alloc {
+    let mut m = [255u64;240];
+    m[0] = 1;
+    m[1] = 1;
+    m[16] = 256;
+    m[129] = 256;
+    m[141] = 254;
+    let rule = [0u64,0,0,3];
+    let caps = [0usize,1,7,usize::MAX];
+    assert stride(&m,&rule) == Some(1usize);
+    for x in 0usize..256 {
+        for k in 0usize..4 { assert countdown(&m,x,caps[k]) == Some(()); }
+    }
+    let mut state = [0u64;92];
+    let mut row = [0u8;1];
+    let ctx = [4u8];
+    assert new(&m,&ctx,&rule,17,&mut state);
+    assert next(&mut state,&mut row) && row[0] == 4 && remaining(&state) == 16;
+    assert !next(&mut state,&mut row) && !next(&mut state,&mut row);
+    assert row[0] == 4 && remaining(&state) == 0;
+}
+
+fn transfer(m: &[u64], a: usize, b: usize) -> Option<()> uses alloc {
+    let ctx = [a as u8,b as u8];
+    let rule = [0u64,0,1,1];
+    let reverse = [1u64,1,1,0];
+    let n = if a > b { (a-b+1)/2 } else { 0usize };
+    let flat = generate(&m,&ctx,&rule,usize::MAX,true,0)?;
+    let steps = generate(&m,&ctx,&reverse,4096,false,2*n)?;
+    assert flat.len() == 2*n && steps.len() == 2*n;
+    for i in 0usize..n {
+        assert flat[2*i] == (a-i) as u8 && flat[2*i+1] == (b+i) as u8;
+        assert steps[2*i] == flat[2*i] && steps[2*i+1] == flat[2*i+1];
+    }
+    Some(())
+}
+
+#[test]
+fn crossing_every_byte_pair() uses alloc {
+    let mut m = [255u64;240];
+    m[0] = 2;
+    m[1] = 2;
+    m[16] = 256;
+    m[31] = 256;
+    m[130] = 256;
+    m[145] = 256;
+    m[141] = 254;
+    m[155] = 256;
+    let rule = [0u64,0,1,1];
+    assert stride(&m,&rule) == Some(2usize);
+    for a in 0usize..256 {
+        for b in 0usize..256 { assert transfer(&m,a,b) == Some(()); }
+    }
+    m[141] = 255;
+    assert stride(&m,&rule) == Some(1usize);
+    m[141] = 256;
+    assert stride(&m,&rule) == None;
+}
+
+fn size(m: &[u64], ctx: &[u8], rule: &[u64], bulk: bool) -> Option<usize> uses alloc {
+    let bytes = generate(&m,&ctx,&rule,usize::MAX,bulk,0)?;
+    Some(bytes.len())
+}
+
+#[test]
+fn context_endpoint_and_unbounded_budget() uses alloc {
+    let mut m = [255u64;240];
+    m[0] = 2;
+    m[1] = 1;
+    m[16] = 256;
+    m[130] = 256;
+    m[141] = 256;
+    let ctx = [250u8,255];
+    let rule = [0u64,1,2,1];
+    assert stride(&m,&rule) == Some(1usize);
+    assert size(&m,&ctx,&rule,true) == Some(5usize);
+    m[141] = 257;
+    assert stride(&m,&rule) == None;
+    assert size(&m,&ctx,&rule,true) == Some(3usize);
+    m[141] = 255;
+    assert size(&m,&ctx,&rule,true) == None;
+    assert size(&m,&ctx,&rule,false) == None;
+    let equal = [250u8,250];
+    assert size(&m,&equal,&rule,true) == Some(0usize);
+}
+
+fn periodic() -> Option<()> uses alloc {
+    let mut m = [255u64;240];
+    m[0] = 1;
+    m[1] = 1;
+    m[16] = 256;
+    m[130] = 256;
+    let ctx = [3u8];
+    let rule = [0u64,1,0,254];
+    let bytes = generate(&m,&ctx,&rule,usize::MAX,true,0)?;
+    assert bytes.len() == 254 && bytes[0] == 3;
+    for i in 1usize..254 { assert bytes[i] == i as u8; }
+    // Position wraps, but row zero is a transient, outside the cycle.
+    m[141] = 253;
+    let many = generate(&m,&ctx,&rule,65537,true,0)?;
+    assert many.len() == 65537 && many[0] == 3;
+    for i in 1usize..many.len() {
+        let want = if i%256 > 2 { i%256-2 } else { 0usize };
+        assert many[i] == want as u8;
+    }
+    // A complete state match takes three 256-row blocks. Resume after
+    // consuming the first row so the copied cycle starts out of phase.
+    m[1] = 3;
+    m[130] = 256;
+    m[141] = 255;
+    m[43] = 256;
+    m[57] = 257;
+    m[145] = 256;
+    m[157] = 256;
+    let mut s = [0u64;92];
+    let mut row = [0u8;3];
+    assert new(&m,&ctx,&rule,10001,&mut s);
+    assert next(&mut s,&mut row) && row[0] == 3 && row[1] == 1 && row[2] == 2;
+    let tail = rest(&mut s,true,0)?;
+    assert tail.len() == 30000 && remaining(&s) == 0;
+    for i in 0usize..10000 {
+        for j in 0usize..3 { assert tail[3*i+j] == (1+(i+j)%3) as u8; }
+    }
+    Some(())
+}
+
+#[test]
+fn cycle_requires_row_and_position() uses alloc {
+    assert periodic() == Some(());
+}
+
+#[test]
+fn invalid_rules_refused() uses alloc {
+    let mut rule = [0u64,0,1,0];
+    assert !valid(&rule,2,2);
+    rule[3] = 2;
+    assert !valid(&rule,2,2);
+    rule[2] = 2;
+    assert !valid(&rule,2,2);
+    rule[2] = 3;
+    assert !valid(&rule,2,2);
+    rule[2] = 0;
+    rule[3] = 256;
+    assert !valid(&rule,2,2);
+    rule[3] = 255;
+    rule[1] = 2;
+    assert !valid(&rule,2,2);
+    rule[1] = 0;
+    rule[0] = u64::MAX;
+    let mut m = [255u64;240];
+    let ctx = [1u8;2];
+    m[0] = 2;
+    m[1] = 2;
+    assert size(&m,&ctx,&rule,false) == None && size(&m,&ctx,&rule,true) == None;
+    assert stride(&m,&rule) == None;
+    rule[0] = 0;
+    m[129] = 258;
+    assert size(&m,&ctx,&rule,true) == None;
+    assert !valid(&rule[0..3],2,2);
+}

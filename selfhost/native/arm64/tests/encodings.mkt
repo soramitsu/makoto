@@ -1,0 +1,226 @@
+// Without input, write an object with every instruction form of the
+// backend. Each line of encodings.expected is the disassembly of one
+// instruction, in the order of this file. The registers include 0, 30 and
+// 31 in every field. With one byte of input, build the invalid instruction
+// with that number, which has to stop the program.
+mod flow;
+mod check;
+mod encode;
+mod generate;
+mod object;
+use encode::registers;
+use encode::immediate;
+use encode::memory;
+use encode::memory_at;
+use encode::pair;
+
+fn put(text: &mut Vec<u8>, word: u32) uses alloc {
+    let ready = vec_try_reserve(&mut text, 4);
+    assert ready;
+    let mut rest = word;
+    for _i in 0usize..4 {
+        vec_push(&mut text, rest as% u8);
+        rest = rest >> 8;
+    }
+}
+
+// A branch out of range leaves a zero word.
+fn reach(text: &mut Vec<u8>, word: Option<u32>) uses alloc {
+    match word { Some(good) => { put(&mut text, good); }, None => { put(&mut text, 0); }, }
+}
+
+fn arithmetic(text: &mut Vec<u8>) uses alloc {
+    let ops = [0x8b000000u32, 0xab000000, 0xcb000000, 0xeb000000, 0x8a000000, 0xaa000000, 0xaa200000, 0xca000000];
+    assert ops[0] == encode::ADD && ops[1] == encode::ADDS && ops[2] == encode::SUB && ops[3] == encode::SUBS;
+    assert ops[4] == encode::AND && ops[5] == encode::ORR && ops[6] == encode::ORN && ops[7] == encode::EOR;
+    for i in 0usize..8 { three(&mut text, ops[i]); }
+    three(&mut text, encode::MUL);
+    three(&mut text, encode::SMULH);
+    three(&mut text, encode::UMULH);
+    three(&mut text, encode::UDIV);
+    three(&mut text, encode::SDIV);
+    three(&mut text, encode::LSL);
+    three(&mut text, encode::LSR);
+    three(&mut text, encode::ASR);
+    // Without a destination, and with zero as the first operand.
+    put(&mut text, registers(encode::SUBS, 31, 9, 10));
+    put(&mut text, registers(encode::SUBS, 31, 31, 9));
+    put(&mut text, registers(encode::SUBS, 11, 31, 9));
+    put(&mut text, registers(encode::ORR, 11, 31, 9));
+    put(&mut text, registers(encode::ORN, 11, 31, 9));
+    put(&mut text, registers(encode::ADD_SP, 9, 31, 9));
+    put(&mut text, encode::shifted(encode::ADD, 11, 9, 10, 0));
+    put(&mut text, encode::shifted(encode::ADD, 11, 9, 10, 1));
+    put(&mut text, encode::shifted(encode::ADD, 30, 0, 16, 63));
+    put(&mut text, encode::multiply_add(11, 10, 17, 9));
+    put(&mut text, encode::multiply_add(0, 30, 1, 16));
+    put(&mut text, encode::multiply_subtract(11, 11, 10, 9));
+    put(&mut text, encode::multiply_subtract(0, 30, 1, 16));
+}
+
+fn three(text: &mut Vec<u8>, op: u32) uses alloc {
+    put(&mut text, registers(op, 11, 9, 10));
+    put(&mut text, registers(op, 30, 0, 16));
+    put(&mut text, registers(op, 0, 30, 1));
+}
+
+fn immediates(text: &mut Vec<u8>) uses alloc {
+    put(&mut text, immediate(encode::ADD_IMMEDIATE, 0, 0, 0));
+    put(&mut text, immediate(encode::ADD_IMMEDIATE, 29, 31, 0));
+    put(&mut text, immediate(encode::ADD_IMMEDIATE, 31, 29, 0));
+    put(&mut text, immediate(encode::ADD_IMMEDIATE, 9, 31, 16));
+    put(&mut text, immediate(encode::ADD_IMMEDIATE, 30, 1, 4095));
+    put(&mut text, immediate(encode::ADD_IMMEDIATE | encode::SCALED, 9, 31, 4095));
+    put(&mut text, immediate(encode::SUB_IMMEDIATE, 31, 31, 16));
+    put(&mut text, immediate(encode::SUB_IMMEDIATE | encode::SCALED, 31, 31, 4));
+    put(&mut text, immediate(encode::SUB_IMMEDIATE, 9, 10, 1));
+    put(&mut text, immediate(encode::ADDS_IMMEDIATE, 9, 10, 1));
+    put(&mut text, immediate(encode::ADDS_IMMEDIATE, 31, 10, 1));
+    put(&mut text, immediate(encode::SUBS_IMMEDIATE, 31, 9, 0));
+    put(&mut text, immediate(encode::SUBS_IMMEDIATE, 31, 10, 64));
+    put(&mut text, immediate(encode::SUBS_IMMEDIATE, 17, 17, 1));
+    put(&mut text, encode::move_wide(11, 0, 0, false));
+    put(&mut text, encode::move_wide(17, 0, 65535, false));
+    put(&mut text, encode::move_wide(1, 1, 1, false));
+    put(&mut text, encode::move_wide(30, 3, 32768, false));
+    put(&mut text, encode::move_wide(11, 0, 0, true));
+    put(&mut text, encode::move_wide(0, 2, 1, true));
+    put(&mut text, encode::move_keep(1, 0, 57072));
+    put(&mut text, encode::move_keep(1, 1, 39612));
+    put(&mut text, encode::move_keep(30, 3, 4660));
+}
+
+fn extensions(text: &mut Vec<u8>) uses alloc {
+    let widths = [1u32, 8, 16, 32, 63, 64];
+    for i in 0usize..6 { put(&mut text, encode::extend(11, 9, widths[i], false)); }
+    for i in 0usize..6 { put(&mut text, encode::extend(0, 30, widths[i], true)); }
+    for i in 1usize..4 { put(&mut text, encode::compare_extended(11, widths[i], false)); }
+    for i in 1usize..4 { put(&mut text, encode::compare_extended(9, widths[i], true)); }
+    put(&mut text, encode::compare_sign(12, 11));
+    put(&mut text, encode::shift_right(11, 9, 1, false));
+    put(&mut text, encode::shift_right(0, 30, 63, false));
+    put(&mut text, encode::shift_right(11, 9, 1, true));
+    put(&mut text, encode::shift_right(0, 30, 63, true));
+    put(&mut text, encode::shift_left(11, 9, 0));
+    put(&mut text, encode::shift_left(11, 9, 1));
+    put(&mut text, encode::shift_left(0, 30, 63));
+}
+
+fn loads(text: &mut Vec<u8>) uses alloc {
+    let sizes = [1u32, 2, 4, 8];
+    for k in 0usize..3 {
+        let form = if k == 0 { encode::STORE } else if k == 1 { encode::LOAD } else { encode::LOAD_SIGNED };
+        for i in 0usize..4 {
+            if k < 2 || i < 3 {
+                // The last scaled offset, the first and last one with any
+                // alignment, and a register.
+                put(&mut text, memory(form, 11, 9, 0, sizes[i]));
+                put(&mut text, memory(form, 30, 31, 4095 * sizes[i], sizes[i]));
+                if i > 0 { put(&mut text, memory(form, 0, 30, 1, sizes[i])); }
+                if i > 0 { put(&mut text, memory(form, 11, 9, 255, sizes[i])); }
+                put(&mut text, memory_at(form, 11, 31, 17, sizes[i]));
+                put(&mut text, memory_at(form, 0, 30, 1, sizes[i]));
+            }
+        }
+    }
+    put(&mut text, memory(encode::STORE, 31, 31, 0, 8));
+    let pairs = [0xa9000000u32, 0xa9400000, 0xad000000, 0xad400000];
+    assert pairs[0] == encode::STORE_X && pairs[1] == encode::LOAD_X;
+    assert pairs[2] == encode::STORE_Q && pairs[3] == encode::LOAD_Q;
+    for k in 0usize..4 {
+        let bytes = if k < 2 { 8u32 } else { 16u32 };
+        put(&mut text, pair(pairs[k], 0, 1, 9, 0));
+        put(&mut text, pair(pairs[k], 16, 17, 31, bytes));
+        put(&mut text, pair(pairs[k], 30, 0, 10, 63 * bytes));
+    }
+    put(&mut text, pair(encode::STORE_X, 31, 31, 9, 240));
+    put(&mut text, encode::push_record());
+    put(&mut text, encode::pop_record());
+}
+
+fn conditions(text: &mut Vec<u8>) uses alloc {
+    let codes = [0u32, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13];
+    assert codes[0] == encode::EQ && codes[1] == encode::NE && codes[2] == encode::HS && codes[3] == encode::LO;
+    assert codes[4] == encode::VS && codes[5] == encode::VC && codes[6] == encode::HI && codes[7] == encode::LS;
+    assert codes[8] == encode::GE && codes[9] == encode::LT && codes[10] == encode::GT && codes[11] == encode::LE;
+    for i in 0usize..12 { put(&mut text, encode::set_if(11, codes[i])); }
+    put(&mut text, encode::set_if(30, encode::EQ));
+    // Displacements, at both ends of the range. The disassembler prints
+    // targets, and none may lie before the section.
+    let at = text.len() / 4;
+    for i in 0usize..12 { reach(&mut text, encode::conditional(at + i, at + i + 262143, codes[i], 0)); }
+    reach(&mut text, encode::conditional(at + 12, at + 12 + 262143, encode::Z, 11));
+    reach(&mut text, encode::conditional(at + 13, at + 11, encode::NZ, 30));
+    reach(&mut text, encode::conditional(at + 14, at, encode::NE, 0));
+    reach(&mut text, encode::branch(at + 15, at + 15 + 33554431));
+    reach(&mut text, encode::branch(at + 16, at));
+    put(&mut text, encode::call());
+    put(&mut text, encode::page(0));
+    put(&mut text, encode::page(30));
+    put(&mut text, encode::ret());
+    // The first distances that are too large, and the last backward ones.
+    reach(&mut text, encode::conditional(0, 262144, encode::EQ, 0));
+    reach(&mut text, encode::conditional(262145, 0, encode::EQ, 0));
+    reach(&mut text, encode::conditional(0, 262144, encode::Z, 9));
+    reach(&mut text, encode::branch(0, 33554432));
+    reach(&mut text, encode::branch(33554433, 0));
+    let last = encode::branch(33554432, 0);
+    assert last == Some(0x16000000u32);
+    let near = encode::conditional(262144, 0, encode::NZ, 5);
+    assert near == Some(0xb5800005u32);
+    // direct() agrees with what memory() takes.
+    assert encode::direct(255, 8) && !encode::direct(257, 8) && encode::direct(256, 8);
+    assert encode::direct(32760, 8) && !encode::direct(32768, 8) && !encode::direct(32764, 8);
+    assert encode::direct(4095, 1) && !encode::direct(4096, 1) && encode::direct(8190, 2) && !encode::direct(8192, 2);
+}
+
+fn invalid(n: u8) -> u32 {
+    if n == 0 { return registers(encode::ADD, 32, 0, 0); }
+    if n == 1 { return registers(encode::ADD, 0, 32, 0); }
+    if n == 2 { return registers(encode::ADD, 0, 0, 32); }
+    if n == 3 { return immediate(encode::ADD_IMMEDIATE, 0, 0, 4096); }
+    if n == 4 { return encode::multiply_subtract(0, 0, 0, 32); }
+    if n == 5 { return encode::multiply_add(0, 0, 0, 32); }
+    if n == 6 { return encode::extend(0, 0, 0, false); }
+    if n == 7 { return encode::extend(0, 0, 65, false); }
+    if n == 8 { return encode::compare_extended(0, 64, false); }
+    if n == 9 { return encode::compare_extended(0, 1, false); }
+    if n == 10 { return encode::set_if(0, 14); }
+    if n == 11 { return encode::set_if(32, 0); }
+    if n == 12 { return encode::shifted(encode::ADD, 0, 0, 0, 64); }
+    if n == 13 { return encode::shift_left(0, 0, 64); }
+    if n == 14 { return encode::shift_right(0, 0, 64, true); }
+    if n == 15 { return encode::move_wide(31, 0, 0, false); }
+    if n == 16 { return encode::move_wide(0, 4, 0, false); }
+    if n == 17 { return encode::move_keep(0, 0, 65536); }
+    if n == 18 { return memory(encode::LOAD, 0, 0, 32768, 8); }
+    if n == 19 { return memory(encode::LOAD, 0, 0, 257, 2); }
+    if n == 20 { return memory(encode::LOAD, 0, 0, 0, 3); }
+    if n == 21 { return pair(encode::STORE_X, 0, 1, 0, 512); }
+    if n == 22 { return pair(encode::STORE_Q, 0, 1, 0, 8); }
+    if n == 23 { return pair(encode::LOAD_X, 1, 1, 0, 0); }
+    if n == 24 { return encode::page(32); }
+    match encode::conditional(0, 0, 15, 0) { Some(word) => word, None => 0, }
+}
+
+fn main() -> u8 uses io, alloc {
+    match read_byte() {
+        Some(n) => { print_uint(invalid(n - 65) as u64); return 0; },
+        None => {},
+    }
+    let mut text: Vec<u8> = vec_new();
+    arithmetic(&mut text);
+    immediates(&mut text);
+    extensions(&mut text);
+    loads(&mut text);
+    conditions(&mut text);
+    let mut c = generate::code();
+    flow::push_bytes(&mut c.text, &text);
+    flow::push(&mut c.starts, 0);
+    let p = flow::program();
+    let mut out: Vec<u8> = vec_new();
+    let written = object::write(&c, &p, 1, &mut out);
+    if !written { return 1; }
+    print_bytes(&out);
+    0
+}

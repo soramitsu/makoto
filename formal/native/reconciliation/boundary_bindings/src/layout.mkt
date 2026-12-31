@@ -64,9 +64,14 @@ fn section(raw:&[u8], doc:&[u8], seg:usize, name:&[u8]) -> Option<Range> uses al
     for i in 0usize..entries.len() {
         if i >= entries.len() { return None; }
         let row = entries[i];
-        if value(&doc,row,0)? != seg as u64 || !name_at(&raw,value(&doc,row,1)?,&name) { continue; }
+        if value(&doc,row,0)? != seg as u64 { continue; }
+        let field_at = value(&doc,row,1)?;
+        if !name_at(&raw,field_at,&name) { continue; }
         if selected != None || value(&doc,row,5)? != 1 { return None; }
-        selected = Some(Range { address:value(&doc,row,2)?, size:value(&doc,row,3)?, file:value(&doc,row,4)? });
+        let address = value(&doc,row,2)?;
+        let size = value(&doc,row,3)?;
+        let file = value(&doc,row,4)?;
+        selected = Some(Range { address:address, size:size, file:file });
     }
     selected
 }
@@ -344,7 +349,10 @@ fn mappings(index:&[u8],image:&[u8]) -> Option<Sections> uses alloc {
     let data = segment(&image,&index,b"__DATA")?;
     if data != 3 { return None; }
     let text_row = item(&index,segments,code);
-    let area = Range { address:value(&index,text_row,1)?, size:value(&index,text_row,4)?, file:value(&index,text_row,3)? };
+    let address = value(&index,text_row,1)?;
+    let size = value(&index,text_row,4)?;
+    let file = value(&index,text_row,3)?;
+    let area = Range { address:address, size:size, file:file };
     let pointers = section(&image,&index,data,b"__la_symbol_ptr")?;
     if value(&index,item(&index,segments,data),1)? != pointers.address { return None; }
     let helpers = section(&image,&index,code,b"__stub_helper")?;
@@ -368,7 +376,8 @@ pub fn reservation(index:&[u8], selected:&[u8], image:&[u8]) -> Option<Vec<u8>> 
     for i in 0usize..rows.len() {
         if i >= rows.len() { return None; }
         if i != 0 { put(&mut fixes,b","); }
-        number(&mut fixes,value(&index,rows[i],0)?);
+        let pc = value(&index,rows[i],0)?;
+        number(&mut fixes,pc);
     }
     put(&mut fixes,b"]");
     let patches = finish(fixes)?;
@@ -525,8 +534,9 @@ pub fn storage(index:&[u8], selected:&[u8], image:&[u8], edits:bool) -> Option<V
             let mut w = writer();
             put(&mut w,b"[["); number(&mut w,starts[i]); put(&mut w,b"]]");
             let altered = finish(w)?;
-            match body(&selected,i+1,starts[i],&altered) {
-                Some(_) => { return None; }, None => (),
+            let probe = body(&selected,i+1,starts[i],&altered);
+            match probe {
+                Some(_) => { return None; }, None => {},
             }
         }
     }

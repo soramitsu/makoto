@@ -1,0 +1,211 @@
+// Private, standalone synthetic cases. The only interface is the example CSV.
+// Two rows per family, one at its maximum target and one with a loose bound.
+const MAX: u64 = 1000000000000000000;
+
+fn next(state: &mut [u64]) -> u64 {
+    state[0] = state[0]*16807%2147483647;
+    state[0]
+}
+
+fn wide(state: &mut [u64]) -> u64 {
+    let a = next(&mut state);
+    let b = next(&mut state);
+    a*2147483647+b
+}
+
+fn put(xs: &mut [u64], n: usize, v: u64) -> bool {
+    if n >= xs.len() || v == 0 || v > MAX { return false; }
+    let mut j = n;
+    while j > 0 && xs[j-1] > v { j -= 1; }
+    if j > 0 && xs[j-1] == v { return false; }
+    let mut i = n;
+    while i > j { xs[i] = xs[i-1]; i -= 1; }
+    xs[j] = v;
+    true
+}
+
+fn legal(starts: &[u64], goals: &[u64], bound: u64) -> bool {
+    if starts.len() == 0 || starts.len() > 48 || goals.len() == 0 ||
+       goals.len() > 120 || bound < 32 || bound > MAX { return false; }
+    for i in 0usize..starts.len() {
+        if starts[i] == 0 || starts[i] > bound { return false; }
+    }
+    for i in 0usize..goals.len() {
+        if goals[i] == 0 || goals[i] > bound { return false; }
+        if i > 0 && goals[i-1] >= goals[i] { return false; }
+    }
+    // Build one by division, then all digits through 32. Twelve base-32
+    // digits take at most 22 operations using one extra register. Every
+    // prefix, including before adding a digit, fits the target bound.
+    32 + 22*goals.len() <= 4096
+}
+
+fn family(k: usize) -> usize {
+    let types = [3usize,8,6,1,5,9,2,4,0,7, 4,2,7,9,1,0,8,5,3,6];
+    types[k]
+}
+
+fn tight(k: usize) -> bool {
+    let cap = [1usize,0,0,1,0,1,0,1,0,1, 0,1,0,0,0,1,1,1,0,1];
+    cap[k] == 1
+}
+
+fn size(k: usize) -> usize {
+    let sizes = [72usize,48,120,96,48,72,96,120,72,48, 72,48,96,120,48,96,120,96,120,72];
+    sizes[k]
+}
+
+// The five regimes below use equal steps in different layouts. The next
+// three mix steps, and the final two controls plant no additive sequence.
+fn target(kind: usize, n: usize, h: &[u64], w: u64, z: u64) -> u64 {
+    let a = 110000000000000000 + h[0]%90000000000000000;
+    let d = 400000000000001 + h[1]%2000000000000000;
+    let e = 21000000000001 + h[2]%399000000000000;
+    let noise = 1+w%MAX;
+    let product = (11000000+h[8+n%5]%920000000)*(3000000+z%941000000);
+    let t = n as u64;
+    if kind == 0 { return a+d*t; }
+    if kind == 1 {
+        // Four overlapping strands with phases in different subintervals.
+        let s = n%4;
+        return a+(t/4)*d+(s as u64)*(d/4)+h[s+3]%(d/7);
+    }
+    if kind == 2 {
+        // Six separated ranges. Place an independent value after each sweep.
+        let s = n%7;
+        if s == 6 { return noise; }
+        return a+(s as u64)*103000000000000000+h[3+s]%1100000000000000+(t/7)*d;
+    }
+    if kind == 3 {
+        // Five interleaved progressions, with distractors local to the same band.
+        let s = n%7;
+        if s >= 5 { return a+w%(19*d); }
+        return a+(t/7)*d+(s as u64)*(d/5)+h[3+s]%(d/8);
+    }
+    if kind == 4 {
+        // Three strands with one missing term every five and half noise.
+        if n%2 == 0 { return noise; }
+        let s = (n/2)%3;
+        let j = t/6;
+        return a+(j+j/4)*e+h[s+4]%e;
+    }
+    if kind == 5 {
+        // Distinct steps and starting phases sharing one neighborhood.
+        let s = n%3;
+        let steps = [d,e,d+e];
+        return a+h[4+s]%d+(t/3)*steps[s];
+    }
+    if kind == 6 {
+        // Eight chains using two steps, with unrelated product distractors.
+        let s = n%10;
+        if s >= 8 { return product; }
+        let delta = if s%2 == 0 { d } else { e };
+        return a+h[3+s]%d+(t/10)*delta;
+    }
+    if kind == 7 {
+        // Short paired runs only in the upper part of the value range.
+        if n%3 != 0 { return 1+w%420000000000000000; }
+        let s = (n/3)%2;
+        let delta = if s == 0 { d } else { d+e };
+        return 670000000000000000+h[s+6]%d+(t/6)*delta;
+    }
+    if kind == 8 { return noise; }
+    product+z%47-23
+}
+
+fn fill(k: usize, starts: &mut [u64], goals: &mut [u64]) -> Option<usize> {
+    if k >= 20 { return None; }
+    let seeds = [1381018331u64,760942981,2034903731,1095783181,533915177,
+                 452392241,1833918637,754602377,1127583299,488108053,
+                 1585149337,170419499,1028499359,116497987,859613107,
+                 1999148609,290742731,1456413587,1399457039,906130579];
+    let bank = [2usize,17,48,7,3,24,12,4,1,8, 48,3,1,12,2,36,6,16,8,5];
+    let want = size(k);
+    if starts.len() < bank[k] || goals.len() < want { return None; }
+    let mut state = [seeds[k]];
+    let mut h = [0u64;13];
+    for i in 0usize..13 { h[i] = wide(&mut state); }
+    let widths = [103u64,5003,867000001,19];
+    for i in 0usize..bank[k] { starts[i] = 1+next(&mut state)%widths[k%4]; }
+    let mut n = 0usize;
+    for attempt in 0usize..2048 {
+        let w = wide(&mut state);
+        let z = wide(&mut state);
+        if put(&mut goals,n,target(family(k),n,&h,w,z)) { n += 1; }
+        if n == want { return Some(bank[k]); }
+    }
+    None
+}
+
+fn array(xs: &[u64]) uses io {
+    print_str("\"[");
+    for i in 0usize..xs.len() {
+        if i > 0 { print_str(","); }
+        print_uint(xs[i]);
+    }
+    print_str("]\"");
+}
+
+fn main() -> u8 uses io {
+    let mut starts = [0u64;48];
+    let mut goals = [0u64;120];
+    print_str("id,starting_values,targets,value_limit,registers\n");
+    for k in 0usize..20 {
+        match fill(k,&mut starts,&mut goals) {
+            None => { return 1; },
+            Some(n) => {
+                let m = size(k);
+                let limit = if tight(k) { goals[m-1] } else { MAX };
+                assert legal(&starts[0..n],&goals[0..m],limit);
+                print_str("example_00");
+                if k < 9 { print_str("0"); }
+                print_uint((k+1) as u64); print_str(",");
+                array(&starts[0..n]); print_str(",");
+                array(&goals[0..m]); print_str(",");
+                print_uint(limit); print_str(",48\n");
+            }
+        }
+    }
+    0
+}
+
+#[test]
+fn cases_and_controls() {
+    let mut state = [1u64];
+    assert next(&mut state) == 16807 && next(&mut state) == 282475249;
+    let mut starts = [0u64;48];
+    let mut goals = [0u64;120];
+    assert put(&mut goals,0,90) && put(&mut goals,1,2);
+    assert !put(&mut goals,2,2) && !put(&mut goals,2,0);
+    assert !put(&mut goals,2,MAX+1) && !put(&mut goals,120,1);
+    assert !legal(&starts[0..1],&goals[0..2],90);
+    starts[0] = 3;
+    assert legal(&starts[0..1],&goals[0..2],90);
+    goals[1] = goals[0];
+    assert !legal(&starts[0..1],&goals[0..2],90);
+    assert fill(20,&mut starts,&mut goals) == None;
+    assert fill(0,&mut starts[0..1],&mut goals) == None;
+    assert fill(2,&mut starts,&mut goals[0..119]) == None;
+    let mut seen = [0usize;20];
+    for k in 0usize..20 {
+        let f = family(k);
+        let id = if tight(k) { f } else { f+10 };
+        seen[id] += 1;
+        match fill(k,&mut starts,&mut goals) {
+            None => { assert false; },
+            Some(n) => {
+                let m = size(k);
+                let cap = goals[m-1];
+                assert legal(&starts[0..n],&goals[0..m],cap);
+                assert !legal(&starts[0..n],&goals[0..m],cap-1);
+                if f == 0 || f == 1 {
+                    let gap = if f == 0 { 1usize } else { 4usize };
+                    let d = goals[gap]-goals[0];
+                    for i in gap..m { assert goals[i]-goals[i-gap] == d; }
+                }
+                if f == 7 { assert goals[m-m/3] >= 670000000000000000; }
+            }
+        }
+    }
+    for i in 0usize..20 { assert seen[i] == 1; }
+}

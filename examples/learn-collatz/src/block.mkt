@@ -1,0 +1,86 @@
+// The one-run lemma, derived by hand from the first run of odd steps.
+// Write n = 2^s*m - 1 with m odd. Then T^s(n) = 3^s*m - 1, which has v
+// trailing zeros. Let j be the least index with 2^j > 3^s. When s+v >= j
+// the next j-s steps are halvings, so
+//     T^j(n) = (3^s*m - 1)/2^(j-s),
+// and this is below n exactly when (2^j - 3^s)*m >= 2^(j-s).
+pub const LONGEST: usize = 75;
+
+#[derive(Copy)]
+pub struct Block {
+    pub ones: usize,
+    pub drop: usize,
+    pub j: usize,
+    pub applies: bool,
+    pub above: bool,
+}
+
+pub fn power(a: usize) -> u128 {
+    let mut p = 1u128;
+    for i in 0usize..a { p *= 3; }
+    p
+}
+
+pub fn index(ones: usize) -> usize {
+    let p = power(ones);
+    let mut j = ones;
+    while descent::power2(j) <= p { j += 1; }
+    j
+}
+
+// The least m for which the descent inequality holds.
+pub fn least(ones: usize) -> u128 {
+    let j = index(ones);
+    let gap = descent::power2(j)-power(ones);
+    let need = descent::power2(j-ones);
+    (need+gap-1)/gap
+}
+
+pub fn read(n: u128) -> Block {
+    assert n % 2 == 1 && n < (1u128 << 64);
+    let mut m = n+1;
+    let mut ones = 0usize;
+    while m % 2 == 0 { m /= 2; ones += 1; }
+    let mut x = power(ones)*m-1;
+    let mut drop = 0usize;
+    while x % 2 == 0 { x /= 2; drop += 1; }
+    let j = index(ones);
+    Block { ones: ones, drop: drop, j: j, applies: ones+drop >= j, above: m >= least(ones) }
+}
+
+#[test]
+fn small_blocks() {
+    let a = read(3);
+    assert a.ones == 2 && a.drop == 3 && a.j == 4 && a.applies && a.above;
+    let b = read(7);
+    assert b.ones == 3 && b.drop == 1 && b.j == 5 && !b.applies;
+    let one = read(1);
+    assert one.applies && !one.above;
+}
+
+#[test]
+fn only_a_single_one_has_an_exception() {
+    assert least(1) == 2;
+    for s in 2usize..(LONGEST+1) { assert least(s) == 1; }
+}
+
+#[test]
+fn both_directions_on_small_integers() {
+    let mut used = 0usize;
+    let mut other = 0usize;
+    for i in 0usize..4096 {
+        let n = (2*i+1) as u128;
+        let b = read(n);
+        let w = walk::first_descent(n,1000);
+        if !b.above {
+            assert n == 1 && w.end == walk::CAPPED;
+        } else if b.applies {
+            assert w.end == walk::REACHED && w.steps == b.j+b.ones;
+            used += 1;
+        } else {
+            assert w.end == walk::REACHED && w.steps > 2*b.ones+b.drop;
+            other += 1;
+        }
+    }
+    assert used > 0 && other > 0;
+}

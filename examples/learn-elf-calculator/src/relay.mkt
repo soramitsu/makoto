@@ -1,0 +1,222 @@
+// Frozen synthetic rows. Search receives only the numeric puzzle.
+const MAX: u64 = 1000000000000000000;
+
+fn fresh(k: usize, starts: &mut [u64], goals: &mut [u64]) -> [usize;2] {
+    let seeds = [340045333u64,341761063,342640513,343104563,344903431,345780773,
+                 346777033,347820929,348629851,349295401,350481899,351393797];
+    let sizes = [3usize,15,48,1,21,6,7,12,3,8,5,10];
+    let counts = [23usize,44,61,80,86,105,119,128,84,79,91,32];
+    let widths = [11u64,160,10000000000,89,2000,10,250,125,90,300,12,3000];
+    let mut state = [seeds[k]];
+    for i in 0usize..sizes[k] { starts[i] = history::word(&mut state)%widths[k]+1; }
+    let mut f = [0u64;24];
+    for i in 0usize..24 { f[i] = 50000000+history::word(&mut state)%911000000; }
+    let mut n = 0usize;
+    while n < counts[k] {
+        let w = history::word(&mut state);
+        let mut x = 5001+w%(MAX-5001);
+        if k == 1 { x = 5001+w%100000000000000; }
+        if k == 3 { x = MAX/2+w%(MAX/2); }
+        if k == 5 { x = 5001+(w%(MAX-5001) >> ((n%21) as u32)); }
+        if k == 6 { x = 5001+w%10000000000000000; }
+        if k == 8 && n%3 != 0 { x = (10000+w%940000000)*f[n%7]+f[10+n%7]; }
+        if k == 9 { x = f[n%20]*f[((w >> 32)%20) as usize]; }
+        if k == 10 { x = f[n%6]*950000000+w%900000; }
+        if k == 11 { x = 1+w%6500; }
+        let mut j = n;
+        while j > 0 && goals[j-1] > x { j -= 1; }
+        if j > 0 && goals[j-1] == x { continue; }
+        let mut l = n;
+        while l > j { goals[l] = goals[l-1]; l -= 1; }
+        goals[j] = x;
+        n += 1;
+    }
+    [sizes[k],n]
+}
+
+fn bound(k: usize, largest: u64) -> u64 {
+    if k%2 == 0 || k == 11 { largest } else { MAX }
+}
+
+pub fn inputs() uses io {
+    let mut starts = [0u64;48];
+    let mut goals = [0u64;128];
+    print_str("id,starting_values,targets,value_limit,registers\n");
+    for k in 0usize..12 {
+        let n = fresh(k,&mut starts,&mut goals);
+        print_str("example_00");
+        if k < 9 { print_str("0"); }
+        print_uint((k+1) as u64); print_str(",");
+        portfolio::numbers(&starts[0..n[0]]); print_str(",");
+        portfolio::numbers(&goals[0..n[1]]); print_str(",");
+        let limit = bound(k,goals[n[1]-1]);
+        assert replay::valid(&starts[0..n[0]],&goals[0..n[1]],limit);
+        print_uint(limit); print_str(",48\n");
+    }
+}
+
+fn keep(code: &[u8], n: usize, out: &mut [u8]) {
+    for j in 0usize..4*n { out[j] = code[j]; }
+}
+
+// Run an unmodified Learn proposal sequence on the original cost
+// column. Any changes to the schedule use the same dictionary and
+// target tree and never feed back into the control's search.
+fn pass(start: &[u64], goals: &[u64], limit: u64, hits: &coverage::Hits, style: usize,
+        extra: usize, out: &mut [u8]) -> Option<[usize;3]> uses alloc {
+    let mut rows: Vec<u128> = vec_new();
+    let mut costs: Vec<u128> = vec_new();
+    if !vec_try_reserve(&mut rows,32) || !vec_try_reserve(&mut costs,8) { return None; }
+    for i in 0usize..32 { vec_push(&mut rows,sprint::feature(i) as u128); }
+    let mut learner = pool::new(&rows,4);
+    let mut best = 4097usize;
+    let mut high = 0usize;
+    let mut least = 0usize;
+    let mut alternate = [0u8;16384];
+    let mut winner = [0u8;16384];
+    let mut code = [0u8;16384];
+    let mut revised = 4097usize;
+    let mut count = 0usize;
+    for i in 0usize..8 {
+        let probe = pool::next(&mut learner,&rows,&costs,least,high as u128)?;
+        let cap = if best > 4096 { 4096usize } else { best };
+        let mut cost = 4097usize;
+        match chain::paired(&start,&goals,limit,probe,cap,&hits,probe%2 == 1,true,style,&mut code,
+                            extra,&mut alternate) {
+            None => {},
+            Some(bytes) => {
+                cost = links::checked(&start,&goals,limit,cap,&mut code[0..bytes[0]])?;
+                if cost < best {
+                    keep(&code,cost,&mut out);
+                    best = cost;
+                    least = i;
+                }
+                if bytes[1] > 0 {
+                    count += 1;
+                    let other = links::checked(&start,&goals,limit,cap,&mut alternate[0..bytes[1]])?;
+                    if other < revised {
+                        revised = other;
+                        keep(&alternate,other,&mut winner);
+                    }
+                }
+            }
+        }
+        if cost > high { high = cost; }
+        vec_push(&mut costs,cost as u128);
+    }
+    if best == 4097 { best = blend::solve(&start,&goals,limit,&mut out)?; }
+    else { best = rewrite::polish(&start,&goals,limit,&mut out[0..4*best])?; }
+    if revised < 4097 {
+        revised = rewrite::polish(&start,&goals,limit,&mut winner[0..4*revised])?;
+        if revised < best {
+            keep(&winner,revised,&mut out);
+            return Some([best,revised,count]);
+        }
+    }
+    Some([best,best,count])
+}
+
+// The returned columns are Sprint, Splice, selected cost, extra
+// candidates replayed and whether the independent search was active.
+pub fn solve(start: &[u64], goals: &[u64], limit: u64, extra: usize, out: &mut [u8])
+        -> Option<[usize;5]> uses alloc {
+    if extra > 2 || !replay::valid(&start,&goals,limit) || out.len() < 16384 { return None; }
+    let g = weave::detect(&start,&goals);
+    if g.n > 0 || sprint::fallback(&start,&goals,limit,&g) {
+        let score = sprint::solve(&start,&goals,limit,&mut out)?;
+        return Some([score,score,score,0usize,0usize]);
+    }
+    let hits = coverage::factors(&goals);
+    let first = pass(&start,&goals,limit,&hits,0,extra,&mut out)?;
+    let mut other = [0u8;16384];
+    let second = pass(&start,&goals,limit,&hits,2,extra,&mut other)?;
+    let mut best = first[1];
+    if second[1] < best {
+        best = second[1];
+        keep(&other,best,&mut out);
+    }
+    if replay::score(&start,&goals,limit,&out[0..4*best]) != Some(best) { return None; }
+    Some([first[0],second[0],best,first[2]+second[2],1usize])
+}
+
+fn show(row: &[usize]) uses io {
+    for i in 0usize..row.len() { print_str(","); print_uint(row[i] as u64); }
+    println();
+}
+
+fn report() -> Option<()> uses alloc, io, time {
+    let mut starts = [0u64;48];
+    let mut goals = [0u64;128];
+    let mut code = [0u8;16384];
+    print_str("case,sprint,splice,duo,leaf,relay,active,leaf_candidates,relay_candidates,duo_ms,leaf_ms,relay_ms\n");
+    for group in 0usize..2 {
+        let mut totals = [0usize;11];
+        for k in 0usize..12 {
+            let n = if group == 0 { splice::fresh(k,&mut starts,&mut goals) }
+                    else { fresh(k,&mut starts,&mut goals) };
+            let largest = goals[n[1]-1];
+            let limit = if group == 0 { splice::bound(k,largest) } else { bound(k,largest) };
+            let mut row = [0usize;11];
+            for j in 0usize..3 {
+                let arm = (k+j+group)%3;
+                let begin = os_steady_ms();
+                let a = solve(&starts[0..n[0]],&goals[0..n[1]],limit,arm,&mut code)?;
+                let elapsed = os_steady_ms()-begin;
+                if begin < 0 || elapsed < 0 { return None; }
+                if j == 0 { row[0] = a[0]; row[1] = a[1]; row[5] = a[4]; }
+                else if row[0] != a[0] || row[1] != a[1] || row[5] != a[4] { return None; }
+                row[arm+2] = a[2];
+                if arm > 0 { row[5+arm] = a[3]; }
+                row[8+arm] = elapsed as usize;
+                if combinations::round_trip(&starts[0..n[0]],&goals[0..n[1]],limit,&code[0..4*a[2]]) != Some(a[2]) {
+                    return None;
+                }
+            }
+            if row[2] > row[0] || row[2] > row[1] || row[3] > row[2] || row[4] > row[2] { return None; }
+            if group == 0 { print_str("dev_"); } else { print_str("held_"); }
+            print_uint(k as u64); show(&row);
+            for j in 0usize..11 { totals[j] += row[j]; }
+        }
+        print_str("total_"); print_uint(group as u64); show(&totals);
+    }
+    Some(())
+}
+
+pub fn run() -> bool uses io, alloc, time {
+    match report() { Some(_) => true, None => false }
+}
+
+#[test]
+fn original_scores_and_replay() uses alloc {
+    let mut starts = [0u64;48];
+    let mut goals = [0u64;128];
+    let mut code = [0u8;16384];
+    let baseline = [302usize,331,560,723,813,744,1072,999];
+    let spliced = [299usize,329,556,721,810,738,1074,994];
+    // Include the earlier loss on 6 and the smallest and largest rows.
+    let ids = [0usize,6,7];
+    for j in 0usize..ids.len() {
+        let i = ids[j];
+        let n = splice::fresh(i,&mut starts,&mut goals);
+        let limit = splice::bound(i,goals[n[1]-1]);
+        for arm in 0usize..3 {
+            match solve(&starts[0..n[0]],&goals[0..n[1]],limit,arm,&mut code) {
+                None => { assert false; },
+                Some(a) => {
+                    assert a[0] == baseline[i] && a[1] == spliced[i] && a[4] == 1;
+                    assert a[2] <= a[0] && a[2] <= a[1];
+                    if arm == 0 { assert (a[2] == a[0] || a[2] == a[1]) && a[3] == 0; }
+                    let bytes = 4*a[2];
+                    assert combinations::round_trip(&starts[0..n[0]],&goals[0..n[1]],limit,&code[0..bytes]) == Some(a[2]);
+                    code[bytes-2] = 48;
+                    assert replay::score(&starts[0..n[0]],&goals[0..n[1]],limit,&code[0..bytes]) == None;
+                }
+            }
+        }
+    }
+    let start = [3u64];
+    let toy = [1u64,2,5,8];
+    assert solve(&start,&toy,9,3,&mut code) == None;
+    assert solve(&start,&toy,7,2,&mut code) == None;
+    assert solve(&start,&toy,9,2,&mut code[0..4]) == None;
+}

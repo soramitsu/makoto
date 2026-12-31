@@ -1,0 +1,146 @@
+// Frozen response memory. Coordinates are local to the current region.
+// Table entries and right-child translations can span the full u64 range
+// in either direction.
+pub const FLAT: usize = 0;
+pub const TABLE: usize = 1;
+pub const SPLIT: usize = 2;
+
+#[derive(Copy)]
+pub struct Axis {
+    pub column: usize,
+    pub width: usize,
+}
+
+#[derive(Copy)]
+pub struct Offset {
+    pub value: i128,
+}
+
+#[derive(Copy)]
+pub struct Block {
+    pub kind: usize,
+    pub axis: usize,
+    pub cut: u64,
+    pub low: usize,
+    pub high: usize,
+    pub delta: i128,
+    pub start: usize,
+    pub length: usize,
+}
+
+pub struct Model {
+    pub axes: Vec<Axis>,
+    pub output: usize,
+    pub blocks: Vec<Block>,
+    pub entries: Vec<Offset>,
+    pub root: usize,
+    pub base: i128,
+    pub queries: usize,
+    pub reused: usize,
+}
+
+pub fn limit(width: usize) -> u64 {
+    assert width >= 1 && width <= 64;
+    u64::MAX >> ((64-width) as u32)
+}
+
+// The field pass only knows the output width. No root exists until the
+// block builder has produced and checked its complete dictionary.
+pub fn empty(output: usize) -> Model uses alloc {
+    let axes: Vec<Axis> = vec_new();
+    let blocks: Vec<Block> = vec_new();
+    let entries: Vec<Offset> = vec_new();
+    let m = Model { axes: axes, output: output, blocks: blocks, entries: entries,
+        root: 0, base: 0, queries: 0, reused: 0 };
+    m
+}
+
+pub fn flat() -> Block {
+    Block { kind: FLAT, axis: 0, cut: 0, low: 0, high: 0, delta: 0, start: 0, length: 0 }
+}
+
+pub fn plus(a: i128, b: i128) -> Option<i128> {
+    if b > 0 && a > i128::MAX - b { return None; }
+    if b < 0 && a < i128::MIN - b { return None; }
+    Some(a+b)
+}
+
+// A caller checking a whole transcript can reuse three words per axis.
+// A local row is already projected onto the active columns.
+pub fn evaluate(m: &Model, row: &[u64], local: bool, work: &mut [u64]) -> Option<u64> {
+    let n = m.axes.len();
+    if m.output == 0 || m.output > 64 || (local && row.len() != n) || n > work.len()/3 {
+        return None;
+    }
+    for i in 0usize..n {
+        let axis = m.axes[i];
+        let column = if local { i } else { axis.column };
+        if axis.width == 0 || axis.width > 64 || column >= row.len() { return None; }
+        let end = limit(axis.width);
+        if row[column] > end { return None; }
+        work[3*i] = row[column];
+        work[3*i+1] = 0;
+        work[3*i+2] = end;
+    }
+    let mut answer = m.base;
+    let mut node = m.root;
+    while true {
+        if node >= m.blocks.len() { return None; }
+        let block = m.blocks[node];
+        if block.kind == FLAT { break; }
+        if block.kind == TABLE {
+            if block.start > m.entries.len() || block.length > m.entries.len()-block.start { return None; }
+            let mut index = 0usize;
+            let mut cells = 1usize;
+            for i in 0usize..n {
+                let lo = work[3*i+1];
+                let span = work[3*i+2] - lo;
+                // Bound the product before either multiplication. A full
+                // 64-bit interval cannot fit in a table.
+                if span >= (block.length/cells) as u64 { return None; }
+                let size = (span as usize)+1;
+                cells *= size;
+                index = index*size + ((work[3*i]-lo) as usize);
+            }
+            if cells != block.length { return None; }
+            let translated = plus(answer, m.entries[block.start+index].value)?;
+            answer = translated;
+            break;
+        }
+        if block.kind != SPLIT || block.axis >= n || block.low >= node || block.high >= node {
+            return None;
+        }
+        let at = 3*block.axis;
+        let lo = work[at+1];
+        if block.cut == 0 || block.cut > work[at+2]-lo { return None; }
+        let pivot = lo+block.cut;
+        if work[at] < pivot {
+            work[at+2] = pivot-1;
+            node = block.low;
+        } else {
+            work[at+1] = pivot;
+            let translated = plus(answer, block.delta)?;
+            answer = translated;
+            node = block.high;
+        }
+    }
+    if answer < 0 || answer > limit(m.output) as i128 { return None; }
+    Some(answer as u64)
+}
+
+pub fn workspace(m: &Model) -> Vec<u64> uses alloc {
+    let mut v: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut v, 3*m.axes.len());
+    for i in 0usize..3*m.axes.len() { vec_push(&mut v, 0u64); }
+    v
+}
+
+pub fn predict(m: &Model, row: &[u64]) -> Option<u64> uses alloc {
+    let mut work = workspace(&m);
+    evaluate(&m, &row, false, &mut work)
+}
+
+pub fn lookup(m: &Model, point: &[u64]) -> Option<u64> uses alloc {
+    let mut work = workspace(&m);
+    evaluate(&m, &point, true, &mut work)
+}

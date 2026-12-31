@@ -1,6 +1,8 @@
 #!/bin/sh
 # Rebuild the probe orders and compare them with the checked-in tables. Then
-# rerun the sampler panels against their recorded results.
+# rerun the sampler panels against their recorded results. The checks of the
+# learner itself are in ../plane/check.sh.
+# check.sh [SEED]
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd "$here/../../.." && pwd -P)
@@ -9,13 +11,14 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-radial-check.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 jobs=''
-for mode in cover cover-tests first first-tests panel panel-tests; do
+for mode in cover cover-tests first first-tests panel panel-tests thin thin-tests; do
     sh "$here/build.sh" "$seed" "$tmp/$mode" "$mode" & jobs="$jobs $!"
 done
 for job in $jobs; do wait "$job"; done
 "$tmp/cover-tests"
 "$tmp/first-tests"
 "$tmp/panel-tests"
+"$tmp/thin-tests"
 
 # Run the independent generators together and require each to succeed.
 "$tmp/cover" > "$tmp/plan" & plan=$!
@@ -29,8 +32,9 @@ for job in $jobs; do wait "$job"; done
 "$tmp/panel" --paths --models > "$tmp/paths.csv" 2> "$tmp/paths.log" & paths=$!
 "$tmp/panel" --holdout --models --cap=68 --trace > "$tmp/holdout.csv" 2> "$tmp/holdout.log" & holdout=$!
 "$tmp/panel" --fresh --models --cap=96 --trace > "$tmp/fresh.csv" 2> "$tmp/fresh.log" & fresh=$!
+"$tmp/thin" --trace > "$tmp/thin.csv" 2> "$tmp/thin.log" & thin=$!
 for job in "$plan" "$order" "$csv" "$static" "$rows" "$table" "$clipped" \
-    "$small" "$paths" "$holdout" "$fresh"; do wait "$job"; done
+    "$small" "$paths" "$holdout" "$fresh" "$thin"; do wait "$job"; done
 cmp "$tmp/plan" "$here/plan.mkt"
 cmp "$tmp/order" "$here/order.mkt"
 cmp "$tmp/clipped" "$here/clipped.mkt"
@@ -57,6 +61,23 @@ sed -n '3,$p' "$tmp/first.table" | tr -cs '0-9' '\n' | sed '/^$/d' | cmp - "$tmp
 # reference that keeps all centers, degrees and quadratic forms.
 [ "$(cksum < "$tmp/small.csv")" = '3961979505 94811' ]
 [ "$(cksum < "$tmp/small.log")" = '3919039389 59137' ]
+
+# The searches for thin bands, as matched by a separate implementation that
+# lists every band again with other data structures. The band of case 1 is
+# wider than the search assumes. Its labels agree on a simpler function,
+# which is why only a contract or a full comparison can accept a result.
+[ "$(cksum < "$tmp/thin.log")" = '261259503 38902' ]
+cmp "$tmp/thin.csv" - <<'BANDS'
+case,probes,first,cover,split,boundary,fit,stop,errors
+0,512,0,512,0,0,0,budget,80
+1,116,72,72,43,1,0,minimal-agreement,1491
+2,396,372,372,22,2,0,minimal-agreement,0
+3,68,23,23,23,3,19,minimal-agreement,0
+4,348,328,328,17,2,1,minimal-agreement,0
+5,50,32,32,18,0,0,minimal-agreement,0
+6,115,77,77,25,2,11,minimal-agreement,0
+7,526,500,500,24,2,0,minimal-agreement,0
+BANDS
 
 # The published table for examples/learn-radial. Give the function, first
 # exact prefix, probes used, degree, number of cutoffs and center.
@@ -132,4 +153,6 @@ reject "$tmp/panel" --cap=
 reject "$tmp/panel" --cap=8 --cap=9
 reject "$tmp/panel" --unknown-long-option
 reject "$tmp/panel" ''
+reject "$tmp/thin" --tracing
+reject "$tmp/thin" --trace extra
 echo "radial probe orders and panels match"

@@ -1,0 +1,191 @@
+; Unbounded mutual recursion. I, W, C and Q stand for completed infer,
+; head, positive equal and check calls. A program may call *any* of the
+; four relations, but only on smaller call trees. The archive APP arm
+; calls the check program again. The LET arms recur on opened syntax.
+(def MrTrace (-> KRel KRel KG MsDecode MsInfer MsEqual MsWord MsWord MsState Prop)
+  (fn I KRel C KRel g KG d MsDecode i MsInfer e MsEqual x MsWord a MsWord s MsState
+    (And
+      (Pi v MsWord u MsState (-> (i x s v u)
+        (And (I g (d s x) (d u v)) (MsUnchanged d a s u))))
+      (Pi y MsWord z MsWord u MsState b Prop t MsState
+        (-> (e y z u b t) b (C g (d u y) (d u z)))))))
+(def MrGuard (-> MsProgram KRel KRel KRel Prop)
+  (fn P MsProgram I KRel C KRel Q KRel
+    (Pi g KG d MsDecode i MsInfer e MsEqual x MsWord a MsWord s MsState t MsState
+      (-> (MrTrace I C g d i e x a s) (P i e x a s t) (Q g (d s x) (d s a))))))
+(def MrApp (-> MfAppCode KRel KRel KRel Prop)
+  (fn P MfAppCode I KRel W KRel test KRel (Pi g KG x KT y KT z KT
+    (-> (P (I g) (W g) (test g) MfGraphOpen x y z) (I g (KApp x y) z)))))
+(def MrLet (-> KRel Prop)
+  (fn I KRel (Pi g KG x KT y KT z KT
+    (-> (MfSmallLet (I g) MfGraphOpen x y z) (I g (KLet x y) z)))))
+(def MrLocal (-> KRel KRel Prop)
+  (fn I KRel Q KRel (Pi g KG sort MfResult none Prop x KT y KT z KT ty KT
+    (-> (MfArchiveLet (I g) (Q g) sort MfGraphOpen none x y z ty) (I g (KLet y z) ty)))))
+(def MrRules (-> KSig KRel KRel KRel KRel Prop)
+  (fn D KSig I KRel W KRel C KRel Q KRel (Pi p Prop (-> (->
+    (MeRules D I W C) (MrGuard MsSmall I C Q) (MrGuard MsArchive I C Q)
+    (MrApp MfSmallApp I W C) (MrApp MfArchiveApp I W Q)
+    (MrLet I) (MrLocal I Q) (MlBinders I W) p) p))))
+(def MrRun (-> KSig KRel)
+  (fn D KSig g KG x KT a KT (Pi I KRel W KRel C KRel Q KRel
+    (-> (MrRules D I W C Q) (Q g x a)))))
+(def MrInf (-> KSig KRel)
+  (fn D KSig g KG x KT a KT (Pi I KRel W KRel C KRel Q KRel
+    (-> (MrRules D I W C Q) (I g x a)))))
+(def MrReduce (-> KSig KRel)
+  (fn D KSig g KG x KT y KT (Pi I KRel W KRel C KRel Q KRel
+    (-> (MrRules D I W C Q) (W g x y)))))
+(def MrCompare (-> KSig KRel)
+  (fn D KSig g KG x KT y KT (Pi I KRel W KRel C KRel Q KRel
+    (-> (MrRules D I W C Q) (C g x y)))))
+; Every handle is read in the correct state, including the fresh
+; inferred type at u. Equality can be queried in either orientation.
+(thm MrSmallGuard
+  (Pi I KRel E KRel (-> (KConv I E) (KSym E) (MrGuard MsSmall I E I)))
+  (fn I KRel E KRel conv (KConv I E) sym (KSym E)
+    g KG d MsDecode i MsInfer e MsEqual x MsWord a MsWord s MsState t MsState
+    calls (MrTrace I E g d i e x a s) seq (MsSmall i e x a s t)
+    (let G (I g (d s x) (d s a))
+      (calls G (fn ih (Pi v MsWord u MsState (-> (i x s v u)
+              (And (I g (d s x) (d u v)) (MsUnchanged d a s u))))
+          eh (Pi y MsWord z MsWord u MsState b Prop w MsState
+            (-> (e y z u b w) b (E g (d u y) (d u z))))
+        (seq G (fn v MsWord u MsState got (i x s v u)
+          rest (MsTest (e a v) (fn b Prop (MsIf b MsReturn MsFail)) u t)
+          (rest G (fn b Prop w MsState cmp (e a v u b w) pass (MsIf b MsReturn MsFail w t)
+            (ih v u got G (fn typed (I g (d s x) (d u v)) stable (MsUnchanged d a s u)
+              (stable (I g (d s x))
+                (conv g (d s x) (d u v) (d u a) typed
+                  (sym g (d u a) (d u v) (eh a v u b w cmp (MsGuard b w t pass))))))))))))))))
+(thm MrArchiveGuard
+  (Pi I KRel E KRel (-> (KConv I E) (MrGuard MsArchive I E I)))
+  (fn I KRel E KRel conv (KConv I E)
+    g KG d MsDecode i MsInfer e MsEqual x MsWord a MsWord s MsState t MsState
+    calls (MrTrace I E g d i e x a s) seq (MsArchive i e x a s t)
+    (let G (I g (d s x) (d s a))
+      (calls G (fn ih (Pi v MsWord u MsState (-> (i x s v u)
+              (And (I g (d s x) (d u v)) (MsUnchanged d a s u))))
+          eh (Pi y MsWord z MsWord u MsState b Prop w MsState
+            (-> (e y z u b w) b (E g (d u y) (d u z))))
+        (seq G (fn v MsWord u MsState got (i x s v u)
+          rest (MsTest (e v a) (fn b Prop (MsIf b MsReturn MsFail)) u t)
+          (rest G (fn b Prop w MsState cmp (e v a u b w) pass (MsIf b MsReturn MsFail w t)
+            (ih v u got G (fn typed (I g (d s x) (d u v)) stable (MsUnchanged d a s u)
+              (stable (I g (d s x))
+                (conv g (d s x) (d u v) (d u a) typed
+                  (eh v a u b w cmp (MsGuard b w t pass)))))))))))))))
+(def MrT (-> KH KRel) (fn h KH (KIn (KDen h) (KStack h))))
+(def MrE (-> KH KRel) (fn h KH (KMatch (KDen h) (KStack h))))
+(thm MrTyping (Pi h KH g KG r V (-> (KStack h g r) (MfBelow (MrT h g) (MfIn h r))))
+  (fn h KH g KG r V fit (KStack h g r) x KT a KT step (MrT h g x a) (step r fit)))
+(thm MrConversion (Pi h KH g KG r V (-> (KStack h g r) (MfBelow (MrE h g) (MfEq h r))))
+  (fn h KH g KG r V fit (KStack h g r) x KT a KT step (MrE h g x a) (step r fit)))
+(thm MrInvariant
+  (-> VTheory BiInj BiSep BiKeys (Pi h KH D KSig
+    (-> (KHierarchy h) (KConstants (KDen h) (KStack h) D)
+        (MrRules D (MrT h) (MrE h) (MrE h) (MrT h)))))
+  (fn th VTheory inj BiInj sep BiSep keys BiKeys h KH D KSig
+      rank (KHierarchy h) base (KConstants (KDen h) (KStack h) D)
+    (let I (MrT h) (let E (MrE h) (let o MfGraphOpen
+    (let sub (MfOpenOk th inj sep keys h)
+    (let conv (KSoundConv (KDen h) (KStack h))
+    (fn p Prop cases (-> (MeRules D I E E) (MrGuard MsSmall I E I) (MrGuard MsArchive I E I)
+        (MrApp MfSmallApp I E E) (MrApp MfArchiveApp I E I) (MrLet I) (MrLocal I I) (MlBinders I E) p)
+      (cases
+        (MeRefinement D I E
+          (KInvariant th (KDen h) (KStack h) h D rank (KBuildModel th h) base))
+        (MrSmallGuard I E conv
+          (fn g KG x KT y KT eq (E g x y) r V fit (KStack h g r)
+            (VSym (KDen h x r) (KDen h y r) (eq r fit))))
+        (MrArchiveGuard I E conv)
+        (fn g KG x KT y KT z KT step (MfSmallApp (I g) (E g) (E g) o x y z) r V fit (KStack h g r)
+          (MfSmallApply th h o sub r (I g) (E g) (E g)
+            (MrTyping h g r fit) (MrConversion h g r fit) (MrConversion h g r fit) x y z step))
+        (fn g KG x KT y KT z KT step (MfArchiveApp (I g) (E g) (I g) o x y z) r V fit (KStack h g r)
+          (MfArchiveApply th h o sub r (I g) (E g) (I g)
+            (MrTyping h g r fit) (MrConversion h g r fit) (MrTyping h g r fit) x y z step))
+        (fn g KG x KT y KT z KT step (MfSmallLet (I g) o x y z) r V fit (KStack h g r)
+          (MfSmallLocal h o sub r (I g) (MrTyping h g r fit) x y z step))
+        (fn g KG sort MfResult none Prop x KT y KT z KT ty KT
+            step (MfArchiveLet (I g) (I g) sort o none x y z ty) r V fit (KStack h g r)
+          (MfArchiveLocal h o sub r (I g) (MrTyping h g r fit)
+            (I g) sort none x y z ty step))
+        (MlForms th inj sep keys h rank))))))))))
+
+; Replay a finite sequence of transparent definitions and sealed
+; theorems. The latter use the actual split into inference of the
+; declared type's type and reduction of that result to Sort 0.
+(type MrPred (-> KsTable Prop))
+(def MrDef (-> MrPred Prop)
+  (fn P MrPred (Pi T KsTable x KT a KT
+    (-> (P T) (MrRun (KsLookup T) KNil x a) (P (KsInsert T x a))))))
+(def MrSeal (-> MrPred Prop)
+  (fn P MrPred (Pi T KsTable x KT a KT ty KT
+    (-> (P T) (MrInf (KsLookup T) KNil a ty) (MrReduce (KsLookup T) KNil ty (KSort UvZero))
+        (MrRun (KsLookup T) KNil x a) (P (KsInsert T (KsLiteral VEmpty) a))))))
+(def MrReach (-> KsTable MrPred)
+  (fn base KsTable T KsTable (Pi P MrPred (-> (P base) (MrDef P) (MrSeal P) (P T)))))
+(def MrValid (-> KH MrPred) (fn h KH T KsTable (T (KsMember h))))
+(def MrAt (-> KH MrPred)
+  (fn h KH T KsTable (MrRules (KsLookup T) (MrT h) (MrE h) (MrE h) (MrT h))))
+(thm MrTables
+  (-> VTheory BiInj BiSep BiKeys (Pi h KH (-> (KHierarchy h)
+    (Pi base KsTable T KsTable (-> (MrValid h base) (MrReach base T) (MrValid h T))))))
+  (fn th VTheory inj BiInj sep BiSep keys BiKeys h KH rank (KHierarchy h)
+      base KsTable T KsTable start (MrValid h base) seq (MrReach base T)
+    (let I (MrT h) (let E (MrE h) (let R (KsMember h)
+    (let inv (fn prev KsTable ok (MrValid h prev)
+        (MrInvariant th inj sep keys h (KsLookup prev) rank (KsConstants h prev ok)))
+    (seq (MrValid h) start
+      (fn prev KsTable x KT a KT ok (MrValid h prev) run (MrRun (KsLookup prev) KNil x a)
+        (pair (prev R) (R x a) ok (run I E E I (inv prev ok))))
+      (fn prev KsTable x KT a KT ty KT ok (MrValid h prev)
+          infer (MrInf (KsLookup prev) KNil a ty)
+          reduce (MrReduce (KsLookup prev) KNil ty (KSort UvZero))
+          run (MrRun (KsLookup prev) KNil x a)
+        (let rules (inv prev ok)
+          (pair (prev R) (R (KsLiteral VEmpty) a) ok
+            (KsSealed th h rank x a (run I E E I rules)
+              (KSoundConv (KDen h) (KStack h) KNil a ty (KSort UvZero)
+                (infer I E E I rules) (reduce I E E I rules)))))))))))))
+(thm MrReplay
+  (-> VTheory VInfinity VChoice BiInj BiSep BiKeys (Pi h KH T KsTable
+    (-> (KHierarchy h) (mem VInfinite (KsType h)) (MrReach (KsStart (KsType h)) T)
+      (MrAt h T))))
+  (fn th VTheory inf VInfinity choice VChoice inj BiInj sep BiSep keys BiKeys
+      h KH T KsTable rank (KHierarchy h) bound (mem VInfinite (KsType h))
+      seq (MrReach (KsStart (KsType h)) T)
+    (MrInvariant th inj sep keys h (KsLookup T) rank (KsConstants h T
+      (MrTables th inj sep keys h rank (KsStart (KsType h)) T
+        (KsBase th inf choice h rank bound) seq)))))
+(def MrAll (-> KH KsTable Prop)
+  (fn h KH T KsTable (Pi g KG x KT y KT
+    (And (And (-> (MrInf (KsLookup T) g x y) (MrT h g x y))
+              (-> (MrRun (KsLookup T) g x y) (MrT h g x y)))
+         (And (-> (MrReduce (KsLookup T) g x y) (MrE h g x y))
+              (-> (MrCompare (KsLookup T) g x y) (MrE h g x y)))))))
+(thm MrSound
+  (-> VTheory VInfinity VChoice BiInj BiSep BiKeys (Pi h KH T KsTable
+    (-> (KHierarchy h) (mem VInfinite (KsType h)) (MrReach (KsStart (KsType h)) T)
+      (MrAll h T))))
+  (fn th VTheory inf VInfinity choice VChoice inj BiInj sep BiSep keys BiKeys
+      h KH T KsTable rank (KHierarchy h) bound (mem VInfinite (KsType h))
+      seq (MrReach (KsStart (KsType h)) T) g KG x KT y KT
+    (let D (KsLookup T) (let I (MrT h) (let E (MrE h)
+    (let rules (MrReplay th inf choice inj sep keys h T rank bound seq)
+    (let A (-> (MrInf D g x y) (I g x y)) (let B (-> (MrRun D g x y) (I g x y))
+    (let C (-> (MrReduce D g x y) (E g x y)) (let F (-> (MrCompare D g x y) (E g x y))
+      (pair (And A B) (And C F)
+        (pair A B (fn m (MrInf D g x y) (m I E E I rules)) (fn m (MrRun D g x y) (m I E E I rules)))
+        (pair C F (fn m (MrReduce D g x y) (m I E E I rules)) (fn m (MrCompare D g x y) (m I E E I rules))))))))))))))
+(thm MrNoFalse
+  (-> VTheory VInfinity VChoice BiInj BiSep BiKeys (Pi h KH T KsTable
+    (-> (KHierarchy h) (mem VInfinite (KsType h)) (MrReach (KsStart (KsType h)) T)
+      (Pi x KT (Not (MrRun (KsLookup T) KNil x KAbsurd))))))
+  (fn th VTheory inf VInfinity choice VChoice inj BiInj sep BiSep keys BiKeys
+      h KH T KsTable rank (KHierarchy h) bound (mem VInfinite (KsType h))
+      seq (MrReach (KsStart (KsType h)) T) x KT run (MrRun (KsLookup T) KNil x KAbsurd)
+    (KAbsurdEmpty th (KDen h) (KStack h) h rank (KBuildModel th h) VEmpty (KDen h x VEmpty)
+      (run (MrT h) (MrE h) (MrE h) (MrT h)
+        (MrReplay th inf choice inj sep keys h T rank bound seq) VEmpty (VRefl VEmpty)))))

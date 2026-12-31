@@ -1,0 +1,231 @@
+// Text helpers shared by the certificate modules (cert_*).
+//
+// Interface
+//   put, byte, cell, number, signed, fixed    append to a vector
+//   copy, fill                                build a fresh text or message
+//   word, line, word_index                    fixed name tables
+//   scalar, scalar_size, put_scalar           one UTF-8 scalar at an offset
+//   is_control, is_space                      char::is_control, char::is_whitespace
+//   put_debug_char, put_escaped               the escapes used inside messages
+//   is_digit, is_letter, has
+//   List, list, push, entry, entries          a list of texts
+//
+// As in selfhost/base/diag.mkt an append aborts when memory is exhausted, so
+// no problem is ever dropped. The scalar functions expect valid UTF-8, which
+// every reader checks first.
+
+use std::bytes::equal;
+use std::byte_index::compare;
+
+// No postcondition over old(out) here. A checked build would snapshot the
+// whole buffer for every fragment.
+pub fn put(out: &mut Vec<u8>, part: &[u8]) uses alloc {
+    let room = vec_try_reserve(&mut out,part.len());
+    assert room;
+    vec_extend_from_slice(&mut out,&part);
+}
+
+pub fn byte(out: &mut Vec<u8>, value: u8) uses alloc {
+    let room = vec_try_reserve(&mut out,1);
+    assert room;
+    vec_push(&mut out,value);
+}
+
+pub fn cell(out: &mut Vec<usize>, value: usize) uses alloc {
+    let room = vec_try_reserve(&mut out,1);
+    assert room;
+    vec_push(&mut out,value);
+}
+
+pub fn number(out: &mut Vec<u8>, value: u64) uses alloc {
+    let mut unit = 1u64;
+    while value/unit > 9 { unit *= 10; }
+    while unit > 0 {
+        byte(&mut out,(48+value/unit%10) as u8);
+        unit /= 10;
+    }
+}
+
+pub fn signed(out: &mut Vec<u8>, value: i64) uses alloc {
+    if value >= 0 { number(&mut out,value as u64); return; }
+    byte(&mut out,45);
+    // The magnitude of i64::MIN does not fit in i64.
+    number(&mut out,(0-(value+1)) as u64+1);
+}
+
+/// Eight bytes in big-endian order, so that byte order is numeric order.
+pub fn fixed(out: &mut Vec<u8>, value: usize) uses alloc {
+    let mut shift = 64u32;
+    while shift > 0 {
+        shift -= 8;
+        byte(&mut out,((value >> shift) & 255) as u8);
+    }
+}
+
+pub fn copy(part: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,&part);
+    out
+}
+
+/// The template with its first `{}` replaced by a, the second by b and the
+/// third by c.
+pub fn fill(template: &[u8], a: &[u8], b: &[u8], c: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut n = 0usize;
+    while i+1 < template.len() {
+        if template[i] == 123 && template[i+1] == 125 {
+            put(&mut out,&template[start..i]);
+            if n == 0 { put(&mut out,&a); } else if n == 1 { put(&mut out,&b); } else { put(&mut out,&c); }
+            n += 1;
+            i += 2;
+            start = i;
+        } else { i += 1; }
+    }
+    put(&mut out,&template[start..template.len()]);
+    out
+}
+
+/// Whether part occurs in s.
+pub fn has(s: &[u8], part: &[u8]) -> bool {
+    if part.len() > s.len() { return false; }
+    for i in 0usize..s.len()-part.len()+1 {
+        if compare(&s[i..i+part.len()],&part) == 0 { return true; }
+    }
+    false
+}
+
+pub struct List { pool: Vec<u8>, ends: Vec<usize> }
+
+pub fn list() -> List uses alloc { List { pool: vec_new(), ends: vec_new() } }
+
+pub fn push(l: &mut List, words: &[u8]) uses alloc {
+    put(&mut l.pool,&words);
+    let end = l.pool.len();
+    cell(&mut l.ends,end);
+}
+
+pub fn entries(l: &List) -> usize { l.ends.len() }
+
+pub fn entry(l: &List, i: usize) -> Vec<u8> uses alloc {
+    let start = if i == 0 { 0usize } else { l.ends[i-1] };
+    copy(&l.pool[start..l.ends[i]])
+}
+
+// Name tables are single literals, separated by spaces or by line ends.
+pub fn word(table: &[u8], index: usize) -> Vec<u8> uses alloc { piece(&table,32,index) }
+
+pub fn line(table: &[u8], index: usize) -> Vec<u8> uses alloc { piece(&table,10,index) }
+
+fn piece(table: &[u8], mark: u8, index: usize) -> Vec<u8> uses alloc {
+    let mut start = 0usize;
+    let mut left = index;
+    for i in 0usize..table.len()+1 {
+        if i == table.len() || table[i] == mark {
+            if left == 0 { return copy(&table[start..i]); }
+            left -= 1;
+            start = i+1;
+        }
+    }
+    vec_new()
+}
+
+pub fn word_index(table: &[u8], name: &[u8]) -> Option<usize> {
+    let mut start = 0usize;
+    let mut index = 0usize;
+    for i in 0usize..table.len()+1 {
+        if i == table.len() || table[i] == 32 {
+            if equal(&table[start..i],&name) { return Some(index); }
+            index += 1;
+            start = i+1;
+        }
+    }
+    None
+}
+
+pub fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+pub fn is_letter(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+
+pub fn scalar_size(s: &[u8], at: usize) -> usize {
+    if at >= s.len() { return 0; }
+    let b = s[at];
+    let size = if b < 128 { 1usize } else if b < 224 { 2usize } else if b < 240 { 3usize } else { 4usize };
+    if size > s.len()-at { return s.len()-at; }
+    size
+}
+
+pub fn scalar(s: &[u8], at: usize) -> u32 {
+    let size = scalar_size(&s,at);
+    if size == 0 { return 0; }
+    let b = s[at] as u32;
+    if size == 1 { return b; }
+    let mut v = if size == 2 { b & 31 } else if size == 3 { b & 15 } else { b & 7 };
+    for i in 1usize..size { v = (v << 6) | ((s[at+i] as u32) & 63); }
+    v
+}
+
+pub fn put_scalar(out: &mut Vec<u8>, c: u32) uses alloc {
+    if c < 128 { byte(&mut out,c as u8); return; }
+    if c < 2048 {
+        byte(&mut out,(192 | (c >> 6)) as u8);
+        byte(&mut out,(128 | (c & 63)) as u8);
+        return;
+    }
+    if c < 65536 { byte(&mut out,(224 | (c >> 12)) as u8); }
+    else {
+        byte(&mut out,(240 | (c >> 18)) as u8);
+        byte(&mut out,(128 | ((c >> 12) & 63)) as u8);
+    }
+    byte(&mut out,(128 | ((c >> 6) & 63)) as u8);
+    byte(&mut out,(128 | (c & 63)) as u8);
+}
+
+pub fn is_control(c: u32) -> bool { c < 32 || (c >= 127 && c < 160) }
+
+// The Unicode White_Space property.
+pub fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xa0 || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029
+        || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+fn put_code(out: &mut Vec<u8>, c: u32) uses alloc {
+    put(&mut out,b"\\u{");
+    let room = std::hex::append_u64(&mut out,c as u64);
+    assert room;
+    put(&mut out,b"}");
+}
+
+// Quotes are escaped as they are inside the quoting that surrounds them.
+fn put_debug(out: &mut Vec<u8>, c: u32, single: bool, double: bool) uses alloc {
+    if c == 0 { put(&mut out,b"\\0"); return; }
+    if c == 9 { put(&mut out,b"\\t"); return; }
+    if c == 10 { put(&mut out,b"\\n"); return; }
+    if c == 13 { put(&mut out,b"\\r"); return; }
+    if c == 92 || (c == 39 && single) || (c == 34 && double) {
+        byte(&mut out,92);
+        byte(&mut out,c as u8);
+        return;
+    }
+    if !std::unicode::printable(c) { put_code(&mut out,c); return; }
+    put_scalar(&mut out,c);
+}
+
+/// One character between single quotes, with controls spelled as escapes.
+pub fn put_debug_char(out: &mut Vec<u8>, c: u32) uses alloc {
+    byte(&mut out,39);
+    put_debug(&mut out,c,true,false);
+    byte(&mut out,39);
+}
+
+/// Text with controls, quotes and backslashes spelled as escapes.
+pub fn put_escaped(out: &mut Vec<u8>, s: &[u8]) uses alloc {
+    let mut i = 0usize;
+    while i < s.len() decreases s.len()-i {
+        put_debug(&mut out,scalar(&s,i),true,true);
+        i += scalar_size(&s,i);
+    }
+}

@@ -1,5 +1,6 @@
 mod recordings;
 mod real;
+mod elementary;
 mod draws;
 mod heap;
 mod search;
@@ -13,7 +14,18 @@ mod score;
 mod region;
 mod lag;
 mod learned;
+mod counts;
+mod budgeted;
+mod packed;
+mod phases;
+mod tuned;
+mod walk;
 mod staged;
+mod fields;
+mod prefix;
+mod ledger;
+mod ridge;
+mod feedback;
 
 fn zeros(n: usize) -> Vec<usize> uses alloc {
     let mut out: Vec<usize> = vec_new();
@@ -321,3 +333,87 @@ fn runs(row: &[u64], len: usize, minimum: bool) {
 }
 
 fn main() {}
+
+// A sensor that fails now and then. The same time is read again.
+#[test]
+fn searches_can_read_a_device_one_step_at_a_time() uses alloc {
+    let len = 60usize;
+    let mut row: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut row, len);
+    for i in 0usize..len { vec_push(&mut row, draws::mix(i as u64) % 200 + 20); }
+    let orders = [search::RANDOM, search::BLOCKS, search::FORWARD];
+    for side in 0usize..2 { for k in 0usize..3 { for budget in 1usize..61 {
+        let mut p = search::policy(side == 1, 1 + budget / 2, budget, 5);
+        p.order = orders[k];
+        let mut expected = zeros(len);
+        let whole = search::run(&row, 0, len, p, &mut expected);
+        let mut trace = zeros(len);
+        let mut s = search::start(len, p);
+        while search::more(&s) {
+            let time = search::next(&mut s, &trace);
+            let calls = s.report.calls;
+            assert !search::tell(&mut s, time, search::LIMIT + 1, &mut trace);
+            assert s.report.calls == calls && search::more(&s);
+            assert search::tell(&mut s, time, row[time], &mut trace);
+        }
+        assert s.report.calls == whole.calls && s.report.time == whole.time && s.report.score == whole.score;
+        assert s.report.uniform == whole.uniform && s.report.stop == whole.stop && s.report.gap == whole.gap;
+        for i in 0usize..whole.calls { assert trace[i] == expected[i]; }
+    } } }
+    let mut order = zeros(len);
+    let whole = bounded::run(&row, 0, len, false, 40, 200, 0, &mut order);
+    let mut s = bounded::start(len, false, 40, 200, 0);
+    while bounded::more(&s) {
+        let time = bounded::next(&s);
+        assert time == order[s.report.calls] && !bounded::tell(&mut s, 257) && bounded::next(&s) == time;
+        assert bounded::tell(&mut s, row[time]);
+    }
+    assert s.report.calls == whole.calls && s.report.score == whole.score && s.report.gap == whole.gap;
+}
+
+// Floating-point readings use the same steps as counts.
+#[test]
+fn a_device_can_return_any_finite_number() uses alloc {
+    let len = 90usize;
+    let mut values: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut values, len);
+    for i in 0usize..len {
+        // Small steps around zero, with ties.
+        let size = real::div(real::f(draws::mix((i / 2) as u64) as usize % 1000), real::f(7));
+        vec_push(&mut values, if i % 3 == 0 { real::neg(size) } else { size });
+    }
+    let ranks = recorded::ranks(&values);
+    for side in 0usize..2 { for budget in 1usize..91 {
+        let mut p = search::policy(side == 1, 1 + budget / 3, budget, 9);
+        p.limit = len as u64 + 1;
+        let mut expected = zeros(len);
+        let whole = search::run(&ranks, 0, len, p, &mut expected);
+        p.limit = search::NONE - 1;
+        let mut trace = zeros(len);
+        let mut s = search::start(len, p);
+        while search::more(&s) {
+            let time = search::next(&mut s, &trace);
+            assert search::tell(&mut s, time, recorded::key(values[time]), &mut trace);
+        }
+        assert s.report.time == whole.time && s.report.calls == whole.calls;
+        for i in 0usize..budget { assert trace[i] == expected[i]; }
+        // Refinement in stages also takes one reading at a time.
+        let pilot = 1 + budget / 3;
+        walk::refine(side == 1, &ranks, pilot, 16, &mut expected[0usize..budget]);
+        let mut w = walk::new(len, budget);
+        for i in 0usize..budget {
+            if i == pilot { walk::stage(&mut w, 16, budget - pilot); }
+            let mut time = if i < pilot { trace[i] } else { len };
+            while time == len {
+                time = walk::next(&mut w, &trace, budget - i);
+                if time == len {
+                    let step = walk::quarter(w.step);
+                    walk::stage(&mut w, step, budget - i);
+                }
+            }
+            trace[i] = time;
+            walk::record(&mut w, i, time, walk::score(side == 1, len, ranks[time]));
+            assert trace[i] == expected[i];
+        }
+    } }
+}

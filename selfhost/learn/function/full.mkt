@@ -1,0 +1,85 @@
+// Compare candidate decoders on their own rollouts and fit full-index
+// guards on the resulting states. The terminal observation participates
+// only in the guard, never in the error on the returned bytes.
+use fit::Best;
+
+fn store_program(tree: &mut [u64], candidate: &[u64]) {
+    tree[0] = candidate.len() as u64;
+    for i in 0usize..candidate.len() { tree[i+1] = candidate[i]; }
+}
+
+fn score(ctx: &[u8], labels: &[u8], lengths: &[usize], limits: &[usize], samples: usize,
+         symbolic: bool, model: &[u64], best: &mut Best, tree: &mut Vec<u64>)
+         -> Option<bool> uses alloc {
+    let width = model[0] as usize;
+    let channels = model[1] as usize;
+    let mut data: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut data,4*samples) { return None; }
+    let mut state = [0u64;86];
+    let mut row = [0u8;8];
+    let mut at = 0usize;
+    let mut loss = 0u128;
+    for i in 0usize..lengths.len() {
+        let cap = if limits.len() == 0 { sequence::DEFAULT_LIMIT } else { limits[i] };
+        let mut n = lengths[i];
+        if n < cap { n += 1; }
+        let start = i*width;
+        let context = ordering::pack(&ctx[start..start+width]);
+        if !rows::new(&model,&ctx[start..start+width],n,&mut state) { return None; }
+        for j in 0usize..n {
+            if !rows::next(&mut state,&mut row) { return None; }
+            if j < lengths[i] {
+                loss = fit::compare(&row[0..channels],&labels[at..at+channels],loss);
+                if loss >= best.loss { return Some(false); }
+                at += channels;
+            }
+            vec_push(&mut data,j as u64);
+            vec_push(&mut data,ordering::pack(&row[0..channels]));
+            vec_push(&mut data,context);
+            vec_push(&mut data,if j == lengths[i] { 1u64 } else { 0u64 });
+        }
+    }
+    if loss >= best.loss { return Some(false); }
+    let mut candidate: Vec<u64> = vec_new();
+    let found = rules::fit(&data,width,channels,symbolic,&mut candidate)?;
+    if !found { return Some(false); }
+    if !program::valid(&candidate,width,channels) { return None; }
+    let needed = candidate.len()+1;
+    if tree.len() < needed {
+        let extra = needed-tree.len();
+        if !vec_try_reserve(&mut tree,extra) { return None; }
+        for j in 0usize..extra { vec_push(&mut tree,0u64); }
+    }
+    store_program(&mut tree,&candidate);
+    best.loss = loss;
+    for i in 0usize..decoder::WORDS { best.model[i] = model[i]; }
+    Some(true)
+}
+
+// Keep proposal order identical to the comparison guard. In particular,
+// an initial context projection can separate empty examples even when
+// all observed first rows agree on a constant.
+pub fn consider(ctx: &[u8], labels: &[u8], lengths: &[usize], width: usize, channels: usize,
+                limits: &[usize], samples: usize, symbolic: bool, seen: &mut Vec<u8>, best: &mut Best,
+                tree: &mut Vec<u64>) -> Option<bool> uses alloc {
+    if fit::known(&ctx,&seen) { return Some(false); }
+    let mut first = [255u64;240];
+    first[0] = width as u64;
+    first[1] = channels as u64;
+    if !fit::train_rows(&ctx,&labels,&lengths,&mut first,true,false)
+        || !fit::train_rows(&ctx,&labels,&lengths,&mut first,false,true) { return None; }
+    let before = best.loss;
+    let mut model = [255u64;240];
+    for mode in 0usize..2 {
+        let distinct = terminal::transition(&ctx,&labels,&lengths,&first,mode == 1,&mut model)?;
+        if !distinct { continue; }
+        for offset in 0usize..(width+1) {
+            if offset != 0 && !terminal::project(&ctx,&labels,&lengths,&first,offset,&mut model) { continue; }
+            let better = score(&ctx,&labels,&lengths,&limits,samples,symbolic,&model,&mut best,&mut tree)?;
+            if better && best.loss == 0 { return Some(true); }
+        }
+    }
+    if !vec_try_reserve(&mut seen,ctx.len()) { return None; }
+    vec_extend_from_slice(&mut seen,&ctx);
+    Some(best.loss < before)
+}

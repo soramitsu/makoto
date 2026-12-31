@@ -1,7 +1,11 @@
 #!/bin/sh
 # Compile the trial worker, planner, inspector, live search or tests.
 set -eu
-[ "$#" -eq 2 ] || [ "$#" -eq 3 ] || exit 2
+if [ "${3:-}" = search-locked ]; then
+    [ "$#" -eq 6 ] || [ "$#" -eq 7 ] || exit 2
+else
+    [ "$#" -ge 2 ] && [ "$#" -le 4 ] || exit 2
+fi
 root=$(CDPATH='' cd "$(dirname "$0")/../../.." && pwd -P)
 seed=$1 out=$2
 if [ -e "$out" ] || [ -L "$out" ]; then
@@ -24,10 +28,10 @@ case $mode in
         standard="$json fs" ;;
     layout)
         entry=$learn/big/layout.mkt
-        standard='bytes hex little_endian utf8 json byte_writer' ;;
-    search|search-tests)
+        standard='bytes hex little_endian utf8 json byte_writer sha256 fs' ;;
+    search|search-basic|search-locked|search-tests)
         entry=$learn/big/search.mkt
-        standard="$json sha256 file_buffer file_snapshot path fs makoto_digest" ;;
+        standard="$json sha256 file_buffer file_snapshot path fs makoto_digest binary64" ;;
     plan|plan-tests)
         entry=$example/plan.mkt
         standard='binary64 bytes decimal fs csv byte_index big_endian statistics' ;;
@@ -37,8 +41,40 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-big.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 fixture=$root/examples/learn-minimize/scaling/big/layout
-if [ "$mode" = search-tests ]; then
-    { printf 'mod sample;\n'; cat "$entry"; } > "$tmp/main.mkt"
+compiler=$seed
+sources=$root/selfhost/src
+stage=${4:-}
+isolate=false
+case $mode in
+    search-basic) stage=$root/selfhost ;;
+    search-locked)
+        # Validate the exact stream that the linker will read. Do not
+        # reopen the original package after checking its source lock.
+        package=${MAKOTO_PACKAGE:-$root/target/selfhost/makoto-package}
+        compiler=${MAKOTO_CHECKED:-$root/target/selfhost/makoto-checked}
+        "$package" locked "$4" "$5" > "$tmp/frame"
+        "$seed" < "$tmp/frame" > /dev/null
+        shift 5
+        if [ "$#" -eq 2 ]; then isolate=true; fi ;;
+    layout|search|search-tests)
+        if [ -z "$stage" ]; then
+            stage=$tmp/development
+            action=compile
+            if [ "$mode" = layout ]; then action=sources; fi
+            sh "$root/selfhost/maintainer/signed-bytes/build.sh" "$seed" "$stage" "$action"
+        fi
+        sources=$stage/src ;;
+esac
+if [ "$mode" = search ] || [ "$mode" = search-tests ]; then
+    compiler=$stage/compiler
+    {
+        if [ "$mode" = search-tests ]; then printf 'mod sample;\n'; fi
+        printf 'mod window;\n'
+        cat "$entry"
+    } > "$tmp/main.mkt"
+elif [ "$mode" = search-locked ]; then
+    # Replace the example modules with the ones in the locked library.
+    sed '/^mod cost;$/,/^mod estimate;$/d' "$entry" > "$tmp/main.mkt"
 else
     cp "$entry" "$tmp/main.mkt"
 fi
@@ -46,14 +82,23 @@ modules=$(sed -n 's/^mod \([a-z_][a-z_0-9]*\);$/\1/p' "$tmp/main.mkt")
 for name in $modules; do
     case $mode:$name in
         layout*:lex|layout*:tokens|layout*:number|layout*:emit|layout*:modules|layout*:symbols)
-            file=$root/selfhost/src/$name.mkt
-            cp "$root/selfhost/src/$name.spec.mkt" "$tmp/" ;;
+            file=$sources/$name.mkt
+            cp "$sources/$name.spec.mkt" "$tmp/" ;;
         search*:journal) file=$learn/big/journal.mkt ;;
         *:journal) file=$learn/big/count.mkt ;;
         search*:score) file=$learn/big/lesson.mkt ;;
+        # The linked objective owns history, and the exact solver owns
+        # line and pool. Give the three fixed-width modules local names.
+        search*:fixed_history|search*:fixed_line|search*:fixed_pool|search*:point|search*:blocks|search*:regions|search*:schedule|search*:early|search*:later|search*:projection|search*:minimize)
+            sed 's/history::/fixed_history::/g; s/line::/fixed_line::/g' \
+                "$learn/${name#fixed_}.mkt" > "$tmp/$name.mkt"
+            continue ;;
         search-tests:sample)
             file=$fixture/sample.mkt
             cp "$fixture/sample.spec.mkt" "$tmp/" ;;
+        search*:estimate)
+            file=$root/examples/learn-minimize/guides/estimate.mkt
+            cp "$root/examples/learn-minimize/guides/estimate.spec.mkt" "$tmp/" ;;
         search*:cost)
             file=$root/examples/learn-bigint/src/cost.mkt
             cp "$root/examples/learn-bigint/src/cost.spec.mkt" "$tmp/" ;;
@@ -63,6 +108,12 @@ for name in $modules; do
         search*:meter)
             file=$root/examples/learn-general/src/meter.mkt
             cp "$root/examples/learn-general/src/meter.spec.mkt" "$tmp/" ;;
+        search*:samples|search*:network)
+            file=$root/examples/learn-shapes/src/$name.mkt
+            cp "$root/examples/learn-shapes/src/$name.spec.mkt" "$tmp/" ;;
+        search*:window|search*:history)
+            file=$root/examples/learn-recursive/src/$name.mkt
+            cp "$root/examples/learn-recursive/src/$name.spec.mkt" "$tmp/" ;;
         search*:pixels)
             file=$root/examples/metal-map/src/pixels.mkt
             cp "$root/examples/metal-map/src/pixels.spec.mkt" "$tmp/" ;;
@@ -92,14 +143,43 @@ for name in $modules; do
 done
 case $mode in
     search*)
+        if [ "$isolate" = true ]; then
+            # Only the locked guide uses a local socket pair. Propagate
+            # the seed's stream effect through its callers in this build.
+            for name in main score session run joint newton planes motion wander; do
+                sed -E -e '/^pub fn (predict|estimate_row|consult)\(/s/uses alloc \{/uses alloc, net {/' \
+                    -e '/table: &score::Inputs, start:/s/uses alloc \{/uses alloc, net {/' \
+                    -e 's/(uses [a-z, ]*io, fs, rand(, time)?) \{/\1, net {/' \
+                    "$tmp/$name.mkt" > "$tmp/with-channel"
+                mv "$tmp/with-channel" "$tmp/$name.mkt"
+            done
+            cat "$learn/big/isolated.mkt" >> "$tmp/score.mkt"
+        else
+            printf '\nfn prediction(s: &mut Source, a: &Source, x: &[BigInt]) -> Option<BigInt> uses alloc { evaluate(&a,&x) }\npub fn disconnect(s: &mut Source) {}\n' >> "$tmp/score.mkt"
+        fi ;;
+esac
+case $mode in
+    search-locked) ;;
+    search*)
         # These modules are self-contained. Hash the frozen files
         # before expansion, keeping existing cost::loss histories usable.
-        objectives='cost calibration meter pixels codec'
+        objectives='cost calibration meter pixels codec samples network history'
         set -- cost::loss cost::distance calibration::alignment calibration::level \
-            meter::score pixels::opaque codec::decode
+            meter::score pixels::opaque codec::decode samples::energy network::influence history::score
+        if [ "$mode" != search-basic ]; then
+            objectives="$objectives window"
+            set -- "$@" window::drift
+            cat "$learn/big/signed.mkt" >> "$tmp/score.mkt"
+        fi
         if [ "$mode" = search-tests ]; then
             objectives="$objectives sample"
-            set -- "$@" sample::read sample::last
+            set -- "$@" sample::read sample::last sample::second sample::twice
+            cat "$learn/big/model_tests.mkt" >> "$tmp/main.mkt"
+        fi
+        set -- "$@" --guides estimate::alignment estimate::high estimate::second samples::preview network::preview history::preview
+        if [ "$mode" != search-basic ]; then set -- "$@" window::preview; fi
+        if [ "$mode" = search-tests ]; then
+            set -- "$@" sample::outline sample::owned sample::direct sample::hidden sample::length
         fi
         for name in $objectives; do
             cat "$tmp/$name.mkt" "$tmp/$name.spec.mkt" > "$tmp/objective"
@@ -125,9 +205,17 @@ case $mode in
                 -f "$tmp/constants" "$tmp/cost.$ext" > "$tmp/expanded"
             mv "$tmp/expanded" "$tmp/cost.$ext"
         done
-        sh "$learn/big/build.sh" "$seed" "$tmp/layout" layout
+        sh "$learn/big/build.sh" "$seed" "$tmp/layout" layout "$stage"
+        # Build both halves from the frozen module whose digest we saved.
+        # The finite encoder admits at most eight readings per history.
+        mkdir "$tmp/original"
+        mv "$tmp/history.mkt" "$tmp/history.spec.mkt" "$tmp/original/"
+        printf 'mod history;\nfn main() {}\n' > "$tmp/original/main.mkt"
+        sh "$root/selfhost/input.sh" "$tmp/original" history > "$tmp/links"
+        "$tmp/layout" --link-body < "$tmp/links" > "$tmp/history.mkt"
+        "$tmp/layout" --link-spec < "$tmp/links" > "$tmp/history.spec.mkt"
         # shellcheck disable=SC2086
-        sh "$root/selfhost/input.sh" "$tmp" $objectives > "$tmp/objectives"
+        sh "$root/selfhost/input.sh" "$tmp" $objectives estimate > "$tmp/objectives"
         "$tmp/layout" "$@" < "$tmp/objectives" >> "$tmp/score.mkt"
         if [ "$mode" = search-tests ]; then
             cat "$fixture/checks.mkt" >> "$tmp/score.mkt"
@@ -136,12 +224,21 @@ esac
 # shellcheck disable=SC2086
 sh "$root/selfhost/maintainer/reference-input.sh" "$tmp/main.mkt" "$tmp/src" \
     $standard -- $modules > "$tmp/input"
-"$seed" < "$tmp/input" > "$tmp/driver.c"
+if [ "$mode" = search-locked ]; then
+    sh "$learn/big/build.sh" "$seed" "$tmp/layout" layout "$root/selfhost"
+    "$tmp/layout" --locked "$tmp/input" "$@" < "$tmp/frame" > "$tmp/linked"
+    mv "$tmp/linked" "$tmp/input"
+fi
+"$compiler" < "$tmp/input" > "$tmp/driver.c"
 case $mode in *tests) set -- -DMAKOTO_TEST ;; *) set -- ;; esac
 driver=$tmp/driver.c
 case $mode in
     search*)
-        sh "$learn/big/bind.sh" "$driver" "$tmp/bound.c"
+        if [ "$isolate" = true ]; then
+            sh "$learn/big/bind.sh" "$driver" "$tmp/bound.c" --guide
+        else
+            sh "$learn/big/bind.sh" "$driver" "$tmp/bound.c"
+        fi
         driver=$tmp/bound.c
         set -- "$@" -I "$learn/big" ;;
 esac

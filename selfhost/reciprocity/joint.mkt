@@ -1,0 +1,315 @@
+// Reader for monomorphic Makoto proof terms in an imported environment.
+// This is just a syntax translation. Every new definition, proof and goal
+// is submitted as a declaration to the normal dependent term checker.
+use graph::Graph;
+use universe::Levels;
+const SORT: usize = 1;
+const VAR: usize = 2;
+const CST: usize = 3;
+const PI: usize = 4;
+const LAM: usize = 5;
+const APP: usize = 6;
+const NUM: usize = 9;
+const LET: usize = 17;
+
+struct Reader {
+    cursor: usize,
+    names: Vec<usize>,
+    used: usize,
+    globals: usize,
+    checks: usize,
+    offset: usize,
+    limit: usize,
+    sorts: [usize;4],
+}
+fn skip(s: &[u8], p: &mut Reader) {
+    while p.cursor < s.len() {
+        let v = s[p.cursor];
+        if v == 59 {
+            while p.cursor < s.len() && s[p.cursor] != 10 { p.cursor += 1; }
+        } else if v == 32 || v == 9 || v == 10 || v == 13 { p.cursor += 1; }
+        else { break; }
+    }
+}
+
+fn accept(s: &[u8], p: &mut Reader, token: u8) -> bool {
+    skip(&s,&mut p);
+    if p.cursor >= s.len() || s[p.cursor] != token { return false; }
+    p.cursor += 1;
+    true
+}
+
+fn word(s: &[u8], p: &mut Reader) -> Option<usize> {
+    skip(&s,&mut p);
+    let start = p.cursor;
+    while p.cursor < s.len() {
+        let v = s[p.cursor];
+        if v <= 32 || v == 40 || v == 41 || v == 59 { break; }
+        if v > 126 || p.cursor-start >= 160 { return None; }
+        p.cursor += 1;
+    }
+    if p.cursor == start { return None; }
+    Some(start)
+}
+
+fn same(x: &[u8], y: &[u8]) -> bool {
+    if x.len() != y.len() { return false; }
+    for i in 0usize..x.len() {
+        if x[i] != y[i] { return false; }
+    }
+    true
+}
+
+fn keyword(x: &[u8]) -> usize {
+    if same(&x,b"Pi") { return PI; }
+    if same(&x,b"fn") { return LAM; }
+    if same(&x,b"let") { return LET; }
+    if same(&x,b"->") { return 99; }
+    0
+}
+
+fn builtin(x: &[u8]) -> bool {
+    same(&x,b"Prop") || same(&x,b"Type") || same(&x,b"Type1") || same(&x,b"Type2")
+        || (x[0] >= 48 && x[0] <= 57) || x[0] == 64 || keyword(&x) != 0
+}
+fn add_name(p: &mut Reader, start: usize, end: usize, t: usize) -> Option<()> uses alloc {
+    if p.used >= 200000 { return None; }
+    let i = 3*p.used;
+    if i == p.names.len() {
+        if !vec_try_reserve(&mut p.names,3) { return None; }
+        vec_push(&mut p.names,start);
+        vec_push(&mut p.names,end);
+        vec_push(&mut p.names,t);
+    } else {
+        p.names[i] = start;
+        p.names[i+1] = end;
+        p.names[i+2] = t;
+    }
+    p.used += 1;
+    Some(())
+}
+
+fn lookup(s: &[u8], p: &Reader, name: &[u8]) -> usize {
+    let mut i = p.used;
+    while i > 0 {
+        i -= 1;
+        let start = p.names[3*i];
+        let end = p.names[3*i+1];
+        if same(&s[start..end],&name) { return i; }
+    }
+    p.used
+}
+
+fn emit(g: &mut Graph, tag: usize, x: usize, y: usize, z: usize) -> Option<usize> uses alloc {
+    let at = graph::terms(&g);
+    if at >= 40000000 || !vec_try_reserve(&mut g.terms,4) { return None; }
+    vec_push(&mut g.terms,tag);
+    vec_push(&mut g.terms,x);
+    vec_push(&mut g.terms,y);
+    vec_push(&mut g.terms,z);
+    Some(at)
+}
+fn node(g: &mut Graph, k: usize, x: usize, y: usize) -> Option<usize> uses alloc {
+    emit(&mut g,k,x,y,0)
+}
+
+// An archive reference spells out its path and each universe, for
+// example @Eq.refl:1 or @Nat.rec:0. No implicit arguments are inserted.
+fn external(g: &mut Graph, p: &Reader, s: &[u8]) -> Option<usize> uses alloc {
+    let mut parent = 0usize;
+    let mut at = 1usize;
+    while true {
+        let start = at;
+        while at < s.len() && s[at] != 46 && s[at] != 58 { at += 1; }
+        let next = graph::imported(&g,parent,&s[start..at])?;
+        parent = next;
+        if at == s.len() || s[at] == 58 { break; }
+        at += 1;
+    }
+    let d = graph::name(&g,parent).decl;
+    if d == 0 { return None; }
+    let first = g.levels.len();
+    while at < s.len() {
+        at += 1;
+        if at == s.len() || s[at] < 48 || s[at] > 51 || g.levels.len()-first >= 31
+            || !vec_try_reserve(&mut g.levels,1) { return None; }
+        vec_push(&mut g.levels,p.sorts[(s[at]-48) as usize]);
+        at += 1;
+        if at < s.len() && s[at] != 44 { return None; }
+    }
+    let n = g.levels.len()-first;
+    if graph::decl(&g,d).count != n { return None; }
+    emit(&mut g,CST,parent,first,n)
+}
+
+fn atom(s: &[u8], p: &Reader, a: &mut Graph, name: &[u8]) -> Option<usize> uses alloc {
+    if name[0] == 64 { return external(&mut a,&p,&name); }
+    if same(&name,b"Prop") { return node(&mut a,SORT,0,0); }
+    if same(&name,b"Type") { return node(&mut a,SORT,p.sorts[1],0); }
+    if same(&name,b"Type1") { return node(&mut a,SORT,p.sorts[2],0); }
+    if same(&name,b"Type2") { return node(&mut a,SORT,p.sorts[3],0); }
+    if name[0] >= 48 && name[0] <= 57 {
+        if name.len() > 9 || (name[0] == 48 && name.len() > 1)
+            || !vec_try_reserve(&mut a.bytes,name.len()) { return None; }
+        let start = a.bytes.len();
+        for i in 0usize..name.len() {
+            if name[i] < 48 || name[i] > 57 { return None; }
+            vec_push(&mut a.bytes,name[i]);
+        }
+        return node(&mut a,NUM,start,name.len());
+    }
+    let i = lookup(&s,&p,&name);
+    if i >= p.used { return None; }
+    if i < p.globals { return node(&mut a,CST,p.names[3*i+2],0); }
+    node(&mut a,VAR,p.used-1-i,0)
+}
+
+// A binder introduces its name after its domain. The arrow notation
+// introduces a nameless binder, keeping all outer indices correct.
+fn parse(s: &[u8], p: &mut Reader, a: &mut Graph, mode: usize, depth: usize) -> Option<usize> uses alloc {
+    if depth > 1024 { return None; }
+    skip(&s,&mut p);
+    if p.cursor >= s.len() { return None; }
+    if mode != 0 {
+        let mut start = 0usize;
+        let mut end = 0usize;
+        if mode == 99 || mode == 98 {
+            let domain = parse(&s,&mut p,&mut a,0,depth+1)?;
+            skip(&s,&mut p);
+            if mode == 98 && p.cursor < s.len() && s[p.cursor] == 41 { return Some(domain); }
+            add_name(&mut p,0,0,0)?;
+            let codomain = parse(&s,&mut p,&mut a,98,depth+1)?;
+            p.used -= 1;
+            return node(&mut a,PI,domain,codomain);
+        } else {
+            let v = word(&s,&mut p)?;
+            start = v;
+            end = p.cursor;
+            if builtin(&s[start..end]) { return None; }
+        }
+        let ty = parse(&s,&mut p,&mut a,0,depth+1)?;
+        add_name(&mut p,start,end,0)?;
+        skip(&s,&mut p);
+        let saved = p.cursor;
+        if saved >= s.len() { return None; }
+        let mut last = mode == LET;
+        if s[saved] == 40 { last = true; }
+        if !last {
+            let check = word(&s,&mut p)?;
+            skip(&s,&mut p);
+            last = p.cursor < s.len() && s[p.cursor] == 41;
+            p.cursor = saved;
+        }
+        let next = if last { 0usize } else { mode };
+        let body = parse(&s,&mut p,&mut a,next,depth+1)?;
+        p.used -= 1;
+        return node(&mut a,mode,ty,body);
+    }
+    if !accept(&s,&mut p,40) {
+        let start = word(&s,&mut p)?;
+        return atom(&s,&p,&mut a,&s[start..p.cursor]);
+    }
+    skip(&s,&mut p);
+    if p.cursor >= s.len() { return None; }
+    if s[p.cursor] != 40 {
+        let start = word(&s,&mut p)?;
+        let k = keyword(&s[start..p.cursor]);
+        if k != 0 {
+            let term = parse(&s,&mut p,&mut a,k,depth+1)?;
+            if !accept(&s,&mut p,41) { return None; }
+            return Some(term);
+        }
+        p.cursor = start;
+    }
+    let mut t = parse(&s,&mut p,&mut a,0,depth+1)?;
+    let mut n = 0usize;
+    while !accept(&s,&mut p,41) {
+        if n >= 1024 { return None; }
+        let arg = parse(&s,&mut p,&mut a,0,depth+1)?;
+        let applied = node(&mut a,APP,t,arg)?;
+        t = applied;
+        n += 1;
+    }
+    if n == 0 { return None; }
+    Some(t)
+}
+
+fn declaration(s: &[u8], p: &mut Reader, g: &mut Graph, checks: bool) -> Option<()> uses alloc {
+    if !accept(&s,&mut p,40) { return None; }
+    let pos = word(&s,&mut p)?;
+    let sealed = same(&s[pos..p.cursor],b"thm");
+    let check = same(&s[pos..p.cursor],b"check");
+    if check != checks || (!check && !sealed && !same(&s[pos..p.cursor],b"def")) { return None; }
+    let start = word(&s,&mut p)?;
+    let end = p.cursor;
+    p.offset = start;
+    p.limit = end;
+    if builtin(&s[start..end]) { return None; }
+    let id = lookup(&s,&p,&s[start..end]);
+    if (id != p.used) != check { return None; }
+    let ty = parse(&s,&mut p,&mut g,0,0)?;
+    let mut value = 0usize;
+    if check {
+        let name = p.names[3*id+2];
+        if graph::decl(&g,graph::name(&g,name).decl).tag != 5 { return None; }
+        let v = node(&mut g,CST,name,0)?;
+        value = v;
+    } else {
+        let v = parse(&s,&mut p,&mut g,0,0)?;
+        value = v;
+    }
+    if !accept(&s,&mut p,41) || p.used != p.globals { return None; }
+    let index = graph::define(&mut g,&s[start..end],ty,value,sealed || check)?;
+    if check { p.checks += 1; }
+    else {
+        add_name(&mut p,start,end,index)?;
+        p.globals += 1;
+    }
+    Some(())
+}
+
+// Keep the same three distinct input sections as the small kernel.
+pub fn append(g: &mut Graph, l: &mut Levels) -> Option<usize> uses alloc, io {
+    let mut buf: Vec<u8> = vec_new();
+    let mut stops = [0usize;3];
+    let mut n = 0usize;
+    while true {
+        match read_byte() {
+            Some(c) => {
+                if buf.len() >= 33554432 || !vec_try_reserve(&mut buf,1) { return None; }
+                if c == 0 {
+                    if n >= 2 { return None; }
+                    stops[n] = buf.len();
+                    n += 1;
+                }
+                vec_push(&mut buf,c);
+            },
+            None => { break; },
+        }
+    }
+    if n != 2 { return None; }
+    stops[2] = buf.len();
+    let mut p = Reader { cursor: 0, names: vec_new(), used: 0, globals: 0, checks: 0,
+                         offset: 0, limit: 0, sorts: [0usize;4] };
+    for k in 1usize..4 {
+        let s = universe::successor(&mut l,p.sorts[k-1])?;
+        p.sorts[k] = s;
+    }
+    for k in 0usize..3 {
+        let stop = stops[k];
+        while true {
+            skip(&buf[0..stop],&mut p);
+            if p.cursor == stop { break; }
+            if declaration(&buf[0..stop],&mut p,&mut g,k == 2) == None {
+                if k == 2 { eprint_bytes(b"Missing or invalid required conclusion "); }
+                else { eprint_bytes(b"Invalid source declaration "); }
+                eprint_bytes(&buf[p.offset..p.limit]);
+                eprint_bytes(b"\n");
+                return None;
+            }
+        }
+        p.cursor += 1;
+    }
+    if p.checks == 0 { return None; }
+    Some(p.checks)
+}
