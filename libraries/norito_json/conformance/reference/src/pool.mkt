@@ -1,0 +1,116 @@
+use std::bytes::equal;
+
+const SLOTS: usize = 65536;
+
+pub fn add(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    let ready = vec_try_reserve(&mut out, data.len());
+    assert ready;
+    vec_extend_from_slice(&mut out, &data);
+}
+
+pub fn add_byte(out: &mut Vec<u8>, byte: u8) uses alloc {
+    let ready = vec_try_reserve(&mut out, 1);
+    assert ready;
+    vec_push(&mut out, byte);
+}
+
+pub fn add_number(out: &mut Vec<u8>, value: usize) uses alloc {
+    let mut digits = [0u8; 20];
+    let mut at: usize = 20;
+    let mut rest = value;
+    while rest > 0 || at == 20
+        decreases at
+    {
+        at -= 1;
+        digits[at] = 48 + (rest % 10) as u8;
+        rest = rest / 10;
+    }
+    add(&mut out, &digits[at..20]);
+}
+
+pub fn add_repeated(out: &mut Vec<u8>, part: &[u8], times: usize) uses alloc {
+    let ready = vec_try_reserve(&mut out, part.len() * times);
+    assert ready;
+    for i in 0usize..times { vec_extend_from_slice(&mut out, &part); }
+}
+
+pub fn add_hex(out: &mut Vec<u8>, value: usize, size: usize) uses alloc {
+    let digits = b"0123456789abcdef";
+    let mut width = size;
+    while width < 16 && value >> ((4 * width) as u32) > 0
+        decreases 16 - width
+    {
+        width += 1;
+    }
+    for i in 0usize..width {
+        let shift = (4 * (width - 1 - i)) as u32;
+        add_byte(&mut out, digits[(value >> shift) % 16]);
+    }
+}
+
+fn add_size(out: &mut Vec<usize>, value: usize) uses alloc {
+    let ready = vec_try_reserve(&mut out, 1);
+    assert ready;
+    vec_push(&mut out, value);
+}
+
+pub fn pool() -> Pool uses alloc {
+    let mut z = Pool { bytes: vec_new(), ends: vec_new(), tags: vec_new(), slots: vec_new(), used: vec_new() };
+    for i in 0usize..SLOTS { add_size(&mut z.slots, 0); }
+    z
+}
+
+pub fn clear(z: &mut Pool) uses alloc {
+    for i in 0usize..z.used.len() {
+        let slot = z.used[i];
+        z.slots[slot] = 0;
+    }
+    let ends: Vec<usize> = vec_new();
+    let tags: Vec<usize> = vec_new();
+    let used: Vec<usize> = vec_new();
+    let old_bytes: Vec<u8> = mem_replace(&mut z.bytes, vec_new());
+    let old_ends: Vec<usize> = mem_replace(&mut z.ends, ends);
+    let old_tags: Vec<usize> = mem_replace(&mut z.tags, tags);
+    let old_used: Vec<usize> = mem_replace(&mut z.used, used);
+}
+
+pub fn start(z: &Pool, i: usize) -> usize {
+    if i == 0 { 0 } else { z.ends[i - 1] }
+}
+
+// The slot of a text, or the empty slot where it belongs. A slot holds the
+// number of a text plus one.
+fn slot_of(z: &Pool, tag: usize, text: &[u8]) -> usize {
+    let mut hash: u64 = tag as u64;
+    for i in 0usize..text.len() { hash = (hash * 16777619 + text[i] as u64) % 4294967296; }
+    let mut slot = ((hash / 65536) ^ (hash % 65536)) as usize;
+    for i in 0usize..SLOTS {
+        let held = z.slots[slot];
+        if held == 0 { return slot; }
+        if z.tags[held - 1] == tag {
+            let first = start(&z, held - 1);
+            let end = z.ends[held - 1];
+            if equal(&z.bytes[first..end], &text) { return slot; }
+        }
+        slot = (slot + 1) % SLOTS;
+    }
+    assert false;
+    0
+}
+
+pub fn has(z: &Pool, tag: usize, text: &[u8]) -> bool {
+    let slot = slot_of(&z, tag, &text);
+    z.slots[slot] != 0
+}
+
+pub fn add_new(z: &mut Pool, tag: usize, text: &[u8]) -> bool uses alloc {
+    let slot = slot_of(&z, tag, &text);
+    if z.slots[slot] != 0 { return false; }
+    add(&mut z.bytes, &text);
+    let end = z.bytes.len();
+    add_size(&mut z.ends, end);
+    add_size(&mut z.tags, tag);
+    add_size(&mut z.used, slot);
+    z.slots[slot] = z.ends.len();
+    true
+}

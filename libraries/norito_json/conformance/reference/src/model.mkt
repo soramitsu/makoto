@@ -1,0 +1,844 @@
+// Written from the Rust source of Iroha at 8ad73c5c974e609edd93109c140121a3a1d8a8a2,
+// not from the Makoto library:
+//
+//   crates/norito/src/lib.rs             validate_json_at_depth, Parser, Error
+//   crates/norito/src/json/preflight.rs  Scanner
+//   crates/norito/src/json/number.rs     scan, parse
+//   core 1.99.1                          num/imp/dec2flt, str/validations.rs,
+//                                        str/error.rs, Debug for str and char
+//
+// It is a reading of that source. The Rust was not run.
+use pool::add;
+use pool::add_byte;
+use pool::add_number;
+use pool::add_hex;
+use pool::add_new;
+use pool::has;
+use pool::clear;
+
+// core.rs MAX_VALUE_NESTING_DEPTH and one, lib.rs 679.
+const MAX_DEPTH: usize = 33;
+// The byte after the end of a text.
+const END: usize = 256;
+// No position: the text was refused.
+const STOP: usize = usize::MAX;
+const FRAMES: usize = 64;
+
+const UNEXPECTED_END: usize = 0;
+const TRAILING_ARRAY: usize = 1;
+const TRAILING_OBJECT: usize = 2;
+const COLON: usize = 3;
+const ARRAY: usize = 4;
+const OBJECT: usize = 5;
+const STRING: usize = 6;
+const ESCAPE: usize = 7;
+const UNICODE: usize = 8;
+const LOW_SURROGATE: usize = 9;
+const NUMBER: usize = 10;
+const LEADING_ZERO: usize = 11;
+const LITERAL: usize = 12;
+const RANGE: usize = 13;
+const NOT_FINITE: usize = 14;
+const CHARACTER: usize = 15;
+const TRAILING: usize = 16;
+const DUPLICATE: usize = 17;
+const NESTING: usize = 18;
+const ROOT: usize = 19;
+const UTF8_SHORT: usize = 20;
+
+// The faults, in the order of faults().
+const DEEPER: usize = 1;
+const SHALLOWER: usize = 2;
+const ZERO_ROOT: usize = 3;
+const ZERO_FIRST: usize = 4;
+const EMPTY_FRACTION: usize = 5;
+const EMPTY_EXPONENT: usize = 6;
+const I64_MIN_OUT: usize = 7;
+const I64_BELOW_IN: usize = 8;
+const U128_MAX_OUT: usize = 9;
+const U128_ABOVE_IN: usize = 10;
+const U64_ONLY: usize = 11;
+const THRESHOLD_FINITE: usize = 12;
+const NO_SATURATION: usize = 13;
+const CONTROL_IN: usize = 14;
+const LOW_IN: usize = 15;
+const PAIR_ANY: usize = 16;
+const COMMA_IN: usize = 17;
+const TWICE_IN: usize = 18;
+const RAW_KEYS: usize = 19;
+const REST_IN: usize = 20;
+const BYTES_IN: usize = 21;
+const COLUMN_ZERO: usize = 22;
+const SHORT_LENGTH: usize = 23;
+const KEY_FIRST: usize = 24;
+const END_FIRST: usize = 25;
+
+pub fn names() -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out, b"unexpected end of JSON~trailing comma in array~trailing comma in object~expected ':'~");
+    add(&mut out, b"invalid JSON array~invalid JSON object~invalid JSON string~invalid JSON string escape~");
+    add(&mut out, b"invalid JSON Unicode escape~unexpected low surrogate~invalid JSON number~");
+    add(&mut out, b"leading zeros are not allowed in JSON numbers~invalid JSON literal~integer out of range~");
+    add(&mut out, b"NaN/Inf~UnexpectedCharacter~TrailingCharacters~DuplicateField~NestingDepthExceeded~");
+    add(&mut out, b"Message~Utf8Error incomplete~Utf8Error invalid~");
+    return out;
+}
+
+pub fn faults() -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out, b"one level more is allowed~one level less is allowed~root depth 0 is accepted~");
+    add(&mut out, b"a leading zero is accepted~a fraction may be empty~an exponent may be empty~");
+    add(&mut out, b"i64::MIN is refused~i64::MIN - 1 is accepted~u128::MAX is refused~2^128 is accepted~");
+    add(&mut out, b"integers stop at u64::MAX~the overflow threshold itself is finite~");
+    add(&mut out, b"exponent digits never saturate~a control character may stand in a string~");
+    add(&mut out, b"a lone low surrogate is accepted~a high surrogate may be followed by any escape~");
+    add(&mut out, b"a trailing comma is accepted~equal keys are accepted~keys are compared as they are written~");
+    add(&mut out, b"trailing characters are accepted~text that is not UTF-8 is accepted~");
+    add(&mut out, b"a new line starts at column 0~UTF-8 errors report one byte too few~");
+    add(&mut out, b"a duplicate is recorded before errors in its value are looked for~");
+    add(&mut out, b"the depth error comes after an unexpected end~");
+    return out;
+}
+
+// Record the first error.
+fn refuse(z: &mut Reading, kind: usize, at: usize) -> usize {
+    if z.kind == ACCEPTED {
+        z.kind = kind;
+        z.at = at;
+    }
+    STOP
+}
+
+fn at(b: &[u8], i: usize) -> usize {
+    if i < b.len() { b[i] as usize } else { END }
+}
+
+// The offset after Scanner::bump.
+fn bumped(b: &[u8], i: usize) -> usize {
+    if i < b.len() { i + 1 } else { b.len() }
+}
+
+fn digit(c: usize) -> bool { c >= 48 && c <= 57 }
+
+fn whitespace(b: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while at(&b, i) == 32 || at(&b, i) == 10 || at(&b, i) == 13 || at(&b, i) == 9
+        decreases b.len() + 1 - i
+    {
+        i += 1;
+    }
+    i
+}
+
+// ---- str::from_utf8 ----
+
+const WHOLE: usize = 0;
+const INVALID: usize = 1;
+const SHORT: usize = 2;
+
+// The character at a position, or how much of it is wrong.
+#[derive(Copy)]
+struct Piece {
+    size: usize,
+    state: usize,
+}
+
+fn piece(b: &[u8], i: usize) -> Piece {
+    let lead = at(&b, i);
+    if lead < 128 { return Piece { size: 1, state: WHOLE }; }
+    if lead < 0xc2 || lead > 0xf4 { return Piece { size: 1, state: INVALID }; }
+    let size = if lead < 0xe0 { 2usize } else if lead < 0xf0 { 3 } else { 4 };
+    for k in 1usize..size {
+        let c = at(&b, i + k);
+        if c == END { return Piece { size: k, state: SHORT }; }
+        let low = if k > 1 { 0x80usize } else if lead == 0xe0 { 0xa0 } else if lead == 0xf0 { 0x90 } else { 0x80 };
+        let high = if k > 1 { 0xbfusize } else if lead == 0xed { 0x9f } else if lead == 0xf4 { 0x8f } else { 0xbf };
+        if c < low || c > high { return Piece { size: k, state: INVALID }; }
+    }
+    Piece { size: size, state: WHOLE }
+}
+
+fn encoding(z: &mut Reading, b: &[u8]) {
+    let mut i: usize = 0;
+    while i < b.len()
+        decreases b.len() - i
+    {
+        let u = piece(&b, i);
+        if u.state == SHORT {
+            let _ = refuse(&mut z, UTF8_SHORT, i);
+            return;
+        }
+        if u.state == INVALID {
+            z.more = if z.fault == SHORT_LENGTH && u.size > 1 { u.size - 1 } else { u.size };
+            let _ = refuse(&mut z, UTF8_INVALID, i);
+            return;
+        }
+        i += u.size;
+    }
+}
+
+// ---- number.rs ----
+
+#[derive(Copy)]
+struct Number {
+    end: usize,
+    decimal: bool,
+    // ACCEPTED, or the error at the end.
+    kind: usize,
+}
+
+fn digits_end(b: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while digit(at(&b, i))
+        decreases b.len() + 1 - i
+    {
+        i += 1;
+    }
+    i
+}
+
+// scan with ScanMode::Value.
+fn scan_number(b: &[u8], start: usize, fault: usize) -> Number {
+    let integer = if at(&b, start) == 45 { start + 1 } else { start };
+    let zero = if fault == ZERO_FIRST { 120usize } else { 48 };
+    if at(&b, integer) == zero && digit(at(&b, integer + 1)) {
+        return Number { end: integer + 1, decimal: false, kind: LEADING_ZERO };
+    }
+    let whole = digits_end(&b, integer);
+    if whole == integer { return Number { end: integer, decimal: false, kind: NUMBER }; }
+    let mut end = whole;
+    if at(&b, end) == 46 {
+        let fraction = end + 1;
+        end = digits_end(&b, fraction);
+        if end == fraction && fault != EMPTY_FRACTION { return Number { end: end, decimal: true, kind: NUMBER }; }
+    }
+    if at(&b, end) == 101 || at(&b, end) == 69 {
+        let sign = at(&b, end + 1);
+        let exponent = if sign == 43 || sign == 45 { end + 2 } else { end + 1 };
+        end = digits_end(&b, exponent);
+        if end == exponent && fault != EMPTY_EXPONENT { return Number { end: end, decimal: true, kind: NUMBER }; }
+    }
+    Number { end: end, decimal: end != whole, kind: ACCEPTED }
+}
+
+// Whether the f64 nearest to b[from..end] is finite, by exact arithmetic.
+// dec2flt rounds correctly, except that it stops adding exponent digits once
+// the exponent has reached 0x10000. The digits are those of the least number
+// that rounds to infinity. It has its first digit at 10^308.
+fn finite(b: &[u8], from: usize, end: usize, digits: &[u8], fault: usize) -> bool {
+    let mut mantissa = from;
+    let mut point = end;
+    while mantissa < end && b[mantissa] != 101 && b[mantissa] != 69
+        decreases end - mantissa
+    {
+        if b[mantissa] == 46 { point = mantissa; }
+        mantissa += 1;
+    }
+    let fraction = if point < mantissa { mantissa - point - 1 } else { 0 };
+    let sign = if mantissa < end { at(&b, mantissa + 1) } else { END };
+    let folds: i64 = if fault == NO_SATURATION { 1000000000000000 } else { 65536 };
+    let mut exponent: i64 = 0;
+    for i in mantissa..end {
+        if digit(b[i] as usize) && exponent < folds { exponent = exponent * 10 + (b[i] - 48) as i64; }
+    }
+    if sign == 45 { exponent = 0 - exponent; }
+    let mut first = from;
+    while first < mantissa && (b[first] == 48 || b[first] == 46)
+        decreases mantissa - first
+    {
+        first += 1;
+    }
+    if first == mantissa { return true; }
+    let mut count = mantissa - first;
+    if point > first && point < mantissa { count -= 1; }
+    // The number has its first digit at 10^lead.
+    let lead = count as i64 + exponent - fraction as i64 - 1;
+    if lead != 308 { return lead < 308; }
+    let mut k: usize = 0;
+    // The model it is ported from drops the digits after the first 2000.
+    for i in first..mantissa {
+        if b[i] != 46 && k < 2000 {
+            let threshold = if k < digits.len() { digits[k] } else { 48 };
+            if b[i] != threshold { return b[i] < threshold; }
+            k += 1;
+        }
+    }
+    for i in 0usize..digits.len() { if i >= k && digits[i] != 48 { return true; } }
+    fault == THRESHOLD_FINITE
+}
+
+// Whether the integer b[from..end] is greater than a limit.
+fn over(b: &[u8], from: usize, end: usize, limit: &[u8]) -> bool {
+    let mut i = from;
+    while i < end && b[i] == 48
+        decreases end - i
+    {
+        i += 1;
+    }
+    if end - i != limit.len() { return end - i > limit.len(); }
+    for j in 0usize..limit.len() {
+        if b[i + j] != limit[j] { return b[i + j] > limit[j]; }
+    }
+    false
+}
+
+fn integer_fits(b: &[u8], start: usize, end: usize, fault: usize) -> bool {
+    if at(&b, start) == 45 {
+        if fault == I64_MIN_OUT { return !over(&b, start + 1, end, b"9223372036854775807"); }
+        if fault == I64_BELOW_IN { return !over(&b, start + 1, end, b"9223372036854775809"); }
+        return !over(&b, start + 1, end, b"9223372036854775808");
+    }
+    if fault == U128_MAX_OUT { return !over(&b, start, end, b"340282366920938463463374607431768211454"); }
+    if fault == U128_ABOVE_IN { return !over(&b, start, end, b"340282366920938463463374607431768211456"); }
+    if fault == U64_ONLY { return !over(&b, start, end, b"18446744073709551615"); }
+    !over(&b, start, end, b"340282366920938463463374607431768211455")
+}
+
+// ---- preflight.rs ----
+
+// The functions return the position after an item, or STOP.
+
+fn literal(z: &mut Reading, b: &[u8], i: usize, word: &[u8]) -> usize {
+    for j in 0usize..word.len() {
+        if at(&b, i + j) != word[j] as usize { return refuse(&mut z, LITERAL, i); }
+    }
+    i + word.len()
+}
+
+fn hex(c: usize) -> usize {
+    if digit(c) { return c - 48; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    if c >= 65 && c <= 70 { return c - 55; }
+    16
+}
+
+// Four hexadecimal digits. Returns their value, or STOP.
+fn quad(z: &mut Reading, b: &[u8], i: usize) -> usize {
+    let mut value: usize = 0;
+    for j in 0usize..4 {
+        let d = hex(at(&b, i + j));
+        if d == 16 { return refuse(&mut z, UNICODE, bumped(&b, i + j)); }
+        value = value * 16 + d;
+    }
+    value
+}
+
+// The part of an escape after \u.
+fn unicode_escape(z: &mut Reading, b: &[u8], i: usize) -> usize {
+    let high = quad(&mut z, &b, i);
+    if high == STOP { return STOP; }
+    if high >= 0xd800 && high <= 0xdbff {
+        if at(&b, i + 4) != 92 { return refuse(&mut z, UNICODE, bumped(&b, i + 4)); }
+        if at(&b, i + 5) != 117 { return refuse(&mut z, UNICODE, bumped(&b, i + 5)); }
+        let low = quad(&mut z, &b, i + 6);
+        if low == STOP { return STOP; }
+        let least: usize = if z.fault == PAIR_ANY { 0 } else { 0xdc00 };
+        if low < least || low > 0xdfff { return refuse(&mut z, UNICODE, i + 10); }
+        return i + 10;
+    }
+    let least_low: usize = if z.fault == LOW_IN { 0xdc01 } else { 0xdc00 };
+    if high >= least_low && high <= 0xdfff { return refuse(&mut z, LOW_SURROGATE, i + 3); }
+    i + 4
+}
+
+fn string(z: &mut Reading, b: &[u8], start: usize) -> usize {
+    if at(&b, start) != 34 { return refuse(&mut z, STRING, bumped(&b, start)); }
+    let least: usize = if z.fault == CONTROL_IN { 0x1f } else { 0x20 };
+    let mut i = start + 1;
+    while at(&b, i) != 34
+        decreases b.len() + 1 - i
+    {
+        let c = at(&b, i);
+        if c == END || c < least { return refuse(&mut z, STRING, bumped(&b, i)); }
+        i += 1;
+        if c == 92 {
+            let e = at(&b, i);
+            if e == 117 {
+                i = unicode_escape(&mut z, &b, i + 1);
+                if i == STOP { return STOP; }
+            } else if e == 34 || e == 92 || e == 47 || e == 98 || e == 102 || e == 110 || e == 114 || e == 116 {
+                i += 1;
+            } else {
+                return refuse(&mut z, ESCAPE, bumped(&b, i));
+            }
+        }
+    }
+    i + 1
+}
+
+// A scalar, or the opening bracket of a container.
+fn start_value(z: &mut Reading, b: &[u8], i: usize, depth: usize) -> usize {
+    let c = at(&b, i);
+    if z.fault == END_FIRST && c == END { return refuse(&mut z, UNEXPECTED_END, i); }
+    let deepest = if z.fault == DEEPER { MAX_DEPTH + 1 } else if z.fault == SHALLOWER { MAX_DEPTH - 1 } else { MAX_DEPTH };
+    if depth > deepest {
+        z.more = depth;
+        return refuse(&mut z, NESTING, i);
+    }
+    if c == END { return refuse(&mut z, UNEXPECTED_END, i); }
+    if c == 123 || c == 91 { return i + 1; }
+    if c == 34 { return string(&mut z, &b, i); }
+    if c == 116 { return literal(&mut z, &b, i, b"true"); }
+    if c == 102 { return literal(&mut z, &b, i, b"false"); }
+    if c == 110 { return literal(&mut z, &b, i, b"null"); }
+    if c == 45 || digit(c) {
+        let n = scan_number(&b, i, z.fault);
+        if n.kind != ACCEPTED { return refuse(&mut z, n.kind, n.end); }
+        return n.end;
+    }
+    refuse(&mut z, CHARACTER, i)
+}
+
+fn opens(c: usize) -> bool { c == 123 || c == 91 }
+
+// A key and its colon. Returns where the value starts.
+fn scanned_key(z: &mut Reading, b: &[u8], i: usize) -> usize {
+    let end = string(&mut z, &b, i);
+    if end == STOP { return STOP; }
+    let colon = whitespace(&b, end);
+    if at(&b, colon) != 58 { return refuse(&mut z, COLON, colon); }
+    whitespace(&b, colon + 1)
+}
+
+// Scanner::run with ScanMode::ValuePrefix. Returns whether the text begins
+// with a value.
+fn scan(z: &mut Reading, b: &[u8], start: usize, root: usize) -> bool {
+    let mut kinds = [0usize; 64];
+    let mut entries = [0usize; 64];
+    let mut n: usize = 0;
+    let mut i = start_value(&mut z, &b, start, root);
+    if i == STOP { return false; }
+    if opens(at(&b, start)) {
+        kinds[0] = at(&b, start);
+        n = 1;
+    }
+    while n > 0
+        decreases b.len() + 1 - i
+    {
+        i = whitespace(&b, i);
+        let array = kinds[n - 1] == 91;
+        let close = if array { 93usize } else { 125 };
+        if entries[n - 1] != 0 && at(&b, i) != close {
+            if at(&b, i) != 44 {
+                let kind = if array { ARRAY } else { OBJECT };
+                let _ = refuse(&mut z, kind, bumped(&b, i));
+                return false;
+            }
+            i = whitespace(&b, i + 1);
+            if at(&b, i) == close && z.fault != COMMA_IN {
+                let late = if array { TRAILING_ARRAY } else { TRAILING_OBJECT };
+                let _ = refuse(&mut z, late, i);
+                return false;
+            }
+        }
+        if at(&b, i) == close {
+            i += 1;
+            n -= 1;
+        } else {
+            entries[n - 1] += 1;
+            if !array {
+                i = scanned_key(&mut z, &b, i);
+                if i == STOP { return false; }
+            }
+            let next = start_value(&mut z, &b, i, root + n);
+            if next == STOP { return false; }
+            if opens(at(&b, i)) {
+                assert n < FRAMES;
+                kinds[n] = at(&b, i);
+                entries[n] = 0;
+                n += 1;
+            }
+            i = next;
+        }
+    }
+    true
+}
+
+// ---- Parser::skip_value_at_depth ----
+
+// The scan comes first, so the text is sound here.
+
+fn add_character(out: &mut Vec<u8>, c: usize) uses alloc {
+    if c < 0x80 { add_byte(&mut out, c as u8); }
+    else if c < 0x800 {
+        let two = [(192 + c / 64) as u8, (128 + c % 64) as u8];
+        add(&mut out, &two);
+    } else if c < 0x10000 {
+        let three = [(224 + c / 4096) as u8, (128 + c / 64 % 64) as u8, (128 + c % 64) as u8];
+        add(&mut out, &three);
+    } else {
+        let four = [(240 + c / 262144) as u8, (128 + c / 4096 % 64) as u8, (128 + c / 64 % 64) as u8, (128 + c % 64) as u8];
+        add(&mut out, &four);
+    }
+}
+
+// Append the text of a string. A text that is not UTF-8 can't be read.
+fn decoded(z: &mut Reading, b: &[u8], start: usize, out: &mut Vec<u8>) -> usize uses alloc {
+    let mut i = start + 1;
+    while at(&b, i) != 34
+        decreases b.len() + 1 - i
+    {
+        let c = at(&b, i);
+        if c != 92 {
+            let u = piece(&b, i);
+            if u.state != WHOLE { return refuse(&mut z, UNREADABLE, i); }
+            add(&mut out, &b[i..i + u.size]);
+            i += u.size;
+        } else {
+            let e = at(&b, i + 1);
+            i += 2;
+            if e == 117 {
+                let mut value = quad(&mut z, &b, i);
+                i += 4;
+                if value >= 0xd800 && value <= 0xdbff {
+                    let low = quad(&mut z, &b, i + 2);
+                    value = 0x10000 + (value - 0xd800) * 1024 + low - 0xdc00;
+                    i += 6;
+                }
+                add_character(&mut out, value);
+            } else {
+                add_byte(&mut out, control(e as u8));
+            }
+        }
+    }
+    i + 1
+}
+
+fn control(e: u8) -> u8 {
+    if e == 98 { 8 } else if e == 102 { 12 } else if e == 110 { 10 } else if e == 114 { 13 } else if e == 116 { 9 } else { e }
+}
+
+// The byte after whitespace and one expected byte, or STOP.
+fn after(b: &[u8], from: usize, byte: usize) -> usize {
+    let i = whitespace(&b, from);
+    if at(&b, i) == byte { i + 1 } else { STOP }
+}
+
+// Append the key at a position. Returns the position after the colon.
+fn key(z: &mut Reading, b: &[u8], from: usize, text: &mut Vec<u8>) -> usize uses alloc {
+    let start = whitespace(&b, from);
+    let mut plain: Vec<u8> = vec_new();
+    let end = decoded(&mut z, &b, start, &mut plain);
+    if end == STOP { return STOP; }
+    if z.fault == RAW_KEYS { add(&mut text, &b[start..end]); } else { add(&mut text, &plain); }
+    let next = after(&b, end, 58);
+    assert next != STOP;
+    next
+}
+
+fn walked_number(z: &mut Reading, b: &[u8], i: usize, digits: &[u8]) -> usize {
+    let n = scan_number(&b, i, z.fault);
+    let negative = at(&b, i) == 45;
+    let from = if negative { i + 1 } else { i };
+    // -0 is a float.
+    if n.decimal || (negative && n.end == i + 2 && at(&b, from) == 48) {
+        if !finite(&b, from, n.end, &digits, z.fault) { return refuse(&mut z, NOT_FINITE, n.end); }
+    } else if !integer_fits(&b, i, n.end, z.fault) {
+        return refuse(&mut z, RANGE, n.end);
+    }
+    n.end
+}
+
+// The containers that are open.
+struct Frames {
+    // 0 for an array, else the number of the object.
+    objects: [usize; 64],
+    // All keys read, one after another, and the place of each container's last.
+    names: Vec<u8>,
+    starts: [usize; 64],
+    ends: [usize; 64],
+    count: usize,
+}
+
+fn open(f: &mut Frames, object: usize, name: &[u8]) uses alloc {
+    assert f.count < FRAMES;
+    let n = f.count;
+    f.objects[n] = object;
+    f.count = n + 1;
+    name_top(&mut f, &name);
+}
+
+// Set the key of the last frame.
+fn name_top(f: &mut Frames, name: &[u8]) uses alloc {
+    let n = f.count - 1;
+    f.starts[n] = f.names.len();
+    add(&mut f.names, &name);
+    f.ends[n] = f.names.len();
+}
+
+// After a value: record its key and read on to the next value of the
+// container, or close the container. Returns the next position, or STOP.
+fn advance(z: &mut Reading, b: &[u8], i: usize, f: &mut Frames, keys: &mut Pool) -> usize uses alloc {
+    let n = f.count - 1;
+    let object = f.objects[n];
+    let from = whitespace(&b, i);
+    if object != 0 {
+        let first = f.starts[n];
+        let end = f.ends[n];
+        let new = add_new(&mut keys, object, &f.names[first..end]);
+        if !new && z.fault != TWICE_IN {
+            add(&mut z.field, &f.names[first..end]);
+            return refuse(&mut z, DUPLICATE, from);
+        }
+    }
+    let close = if object == 0 { 93usize } else { 125 };
+    if at(&b, from) == 44 {
+        let next = whitespace(&b, from + 1);
+        if z.fault != COMMA_IN || at(&b, next) != close {
+            if object == 0 { return next; }
+            let mut name: Vec<u8> = vec_new();
+            let value = key(&mut z, &b, next, &mut name);
+            if value == STOP { return STOP; }
+            if z.fault == KEY_FIRST && has(&keys, object, &name) {
+                add(&mut z.field, &name);
+                return refuse(&mut z, DUPLICATE, next);
+            }
+            name_top(&mut f, &name);
+            return value;
+        }
+        f.count = n;
+        return next + 1;
+    }
+    assert at(&b, from) == close;
+    f.count = n;
+    from + 1
+}
+
+// Returns the position after the value, or STOP.
+fn walk(z: &mut Reading, b: &[u8], start: usize, keys: &mut Pool, digits: &[u8]) -> usize uses alloc {
+    let mut f = Frames { objects: [0usize; 64], names: vec_new(), starts: [0usize; 64], ends: [0usize; 64], count: 0 };
+    let mut objects: usize = 0;
+    let mut i = start;
+    let mut done = false;
+    clear(&mut keys);
+    while !done
+        decreases b.len() + 1 - i
+    {
+        i = whitespace(&b, i);
+        let c = at(&b, i);
+        let mut opened = false;
+        if opens(c) {
+            let end = after(&b, i + 1, c + 2);
+            opened = end == STOP;
+            if !opened { i = end; }
+            else if c == 91 {
+                open(&mut f, 0, b"");
+                i += 1;
+            } else {
+                let mut name: Vec<u8> = vec_new();
+                i = key(&mut z, &b, i + 1, &mut name);
+                objects += 1;
+                open(&mut f, objects, &name);
+            }
+        } else if c == 34 {
+            let mut text: Vec<u8> = vec_new();
+            i = decoded(&mut z, &b, i, &mut text);
+        } else if c == 102 { i += 5; }
+        else if c == 110 || c == 116 { i += 4; }
+        else { i = walked_number(&mut z, &b, i, &digits); }
+        if i == STOP { return STOP; }
+        // Close the containers that end here.
+        let mut climbing: usize = 1;
+        if opened { climbing = 0; }
+        while climbing > 0 && f.count > 0
+            decreases f.count + climbing
+        {
+            let before = f.count;
+            i = advance(&mut z, &b, i, &mut f, &mut keys);
+            if i == STOP { return STOP; }
+            if f.count == before { climbing = 0; }
+        }
+        done = f.count == 0;
+    }
+    i
+}
+
+pub fn read(text: &[u8], root: usize, fault: usize, keys: &mut Pool, digits: &[u8]) -> Reading {
+    let mut z = Reading { kind: ACCEPTED, at: 0, more: 0, field: vec_new(), fault: fault };
+    if fault != BYTES_IN { encoding(&mut z, &text); }
+    if z.kind != ACCEPTED { return z; }
+    if root == 0 && fault != ZERO_ROOT {
+        let _ = refuse(&mut z, ROOT, 0);
+        return z;
+    }
+    let start = whitespace(&text, 0);
+    let sound = scan(&mut z, &text, start, root);
+    if !sound { return z; }
+    let end = walk(&mut z, &text, start, &mut keys, &digits);
+    if end == STOP { return z; }
+    let rest = whitespace(&text, end);
+    if rest < text.len() && fault != REST_IN { let _ = refuse(&mut z, TRAILING, rest); }
+    return z;
+}
+
+// ---- Display and Debug ----
+
+fn add_name(out: &mut Vec<u8>, kind: usize) uses alloc {
+    let list = names();
+    let mut left = kind;
+    let mut from: usize = 0;
+    for i in 0usize..list.len() {
+        if list[i] == 126 {
+            if left == 0 {
+                add(&mut out, &list[from..i]);
+                return;
+            }
+            left -= 1;
+            from = i + 1;
+        }
+    }
+}
+
+// Whether Rust escapes a character from U+0080. The keys of the corpus use no
+// others. Unicode 15 and 17 agree on these.
+fn escaped(c: usize) -> bool {
+    if c < 0x100 { return c <= 0xa0 || c == 0xad; }
+    if c == 0x301 || c == 0xffff || c == 0x10ffff { return true; }
+    assert c == 0x7ff || c == 0x800 || c == 0x6f22 || (c >= 0x1f600 && c <= 0x1f64f);
+    false
+}
+
+// A character as {:?} prints it between the given quotes.
+fn add_debug(out: &mut Vec<u8>, c: usize, quote: usize) uses alloc {
+    if c == quote || c == 92 {
+        add_byte(&mut out, 92);
+        add_byte(&mut out, c as u8);
+    } else if c == 10 { add(&mut out, b"\\n"); }
+    else if c == 9 { add(&mut out, b"\\t"); }
+    else if c == 13 { add(&mut out, b"\\r"); }
+    else if c == 0 { add(&mut out, b"\\0"); }
+    else if c < 32 || c == 127 || (c > 127 && escaped(c)) {
+        add(&mut out, b"\\u{");
+        add_hex(&mut out, c, 1);
+        add_byte(&mut out, 125);
+    } else { add_character(&mut out, c); }
+}
+
+// The character of a whole unit.
+fn character(b: &[u8], i: usize, size: usize) -> usize {
+    let lead = b[i] as usize;
+    if size == 1 { return lead; }
+    let mut value = if size == 2 { lead - 192 } else if size == 3 { lead - 224 } else { lead - 240 };
+    for j in 1usize..size { value = value * 64 + (b[i + j] - 128) as usize; }
+    value
+}
+
+fn add_quoted(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    add_byte(&mut out, 34);
+    let mut i: usize = 0;
+    while i < text.len()
+        decreases text.len() - i
+    {
+        let u = piece(&text, i);
+        add_debug(&mut out, character(&text, i, u.size), 34);
+        i += u.size;
+    }
+    add_byte(&mut out, 34);
+}
+
+// Append three numbers, each after its own words, and the last words.
+fn add_place(out: &mut Vec<u8>, z: &Reading, text: &[u8], words: &[u8]) uses alloc {
+    let mut place = [1usize; 3];
+    place[0] = z.at;
+    for i in 0usize..z.at {
+        if text[i] == 10 {
+            place[1] += 1;
+            place[2] = if z.fault == COLUMN_ZERO { 0 } else { 1 };
+        } else { place[2] += 1; }
+    }
+    let mut from: usize = 0;
+    let mut which: usize = 0;
+    for i in 0usize..words.len() {
+        if words[i] == 126 {
+            add(&mut out, &words[from..i]);
+            add_number(&mut out, place[which]);
+            which += 1;
+            from = i + 1;
+        }
+    }
+    add(&mut out, &words[from..words.len()]);
+}
+
+fn display(out: &mut Vec<u8>, z: &Reading, text: &[u8]) uses alloc {
+    if z.kind == NESTING {
+        add(&mut out, b"JSON value nesting depth ");
+        add_number(&mut out, z.more);
+        add(&mut out, b" exceeds limit 33");
+    } else if z.kind == ROOT { add(&mut out, b"JSON root depth must be at least 1"); }
+    else if z.kind == UTF8_SHORT {
+        add(&mut out, b"incomplete utf-8 byte sequence from index ");
+        add_number(&mut out, z.at);
+    } else if z.kind == UTF8_INVALID {
+        add(&mut out, b"invalid utf-8 sequence of ");
+        add_number(&mut out, z.more);
+        add(&mut out, b" bytes from index ");
+        add_number(&mut out, z.at);
+    } else if z.kind == DUPLICATE {
+        add(&mut out, b"JSON error: duplicate field `");
+        add(&mut out, &z.field);
+        add_byte(&mut out, 96);
+    } else {
+        add(&mut out, b"JSON error: ");
+        if z.kind == CHARACTER {
+            add(&mut out, b"unexpected character `");
+            add_character(&mut out, text[z.at] as usize);
+            add_byte(&mut out, 96);
+        } else if z.kind == TRAILING { add(&mut out, b"trailing characters"); }
+        else { add_name(&mut out, z.kind); }
+        add_place(&mut out, &z, &text, b" at byte ~ (line ~, col ~)");
+    }
+}
+
+fn debug(out: &mut Vec<u8>, z: &Reading, text: &[u8]) uses alloc {
+    if z.kind == NESTING {
+        add(&mut out, b"NestingDepthExceeded { depth: ");
+        add_number(&mut out, z.more);
+        add(&mut out, b", limit: 33, context: \"JSON value\" }");
+    } else if z.kind == ROOT { add(&mut out, b"Message(\"JSON root depth must be at least 1\")"); }
+    else if z.kind == UTF8_SHORT || z.kind == UTF8_INVALID {
+        add(&mut out, b"Utf8Error { valid_up_to: ");
+        add_number(&mut out, z.at);
+        add(&mut out, b", error_len: ");
+        if z.kind == UTF8_SHORT { add(&mut out, b"None"); }
+        else {
+            add(&mut out, b"Some(");
+            add_number(&mut out, z.more);
+            add_byte(&mut out, 41);
+        }
+        add(&mut out, b" }");
+    } else if z.kind == DUPLICATE {
+        add(&mut out, b"DuplicateField { field: ");
+        add_quoted(&mut out, &z.field);
+        add(&mut out, b" }");
+    } else {
+        if z.kind == CHARACTER {
+            add(&mut out, b"UnexpectedCharacter { found: Char('");
+            add_debug(&mut out, text[z.at] as usize, 39);
+            add(&mut out, b"'), ");
+        } else if z.kind == TRAILING { add(&mut out, b"TrailingCharacters { "); }
+        else {
+            add(&mut out, b"WithPos { msg: \"");
+            add_name(&mut out, z.kind);
+            add(&mut out, b"\", ");
+        }
+        add_place(&mut out, &z, &text, b"byte: ~, line: ~, col: ~ }");
+    }
+}
+
+pub fn line(z: &Reading, text: &[u8], root: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = vec_new();
+    let bit: u8 = if z.kind == ACCEPTED { 49 } else { 48 };
+    let count = if root == 1 { 3usize } else { 2 };
+    for i in 0usize..count { add_byte(&mut out, bit); }
+    add_byte(&mut out, 32);
+    if z.kind == ACCEPTED {
+        add_byte(&mut out, 45);
+        return out;
+    }
+    let mut words: Vec<u8> = vec_new();
+    display(&mut words, &z, &text);
+    add(&mut words, b"; debug=");
+    debug(&mut words, &z, &text);
+    for i in 0usize..words.len() { add_hex(&mut out, words[i] as usize, 2); }
+    return out;
+}
