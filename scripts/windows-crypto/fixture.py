@@ -5,13 +5,11 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
+import tempfile
 
 from stage import inventory, tool as tool_digest
 
 ROOT = Path(__file__).resolve().parents[2]
-# The provider checks import formal.native.core_binding after this module.
-sys.path.insert(0, str(ROOT))
 REVIEWS = ROOT / "scripts/windows-reviews"
 RECIPES = {
     "aarch64-pc-windows-msvc": "cc-windows-arm64/3",
@@ -24,13 +22,29 @@ def require(condition, detail):
         raise RuntimeError(detail)
 
 
-def bundle(*args):
-    """Read the release table or export an archive through the Windows audit host."""
-    script = ROOT / "formal/native/windows/release_bundle.sh"
+def host(script, *args):
+    """Run one shell host of the Windows audits and return its output."""
+    script = ROOT / "formal/native/windows" / script
     result = subprocess.run(["sh", *(a.as_posix() if isinstance(a, Path) else a for a in (script, *args))],
                             capture_output=True)
     require(result.returncode == 0, result.stderr.decode("utf-8", "replace").strip())
     return result.stdout
+
+
+def bundle(*args):
+    """Read the release table or export an archive."""
+    return host("release_bundle.sh", *args)
+
+
+def run_checker(package, args, inputs=(), trailing=()):
+    """Give one Makoto checker private copies of the inputs and return its answer."""
+    with tempfile.TemporaryDirectory(prefix="windows-inputs-") as temp:
+        paths = [Path(temp) / str(i) for i in range(len(inputs))]
+        for path, data in zip(paths, inputs):
+            path.write_bytes(data)
+        answer = host("checker.sh", package, *args, *paths, *trailing)
+    require(answer, f"no answer from {package}")
+    return answer
 
 
 def reject_false_contracts(tool, package, env):

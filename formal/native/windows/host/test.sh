@@ -145,6 +145,29 @@ for shell in $shells; do
 done
 echo 'Refused three silent checkers, a missing source, five wrong hexadecimal texts and a repeated member.'
 
+# checker.sh prints the answer of one checker. The provider scripts use it.
+printf '#!/bin/sh\nexit 0\n' >silent
+printf '#!/bin/sh\necho partial\necho "wrong input" >&2\nexit 3\n' >failing
+printf '#!/bin/sh\nfor value; do printf "<%%s>" "$value"; done\nprintf "\\000\\377"\n' >repeater
+chmod +x silent failing repeater
+printf '<order><two words><>\000\377' >answer
+usage='usage: checker.sh PACKAGE [ARGUMENT...]'
+for shell in $shells; do
+    host=$win/checker.sh
+    env MAKOTO_PROVIDER_CASES="$tmp/repeater" "$shell" "$host" provider_cases order 'two words' '' >partial
+    cmp answer partial
+    for case in 'silent:invalid Core inputs' 'failing:wrong input'; do
+        refuse 1 "${case#*:}" env MAKOTO_PROVIDER_CASES="$tmp/${case%%:*}" "$shell" "$host" provider_cases order
+        test ! -s partial
+    done
+    refuse 2 'checker.sh: error: the following arguments are required: PACKAGE' "$shell" "$host"
+    for name in '' unknown host ../image provider_cases/src; do
+        refuse 2 "checker.sh: error: argument PACKAGE: invalid choice: '$name'" "$shell" "$host" "$name"
+        test "$(head -n 1 error)" = "$usage"
+    done
+done
+echo 'Refused a silent and a failing checker and five names that are no package.'
+
 # The interpreter names the exit status of the program it ran. A stopped
 # interpreter differs from that record or leaves none. Octet really returns
 # statuses that a shell also uses for signals.

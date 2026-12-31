@@ -111,6 +111,9 @@ prepare one from the bootstrap snapshot. That snapshot needs a POSIX system.
 On native Windows the hosts build the checkers with the producer named by
 `KAMOTSU` instead, from private copies of the packages.
 
+[checker.sh](checker.sh) runs one of these checkers and prints its answer.
+The [provider scripts](../../../scripts/windows-crypto/fixture.py) use it.
+
 `approval.sh scope` is the exception. It checks the delegated scope on the
 producer before a compiler exists, so it runs no Makoto program. It
 rebuilds the scope with jq and a SHA-256 tool. Qualification compares the

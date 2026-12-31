@@ -12,8 +12,7 @@ import subprocess
 import tempfile
 
 from build import msvc_environment
-from fixture import build, require
-from formal.native.core_binding import run_checker
+from fixture import build, require, run_checker
 from stage import WINDOWS
 
 HERE = Path(__file__).resolve().parent
@@ -30,7 +29,7 @@ def trace(arch, provider, output, linker):
     with tempfile.TemporaryDirectory(prefix="tls-probe-") as tmp:
         work = Path(tmp)
         plan = json.loads(run_checker(
-            "windows/tls_cases", ["probe", arch], [*inputs, (provider / "lib/tls.obj").read_bytes()],
+            "tls_cases", ["probe", arch], [*inputs, (provider / "lib/tls.obj").read_bytes()],
             trailing=[work, WINDOWS, provider / "include", ROOT / "formal/native/windows/tls_probe.c"]))
         options = dict(env=env, cwd=work, timeout=60, stdin=subprocess.DEVNULL)
         subprocess.run([compiler, *plan["compile"]], check=True, **options)
@@ -40,7 +39,7 @@ def trace(arch, provider, output, linker):
         control = subprocess.run([work / "changed.exe"], capture_output=True, **options)
     output.parent.mkdir(parents=True, exist_ok=True)
     report = json.loads(run_checker(
-        "windows/tls_cases", ["publish", arch], [*inputs, histories, control.stdout, control.stderr],
+        "tls_cases", ["publish", arch], [*inputs, histories, control.stdout, control.stderr],
         trailing=[str(control.returncode), output]))
     print(f"{arch} matched the ROOT setup checks and {len(histories)} compiled handshake histories "
           f"for {report['object']}")
