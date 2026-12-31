@@ -22,7 +22,7 @@ verify() {
 cp -R "$host/src" "$tmp/src"
 set -- compiler statements expr storage scan modules symbols tokens number emit lex
 sh "$host/input.sh" "$tmp/src" "$@" > "$tmp/input"
-baseline=d91738fb0ba49b08de7515c5c9962455c01385f0b92de7d8a6e5d2ea266fc8e2
+baseline=336c185751fbc22148ed249f066a03c4efb17d30d2986a733584d7339afaccdc
 grep -Fxq "input $baseline" "$host/seed.qualification"
 verify "$tmp/input" "$baseline"
 
@@ -30,13 +30,13 @@ verify "$tmp/input" "$baseline"
 # compiler can also handle the named constants admitted by the private reader.
 (cd "$tmp/src" && patch -s -f -F 0 -p1 < "$host/maintainer/learner-examples/constants.patch")
 sh "$host/input.sh" "$tmp/src" "$@" > "$tmp/wide"
-verify "$tmp/wide" 27c1ffbcc73d003427d09c187792b83fcc41a00f886160ab04673139bf0a539e
+verify "$tmp/wide" d0b8c8e161b0414747fc1b8b413cc55f6f9f33268e696f2405c05b5c58303410
 (cd "$tmp/src" && patch -s -f -F 0 -p1 < "$here/compiler.patch")
 cp "$here/decide.mkt" "$here/meter.mkt" "$tmp/src/"
 sh "$host/input.sh" "$tmp/src" decide meter "$@" > "$tmp/linked"
 sed 's/::compile;/::compile_checked;/;s/return compile(/return compile_checked(/' \
     "$tmp/linked" > "$tmp/checked.input"
-verify "$tmp/checked.input" 0c2a7fdf763d5753768d0957e10c4800bff3a6fd0c34302407a71452da587360
+verify "$tmp/checked.input" c8474b0aff50f6b17dda3dc25348613eb0af18e3f3646010bfaf0aac867f94f6
 "$compiler" < "$tmp/checked.input" > "$tmp/checked.c"
 set --
 if [ "${SANITIZE:-0}" = 1 ]; then

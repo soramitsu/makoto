@@ -225,7 +225,7 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    See the [task list](native-proof-tasks.md) for the
    full inventory. Source diagnostics for invalid loans and moves are
    counted separately.
-3. The [observer](../formal/lean/audit/S1/production.rs) and
+3. The [observer](../formal/lean/audit/S1/observers/production.mkt) and
    [release comparisons](../formal/lean/audit/S1/production.sh) still mediate
    between the installed tools and the checked objects. A general proof
    requires a semantics for all remaining decoded forms, a correspondence

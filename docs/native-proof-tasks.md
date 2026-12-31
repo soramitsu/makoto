@@ -20449,6 +20449,47 @@ sh "$b/expanded/source-count-field-test.sh" "$b/fixed/makoto-package"
 shasum -a 256 -c "$b/fixed/full.sha"
 ```
 
+### Compiler lookup for large observers on 2026-12-31
+
+The S1 production observer exceeded the optional declaration index.
+Its constant, import, alias and record lookups fell back to scanning
+the whole source. The function and module prefix still has a limit of
+16,384 cells. The full table now has 32,768 cells. If a complete index
+will not fit, lookup still uses the original source.
+
+```sh
+PATH=/usr/bin:/bin sh toolchain/bootstrap.sh --snapshot
+out="$PWD/target/toolchain"
+gzip -dc toolchain/seed.c.gz | cmp - "$out/makoto-seed.c"
+sh toolchain/record-index-test.sh "$out/makoto-seed" "$out/makoto-checked"
+work=$(mktemp -d)
+MAKOTO_SEED="$out/makoto-seed" bash formal/lean/audit/S1/production.sh \
+    compile production "$work/observe" 1
+KAMOTSU="$PWD/target/release/kamotsu" S1_PRODUCTION_OBSERVER="$work/observe" \
+    bash formal/native/s1_production/test.sh --release
+```
+
+On macOS arm64, the seed took 4.01 seconds instead of 20.81 seconds
+on a fixture with 8,192 padding constants and an unchanged literal
+initializer. Both produced the same 66,361 bytes of C. These are single
+runs on a shared host. The checked compilers also agreed on output,
+diagnostics and exit status with 8,192 and 16,384 constants, including
+a private field, a changed import and a wrong element width. The larger
+case exercises fallback. The regression suite additionally resolves a
+late constant and refuses its removal.
+
+The compiler passed 1,016 interpreter and native cases and the package
+driver passed 1,087. Independent verification and locked rebuilds
+reproduced each release, lock, Ofuda and evidence. The four source
+streams contain 9,577 compiler, 11,193 package, 9,577 validation and
+112,873 verifier statements. In each stream, 28 IDs were replaced
+when source positions in `compile_source` moved. Another 124 retained
+IDs have changed statements. Statement order, enclosing function and
+obligation kind agree at each ordinal. All 143,220 obligations replayed.
+Source translation remains trusted. The uncompressed compiler C is
+8,853,987 bytes with SHA-256
+`eb42cef470e64f91c24ef6af32dcc2dec1eb462f87abc1f44204b3b8f15273eb`.
+
 ### Source proofs and array results on 2026-12-27
 
 The Makoto source verifier can resolve and prove the complete pinned

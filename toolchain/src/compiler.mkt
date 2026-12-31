@@ -3820,7 +3820,7 @@ fn translate(catalog: &[u64], s: &[u8], proto: bool, checked: bool) -> usize use
 // validating the source. Slot zero separates implementation entries from
 // companion entries. A zero-length slice selects the ordinary scanner if
 // the table fills up. Both translation passes share the immutable prefix.
-fn build_catalog(s: &[u8], dst: &mut [u64; 16384]) -> usize {
+fn build_catalog(s: &[u8], dst: &mut [u64; 32768]) -> usize {
     let mut p: usize = skip(&s, 0);
     let mut used: usize = 1;
     let mut first_spec: usize = 0;
@@ -3853,25 +3853,27 @@ fn build_catalog(s: &[u8], dst: &mut [u64; 16384]) -> usize {
 // catalog. Every entry is above the largest possible source offset and
 // distinct from the legacy mode sentinel. The original function and
 // module index remains usable if this optional table does not fit.
-fn index_records(s: &[u8], dst: &mut [u64;16384], start: usize) -> usize {
+// Keep the first 16384 slots available for functions and module markers.
+// Reserve space for the extra import and constant pairs of large observers.
+fn index_records(s: &[u8], dst: &mut [u64;32768], start: usize) -> usize {
     if start == 0 || start >= 16383 || s.len() > 16777216 { return start; }
     let mut p: usize = skip(&s, 0);
     let mut used: usize = start;
     while p < s.len()
-        invariant used <= 16383
+        invariant used <= 32767
         decreases s.len() - p
     {
         let prior: usize = p;
         if at(&s, p, b"{") { p = body_close(&s, p); }
         else if at(&s, p, b"use") || at(&s, p, b"type") || at(&s, p, b"const") {
-            if used > 16380 { return start; }
+            if used > 32764 { return start; }
             dst[used] = 16777218 + p as u64;
             dst[used + 1] = 16777218;
             used += 2;
         } else if at(&s, p, b"#") || at(&s, p, b"pub") || at(&s, p, b"struct") || at(&s, p, b"enum") {
             let name: usize = record_name(&s, p);
             if name < s.len() {
-                if used > 16380 { return start; }
+                if used > 32764 { return start; }
                 dst[used] = 16777218 + p as u64;
                 dst[used + 1] = 16777218 + name as u64;
                 used += 2;
@@ -4232,11 +4234,11 @@ fn compile_receivers(s: &[u8], checked: bool, legacy: bool) -> u8 uses io, alloc
     ensures result == 0 || result == 1
 {
     if s.len() > 16777216 || !valid_source(&s) { return 1; }
-    let mut catalog: [u64; 16384] = [0u64; 16384];
+    let mut catalog: [u64; 32768] = [0u64; 32768];
     let mut count = build_catalog(&s, &mut catalog);
     if count > 16384 { return 1; }
     count = index_records(&s, &mut catalog, count);
-    if count > 16384 { return 1; }
+    if count > 32768 { return 1; }
     let mut out: Vec<u8> = vec_new();
     let emitted = expand_dots(&catalog[0..count], &s, &mut out);
     if !emitted { return 1; }
@@ -4911,7 +4913,7 @@ fn magnitude_names(s: &[u8], bind: bool) -> bool uses io {
 }
 
 fn magnitude_runtime(s: &[u8]) -> bool uses io {
-    let mut index: [u64; 16384] = [0u64; 16384];
+    let mut index: [u64; 32768] = [0u64; 32768];
     let count = build_catalog(&s, &mut index);
     if count == 0 || count > 16384 || !magnitude_names(&s, true) { return false; }
     if translate(&index[0..count], &s, true, false) != 1 { return false; }
@@ -5208,15 +5210,15 @@ fn compile_source(s: &[u8], checked: bool, legacy: bool) -> u8 {
         eprint_bytes(b"makoto-seed: cyclic, invalid or oversized module graph\n");
         return 1;
     }
-    let mut catalog: [u64; 16384] = [0u64; 16384];
+    let mut catalog: [u64; 32768] = [0u64; 32768];
     let mut count: usize = build_catalog(&s, &mut catalog);
-    if count > 16384 || s.len() > 16777216 { return 1; }
+    if count > 16384 || (legacy && count == 16384) || s.len() > 16777216 { return 1; }
     count = index_records(&s, &mut catalog, count);
-    if count > 16384 { return 1; }
+    if count > 32768 { return 1; }
     if legacy {
         // A final non-offset marks this mode. It cannot be mistaken
         // for a declaration or constructed by any unframed source.
-        if count == 0 || count >= 16384 { return 1; }
+        if count == 0 || count >= 32768 { return 1; }
         catalog[count] = 16777217;
         count += 1;
     }

@@ -1114,7 +1114,14 @@ example `let Out { n, ok } = step(x);`. Renamed fields, `..`, nested
 patterns, exclusive arguments and fields that own storage remain outside
 this form.
 The [record index checks](record-index-test.sh) exercise aliases and
-name resolution across modules with identically named records.
+name resolution across modules with identically named records. The
+compiler keeps the 16,384-cell limit for function and module entries.
+The full table has 32,768 cells so large inputs such as the S1 observer
+can also index records, imports, aliases and constants. When the extra
+entries do not fit, the compiler discards the partial index and falls
+back to scanning the source. The test puts an import, an alias and a
+referenced constant after 8,192 other constants and checks successful
+lookup and four refusals.
 
 The [big integer tests](bigint-test.sh) check `BigInt` and `BigUint`
 literals, signed division, bitwise operations, arithmetic right shift

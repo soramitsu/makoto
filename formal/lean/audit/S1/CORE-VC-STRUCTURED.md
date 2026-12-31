@@ -131,14 +131,15 @@ SHA-256 values are pinned separately from the proof report.
 
 The compiler and test executable match the [field audit](../NativeProof/FIELD-SLICES.md).
 The test is [native_proof::audit::export](../../../../crates/kamotsu/src/native_proof/audit.rs).
-The pinned `observe` was built from the Rust observer of that revision. The
-current [observer](observers/production.mkt) reads the Makoto modules. The
-[build helper](production/operations.sh) builds it with the compiler that
-`MAKOTO_SEED` names. The pin refuses it, as it refuses every other candidate.
-To build candidates from a frozen checkout with its own target directory,
-run the following from its root. A different toolchain, checkout path or
-source revision can change binary identities. The native comparison
-refuses different tools before running them.
+The pinned `observe` came from the Rust observer and build helper in the
+original revision. The current [build helper](production/operations.sh)
+uses `MAKOTO_SEED` to compile the [Makoto observer](observers/production.mkt).
+That executable has a different digest and cannot be used with this packet.
+
+Run the commands below from the root of the original frozen checkout.
+A different toolchain, checkout path or source revision can change the
+digests. The native comparison checks all three pins before running any
+of the tools.
 
 ```sh
 export CARGO_TARGET_DIR="$(mktemp -d)"
