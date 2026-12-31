@@ -24,11 +24,17 @@ with status 1.
 * [rows.mkt](src/rows.mkt) writes the table of compiled results.
 
 [drivers.json](drivers.json) names the present sources of each recorded
-program for `dependencies`. Some issued entries are no longer named in these
-sources, because the drivers now call the model through another reader. They
-are listed under `issued`, so that every entry of the recorded table has a
-place. `static` lists the drivers that may not read the runtime. The scripts
-looked for the same names in the Python drivers and everything these import.
+program for `dependencies`. `step_control/src/gate.mkt` writes the C
+declarations of the trial programs, and `joint_build/main.c` is the main
+function of the joint build. `static` lists the drivers that may not read the
+runtime. The scripts looked for the same names in the Python drivers and
+everything these import.
+
+Five entries remain under `issued`: `zstep_model` for the closure programs,
+the RAM trials, the replay and the supplement. No source of these programs
+names it. The scripts found it only in other drivers that the modules of these
+programs imported, the retail run and the Thumb reset. So these five entries
+are copied from the issued table and are not confirmed.
 
 [replay.json](replay.json) has the counting body and the two wrong bodies of
 `update_fbits` for the repeated executions.
@@ -46,5 +52,6 @@ sh formal/native/reconciliation/runtime_sources/test.sh
 
 An executable can be given as the argument. The test needs `jq`. Its 119
 cases use the original `sail.c`, the committed Lean modules and small
-listings. The expected digests and refusals come from the scripts, except for the
-refusal of `joint_link` in a static driver. That name did not exist then.
+listings. The expected digests and refusals come from the scripts, except for
+the refusal of `joint_link` in a static driver. That name did not exist then.
+`own` is the reason of this package where the script gave none.

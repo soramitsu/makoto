@@ -30,5 +30,6 @@ sh formal/native/reconciliation/runtime_runs/test.sh
 
 An executable can be given as the argument. The test needs `jq`. It starts
 from a small set of results and applies 33 changes. The expected rows and
-refusals come from the script that this package replaces. The digests in
-`replay.json` are those of the issued run.
+refusals come from the script that this package replaces. `own` is the reason
+of this package where the script gave none. The digests in `replay.json` are
+those of the issued run.

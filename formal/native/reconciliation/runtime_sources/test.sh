@@ -40,6 +40,24 @@ test "$(digest <candidate.c)" = "$(jq -r '.pins["sail.c"]' repair.json)"
 test "$(digest <proposal.c)" = "$(jq -r '.pins["proposed sail.c"]' repair.json)"
 test "$("$reader" names mixed.json wrong | wc -l)" -eq "$(jq '.wrong|length' mixed.json)"
 
+# Each recorded entry is named in a present source of its program or listed
+# under "issued". An entry that has a source does not belong there.
+jq -r '.recorded[]|.[1] as $k|.[2]|split(",")[]|select(.!="")|$k+" "+.' repair.json | sort -u >entries
+while read -r program entry; do
+    jq -r --arg k "$program" '.programs[$k][]' "$here/drivers.json" >sources
+    : >text
+    while read -r name; do cat "$here/../$name" >>text; done <sources
+    named=0
+    grep -qw -e "$entry" text || named=$?
+    [ "$named" -le 1 ] || exit 1
+    issued=$(jq --arg k "$program" --arg e "$entry" '(.issued[$k]//[])|index($e)!=null' "$here/drivers.json")
+    case $named$issued in
+        0false|1true) ;;
+        *) echo "$program and $entry: named status $named, issued $issued" >&2; exit 1 ;;
+    esac
+done <entries
+test "$(wc -l <entries)" -gt 0
+
 n=0
 total=$(jq length "$cases")
 while [ "$n" -lt "$total" ]; do
@@ -68,10 +86,10 @@ while [ "$n" -lt "$total" ]; do
             exit 1
         fi
     else
-        # The script had no reason of its own for some malformed text.
-        wanted=$(jq -r .refusal case)
-        [ -n "$wanted" ] || wanted=$(cat reason)
-        if [ "$code" != 1 ] || [ -s out ] || [ ! -s reason ] || [ "$(cat reason)" != "$wanted" ]; then
+        # The script had no reason of its own for some malformed text. "own"
+        # is the reason of this package.
+        wanted=$(jq -r 'if .refusal=="" then .own//"" else .refusal end' case)
+        if [ -z "$wanted" ] || [ "$code" != 1 ] || [ -s out ] || [ ! -s reason ] || [ "$(cat reason)" != "$wanted" ]; then
             echo "case $n is not refused: $*" >&2
             exit 1
         fi

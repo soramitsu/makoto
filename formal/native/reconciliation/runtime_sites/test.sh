@@ -39,22 +39,21 @@ change() {
         | .[0:$e[0]]+$e[2]+.[$e[0]+$e[1]:] | join("\n")' "$1" >changed.c
     if cmp -s "$1" changed.c; then echo "case $3 has no change" >&2; exit 1; fi
 }
-# A refusal prints nothing but its reason. The retired script had no
-# reason of its own for some malformed text, so "" accepts any reason.
+# answer REFUSED WANTED OWN COMMAND: a refusal prints nothing but its reason.
+# The retired script had no reason of its own for some malformed text. There
+# WANTED is empty and OWN is the reason of this package.
 # The callers test the status, so each step has to return its failure.
 answer() {
     if [ "$1" = true ]; then
-        shift
-        wanted=$1
-        shift
+        wanted=${2:-$3}
+        shift 3
         code=0
         "$reader" "$@" >partial 2>reason || code=$?
         test "$code" = 1 && test ! -s partial && test -s reason || return 1
-        test -z "$wanted" || printf '%s\n' "$wanted" | cmp - reason
+        test -n "$wanted" && printf '%s\n' "$wanted" | cmp - reason
     else
-        shift
-        wanted=$1
-        shift
+        wanted=$2
+        shift 3
         "$reader" "$@" >answered || return 1
         test "$(digest <answered)" = "$wanted"
     fi
@@ -67,8 +66,8 @@ while [ "$n" -lt "$(jq length "$cases")" ]; do
     set -- model.c sail.c
     if [ "$file" = model.c ]; then set -- changed.c sail.c; else set -- model.c changed.c; fi
     field() { jq -r --argjson i "$n" ".[\$i]$1" "$cases"; }
-    { answer "$(field '.refused[0]')" "$(field .rows)" rows "$1" &&
-      answer "$(field '.refused[1]')" "$(field .report)" report "$@"; } ||
+    { answer "$(field '.refused[0]')" "$(field .rows)" "$(field '.own[0]//""')" rows "$1" &&
+      answer "$(field '.refused[1]')" "$(field .report)" "$(field '.own[1]//""')" report "$@"; } ||
         { echo "case $n differs" >&2; exit 1; }
     n=$((n+1))
 done
@@ -81,7 +80,7 @@ n=0
 while [ "$n" -lt "$(jq length "$cases")" ]; do
     change cells.c "$cases" "$n"
     answer "$(jq --argjson i "$n" '.[$i].refused' "$cases")" "$(jq -r --argjson i "$n" '.[$i].answer' "$cases")" \
-        aliases changed.c || { echo "alias case $n differs" >&2; exit 1; }
+        "$(jq -r --argjson i "$n" '.[$i].own//""' "$cases")" aliases changed.c || { echo "alias case $n differs" >&2; exit 1; }
     n=$((n+1))
 done
 test "$n" -gt 0

@@ -51,7 +51,10 @@ while [ "$n" -lt "$(jq length "$cases")" ]; do
     refuse check changed
     jq -r --argjson i "$n" '.[$i].refusal' "$cases" | cmp - reason
     counts=$(jq -r --argjson i "$n" '.[$i].noticed' "$cases")
-    if [ -z "$counts" ]; then refuse noticed changed
+    if [ -z "$counts" ]; then
+        # The script had no reason of its own for a malformed row.
+        refuse noticed changed
+        printf '%s\n' 'helper output rows' | cmp - reason
     else "$reader" noticed changed >counted; printf '%s\n' "$counts" | cmp - counted
     fi
     n=$((n+1))

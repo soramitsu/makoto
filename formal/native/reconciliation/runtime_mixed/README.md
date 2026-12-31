@@ -36,4 +36,5 @@ sh formal/native/reconciliation/runtime_mixed/test.sh
 
 An executable can be given as the argument. The input digests, the
 refusals of twelve changed outputs and the digest of the Lean table come
-from the script that this package replaces.
+from the script that this package replaces. It gave no reason for two
+malformed outputs, so the test has the reason of this package.

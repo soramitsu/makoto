@@ -44,4 +44,5 @@ sh formal/native/reconciliation/runtime_sites/test.sh
 
 An executable can be given as the argument. The two fixtures contain whole
 functions of the generated model with every caller they need. The reports,
-digests and refusals of 90 edits come from the script.
+digests and refusals of 90 edits come from the script. It refused 12 of them
+without a reason. `own` holds the reason of this package for these.

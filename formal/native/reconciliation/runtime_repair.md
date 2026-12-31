@@ -47,8 +47,9 @@ and `z__InitSystem`.
 
 The report keeps its issued driver names. [The source list](runtime_sources/drivers.json)
 names the present C templates and readers in which each of these programs
-calls the model. An entry that none of them names any more is listed there
-under `issued`.
+names its entries. The entry `zstep_model` of five closure and concrete
+programs has no such source. It is listed there under `issued` and is not
+confirmed.
 
 * In the generated listing `update_fbits` is only an external declaration, so
   its body cannot affect tables built from that listing. The flow and pointer

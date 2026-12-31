@@ -59,10 +59,10 @@ while [ "$n" -lt "$total" ]; do
             exit 1
         fi
     else
-        # The script had no reason of its own for a missing member.
-        wanted=$(jq -r .refusal case)
-        [ -n "$wanted" ] || wanted=$(cat reason)
-        if [ "$code" != 1 ] || [ -s rows ] || [ ! -s reason ] || [ "$(cat reason)" != "$wanted" ]; then
+        # The script had no reason of its own for a missing member. "own" is
+        # the reason of this package.
+        wanted=$(jq -r 'if .refusal=="" then .own//"" else .refusal end' case)
+        if [ -z "$wanted" ] || [ "$code" != 1 ] || [ -s rows ] || [ ! -s reason ] || [ "$(cat reason)" != "$wanted" ]; then
             echo "case $n is not refused" >&2
             exit 1
         fi
