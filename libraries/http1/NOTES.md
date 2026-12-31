@@ -93,7 +93,8 @@ codec does not. That is stricter than actix and intended (request smuggling).
 (length in `length[0]`, at most `max_body`), `BODY_CHUNKED` 2, or the first error:
 
 - Content-Length must be `1*DIGIT` and fit in u64 (`E_CONTENT_LENGTH` -20); no sign, no
-  list, no spaces inside. Repeated Content-Length fields must have equal values
+  list, no spaces inside, and at most 64 digits, so that leading zeros cannot make a
+  checked build evaluate the decimal model without bound. Repeated Content-Length fields must have equal values
   (`E_CL_CONFLICT` -21); `5` and `05` are equal (same decimal value).
 - Transfer-Encoding is refused in HTTP/1.0 and when it appears in more than one field
   line (`E_TRANSFER_ENCODING` -22). Its value must be exactly `chunked`, ignoring case
@@ -217,6 +218,14 @@ registry):
   Origin is echoed; Expose-Headers, Allow-Credentials and Vary are always written.
 - Origins match byte for byte (actix compares `HeaderValue`s); the allow-list is
   comma-separated and trimmed, as `CORS_ALLOW_ORIGINS` is parsed by `build_cors`.
+- The lists of allowed origins and methods hold at most `MAX_LIST` (1,000) bytes each; a
+  longer list allows nothing (actix has no limit). `in_list` recurses once a byte of the
+  list, regular builds evaluate it for every allowed origin or method, and a model may
+  recurse 1,023 deep, so before the limit such a request ended the process. The caller
+  gets no other sign that a list is too long: compare its length with
+  `h1_cors::MAX_LIST` where it is set (`aw_config::check` does).
+- Only the first `MAX_FIELDS` (256) header fields are searched for Origin, for the same
+  reason; a later Origin counts as missing.
 - Proved (review F4): `cors_origin_allowed` without `any_origin` returns true only when
   `in_list(origins, data, s, e)`; `CORS_PREFLIGHT_OK` without `any_origin` implies
   `first_origin_listed` (the first Origin field's value is on the list); a non-negative

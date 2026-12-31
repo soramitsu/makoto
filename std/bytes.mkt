@@ -109,47 +109,98 @@ pub fn append_decimal(out: &mut Vec<u8>, value: u64) -> bool {
     append(&mut out, &digits[i..20])
 }
 
-pub fn find(data: &[u8], needle: &[u8], start: usize) -> usize {
-    if needle.len() == 0 || start >= data.len() {
-        return data.len();
-    }
-    let mut i = start;
-    while i < data.len()
-        invariant start <= i && i <= data.len()
-        invariant forall |p in start..i|
-            p + needle.len() <= data.len() ==> data@.subrange(p, p + needle.len()) != needle@
-        decreases data.len() - i
+// The checked invariant rereads the prefix it has matched, so one loop
+// over a long input would take quadratic time. Compare short windows
+// here and let mismatch join them.
+fn window(data: &[u8], base: usize, other: &[u8], from: usize, n: usize) -> usize {
+    if base > data.len() || other.len() > data.len() - base { return from; }
+    if from > other.len() || n > other.len() - from { return from; }
+    for i in from..from + n
+        invariant forall |j in from..i| data[base + j] == other[j]
     {
-        if needle.len() > data.len() - i {
-            return data.len();
-        }
-        let mut j = 0usize;
-        while j < needle.len()
-            invariant j <= needle.len() && i + needle.len() <= data.len()
-            invariant forall |k in 0..j| data[i + k] == needle[k]
-            decreases needle.len() - j
-        {
-            if data[i + j] != needle[j] {
-                break;
-            }
-            j += 1;
-        }
-        if j == needle.len() {
-            return i;
-        }
-        proof {
-            different(data@, needle@, i as int, j as int);
-            extend(data@, needle@, start as int, i as int);
-        }
-        i += 1;
+        if data[base + i] != other[i] { return i; }
     }
-    data.len()
+    from + n
+}
+
+fn mismatch(data: &[u8], base: usize, other: &[u8], from: usize, n: usize) -> usize {
+    if n <= 32 { return window(&data, base, &other, from, n); }
+    if base > data.len() || other.len() > data.len() - base { return from; }
+    if from > other.len() || n > other.len() - from { return from; }
+    let half = n / 2;
+    let mid = from + half;
+    let left = mismatch(&data, base, &other, from, half);
+    if left != mid { return left; }
+    mismatch(&data, base, &other, mid, n - half)
+}
+
+// Test one candidate position. The result is at for a match and at + 1
+// otherwise, which is the contract of scan for a single position.
+fn probe(data: &[u8], needle: &[u8], at: usize) -> usize {
+    if needle.len() > data.len() - at { return at + 1; }
+    let k = mismatch(&data, at, &needle, 0, needle.len());
+    if k == needle.len() { return at; }
+    proof {
+        different(data@, needle@, at as int, k as int);
+        extend(data@, needle@, at as int, at as int);
+    }
+    at + 1
+}
+
+// Halving carries the unmatched range in the contract. A loop would
+// check it again for every earlier position at each step.
+fn scan(data: &[u8], needle: &[u8], from: usize, n: usize) -> usize {
+    if from > data.len() || n > data.len() - from { return from; }
+    if n == 0 { return from; }
+    if n == 1 {
+        return probe(&data, &needle, from);
+    }
+    let half = n / 2;
+    let mid = from + half;
+    let first = scan(&data, &needle, from, half);
+    if first != mid { return first; }
+    scan(&data, &needle, mid, n - half)
+}
+
+pub fn find(data: &[u8], needle: &[u8], start: usize) -> usize {
+    if needle.len() == 0 || start >= data.len() { return data.len(); }
+    if needle.len() > data.len() - start { return data.len(); }
+    let i = scan(&data, &needle, start, data.len() - start);
+    if i >= data.len() { return data.len(); }
+    i
+}
+
+// Short runs and halving bound the cost as in window and mismatch.
+fn skip(data: &[u8], byte: u8, from: usize, n: usize) -> usize {
+    if from > data.len() || n > data.len() - from { return from; }
+    for i in from..from + n
+        invariant forall |p in from..i| data[p] != byte
+    {
+        if data[i] == byte { return i; }
+    }
+    from + n
+}
+
+fn seek(data: &[u8], byte: u8, from: usize, n: usize) -> usize {
+    if n <= 32 { return skip(&data, byte, from, n); }
+    if from > data.len() || n > data.len() - from { return from; }
+    let half = n / 2;
+    let mid = from + half;
+    let first = seek(&data, byte, from, half);
+    if first != mid { return first; }
+    seek(&data, byte, mid, n - half)
+}
+
+pub fn find_byte(data: &[u8], byte: u8, start: usize) -> usize {
+    if start >= data.len() { return data.len(); }
+    seek(&data, byte, start, data.len() - start)
 }
 
 pub fn equal(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
+    if b.len() > 64 { return mismatch(&a, 0, &b, 0, b.len()) == b.len(); }
     for i in 0usize..a.len()
         invariant forall |j in 0..i| a[j] == b[j]
     {
@@ -162,6 +213,7 @@ pub fn equal(a: &[u8], b: &[u8]) -> bool {
 
 pub fn starts_with(data: &[u8], prefix: &[u8]) -> bool {
     if prefix.len() > data.len() { return false; }
+    if prefix.len() > 64 { return mismatch(&data, 0, &prefix, 0, prefix.len()) == prefix.len(); }
     for i in 0usize..prefix.len()
         invariant forall |j in 0..i| data[j] == prefix[j]
     {
@@ -172,12 +224,7 @@ pub fn starts_with(data: &[u8], prefix: &[u8]) -> bool {
 
 pub fn ends_with(data: &[u8], suffix: &[u8]) -> bool {
     if suffix.len() > data.len() { return false; }
-    for i in 0usize..suffix.len()
-        invariant forall |j in 0..i| data[data.len()-suffix.len()+j] == suffix[j]
-    {
-        if data[data.len()-suffix.len()+i] != suffix[i] { return false; }
-    }
-    true
+    mismatch(&data, data.len() - suffix.len(), &suffix, 0, suffix.len()) == suffix.len()
 }
 
 pub fn occurrences(data: &[u8], needle: &[u8]) -> usize {

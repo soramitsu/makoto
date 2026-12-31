@@ -13,7 +13,7 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 export LC_ALL=C
 
-printf 'makoto-seed/1 sha256:8137a7ba7e1249c59b2654a8af54dc68aafc875ee96f7364d0ad0fde5ca6bab4\n' > "$tmp/lock"
+printf 'makoto-seed/1 sha256:c01b703f22c06e189b50c5be2699d2050fe3c2f10cadf2f614684246a3cae5be\n' > "$tmp/lock"
 "$package" locked "$library" "$tmp/lock" > "$tmp/input"
 "$derive" qualified "$tmp/input" "$here/http1-framing.qualification"
 
@@ -42,9 +42,9 @@ sed 's/    out\[0\] = v;/    assert i == e; out[0] = v;/' "$tmp/input" > "$tmp/a
 cat > "$tmp/other" <<'PIN'
 makoto-qualified-statements/9
 imports h1_framing
-input 4877e7d50299b54c7d7caf86cb76d4cd978028916aece25a2478f67e443edbbb
-statements 632337160c88d102d4d1ba86f867e4c9cc7fb358ab0a0205078a50b74d8e1cd8
-count 639
+input eaa4cf66ca2fb14898bfbf2a4416f246eecd7c605cf63237833c2029811f158f
+statements 42da0fd3a2007658713548b1c0b62967e5fd08309ec1aaf143567d6a7933558b
+count 664
 PIN
 "$derive" qualified "$tmp/alternate" "$tmp/other"
 reject "$tmp/alternate" "$pin" "changed assertion"
@@ -60,30 +60,30 @@ refuse() {
 }
 
 refuse wrong_digit 's/let d: u64 = (b - 48)/let d: u64 = (b - 47)/' \
-    27ee453cb8aed3625c8e9c34608b421beddda0bb32546f417c5db70cff8a560e \
-    e848961a19f64801ae609883fb2678fe2fcdd7393d3a52865694ddf96860bcef 638
+    0d5a9392f1cd566753e2961dfab38aac685541f19993a769e194dd40eed90d23 \
+    1fb8826a52a0f79b1099ab50656dee33f3731b6260c547cf1e6931cb60ea7e79 663
 refuse wrong_radix 's/v = v \* 10 + d;/v = v * 9 + d;/' \
-    c67e04f10f05508330e13d1e1be5f01fa93c71c1e1283ed42c0e1b2d502daa40 \
-    5817f21cc7d911547dc76b95e5ea26ea6c6296b1b3cfe19848401a97d5c39c67 638
+    1e4b90d57e99a6697bf93f79d4e15d568f179058084659ed47291aa218844d47 \
+    05b982c2496e488af7b5177447da2e5d2186ebbc57fb6edaf9cee0b03eca4d52 663
 refuse headroom 's/if v > (18446744073709551615 - d) \/ 10/if v > (18446744073709551615 - d) \/ 9/' \
-    9016a0438ed5fe097ab96b9164de1227b877b2cf2cb229f5e9122da44c95a944 \
-    d7cdcbe4401deab9b1cc3b71d3355616465e0acc0f2596c8cfb9f2eb8879e09b 638
+    71b19ec5ecc246fdc779acf1cd1f9c6de1047235cb533c2a2bfa2922fb904eeb \
+    b59516e43bb689c744615da9743b4716b5e6dc723894754ecbc47403963fd0af 663
 refuse wrong_value 's/    out\[0\] = v;/    out[0] = 0;/' \
-    249c0054cdc465eb3fe0797b874eec4ed4f91182619885b5a18b49678039384d \
-    e3033d29b3787d020910cd48f8130e6496116c41ba53ae5038e6e74cf58dcdad 638
+    8ccad87265c550a83a254b0a296274ac1f515a2e082011915f518d8d84308004 \
+    5c23dcbbd3e9934f60b07bfc2103497507ff12a305330d407de8200d60a696cb 663
 refuse wrong_output 's/\[0\] => \[42\]) == 0;/[0] => [43]) == 0;/' \
-    d8dd6919693228e1387e1976633fe9354f171a04d4842bacd98d5a437ffd83e9 \
-    1b3a6c319c2de0b1095435129e3b8787b0cf915d363e7b5dec91cfe3b3fbabd4 638
+    dd20548511fc7bfc97c6f90dd069812cc069da6cb3371f9cc3a3abc119a4cce5 \
+    c48b1d58ec07f5d7d268fec0ff53531e3c901925edfc650b81b1a09a57cab0ee 663
 refuse edited_def '/^#spec h1_bytes$/,/^#/ s/dec(data, lo, hi - 1) \* 10/dec(data, lo, hi - 1) * 11/' \
-    3e10fcaf0ee0109ab8013cb4f1e3fd8819174ad51ad2bb81275402609734048c \
-    bfd39951bffbec60a6846957643828383565f2efda98590e7c9e0dad65980592 638
+    41aa4d1dfd3cd40a58676b53d669c337c4946ab72314a56dd939dd865f6c1834 \
+    eb060631b90e44a1da19c04dbf55ba7d32584e6356cbd4d6a166c7a9fc0929ab 663
 refuse edited_step '/^#spec h1_bytes$/,/^#/ s/dec(data, lo, hi - 1) \* 10/dec(data, lo, hi - 2) * 10/' \
-    ef83a515790d9e1c4ef4c6c1dd0625b6cad807f779f9304a2282507b5bc57cfb \
-    f946c78f0a0152ba34c2f5f6e5d7116d25c30cf1572eeecafb24b756c260d5c4 638
+    bf9462a642c821802b88668a5e385fd5c773f85937e683a71c2005e5917595e2 \
+    c2bf585ff17bcfcd569a6c9ccb6bbc47056ea072eb2b88fb40580bb1e9e51956 663
 refuse magnitude 's/0, 1, 200, false, 10/0, 1, 65536, false, 10/' \
-    02272165f5c54b33595d0c274b1f870ba0ac7c65725e652df7b12e3a466540bd \
-    da87bafb00577f2ad403ee2e80e6e8fae767ad2fcf9c212395bf6f37549d0161 638
+    93ec94ecf3fb9d01977c17f4d916661762b8b5b6eb641b01a1c9caac9eba49a6 \
+    6a858b6a57613f994ab784b316412683cc86548d819e68ccf547037d54028539 663
 refuse scope 's/^use h1_fields::fields_have_token;/use h1_framing::fields_have_token;/' \
-    9bd0b2b3059b66b9c4066887c5a4e324e10afe9136ec0742bc865a0aefcf868f \
-    da87bafb00577f2ad403ee2e80e6e8fae767ad2fcf9c212395bf6f37549d0161 638
+    718a230fb4c72d25570614e1b651d46004a8a4e99bb2a07ba12299a72115d67b \
+    6a858b6a57613f994ab784b316412683cc86548d819e68ccf547037d54028539 663
 echo 'HTTP/1 framing import closure and mutation controls passed.'

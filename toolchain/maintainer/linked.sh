@@ -26,7 +26,7 @@ run_library() {
         echo "$1 $mode tests passed"
     done
 }
-run_library flate2 66c5389ede414859b6389141d43201a1ca7faf7cd47197aefd2158cc1231afad
+run_library flate2 fa63fa7abb78c5de1f0a1dae4f03f76a4ac75944e3e42ba33180fc6a3a078229
 run_library getrandom 448f206e8b81f371d079a931f60c78fc1428a60b300e66c95f99fd4c3fb15d03
 run_library tempfile d5efff097a24e8c4d731729c24c664737a439fb6baf35879b70f0a58bbbd23b6
 run_library tungstenite fb8ece1902ce7dc7251f793df5b70805b2406652f255f5ebf505647d42d83d9b

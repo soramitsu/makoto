@@ -46,12 +46,44 @@ const CRC_TABLE: [u32; 256] = [
     0xb40bbe37, 0xc30c8ea1, 0x5a05df1b, 0x2d02ef8d,
 ];
 
+// Input from which eight bytes at a time pay for making the tables they need.
+const TABLES_FROM: usize = 8192;
+
+// Entry 256 k + b is the CRC register after the byte b and k zero bytes.
+fn shifted_tables(t: &mut [u32; 2048]) {
+    for b in 0usize..256usize {
+        t[b] = CRC_TABLE[b];
+    }
+    for i in 256usize..2048usize {
+        let before: u32 = t[i - 256];
+        t[i] = CRC_TABLE[(before % 256) as usize] ^ (before >> 8);
+    }
+}
+
 pub fn crc32_update(crc: u32, data: &[u8], start: usize, end: usize) -> u32 {
     if start == end {
         return crc;
     }
     let mut c: u32 = !crc;
     let mut i: usize = start;
+    if end - start >= TABLES_FROM {
+        let mut t: [u32; 2048] = [0u32; 2048];
+        shifted_tables(&mut t);
+        while end - i >= 8
+            invariant start <= i && i <= end
+            decreases end - i
+        {
+            // The register meets the first four bytes; the eight are then independent.
+            let a: usize = ((c ^ (data[i] as u32)) % 256) as usize;
+            let b: usize = (((c >> 8) ^ (data[i + 1] as u32)) % 256) as usize;
+            let d: usize = (((c >> 16) ^ (data[i + 2] as u32)) % 256) as usize;
+            let e: usize = (((c >> 24) ^ (data[i + 3] as u32)) % 256) as usize;
+            c = t[1792 + a] ^ t[1536 + b] ^ t[1280 + d] ^ t[1024 + e]
+                ^ t[768 + (data[i + 4] as usize)] ^ t[512 + (data[i + 5] as usize)]
+                ^ t[256 + (data[i + 6] as usize)] ^ t[data[i + 7] as usize];
+            i += 8;
+        }
+    }
     while i < end
         invariant start <= i && i <= end
         decreases end - i

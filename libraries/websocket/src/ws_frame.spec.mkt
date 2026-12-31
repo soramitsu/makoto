@@ -233,18 +233,15 @@ example write_header([0, 0, 0] => [0x89, 0x00, 0], true, 9, 0, false, 0, 0, 0, 0
 /// Byte `n` of the masking key stream `k0 k1 k2 k3 k0 k1 …` (key[n mod 4]).
 pub spec fn key_byte(k0: u8, k1: u8, k2: u8, k3: u8, n: int) -> u8
     requires n >= 0
-    decreases n
 {
-    if n <= 0 {
+    if n % 4 < 1 {
         k0
-    } else if n == 1 {
+    } else if n % 4 < 2 {
         k1
-    } else if n == 2 {
+    } else if n % 4 < 3 {
         k2
-    } else if n == 3 {
-        k3
     } else {
-        key_byte(k0, k1, k2, k3, n - 4)
+        k3
     }
 }
 
@@ -254,12 +251,35 @@ pub fn mask_copy(src: &[u8], from: usize, len: usize, out: &mut [u8], at: usize,
     requires from <= src.len() && len <= src.len() - from
     requires at <= out.len() && len <= out.len() - at
     ensures out.len() == old(out).len()
-    ensures forall |i in 0..len| out[at + i] == (src[from + i] ^ key_byte(k0, k1, k2, k3, i))
+    ensures forall |j in at..at + len| out[j] == (src[from + (j - at)] ^ key_byte(k0, k1, k2, k3, j - at))
     ensures forall |i in 0..at| out[i] == old(out)[i]
     ensures forall |i in at + len..out.len()| out[i] == old(out)[i];
 
 example mask_copy(b"Hello", 0, 5, [0, 0, 0, 0, 0, 9] => [0x7f, 0x9f, 0x4d, 0x51, 0x58, 9], 0, 0x37, 0xfa, 0x21, 0x3d);
 example mask_copy(b"Hello", 0, 5, [0, 0, 0, 0, 0, 9] => [0x7f, 0x9f, 0x4d, 0x51, 0x58, 0], 0, 0x37, 0xfa, 0x21, 0x3d) != ();
+
+/// `key_byte` for an index into a slice.
+fn key_at(k0: u8, k1: u8, k2: u8, k3: u8, n: usize) -> u8
+    ensures result == key_byte(k0, k1, k2, k3, n as int);
+
+/// `mask_copy` of at least one byte.
+fn mask_into(src: &[u8], from: usize, len: usize, out: &mut [u8], at: usize, k0: u8, k1: u8, k2: u8, k3: u8)
+    requires from <= src.len() && len <= src.len() - from
+    requires len > 0 && at <= out.len() && len <= out.len() - at
+    ensures out.len() == old(out).len()
+    ensures forall |j in at..at + len| out[j] == (src[from + (j - at)] ^ key_byte(k0, k1, k2, k3, j - at))
+    ensures forall |i in 0..at| out[i] == old(out)[i]
+    ensures forall |i in at + len..out.len()| out[i] == old(out)[i];
+
+/// `mask_copy` into the whole of `out`, for its bytes `lo..hi` only, halving the range
+/// until one byte is left.
+fn mask_span(src: &[u8], from: usize, out: &mut [u8], lo: usize, hi: usize, k0: u8, k1: u8, k2: u8, k3: u8)
+    requires lo < hi && hi <= out.len() && from <= src.len() && out.len() <= src.len() - from
+    ensures out.len() == old(out).len()
+    ensures forall |i in lo..hi| out[i] == (src[from + i] ^ key_byte(k0, k1, k2, k3, i))
+    ensures forall |i in 0..lo| out[i] == old(out)[i]
+    ensures forall |i in hi..out.len()| out[i] == old(out)[i]
+    decreases hi - lo;
 
 /// Masking is an involution: masking `src` into `tmp` and `tmp` into `out` with the same
 /// key gives `src` back, byte for byte.

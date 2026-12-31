@@ -1,0 +1,70 @@
+// Text, masking and buffer moves far longer than a model may recurse.
+use ws_conn::Conn;
+use ws_proto::Proto;
+
+const SIZE: usize = 200003;
+
+fn filled(n: usize) -> Vec<u8> uses alloc {
+    let mut v: Vec<u8> = vec_new();
+    let ok: bool = vec_try_reserve(&mut v, n);
+    let mut k: usize = 0;
+    while ok && k < n
+        decreases n - k
+    {
+        if v.len() < vec_capacity(&v) {
+            vec_push(&mut v, (97 + k % 26) as u8);
+        }
+        k += 1;
+    }
+    v
+}
+
+fn same(a: &[u8], from: usize, b: &[u8], n: usize) -> bool {
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        if from + i >= a.len() || i >= b.len() || a[from + i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn main() uses io, alloc {
+    let mut text: Vec<u8> = filled(SIZE);
+    if text.len() != SIZE {
+        return;
+    }
+    print_uint(ws_utf8::scan(&text, 0, SIZE, ws_utf8::ACCEPT) as u64);
+    print_str("\n");
+    let mut masked: Vec<u8> = filled(SIZE + 14);
+    let mut plain: Vec<u8> = filled(SIZE + 14);
+    if masked.len() != SIZE + 14 || plain.len() != SIZE + 14 {
+        return;
+    }
+    ws_frame::mask_copy(&text, 0, SIZE, &mut masked, 14, 0x37, 0xfa, 0x21, 0x3d);
+    print_uint(masked[14] as u64);
+    print_str(" ");
+    print_uint(masked[14 + SIZE - 1] as u64);
+    print_str(" ");
+    print_uint(masked[13] as u64);
+    print_str("\n");
+    ws_frame::mask_copy(&masked, 14, SIZE, &mut plain, 0, 0x37, 0xfa, 0x21, 0x3d);
+    print_bool(same(&plain, 0, &text, SIZE));
+    print_str("\n");
+    let p: Proto = Proto { server: true, state: 0, rx_op: 0, rx_len: 0, rx_utf8: 0, tx_op: 0, max_message: 100, max_frame: 100, verdict: 0 };
+    let c: Conn = Conn { p: p, start: 14, end: SIZE + 14, event: 0, len: 0, code: 0 };
+    let moved: Conn = ws_conn::compact(c, &mut masked);
+    print_uint(moved.start as u64);
+    print_str(" ");
+    print_uint(moved.end as u64);
+    print_str(" ");
+    print_uint(masked[SIZE - 1] as u64);
+    print_str("\n");
+    // A continuation byte with no start byte is refused at the very end.
+    text[SIZE - 1] = 0x80;
+    print_uint(ws_utf8::scan(&text, 0, SIZE, ws_utf8::ACCEPT) as u64);
+    print_str("\n");
+}

@@ -38,7 +38,8 @@ if [ "$#" -eq 2 ]; then
     exit 0
 fi
 
-# The digests are of the calls and lines of the retired Python reference.
+# The digests are of the calls and lines of the retired Python reference,
+# with the padded lengths and the limit of 64 digits added there as well.
 pinned() {
     calls=$1
     lines=$2
@@ -48,10 +49,10 @@ pinned() {
     "$work/reference" expected "$@" | digest > "$work/digest"
     test "$(cat "$work/digest")" = "$lines"
 }
-pinned e0330647d777443105c66e44b2b44d960b68701c9ce1f7c7020f55a37399f1d5 \
-    756822a173a98c89ce0f5f9989fa9e4e3ebc0705cba265f45e91c4a08b19d0bb fuzz 1 20000
-pinned b3894a74365753c8b1f3e029e7e0fe54ef42b7912f510b39bed275e32662ac93 \
-    6b40b7cf4593ade51f40793f5c01644a28bde17baec921fdd3f7c8b98c73864f corpus
+pinned 45568a867353c011c72bc0ce9ef2c5d1c886dd02476abf9554f9c62c6bb417f9 \
+    fecc92cc8ada41aaf83ff059389384eaaa8e9f9c52ae4efddfddddf2f3926259 fuzz 1 20000
+pinned 6f2d5186327f9ad6bb777097fc58de16a25686c304439924675e4466c3a0650a \
+    4ce8ec16f487f3f57aaaf1e3fa5f15d4465198f1788248f39d31cc47ad51b2bc corpus
 
 # Changed, missing and extra lines must not pass. The first 100 random cases
 # are enough for this. The corpus has much longer ones.

@@ -22,6 +22,8 @@ pub fn size(p: &Pool) -> usize
 
 /// Return the first matching entry. Larger tables maintain a lookup
 /// index. Collisions are resolved by comparing the full byte strings.
+/// Keys chosen to collide cost at most a constant number of comparisons
+/// or a binary search in each of a logarithmic number of sorted runs.
 pub fn locate(p: &Pool, key: &[u8]) -> Option<usize>
     ensures match result { Some(i) => i < p.ends.len(), None => true, };
 
@@ -33,6 +35,18 @@ pub fn intern(p: &mut Pool, key: &[u8]) -> Option<usize>
     ensures match result { Some(i) => i < p.ends.len(), None => true, }
     ensures match result { Some(_) => true, None => p.bytes@ == old(p).bytes@, }
     ensures match result { Some(_) => true, None => p.ends@ == old(p).ends@, };
+
+// Crafted collisions turn the index into sorted runs with one slot per
+// entry. The fourth entry merges both runs of the first three.
+example locate(Pool { slots: [2, 1], bytes: [98, 97], ends: [1, 2] }, b"a") admits Some(1);
+example locate(Pool { slots: [2, 1, 3], bytes: [98, 97, 99], ends: [1, 2, 3] }, b"c") admits Some(2);
+example locate(Pool { slots: [2, 1, 3], bytes: [98, 97, 99], ends: [1, 2, 3] }, b"d") admits None;
+example intern(Pool { slots: [2, 1], bytes: [98, 97], ends: [1, 2] }
+    => Pool { slots: [2, 1], bytes: [98, 97], ends: [1, 2] }, b"b") admits Some(0);
+example intern(Pool { slots: [2, 1], bytes: [98, 97], ends: [1, 2] }
+    => Pool { slots: [2, 1, 3], bytes: [98, 97, 99], ends: [1, 2, 3] }, b"c") admits Some(2);
+example intern(Pool { slots: [2, 1, 3], bytes: [98, 97, 99], ends: [1, 2, 3] }
+    => Pool { slots: [4, 2, 1, 3], bytes: [98, 97, 99, 65], ends: [1, 2, 3, 4] }, b"A") admits Some(3);
 
 /// Copy one entry. Return None for an unknown number or allocation failure.
 pub fn entry(p: &Pool, i: usize) -> Option<Vec<u8>>

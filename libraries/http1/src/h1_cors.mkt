@@ -121,6 +121,19 @@ fn list_contains(list: &[u8], data: &[u8], s: usize, e: usize) -> bool
     false
 }
 
+/// `list_contains` for a list of at most `MAX_LIST` bytes. A longer list has no element:
+/// `in_list` recurses once a byte, and regular builds evaluate it whenever the result is
+/// true. An element is never longer than the list, so a longer value needs no scan.
+fn listed(list: &[u8], data: &[u8], s: usize, e: usize) -> bool
+    requires s <= e && e <= data.len()
+    ensures result ==> in_list(list@, data@, s as int, e as int)
+{
+    if list.len() > MAX_LIST || e - s > list.len() {
+        return false;
+    }
+    list_contains(&list, &data, s, e)
+}
+
 /// Whether the comma-separated lower-case `list` has an element equal to `data[s..e)`
 /// ignoring ASCII case.
 fn list_contains_ci(list: &[u8], data: &[u8], s: usize, e: usize) -> bool
@@ -175,7 +188,7 @@ pub fn cors_origin_allowed(origins: &[u8], any_origin: bool, data: &[u8], s: usi
     if s > e || e > data.len() {
         return false;
     }
-    list_contains(&origins, &data, s, e)
+    listed(&origins, &data, s, e)
 }
 
 /// The value span of field `k`, or false when it is out of range.
@@ -231,7 +244,8 @@ fn is_origin_name(data: &[u8], s: usize, e: usize) -> bool
     c0 && c1 && c2 && c3 && c4 && c5
 }
 
-/// Index of the first Origin field: `find_field(data, fields, count, 0, b"origin")`.
+/// Index of the first Origin field among the first `MAX_FIELDS`:
+/// `find_field(data, fields, count, 0, b"origin")` for a head of that size.
 fn find_origin(data: &[u8], fields: &[usize], count: usize) -> i64
     ensures result >= -1
     ensures result >= 0 ==> result < count && 4 * result + 4 <= fields.len()
@@ -243,7 +257,7 @@ fn find_origin(data: &[u8], fields: &[usize], count: usize) -> i64
     proof {
         no_origin_empty(data@, fields@, 0);
     }
-    while k < count && fields.len() - at >= 4
+    while k < count && k < MAX_FIELDS && fields.len() - at >= 4
         invariant at == 4 * k && at <= fields.len()
         invariant no_origin_between(data@, fields@, 0, k as int)
         decreases count - k
@@ -272,7 +286,7 @@ fn origin_gate(data: &[u8], fields: &[usize], count: usize, origins: &[u8]) -> i
     if !have_origin {
         return E_CORS_MISSING_ORIGIN;
     }
-    if !list_contains(&origins, &data, ospan[0], ospan[1]) {
+    if !listed(&origins, &data, ospan[0], ospan[1]) {
         return E_CORS_ORIGIN_NOT_ALLOWED;
     }
     proof {
@@ -392,7 +406,7 @@ pub fn cors_preflight(
             return g;
         }
     }
-    if !list_contains(&methods, &data, vs, ve) {
+    if !listed(&methods, &data, vs, ve) {
         return E_CORS_METHOD_NOT_ALLOWED;
     }
     if !any_header {
@@ -424,7 +438,7 @@ pub fn cors_actual(data: &[u8], fields: &[usize], count: usize, origins: &[u8], 
     if any_origin {
         return o;
     }
-    if list_contains(&origins, &data, span[0], span[1]) {
+    if listed(&origins, &data, span[0], span[1]) {
         proof {
             first_origin_intro(origins@, data@, fields@, count as int, 0, o as int);
         }

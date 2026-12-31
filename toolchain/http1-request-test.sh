@@ -13,7 +13,7 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 export LC_ALL=C
 
-printf 'makoto-seed/1 sha256:8137a7ba7e1249c59b2654a8af54dc68aafc875ee96f7364d0ad0fde5ca6bab4\n' > "$tmp/lock"
+printf 'makoto-seed/1 sha256:c01b703f22c06e189b50c5be2699d2050fe3c2f10cadf2f614684246a3cae5be\n' > "$tmp/lock"
 "$package" locked "$library" "$tmp/lock" > "$tmp/input"
 "$derive" qualified "$tmp/input" "$here/http1-request.qualification"
 
@@ -30,7 +30,7 @@ reject() {
 pin="$here/http1-request.qualification"
 sed 's/^through h1_request/through h1_head/' "$pin" > "$tmp/narrow"
 reject "$tmp/input" "$tmp/narrow" "smaller closure"
-sed 's/^count .*/count 208/' "$pin" > "$tmp/truncated"
+sed 's/^count .*/count 216/' "$pin" > "$tmp/truncated"
 reject "$tmp/input" "$tmp/truncated" "request statements missing"
 sed 's|statements/7|statements/6|' "$pin" > "$tmp/v6"
 reject "$tmp/input" "$tmp/v6" "prior profile"
@@ -38,9 +38,9 @@ sed 's/    let l: i64 = request_line/    assert p <= c; let l: i64 = request_lin
 cat > "$tmp/other" <<'PIN'
 makoto-qualified-statements/7
 through h1_request
-input 112e34503d69ca4c0903c00ba8ce313b56590cf3d0af634492bded7a85816836
-statements 30914051ee41d32da2bf42f604194b837b08c4f8ca0e67931f729413406ea73f
-count 365
+input 61ec9532cacc7b68366220903c0666a857276aa0f345721e7a4487ef15efa17e
+statements 3e1640a4317582b800c580946ec8046c1d8d597208db629ef58cabd5f1d367c7
+count 373
 PIN
 "$derive" qualified "$tmp/alternate" "$tmp/other"
 reject "$tmp/alternate" "$pin" "changed assertion"
@@ -56,32 +56,32 @@ refuse() {
 }
 
 refuse no_advance 's/            found = true;/            found = false;/' \
-    e838a23ff9bfa4b7f71246c8581fd6bd516c2635484d32133dfa02ddccc70bc4 \
-    50ae0aead92e8a1ff8a2ce625545e4d0f3b50eed3558fe9118b74c6515ea1582 364
+    07bcd3cfd9dd10cc04d102356ec3770d9d6a53fdffaa418d9294de7bb91d77ec \
+    e5eb1f4a73e16436a2821408cb6cdb57551c99f10b16995ecc36c864c8cfa5d0 372
 refuse reversed 's/end - p + (if found { 0 } else { 1 })/end - p + (if found { 1 } else { 0 })/' \
-    05d180aca2da9ba761b01a8eba07b0024a0b21f909f52321707ad9e1d358e9ba \
-    45347811bff647df20502b2ac0731608d3be68f09903195ca645f8f4749ff8c7 364
+    32837c4e169bccd7e6e792a0bc4a279b6fb554b8fe0a239601918c339fa6cd67 \
+    1fcd48821897a8c1a37fb43b18d98a5f1b5fec32fff9adf606e9a489ba741215 372
 refuse write_location '/^#file h1_request$/,/^#file h1_fields$/s/head\[5\.\.6\]/head[4..5]/' \
-    263a8dca0899afcf8137765101f047f58a498f0ad4e82fc25253b128246b4b5d \
-    16b21ff524bf6f9741db3be4bc57b33b1ce40a838de554fd3b1c3caf41a461ac 364
+    c37900102374d1eb8a5e73721c327aa365a196428596554420d1c1e7d06332ab \
+    18c1cae992ecfeca8a6472beaed47a31d2ba3fc3253515fd2e9021e861a34094 372
 refuse overrun '/^#file h1_request$/,/^#file h1_fields$/s/head\[5\.\.6\]/head[5..7]/' \
-    3d98d4b6d7b836d6bb731904d6dc2f1ec1e74141057e2074e9f13b9559718c8f \
-    aac41aa008497d7ec294628ba9e5c909253c26de8d5ffbd39de5cd46d543d29e 364
+    e490bac0fe1d4b4dd9fc260a66b14bd5921c0c7f22dc54db3192373e4a8067ed \
+    116e1716d042639be1a7d78d6d484220e0436ac2dd83fb67fa7cf7b3f38ad5f5 372
 refuse suffix 's/ensures result > 0 ==> head\[4\] <= 1/ensures result > 0 ==> head[4] < 1/' \
-    c76388c408d7f83f8c9ba409fb05dcb309999e5c74b066f7a74db2c5d0628e16 \
-    991fd740ed810aee38763bdf9dff052417634c6eace12564f9489afc8cc0cb46 364
+    21923fb6cbd6b86490876e7aeef2e6ae355f717853e6b038bd7973313a7f60d0 \
+    368d8a329ac67fbbb11f189108e91333066bbbc1fc9232f81b3d945691924d77 372
 refuse distance 's/head\[3\] + 10 < result/head[3] + 14 < result/' \
-    3a80da7d7298bb3b6f486fc1d99156e77f6c14dad35c9a63c862f563ec35d5ce \
-    14aeaf1a715037bcd30c42d26df67a795777057969c37af49f443ddd7bc5a64f 364
+    734536ffd6b1bcbb7720c8947be2aaeecfc75d96563826eb4f7d47adfa34cd9f \
+    ca860b2558f4f663165c6804c1c9fde73edb92d90e34255f5899a19060eeb478 372
 
 # The public callee must be imported from its declaring module.
 refuse missing '/^use h1_head::line_end;$/d' \
-    4ba465b874aebcc5faae16485eab6c3bc32dbbdcc0717e8863562059c661f80c \
-    422113a3db8fc47d5bd24c9f51b53a3bbd1f798730940ec3385f8ea8825070fe 364
+    03f487e3740a7a2c6123746f6a2d736653f4432d2c3dec0c8b922f6db223bd90 \
+    492a946339f596e69024cad650e630ab68dd7000a12cb571fd12a8cef1378d4f 372
 refuse private 's/^pub fn parse_fields(/fn parse_fields(/' \
-    9732da2775b5f28740d95162326941d7fe85372bf626941cbb1ab470d606e2c7 \
-    422113a3db8fc47d5bd24c9f51b53a3bbd1f798730940ec3385f8ea8825070fe 364
+    28967b4de32d153dd3aecbbb2e0f04254721889fab37023d6f8a1dfdb877b6ef \
+    492a946339f596e69024cad650e630ab68dd7000a12cb571fd12a8cef1378d4f 372
 refuse wrong 's/^use h1_head::parse_fields;/use h1_bytes::parse_fields;/' \
-    868d8953a598d228ca9b710c2a1f1ded2c53329a4aaa9b1bfee585e1c16b9ddb \
-    422113a3db8fc47d5bd24c9f51b53a3bbd1f798730940ec3385f8ea8825070fe 364
+    2c5eeab900f75c3656778b9d238fbb5d833bfe2fa71885038aa3104659f29f67 \
+    492a946339f596e69024cad650e630ab68dd7000a12cb571fd12a8cef1378d4f 372
 echo 'HTTP/1 source proofs through h1_request and mutation controls passed.'

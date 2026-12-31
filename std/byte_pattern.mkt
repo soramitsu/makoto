@@ -46,10 +46,25 @@ fn member(c: u8, code: u8, delimiter: u8) -> bool {
     (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
 }
 
+// Remember the last run that each marker matched. A later start whose
+// marker falls inside the same run reaches the same end, so the bytes of
+// a long run are not read again for every candidate position. A marker
+// takes three bytes, which leaves room for the start and end of its run.
+fn unseen(pattern: &[u8]) -> Option<Vec<usize>> uses alloc {
+    let mut runs: Vec<usize> = vec_new();
+    let room = vec_try_reserve(&mut runs,pattern.len());
+    if !room { return None; }
+    for i in 0usize..pattern.len() {
+        if runs.len() >= vec_capacity(&runs) { return None; }
+        vec_push(&mut runs,0usize);
+    }
+    Some(runs)
+}
+
 // On mismatch return start. The first pass records no bytes, even if
 // a long captured prefix matches at many failed positions.
 fn attempt(text: &[u8], pattern: &[u8], start: usize, keep: bool,
-           fields: &mut Vec<Vec<u8>>) -> Option<usize> uses alloc {
+           fields: &mut Vec<Vec<u8>>, runs: &mut [usize]) -> Option<usize> uses alloc {
     let mut i = 0usize;
     let mut p = start;
     while i < pattern.len()
@@ -66,10 +81,18 @@ fn attempt(text: &[u8], pattern: &[u8], start: usize, keep: bool,
                 i += 1;
                 let limit = if i < pattern.len() { pattern[i] } else { 0u8 };
                 let from = p;
+                let k = i-1;
+                if k > 0 && k < runs.len() && runs[k-1] <= p && p < runs[k] && runs[k] <= text.len() {
+                    p = runs[k];
+                }
                 while p < text.len() && member(text[p],code,limit)
                     decreases text.len()-p
                 {
                     p += 1;
+                }
+                if from < p && k > 0 && k < runs.len() {
+                    runs[k-1] = from;
+                    runs[k] = p;
                 }
                 if code == 115 || code == 87 { continue; }
                 if from >= p || p > text.len() { return Some(start); }
@@ -90,15 +113,28 @@ fn attempt(text: &[u8], pattern: &[u8], start: usize, keep: bool,
 
 pub fn search(text: &[u8], pattern: &[u8], offset: usize) -> Option<Hit> {
     if offset > text.len() || !valid(&pattern) { return None; }
+    let mut runs = unseen(&pattern)?;
+    next(&text,&pattern,offset,&mut runs)
+}
+
+fn next(text: &[u8], pattern: &[u8], offset: usize, runs: &mut [usize]) -> Option<Hit>
+    uses alloc
+    ensures match result {
+        Some(hit) => offset <= hit.start && hit.start <= hit.end && hit.end <= text.len()
+            && (hit.start < hit.end || hit.end == text.len()),
+        None => true,
+    }
+{
+    if offset > text.len() { return None; }
     let mut fields: Vec<Vec<u8>> = vec_new();
     let mut start = offset;
     while start < text.len()
         invariant offset <= start && start <= text.len()
         decreases text.len()-start
     {
-        let end = attempt(&text,&pattern,start,false,&mut fields)?;
+        let end = attempt(&text,&pattern,start,false,&mut fields,&mut runs)?;
         if start < end && end <= text.len() {
-            let actual = attempt(&text,&pattern,start,true,&mut fields)?;
+            let actual = attempt(&text,&pattern,start,true,&mut fields,&mut runs)?;
             if end != actual { return None; }
             return Some(Hit { start:start, end:end, captures:fields });
         }
@@ -126,20 +162,22 @@ pub fn search(text: &[u8], pattern: &[u8], offset: usize) -> Option<Hit> {
 pub fn match_at(text: &[u8], pattern: &[u8], offset: usize) -> Option<Hit> {
     if offset >= text.len() || !valid(&pattern) { return None; }
     let mut fields: Vec<Vec<u8>> = vec_new();
-    let end = attempt(&text,&pattern,offset,true,&mut fields)?;
+    let mut runs: Vec<usize> = vec_new();
+    let end = attempt(&text,&pattern,offset,true,&mut fields,&mut runs)?;
     if end <= offset || end > text.len() { return None; }
     Some(Hit { start:offset, end:end, captures:fields })
 }
 
 pub fn all(text: &[u8], pattern: &[u8]) -> Option<Vec<Hit>> {
     if !valid(&pattern) { return None; }
+    let mut runs = unseen(&pattern)?;
     let mut found: Vec<Hit> = vec_new();
     let mut p = 0usize;
     while p < text.len()
         invariant found.len() <= p && p <= text.len()
         decreases text.len()-p
     {
-        let hit = search(&text,&pattern,p)?;
+        let hit = next(&text,&pattern,p,&mut runs)?;
         if hit.start == hit.end { break; }
         if hit.end <= p || hit.end > text.len() { return None; }
         p = hit.end;
@@ -154,7 +192,8 @@ pub fn all(text: &[u8], pattern: &[u8]) -> Option<Vec<Hit>> {
 pub fn full_match(text: &[u8], pattern: &[u8]) -> Option<Vec<Vec<u8>>> {
     if text.len() == 0 || !valid(&pattern) { return None; }
     let mut fields: Vec<Vec<u8>> = vec_new();
-    let end = attempt(&text,&pattern,0,true,&mut fields)?;
+    let mut runs: Vec<usize> = vec_new();
+    let end = attempt(&text,&pattern,0,true,&mut fields,&mut runs)?;
     if end != text.len() || fields.len() > end { return None; }
     Some(fields)
 }
@@ -174,7 +213,7 @@ fn expand(out: &mut Vec<u8>, template: &[u8], text: &[u8], hit: &Hit, count: usi
     while i < template.len()
         decreases template.len()-i
     {
-        let pos = std::bytes::find(&template,b"@",i);
+        let pos = std::bytes::find_byte(&template,64,i);
         if pos < i || pos > template.len() { return None; }
         if hit.start < hit.end { emit(&mut out,&template[i..pos])?; }
         if pos == template.len() { break; }
@@ -184,7 +223,7 @@ fn expand(out: &mut Vec<u8>, template: &[u8], text: &[u8], hit: &Hit, count: usi
             i = pos+2;
             continue;
         }
-        let stop = std::bytes::find(&template,b"@",pos+1);
+        let stop = std::bytes::find_byte(&template,64,pos+1);
         if stop <= pos+1 || stop >= template.len() { return None; }
         let key = std::decimal::parse_u64(&template[pos+1..stop])?;
         if key > count as u64 { return None; }
@@ -206,12 +245,13 @@ fn expand(out: &mut Vec<u8>, template: &[u8], text: &[u8], hit: &Hit, count: usi
 pub fn replace_all(text: &[u8], pattern: &[u8], template: &[u8]) -> Option<Vec<u8>> {
     if pattern.len() == 0 { return None; }
     let count = pattern_fields(&pattern)?;
+    let mut runs = unseen(&pattern)?;
     let mut out: Vec<u8> = vec_new();
     let mut i = 0usize;
     while i <= text.len()
         decreases text.len()-i
     {
-        let hit = search(&text,&pattern,i)?;
+        let hit = next(&text,&pattern,i,&mut runs)?;
         if hit.start < i || hit.start > hit.end || hit.end > text.len() { return None; }
         emit(&mut out,&text[i..hit.start])?;
         if hit.start == hit.end {

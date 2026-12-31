@@ -53,10 +53,10 @@ EOF
 "$driver" locked "$tmp" "$tmp/pin" > "$tmp/input"
 "$driver" build-locked "$tmp" "$tmp/pin" > "$tmp/normal.c"
 "$checked" < "$tmp/input" > "$tmp/checked.c"
-# path (51), fs (10), json_text (30) and their shared bytes dependency (77).
+# path (51), fs (12), json_text (30) and their shared bytes dependency (94).
 examples=$(grep -c '^m_bool admitted=1;' "$tmp/checked.c" || :)
-if [ "$examples" != 168 ]; then
-    echo "File and path imports emitted $examples of 168 expected examples." >&2
+if [ "$examples" != 187 ]; then
+    echo "File and path imports emitted $examples of 187 expected examples." >&2
     exit 1
 fi
 for mode in normal checked; do

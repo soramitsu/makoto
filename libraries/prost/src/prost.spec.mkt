@@ -493,6 +493,62 @@ example packed_fixed_count(2, 10, 4) == Ok(2);
 example packed_fixed_count(0, 6, 4) == Err(WireError::Truncated);
 example packed_fixed_count(0, 8, 8) != Ok(2);
 
+/// Read whole characters of `buf[at..end)` until the position reaches `stop`, halving the
+/// range until it holds one byte. `Some(p)` is the position after them, and what is left
+/// decides whether all of it is well-formed. `None` means that it is not.
+fn utf8_run(buf: &[u8], at: usize, stop: usize, end: usize) -> Option<usize>
+    requires at <= stop && stop <= end && end <= buf.len()
+    ensures match result {
+        Some(p) => stop <= p && p <= end
+            && utf8_span(buf@, at as int, end as int) == utf8_span(buf@, p as int, end as int),
+        None => !utf8_span(buf@, at as int, end as int),
+    }
+    decreases stop - at;
+
+/// `utf8_run` for the one character at `at`.
+fn utf8_char(buf: &[u8], at: usize, end: usize) -> Option<usize>
+    requires at < end && end <= buf.len()
+    ensures match result {
+        Some(p) => at < p && p <= end
+            && utf8_span(buf@, at as int, end as int) == utf8_span(buf@, p as int, end as int),
+        None => !utf8_span(buf@, at as int, end as int),
+    };
+
+/// The cases of `utf8_char` by the width of the character, one function each to stay
+/// below the prover's branch limit. They are functions and not lemmas because a build
+/// that checks proof blocks evaluates a lemma, and `utf8_span` recurses once a character.
+fn utf8_none(buf: &[u8], at: usize, end: usize)
+    requires at < end && end <= buf.len() && scalar_width(buf@, at as int) == 0
+    ensures !utf8_span(buf@, at as int, end as int);
+
+fn utf8_next_1(buf: &[u8], at: usize, end: usize)
+    requires at < end && end <= buf.len() && scalar_width(buf@, at as int) == 1
+    ensures utf8_span(buf@, at as int, end as int) == utf8_span(buf@, at + 1, end as int);
+
+fn utf8_next_2(buf: &[u8], at: usize, end: usize) -> Option<usize>
+    requires at < end && end <= buf.len() && scalar_width(buf@, at as int) == 2
+    ensures match result {
+        Some(p) => p == at + 2 && p <= end
+            && utf8_span(buf@, at as int, end as int) == utf8_span(buf@, p as int, end as int),
+        None => !utf8_span(buf@, at as int, end as int),
+    };
+
+fn utf8_next_3(buf: &[u8], at: usize, end: usize) -> Option<usize>
+    requires at < end && end <= buf.len() && scalar_width(buf@, at as int) == 3
+    ensures match result {
+        Some(p) => p == at + 3 && p <= end
+            && utf8_span(buf@, at as int, end as int) == utf8_span(buf@, p as int, end as int),
+        None => !utf8_span(buf@, at as int, end as int),
+    };
+
+fn utf8_next_4(buf: &[u8], at: usize, end: usize) -> Option<usize>
+    requires at < end && end <= buf.len() && scalar_width(buf@, at as int) == 4
+    ensures match result {
+        Some(p) => p == at + 4 && p <= end
+            && utf8_span(buf@, at as int, end as int) == utf8_span(buf@, p as int, end as int),
+        None => !utf8_span(buf@, at as int, end as int),
+    };
+
 /// Whether `buf[start..end)` is well-formed UTF-8, as `prost_utf8::utf8_span` (std's
 /// definition, copied) defines it.
 pub fn utf8_valid(buf: &[u8], start: usize, end: usize) -> bool

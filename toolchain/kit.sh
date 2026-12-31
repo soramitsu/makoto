@@ -65,7 +65,7 @@ cp -R toolchain/maintainer/byte-reads toolchain/maintainer/word-product \
     toolchain/maintainer/ordering toolchain/maintainer/record-progress "$kit/toolchain/maintainer/"
 cp -R toolchain/maintainer/u32-vectors toolchain/maintainer/record-forward \
     toolchain/maintainer/boolean-arms toolchain/maintainer/little-endian "$kit/toolchain/maintainer/"
-cp -R toolchain/maintainer/complete-replay "$kit/toolchain/maintainer/"
+cp -R toolchain/maintainer/complete-replay toolchain/maintainer/byte-library "$kit/toolchain/maintainer/"
 cp -R toolchain/maintainer/http-field "$kit/toolchain/maintainer/"
 cp -R toolchain/maintainer/word-array "$kit/toolchain/maintainer/"
 cp -R toolchain/maintainer/segment-array "$kit/toolchain/maintainer/"
