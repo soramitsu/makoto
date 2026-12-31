@@ -65,7 +65,10 @@ refusal (decision above; the example states `out` unchanged).
    struct after kc_snapshot and kc_profile joined it; worked around with the padding
    package `kasumi_client/layout/aa_kc_pad` (AGENTS.md case 1b).
 
-## The three commands (from `libraries/tonic`)
+## Commands of the runs below (from `libraries/tonic`)
+
+These are the commands of 2026-12-23. The conformance run now builds with the
+self-hosted tools, see "Conformance".
 
 ```
 K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu
@@ -75,10 +78,6 @@ export XDG_CACHE_HOME=$PWD/target/xdg-cache
 $K --package . check
 # native tests (the tokio clock examples need the world file)
 $K --package . test --native --world conformance/world.json
-# conformance: builds conformance/client, makes a throwaway PKI under target/conf-pki,
-# runs every case against conformance/server.js, then the 100,000-call leak run,
-# deletes the PKI. Needs /opt/homebrew/bin/node, python3.12 and openssl; loopback only.
-sh conformance/run.sh --leak 100000
 ```
 
 ## State (2026-12-23, night)
@@ -107,7 +106,7 @@ passed, 0 failed (`c-tn-leak`). In place after the landing: not run yet (landed 
   finishing caller took the freed slot again and again and others ran out their 5 s: of
   15 rounds of 8 to 400 calls on one connection 7 had a failed call, while a 5 ms ticker
   beside them was never more than 62 ms late. With the line, 40 rounds and no failed
-  call, on the same loaded Mac. `run.py` keeps the shape that failed most.)
+  call, on the same loaded Mac. `cases/` keeps the shape that failed most.)
 - A call on an idle connection first polls it without blocking, so a GOAWAY or a
   close that already arrived makes the worker reconnect before writing. A call is
   never sent twice: a GOAWAY that refuses our stream, or RST_STREAM REFUSED_STREAM,
@@ -148,8 +147,31 @@ Deliberate differences (owner may want to review):
 
 `server.js` (Node 26 `http2`, frames written by hand, TLS 1.3 with client
 certificates, plus an ALPN-http/1.1 TLS port and a stalling TCP port),
-`client/` (Kamotsu binary driving `tn_pool` from standard input), `run.py`
-(the cases and the leak run), `make_certs.sh` (throwaway P-256 PKI), `run.sh`.
+`client/` (a program that drives `tn_pool` from standard input), `cases/` (the
+commands for the client and the answers they must give, written with the
+standard library alone), `make_certs.sh` (throwaway P-256 PKI), `run.sh`.
+
+```sh
+BIN=target/toolchain sh libraries/tonic/conformance/run.sh
+BIN=target/toolchain sh libraries/tonic/conformance/run.sh --leak 100000
+```
+
+The first command has 112 checks and the second 120. The script needs `node`
+and `openssl` and listens only on 127.0.0.1. `CHECKED=1` checks contracts while
+the client runs, `SANITIZE=1` adds the address and undefined behavior
+sanitizers, and `PROGRAMS` names a directory with earlier builds of `client` and
+`cases`.
+
+The self-hosted compiler checks loop invariants in every build. The one in
+`sha2::update` recurses once for each octet, so a task that hashes a server
+certificate for the pin check runs out of stack at some size. On macOS a
+certificate of 399 octets works and one of 618 ends the plain build with SIGBUS.
+The test certificate has 399. `SANITIZE=1` leaves loop invariants and proof
+blocks out, because its stack frames are larger. A native build has no such
+limit.
+
+`server.js` stays in JavaScript: Node's `http2` is an implementation
+that shares no code with Makoto.
 
 Cases (all pass in `target/conf3.log`): echo 0 B to 4 MiB both ways (flow
 control, 1-octet DATA frames), request metadata (te, content-type, `Bearer`
