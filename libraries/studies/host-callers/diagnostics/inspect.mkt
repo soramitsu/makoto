@@ -40,6 +40,12 @@ fn read_file(path: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
     Some(data)
 }
 
+// makotoc and core-obligations put one line end after their JSON.
+fn without_line_end(text: &[u8]) -> Vec<u8> uses alloc {
+    if text.len() > 0 && text[text.len() - 1] == 10 { return cert_text::copy(&text[0..text.len() - 1]); }
+    cert_text::copy(&text)
+}
+
 fn read_input() -> Vec<u8> uses alloc, io {
     let mut out: Vec<u8> = vec_new();
     while true {
@@ -77,7 +83,8 @@ fn empty() -> Goals uses alloc {
 // Read the report and require each inventory line to agree with it.
 fn goals(report: &[u8], inventory: &[u8], g: &mut Goals) -> bool uses alloc, io {
     let mut r = cert_value::new();
-    let mut problem: Vec<u8> = vec_new();
+    let mut problem = cert_json::utf8_problem(&report);
+    if problem.len() > 0 { complain(b"unreadable goal report: ", &problem); return false; }
     let root = cert_json::read(&report, &mut r, &mut problem);
     if root == NONE { complain(b"unreadable goal report: ", &problem); return false; }
     let list = cert_value::find(&r, root, b"obligations");
@@ -327,9 +334,13 @@ fn work() -> Option<bool> uses alloc, env, fs, io {
         if !is(&flag, b"--open-goals") || os_arg(6, &mut tail) != -2 { return None; }
         detailed = true;
     }
-    let text = read_file(&core_path)?;
-    let report = read_file(&report_path)?;
+    let core_file = read_file(&core_path)?;
+    let report_file = read_file(&report_path)?;
+    let text = without_line_end(&core_file);
+    let report = without_line_end(&report_file);
     let linked = read_file(&linked_path)?;
+    let problem = cert_json::utf8_problem(&text);
+    if problem.len() > 0 { complain(b"unreadable Core program: ", &problem); return Some(false); }
     let p = decode(&text)?;
     let mut core = rel_core::empty();
     if !rel_core::open(&text, &mut core) { return None; }

@@ -93,49 +93,67 @@ fn turn(x: u64, n: u32) -> u64
     (x >> n) | (x <<% (64 - n))
 }
 
-/// BLAKE2b with a 32-byte digest and no key, from RFC 7693.
-pub fn blake2b_256(data: &[u8]) -> [u8; 32] {
+/// The chain of BLAKE2b with a 32-byte digest and no key, before any block.
+pub fn blake2b_start() -> [u64; 8] {
     let mut h: [u64; 8] = IV;
     h[0] = h[0] ^ 0x01010020;
-    let mut blocks: usize = 1;
-    if data.len() > 128 { blocks = (data.len() - 1) / 128 + 1; }
-    for block in 0usize..blocks {
-        let mut m = [0u64; 16];
-        let base = block * 128;
-        for i in 0usize..128 {
-            if base + i < data.len() {
-                m[i / 8] = m[i / 8] | ((data[base + i] as u64) <<% ((i % 8 * 8) as u32));
-            }
+    h
+}
+
+/// The sixteen little-endian words at start. Bytes past the end are zero.
+pub fn blake2b_words(data: &[u8], start: usize) -> [u64; 16] {
+    let mut m = [0u64; 16];
+    for i in 0usize..128 {
+        if start + i < data.len() {
+            m[i / 8] = m[i / 8] | ((data[start + i] as u64) <<% ((i % 8 * 8) as u32));
         }
-        let mut v = [0u64; 16];
-        for i in 0usize..8 {
-            v[i] = h[i];
-            v[i + 8] = IV[i];
-        }
-        let last = block + 1 == blocks;
-        let seen = if last { data.len() } else { base + 128 };
-        v[12] = v[12] ^ (seen as u64);
-        if last { v[14] = v[14] ^ u64::MAX; }
-        for round in 0usize..12 {
-            for mix in 0usize..8 {
-                let a = LANES[4 * mix];
-                let b = LANES[4 * mix + 1];
-                let c = LANES[4 * mix + 2];
-                let d = LANES[4 * mix + 3];
-                let x = SIGMA[16 * (round % 10) + 2 * mix] as usize;
-                let y = SIGMA[16 * (round % 10) + 2 * mix + 1] as usize;
-                v[a] = v[a] +% v[b] +% m[x];
-                v[d] = turn(v[d] ^ v[a], 32);
-                v[c] = v[c] +% v[d];
-                v[b] = turn(v[b] ^ v[c], 24);
-                v[a] = v[a] +% v[b] +% m[y];
-                v[d] = turn(v[d] ^ v[a], 16);
-                v[c] = v[c] +% v[d];
-                v[b] = turn(v[b] ^ v[c], 63);
-            }
-        }
-        for i in 0usize..8 { h[i] = h[i] ^ v[i] ^ v[i + 8]; }
     }
+    m
+}
+
+/// One BLAKE2b compression from RFC 7693. The count seen includes this block.
+pub fn blake2b_block(h: &mut [u64; 8], m: &[u64; 16], seen: usize, last: bool) {
+    let mut v = [0u64; 16];
+    for i in 0usize..8 {
+        v[i] = h[i];
+        v[i + 8] = IV[i];
+    }
+    v[12] = v[12] ^ (seen as u64);
+    if last { v[14] = v[14] ^ u64::MAX; }
+    for round in 0usize..12 {
+        for mix in 0usize..8 {
+            let a = LANES[4 * mix];
+            let b = LANES[4 * mix + 1];
+            let c = LANES[4 * mix + 2];
+            let d = LANES[4 * mix + 3];
+            let x = SIGMA[16 * (round % 10) + 2 * mix] as usize;
+            let y = SIGMA[16 * (round % 10) + 2 * mix + 1] as usize;
+            v[a] = v[a] +% v[b] +% m[x];
+            v[d] = turn(v[d] ^ v[a], 32);
+            v[c] = v[c] +% v[d];
+            v[b] = turn(v[b] ^ v[c], 24);
+            v[a] = v[a] +% v[b] +% m[y];
+            v[d] = turn(v[d] ^ v[a], 16);
+            v[c] = v[c] +% v[d];
+            v[b] = turn(v[b] ^ v[c], 63);
+        }
+    }
+    for i in 0usize..8 { h[i] = h[i] ^ v[i] ^ v[i + 8]; }
+}
+
+/// BLAKE2b with a 32-byte digest and no key.
+pub fn blake2b_256(data: &[u8]) -> [u8; 32] {
+    let mut h = blake2b_start();
+    let mut base: usize = 0;
+    while data.len() > base + 128
+        decreases data.len() - base
+    {
+        let m = blake2b_words(&data, base);
+        base += 128;
+        blake2b_block(&mut h, &m, base, false);
+    }
+    let last = blake2b_words(&data, base);
+    blake2b_block(&mut h, &last, data.len(), true);
     let mut out = [0u8; 32];
     for i in 0usize..32 {
         out[i] = ((h[i / 8] >> ((i % 8 * 8) as u32)) % 256) as u8;

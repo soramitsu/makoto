@@ -24668,7 +24668,7 @@ The original comparison used the Kasumi literal writer at `ec0e5db0` with
 its vendored serde_json 1.0.151 and the receipt and audit functions from
 Niue Payments at `d3111b81`. The [self-hosted comparison](../scripts/check-services-json.py)
 now checks the library against an [independent Makoto model](../scripts/services-json/reference.mkt).
-Use Python 3.12, a C11 compiler and a [bootstrapped seed](../toolchain/README.md#start-without-rust).
+Use a C11 compiler and a [bootstrapped seed](../toolchain/README.md#start-without-rust).
 
 ```sh
 work=$(mktemp -d)
@@ -24678,7 +24678,7 @@ python3.12 -IB scripts/check-services-json.py --report "$work/writers.json"
 
 The direct comparisons on Apple ARM64 use the same 1,259 documents
 for each operation. The parser decision matched for 806 acceptances
-and 453 refusals. Every jointly emitted byte sequence agreed. Four
+and 453 refusals. Every jointly emitted byte sequence agreed. The
 reader tests check valid replies, difference attribution, missing and
 extra lines, changed output, canonical input flags and error codes.
 An allocation failure cannot count as agreement on malformed JSON.
@@ -24757,7 +24757,7 @@ and `C0712`. Its linked TLS calls require OpenSSL. The static Linux
 
 For the [supplementary application tests](../scripts/check-services-glibc.py)
 use a Linux glibc host with Clang, LLD, OpenSSL 3 development headers
-and curl.
+and curl. The self-hosted tools in `target/toolchain` build the HTTP client.
 
 ```sh
 cargo build --release --locked --offline -p makotoc
@@ -25804,15 +25804,15 @@ bash formal/lean/audit/NativeProof/lowering.sh source_assumptions --mutations
 bash formal/lean/audit/NativeProof/source_assumption_cases.sh --kamotsu "$work/kamotsu"
 cargo test --release --locked --offline -p kamotsu --lib native_proof::lower::tests
 cargo test --release --locked --offline -p kamotsu --test native_proofs -- --include-ignored
-python3 -B -m unittest discover -s libraries/studies/host-callers/contracts
+sh libraries/studies/host-callers/contracts/equations.sh --test
+sh libraries/studies/proofs.sh "$work/proofs"
+sh libraries/studies/host-callers/contracts/symbolic-test.sh "$work/proofs"
 for name in iroha_config iroha iroha_p2p
 do
-    python3 -B scripts/check-services-libraries.py \
-        --kamotsu "$work/kamotsu" --package "$name" --native
+    KAMOTSU="$work/kamotsu" sh scripts/check-services-libraries.sh --package "$name" --native
     python3 -B libraries/checkout.py --export-services "$name" "$work/$name"
-    python3 -B libraries/studies/host-callers/contracts/symbolic.py \
-        "$work/$name" "$name" --kamotsu "$work/kamotsu" \
-        --report "$work/$name.symbolic.json" --release "$work/$name.symbolic"
+    sh libraries/studies/host-callers/contracts/symbolic.sh "$work/kamotsu" "$work/proofs" \
+        "$work/$name" "$name" --report "$work/$name.symbolic.json" --release "$work/$name.symbolic"
 done
 ```
 
@@ -25852,11 +25852,9 @@ cargo build --release --locked --offline -p kamotsu -p makotoc
 cp target/release/kamotsu "$work/kamotsu"
 for name in iroha_config iroha iroha_p2p
 do
-    python3 -B scripts/check-services-libraries.py \
-        --kamotsu "$work/kamotsu" --package "$name" --native
+    KAMOTSU="$work/kamotsu" sh scripts/check-services-libraries.sh --package "$name" --native
 done
-python3 -B scripts/check-services-libraries.py \
-    --kamotsu "$work/kamotsu" --standalone --native
+KAMOTSU="$work/kamotsu" sh scripts/check-services-libraries.sh --standalone --native
 cargo test --release --locked --offline -p kamotsu --test native_proofs -- --include-ignored
 ```
 
@@ -25864,7 +25862,7 @@ On Apple ARM64 the cold reports retain every previous ordered obligation
 ID and class. Each of the 472 former finite proofs now uses a model.
 An additional 83 assertions that used the base profile also use models.
 Those 83 are the only goals whose digests changed relative to the earlier
-strengthened catalog. The [receipt check](../libraries/studies/host-callers/contracts/receipt.py)
+strengthened catalog. The [linked check](../libraries/studies/host-callers/contracts/linked.sh)
 pins the ordered IDs of the model proofs and rejects finite selectors
 and closed-test reductions.
 
@@ -25933,7 +25931,7 @@ cp target/release/kamotsu "$work/kamotsu"
 for name in iroha_config iroha iroha_p2p
 do
     python3 -B libraries/checkout.py --export-services "$name" "$work/$name"
-    python3 -B scripts/check-services-libraries.py --kamotsu "$work/kamotsu" --package "$name"
+    KAMOTSU="$work/kamotsu" sh scripts/check-services-libraries.sh --package "$name"
 done
 ```
 
@@ -25952,8 +25950,8 @@ changed closure before publishing the directory. All nine source trees
 from the catalog, original and closed-test exports reproduced their
 respective archives. All three versions of the study remain available.
 
-The [ledger](../libraries/studies/host-callers/contracts/ledger_reference.py)
-and [framing](../libraries/studies/host-callers/contracts/frame_reference.py)
+The [ledger](../libraries/studies/host-callers/contracts/ledger_equations.mkt)
+and [framing](../libraries/studies/host-callers/contracts/frame_equations.mkt)
 references now reconstruct 195 equations on 23 functions. The full union
 is byte-identical. Generators produce 3,720 equations and 375 are explicit
 regression vectors. All are guarantees at the stated inputs. These changes
@@ -25976,7 +25974,7 @@ including the ordered IDs, classes, goal digests and evidence profiles.
 The finite counts include assertions that were already proved. The
 [diagnostic](../libraries/studies/host-callers/diagnostics/check.py)
 found paired examples for all 417, 439 and 171 public functions respectively.
-The [configuration controls](../libraries/studies/host-callers/contracts/controls.py)
+The [configuration controls](../libraries/studies/host-callers/contracts/linked.sh)
 reopened exactly four assertions on deleting the initial settings equation
 and one on changing the expected timeout. The wrong buffer was refused at
 the declaration with `U0009`.
@@ -27416,9 +27414,11 @@ python3 -B "$study/diagnostics/check.py" --all-regressions \
     --open-goals "$work/open.tsv" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 python3 -B "$study/diagnostics/remaining.py" --open-goals "$work/open.tsv" \
     --output "$work/remaining.md" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
-python3 -B "$study/check_primitives.py" "$work/iroha_config"
-python3 -B "$study/diagnostics/controls.py" "$work/iroha_config"
-python3 -B "$study/rs16/check.py" --controls --sanitize
+sh libraries/studies/proofs.sh "$work/proofs"
+sh "$study/check_primitives.sh" "$work/proofs" "$work/iroha_config"
+sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+    "$work/iroha_config/iroha_config" "$work/iroha_config/coverage.json" "$study/diagnostics/controls/configuration.tsv"
+sh "$study/rs16/check.sh" target/release/kamotsu "$work/proofs" "$work/iroha_config" --sanitize --controls
 python3 -B "$study/fields/check.py" --package curve25519_dalek --controls
 python3 -B "$study/fields/check.py" --package blake2 --controls --sanitize
 ```
@@ -27501,8 +27501,10 @@ root, with the trial exports in `$work`, run
 study=libraries/studies/host-callers
 python3 -B "$study/diagnostics/signer_compare.py" --certificates \
     --makotoc target/release/makotoc --kamotsu target/release/kamotsu --sanitize
-python3 -B "$study/check_records.py" --kamotsu target/release/kamotsu --controls --sanitize
-python3 -B "$study/diagnostics/controls.py" --committee --kamotsu target/release/kamotsu "$work/iroha"
+sh libraries/studies/proofs.sh "$work/proofs"
+sh "$study/check_records.sh" target/release/kamotsu "$work/proofs" "$work/iroha" --sanitize
+sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+    "$work/iroha/iroha" "$work/iroha/coverage.json" "$study/diagnostics/controls/committee.tsv"
 ```
 
 These local unreviewed releases used separate frozen source trees and
@@ -27554,7 +27556,7 @@ Reproduce the [three reports](../libraries/studies/host-callers/README.md#reprod
 and run the [client checks](../libraries/studies/host-callers/diagnostics/README.md#client-requests-and-header-boundaries).
 The interpreter checked 700 single-row requests, 831 batches, 480
 signed messages and headers, 363 subscription frames, 318 height paths,
-685 delimiter windows and 338 HTTP responses. The [source controls](../libraries/studies/host-callers/diagnostics/controls.py)
+685 delimiter windows and 338 HTTP responses. The [source controls](../libraries/studies/host-callers/diagnostics/controls/requests.tsv)
 change 21 expressions and reopen 29 distinct obligations.
 
 The isolated row comparison checked 35,834 cases against independent
@@ -27644,7 +27646,9 @@ do
     sh "$diag/compare.sh" "$probe" "$work/iroha"
 done
 python3 -B "$diag/shared.py" "$work/iroha"
-python3 -B "$diag/controls.py" --framing --kamotsu "$bin/kamotsu" "$work/iroha"
+sh libraries/studies/proofs.sh "$work/proofs"
+sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
+    "$work/iroha/iroha" "$work/iroha/coverage.json" "$diag/controls/framing.tsv"
 python3 -B "$diag/block_compare.py" "$work/iroha_p2p" --makotoc "$bin/makotoc"
 python3 -B "$diag/peer_compare.py" "$work/iroha_p2p" --makotoc "$bin/makotoc"
 python3 -B "$diag/version_compare.py" "$work/iroha" \
@@ -27703,17 +27707,19 @@ python3 -B "$diag/check.py" --all-regressions --open-goals "$work/open.tsv" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 python3 -B "$diag/remaining.py" --open-goals "$work/open.tsv" --output "$work/remaining.md" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
+sh libraries/studies/proofs.sh "$work/proofs"
 for root in iroha iroha_p2p
 do
     for suite in consensus transactions membership selection
     do
         python3 -B "$diag/$suite.py" "$work/$root"
     done
-    python3 -B "$diag/controls.py" --selectors --kamotsu "$bin/kamotsu" "$work/$root"
+    sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
+        "$work/$root/$root" "$work/$root/coverage.json" "$diag/controls/selectors.tsv"
 done
 python3 -B "$diag/relay.py" "$work/iroha_p2p"
 python3 -B "$diag/shared.py" "$work/iroha_p2p"
-python3 -B "$study/check_records.py" --kamotsu "$bin/kamotsu" --controls --sanitize
+sh "$study/check_records.sh" "$bin/kamotsu" "$work/proofs" "$work/iroha" --sanitize
 python3 -B "$diag/signer_compare.py" "$work/iroha" \
     --makotoc "$bin/makotoc" --kamotsu "$bin/kamotsu" --sanitize
 python3 -B "$diag/wire_models.py" --controls
@@ -27798,8 +27804,11 @@ do
 done
 python3 -B "$diag/authority.py" "$work/iroha_p2p"
 python3 -B "$diag/shared.py" "$work/iroha_p2p"
-python3 -B "$diag/controls.py" --boundaries --kamotsu "$bin/kamotsu" "$work/iroha"
-python3 -B "$diag/controls.py" --shared --kamotsu "$bin/kamotsu" "$work/iroha_p2p"
+sh libraries/studies/proofs.sh "$work/proofs"
+sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
+    "$work/iroha/iroha" "$work/iroha/coverage.json" "$diag/controls/boundaries.tsv"
+sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
+    "$work/iroha_p2p/iroha_p2p" "$work/iroha_p2p/coverage.json" "$diag/controls/shared.tsv"
 python3 -B "$diag/wire_compare.py" "$work/iroha" --makotoc "$bin/makotoc" \
     --kamotsu "$bin/kamotsu" --sanitize
 python3 -B "$diag/wire_models.py" --controls
@@ -27808,7 +27817,7 @@ python3 -B "$diag/wire_models.py" --controls
 **Execution and verification.** The interpreter compared 67 contiguous
 and 349 split World writes, 480 requests and headers, 112 peer authority
 calls, and 491 signature and 3,318 transaction option calls per linked
-reader. The [changed sources](../libraries/studies/host-callers/diagnostics/controls.py)
+reader. The [changed sources](../libraries/studies/host-callers/diagnostics/controls)
 reopened the expected IDs in 29 client and seven peer edits. Two client
 edits had to preserve eight other open assertions in the same test.
 
@@ -27870,17 +27879,19 @@ python3 -B "$study/diagnostics/remaining.py" --open-goals "$work/open.tsv" \
     --output "$work/remaining.md" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 sh "$study/diagnostics/compare.sh" numeric_frame "$work/iroha"
 sh "$study/diagnostics/compare.sh" streams "$work/iroha"
-python3 -B "$study/diagnostics/controls.py" --kamotsu "$bin/kamotsu" "$work/iroha_config"
-for name in iroha iroha_p2p
-do
-    python3 -B "$study/diagnostics/controls.py" --streams --kamotsu "$bin/kamotsu" "$work/$name"
-done
-python3 -B "$study/check_primitives.py" "$work/iroha_config" --kamotsu "$bin/kamotsu"
+sh libraries/studies/proofs.sh "$work/proofs"
+sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
+    "$work/iroha_config/iroha_config" "$work/iroha_config/coverage.json" "$study/diagnostics/controls/configuration.tsv"
+sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
+    "$work/iroha/iroha" "$work/iroha/coverage.json" "$study/diagnostics/controls/digests.tsv"
+sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
+    "$work/iroha_p2p/iroha_p2p" "$work/iroha_p2p/coverage.json" "$study/diagnostics/controls/primitives.tsv"
+sh "$study/check_primitives.sh" "$work/proofs" "$work/iroha_config"
 python3 -B "$study/writers/check.py" --makotoc "$bin/makotoc"
-python3 -B "$study/rs16/check.py" --controls --sanitize --kamotsu "$bin/kamotsu" --makotoc "$bin/makotoc"
+sh "$study/rs16/check.sh" "$bin/kamotsu" "$work/proofs" "$work/iroha_config" --sanitize --controls
 python3 -B "$study/fields/check.py" --package blake2 --controls --sanitize \
     --kamotsu "$bin/kamotsu" --makotoc "$bin/makotoc"
-python3 -B scripts/check-services-libraries.py --package subtle --sanitize --kamotsu "$bin/kamotsu"
+KAMOTSU="$bin/kamotsu" sh scripts/check-services-libraries.sh --package subtle --sanitize
 ```
 
 **Wire checks.** Each program matched 3,288 numeric inputs with 1,488,239
@@ -27940,12 +27951,13 @@ python3 -B "$study/diagnostics/remaining.py" --open-goals "$work/open.tsv" \
     --output "$work/remaining.md" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 sh "$study/diagnostics/compare.sh" quantity "$work/iroha"
 python3 -B "$study/diagnostics/decimal.py" --kamotsu "$bin/kamotsu" "$work/iroha_config"
-python3 -B "$study/diagnostics/controls.py" --kamotsu "$bin/kamotsu" "$work/iroha_config"
-python3 -B "$study/diagnostics/blake3.py" --controls --kamotsu "$bin/kamotsu"
+sh libraries/studies/proofs.sh "$work/proofs"
+sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
+    "$work/iroha_config/iroha_config" "$work/iroha_config/coverage.json" "$study/diagnostics/controls/configuration.tsv"
+sh "$study/diagnostics/blake3.sh" "$work/iroha" --controls "$bin/kamotsu" "$work/proofs"
 python3 -B "$study/fields/check.py" --package curve25519_dalek --controls \
     --kamotsu "$bin/kamotsu" --makotoc "$bin/makotoc"
-python3 -B "$study/rs16/check.py" --sanitize --controls \
-    --kamotsu "$bin/kamotsu" --makotoc "$bin/makotoc"
+sh "$study/rs16/check.sh" "$bin/kamotsu" "$work/proofs" "$work/iroha_config" --sanitize --controls
 ```
 
 **Quantity.** The contracts cover scale alignment, addition, subtraction,
@@ -28061,7 +28073,7 @@ example in the linked dependencies.
 kamotsu="$PWD/target/release/kamotsu"
 for name in sm3 keccak
 do
-    python3 -B scripts/check-services-libraries.py --kamotsu "$kamotsu" --package "$name" --sanitize
+    KAMOTSU="$kamotsu" sh scripts/check-services-libraries.sh --package "$name" --sanitize
 done
 python3 -B libraries/studies/host-callers/fields/check.py --package blake2 --controls --sanitize \
     --kamotsu "$kamotsu" --makotoc "$PWD/target/release/makotoc"
@@ -28098,7 +28110,7 @@ tracks machine-code qualification separately.
 kamotsu="$PWD/target/release/kamotsu"
 for name in hex http chacha20 sm4
 do
-    python3 -B scripts/check-services-libraries.py --kamotsu "$kamotsu" --package "$name" --sanitize
+    KAMOTSU="$kamotsu" sh scripts/check-services-libraries.sh --package "$name" --sanitize
 done
 ```
 
@@ -28175,7 +28187,7 @@ outside the signed coefficient range.
 
 ```sh
 kamotsu="$PWD/target/release/kamotsu"
-python3 -B scripts/check-services-libraries.py --package itoa --kamotsu "$kamotsu" --sanitize
+KAMOTSU="$kamotsu" sh scripts/check-services-libraries.sh --package itoa --sanitize
 work=$(mktemp -d)
 python3 -B libraries/checkout.py --export-release itoa "$work/export"
 (cd "$work/export/itoa/conformance" && cargo fetch --locked)
@@ -28183,7 +28195,7 @@ CARGO_TARGET_DIR="$work/rust" python3 -B "$work/export/itoa/conformance/compare.
 python3 -B libraries/studies/host-callers/diagnostics/arithmetic.py "$work/export"
 ```
 
-The [six negative controls](../libraries/conformance/itoa/check.py)
+The [six negative controls](../libraries/conformance/itoa/controls.tsv)
 reopened the expected goals for a wrong digit, a misplaced write, a
 wrong sign, a missing carry, a nondecreasing recursive limit and a
 false short-buffer assertion. Altering the weights of a bounds witness
@@ -28261,10 +28273,11 @@ omit `--sanitize` to retain interpreter, release and verifier checks.
 kamotsu="$PWD/target/release/kamotsu"
 for package in arrayvec ctr ed25519 subtle
 do
-    python3 -B scripts/check-services-libraries.py --kamotsu "$kamotsu" --package "$package" --sanitize
+    KAMOTSU="$kamotsu" sh scripts/check-services-libraries.sh --package "$package" --sanitize
 done
 study=libraries/studies/host-callers
-python3 -B "$study/check_field_hashes.py" --kamotsu "$kamotsu" --sanitize
+sh libraries/studies/proofs.sh "$work/proofs"
+sh "$study/check_field_hashes.sh" "$kamotsu" "$work/proofs" "$work/iroha" --sanitize
 python3 -B libraries/test_checkout.py
 python3 -B "$study/test_report.py"
 ```
@@ -28371,9 +28384,11 @@ the [interpreter comparisons and mutation checks](../libraries/studies/host-call
 diag=libraries/studies/host-callers/diagnostics
 python3 -B "$diag/check.py" --all-regressions --open-goals "$work/open.tsv" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
+sh libraries/studies/proofs.sh "$work/proofs"
 for name in iroha iroha_p2p
 do
-    python3 -B "$diag/controls.py" --boundaries --kamotsu target/release/kamotsu "$work/$name"
+    sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+        "$work/$name/$name" "$work/$name/coverage.json" "$diag/controls/boundaries.tsv"
 done
 for probe in boundaries blocks transactions
 do
@@ -28436,9 +28451,11 @@ then run the [linked interpreter and source checks](../libraries/studies/host-ca
 diag=libraries/studies/host-callers/diagnostics
 python3 -B "$diag/check.py" --stream-regressions --open-goals "$work/streams.tsv" \
     "$work/iroha" "$work/iroha_p2p"
+sh libraries/studies/proofs.sh "$work/proofs"
 for name in iroha iroha_p2p
 do
-    python3 -B "$diag/controls.py" --streams --kamotsu target/release/kamotsu "$work/$name"
+    sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+        "$work/$name/$name" "$work/$name/coverage.json" "$diag/controls/streams.tsv"
 done
 sh "$diag/compare.sh" streams "$work/iroha"
 for probe in indices ciphers lattice
@@ -28494,10 +28511,12 @@ Use one frozen compiler and its library build for the [interpreter and mutation 
 ```sh
 diag=libraries/studies/host-callers/diagnostics
 python3 -B "$diag/check.py" --shared-regressions "$work/iroha" "$work/iroha_p2p"
+sh libraries/studies/proofs.sh "$work/proofs"
 for name in iroha iroha_p2p
 do
     python3 -B "$diag/shared.py" "$work/$name"
-    python3 -B "$diag/controls.py" --shared --kamotsu target/release/kamotsu "$work/$name"
+    sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+        "$work/$name/$name" "$work/$name/coverage.json" "$diag/controls/shared.tsv"
 done
 ```
 
@@ -28551,8 +28570,10 @@ study=libraries/studies/host-callers/diagnostics
 python3 -B "$study/check.py" --consensus-regressions --open-goals "$work/callers.tsv" \
     "$work/iroha" "$work/iroha_p2p"
 python3 -B "$study/check.py" --config-regressions --open-goals "$work/config.tsv" "$work/iroha_config"
-python3 -B "$study/controls.py" --consensus --kamotsu target/release/kamotsu "$work/iroha"
-python3 -B "$study/blake3.py" --controls --kamotsu target/release/kamotsu
+sh libraries/studies/proofs.sh "$work/proofs"
+sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+    "$work/iroha/iroha" "$work/iroha/coverage.json" "$study/controls/consensus.tsv"
+sh "$study/blake3.sh" "$work/iroha" --controls target/release/kamotsu "$work/proofs"
 for probe in consensus epoch transfer
 do
     sh "$study/compare.sh" "$probe" "$work/iroha"
@@ -28599,7 +28620,7 @@ results against these inventories.
 | `numeric_frame` | 144/149 | 192/196 | Nominal types and integer round trips |
 | `edwards` | 316/325 | 444/452 | Field, point, scalar and encoding vectors |
 
-The [reader check](../libraries/studies/host-callers/check_records.py)
+The [reader check](../libraries/studies/host-callers/check_records.sh)
 assembles the complete `version_wire` and `compact_record` modules with
 their original tests in a library targeting Makoto 0.2. In a local
 unreviewed release, the verifier regenerated the Core and accepted
@@ -28616,15 +28637,16 @@ run the following on Apple ARM64.
 
 ```sh
 study=libraries/studies/host-callers
-python3 -B "$study/check_records.py" "$work/iroha" --kamotsu target/release/kamotsu --sanitize --controls
+sh libraries/studies/proofs.sh "$work/proofs"
+sh "$study/check_records.sh" target/release/kamotsu "$work/proofs" "$work/iroha" --sanitize
 python3 -B "$study/diagnostics/check.py" --record-regressions "$work/iroha" "$work/iroha_p2p"
-python3 -B "$study/diagnostics/controls.py" --kamotsu target/release/kamotsu "$work/iroha"
+sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+    "$work/iroha/iroha" "$work/iroha/coverage.json" "$study/diagnostics/controls/records.tsv"
 python3 -B "$study/diagnostics/check.py" --config-regressions "$work/iroha_config"
-python3 -B "$study/diagnostics/controls.py" --kamotsu target/release/kamotsu "$work/iroha_config"
+sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+    "$work/iroha_config/iroha_config" "$work/iroha_config/coverage.json" "$study/diagnostics/controls/configuration.tsv"
 ```
 
-Omit the export argument to `check_records.py` to use just the five
-[pinned checkouts](../libraries/studies/host-callers/README.md#version-dispatch-records-and-keyed-directories).
 For an archived reader release, set `package` to its `record_reader`
 directory with the three dependency directories beside it. With the
 Lean audit modules built, run these independent maintainer checks.
@@ -28766,7 +28788,7 @@ needs 8.25 MiB, beyond the interpreter's 2 MiB default. The
 tracks every open assertion and every missing pair. Eight source
 controls each reopened the expected postcondition with K0201.
 
-The separate [arithmetic probe](../libraries/studies/host-callers/check_primitives.py)
+The separate [arithmetic probe](../libraries/studies/host-callers/check_primitives.sh)
 replayed 4,545/4,545 goals on profile 4. It ran 14 upstream tests with
 47 assertion sites as executable conditions. Altering the polynomial,
 frame length or monetary byte failed the expected test. This binary
@@ -28791,10 +28813,10 @@ Use the same source revision for the compiler and diagnostic.
 study=libraries/studies/host-callers
 python3 -B "$study/diagnostics/check.py" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 python3 -B "$study/diagnostics/check.py" --config-regressions "$work/iroha_config"
-python3 -B "$study/diagnostics/controls.py" --kamotsu "${CARGO_TARGET_DIR:-target}/release/kamotsu" \
-    "$work/iroha_config"
-python3 -B "$study/check_primitives.py" --kamotsu "${CARGO_TARGET_DIR:-target}/release/kamotsu" \
-    "$work/iroha_config"
+sh libraries/studies/proofs.sh "$work/proofs"
+sh libraries/studies/controls.sh "${CARGO_TARGET_DIR:-target}/release/kamotsu" "$work/proofs" \
+    "$work/iroha_config/iroha_config" "$work/iroha_config/coverage.json" "$study/diagnostics/controls/configuration.tsv"
+sh "$study/check_primitives.sh" "$work/proofs" "$work/iroha_config"
 python3 -B "$study/operator/check.py" --kamotsu "${CARGO_TARGET_DIR:-target}/release/kamotsu" \
     "$work/iroha_config"
 ```
@@ -28830,7 +28852,7 @@ length without touching the output. Both profiles now replay the same
 531 IDs and classes. The linked harness generates proofs without executing
 a clock read.
 
-The [wide slice regression](../libraries/conformance/num_bigint/check.py)
+The [wide slice regression](../libraries/conformance/num_bigint/check.sh)
 checks two false edits. Assuming every slice is shorter than the maximum
 and removing the writer's zero check both pass under the old bound.
 Each reopens its expected obligation in the 0.2 consumer. The separate
@@ -28860,10 +28882,10 @@ for the [remaining library migrations](#remaining-library-migrations).
 
 ```sh
 bin=${CARGO_TARGET_DIR:-target}/release
-python3 -B scripts/check-services-libraries.py --kamotsu "$bin/kamotsu" --package num_bigint --sanitize
+KAMOTSU="$bin/kamotsu" sh scripts/check-services-libraries.sh --package num_bigint --sanitize
 python3 -B libraries/studies/host-callers/writers/check.py --makotoc "$bin/makotoc"
-python3 -B libraries/studies/host-callers/rs16/check.py --controls --sanitize \
-    --kamotsu "$bin/kamotsu" --makotoc "$bin/makotoc"
+sh libraries/studies/proofs.sh "$work/proofs"
+sh libraries/studies/host-callers/rs16/check.sh "$bin/kamotsu" "$work/proofs" "$work/iroha_config" --sanitize --controls
 ```
 
 [Source audit scope](native-proof-soundness.md) ·
@@ -29056,11 +29078,11 @@ in a fresh target and add the front-end setting below.
 ```bash
 cargo build "${flags[@]}" --config 'profile.release.package.makoto-front.opt-level=1' -p kamotsu
 python3 -B libraries/test_checkout.py
-python3 -B scripts/check-services-libraries.py --kamotsu "$CARGO_TARGET_DIR/release/kamotsu" --standalone --sanitize
+KAMOTSU="$CARGO_TARGET_DIR/release/kamotsu" sh scripts/check-services-libraries.sh --standalone --sanitize
 python3 -B libraries/conformance/base64/compare.py --kamotsu "$CARGO_TARGET_DIR/release/kamotsu"
 ```
 
-The [script](../scripts/check-services-libraries.py) checks the ordered
+The [script](../scripts/check-services-libraries.sh) checks the ordered
 obligation IDs, classes and goal hashes in each Ofuda against fresh
 coverage. It requires every expected case in every requested execution
 mode. On Apple ARM64 all 650 cases across the original eleven exports passed in
@@ -29212,11 +29234,12 @@ same five pinned repositories and patches as `--export-services iroha_config_bas
 To repeat it with Lean hidden, run
 
 ```bash
-python3 -B libraries/studies/configuration/check.py --kamotsu target/release/kamotsu --require-complete --controls
+sh libraries/studies/proofs.sh target/proofs
+sh libraries/studies/configuration/check.sh prove target/release/kamotsu target/proofs
 python3 -B libraries/studies/configuration/vectors.py --kamotsu target/release/kamotsu
 bash libraries/studies/configuration/diagnostics.sh
-python3 -B scripts/check-services-libraries.py --package toml --sanitize
-python3 -B scripts/check-services-libraries.py --package iroha_config_base --sanitize
+sh scripts/check-services-libraries.sh --package toml --sanitize
+sh scripts/check-services-libraries.sh --package iroha_config_base --sanitize
 ```
 
 The checker compares the ordered IDs, classes and goal hashes as well
@@ -29281,7 +29304,7 @@ it only when scanning a key. The limit stayed fixed. Diagnostics recorded
 139,756 checks held for TOML and 146,625 for the configuration package,
 with no failed, unknown or ill-defined checks and no unexplored ghost
 branches. The packages overlap. Both runs also matched every case in
-checked native, ASan and TSan builds. The [budget regression](../libraries/studies/configuration/diagnostics.rs)
+checked native, ASan and TSan builds. The [budget regression](../libraries/studies/configuration/diagnostics.sh)
 rejected the preceding contract with 41 unknowns on
 `multiline_arrays_and_value_spans` at the same two-million-step limit.
 
@@ -38695,7 +38718,7 @@ cargo test --release --locked -p kamotsu --test services_gate -- --include-ignor
 cargo build --release --locked -p kamotsu
 python3 -B scripts/check-services-linux.py
 # With the eight pinned libraries from the host effects table available
-python3 -B scripts/check-services-libraries.py --native
+sh scripts/check-services-libraries.sh --native
 python3 -B libraries/conformance/base64/compare.py
 ```
 

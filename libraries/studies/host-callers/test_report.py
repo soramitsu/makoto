@@ -17,8 +17,8 @@ from unittest.mock import patch
 
 if __package__:
     from . import export, report
-    from .diagnostics import blake3, check
-    from .diagnostics import arithmetic, authority, ciphers, controls, shared
+    from .diagnostics import check
+    from .diagnostics import arithmetic, authority, ciphers, shared
     from .diagnostics import block_compare, peer_bytes, peer_compare, signer_compare
     from .diagnostics import row_compare, version_compare, wire_compare
     from .diagnostics.check import (check_baseline, check_comparisons, check_linked, check_record_comparisons,
@@ -26,8 +26,8 @@ if __package__:
 else:
     import export
     import report
-    from diagnostics import blake3, check
-    from diagnostics import arithmetic, authority, ciphers, controls, shared
+    from diagnostics import check
+    from diagnostics import arithmetic, authority, ciphers, shared
     from diagnostics import block_compare, peer_bytes, peer_compare, signer_compare
     from diagnostics import row_compare, version_compare, wire_compare
     from diagnostics.check import (check_baseline, check_comparisons, check_linked, check_record_comparisons,
@@ -218,72 +218,6 @@ class InterfaceCases(unittest.TestCase):
                         qualification.reject_zero_weights("tool", package, {}, goal)
             self.assertEqual(before, qualification.snapshot(package))
             self.assertEqual(list(Path(tmp).iterdir()), [package])
-
-    def test_only_the_one_shot_bound_can_change(self):
-        old = "requires data.len() <= 2305843009213693951"
-        new = "requires data.len() <= 2305843009213693952"
-        edits = [case[2:4] for case in controls.INTERFACES if case[:2] == ("sm3", "digest")]
-        self.assertEqual(edits, [(old, new)])
-        head = "pub fn digest(data: &[u8]) -> [u8; 32]\n    "
-        prefix = "pub fn update(data: &[u8]) -> bool\n    " + old + "\n"
-        tail = "\n    ensures result == finished(appended(EMPTY, data, 0, data.len()));\n"
-        digest = head + old + tail
-        changed = controls.mutate(prefix + digest, "sm3", "digest", old, new)
-        self.assertEqual(changed, prefix + head + new + tail)
-        for invalid in (prefix, prefix + digest * 2, head + old + "0" + tail, head + old + ";\n"):
-            with self.assertRaisesRegex(RuntimeError, "one-shot"):
-                controls.mutate(invalid, "sm3", "digest", old, new)
-
-    def test_mixed_item_control_distinguishes_prior_and_reopened_goals(self):
-        call = "resource_names::" + controls.ENVELOPE_TEST
-        old = [f"{call}#{s}" for s in controls.PARTIAL[call]]
-        suffix = "s105.overflow.1"
-        target = f"{call}#{suffix}"
-        ids = old[:5] + [target] + old[5:]
-        baseline = {key: row(key, key == target) for key in ids}
-        self.assertEqual(controls.expected_open(baseline, call, [suffix]), (ids, [target], ids))
-        for changes in ([], [suffix, suffix], ["s60.assert.1"], ["s106.overflow.1"]):
-            with self.assertRaisesRegex(RuntimeError, "previously proved"):
-                controls.expected_open(baseline, call, changes)
-        for key in (old[0], target):
-            with self.assertRaisesRegex(RuntimeError, "original open"):
-                controls.expected_open(baseline | {key: row(key, key != target)}, call, [suffix])
-
-    def test_invalid_flags_control_keeps_all_earlier_recovery_gaps(self):
-        call = "rs16::reject_inconsistent_codeword_or_padding"
-        ids = [f"{call}#s{n}.assert.1" for n in (13, 18, 23, 27)]
-        baseline = {key: row(key, key == ids[-1]) for key in ids}
-        self.assertEqual(controls.expected_open(baseline, call, ["s27.assert.1"]),
-                         (ids, [ids[-1]], ids))
-        with self.assertRaisesRegex(RuntimeError, "previously proved"):
-            controls.expected_open(baseline, call, ["s23.assert.1"])
-
-    def test_reversed_length_pins_the_unreachable_byte_loop(self):
-        call = "canonical_get::" + controls.POST_TEST
-        ids = [f"{call}#s{n}.assert.1" for n in (11, 15, 27, 32)]
-        baseline = {key: row(key, key in (ids[0], ids[2])) for key in ids}
-        self.assertEqual(controls.expected_open(baseline, call, ["s11.assert.1"]),
-                         (ids, [ids[0]], [ids[0]]))
-        self.assertEqual(controls.expected_open(baseline, call, ["s27.assert.1"]),
-                         (ids, [ids[2]], [ids[1], ids[2]]))
-        # A byte loop missing from the unmodified program remains an error.
-        with self.assertRaisesRegex(RuntimeError, "original open"):
-            controls.expected_open(dict(list(baseline.items())[:-1]), call, ["s11.assert.1"])
-
-    def test_stream_controls_keep_the_unproved_read_when_reachable(self):
-        call = "stream_block::" + controls.STREAM_TEST
-        ids = [f"{call}#s{n}.assert.1" for n in (15, 18, 21, 29, 34, 35, 38)]
-        read = ids[4]
-        baseline = {key: row(key, key != read) for key in ids}
-        edits = [suffix for module, item, _, _, suffix, *rest in controls.COMMITTEE
-                 if f"{module}::{item}" == call]
-        self.assertEqual([call + "#" + s for s in edits], ids[:4] + ids[5:])
-        for suffix in edits:
-            changed = call + "#" + suffix
-            expected = [changed] if changed in ids[:4] else [read, changed]
-            self.assertEqual(controls.expected_open(baseline, call, [suffix]), (ids, [changed], expected))
-        with self.assertRaisesRegex(RuntimeError, "original open"):
-            controls.expected_open(baseline | {read: row(read, True)}, call, edits[0])
 
     def test_decimal_review_covers_implementation_and_specification(self):
         data = {"itoa.mkt": b"original", "itoa.proof.mkt": b"lemmas", "itoa.spec.mkt": b"contract"}
@@ -1086,31 +1020,6 @@ class TrialReport(unittest.TestCase):
                 else:
                     self.assertEqual(check.run_driver(driver, "bytes", TREE, b"cases\n", self.root),
                                      "bytes\ncases\n")
-
-    def test_blake3_external_outputs_and_bundled_vectors_must_both_match(self):
-        path = Path(__file__).parent / "diagnostics/blake3_vectors.txt"
-        data = path.read_bytes()
-        self.assertEqual(blake3.reference_bytes(path), data)
-        self.assertEqual(blake3.reference_bytes(path, data), data)
-        changed = data[:-1] + bytes([data[-1] ^ 1])
-        with self.assertRaisesRegex(RuntimeError, "outputs differ"):
-            blake3.reference_bytes(path, changed)
-        copy = self.root / "changed.txt"
-        copy.write_bytes(changed)
-        with self.assertRaisesRegex(RuntimeError, "Review the bundled"):
-            blake3.reference_bytes(copy, data)
-
-    def test_blake3_rejects_partial_generator_output_before_export(self):
-        seed = self.root / "private seed"
-        with (
-            patch("sys.argv", ["blake3.py", "--seed", str(seed)]),
-            patch("subprocess.check_output", return_value=b"") as generate,
-            patch.object(blake3.checkout, "load_export_sources") as load,
-            self.assertRaisesRegex(RuntimeError, "outputs differ"),
-        ):
-            blake3.main()
-        generate.assert_called_once_with(["sh", blake3.HERE / "blake3-reference.sh", seed.resolve()])
-        load.assert_not_called()
 
     def test_open_inventory_rejects_omissions_reordering_and_proved_ids(self):
         keys = ["peer::run#s1.assert.1", "config::read#s1.assert.1", "peer::proved#d.spec_wf.1"]

@@ -1,0 +1,86 @@
+// BLAKE2b-256 stream equations for the block-join test. The state of each
+// prefix is computed from its bytes. A full last block stays pending.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use cells::text;
+
+const SPLITS: [usize; 11] = [4, 5, 11, 131, 132, 133, 259, 260, 261, 388, 389];
+
+fn snapshot(out: &mut Writer, message: &[u8], count: u64) uses alloc {
+    let mut chain = reference::blake2b_start();
+    let mut base: usize = 0;
+    while message.len() > base + 128
+        decreases message.len() - base
+    {
+        let block = reference::blake2b_words(&message, base);
+        base += 128;
+        reference::blake2b_block(&mut chain, &block, base, false);
+    }
+    let pending = reference::blake2b_words(&message, base);
+    text(&mut out, b"(");
+    cells::words64(&mut out, &chain);
+    text(&mut out, b",");
+    cells::words64(&mut out, &pending);
+    text(&mut out, b",");
+    number(&mut out, count);
+    text(&mut out, b")");
+}
+
+// Append data[start..end] to the prefix of the given length, which starts at
+// offset 4. The count differs from that length only in the overflow case.
+fn update(out: &mut Writer, data: &[u8], held: usize, count: u64, start: usize, end: usize) -> bool uses alloc {
+    let first: usize = 4;
+    let ok = start <= end && end <= data.len() && (end - start) as u64 <= u64::MAX - count;
+    text(&mut out, b"blake2::update\t(");
+    snapshot(&mut out, &data[first..first + held], count);
+    text(&mut out, b",");
+    cells::bytes(&mut out, &data);
+    text(&mut out, b",");
+    number(&mut out, start as u64);
+    text(&mut out, b",");
+    number(&mut out, end as u64);
+    text(&mut out, b") => (");
+    cells::truth(&mut out, ok);
+    text(&mut out, b",");
+    if ok {
+        let added = end - start;
+        // Every accepted range continues the held prefix.
+        if added > 0 && start != first + held { return false; }
+        snapshot(&mut out, &data[first..first + held + added], count + added as u64);
+    } else {
+        snapshot(&mut out, &data[first..first + held], count);
+    }
+    text(&mut out, b")\n");
+    true
+}
+
+/// Print the transitions of the original byte and range calls.
+pub fn write() -> bool uses io, alloc {
+    let mut data = [0u8; 390];
+    for i in 0usize..390 { data[i] = ((17 * i + 9) % 256) as u8; }
+    let mut out = writer();
+    for i in 0usize..385 {
+        text(&mut out, b"blake2::push\t(");
+        snapshot(&mut out, &data[4..4 + i], i as u64);
+        text(&mut out, b",");
+        number(&mut out, data[4 + i] as u64);
+        text(&mut out, b") => (true,");
+        snapshot(&mut out, &data[4..5 + i], i as u64 + 1);
+        text(&mut out, b")\n");
+        if !reference::flush(&mut out) { return false; }
+    }
+    for i in 0usize..11 {
+        let split = SPLITS[i];
+        let held = split - 4;
+        let a = update(&mut out, &data, 0, 0, 4, split);
+        let b = update(&mut out, &data, held, held as u64, split, split);
+        let c = update(&mut out, &data, held, held as u64, split, 389);
+        let d = update(&mut out, &data, 385, 385, 8, 7);
+        let e = update(&mut out, &data, 385, 385, 4, 391);
+        if !(a && b && c && d && e) { return false; }
+        if !reference::flush(&mut out) { return false; }
+    }
+    let last = update(&mut out, &data, 0, u64::MAX - 1, 3, 5);
+    last && reference::flush(&mut out)
+}

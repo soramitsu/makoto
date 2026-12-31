@@ -1,0 +1,420 @@
+// Compare a verified release with the coverage report of the same sources.
+use cert_text::List;
+use cert_value::Doc;
+use cert_value::NONE;
+use proof_rows::complain;
+use proof_rows::complete;
+use proof_rows::details;
+use proof_rows::distinct;
+use proof_rows::is;
+use proof_rows::is_empty;
+use proof_rows::line_end;
+use proof_rows::names_text;
+use proof_rows::no_goals;
+use proof_rows::parse_canonical;
+use proof_rows::parse_text;
+use proof_rows::position;
+use proof_rows::read_file;
+use proof_rows::read_json;
+use proof_rows::read_row;
+use proof_rows::same_list;
+
+const LIMIT: usize = 4294967296;
+
+// Two string members with the same text
+fn agree(a: &Doc, x: usize, first: &[u8], b: &Doc, y: usize, second: &[u8]) -> bool {
+    let m = cert_value::find(&a, x, &first);
+    let n = cert_value::find(&b, y, &second);
+    m != NONE && n != NONE && cert_value::kind(&a, m) == cert_value::STRING
+        && cert_value::kind(&b, n) == cert_value::STRING && cert_value::compare_text(&a, m, &b, n) == 0
+}
+
+// An array of exactly these texts, in order
+fn lists(d: &Doc, n: usize, wanted: &List) -> bool uses alloc {
+    if n == NONE || cert_value::kind(&d, n) != cert_value::ARRAY { return false; }
+    let mut i = 0usize;
+    let mut at = cert_value::first(&d, n);
+    while at != NONE {
+        if i >= cert_text::entries(&wanted) { return false; }
+        let words = cert_text::entry(&wanted, i);
+        if !cert_value::text_is(&d, at, &words) { return false; }
+        i += 1;
+        at = cert_value::next(&d, at);
+    }
+    i == cert_text::entries(&wanted)
+}
+
+fn split(words: &[u8]) -> List uses alloc {
+    let mut out = cert_text::list();
+    if is(&words, b"-") { return out; }
+    let mut from = 0usize;
+    while from < words.len() {
+        let mut stop = from;
+        while stop < words.len() && words[stop] != 32 { stop += 1; }
+        cert_text::push(&mut out, &words[from..stop]);
+        from = stop + 1;
+    }
+    out
+}
+
+// The receipt has the goals of the report in its order, all proved, and
+// nothing beyond its grants.
+fn same_release(d: &Doc, root: usize, o: &Doc, top: usize, name: &[u8], grants: &[u8]) -> bool uses alloc, io {
+    let package = cert_value::find(&o, top, b"package");
+    let sources = cert_value::find(&o, top, b"sources");
+    let toolchain = cert_value::find(&o, top, b"toolchain");
+    let effects = cert_value::find(&o, top, b"capabilities");
+    if package == NONE || sources == NONE || toolchain == NONE || effects == NONE {
+        complain(b"incomplete receipt of ", &name);
+        return false;
+    }
+    if !names_text(&o, package, b"name", &name) || !agree(&o, sources, b"tree", &d, root, b"source_tree")
+        || !agree(&o, toolchain, b"saniwa_profile", &d, root, b"profile")
+        || !agree(&o, top, b"base", &d, root, b"base") || !is_empty(&o, top, b"assumptions") {
+        complain(b"unexpected package, source tree, profile, base or assumptions of ", &name);
+        return false;
+    }
+    let wanted = split(&grants);
+    if !lists(&o, cert_value::find(&o, effects, b"granted"), &wanted) || !lists(&o, cert_value::find(&o, effects, b"used"), &wanted) {
+        complain(b"unexpected granted or used capabilities of ", &name);
+        return false;
+    }
+    let rows = cert_value::find(&d, root, b"obligations");
+    let proved = cert_value::find(&o, top, b"obligations");
+    if proved == NONE || cert_value::kind(&o, proved) != cert_value::ARRAY { complain(b"no goals in the receipt of ", &name); return false; }
+    let mut row = cert_value::first(&d, rows);
+    let mut goal = cert_value::first(&o, proved);
+    while row != NONE && goal != NONE {
+        if !agree(&o, goal, b"id", &d, row, b"id") || !agree(&o, goal, b"class", &d, row, b"class")
+            || !agree(&o, goal, b"goal", &d, row, b"goal_digest") || !names_text(&o, goal, b"status", b"proved")
+            || !is_empty(&o, goal, b"axioms") {
+            let id = cert_value::text(&d, cert_value::find(&d, row, b"id"));
+            complain(b"the report and the release differ at ", &id);
+            return false;
+        }
+        row = cert_value::next(&d, row);
+        goal = cert_value::next(&o, goal);
+    }
+    if row != NONE || goal != NONE { complain(b"the report and the release have different goals of ", &name); return false; }
+    true
+}
+
+// Each goal names a certificate that repeats it, and each file is one of them.
+fn same_evidence(d: &Doc, root: usize, o: &Doc, top: usize, directory: &[u8]) -> bool uses alloc, fs, io {
+    let mut digests = cert_text::list();
+    let mut row = cert_value::first(&d, cert_value::find(&d, root, b"obligations"));
+    let mut goal = cert_value::first(&o, cert_value::find(&o, top, b"obligations"));
+    while row != NONE && goal != NONE {
+        let id = cert_value::text(&d, cert_value::find(&d, row, b"id"));
+        let link = cert_value::find(&o, goal, b"evidence");
+        if link == NONE { complain(b"no evidence for ", &id); return false; }
+        let digest = cert_value::text(&o, link);
+        let data = match std::makoto_digest::load_v1(b"evidence", &directory, &digest, LIMIT) {
+            Some(data) => data,
+            None => {
+                complain(b"no certificate with its own digest for ", &id);
+                return false;
+            }
+        };
+        let mut c = cert_value::new();
+        let cert = read_row_free(&data, &mut c);
+        if cert == NONE { complain(b"unreadable certificate for ", &id); return false; }
+        if !agree(&c, cert, b"base", &d, root, b"base") || !agree(&c, cert, b"id", &d, row, b"id")
+            || !agree(&c, cert, b"goal", &d, row, b"goal_digest") || !agree(&c, cert, b"profile", &d, row, b"evidence_profile")
+            || !agree(&c, cert, b"translation", &d, row, b"translation") {
+            complain(b"the report and the certificate differ for ", &id);
+            return false;
+        }
+        cert_text::push(&mut digests, &digest);
+        row = cert_value::next(&d, row);
+        goal = cert_value::next(&o, goal);
+    }
+    // Goals can share a certificate, so count the different digests.
+    let sorted = cert_text::sorted(&digests);
+    let mut different = 0usize;
+    for i in 0usize..cert_text::entries(&sorted) {
+        if i == 0 { different = 1; continue; }
+        let before = cert_text::entry(&sorted, i - 1);
+        if cert_text::compare_entry(&sorted, i, &before) != 0 { different += 1; }
+    }
+    let files = match std::directory::names(&directory, 16777216) {
+        Ok(list) => list,
+        Err(_) => {
+            complain(b"cannot list ", &directory);
+            return false;
+        }
+    };
+    if files.len() != different { complain(b"files without a goal in ", &directory); return false; }
+    details(&d, root)
+}
+
+fn read_row_free(data: &[u8], c: &mut Doc) -> usize uses alloc {
+    let mut problem: Vec<u8> = vec_new();
+    parse_text(&data, &mut c, &mut problem)
+}
+
+// The single `check` line has the sources and the Core of the receipt.
+fn same_sources(path: &[u8], o: &Doc, top: usize, name: &[u8]) -> bool uses alloc, fs, io {
+    let text = match read_file(&path) { Some(data) => data, None => { return false; } };
+    let sources = cert_value::find(&o, top, b"sources");
+    let mut found = 0usize;
+    let mut from = 0usize;
+    while from < text.len() {
+        let stop = line_end(&text, from);
+        if stop > from {
+            let mut c = cert_value::new();
+            let row = read_row(&text[from..stop], &mut c);
+            if row == NONE { return false; }
+            if names_text(&c, row, b"kind", b"check") {
+                found += 1;
+                if !names_text(&c, row, b"package", &name) || !agree(&c, row, b"sources", &o, sources, b"tree")
+                    || !agree(&c, row, b"core", &o, top, b"core") {
+                    complain(b"the release differs from the checked sources or Core of ", &name);
+                    return false;
+                }
+            }
+        }
+        from = stop + 1;
+    }
+    if found != 1 { complain(b"expected one check record for ", &name); return false; }
+    true
+}
+
+pub fn check(report: &[u8], name: &[u8], goals: &[u8], profile: &[u8], grants: &[u8], ofuda: &[u8], evidence: &[u8], answer: &[u8]) -> bool
+    uses alloc, fs, io
+{
+    let mut d = cert_value::new();
+    let root = read_json(&report, &mut d);
+    if root == NONE { return false; }
+    let mut g = no_goals();
+    if !complete(&d, root, &name, &goals, &profile, &mut g) { return false; }
+    let mut o = cert_value::new();
+    let top = read_json(&ofuda, &mut o);
+    if top == NONE { return false; }
+    same_release(&d, root, &o, top, &name, &grants) && same_evidence(&d, root, &o, top, &evidence)
+        && same_sources(&answer, &o, top, &name)
+}
+
+/// The review file holds the interfaces that the answer of `review` shows, and
+/// its digest is the one that `check` prints for the same package.
+pub fn review(answer: &[u8], checked: &[u8], file: &[u8]) -> bool uses alloc, fs, io {
+    let data = match read_file(&file) { Some(data) => data, None => { return false; } };
+    let digest = match std::makoto_digest::v1(b"review", &data) { Some(words) => words, None => { return false; } };
+    let mut subject = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let root = parse_text(&data, &mut subject, &mut problem);
+    if root == NONE { complain(b"unreadable review file: ", &problem); return false; }
+    let shown = single(&answer, b"review", b"digest", &digest, &subject, root);
+    shown && single(&checked, b"check", b"review_digest", &digest, &subject, NONE)
+}
+
+// The answer has one line of the kind, with this text and, unless root is NONE,
+// with this subject.
+fn single(path: &[u8], kind: &[u8], name: &[u8], words: &[u8], subject: &Doc, root: usize) -> bool uses alloc, fs, io {
+    let text = match read_file(&path) { Some(data) => data, None => { return false; } };
+    let mut found = 0usize;
+    let mut from = 0usize;
+    while from < text.len() {
+        let stop = line_end(&text, from);
+        if stop > from {
+            let mut c = cert_value::new();
+            let row = read_row(&text[from..stop], &mut c);
+            if row == NONE { return false; }
+            if names_text(&c, row, b"kind", &kind) {
+                found += 1;
+                if !names_text(&c, row, &name, &words)
+                    || (root != NONE && !cert_value::same(&c, cert_value::find(&c, row, b"subject"), &subject, root)) {
+                    complain(b"the review file differs from the answer in ", &path);
+                    return false;
+                }
+            }
+        }
+        from = stop + 1;
+    }
+    if found != 1 { complain(b"expected one line in ", &path); return false; }
+    true
+}
+
+// ---- Test results -----------------------------------------------------------
+
+// The names of the passed cases of one mode, or false after a complaint.
+fn passed(text: &[u8], mode: &[u8], names: &mut List) -> bool uses alloc, io {
+    let mut from = 0usize;
+    while from < text.len() {
+        let stop = line_end(&text, from);
+        if stop > from {
+            let mut c = cert_value::new();
+            let row = read_row(&text[from..stop], &mut c);
+            if row == NONE { return false; }
+            let test = names_text(&c, row, b"kind", b"test");
+            if (test || names_text(&c, row, b"kind", b"example")) && names_text(&c, row, b"mode", &mode) {
+                let name = cert_value::text(&c, cert_value::find(&c, row, b"name"));
+                let skipped = cert_value::find(&c, row, b"skipped");
+                if name.len() == 0 || !cert_value::is_true(&c, cert_value::find(&c, row, b"passed"))
+                    || (skipped != NONE && !is_empty(&c, row, b"skipped")) {
+                    complain(b"a case failed or was skipped: ", &name);
+                    return false;
+                }
+                let mut key: Vec<u8> = vec_new();
+                if test { cert_text::put(&mut key, b"test "); } else { cert_text::put(&mut key, b"example "); }
+                cert_text::put(&mut key, &name);
+                cert_text::push(&mut names, &key);
+            }
+        }
+        from = stop + 1;
+    }
+    true
+}
+
+// The sorted names of the cases of one mode. Each occurs once.
+fn case_names(text: &[u8], count: &[u8], wanted_tests: &[u8], mode: &[u8]) -> Option<List> uses alloc, io {
+    let mut names = cert_text::list();
+    if !passed(&text, &mode, &mut names) { return None; }
+    let mut total: Vec<u8> = vec_new();
+    cert_text::number(&mut total, cert_text::entries(&names) as u64);
+    if !is(&total, &count) || !distinct(&names) { complain(b"unexpected number of cases with the ", &mode); return None; }
+    let mut tests = 0usize;
+    for i in 0usize..cert_text::entries(&names) {
+        let key = cert_text::entry(&names, i);
+        if key[0] == 116 { tests += 1; }
+    }
+    let mut found: Vec<u8> = vec_new();
+    cert_text::number(&mut found, tests as u64);
+    if !is(&wanted_tests, b"-") && !is(&wanted_tests, &found) { complain(b"unexpected number of tests with the ", &mode); return None; }
+    let sorted = cert_text::sorted(&names);
+    Some(sorted)
+}
+
+pub fn cases(path: &[u8], count: &[u8], tests: &[u8], modes: &List) -> bool uses alloc, fs, io {
+    let text = match read_file(&path) { Some(data) => data, None => { return false; } };
+    let mode = cert_text::entry(&modes, 0);
+    let first = match case_names(&text, &count, &tests, &mode) { Some(names) => names, None => { return false; } };
+    for i in 1usize..cert_text::entries(&modes) {
+        let other = cert_text::entry(&modes, i);
+        let names = match case_names(&text, &count, &tests, &other) { Some(names) => names, None => { return false; } };
+        if !same_list(&first, &names) { complain(b"other cases with the ", &other); return false; }
+    }
+    true
+}
+
+// ---- A false certificate ----------------------------------------------------
+
+pub fn zero(ofuda: &[u8], evidence: &[u8], goal: &[u8], new_ofuda: &[u8]) -> bool uses alloc, fs, io {
+    let text = match read_file(&ofuda) { Some(data) => data, None => { return false; } };
+    let mut o = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let top = parse_canonical(&text, &mut o, &mut problem);
+    if top == NONE { complain(b"unreadable receipt: ", &problem); return false; }
+    let mut link = NONE;
+    let mut statement = NONE;
+    let mut at = cert_value::first(&o, cert_value::find(&o, top, b"obligations"));
+    while at != NONE {
+        if names_text(&o, at, b"id", &goal) {
+            if link != NONE { complain(b"repeated goal ", &goal); return false; }
+            link = cert_value::find(&o, at, b"evidence");
+            statement = at;
+        }
+        at = cert_value::next(&o, at);
+    }
+    if link == NONE { complain(b"no evidence for ", &goal); return false; }
+    let previous = cert_value::text(&o, link);
+    let place = position(&text, &previous, 0, text.len());
+    if place == NONE || position(&text, &previous, place + previous.len(), text.len()) != NONE {
+        complain(b"another goal shares the certificate of ", &goal);
+        return false;
+    }
+    let data = match std::makoto_digest::load_v1(b"evidence", &evidence, &previous, LIMIT) {
+        Some(data) => data,
+        None => {
+            complain(b"no certificate with its own digest for ", &goal);
+            return false;
+        }
+    };
+    let mut c = cert_value::new();
+    let cert = parse_canonical(&data, &mut c, &mut problem);
+    if cert == NONE { complain(b"unreadable certificate: ", &problem); return false; }
+    let weights = cert_value::find(&c, cert, b"weights");
+    if !names_text(&c, cert, b"id", &goal) || !agree(&c, cert, b"goal", &o, statement, b"goal") || weights == NONE
+        || cert_value::kind(&c, weights) != cert_value::ARRAY || cert_value::first(&c, weights) == NONE {
+        complain(b"unexpected certificate for ", &goal);
+        return false;
+    }
+    let row = cert_value::first(&c, weights);
+    let mut changed = false;
+    let mut cell = cert_value::first(&c, row);
+    while cell != NONE {
+        if cert_value::kind(&c, cell) != cert_value::INTEGER { complain(b"unexpected weights for ", &goal); return false; }
+        if cert_value::value(&c, cell) != 0 {
+            changed = true;
+            let none = cert_value::integer(&mut c, 0);
+            cert_value::replace(&mut c, cell, none);
+        }
+        cell = cert_value::next(&c, cell);
+    }
+    if !changed { complain(b"the first weights are already zero for ", &goal); return false; }
+    let witness = cert_value::canonical(&c, cert);
+    let digest = match std::makoto_digest::v1(b"evidence", &witness) { Some(words) => words, None => { return false; } };
+    let mut receipt: Vec<u8> = vec_new();
+    cert_text::put(&mut receipt, &text[0..place]);
+    cert_text::put(&mut receipt, &digest);
+    cert_text::put(&mut receipt, &text[place + previous.len()..text.len()]);
+    match std::fs::write_new(&new_ofuda, &receipt) {
+        Ok(_) => {}
+        Err(_) => {
+            complain(b"cannot write ", &new_ofuda);
+            return false;
+        }
+    }
+    print_bytes(&witness);
+    eprint_bytes(&previous[7..previous.len()]);
+    eprint_bytes(b" ");
+    eprint_bytes(&digest[7..digest.len()]);
+    eprint_bytes(b"\n");
+    true
+}
+
+// One K0402 names the goal and K0207 in a note. The other errors only say that
+// the regenerated status and summary differ.
+pub fn rejected(status: &[u8], path: &[u8], goal: &[u8]) -> bool uses alloc, fs, io {
+    let text = match read_file(&path) { Some(data) => data, None => { return false; } };
+    if !is(&status, b"1") { complain(b"unexpected exit status ", &status); return false; }
+    let mut quoted = cert_text::copy(b"`");
+    cert_text::put(&mut quoted, &goal);
+    cert_text::put(&mut quoted, b"`");
+    let mut found = 0usize;
+    let mut from = 0usize;
+    while from < text.len() {
+        let stop = line_end(&text, from);
+        if stop > from {
+            let mut c = cert_value::new();
+            let row = read_row(&text[from..stop], &mut c);
+            if row == NONE { return false; }
+            if names_text(&c, row, b"kind", b"diagnostic") {
+                if found == 0 {
+                    let message = cert_value::text(&c, cert_value::find(&c, row, b"message"));
+                    let notes = cert_value::find(&c, row, b"notes");
+                    let mut arithmetic = false;
+                    if notes != NONE {
+                        let mut note = cert_value::first(&c, notes);
+                        while note != NONE {
+                            let words = cert_value::text(&c, note);
+                            if cert_text::has(&words, b"[K0207]") { arithmetic = true; }
+                            note = cert_value::next(&c, note);
+                        }
+                    }
+                    if !names_text(&c, row, b"code", b"K0402") || !cert_text::has(&message, &quoted) || !arithmetic {
+                        complain(b"expected an arithmetic refusal, got ", &text[from..stop]);
+                        return false;
+                    }
+                } else if !names_text(&c, row, b"code", b"O0701") {
+                    complain(b"unexpected error ", &text[from..stop]);
+                    return false;
+                }
+                found += 1;
+            }
+        }
+        from = stop + 1;
+    }
+    if found == 0 { complain(b"the verifier did not refuse ", &goal); return false; }
+    true
+}

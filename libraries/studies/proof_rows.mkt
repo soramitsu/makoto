@@ -1,0 +1,306 @@
+// What the checks of prover answers and of releases share.
+use cert_text::List;
+use cert_value::Doc;
+use cert_value::NONE;
+
+pub fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a, &b) == 0 }
+
+pub fn complain(a: &[u8], b: &[u8]) uses io {
+    eprint_bytes(b"proofs: ");
+    eprint_bytes(&a);
+    eprint_bytes(&b);
+    eprint_bytes(b"\n");
+}
+
+pub fn read_file(path: &[u8]) -> Option<Vec<u8>> uses alloc, fs, io {
+    match std::file_snapshot::read(&path, 4294967296) {
+        Ok(data) => Some(data),
+        Err(_) => {
+            complain(b"cannot read ", &path);
+            None
+        }
+    }
+}
+
+pub fn begins(t: &[u8], at: usize, head: &[u8]) -> bool {
+    if head.len() > t.len() || at > t.len() - head.len() { return false; }
+    for i in 0usize..head.len() { if t[at + i] != head[i] { return false; } }
+    true
+}
+
+// Whether the command has exactly this many words, the program included.
+pub fn ends_at(count: usize) -> bool uses env {
+    let mut tail = [0u8; 8];
+    os_arg(count - 1, &mut tail) != -2 && os_arg(count, &mut tail) == -2
+}
+
+// The first place of part in t[from..end], or NONE.
+pub fn position(t: &[u8], part: &[u8], from: usize, end: usize) -> usize {
+    let mut i = from;
+    while i < end && part.len() <= end - i {
+        if begins(&t, i, &part) { return i; }
+        i += 1;
+    }
+    NONE
+}
+
+/// The JSON value of a text in any layout, or NONE with the problem.
+pub fn parse_text(text: &[u8], d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc {
+    // The reader needs valid UTF-8 and doesn't check it.
+    let bad = cert_json::utf8_problem(&text);
+    if bad.len() > 0 { cert_text::put(&mut problem, &bad); return NONE; }
+    cert_json::parse(&text, &mut d, &mut problem)
+}
+
+/// The same for a text that has to be canonical JSON.
+pub fn parse_canonical(text: &[u8], d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc {
+    let bad = cert_json::utf8_problem(&text);
+    if bad.len() > 0 { cert_text::put(&mut problem, &bad); return NONE; }
+    cert_json::read(&text, &mut d, &mut problem)
+}
+
+/// The only JSON value of a file, or NONE after a complaint.
+pub fn read_json(path: &[u8], d: &mut Doc) -> usize uses alloc, fs, io {
+    let text = match read_file(&path) { Some(data) => data, None => { return NONE; } };
+    let mut problem: Vec<u8> = vec_new();
+    let root = parse_text(&text, &mut d, &mut problem);
+    if root == NONE { complain(b"unreadable JSON: ", &problem); complain(b"  in ", &path); }
+    root
+}
+
+/// The JSON value of the line that starts at from. stop is its end. An empty
+/// line has none and is no problem.
+pub fn line_end(text: &[u8], from: usize) -> usize {
+    let mut stop = from;
+    while stop < text.len() && text[stop] != 10 { stop += 1; }
+    stop
+}
+
+pub fn read_row(words: &[u8], d: &mut Doc) -> usize uses alloc, io {
+    let mut problem: Vec<u8> = vec_new();
+    let row = parse_text(&words, &mut d, &mut problem);
+    if row == NONE { complain(b"unreadable answer: ", &problem); return NONE; }
+    if cert_value::find(&d, row, b"kind") == NONE { complain(b"a line of the answer has no kind", b""); return NONE; }
+    row
+}
+
+// ---- Goals ------------------------------------------------------------------
+
+pub struct Goals { pub ids: List, pub classes: List, pub open: Vec<usize> }
+
+pub fn no_goals() -> Goals uses alloc { Goals { ids: cert_text::list(), classes: cert_text::list(), open: vec_new() } }
+
+// An obligation of a report or of an answer. A report says `replayed`, and an
+// answer has the status `proved` or `open`.
+pub fn take_goal(d: &Doc, row: usize, report: bool, g: &mut Goals) -> bool uses alloc {
+    let id = cert_value::find(&d, row, b"id");
+    let class = cert_value::find(&d, row, b"class");
+    if id == NONE || class == NONE || cert_value::kind(&d, id) != cert_value::STRING
+        || cert_value::kind(&d, class) != cert_value::STRING { return false; }
+    let mut open = 0usize;
+    if report {
+        let replayed = cert_value::find(&d, row, b"replayed");
+        if replayed == NONE || cert_value::kind(&d, replayed) != cert_value::BOOL { return false; }
+        if !cert_value::is_true(&d, replayed) { open = 1; }
+        let reason = cert_value::find(&d, row, b"open_reason");
+        if reason == NONE || (cert_value::kind(&d, reason) == cert_value::NULL) != (open == 0) { return false; }
+    } else {
+        let status = cert_value::find(&d, row, b"status");
+        if status == NONE { return false; }
+        if cert_value::text_is(&d, status, b"open") { open = 1; }
+        else if !cert_value::text_is(&d, status, b"proved") { return false; }
+    }
+    let id_text = cert_value::text(&d, id);
+    let class_text = cert_value::text(&d, class);
+    cert_text::push(&mut g.ids, &id_text);
+    cert_text::push(&mut g.classes, &class_text);
+    cert_text::cell(&mut g.open, open);
+    true
+}
+
+// Every goal of a coverage report.
+pub fn all_goals(d: &Doc, root: usize, g: &mut Goals) -> bool uses alloc, io {
+    let list = cert_value::find(&d, root, b"obligations");
+    if list == NONE || cert_value::kind(&d, list) != cert_value::ARRAY {
+        complain(b"the coverage report has no obligations", b"");
+        return false;
+    }
+    let mut row = cert_value::first(&d, list);
+    while row != NONE {
+        if !take_goal(&d, row, true, &mut g) { complain(b"unreadable goal in the coverage report", b""); return false; }
+        row = cert_value::next(&d, row);
+    }
+    true
+}
+
+pub fn distinct(l: &List) -> bool uses alloc {
+    let sorted = cert_text::sorted(&l);
+    let mut i = 1usize;
+    while i < cert_text::entries(&sorted) {
+        let before = cert_text::entry(&sorted, i - 1);
+        if cert_text::compare_entry(&sorted, i, &before) == 0 { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub fn same_list(a: &List, b: &List) -> bool uses alloc {
+    if cert_text::entries(&a) != cert_text::entries(&b) { return false; }
+    for i in 0usize..cert_text::entries(&a) {
+        let words = cert_text::entry(&a, i);
+        if cert_text::compare_entry(&b, i, &words) != 0 { return false; }
+    }
+    true
+}
+
+// The open goals in order.
+pub fn opened(g: &Goals) -> List uses alloc {
+    let mut out = cert_text::list();
+    for i in 0usize..g.open.len() {
+        if g.open[i] == 0 { continue; }
+        let words = cert_text::entry(&g.ids, i);
+        cert_text::push(&mut out, &words);
+    }
+    out
+}
+
+pub fn is_count(d: &Doc, root: usize, name: &[u8], wanted: &[u8]) -> bool uses alloc {
+    let n = cert_value::find(&d, root, &name);
+    if n == NONE || cert_value::kind(&d, n) != cert_value::INTEGER { return false; }
+    let mut words: Vec<u8> = vec_new();
+    cert_text::signed(&mut words, cert_value::value(&d, n));
+    is(&words, &wanted)
+}
+
+// null, false, an empty list or an empty table
+pub fn is_empty(d: &Doc, root: usize, name: &[u8]) -> bool {
+    let n = cert_value::find(&d, root, &name);
+    if n == NONE { return false; }
+    let kind = cert_value::kind(&d, n);
+    if kind == cert_value::NULL { return true; }
+    if kind == cert_value::BOOL { return !cert_value::is_true(&d, n); }
+    (kind == cert_value::ARRAY || kind == cert_value::TABLE) && cert_value::first(&d, n) == NONE
+}
+
+pub fn names_text(d: &Doc, root: usize, name: &[u8], wanted: &[u8]) -> bool {
+    let n = cert_value::find(&d, root, &name);
+    n != NONE && cert_value::text_is(&d, n, &wanted)
+}
+
+/// Whether a coverage report on package name has distinct goals under the
+/// profile, the counts that belong to them and no refused definition.
+pub fn consistent(d: &Doc, root: usize, name: &[u8], profile: &[u8], g: &mut Goals) -> bool uses alloc, io {
+    if !names_text(&d, root, b"package", &name) { complain(b"the report is not on package ", &name); return false; }
+    if !names_text(&d, root, b"profile", &profile) { complain(b"the profile is not ", &profile); return false; }
+    if !all_goals(&d, root, &mut g) { return false; }
+    let mut open = 0usize;
+    for i in 0usize..g.open.len() { open += g.open[i]; }
+    let mut total: Vec<u8> = vec_new();
+    let mut replayed: Vec<u8> = vec_new();
+    let mut left: Vec<u8> = vec_new();
+    cert_text::number(&mut total, g.open.len() as u64);
+    cert_text::number(&mut replayed, (g.open.len() - open) as u64);
+    cert_text::number(&mut left, open as u64);
+    if g.open.len() == 0 || !is_count(&d, root, b"total", &total) || !is_count(&d, root, b"replayed", &replayed)
+        || !is_count(&d, root, b"open", &left) {
+        complain(b"the counts do not belong to the goals of ", &name);
+        return false;
+    }
+    if !distinct(&g.ids) { complain(b"repeated goals on package ", &name); return false; }
+    if !is_empty(&d, root, b"definition_admission_error") || !is_empty(&d, root, b"unadmitted_definitions") {
+        complain(b"refused definitions in package ", &name);
+        return false;
+    }
+    true
+}
+
+/// Whether such a report has this many goals and no open one.
+pub fn complete(d: &Doc, root: usize, name: &[u8], goals: &[u8], profile: &[u8], g: &mut Goals) -> bool uses alloc, io {
+    if !consistent(&d, root, &name, &profile, &mut g) { return false; }
+    let open_goals = opened(&g);
+    if cert_text::entries(&open_goals) != 0 || !is_count(&d, root, b"replayed", &goals) {
+        complain(b"the number of replayed goals is not ", &goals);
+        return false;
+    }
+    true
+}
+
+// The number of a text in the list, which grows for a new one.
+fn numbered(l: &mut List, counts: &mut Vec<usize>, words: &[u8]) uses alloc {
+    for i in 0usize..cert_text::entries(&l) {
+        if cert_text::compare_entry(&l, i, &words) == 0 { counts[i] += 1; return; }
+    }
+    cert_text::push(&mut l, &words);
+    cert_text::cell(&mut counts, 1);
+}
+
+fn is_blank(words: &[u8]) -> bool {
+    for i in 0usize..words.len() { if words[i] != 32 && (words[i] < 9 || words[i] > 13) { return false; } }
+    true
+}
+
+// The text of a member. It is empty for null, for blanks and for other values.
+fn member_text(d: &Doc, row: usize, name: &[u8]) -> Vec<u8> uses alloc {
+    let n = cert_value::find(&d, row, &name);
+    if n == NONE || cert_value::kind(&d, n) != cert_value::STRING { return vec_new(); }
+    let words = cert_value::text(&d, n);
+    if is_blank(&words) { return vec_new(); }
+    words
+}
+
+fn is_null(d: &Doc, row: usize, name: &[u8]) -> bool {
+    let n = cert_value::find(&d, row, &name);
+    n != NONE && cert_value::kind(&d, n) == cert_value::NULL
+}
+
+// Whether the table below a name has exactly these counts.
+fn same_counts(d: &Doc, root: usize, name: &[u8], kinds: &List, counts: &[usize]) -> bool uses alloc, io {
+    let table = cert_value::find(&d, root, &name);
+    if table == NONE || cert_value::kind(&d, table) != cert_value::TABLE || cert_value::size(&d, table) != cert_text::entries(&kinds) {
+        complain(b"other names in ", &name);
+        return false;
+    }
+    for i in 0usize..cert_text::entries(&kinds) {
+        let words = cert_text::entry(&kinds, i);
+        let mut wanted: Vec<u8> = vec_new();
+        cert_text::number(&mut wanted, counts[i] as u64);
+        if !is_count(&d, table, &words, &wanted) {
+            complain(b"another number of ", &words);
+            complain(b"  in ", &name);
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether every proved goal of a report has its translation and evidence
+/// profile and every open one only its reason, and both tables count them.
+pub fn details(d: &Doc, root: usize) -> bool uses alloc, io {
+    let mut kinds = cert_text::list();
+    let mut counts: Vec<usize> = vec_new();
+    let mut reasons = cert_text::list();
+    let mut open: Vec<usize> = vec_new();
+    let mut row = cert_value::first(&d, cert_value::find(&d, root, b"obligations"));
+    while row != NONE {
+        let how = member_text(&d, row, b"translation");
+        let rule = member_text(&d, row, b"evidence_profile");
+        let mut good = false;
+        if cert_value::is_true(&d, cert_value::find(&d, row, b"replayed")) {
+            // Only the evidence of a closed test has the profile of the package
+            // that allows it.
+            good = how.len() != 0 && rule.len() != 0 && is(&how, b"closed_test") == is(&rule, b"makoto-linear/5");
+            numbered(&mut kinds, &mut counts, &how);
+        } else {
+            let reason = member_text(&d, row, b"open_reason");
+            good = reason.len() != 0 && is_null(&d, row, b"translation") && is_null(&d, row, b"evidence_profile");
+            numbered(&mut reasons, &mut open, &reason);
+        }
+        if !good {
+            let id = member_text(&d, row, b"id");
+            complain(b"inconsistent details of the goal ", &id);
+            return false;
+        }
+        row = cert_value::next(&d, row);
+    }
+    same_counts(&d, root, b"translation_counts", &kinds, &counts) && same_counts(&d, root, b"open_reasons", &reasons, &open)
+}

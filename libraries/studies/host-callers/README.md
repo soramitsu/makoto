@@ -72,12 +72,12 @@ each of the 361 imported declarations on arbitrary admissible inputs.
 It leaves the release sources and original goal counts unchanged.
 
 To run the complete gate for one root, use
-`python3 -B scripts/check-services-libraries.py --package iroha`. The
+`sh scripts/check-services-libraries.sh --package iroha`. The
 client and peer use the linked `getrandom/conformance/world.json` for
 deterministic entropy. The runner requires all 222 tests and 843 examples
 for the client, 244 tests and 891 examples for the peer and 98 tests and
-348 examples for configuration. The [controls](contracts/controls.py)
-check the original settings assertion, three separate source edits and
+348 examples for configuration. The [linked check](contracts/linked.sh)
+tests the original settings assertion, three separate source edits and
 the default verifier's refusal of the client.
 
 For individual steps follow [the trial commands](#reproduce-the-trials) and use one frozen
@@ -87,6 +87,7 @@ The client policy explicitly allows `alloc`, `net`, `rand` and `time`.
 
 ```sh
 study=libraries/studies/host-callers
+sh libraries/studies/proofs.sh "$work/proofs"
 cp target/release/kamotsu "$work/kamotsu"
 mkdir "$work/home"
 python3 -B "$study/diagnostics/check.py" --modular-contracts --require-complete \
@@ -114,13 +115,13 @@ do
             --policy "$policy" "$artifact.ofuda" "$artifact"
         "$work/kamotsu" --package "$pkg" check
     )
-    python3 -B "$study/contracts/receipt.py" "$work/$name" \
-        "$pkg/target/release" "$pkg/Kamotsu.lock"
+    cp "$work/$name/coverage.json" "$work/release-$name/"
+    sh "$study/contracts/linked.sh" "$work/kamotsu" "$work/proofs" "$work/release-$name" "$name"
 done
 ```
 
 `verify` replays every object without search or cache. The separate
-[receipt comparison](contracts/receipt.py) checks the cold report,
+[linked check](contracts/linked.sh) compares the cold report,
 source pin, ordered goals, policies' capability sets, lock and evidence
 bindings. These local S0 rehearsals do not grant specification approval.
 
@@ -257,7 +258,7 @@ and [POLYVAL](patches/polyval-f01e4c27-proofs.patch) sources. The catalog
 exports Subtle’s `differences` and `equal_bit` specifications for the
 [CCM and GCM tag checks](diagnostics/README.md#stream-and-encoding-regressions).
 The public executable signatures and the comparison loop are unchanged. Run
-`python3 -B libraries/studies/host-callers/check_field_hashes.py --sanitize`
+`sh libraries/studies/host-callers/check_field_hashes.sh KAMOTSU PROOFS EXPORT --sanitize`
 on Apple ARM64 to build and independently verify both 0.1 closures and
 check their cold locked rebuilds. Omit the flag for interpreter cases
 and release checks alone. The accumulator contracts cover key preservation,
@@ -375,7 +376,10 @@ mutations in a disposable copy of the client.
 ```sh
 study=libraries/studies/host-callers/diagnostics
 python3 -B "$study/check.py" --consensus-regressions "$work/iroha" "$work/iroha_p2p"
-python3 -B "$study/controls.py" --consensus --kamotsu target/release/kamotsu "$work/iroha"
+sh libraries/studies/proofs.sh "$work/proofs"
+sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+    "$work/iroha/iroha" "$work/iroha/coverage.json" "$study/controls/consensus.tsv"
+sh "$study/roster.sh" target/release/kamotsu "$work/proofs" "$work/iroha/iroha"
 ```
 
 The full trial gate includes each original test assertion and each
@@ -392,15 +396,13 @@ for fields shorter than 128 bytes. To exercise these two complete modules togeth
 with their original tests, run
 
 ```sh
-python3 -B libraries/studies/host-callers/check_records.py "$work/iroha" \
-    --kamotsu target/release/kamotsu --controls --sanitize
+sh libraries/studies/proofs.sh "$work/proofs"
+sh libraries/studies/host-callers/check_records.sh target/release/kamotsu "$work/proofs" "$work/iroha" --sanitize
 ```
 
-Omit `--sanitize` outside Apple ARM64. Omit `"$work/iroha"` to run directly
-from the pinned `iroha_version`, `iroha_data_model`, `norito`, `sha2` and
-`simdutf8` Git checkouts. Both paths assemble an isolated library targeting
-Makoto 0.2 and require the same linked source digest before running the
-compiler. Its 2,980 obligations include 76 for version dispatch,
+Omit `--sanitize` outside Apple ARM64. The script assembles an isolated
+library targeting Makoto 0.2 and requires its pinned source digest before
+running the compiler. Its 2,980 obligations include 76 for version dispatch,
 94 for compact records and 2,810 for dependencies in this context. The
 local unreviewed release required no assumptions or capabilities. All 234
 tests and examples agreed in the interpreter, native, ASan and TSan modes.
@@ -436,7 +438,8 @@ and `norito` repositories available, run
 ```sh
 cargo build --release --locked --offline -p kamotsu -p makotoc
 python3 -B libraries/studies/host-callers/writers/check.py
-python3 -B libraries/studies/host-callers/rs16/check.py --controls
+sh libraries/studies/proofs.sh "$work/proofs"
+sh libraries/studies/host-callers/rs16/check.sh target/release/kamotsu "$work/proofs" "$work/iroha_config" --controls
 ```
 
 The [writer comparison](writers/check.py) extracts the old and new
@@ -456,15 +459,13 @@ trial inventory includes all six original RS16 tests, even where their
 assertions are still open.
 
 To exercise the original arithmetic and recovery checks, use any complete
-export or omit the last argument to export just the five dependencies
-from pinned Git revisions.
+export made with `--original`.
 
 ```sh
-python3 -B libraries/studies/host-callers/check_primitives.py \
-    --kamotsu target/release/kamotsu "$work/iroha_config"
+sh libraries/studies/host-callers/check_primitives.sh "$work/proofs" "$work/iroha_config"
 ```
 
-The [runtime probe](check_primitives.py) verifies the source digest of
+The [runtime probe](check_primitives.sh) verifies the source digest of
 the five-package closure and works on temporary copies. The 0.2 caller
 selects the wide slice domain through a clock observation. The copied
 0.1 modules retain all production bodies and public functions. All six
@@ -564,10 +565,10 @@ replay in the complete strengthened configuration trial.
 
 ## Network identity checks
 
-Run `python3 -B libraries/studies/host-callers/check_network_id.py "$work/iroha_config"`
-on the exported configuration tree. The [probe](check_network_id.py)
+Run `sh libraries/studies/host-callers/check_network_id.sh KAMOTSU PROOFS "$work/iroha_config"`
+on the exported configuration tree. The [probe](check_network_id.sh)
 copies the parser and the original network identity test into an isolated
-package. Python computes independent CRCs for four new inputs. Each
+package. The CRCs of the four new inputs were computed independently. Each
 checks the exact accepted body span before testing the network ID.
 Uppercase `F` sets the marker bit. Lowercase `f`, non-hex `G` and the
 even byte ending in `2` must fail with their checksums intact. The nine

@@ -1,0 +1,250 @@
+// Write a private caller for every pinned model of one module, for symbolic.sh.
+//   symbolic FILE MODELS
+// FILE is an implementation (NAME.mkt) or a specification (NAME.spec.mkt).
+// MODELS has a function NAME::ITEM and its digest on each line, between a tab.
+// Each caller calls one model twice on arbitrary inputs and compares its return
+// and every write. This uses the restricted signature syntax of the current
+// catalog. An unfamiliar declaration is refused: it is not skipped, and no
+// arguments are invented for it.
+use proof_rows::begins;
+use proof_rows::complain;
+use proof_rows::ends_at;
+use proof_rows::is;
+use proof_rows::line_end;
+use proof_rows::position;
+use proof_rows::read_file;
+use cert_value::NONE;
+use std::file_args::path_argument;
+
+fn is_word(b: u8) -> bool { b == 95 || cert_text::is_digit(b) || cert_text::is_letter(b) }
+
+fn is_blank(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
+
+fn after_blanks(d: &[u8], from: usize) -> usize {
+    let mut at = from;
+    while at < d.len() && is_blank(d[at]) { at += 1; }
+    at
+}
+
+fn after_word(d: &[u8], from: usize) -> usize {
+    let mut at = from;
+    while at < d.len() && is_word(d[at]) { at += 1; }
+    at
+}
+
+fn trimmed(d: &[u8]) -> Vec<u8> uses alloc {
+    let start = after_blanks(&d, 0);
+    let mut end = d.len();
+    while end > start && is_blank(d[end - 1]) { end -= 1; }
+    cert_text::copy(&d[start..end])
+}
+
+// Whether the word stands at this place and is not part of a longer one.
+fn word_at(d: &[u8], at: usize, word: &[u8]) -> bool {
+    if !begins(&d, at, &word) { return false; }
+    if at > 0 && is_word(d[at - 1]) { return false; }
+    at + word.len() == d.len() || !is_word(d[at + word.len()])
+}
+
+fn renamed(d: &[u8], word: &[u8], other: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut at = 0usize;
+    while at < d.len() {
+        if word_at(&d, at, &word) {
+            cert_text::put(&mut out, &other);
+            at += word.len();
+        } else {
+            cert_text::byte(&mut out, d[at]);
+            at += 1;
+        }
+    }
+    out
+}
+
+// The end of a word or of [word; digits], or NONE.
+fn after_plain(d: &[u8], from: usize) -> usize {
+    if from >= d.len() || d[from] != 91 {
+        let end = after_word(&d, from);
+        if end == from { return NONE; }
+        return end;
+    }
+    let mut at = after_word(&d, from + 1);
+    if at == from + 1 || at >= d.len() || d[at] != 59 { return NONE; }
+    at = after_blanks(&d, at + 1);
+    let digits = at;
+    while at < d.len() && cert_text::is_digit(d[at]) { at += 1; }
+    if at == digits || at >= d.len() || d[at] != 93 { return NONE; }
+    at + 1
+}
+
+// The end of a return type at this place, or NONE. Only the types of the
+// catalog match, so that a precondition on the same line cannot become part of
+// the type.
+fn after_result(d: &[u8], from: usize) -> usize {
+    if begins(&d, from, b"Option<") {
+        let end = after_plain(&d, from + 7);
+        if end != NONE && end < d.len() && d[end] == 62 { return end + 1; }
+    }
+    after_plain(&d, from)
+}
+
+// Where the postconditions, the body or the end of the declaration begin
+fn after_guard(d: &[u8], from: usize) -> usize {
+    let mut at = from;
+    while at < d.len() {
+        if d[at] == 123 || word_at(&d, at, b"ensures") { return at; }
+        if d[at] == 59 {
+            let mut end = at + 1;
+            while end < d.len() && (d[end] == 32 || d[end] == 9) { end += 1; }
+            if end == d.len() || d[end] == 10 { return at; }
+        }
+        at += 1;
+    }
+    at
+}
+
+fn add(out: &mut Vec<u8>, a: &[u8], b: &[u8], c: &[u8]) uses alloc {
+    cert_text::put(&mut out, &a);
+    cert_text::put(&mut out, &b);
+    cert_text::put(&mut out, &c);
+}
+
+// Add the three parts as one element of a list with this separator.
+fn join(out: &mut Vec<u8>, separator: &[u8], a: &[u8], b: &[u8], c: &[u8]) uses alloc {
+    if out.len() != 0 { cert_text::put(&mut out, &separator); }
+    add(&mut out, &a, &b, &c);
+}
+
+// Read one declaration, and write its caller and its name.
+fn caller(d: &[u8], out: &mut Vec<u8>, name: &mut Vec<u8>) -> bool uses alloc, io {
+    let mut at = after_blanks(&d, 0);
+    if begins(&d, at, b"pub fn ") { at += 7; }
+    else if begins(&d, at, b"fn ") { at += 3; }
+    else { complain(b"unknown model signature", b""); return false; }
+    let mut end = after_word(&d, at);
+    cert_text::put(&mut name, &d[at..end]);
+    at = after_blanks(&d, end);
+    if name.len() == 0 || at >= d.len() || d[at] != 40 { complain(b"unknown model signature ", &name); return false; }
+    end = at + 1;
+    while end < d.len() && d[end] != 40 && d[end] != 41 { end += 1; }
+    if end >= d.len() || d[end] != 41 { complain(b"unknown model signature ", &name); return false; }
+    let parameters = trimmed(&d[at + 1..end]);
+    end += 1;
+    let mut has_result = false;
+    at = after_blanks(&d, end);
+    if begins(&d, at, b"->") {
+        let stop = after_result(&d, after_blanks(&d, at + 2));
+        if stop != NONE { has_result = true; end = stop; }
+    }
+    let guard = trimmed(&d[end..after_guard(&d, end)]);
+    if guard.len() != 0 && !begins(&guard, 0, b"requires ") { complain(b"unsupported contract for ", &name); return false; }
+    let mut second = cert_text::copy(&guard);
+    let mut list: Vec<u8> = vec_new();
+    let mut paired: Vec<u8> = vec_new();
+    let mut inputs: Vec<u8> = vec_new();
+    let mut outputs: Vec<u8> = vec_new();
+    let mut left: Vec<u8> = vec_new();
+    let mut right: Vec<u8> = vec_new();
+    if has_result { cert_text::put(&mut outputs, b"first_value == second_value"); }
+    let mut from = 0usize;
+    while from < parameters.len() {
+        let mut stop = position(&parameters, b",", from, parameters.len());
+        if stop == NONE { stop = parameters.len(); }
+        let param = trimmed(&parameters[from..stop]);
+        from = stop + 1;
+        if param.len() == 0 { continue; }
+        let colon = position(&param, b":", 0, param.len());
+        if colon == NONE { complain(b"unsupported parameter ", &param); return false; }
+        let key = trimmed(&param[0..colon]);
+        let kind = trimmed(&param[colon + 1..param.len()]);
+        if key.len() == 0 || kind.len() == 0 || after_word(&key, 0) != key.len() { complain(b"unsupported parameter ", &param); return false; }
+        join(&mut list, b", ", &param, b"", b"");
+        // Both calls may share read-only loans. Give owned inputs independent
+        // storage, and compare mutable outputs after their respective writes.
+        let mut loan: Vec<u8> = vec_new();
+        if begins(&kind, 0, b"&mut ") { cert_text::put(&mut loan, b"&mut "); }
+        else if begins(&kind, 0, b"&") { cert_text::put(&mut loan, b"&"); }
+        let mut other = cert_text::copy(&key);
+        if loan.len() != 1 {
+            cert_text::reset(&mut other, b"other_");
+            cert_text::put(&mut other, &key);
+            join(&mut paired, b", ", &other, b": ", &kind);
+            join(&mut inputs, b" && ", &key, b" == ", &other);
+            if loan.len() != 0 { join(&mut outputs, b" && ", &key, b" == ", &other); }
+            let changed = renamed(&second, &key, &other);
+            cert_text::reset(&mut second, &changed);
+        }
+        join(&mut left, b", ", &loan, &key, b"");
+        join(&mut right, b", ", &loan, &other, b"");
+    }
+    if outputs.len() == 0 { complain(b"no observable outputs for ", &name); return false; }
+    if paired.len() != 0 { join(&mut list, b", ", &paired, b"", b""); }
+    cert_text::put(&mut out, b"\nfn symbolic_pair_");
+    cert_text::put(&mut out, &name);
+    cert_text::put(&mut out, b"(");
+    cert_text::put(&mut out, &list);
+    cert_text::put(&mut out, b")\n");
+    if guard.len() != 0 { add(&mut out, b"    ", &guard, b"\n"); }
+    if !is(&second, &guard) { add(&mut out, b"    ", &second, b"\n"); }
+    if inputs.len() != 0 { add(&mut out, b"    requires ", &inputs, b"\n"); }
+    cert_text::put(&mut out, b"{\n    ");
+    if has_result { cert_text::put(&mut out, b"let first_value = "); }
+    cert_text::put(&mut out, &name);
+    add(&mut out, b"(", &left, b");\n    ");
+    if has_result { cert_text::put(&mut out, b"let second_value = "); }
+    cert_text::put(&mut out, &name);
+    add(&mut out, b"(", &right, b");\n");
+    add(&mut out, b"    assert ", &outputs, b";\n}\n");
+    true
+}
+
+// Whether the list has this function once, with this digest in quotes.
+fn pinned(models: &[u8], module: &[u8], name: &[u8], digest: &[u8]) -> bool uses alloc {
+    let mut row: Vec<u8> = vec_new();
+    add(&mut row, &module, b"::", &name);
+    cert_text::byte(&mut row, 9);
+    let mut found = 0usize;
+    let mut good = false;
+    let mut at = 0usize;
+    while at < models.len() {
+        let end = line_end(&models, at);
+        if begins(&models[0..end], at, &row) {
+            found += 1;
+            let mut pin: Vec<u8> = vec_new();
+            add(&mut pin, b"\"", &models[at + row.len()..end], b"\"");
+            good = is(&pin, &digest);
+        }
+        at = end + 1;
+    }
+    good && found == 1
+}
+
+fn usage() -> u8 uses io { eprint_bytes(b"usage: symbolic FILE MODELS\n"); 2 }
+
+fn main() -> u8 uses alloc, env, fs, io {
+    let path = match path_argument(1) { Some(words) => words, None => { return usage(); } };
+    let list = match path_argument(2) { Some(words) => words, None => { return usage(); } };
+    if !ends_at(3) { return usage(); }
+    let source = match read_file(&path) { Some(data) => data, None => { return 1; } };
+    let models = match read_file(&list) { Some(data) => data, None => { return 1; } };
+    let mut first = path.len();
+    while first > 0 && path[first - 1] != 47 { first -= 1; }
+    let module = cert_text::copy(&path[first..after_word(&path, first)]);
+    let mut out: Vec<u8> = vec_new();
+    let attribute = cert_text::copy(b"#[contract_model(");
+    let mut at = position(&source, &attribute, 0, source.len());
+    while at != NONE {
+        let start = at + attribute.len();
+        let next = position(&source, &attribute, start, source.len());
+        let mut end = source.len();
+        if next != NONE { end = next; }
+        let close = position(&source, b")]", start, end);
+        if close == NONE { complain(b"an attribute without an end in ", &path); return 1; }
+        let mut name: Vec<u8> = vec_new();
+        if !caller(&source[close + 2..end], &mut out, &mut name) { complain(b"  in ", &path); return 1; }
+        if !pinned(&models, &module, &name, &source[start..close]) { complain(b"unexpected model ", &name); complain(b"  in ", &path); return 1; }
+        at = next;
+    }
+    print_bytes(&out);
+    0
+}

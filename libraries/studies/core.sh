@@ -5,7 +5,8 @@
 # them are built by default. makotoc checks a package and prints its Core
 # program, core-obligations lists the goals of a program, cases runs its tests
 # and examples, inspect compares the goals with a coverage report and identity
-# writes contract models. BIN names the toolchain directory.
+# writes contract models. The part blake3-steps is built only by name. BIN names
+# the toolchain directory.
 set -eu
 [ "$#" -ge 1 ] || { echo "usage: core.sh NEW_DIRECTORY [PART ...]" >&2; exit 2; }
 root=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd -P)
@@ -33,7 +34,10 @@ for part do
             $(modules obligations ob_ term class names world render spec linked defs state wd same host init place call exec \
                 profile ledger items goals report contract closed) toolchain/nativeproof/np_map \
             $(modules interp int_ big body builtin cases code contract eval exec heap model normal run sched state types world) ;;
-        cases) sh toolchain/build-tool.sh "$compiler" libraries/studies/cases.mkt "$out/cases" --std "$standard" -- $image \
+        cases|blake3-steps)
+            main=libraries/studies/cases.mkt
+            [ "$part" = cases ] || main=libraries/studies/host-callers/diagnostics/blake3_steps.mkt
+            sh toolchain/build-tool.sh "$compiler" "$main" "$out/$part" --std "$standard" -- $image \
             $(modules validate val_ print diag types spec flow profile body records graph items) \
             $(modules interp int_ big heap types code eval sched body world state builtin exec run record report cover \
                 options show cases candidate normal model contract admit) ;;

@@ -1,0 +1,278 @@
+// BLAKE3 equations for the ordinary and derive-key stream tests. The model
+// applies the round permutation and has no precalculated round schedule.
+// All integer words are little endian. A row shows unused stack slots too.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use cells::text;
+
+const IV: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+const PERMUTATION: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+const CHUNK_START: u32 = 1;
+const CHUNK_END: u32 = 2;
+const PARENT: u32 = 4;
+const ROOT: u32 = 8;
+const DERIVE_CONTEXT: u32 = 32;
+const DERIVE_MATERIAL: u32 = 64;
+const SIZES: [usize; 12] = [0, 1, 63, 64, 65, 1023, 1024, 1025, 2048, 3073, 8193, 8194];
+
+struct Stream {
+    key: [u32; 8],
+    flags: u32,
+    cv: [u32; 8],
+    block: [u8; 64],
+    size: usize,
+    blocks: usize,
+    chunk: u64,
+    stack: [u32; 432],
+    depth: usize,
+}
+
+// The inputs of one compression.
+#[derive(Copy)]
+struct Node {
+    cv: [u32; 8],
+    words: [u32; 16],
+    counter: u64,
+    size: u32,
+    flags: u32,
+}
+
+fn turn(x: u32, n: u32) -> u32
+    requires n > 0 && n < 32
+{
+    (x >> n) | (x <<% (32 - n))
+}
+
+fn mix(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
+    v[a] = v[a] +% v[b] +% x;
+    v[d] = turn(v[d] ^ v[a], 16);
+    v[c] = v[c] +% v[d];
+    v[b] = turn(v[b] ^ v[c], 12);
+    v[a] = v[a] +% v[b] +% y;
+    v[d] = turn(v[d] ^ v[a], 8);
+    v[c] = v[c] +% v[d];
+    v[b] = turn(v[b] ^ v[c], 7);
+}
+
+fn compress(node: Node) -> [u32; 16] {
+    let mut v = [0u32; 16];
+    let mut m = node.words;
+    for i in 0usize..8 { v[i] = node.cv[i]; }
+    for i in 0usize..4 { v[8 + i] = IV[i]; }
+    v[12] = (node.counter % 4294967296) as u32;
+    v[13] = (node.counter >> 32) as u32;
+    v[14] = node.size;
+    v[15] = node.flags;
+    for round in 0usize..7 {
+        for i in 0usize..4 { mix(&mut v, i, 4 + i, 8 + i, 12 + i, m[2 * i], m[2 * i + 1]); }
+        for i in 0usize..4 {
+            mix(&mut v, i, 4 + (i + 1) % 4, 8 + (i + 2) % 4, 12 + (i + 3) % 4, m[8 + 2 * i], m[9 + 2 * i]);
+        }
+        let mut moved = [0u32; 16];
+        for i in 0usize..16 { moved[i] = m[PERMUTATION[i]]; }
+        for i in 0usize..16 { m[i] = moved[i]; }
+    }
+    for i in 0usize..8 {
+        v[i] = v[i] ^ v[i + 8];
+        v[i + 8] = v[i + 8] ^ node.cv[i];
+    }
+    v
+}
+
+fn chain(node: Node) -> [u32; 8] {
+    let v = compress(node);
+    let mut half = [0u32; 8];
+    for i in 0usize..8 { half[i] = v[i]; }
+    half
+}
+
+fn start(key: [u32; 8], flags: u32) -> Stream {
+    Stream { key: key, flags: flags, cv: key, block: [0u8; 64], size: 0, blocks: 0, chunk: 0,
+             stack: [0u32; 432], depth: 0 }
+}
+
+fn words(s: &Stream) -> [u32; 16] {
+    let mut m = [0u32; 16];
+    for i in 0usize..64 {
+        if i < s.size { m[i / 4] = m[i / 4] | ((s.block[i] as u32) <<% ((i % 4 * 8) as u32)); }
+    }
+    m
+}
+
+fn leaf(s: &Stream, end: u32) -> Node {
+    let first = if s.blocks == 0 { CHUNK_START } else { 0u32 };
+    Node { cv: s.cv, words: words(&s), counter: s.chunk, size: s.size as u32, flags: s.flags | first | end }
+}
+
+fn parent(s: &Stream, index: usize, right: [u32; 8]) -> Node {
+    let mut m = [0u32; 16];
+    for i in 0usize..8 {
+        m[i] = s.stack[8 * index + i];
+        m[8 + i] = right[i];
+    }
+    Node { cv: s.key, words: m, counter: 0, size: 64, flags: s.flags | PARENT }
+}
+
+// Delay the last block until the next byte establishes its status.
+fn push(s: &mut Stream, byte: u8) {
+    if s.size == 64 {
+        if s.blocks == 15 {
+            let mut value = chain(leaf(&s, CHUNK_END));
+            // Merge each completed pair of equally sized subtrees.
+            let mut pairs: u64 = s.chunk;
+            while pairs % 2 == 1
+                decreases pairs
+            {
+                s.depth -= 1;
+                value = chain(parent(&s, s.depth, value));
+                pairs = pairs / 2;
+            }
+            for i in 0usize..8 { s.stack[8 * s.depth + i] = value[i]; }
+            s.depth += 1;
+            s.chunk += 1;
+            s.cv = s.key;
+            s.blocks = 0;
+        } else {
+            s.cv = chain(leaf(&s, 0));
+            s.blocks += 1;
+        }
+        s.size = 0;
+    }
+    s.block[s.size] = byte;
+    s.size += 1;
+}
+
+fn output(s: &Stream, out: &mut [u8]) {
+    let mut node = leaf(&s, CHUNK_END);
+    let mut index: usize = s.depth;
+    while index > 0
+        decreases index
+    {
+        index -= 1;
+        node = parent(&s, index, chain(node));
+    }
+    node.flags = node.flags | ROOT;
+    let mut v = [0u32; 16];
+    for i in 0usize..out.len() {
+        if i % 64 == 0 {
+            node.counter = (i / 64) as u64;
+            v = compress(node);
+        }
+        out[i] = ((v[i / 4 % 16] >> ((i % 4 * 8) as u32)) % 256) as u8;
+    }
+}
+
+fn digest(data: &[u8], flags: u32) -> [u8; 32] {
+    let mut s = start(IV, flags);
+    for i in 0usize..data.len() { push(&mut s, data[i]); }
+    let mut out = [0u8; 32];
+    output(&s, &mut out);
+    out
+}
+
+fn render(out: &mut Writer, s: &Stream) uses alloc {
+    let pending = words(&s);
+    text(&mut out, b"(");
+    cells::words32(&mut out, &s.key);
+    text(&mut out, b",");
+    number(&mut out, s.flags as u64);
+    text(&mut out, b",");
+    cells::words32(&mut out, &s.cv);
+    text(&mut out, b",");
+    cells::words32(&mut out, &pending);
+    text(&mut out, b",");
+    number(&mut out, s.size as u64);
+    text(&mut out, b",");
+    number(&mut out, s.blocks as u64);
+    text(&mut out, b",");
+    number(&mut out, s.chunk);
+    text(&mut out, b",");
+    cells::words32(&mut out, &s.stack);
+    text(&mut out, b",");
+    number(&mut out, s.depth as u64);
+    text(&mut out, b")");
+}
+
+fn finish(out: &mut Writer, s: &Stream, buffer: &mut [u8]) uses alloc {
+    text(&mut out, b"blake3::finish_xof\t(");
+    render(&mut out, &s);
+    text(&mut out, b",");
+    cells::bytes(&mut out, &buffer);
+    text(&mut out, b") => ((),");
+    output(&s, &mut buffer);
+    cells::bytes(&mut out, &buffer);
+    text(&mut out, b")\n");
+}
+
+fn hash(out: &mut Writer, data: &[u8], used: usize) uses alloc {
+    text(&mut out, b"blake3::hash\t(");
+    cells::bytes(&mut out, &data);
+    text(&mut out, b",");
+    number(&mut out, used as u64);
+    if used <= data.len() {
+        text(&mut out, b") => (Some(");
+        let found = digest(&data[0..used], 0);
+        cells::bytes(&mut out, &found);
+        text(&mut out, b"))\n");
+    } else {
+        text(&mut out, b") => (None)\n");
+    }
+}
+
+/// Print each call and its result, including the mutable outputs.
+pub fn write() -> bool uses io, alloc {
+    let mut message = [0u8; 8193];
+    for i in 0usize..8193 { message[i] = (i % 251) as u8; }
+    let context = b"iroha 2026-09-30 world-state lthash16 element v1";
+    let seed = digest(&context, DERIVE_CONTEXT);
+    let mut key = [0u32; 8];
+    for i in 0usize..32 { key[i / 4] = key[i / 4] | ((seed[i] as u32) <<% ((i % 4 * 8) as u32)); }
+    let mut s = start(key, DERIVE_MATERIAL);
+    let mut out = writer();
+    text(&mut out, b"blake3::start_derive\t(");
+    cells::bytes(&mut out, &context);
+    text(&mut out, b") => (");
+    render(&mut out, &s);
+    text(&mut out, b")\n");
+    let mut buffer = [0u8; 2048];
+    finish(&mut out, &s, &mut buffer);
+    hash(&mut out, &buffer, 2048);
+    if !reference::flush(&mut out) { return false; }
+    for i in 0usize..3073 {
+        text(&mut out, b"blake3::push\t(");
+        render(&mut out, &s);
+        text(&mut out, b",");
+        number(&mut out, message[i] as u64);
+        text(&mut out, b") => (true,");
+        push(&mut s, message[i]);
+        render(&mut out, &s);
+        text(&mut out, b")\n");
+        if !reference::flush(&mut out) { return false; }
+    }
+    finish(&mut out, &s, &mut buffer);
+    hash(&mut out, &buffer, 2048);
+    let mut odd = [0u8; 67];
+    finish(&mut out, &s, &mut odd);
+    let mut none: Vec<u8> = vec_new();
+    finish(&mut out, &s, &mut none);
+    for i in 0usize..12 {
+        hash(&mut out, &message, SIZES[i]);
+        if !reference::flush(&mut out) { return false; }
+    }
+    true
+}
+
+// The published digests of the empty message and of abc.
+#[test]
+fn published_digests() {
+    let empty = digest(b"", 0);
+    assert empty == [175u8, 19, 73, 185, 245, 249, 161, 166, 160, 64, 77, 234, 54, 220, 201, 73,
+                     155, 203, 37, 201, 173, 193, 18, 183, 204, 154, 147, 202, 228, 31, 50, 98];
+    let abc = digest(b"abc", 0);
+    assert abc == [100u8, 55, 179, 172, 56, 70, 81, 51, 255, 182, 59, 117, 39, 58, 141, 181,
+                   72, 197, 88, 70, 93, 121, 219, 3, 253, 53, 156, 108, 213, 189, 157, 133];
+}

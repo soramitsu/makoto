@@ -157,9 +157,9 @@ the three exports.
 
 [driver.sh](driver.sh) builds three drivers that are not in the table of
 comparisons. [lookup.mkt](lookup.mkt) and [schema.mkt](schema.mkt) replay
-the [record vectors](#record-comparisons) that [lookup.py](lookup.py) and
-[schema.py](schema.py) read. [queries.mkt](queries.mkt) runs the original
-tests and examples of the client's query modules alone.
+the [record vectors](#record-comparisons) that [keyed.sh](keyed.sh) passes to
+them. [queries.mkt](queries.mkt) runs the original tests and examples of the
+client's query modules alone.
 
 ```sh
 sh "$diag/driver.sh" "$work/iroha/iroha" "$TREE" "$work/queries" queries
@@ -171,8 +171,8 @@ driver with the modules of the package that it reaches and compiles both
 with `makoto-checked`.
 
 * Every contract of the linked modules becomes a check in the program.
-  A false one stops it with status 101. The Python scripts first run the
-  program with a false contract and require that stop.
+  A false one stops it with status 101. The runners first run the program
+  with a false contract and require that stop.
 * NAME`-tests` runs every original test and example of the linked
   modules.
 * A private function is reached through an accessor that a file in
@@ -186,11 +186,11 @@ with `makoto-checked`.
 * `makoto-checked` stops a contract that recurses deeper than 1024. The
   lookup and directory drivers go deeper, for example through every byte of
   a frame, and name the limit in a `Depth` line. It applies to the driver
-  only. The original tests and examples keep the default. The Python scripts
-  start a driver with the largest stack that the system allows.
+  only. The original tests and examples keep the default. The runners start a
+  driver with the largest stack that the system allows.
 * A single program can hold several drivers. Name them all after PROGRAM
-  and pass it as `--driver FILE` to each script. It refuses another source
-  tree or an unknown name.
+  and pass it to each runner. It refuses another source lock or an unknown
+  name.
 
 ## Configuration regression checks
 
@@ -200,7 +200,9 @@ With the same exported configuration tree and its coverage report, run
 study=libraries/studies/host-callers/diagnostics
 python3 -B "$study/check.py" --config-regressions "$work/iroha_config"
 sh "$study/compare.sh" numeric_frame "$work/iroha"
-python3 -B "$study/controls.py" --kamotsu target/release/kamotsu "$work/iroha_config"
+sh libraries/studies/proofs.sh "$work/proofs"
+sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+    "$work/iroha_config/iroha_config" "$work/iroha_config/coverage.json" "$study/controls/configuration.tsv"
 ```
 
 The [baseline](configuration.json) pins the ordered IDs and classes as
@@ -212,7 +214,7 @@ removing an entry point while keeping the same case count fails.
 Closing a recorded gap is allowed.
 `--require-complete` remains the gate for zero gaps.
 
-The [controls](controls.py) change one reader guard, policy boundary,
+The [controls](controls/configuration.tsv) change one reader guard, policy boundary,
 default, quantity decision or original assertion at a time in a temporary
 copy. All 26 edits must retain the ordered obligation IDs and classes.
 They reopen 29 goals. Three reversed assertions check the decimal scale,
@@ -223,6 +225,12 @@ claims whose IDs moved after insertion of proof steps.
 The leading-zero, digit and invalid-comparison edits each reopen two
 postconditions. The carry divisor edit reopens an assertion and the
 remaining ten edits each reopen one postcondition. Every failure must report K0201.
+The [runner](../../controls.sh) reads one line per edit from a table and
+needs the program of [proofs.sh](../../proofs.sh). All tables of this
+study are in [controls](controls). They need exports made with `--original`
+and the coverage reports of those exports. The strengthened exports pin
+contract models, so the front end refuses most of these edits there with
+U0009 before it generates any goal.
 
 To run just the reader boundary checks, use `check.py --check-paths`
 with the exported configuration directory. No coverage report is needed.
@@ -269,7 +277,8 @@ After exporting the client and peer and generating coverage reports, run
 ```sh
 study=libraries/studies/host-callers/diagnostics
 python3 -B "$study/check.py" --record-regressions "$work/iroha" "$work/iroha_p2p"
-python3 -B "$study/controls.py" --kamotsu target/release/kamotsu "$work/iroha"
+sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+    "$work/iroha/iroha" "$work/iroha/coverage.json" "$study/controls/records.tsv"
 ```
 
 The [record baseline](records.json) covers version dispatch, diagnostics,
@@ -281,28 +290,29 @@ including the version tag, cursor advance, maximum key length, binary search
 result, output extent, signed remainder and numeric word prefix. Each must
 reopen its recorded obligation and preserve the original ID order.
 
-The inputs of these two tests come from Iroha's own Rust data model and
-Norito. To regenerate them, point `DEPS` at an Iroha `target/debug/deps`
-containing both libraries and matching dependencies, and use the Rust
-toolchain that produced them. Each command accepts either client or peer.
+The inputs of these two tests were first made by Iroha's own Rust data model
+and Norito. A [Makoto generator](keyed_vectors.mkt) now writes the same bytes.
+It builds the radix tree, the witnesses, the definition identities and the
+frames from the documented formats, and imports nothing from the library that
+is compared. The runner accepts its output only with the SHA-256 digests of
+the original Rust vectors. Each command accepts either client or peer.
 
 ```sh
-python3 -B "$study/schema.py" "$work/iroha" --deps "$DEPS"
-python3 -B "$study/lookup.py" "$work/iroha" --deps "$DEPS"
+sh "$study/keyed.sh" schema "$work/iroha"
+sh "$study/keyed.sh" lookup "$work/iroha"
 ```
 
-Both drivers call the original linked functions. The pinned inputs
-include the expected Rust results. For offline
-replay use `--vectors DIR` instead of `--deps` with the corresponding retained
-fixture directory. The runners check its hashes before replay.
+Both drivers call the original linked functions. The inputs include the
+decisions and directories of the Rust resolver. Add a program that `driver.sh`
+built earlier for the same export to skip that build.
 
-* The [directory probe](schema.py) checked 97 cases. The 15 successes
+* The [directory probe](schema.mkt) checked 97 cases. The 15 successes
   matched the complete directory and every untouched suffix byte. Refusals
   preserved the entire output, including when one byte short of space.
   Inputs include three descriptor orders, initial values up to 65,536 bytes,
   duplicate namespaces, an empty selection, wrong pins, shortened extents
   and changed bytes with fresh checksums.
-* The [lookup probe](lookup.py) checked 1,172 single-row cases and 60 batches.
+* The [lookup probe](lookup.mkt) checked 1,172 single-row cases and 60 batches.
   It matched six successes including all 32 rows of the valid batch. It checks
   the presence bits, original byte ranges and values, including present empty
   values and absence. Mutations cover truncation, mismatched pins, corruption
@@ -328,10 +338,10 @@ and decimal formatting. Use `--all-regressions` to check them together.
 ```sh
 diag=libraries/studies/host-callers/diagnostics
 python3 -B "$diag/check.py" --interface-regressions "$work/iroha" "$work/iroha_p2p"
-for root in iroha iroha_p2p
-do
-    python3 -B "$diag/controls.py" --interfaces "$work/$root"
-done
+sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+    "$work/iroha/iroha" "$work/iroha/coverage.json" "$diag/controls/interfaces.tsv"
+sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+    "$work/iroha_p2p/iroha_p2p" "$work/iroha_p2p/coverage.json" "$diag/controls/byte_primitives.tsv"
 for probe in bytes controllers ed_rfc examples array_examples
 do
     sh "$diag/compare.sh" "$probe" "$work/iroha"
@@ -359,7 +369,8 @@ sh "$diag/compare.sh" field_hash "$work/iroha_p2p"
   reproduces the SHA-256 of the corresponding pinned RustCrypto reference
   output, `494a1d6a…` for GHASH and `616eca78…` for POLYVAL. The 3,488 calls include padded segments, empty and
   invalid ranges and doubling. A match checks those inputs only.
-* [Source edits](controls.py) must preserve the ordered IDs and classes
+* Source edits for the [client](controls/interfaces.tsv) and the
+  [peer](controls/byte_primitives.tsv) must preserve the ordered IDs and classes
   in each selected item and reopen the specified goals. One edit relaxes
   the one-shot SM3 bound by a single byte in the specification. The other
   edits change executable operations in disposable copies.
@@ -391,10 +402,10 @@ diag=libraries/studies/host-callers/diagnostics
 kamotsu="$PWD/target/release/kamotsu"
 python3 -B "$diag/check.py" --boundary-regressions --open-goals "$work/readers.tsv" \
     "$work/iroha" "$work/iroha_p2p"
-for root in iroha iroha_p2p
-do
-    python3 -B "$diag/controls.py" --boundaries --kamotsu "$kamotsu" "$work/$root"
-done
+sh libraries/studies/controls.sh "$kamotsu" "$work/proofs" \
+    "$work/iroha/iroha" "$work/iroha/coverage.json" "$diag/controls/wire.tsv"
+sh libraries/studies/controls.sh "$kamotsu" "$work/proofs" \
+    "$work/iroha_p2p/iroha_p2p" "$work/iroha_p2p/coverage.json" "$diag/controls/genesis.tsv"
 for suite in blocks transactions boundaries challenges signature nonce domain
 do
     sh "$diag/compare.sh" "$suite" "$work/iroha"
@@ -406,7 +417,8 @@ python3 -B "$diag/peer_bytes.py" "$work/iroha_p2p"
 The [client](boundaries-iroha.json) and [peer](boundaries-iroha_p2p.json)
 baselines check ordered IDs and classes across 21 modules each. Both
 include the two keyed readers in the [record baseline](records.json).
-The [controls](controls.py) change one expression at a time, including
+The controls for the [client](controls/wire.tsv) and the
+[peer](controls/genesis.tsv) change one expression at a time, including
 the timestamp digit limit, path and account alphabets, message separators,
 challenge length, split point, copy offset, World size limit, compact
 signature count, markers and value bytes, verifier state, nonce weights
@@ -482,7 +494,8 @@ done
 python3 -B "$diag/shared.py" "$work/iroha"
 python3 -B "$diag/row_compare.py" "$work/iroha" --makotoc "$bin/makotoc" \
     --kamotsu "$bin/kamotsu" --sanitize
-python3 -B "$diag/controls.py" --requests --kamotsu "$bin/kamotsu" "$work/iroha"
+sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
+    "$work/iroha/iroha" "$work/iroha/coverage.json" "$diag/controls/requests.tsv"
 python3 -B "$diag/wire_models.py" --controls
 ```
 
@@ -515,7 +528,7 @@ python3 -B "$diag/wire_models.py" --controls
   and 287 fixed bytes respectively. POST adds 150 and 185. Add the
   path or account length and the actual timestamp width in each case.
   A short buffer can contain a partially written message.
-* [Source controls](controls.py) check the exact effects of 21 edits on
+* [Source controls](controls/requests.tsv) check the exact effects of 21 edits on
   29 distinct obligations. They preserve item IDs and classes. Reversing
   a proven length assertion makes the subsequent byte loop unreachable.
   The control checks all original gaps first and still requires any
@@ -542,7 +555,8 @@ drivers take the original packages from the pinned Git revisions. Pass
 ```sh
 diag=libraries/studies/host-callers/diagnostics
 bin=$PWD/target/release
-python3 -B "$diag/controls.py" --framing --kamotsu "$bin/kamotsu" "$work/iroha"
+sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
+    "$work/iroha/iroha" "$work/iroha/coverage.json" "$diag/controls/framing.tsv"
 python3 -B "$diag/block_compare.py" "$work/iroha_p2p" --makotoc "$bin/makotoc"
 python3 -B "$diag/peer_compare.py" "$work/iroha_p2p" --makotoc "$bin/makotoc"
 python3 -B "$diag/version_compare.py" "$work/iroha" --makotoc "$bin/makotoc" \
@@ -581,7 +595,7 @@ With `--kamotsu` the version driver separately copies the complete
 Only the root toolchain selection changes to Makoto 0.2 and
 `makoto-linear/4`. This run excludes comparison wrappers, verifies the
 local `--unreviewed` release, checks a cold locked rebuild and requires
-rejection of a readdressed zero-weight proof. The [source controls](controls.py)
+rejection of a readdressed zero-weight proof. The [source controls](controls/framing.tsv)
 reopen 22 distinct obligations with 17 edits in the client. They also
 require the original ID order and classes.
 
@@ -662,7 +676,7 @@ bytes. It substitutes all 255 other byte values at every position of a
 in all three layouts. These comparisons check the extracted routines.
 The entire client and peer must still pass their separate release checks.
 
-Two [source edits](controls.py) target the resource envelope test while
+Two source edits of the [client table](controls/wire.tsv) target the resource envelope test while
 it still has eight open assertions. One weakens the index invariant and
 the other reverses the short-tail check. Both have to preserve the eight
 existing gaps and the full ordered inventory. Each has to reopen exactly
@@ -678,10 +692,10 @@ diag=libraries/studies/host-callers/diagnostics
 kamotsu=target/release/kamotsu
 python3 -B "$diag/check.py" --stream-regressions --open-goals "$work/streams.tsv" \
     "$work/iroha" "$work/iroha_p2p"
-for root in iroha iroha_p2p
-do
-    python3 -B "$diag/controls.py" --streams --kamotsu "$kamotsu" "$work/$root"
-done
+sh libraries/studies/controls.sh "$kamotsu" "$work/proofs" \
+    "$work/iroha/iroha" "$work/iroha/coverage.json" "$diag/controls/digests.tsv"
+sh libraries/studies/controls.sh "$kamotsu" "$work/proofs" \
+    "$work/iroha_p2p/iroha_p2p" "$work/iroha_p2p/coverage.json" "$diag/controls/primitives.tsv"
 sh "$diag/compare.sh" streams "$work/iroha"
 for probe in kem indices lattice peer_examples peer_array_examples
 do
@@ -699,7 +713,8 @@ incomplete pair. Two lemmas in the all-byte test connect the alphabet
 to the inverse nibble calculation and recover the original byte.
 The stream runs include all six SM4 examples and four examples of
 marked digests for complete and prefix inputs. Clearing the low-bit
-marker reopens the postcondition of `iroha_hash::mark`. The [source controls](controls.py)
+marker reopens the postcondition of `iroha_hash::mark`. The source controls of the
+[client](controls/digests.tsv) and the [peer](controls/primitives.tsv)
 edit one function at a time in a disposable copy. Every original ID in
 that function must replay before the edit. The edited item must keep
 the same ordered inventory and reopen exactly the expected IDs with
@@ -800,8 +815,11 @@ kamotsu=target/release/kamotsu
 python3 -B "$diag/check.py" --shared-regressions "$work/iroha" "$work/iroha_p2p"
 for root in iroha iroha_p2p; do
     python3 -B "$diag/shared.py" "$work/$root"
-    python3 -B "$diag/controls.py" --shared --kamotsu "$kamotsu" "$work/$root"
 done
+sh libraries/studies/controls.sh "$kamotsu" "$work/proofs" \
+    "$work/iroha/iroha" "$work/iroha/coverage.json" "$diag/controls/readers.tsv"
+sh libraries/studies/controls.sh "$kamotsu" "$work/proofs" \
+    "$work/iroha_p2p/iroha_p2p" "$work/iroha_p2p/coverage.json" "$diag/controls/peer.tsv"
 python3 -B "$diag/authority.py" "$work/iroha_p2p"
 ```
 
@@ -861,7 +879,8 @@ every example of the linked modules. A false contract stops either one.
 
 These comparisons exercise public test data. They
 do not run live network sessions, establish constant-time execution,
-or certify all inputs. The [source edits](controls.py) separately
+or certify all inputs. The source edits of the
+[client](controls/readers.tsv) and the [peer](controls/peer.tsv) separately
 check the open proof IDs and diagnostic codes for each changed item.
 
 ## Consensus and transfer regressions
@@ -874,7 +893,9 @@ need only the exported source directories.
 study=libraries/studies/host-callers/diagnostics
 python3 -B "$study/check.py" --consensus-regressions --open-goals "$work/callers.tsv" \
     "$work/iroha" "$work/iroha_p2p"
-python3 -B "$study/controls.py" --consensus --kamotsu target/release/kamotsu "$work/iroha"
+sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+    "$work/iroha/iroha" "$work/iroha/coverage.json" "$study/controls/consensus.tsv"
+sh "$study/roster.sh" target/release/kamotsu "$work/proofs" "$work/iroha/iroha"
 for name in consensus epoch transfer
 do
     sh "$study/compare.sh" "$name" "$work/iroha"
@@ -884,7 +905,7 @@ python3 -B "$study/genesis.py" "$work/iroha"
 
 The [baseline](consensus.json) checks the ordered IDs and classes in
 seven modules and rejects new open goals or example gaps. Each of the
-nine [source edits](controls.py) must reopen its recorded obligations
+nine [source edits](controls/consensus.tsv) must reopen its recorded obligations
 without changing the item's ordered IDs. The edits cover a short JSON
 escape, exhausted nesting depth, zero cadence, the next instruction
 offset, UUID version, body offset, key width, signature extent and maximum
@@ -907,11 +928,12 @@ python3 -B "$diag/signer_compare.py" "$work/iroha" \
     --makotoc target/release/makotoc --kamotsu target/release/kamotsu
 python3 -B "$diag/signer_compare.py" "$work/iroha" --certificates \
     --makotoc target/release/makotoc --kamotsu target/release/kamotsu
-python3 -B "$diag/controls.py" --committee --kamotsu target/release/kamotsu "$work/iroha"
-for name in iroha iroha_p2p
-do
-    python3 -B "$diag/controls.py" --selectors --kamotsu target/release/kamotsu "$work/$name"
-done
+sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+    "$work/iroha/iroha" "$work/iroha/coverage.json" "$diag/controls/committee.tsv"
+sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+    "$work/iroha/iroha" "$work/iroha/coverage.json" "$diag/controls/selectors.tsv"
+sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+    "$work/iroha_p2p/iroha_p2p" "$work/iroha_p2p/coverage.json" "$diag/controls/relay.tsv"
 sh "$diag/compare.sh" membership "$work/iroha"
 sh "$diag/compare.sh" selection "$work/iroha"
 python3 -B "$diag/relay.py" "$work/iroha_p2p"
@@ -1097,14 +1119,25 @@ stream. The runner also requires rejection of a missing record, a
 duplicate and a change to byte 193. Set `SANITIZE=1` for address and
 undefined behavior checks.
 
-The [stream study](blake3.py) runs that command on the package of the
-trial revision, or on the one in an optional client or peer export, and
-checks the SHA-256 of the bundled vectors. Use `--seed PATH` to regenerate
-the vectors or `--vectors DIR` to read a saved `reference.txt`. Both
-must match the bundled bytes exactly. Proof controls also require
-`--controls` and `--kamotsu PATH`. They use the complete patched library
-in a Makoto 0.2 consumer and check its tree digest. The runtime check does
-not establish the source proofs.
+The [stream study](blake3.sh) runs that command on the package of a client or
+peer export and checks the SHA-256 of the bundled vectors.
+
+```sh
+sh "$study/blake3.sh" "$work/iroha" --seed "$BIN/makoto-seed"
+sh libraries/studies/core.sh "$work/core" makotoc blake3-steps
+sh "$study/blake3.sh" "$work/iroha" --steps "$work/core"
+sh "$study/blake3.sh" "$work/iroha" --controls target/release/kamotsu "$work/proofs"
+```
+
+`--seed` makes the vectors again and `--vectors FILE` reads a saved
+`reference.txt`. Both must match the bundled bytes exactly. `--steps` runs the
+same comparison in the [reference interpreter](blake3_steps.mkt), where every
+contract check has to be decided, and prints the steps and the checks held.
+`--controls` needs an export made with `--original` and the
+[proof tools](../../proofs.sh). It measures a Makoto 0.2 program that only
+imports the module and applies the [edits](controls/blake3.tsv). The runtime
+check does not establish the source proofs. `sh blake3-test.sh` tests the
+refusals.
 
 The [streaming consumer](blake3_runtime.mkt) matches 48 digest prefixes
 and 480 extended outputs for unkeyed streams and key derivation with

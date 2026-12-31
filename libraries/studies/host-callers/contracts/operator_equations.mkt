@@ -1,0 +1,252 @@
+// Operator settings after each fixture document. The order of the fields in
+// a record is the Makoto declaration order. The reader covers the documents
+// below only, with one header or assignment per line, bare keys and no
+// comments.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::decimal::canonical_u64;
+use std::bytes::find;
+use cells::bytes;
+use cells::text;
+use cells::truth;
+
+const KNOWN: u64 = 0;
+const CATALOG: u64 = 1;
+const CRYPTO: u64 = 4;
+const STAKING: u64 = 5;
+const COMMIT: u64 = 10;
+const SHARED_LEASES: u64 = 13;
+const ADDRESS: u64 = 16;
+
+struct Settings {
+    discriminant: u64,
+    issue: u64,
+    trust: bool,
+    preview: bool,
+    seen: u64,
+    public: u64,
+    restricted: u64,
+    maximum: u64,
+    lease: u64,
+    window: u64,
+}
+
+fn initial() -> Settings {
+    Settings { discriminant: 753, issue: KNOWN, trust: true, preview: false, seen: 0,
+               public: 0, restricted: 1, maximum: 32, lease: 5000, window: 2 }
+}
+
+fn snapshot(out: &mut Writer, s: &Settings) uses alloc {
+    let mut backend = [0u8; 256];
+    let name = b"pipa-r/pasta";
+    for i in 0usize..12 { backend[i] = name[i]; }
+    // Two endpoints, two public keys, two digests and the backend.
+    text(&mut out, b"(((0,[0;16],[0;253],0,0),(0,[0;16],[0;253],0,0),[0;48],[0;48],[0;32],[0;32],[0;256],");
+    text(&mut out, b"0,0,true,true,false,");
+    bytes(&mut out, &backend);
+    text(&mut out, b",12,");
+    truth(&mut out, s.preview);
+    text(&mut out, b",(65536,2,1,6,300,30,300,3,3,8192,900),300),#");
+    number(&mut out, s.issue);
+    text(&mut out, b",(1,0,1,128,true,");
+    number(&mut out, s.public);
+    text(&mut out, b",");
+    number(&mut out, s.restricted);
+    text(&mut out, b",");
+    number(&mut out, s.maximum);
+    text(&mut out, b",");
+    number(&mut out, s.lease);
+    text(&mut out, b",");
+    number(&mut out, s.window);
+    text(&mut out, b"),false,");
+    number(&mut out, s.discriminant);
+    text(&mut out, b",");
+    number(&mut out, s.seen);
+    text(&mut out, b",false,false,");
+    truth(&mut out, s.trust);
+    text(&mut out, b",true,false,false,[0;4096],0,0,300000,false,true,true,true,1,0,1)");
+}
+
+// The first unsupported policy stays recorded.
+fn note(s: &mut Settings, issue: u64) {
+    if s.issue == KNOWN { s.issue = issue; }
+}
+
+fn starts(line: &[u8], head: &[u8]) -> bool {
+    line.len() >= head.len() && equal(&line[0..head.len()], &head)
+}
+
+// Whether section.key spells path. An empty section has no dot.
+fn names(section: &[u8], key: &[u8], path: &[u8]) -> bool {
+    if section.len() == 0 { return equal(&key, &path); }
+    let n = section.len();
+    path.len() == n + 1 + key.len() && equal(&path[0..n], &section) && path[n] == 46
+        && equal(&path[n + 1..path.len()], &key)
+}
+
+fn ranged(value: &[u8], low: u64, high: u64) -> Option<u64> {
+    let read = canonical_u64(&value);
+    match read {
+        Some(n) => if low <= n && n <= high { Some(n) } else { None },
+        None => None,
+    }
+}
+
+fn mode(value: &[u8]) -> Option<u64> {
+    if equal(&value, b"'stake_elected'") { return Some(0); }
+    if equal(&value, b"'admin_managed'") { return Some(1); }
+    None
+}
+
+#[derive(Copy)]
+enum Line { Read, Refused, Unknown }
+
+fn assign(s: &mut Settings, added: &mut [u64; 1], section: &[u8], key: &[u8], value: &[u8]) -> Line {
+    if names(&section, &key, b"network") { return Line::Refused; }
+    let trust = names(&section, &key, b"network.trust_gossip");
+    if trust || names(&section, &key, b"crypto.enable_sm_openssl_preview") {
+        let on = equal(&value, b"true");
+        if !on && !equal(&value, b"false") { return Line::Refused; }
+        if trust { s.trust = on; added[0] = added[0] | 1024; }
+        else { s.preview = on; added[0] = added[0] | 32768; }
+        return Line::Read;
+    }
+    if names(&section, &key, b"crypto.curves.allowed_curve_ids") {
+        note(&mut s, CRYPTO);
+        return Line::Read;
+    }
+    let public = names(&section, &key, b"nexus.staking.public_validator_mode");
+    if public || names(&section, &key, b"nexus.staking.restricted_validator_mode") {
+        match mode(&value) {
+            Some(n) => { if public { s.public = n; } else { s.restricted = n; } }
+            None => { note(&mut s, STAKING); }
+        }
+        return Line::Read;
+    }
+    if names(&section, &key, b"nexus.hf_shared_leases") {
+        note(&mut s, SHARED_LEASES);
+        return Line::Read;
+    }
+    if names(&section, &key, b"chain_discriminant") {
+        match ranged(&value, 0, 65535) {
+            Some(n) => { s.discriminant = n; }
+            None => { note(&mut s, ADDRESS); }
+        }
+        return Line::Read;
+    }
+    if names(&section, &key, b"nexus.commit.window_slots") {
+        match ranged(&value, 1, 65535) {
+            Some(n) => { s.window = n; }
+            None => { note(&mut s, COMMIT); }
+        }
+        return Line::Read;
+    }
+    if names(&section, &key, b"nexus.staking.max_validators") {
+        match ranged(&value, 1, 128) {
+            Some(n) => { s.maximum = n; }
+            None => { note(&mut s, STAKING); }
+        }
+        return Line::Read;
+    }
+    if names(&section, &key, b"nexus.hf_shared_leases.drain_grace_ms") {
+        match ranged(&value, 0, 9223372036854775807) {
+            Some(n) => { s.lease = n; }
+            None => { note(&mut s, SHARED_LEASES); }
+        }
+        return Line::Read;
+    }
+    if names(&section, &key, b"nexus_notes") { return Line::Read; }
+    Line::Unknown
+}
+
+// Apply one document. A refusal keeps earlier assignments, but not the
+// record of the settings seen. An unexpected line is an error of this file.
+fn overlay(s: &mut Settings, document: &[u8]) -> Line {
+    let mut added = [0u64; 1];
+    let mut section_start: usize = 0;
+    let mut section_end: usize = 0;
+    let mut at: usize = 0;
+    while at < document.len()
+        decreases document.len() - at
+    {
+        let mut end: usize = at;
+        while end < document.len() && document[end] != 10
+            decreases document.len() - end
+        { end += 1; }
+        if starts(&document[at..end], b"[[") {
+            if equal(&document[at..end], b"[[network]]") { return Line::Refused; }
+            if !equal(&document[at..end], b"[[nexus.lane_catalog]]") { return Line::Unknown; }
+            note(&mut s, CATALOG);
+        } else if starts(&document[at..end], b"[") {
+            section_start = at + 1;
+            section_end = end - 1;
+        } else {
+            let sign = find(&document[0..end], b"=", at);
+            if sign >= end { return Line::Unknown; }
+            let found = assign(&mut s, &mut added, &document[section_start..section_end],
+                               &document[at..sign], &document[sign + 1..end]);
+            match found { Line::Read => {}, Line::Refused => { return found; }, Line::Unknown => { return found; } }
+        }
+        at = end + 1;
+    }
+    s.seen = s.seen | added[0];
+    Line::Read
+}
+
+fn row(out: &mut Writer, s: &mut Settings, index: u64, document: &[u8]) -> bool uses alloc {
+    text(&mut out, b"operator_profile::overlay\t(");
+    bytes(&mut out, &document);
+    text(&mut out, b",");
+    cells::pair(&mut out, 0, document.len() as u64);
+    text(&mut out, b",");
+    number(&mut out, index);
+    text(&mut out, b",");
+    snapshot(&mut out, &s);
+    text(&mut out, b") => (");
+    let accepted = match overlay(&mut s, &document) {
+        Line::Read => true,
+        Line::Refused => false,
+        Line::Unknown => { return false; }
+    };
+    truth(&mut out, accepted);
+    text(&mut out, b",");
+    snapshot(&mut out, &s);
+    text(&mut out, b")\n");
+    true
+}
+
+fn single(out: &mut Writer, document: &[u8]) -> bool uses alloc {
+    let mut s = initial();
+    row(&mut out, &mut s, 0, &document)
+}
+
+pub fn write() -> bool uses io, alloc {
+    let mut out = writer();
+    let first = initial();
+    text(&mut out, b"operator_profile::initial\t([0;48]) => (");
+    snapshot(&mut out, &first);
+    text(&mut out, b")\n");
+    let mut s = initial();
+    let a = row(&mut out, &mut s, 0, b"network={trust_gossip=false}");
+    let b = row(&mut out, &mut s, 0, b"[[network]]\ntrust_gossip=false");
+    let c = row(&mut out, &mut s, 0, b"[network]\ntrust_gossip=1");
+    let d = row(&mut out, &mut s, 0, b"[network]\ntrust_gossip=false");
+    if !(a && b && c && d) { return false; }
+    s = initial();
+    let e = row(&mut out, &mut s, 0, b"chain_discriminant=42\n[crypto]\nenable_sm_openssl_preview=false\n");
+    let f = row(&mut out, &mut s, 1, b"[nexus.staking]\nmax_validators=8\n");
+    let g = single(&mut out, b"[[nexus.lane_catalog]]");
+    let h = single(&mut out, b"[crypto.curves]\nallowed_curve_ids=[1]");
+    let i = single(&mut out, b"nexus_notes=42");
+    if !(e && f && g && h && i) { return false; }
+    s = initial();
+    let j = row(&mut out, &mut s, 0,
+        b"[nexus.staking]\npublic_validator_mode='admin_managed'\nrestricted_validator_mode='stake_elected'\nmax_validators=128\n[nexus.commit]\nwindow_slots=65535\n[nexus.hf_shared_leases]\ndrain_grace_ms=1001");
+    let k = row(&mut out, &mut s, 1, b"nexus.staking.public_validator_mode='unknown'");
+    let l = single(&mut out, b"nexus.commit.window_slots=65536");
+    let m = single(&mut out, b"nexus.hf_shared_leases={drain_grace_ms=12}");
+    let n = single(&mut out, b"nexus.staking.max_validators=129");
+    j && k && l && m && n && reference::flush(&mut out)
+}

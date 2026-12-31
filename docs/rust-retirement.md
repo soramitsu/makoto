@@ -18,6 +18,7 @@ independent reference before deleting the implementation that supplied it.
 | Host study `blake3_reference.rs` | [Independent Makoto generator](../libraries/studies/host-callers/diagnostics/blake3_reference.mkt) and [runner](../libraries/studies/host-callers/diagnostics/blake3-reference.sh) | All 48 prefixes matched the [pinned 18,867 bytes](../libraries/studies/host-callers/diagnostics/blake3_vectors.txt) and the independent [streaming equations](../libraries/studies/host-callers/contracts/stream_blake3.py). Runs in both compiler modes agreed, also under sanitizers and with a rebuilt seed. A changed message and changed, missing, duplicate and relabeled records failed before output. The separate interpreter study remains open. |
 | 23 host study drivers, `blocks.rs` through `transfer.rs`, with 21 Python launchers and `test_transfer.py` | [Comparison programs](../libraries/studies/host-callers/diagnostics/README.md#comparison-programs) with [pinned call counts](../libraries/studies/host-callers/diagnostics/comparisons.tsv) | Every function matched the same number of calls as before, with contracts checked. Generated cases match the Python output byte for byte. Damaged cases and changed answers were refused. |
 | BLS study `generate.py` | [Archived vectors](../libraries/studies/host-callers/fields/blst/fixtures.json) with their [sources](../libraries/studies/host-callers/fields/blst/README.md#reference-fixtures) | The vectors are unchanged. `check.py` verifies their SHA-256 before use. |
+| Host study `blake3.rs`, `lookup.rs`, `schema.rs`, `trial.rs` and `models.rs`, configuration `diagnostics.rs` and 21 Python runners and references | [Proof tools](../libraries/studies/proofs.mkt) with [controls.sh](../libraries/studies/controls.sh) and its [tables](../libraries/studies/host-callers/diagnostics/controls), [Core tools](../libraries/studies/core.sh), [keyed.sh](../libraries/studies/host-callers/diagnostics/keyed.sh) and [equations.sh](../libraries/studies/host-callers/contracts/equations.sh) | The interpreter gives the archived counts of the Rust one: 43,529,383 steps and 8,013,433 checks for the configuration program. The keyed vectors have the three pinned digests of the Rust fixtures. Every source edit reopens its recorded goals. The row for `write_int_word` was updated, because the pinned library has a newer version of that function. The proof measurements still call the Kamotsu prover. |
 | Benchmark `wide_division.rs` | [Makoto driver](../crates/makoto-cgen/benchmarks/wide_division.mkt) and [launcher](../crates/makoto-cgen/benchmarks/wide_division.py) | 28,672 operand pairs, both result sums, 378 timed samples, 5,652,480 signed and unsigned sanitizer cases |
 | Windows `byte_order.rs` | [Makoto control](../formal/native/windows/byte_order.mkt) and [instruction shim](../formal/native/windows/byte_order.c) | 196,608 cases per architecture, high-bit clearing and refusal of the unbound identity function |
 | Service JSON `reference.rs` | [Generic reference](../scripts/services-json/reference.mkt) and [client](../scripts/services-json/client.mkt) | 1,259 documents, 806 parser acceptances and 453 refusals, all 266 historical writer differences preserved |
@@ -169,7 +170,7 @@ compares them. The library suites require local source packages.
 ### Library test tools in other languages
 
 Python, C and JavaScript under `libraries/` outside `studies/`, `REVIEW/`
-and `kasumi_*`. The count was 95 files at `924fb0a69` and is 80 now.
+and `kasumi_*`. The count was 95 files at `924fb0a69` and is 78 now.
 
 | Library | Removed | Current implementation | Kept, with the reason |
 | --- | --- | --- | --- |
@@ -181,6 +182,7 @@ and `kasumi_*`. The count was 95 files at `924fb0a69` and is 80 now.
 | `tokio` | `names_corpus.py`, `tls_matrix.py`, `echo_clients.py` | [run.sh](../libraries/tokio/conformance/run.sh) with [the name reference](../libraries/tokio/conformance/peer/src/names.mkt), archived `inet_pton` answers and the `openssl` and curl clients. One TLS case fails because of the library, see its [notes](../libraries/tokio/NOTES.md) | |
 | `uuid` | `compare.py` | [compare.sh](../libraries/uuid/conformance/compare.sh) with a [Makoto reference](../libraries/uuid/conformance/reference) that transcribes the parsers of the crate and of Python's `uuid.UUID`, and a [sampler](../libraries/conformance/sample) for sanitizer runs | |
 | `url` | `compare.py` | [compare.sh](../libraries/url/conformance/compare.sh) with a [Makoto reference](../libraries/url/conformance/reference) for the strict profile, the IPv6 parser, the encode sets and the forms | |
+| `conformance/itoa`, `conformance/num_bigint` | `check.py` in each | [Edit table](../libraries/conformance/itoa/controls.tsv) for [controls.sh](../libraries/studies/controls.sh) and [check.sh](../libraries/conformance/num_bigint/check.sh) | |
 
 ## Python tools in formal verification
 
@@ -205,8 +207,8 @@ library sources needed for the last two commands. `EXPORT` is the directory of
 py=$(command -v python3.12)
 export PATH=/usr/bin:/bin
 study=libraries/studies/host-callers/diagnostics
-"$py" -B "$study/blake3.py" --reference-only --seed target/toolchain/makoto-seed
-"$py" -B "$study/blake3.py" --reference-only --seed target/toolchain/makoto-checked
+sh "$study/blake3-reference.sh" target/toolchain/makoto-seed > /dev/null
+sh "$study/blake3-reference.sh" target/toolchain/makoto-checked > /dev/null
 python3 -B crates/makoto-cgen/benchmarks/settlement/run.py
 python3 -B examples/norito/conformance/utf8.py
 python3 -B examples/norito/conformance/utf8.py --portable
@@ -1026,16 +1028,16 @@ untracked files and exclude deleted paths and ignored build artifacts.
 | --- | ---: | ---: | --- |
 | `crates/` | 951 | 2 | Compiler, package commands, proof tools, tests, benchmarks (including Learn flag selection) and emitters |
 | `formal/` | 68 | 47 | Lean observers, search tools and platform qualification |
-| `libraries/` | 13 | 0 | Host caller and configuration studies |
+| `libraries/` | 7 | 0 | Host caller and configuration studies |
 | `examples/` | 0 | 0 | Archived policy patches and separate Kamotsu report launchers remain |
 
 Run `sh libraries/studies/host-callers/diagnostics/blake3-reference.sh target/toolchain/makoto-seed`
 to verify the unkeyed and two derive-key modes at 16 lengths each.
 The [probe](../libraries/studies/host-callers/diagnostics/README.md#blake3-stream-checks)
 regenerates them with `--seed` or reads saved ones, and checks the bundled
-SHA-256. It needs a previously built interpreter driver (`--driver`) unless
-only `--controls` is given. The separate [interpreter driver](../libraries/studies/host-callers/diagnostics/blake3.rs)
-and proof controls still depend on Kamotsu.
+SHA-256. With `--steps` it repeats the comparison in the [self-hosted interpreter](../libraries/studies/host-callers/diagnostics/blake3_steps.mkt)
+and requires every contract check to hold. Only its proof controls
+(`--controls`) still need the Kamotsu prover.
 
 Learn has retired all standalone Rust examples, benchmarks and integration tests in
 [`makoto-learn`](../crates/makoto-learn/Cargo.toml). The
@@ -1589,8 +1591,10 @@ Run `sh toolchain/learn/identity/check.sh target/toolchain`. Both compilers
 matched all 11 [reviewed pins](../libraries/studies/host-callers/contracts/models.tsv)
 present in the Norito fixture. The [model writer](../toolchain/learn/identity/src/graph.mkt)
 includes untaken branches and remaps reachable declarations and loans.
-Reviewing an already checked image cannot replace the [source inspector](../libraries/studies/host-callers/contracts/models.rs),
-which still loads complete source exports. The [production model](../crates/makoto-core/src/contract_model.rs)
+The former source inspector `models.rs` loaded a complete source export. The
+[review commands](../libraries/studies/host-callers/contracts/README.md) now
+check the export with the self-hosted `makotoc` and pass its Core to the same
+writer. The [production model](../crates/makoto-core/src/contract_model.rs)
 also serves proof callers. Next, lower optional payloads and bit operations,
 then match interpreter diagnostics and data-dependent costs on all three panels.
 The [ranking comparison](../examples/learn-general/induction_ranking.py)
@@ -2023,13 +2027,11 @@ per-goal proof controls can be reproduced from the checked program.
 2. Retire standalone example drivers, service comparisons and host studies.
    Keep independent oracles for results, errors and wire formats. Replace
    each caller and remove its build inputs with the corresponding port.
-   Next, expose per-run specification counts under the default interpreter
-   limits for the [configuration diagnostic](../libraries/studies/configuration/diagnostics.rs).
-   Require 227 cases and 139,756 held checks for `toml`, and 250 cases
-   and 146,625 held checks for `iroha_config_base`. Reject failed, unknown
-   or ill-defined checks and unexplored ghost branches. Keep the
-   [launcher](../libraries/studies/configuration/diagnostics.sh) until
-   the self-hosted runner can check each executed test and example.
+   The [configuration diagnostic](../libraries/studies/configuration/diagnostics.sh)
+   runs in the self-hosted interpreter under its default limits. It requires
+   227 cases and 139,756 held checks for `toml`, 250 cases and 146,625 held
+   checks for `iroha_config_base`, and refuses failed, unknown or ill-defined
+   checks and unexplored ghost branches.
 3. Move remaining compiler and package callers to the [compiler](../toolchain/src/compiler.mkt)
    and [package driver](../toolchain/tools/package.mkt). Check diagnostics,
    artifacts, platform behavior and locked rebuilds before removing crates.

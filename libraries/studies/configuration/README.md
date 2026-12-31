@@ -9,27 +9,31 @@ The 0.1 exports are unchanged.
 
 ## Reproduce the inventory
 
-Use Python 3.11 or later from the workspace root. The five local repositories
-in [revisions.json](revisions.json) must contain the pinned Git objects.
-The exporter reads those objects and patches fresh copies, leaving any local
-changes in the library checkouts alone.
+The five local repositories in [revisions.json](revisions.json) must contain
+the pinned Git objects. The exporter reads those objects and patches fresh
+copies, leaving any local changes in the library checkouts alone. It needs
+Python 3.11 or later, which `PYTHON` can name. [proofs.sh](../proofs.sh)
+builds the Makoto program that reads the prover's answers, with the
+[self-hosted tools](../../../toolchain/README.md#start-without-rust) in
+`BIN`. The prover is an existing `kamotsu` executable. From the workspace
+root, run
 
 ```sh
-cargo build --release --locked --offline -p kamotsu
-python3 -B libraries/studies/configuration/check.py \
-    --kamotsu target/release/kamotsu --require-complete
+sh libraries/studies/proofs.sh target/proofs
+sh libraries/studies/configuration/check.sh prove target/release/kamotsu target/proofs
 ```
 
-Add `--export /path/to/new-directory` to keep the sources and
-`coverage.json`. The checker verifies patch and source hashes, hides Lean
-and elan, disables the evidence cache, checks definition admission and
-compares the ordered IDs, classes and goal hashes with the
+Add a new directory as the last argument to keep the sources and
+`coverage.json`. The [checker](check.sh) compares the digest of each exported
+package, hides Lean and elan, disables the evidence cache, checks definition
+admission and compares the ordered IDs, classes and goal hashes with the
 [reference inventory](expected.json). A reopened obligation fails the
-comparison even if more goals now replay overall. To exercise the
-comparison logic, run `python3 -B -m unittest libraries.studies.configuration.test_check`.
+comparison even if more goals now replay overall. `check.sh compare
+target/proofs REPORT` compares an existing coverage report. To exercise the
+comparison logic, run `sh libraries/studies/proofs-test.sh target/proofs`.
 
-Add `--controls` to prove six original items and change one expression
-at a time in a separate temporary copy. The [fourteen controls](controls.py)
+The command then proves six original items and changes one expression
+at a time in a separate temporary copy. The [fourteen controls](controls.tsv)
 require the same ordered list of obligations and the exact expected
 open IDs with diagnostic K0201. A parse error, crash or unrelated proof
 failure cannot satisfy a control. The command also proves the
@@ -44,8 +48,8 @@ to the released Ofuda, verify independently and rebuild from an empty
 target under the lock.
 
 ```sh
-python3 -B scripts/check-services-libraries.py --package toml --sanitize
-python3 -B scripts/check-services-libraries.py --package iroha_config_base --sanitize
+sh scripts/check-services-libraries.sh --package toml --sanitize
+sh scripts/check-services-libraries.sh --package iroha_config_base --sanitize
 ```
 
 Use `--native` for the interpreter and ordinary native run. TOML is pure.

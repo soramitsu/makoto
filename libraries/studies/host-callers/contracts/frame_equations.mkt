@@ -1,0 +1,388 @@
+// The compact resource response, built from nested fields, and its spans.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use cells::bytes;
+use cells::text;
+
+const NO_FIELD: u64 = u64::MAX;
+const CAPACITY: usize = 512;
+
+fn frame(name: &[u8], payload: &[u8]) -> Vec<u8> uses alloc {
+    let id = ledger_equations::schema(&name);
+    let mut out = writer();
+    put(&mut out, b"NRT0\0\0");
+    put(&mut out, &id);
+    put(&mut out, b"\0");
+    reference::little(&mut out, payload.len() as u64, 8);
+    reference::little(&mut out, reference::crc64(&payload), 8);
+    put(&mut out, b"\x02");
+    put(&mut out, &payload);
+    let held = finish(out);
+    let data: Vec<u8> = match held { Some(v) => v, None => { return vec_new(); } };
+    return data;
+}
+
+// The encoder's fixed buffer. The parent is the offset of the open field.
+struct Packet {
+    data: [u8; 512],
+    size: usize,
+    parent: u64,
+}
+
+struct Marker {
+    start: usize,
+    parent: u64,
+}
+
+fn append(p: &mut Packet, data: &[u8]) {
+    assert p.size + data.len() <= CAPACITY;
+    for i in 0usize..data.len() { p.data[p.size + i] = data[i]; }
+    p.size += data.len();
+}
+
+fn append_word(p: &mut Packet, n: u64) {
+    let mut word = [0u8; 8];
+    for i in 0usize..8 { word[i] = ((n >> ((8 * i) as u32)) % 256) as u8; }
+    append(&mut p, &word);
+}
+
+fn append_length(p: &mut Packet, n: usize) {
+    let mut left: usize = n;
+    while left >= 128
+        decreases left
+    {
+        let byte = [(128 + left % 128) as u8];
+        append(&mut p, &byte);
+        left = left / 128;
+    }
+    let last = [left as u8];
+    append(&mut p, &last);
+}
+
+fn state(out: &mut Writer, p: &Packet) uses alloc {
+    text(&mut out, b"(#1,8,");
+    number(&mut out, p.size as u64);
+    text(&mut out, b",false,");
+    cells::truth(&mut out, p.size > 40);
+    text(&mut out, b",");
+    number(&mut out, p.parent);
+    text(&mut out, b"),");
+    bytes(&mut out, &p.data);
+}
+
+fn call(out: &mut Writer, name: &[u8], p: &Packet) uses alloc {
+    text(&mut out, b"encoder::");
+    text(&mut out, &name);
+    text(&mut out, b"\t(");
+    state(&mut out, &p);
+}
+
+fn answer(out: &mut Writer, p: &Packet) uses alloc {
+    text(&mut out, b") => ((),");
+    state(&mut out, &p);
+    text(&mut out, b")\n");
+}
+
+// An open field reserves one byte until its size is known.
+fn begin(out: &mut Writer, p: &mut Packet) -> Marker uses alloc {
+    call(&mut out, b"begin_field", &p);
+    let marker = Marker { start: p.size, parent: p.parent };
+    append(&mut p, b"\0");
+    p.parent = marker.start as u64;
+    text(&mut out, b") => (");
+    cells::pair(&mut out, marker.start as u64, marker.parent);
+    text(&mut out, b",");
+    state(&mut out, &p);
+    text(&mut out, b")\n");
+    marker
+}
+
+fn close(out: &mut Writer, p: &mut Packet, marker: Marker) uses alloc {
+    call(&mut out, b"finish_field", &p);
+    text(&mut out, b",");
+    cells::pair(&mut out, marker.start as u64, marker.parent);
+    let first = marker.start + 1;
+    let held = p.data;
+    let end = p.size;
+    for i in marker.start..end { p.data[i] = 0; }
+    p.size = marker.start;
+    p.parent = marker.parent;
+    append_length(&mut p, end - first);
+    append(&mut p, &held[first..end]);
+    answer(&mut out, &p);
+}
+
+fn field(out: &mut Writer, p: &mut Packet, data: &[u8]) uses alloc {
+    call(&mut out, b"write_field", &p);
+    text(&mut out, b",");
+    bytes(&mut out, &data);
+    append_length(&mut p, data.len());
+    append(&mut p, &data);
+    answer(&mut out, &p);
+}
+
+fn blanks(out: &mut Writer, p: &mut Packet, count: usize) uses alloc {
+    for i in 0usize..count { field(&mut out, &mut p, b""); }
+}
+
+fn nonzero(out: &mut Writer, p: &mut Packet, n: u64) uses alloc {
+    call(&mut out, b"write_nonzero", &p);
+    text(&mut out, b",8,");
+    number(&mut out, n);
+    append_word(&mut p, n);
+    answer(&mut out, &p);
+}
+
+fn counted(out: &mut Writer, p: &mut Packet, data: &[u8]) uses alloc {
+    call(&mut out, b"write_bytes", &p);
+    text(&mut out, b",");
+    bytes(&mut out, &data);
+    append_word(&mut p, data.len() as u64);
+    append(&mut p, &data);
+    answer(&mut out, &p);
+}
+
+fn fresh() -> Packet {
+    Packet { data: [0u8; 512], size: 40, parent: NO_FIELD }
+}
+
+fn render(out: &mut Writer, p: &mut Packet) uses alloc {
+    let network = [5u8; 32];
+    let challenge = [7u8; 32];
+    let block = [1u8; 48];
+    let page = begin(&mut out, &mut p);
+    let body = begin(&mut out, &mut p);
+    field(&mut out, &mut p, &challenge);
+    field(&mut out, &mut p, b"");
+    field(&mut out, &mut p, &network);
+    blanks(&mut out, &mut p, 7);
+    let tip = begin(&mut out, &mut p);
+    let header = begin(&mut out, &mut p);
+    let height = begin(&mut out, &mut p);
+    nonzero(&mut out, &mut p, 2);
+    close(&mut out, &mut p, height);
+    blanks(&mut out, &mut p, 11);
+    close(&mut out, &mut p, header);
+    let hash = begin(&mut out, &mut p);
+    counted(&mut out, &mut p, &block);
+    close(&mut out, &mut p, hash);
+    field(&mut out, &mut p, b"");
+    close(&mut out, &mut p, tip);
+    close(&mut out, &mut p, body);
+    field(&mut out, &mut p, b"");
+    close(&mut out, &mut p, page);
+    field(&mut out, &mut p, b"World");
+    field(&mut out, &mut p, b"");
+    field(&mut out, &mut p, b"Keys");
+    field(&mut out, &mut p, b"");
+}
+
+// The only place where the packet holds these bytes.
+fn unique(packet: &[u8], data: &[u8]) -> Option<usize> {
+    let start = find(&packet, &data, 0);
+    if start >= packet.len() { return None; }
+    if find(&packet, &data, start + 1) < packet.len() { return None; }
+    Some(start)
+}
+
+// Whether the first join bytes of first and then the tail spell the packet.
+fn joined(first: &[u8], tail: &[u8], join: usize, used: usize, packet: &[u8]) -> bool {
+    if join > first.len() || used > 134217728 || used > join + tail.len() || used != packet.len() {
+        return false;
+    }
+    for i in 0usize..used {
+        let byte = if i < join { first[i] } else { tail[i - join] };
+        if byte != packet[i] { return false; }
+    }
+    true
+}
+
+struct Spans {
+    block: usize,
+    world: usize,
+    keys: usize,
+}
+
+fn cut(out: &mut Writer, at: &Spans) uses alloc {
+    text(&mut out, b"Some((");
+    cells::pair(&mut out, at.block as u64, at.block as u64 + 48);
+    text(&mut out, b",");
+    cells::pair(&mut out, at.world as u64, at.world as u64 + 5);
+    text(&mut out, b",");
+    cells::pair(&mut out, at.keys as u64, at.keys as u64 + 4);
+    text(&mut out, b"))");
+}
+
+fn parameters(out: &mut Writer, used: usize, network: u8, challenge: u8, height: u64) uses alloc {
+    let chain = [network; 32];
+    let nonce = [challenge; 32];
+    number(&mut out, used as u64);
+    text(&mut out, b",");
+    bytes(&mut out, &chain);
+    text(&mut out, b",");
+    bytes(&mut out, &nonce);
+    text(&mut out, b",");
+    number(&mut out, height);
+}
+
+fn open(out: &mut Writer, buffer: &[u8], used: usize, network: u8, challenge: u8, height: u64) uses alloc {
+    text(&mut out, b"resource_names::open\t(");
+    bytes(&mut out, &buffer);
+    text(&mut out, b",");
+    parameters(&mut out, used, network, challenge, height);
+    text(&mut out, b") => (");
+}
+
+fn world_arguments(out: &mut Writer, at: &Spans, framed: &[u8]) uses alloc {
+    let blank = [0u8; 45];
+    cells::pair(&mut out, at.world as u64, at.world as u64 + 5);
+    text(&mut out, b",");
+    bytes(&mut out, &blank);
+    text(&mut out, b") => (Some(");
+    number(&mut out, framed.len() as u64);
+    text(&mut out, b"),");
+    bytes(&mut out, &framed);
+    text(&mut out, b")\n");
+}
+
+fn split(out: &mut Writer, name: &[u8], buffer: &[u8], tail: &[u8], join: usize) uses alloc {
+    text(&mut out, b"resource_names::");
+    text(&mut out, &name);
+    text(&mut out, b"\t(");
+    bytes(&mut out, &buffer);
+    text(&mut out, b",");
+    bytes(&mut out, &tail);
+    text(&mut out, b",");
+    number(&mut out, join as u64);
+    text(&mut out, b",");
+}
+
+pub fn write() -> bool uses io, alloc {
+    let mut out = writer();
+    text(&mut out, b"encoder::start\t(#1,8) => ((#1,8,40,false,false,18446744073709551615))\n");
+    let mut p = fresh();
+    render(&mut out, &mut p);
+    let name = b"iroha.torii.v1.ledger.resource-names.response";
+    let id = ledger_equations::schema(&name);
+    let packet = frame(&name, &p.data[40..p.size]);
+    let size = packet.len();
+    if size != p.size { return false; }
+    let mut buffer = [0u8; 512];
+    for i in 0usize..size { buffer[i] = packet[i]; }
+    call(&mut out, b"seal", &p);
+    text(&mut out, b",");
+    bytes(&mut out, &id);
+    text(&mut out, b") => (Some(");
+    number(&mut out, size as u64);
+    text(&mut out, b"),");
+    bytes(&mut out, &buffer);
+    text(&mut out, b")\n");
+
+    // Read offsets from the unique byte strings, not from the field parser.
+    let block = [1u8; 48];
+    let found_block = unique(&packet, &block);
+    let found_world = unique(&packet, b"World");
+    let found_keys = unique(&packet, b"Keys");
+    let block_at: usize = match found_block { Some(n) => n, None => { return false; } };
+    let world_at: usize = match found_world { Some(n) => n, None => { return false; } };
+    let keys_at: usize = match found_keys { Some(n) => n, None => { return false; } };
+    let at = Spans { block: block_at, world: world_at, keys: keys_at };
+    open(&mut out, &buffer, size, 5, 7, 2);
+    cut(&mut out, &at);
+    text(&mut out, b")\n");
+    open(&mut out, &buffer, size - 1, 5, 7, 2);
+    text(&mut out, b"None)\n");
+    open(&mut out, &buffer, size, 5, 7, 3);
+    text(&mut out, b"None)\n");
+    open(&mut out, &buffer, size, 5, 5, 2);
+    text(&mut out, b"None)\n");
+    open(&mut out, &buffer, size, 7, 7, 2);
+    text(&mut out, b"None)\n");
+    text(&mut out, b"resource_names::copy_range\t(");
+    bytes(&mut out, &buffer);
+    text(&mut out, b",[],512,");
+    cells::pair(&mut out, at.keys as u64, at.keys as u64 + 4);
+    text(&mut out, b",[0;4],0) => (true,");
+    bytes(&mut out, b"Keys");
+    text(&mut out, b")\n");
+    let framed = frame(b"iroha.sumeragi.world-state-snapshot.v1", b"World");
+    if framed.len() != 45 { return false; }
+    text(&mut out, b"resource_names::frame_world\t(");
+    bytes(&mut out, &buffer);
+    text(&mut out, b",");
+    world_arguments(&mut out, &at, &framed);
+
+    // The same scratch buffer survives every split, with stale bytes.
+    let mut tail = [0u8; 512];
+    let joins = [0usize, 1, 23, 39, 40, 41, at.block - 1, at.block, at.block + 47,
+                 at.world - 1, at.world + 1, at.world + 5, size - 1, size];
+    for i in 0usize..14 {
+        let join = joins[i];
+        for k in join..size { tail[k - join] = packet[k]; }
+        if !joined(&buffer, &tail, join, size, &packet) { return false; }
+        split(&mut out, b"open_split", &buffer, &tail, join);
+        parameters(&mut out, size, 5, 7, 2);
+        text(&mut out, b") => (");
+        cut(&mut out, &at);
+        text(&mut out, b")\n");
+        split(&mut out, b"frame_world_split", &buffer, &tail, join);
+        world_arguments(&mut out, &at, &framed);
+        if !reference::flush(&mut out) { return false; }
+    }
+    // One used length above the limit and one past the end of the tail.
+    split(&mut out, b"open_split", &buffer, &tail, size);
+    parameters(&mut out, 134217729, 5, 7, 2);
+    text(&mut out, b") => (None)\n");
+    split(&mut out, b"open_split", &buffer, &tail, size + 1);
+    parameters(&mut out, size + CAPACITY + 2, 5, 7, 2);
+    text(&mut out, b") => (None)\n");
+    reference::flush(&mut out)
+}
+
+#[test]
+fn check_value_and_empty_frame() uses alloc {
+    assert reference::crc64(b"123456789") == 0x995dc9bbdf1939fa;
+    let data = frame(b"example", b"");
+    assert data.len() == 40;
+    assert equal(&data[0..6], b"NRT0\0\0");
+    for i in 22usize..39 { assert data[i] == 0; }
+    assert data[39] == 2;
+}
+
+#[test]
+fn nested_lengths() uses alloc {
+    let zero = [0u8; 128];
+    let mut out = writer();
+    let mut p = fresh();
+    let marker = begin(&mut out, &mut p);
+    field(&mut out, &mut p, &zero[0..127]);
+    close(&mut out, &mut p, marker);
+    assert p.size == 170 && p.parent == NO_FIELD;
+    assert p.data[40] == 0x80 && p.data[41] == 1 && p.data[42] == 0x7f;
+    for i in 0usize..40 { assert p.data[i] == 0; }
+    for i in 43usize..170 { assert p.data[i] == 0; }
+    p = fresh();
+    field(&mut out, &mut p, &zero);
+    assert p.size == 170 && p.data[40] == 0x80 && p.data[41] == 1;
+}
+
+#[test]
+fn spans_and_unused_tail_bytes() {
+    let packet = b"123World456";
+    assert unique(&packet, b"World") == Some(3);
+    assert unique(b"123World456123World456", b"World") == None;
+    for join in 0usize..12 {
+        let mut tail = [0u8; 15];
+        let left = 11 - join;
+        for i in 0usize..left { tail[i] = packet[join + i]; }
+        for i in left..left + 4 { tail[i] = 106; }
+        assert joined(&packet, &tail[0..left + 4], join, 11, &packet);
+        assert !joined(&packet, &tail[0..left + 4], join, join + left + 5, &packet);
+    }
+    assert !joined(&packet, b"", 12, 0, &packet);
+}
