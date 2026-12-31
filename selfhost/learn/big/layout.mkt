@@ -1,0 +1,138 @@
+// Build a typed search adapter from the compiler's framed module stream.
+mod shape;
+mod modules;
+mod symbols;
+mod tokens;
+mod number;
+mod emit;
+mod lex;
+
+use lex::next;
+use lex::at;
+use shape::Objective;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::Writer;
+
+fn read() -> Option<Vec<u8>> uses io, alloc {
+    let mut data: Vec<u8> = vec_new();
+    for i in 0usize..16777217 {
+        match read_byte() {
+            Some(b) => {
+                if i == 16777216 || !vec_try_reserve(&mut data,1) { return None; }
+                vec_push(&mut data,b);
+            },
+            None => { return Some(data); },
+        }
+    }
+    None
+}
+
+// The selected functions are explicit build inputs. Never emit the
+// requested path itself. Use only identifiers resolved by the compiler.
+fn emit_calls(s: &[u8], items: &[Objective], out: &mut Writer) -> Option<()> uses alloc {
+    for i in 0usize..items.len() {
+        let f = items[i];
+        shape::adapter(&s,&f,i,&mut out)?;
+    }
+    put(&mut out,b"\npub fn select(name: &[u8]) -> Option<Source> {\n");
+    for i in 0usize..items.len() {
+        let f = items[i];
+        put(&mut out,b"    if equal(&name,b\"");
+        shape::path(&mut out,&s,&f);
+        put(&mut out,b"\") { return Some(Source { prefix: 0, calls: 0, item: ");
+        number(&mut out,i as u64);
+        if f.sequence { put(&mut out,b", encoded: true"); }
+        else { put(&mut out,b", encoded: false"); }
+        put(&mut out,b" }); }\n");
+    }
+    put(&mut out,b"    None\n}\n\npub fn signature(s: &Source, axes: &mut Vec<Axis>) -> Option<exact::Signature> uses alloc {\n");
+    for i in 0usize..items.len() {
+        put(&mut out,b"    if s.item == ");
+        number(&mut out,i as u64);
+        put(&mut out,b" { return signature_");
+        number(&mut out,i as u64);
+        put(&mut out,b"(&mut axes); }\n");
+    }
+    put(&mut out,b"    None\n}\n\npub fn digest(s: &Source, out: &mut Vec<u8>) -> bool uses alloc {\n");
+    for i in 0usize..items.len() {
+        let f = items[i];
+        put(&mut out,b"    if s.item == ");
+        number(&mut out,i as u64);
+        put(&mut out,b" { return ");
+        put(&mut out,&s[f.module_name..lex::end(&s,f.module_name)]);
+        put(&mut out,b"_digest(&mut out); }\n");
+    }
+    put(&mut out,b"    false\n}\n\nfn evaluate(s: &Source, x: &[BigInt]) -> Option<BigInt> uses alloc {\n");
+    for i in 0usize..items.len() {
+        if items[i].sequence { continue; }
+        put(&mut out,b"    if s.item == ");
+        number(&mut out,i as u64);
+        put(&mut out,b" { return eval_");
+        number(&mut out,i as u64);
+        put(&mut out,b"(&x); }\n");
+    }
+    put(&mut out,b"    None\n}\n\nfn evaluate_bytes(s: &Source, x: &[u8]) -> Option<BigInt> uses alloc {\n");
+    for i in 0usize..items.len() {
+        let f = items[i];
+        if f.sequence {
+            put(&mut out,b"    if s.item == ");
+            number(&mut out,i as u64);
+            put(&mut out,b" { return Some(");
+            shape::path(&mut out,&s,&f);
+            put(&mut out,b"(&x)");
+            if !at(&s,f.output,b"BigInt") { put(&mut out,b" as BigInt"); }
+            put(&mut out,b"); }\n");
+        }
+    }
+    put(&mut out,b"    None\n}\n");
+    Some(())
+}
+
+fn checked(s: &[u8]) -> Option<usize> {
+    if !lex::valid_source(&s) { return None; }
+    let empty = [0u64;1];
+    let mut p = lex::skip(&s,0);
+    while p < s.len() {
+        if at(&s,p,b"#") && at(&s,next(&s,p),b"spec") {
+            if !modules::companions(&empty[0..0],&s,p) { return None; }
+            return Some(p);
+        }
+        p = next(&s,p);
+    }
+    None
+}
+
+fn generate() -> Option<Vec<u8>> uses io, env, alloc {
+    let s = read()?;
+    let first = checked(&s)?;
+    let mut items: Vec<Objective> = vec_new();
+    let mut arg = [0u8;512];
+    for i in 0usize..257 {
+        let n = os_arg(i+1,&mut arg);
+        if n == -2 { break; }
+        if n <= 0 || i == 256 { return None; }
+        let f = shape::resolve(&s,first,&arg[0..n as usize])?;
+        for j in 0usize..items.len() {
+            if items[j].name == f.name { return None; }
+        }
+        if !vec_try_reserve(&mut items,1) { return None; }
+        vec_push(&mut items,f);
+    }
+    if items.len() == 0 { return None; }
+    let mut out = writer();
+    emit_calls(&s,&items,&mut out)?;
+    finish(out)
+}
+
+fn main() -> u8 uses io, env, alloc {
+    match generate() {
+        Some(text) => { print_bytes(&text); 0u8 },
+        None => {
+            eprint_bytes(b"Cannot link search objective. Check the companion, item, parameter layout and integer return type.\n");
+            1u8
+        },
+    }
+}

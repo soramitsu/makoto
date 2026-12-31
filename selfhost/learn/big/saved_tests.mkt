@@ -1,0 +1,215 @@
+// Exercise the saved-search interface with externally specified histories.
+use domain::Axis;
+
+fn open() -> Axis { Axis { lo: 0, hi: 0, lower: false, upper: false } }
+
+fn closed(lo: BigInt, hi: BigInt) -> Axis {
+    Axis { lo: lo, hi: hi, lower: true, upper: true }
+}
+
+fn add(out: &mut Vec<u8>, part: &[u8]) uses alloc {
+    assert std::bytes::append(&mut out,&part);
+}
+
+fn identity(desc: &[u8]) -> Vec<u8> uses alloc {
+    let mut data: Vec<u8> = vec_new();
+    add(&mut data,b"{\"item\":\"f::x\",\"teacher_model\":\"sha256:01\",\"input_types\":[\"BigInt\",\"BigInt\"],\"output_type\":\"BigInt\",\"domain\":");
+    add(&mut data,&desc);
+    add(&mut data,b"}");
+    data
+}
+
+fn document(desc: &[u8], inside: &[u8], outside: &[u8]) -> Vec<u8> uses alloc {
+    let mut data: Vec<u8> = vec_new();
+    add(&mut data,b"{\"schema\":\"makoto.learn.observations.v1\",\"item\":\"f::\\u0078\",\"teacher_model\":\"sha256:01\",");
+    add(&mut data,b"\"input_types\":[\"BigInt\",\"BigInt\"],\"output_type\":\"BigInt\",\"domain\":");
+    add(&mut data,&desc);
+    add(&mut data,b",\"observations\":");
+    add(&mut data,&inside);
+    add(&mut data,b",\"outside_domain\":");
+    add(&mut data,&outside);
+    add(&mut data,b"}");
+    data
+}
+
+#[test]
+fn recheck_the_lowest_retained_measurement_before_replay() uses alloc, time, io {
+    let desc = b"{\"kind\":\"box\",\"min\":[\"1180591620717411303936\",null],\"max\":[\"1180591620717411304448\",null]}";
+    let rows = b"[{\"input\":[\"1180591620717411304448\",\"-2199023255552\"],\"value\":\"17179871232\"},{\"input\":[\"1180591620717411303936\",\"-2199023255552\"],\"value\":\"8589935104\"}]";
+    let excluded = b"[{\"input\":[\"1180591620717411303424\",\"-2199023255552\"],\"value\":\"0\"}]";
+    let raw = document(&desc,&rows,&excluded);
+    let id = identity(b"null");
+    let axes = [open(),open()];
+    let center = 1BigInt << 70;
+    for mode in 0usize..4 {
+        let mut bounds: Vec<Axis> = vec_new();
+        let mut prior: Vec<BigInt> = vec_new();
+        let mut outside: Vec<BigInt> = vec_new();
+        let mut requested: Vec<Axis> = vec_new();
+        assert vec_try_reserve(&mut requested,2);
+        if mode != 0 {
+            if mode == 1 { vec_push(&mut requested,open()); }
+            else if mode == 2 { vec_push(&mut requested,closed(center+1024,center+1024)); }
+            else { vec_push(&mut requested,closed(0,1)); }
+            vec_push(&mut requested,open());
+        }
+        let output = open();
+        let prepared = saved::box_history(&raw,&id,&axes,&output,&requested,&mut bounds,&mut prior,&mut outside);
+        match prepared {
+            None => { assert false; },
+            Some(review) => {
+                assert bounds.len() == 2 && prior.len()+outside.len() == 9;
+                let mut obs: Vec<BigInt> = vec_new();
+                let mut r = run::new(score::bumpy(),&bounds,4,0);
+                if mode == 3 {
+                    assert review.best == None && prior.len() == 0;
+                    assert saved::rechecked(&review,None) == Some(0usize);
+                    assert saved::rechecked(&review,Some(0BigInt)) == None;
+                    continue;
+                }
+                let best = if mode == 0 { 1usize } else { if mode == 1 { 2usize } else { 0usize } };
+                assert review.best == Some(best) && prior.len() == (best+1)*3;
+                if mode == 0 { assert bounds[0].lower && bounds[0].lo == center+512; }
+                if mode == 1 { assert prior[6] == center && !bounds[0].lower; }
+                if mode == 2 { assert prior[0] == center+1024 && outside[0] == center+512 && outside[3] == center; }
+                let mut check = score::bumpy();
+                let value = score::observe(&mut check,&bounds,&obs,&prior[best*3..best*3+2],0);
+                assert check.calls == 1 && saved::rechecked(&review,value) == Some(1usize);
+                assert saved::rechecked(&review,Some(1BigInt)) == None;
+                assert saved::rechecked(&review,None) == None;
+                let target = prior[best*3+2];
+                assert run::resume(&mut r,&bounds,&mut obs,&prior,Some(target),None);
+                assert r.stop == run::TARGET && r.source.calls == 0 && r.best == best;
+                assert r.reused == best+1 && run::value(&r,&obs,best) == target;
+            },
+        }
+    }
+}
+
+fn reject_box(raw: &[u8], id: &[u8], axes: &[Axis], requested: &[Axis]) uses alloc {
+    let mut bounds: Vec<Axis> = vec_new();
+    let mut prior: Vec<BigInt> = vec_new();
+    let mut outside: Vec<BigInt> = vec_new();
+    let output = closed(0,255);
+    match saved::box_history(&raw,&id,&axes,&output,&requested,&mut bounds,&mut prior,&mut outside) {
+        Some(_) => { assert false; },
+        None => {},
+    }
+    assert bounds.len() == 0 && prior.len() == 0 && outside.len() == 0;
+}
+
+#[test]
+fn reject_a_different_teacher_and_impossible_ranges_even_after_changing_bounds() uses alloc {
+    let desc = b"{\"kind\":\"box\",\"min\":[\"0\",null],\"max\":[\"9\",null]}";
+    let good = b"[{\"input\":[\"8\",\"0\"],\"value\":\"1\"}]";
+    let raw = document(&desc,&good,b"[]");
+    let id = identity(b"null");
+    let axes = [closed(-128,127),open()];
+    let changed = [closed(-3,10),open()];
+    for i in 0usize..4 {
+        let mut wrong = identity(b"null");
+        let field = if i == 0 { b"f::x" } else { b"sha2" };
+        if i < 2 {
+            for j in 0usize..wrong.len()-4 {
+                if std::bytes::equal(&wrong[j..j+4],&field) { wrong[j] = 88; break; }
+            }
+        } else {
+            let mut seen = 0usize;
+            for j in 0usize..wrong.len()-6 {
+                if std::bytes::equal(&wrong[j..j+6],b"BigInt") {
+                    if (i == 2 && seen == 1) || (i == 3 && seen == 2) { wrong[j] = 88; break; }
+                    seen += 1;
+                }
+            }
+        }
+        reject_box(&raw,&wrong,&axes,&changed);
+    }
+    let wider = [open(),open()];
+    reject_box(&raw,&id,&axes,&wider);
+    let backwards = [closed(2,1),open()];
+    reject_box(&raw,&id,&axes,&backwards);
+    reject_box(&raw,&id,&axes,&changed[0..1]);
+    reject_box(&raw,&id,&axes[0..1],&changed[0..1]);
+    let open_side = document(b"{\"kind\":\"box\",\"min\":[null,null],\"max\":[\"10\",null]}",&good,b"[]");
+    reject_box(&open_side,&id,&axes,&changed);
+    let edge = document(b"{\"kind\":\"box\",\"min\":[\"0\",null],\"max\":[\"128\",null]}",&good,b"[]");
+    reject_box(&edge,&id,&axes,&changed);
+    let coordinate = document(&desc,&good,b"[{\"input\":[\"128\",\"1\"],\"value\":\"7\"}]");
+    reject_box(&coordinate,&id,&axes,&changed);
+    let cost = document(&desc,&good,b"[{\"input\":[\"11\",\"1\"],\"value\":\"256\"}]");
+    reject_box(&cost,&id,&axes,&changed);
+    let negative = document(&desc,b"[{\"input\":[\"1\",\"1\"],\"value\":\"-1\"}]",b"[]");
+    reject_box(&negative,&id,&axes,&changed);
+    let pool = document(b"{\"kind\":\"numeric\",\"rows\":1,\"digest\":\"x\"}",b"[]",b"[]");
+    reject_box(&pool,&id,&axes,&changed);
+}
+
+fn reject_pool(raw: &[u8], id: &[u8], axes: &[Axis], rows: &[BigInt]) uses alloc {
+    let mut ids: Vec<usize> = vec_new();
+    let mut costs: Vec<BigInt> = vec_new();
+    let output = closed(0,255);
+    match saved::pool_history(&raw,&id,&axes,&output,&rows,2,&mut ids,&mut costs) {
+        Some(_) => { assert false; },
+        None => {},
+    }
+    assert ids.len() == 0 && costs.len() == 0;
+}
+
+#[test]
+fn pools_must_match_the_original_candidates_and_their_domain_description() uses alloc {
+    let numeric = b"{\"kind\":\"numeric\",\"rows\":3,\"digest\":\"d\"}";
+    let encoded = b"{\"kind\":\"sequence\",\"rows\":3,\"digest\":\"e\",\"features\":[\"a\",\"b\"],\"feature_min\":[0,1]}";
+    let inputs = b"[{\"index\":2,\"input\":[\"3\",\"4\"],\"value\":\"7\"},{\"index\":0,\"input\":[\"3\",\"4\"],\"value\":\"7\"}]";
+    let indices = b"[{\"index\":2,\"value\":\"7\"},{\"index\":0,\"value\":\"7\"}]";
+    let raw = document(&numeric,&inputs,b"[]");
+    let seq = document(&encoded,&indices,b"[]");
+    let id = identity(b"{\"digest\":\"d\",\"rows\":3,\"kind\":\"numeric\"}");
+    let seq_id = identity(&encoded);
+    let axes = [open(),open()];
+    let output = closed(0,255);
+    let mut rows: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut rows,6);
+    for i in 0usize..3 {
+        let v = if i == 1 { 1BigInt } else { 3BigInt };
+        vec_push(&mut rows,v);
+        vec_push(&mut rows,4BigInt);
+    }
+    for mode in 0usize..2 {
+        let mut ids: Vec<usize> = vec_new();
+        let mut costs: Vec<BigInt> = vec_new();
+        let prepared = if mode == 0 {
+            saved::pool_history(&raw,&id,&axes,&output,&rows,2,&mut ids,&mut costs)
+        } else {
+            saved::pool_history(&seq,&seq_id,&axes[0..0],&output,&rows,2,&mut ids,&mut costs)
+        };
+        match prepared {
+            Some(review) => {
+                assert review.best == Some(0usize) && ids.len() == 2 && ids[0] == 2 && ids[1] == 0;
+                let value = rows[ids[0]*2]+rows[ids[0]*2+1];
+                assert saved::rechecked(&review,Some(value)) == Some(1usize);
+                let mut c = candidates::new(&rows,2,1,None,None);
+                let mut order: Vec<usize> = vec_new();
+                let mut values: Vec<BigInt> = vec_new();
+                assert candidates::resume(&mut c,&rows,&ids,&costs,&mut order,&mut values);
+                assert candidates::next(&mut c,&rows,&order,&values) == Some(1usize);
+                assert candidates::record(&mut c,&mut order,&mut values,1,Some(5BigInt));
+                assert c.reused == 2 && c.stop == run::EXHAUSTED && order[c.best] == 1;
+            },
+            None => { assert false; },
+        }
+    }
+    let changed = identity(b"{\"kind\":\"numeric\",\"rows\":3,\"digest\":\"another\"}");
+    reject_pool(&raw,&changed,&axes,&rows);
+    reject_pool(&raw,&id,&axes,&rows[0..4]);
+    reject_pool(&raw,&id,&axes[0..1],&rows);
+    let metadata = identity(b"{\"kind\":\"sequence\",\"rows\":3,\"digest\":\"e\",\"features\":[\"b\",\"a\"],\"feature_min\":[0,1]}");
+    reject_pool(&seq,&metadata,&axes[0..0],&rows);
+    let missing = document(&numeric,&indices,b"[]");
+    reject_pool(&missing,&id,&axes,&rows);
+    let extra = document(&encoded,&inputs,b"[]");
+    reject_pool(&extra,&seq_id,&axes[0..0],&rows);
+    let limits = [closed(0,2),open()];
+    reject_pool(&raw,&id,&limits,&rows);
+    rows[0] = 2;
+    reject_pool(&raw,&id,&axes,&rows);
+}

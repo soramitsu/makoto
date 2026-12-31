@@ -19,17 +19,32 @@ pub struct Pool {
     order: Vec<usize>,
     saved: Vec<usize>,
     draining: bool,
+    rank_cursor: usize,
+    prior_cursor: usize,
     // Output metadata for the pending choice. A prior slot means the
     // caller should reuse that measurement without spending a fresh call.
     pub prior: usize,
     pub guided: bool,
 }
 
+// Report the same inclusive endpoints that set the solver's distance scale.
+pub fn extent(rows: &[BigInt], d: usize, j: usize) -> domain::Axis {
+    assert d > 0 && j < d && rows.len() >= d && rows.len()%d == 0;
+    let mut lo = rows[j];
+    let mut hi = lo;
+    for i in 1usize..rows.len()/d {
+        let x = rows[i*d+j];
+        if x < lo { lo = x; }
+        if x > hi { hi = x; }
+    }
+    domain::Axis { lo: lo, hi: hi, lower: true, upper: true }
+}
+
 pub fn new(rows: &[BigInt], d: usize) -> Pool uses alloc {
     let mut p = Pool { width: 0, spans: vec_new(), nearest: vec_new(), axis: vec_new(),
         requested: 0, pending: usize::MAX, model: line::new(), lo: 0, hi: 0,
         sorted: vec_new(), ranks: vec_new(), order: vec_new(), saved: vec_new(),
-        draining: false, prior: usize::MAX, guided: false };
+        draining: false, rank_cursor: 0, prior_cursor: 0, prior: usize::MAX, guided: false };
     if d == 0 || rows.len() == 0 || rows.len() % d != 0 { return p; }
     let n = rows.len()/d;
     assert vec_try_reserve(&mut p.spans, d);
@@ -37,15 +52,9 @@ pub fn new(rows: &[BigInt], d: usize) -> Pool uses alloc {
     assert vec_try_reserve(&mut p.axis, n);
     if d == 1 { assert vec_try_reserve(&mut p.sorted, n); }
     for j in 0usize..d {
-        let mut lo = rows[j];
-        let mut hi = lo;
-        for i in 1usize..n {
-            let x = rows[i*d+j];
-            if x < lo { lo = x; }
-            if x > hi { hi = x; }
-        }
-        if d == 1 { p.lo = lo; p.hi = hi; }
-        let scale = bits(hi-lo);
+        let a = extent(&rows,d,j);
+        if d == 1 { p.lo = a.lo; p.hi = a.hi; }
+        let scale = bits(a.hi-a.lo);
         vec_push(&mut p.spans, scale);
     }
     for i in 0usize..n {
@@ -245,6 +254,11 @@ pub fn guide(p: &mut Pool, ids: &[usize], scores: &[BigInt]) -> bool uses alloc 
     true
 }
 
+pub fn first_ranked(p: &Pool) -> Option<usize> {
+    if p.ranks.len() == 0 { return None; }
+    Some(p.ranks[0])
+}
+
 // Return usize::MAX for exhaustion or an invalid append-only history.
 // best is the first lowest-cost observation, or zero before the first call.
 pub fn next(p: &mut Pool, rows: &[BigInt], indices: &[usize], costs: &[BigInt],
@@ -261,17 +275,21 @@ pub fn next(p: &mut Pool, rows: &[BigInt], indices: &[usize], costs: &[BigInt],
     }
     let mut ranked = usize::MAX;
     if n % 2 == 0 {
-        for i in 0usize..p.ranks.len() {
-            let j = p.ranks[i];
+        // Used indices never reenter the pool. A saved row can override
+        // the highest rank, so skip it only once it has been measured.
+        while p.rank_cursor < p.ranks.len() {
+            let j = p.ranks[p.rank_cursor];
             if p.nearest[j] != usize::MAX { ranked = j; pick = j; break; }
+            p.rank_cursor += 1;
         }
     }
     p.prior = usize::MAX;
     if n < p.order.len() {
         if p.saved[pick] == usize::MAX { p.draining = true; }
         if p.draining {
-            for i in 0usize..p.order.len() {
-                let j = p.order[i];
+            while p.prior_cursor < p.order.len() {
+                let j = p.order[p.prior_cursor];
+                p.prior_cursor += 1;
                 if p.nearest[j] != usize::MAX { pick = j; break; }
             }
         }
@@ -479,4 +497,3 @@ fn reject_invalid_rows_and_priors() uses alloc {
     assert resume(&mut p,&ids,true);
     assert next(&mut p,&rows,&ids[0..0],&rows[0..0],0) == 1 && p.prior == 0;
 }
-

@@ -98,18 +98,19 @@ fn limits(r: &Run, bounds: &[Axis], obs: &[BigInt], base: usize, j: usize) -> Ax
 }
 
 fn sample(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, base: usize,
-          j: usize, t: BigInt) -> Option<usize> uses alloc, time, io {
+          j: usize, t: BigInt, ranked: bool) -> Option<usize> uses alloc, time, io {
     let mut x: Vec<BigInt> = vec_new();
     run::point(&r, &obs, base, &mut x);
     x[j] = x[j]+t;
+    if ranked { return run::suggest(&mut r, &bounds, &mut obs, &x); }
     run::probe(&mut r, &bounds, &mut obs, &x)
 }
 
 fn hop(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, base: usize,
-       j: usize, l: &mut Line, k: &mut Vec<Knot>, t: BigInt) -> Option<Knot> uses alloc, time, io {
+       j: usize, l: &mut Line, k: &mut Vec<Knot>, t: BigInt, ranked: bool) -> Option<Knot> uses alloc, time, io {
     let mut local = line::new();
     local.level = run::value(&r, &obs, r.best)-1;
-    let start = sample(&mut r, &bounds, &mut obs, base, j, t)?;
+    let start = sample(&mut r, &bounds, &mut obs, base, j, t, ranked)?;
     let value = run::value(&r, &obs, start);
     line::record(&mut l, &mut k, t, value);
     let mut shown: Vec<Knot> = vec_new();
@@ -122,7 +123,7 @@ fn hop(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, base: usize,
             Some(v) => v,
             None => { break; },
         };
-        let i = sample(&mut r, &bounds, &mut obs, start, j, u)?;
+        let i = sample(&mut r, &bounds, &mut obs, start, j, u, false)?;
         let y = run::value(&r, &obs, i);
         line::record(&mut l, &mut k, t+u, y);
         line::record(&mut local, &mut shown, u, y);
@@ -145,7 +146,7 @@ pub fn wander(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, base: usize,
     if round % 2 == 1 && r.guided && r.doubt < 2 {
         let mut best: Vec<BigInt> = vec_new();
         run::point(&r, &obs, r.best, &mut best);
-        let mut low = run::consult(&r, &obs, &best);
+        let mut low = run::consult(&mut r, &obs, &best);
         let mut other = t;
         let mut x: Vec<BigInt> = vec_new();
         run::point(&r, &obs, base, &mut x);
@@ -153,8 +154,14 @@ pub fn wander(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, base: usize,
         for i in 0usize..16 {
             if line::at(&k,other) == None {
                 x[j] = origin+other;
-                let y = run::consult(&r, &obs, &x);
-                if y < low { low = y; t = other; ranked = true; }
+                let y = run::consult(&mut r, &obs, &x);
+                match y {
+                    Some(v) => {
+                        let better = match low { Some(z) => v < z, None => true, };
+                        if better { low = y; t = other; ranked = true; }
+                    },
+                    None => {},
+                }
             }
             let stream = r.rng;
             r.rng = r.spare;
@@ -165,7 +172,7 @@ pub fn wander(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, base: usize,
     }
     if line::at(&k,t) != None { return Some(n); }
     let before = r.best;
-    let well = hop(&mut r, &bounds, &mut obs, base, j, &mut l, &mut k, t)?;
+    let well = hop(&mut r, &bounds, &mut obs, base, j, &mut l, &mut k, t, ranked)?;
     if n < wells.len() {
         wells[n] = well;
     } else {

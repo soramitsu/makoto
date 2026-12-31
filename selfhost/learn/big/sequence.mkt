@@ -1,0 +1,78 @@
+// Keep original bytes for the objective. Pool distances use seven
+// reductions, which need not distinguish different rows.
+use std::bytes::append;
+
+pub const WIDTH: usize = 7;
+const MAX_ROWS: usize = 4096;
+const MAX_LEN: usize = 4096;
+const MAX_VALUES: usize = 262144;
+
+pub struct Table {
+    pub bytes: Vec<u8>,
+    pub offsets: Vec<usize>,
+}
+
+pub fn empty() -> Table uses alloc {
+    Table { bytes: vec_new(), offsets: vec_new() }
+}
+
+fn reduce(doc: &[u8], at: usize, table: &mut Table, rows: &mut Vec<BigInt>) -> Option<usize> uses alloc {
+    if at >= doc.len() || doc[at] != 91 { return None; }
+    let start = table.bytes.len();
+    let mut p = at+1;
+    let mut first = 0u64;
+    let mut last = 0u64;
+    let mut low = 0u64;
+    let mut high = 0u64;
+    let mut nonzero = 0u64;
+    let mut sum = 0u64;
+    while p < doc.len() && doc[p] != 93 {
+        if table.bytes.len()-start >= MAX_LEN || table.bytes.len() >= MAX_VALUES { return None; }
+        let cell = std::json::element(&doc,p)?;
+        let x = std::decimal::parse_u64(&doc[p..cell.limit])?;
+        if x > 255 || !vec_try_reserve(&mut table.bytes,1) { return None; }
+        if table.bytes.len() == start { first = x; low = x; }
+        last = x;
+        if x < low { low = x; }
+        if x > high { high = x; }
+        if x != 0 { nonzero += 1; }
+        sum += x;
+        vec_push(&mut table.bytes,x as u8);
+        p = cell.next;
+    }
+    if p == doc.len() || !vec_try_reserve(&mut rows,WIDTH) { return None; }
+    let n = table.bytes.len()-start;
+    vec_push(&mut rows,n as BigInt);
+    vec_push(&mut rows,first as BigInt);
+    vec_push(&mut rows,last as BigInt);
+    vec_push(&mut rows,low as BigInt);
+    vec_push(&mut rows,high as BigInt);
+    vec_push(&mut rows,nonzero as BigInt);
+    vec_push(&mut rows,sum as BigInt);
+    Some(p+1)
+}
+
+// Validate the complete list before returning its identity. Unsigned
+// decimal bytes have one JSON spelling, so compacting whitespace preserves
+// the legacy source digest. Repeated rows retain separate original indices.
+pub fn load(raw: &[u8], table: &mut Table, rows: &mut Vec<BigInt>) -> Option<Vec<u8>> uses alloc {
+    if rows.len() != 0 || table.bytes.len() != 0 || table.offsets.len() != 0 { return None; }
+    let doc = std::json_text::compact(&raw)?;
+    if doc.len() < 2 || doc[0] != 91 || !vec_try_reserve(&mut table.offsets,1) { return None; }
+    vec_push(&mut table.offsets,0usize);
+    let mut p = 1usize;
+    while p < doc.len() && doc[p] != 93 {
+        if table.offsets.len() > MAX_ROWS || !vec_try_reserve(&mut table.offsets,1) { return None; }
+        let after = reduce(&doc,p,&mut table,&mut rows)?;
+        let stop = table.bytes.len();
+        vec_push(&mut table.offsets,stop);
+        p = after;
+        if p < doc.len() && doc[p] == 44 { p += 1; }
+    }
+    if p+1 != doc.len() || table.offsets.len() < 3 { return None; }
+    std::makoto_digest::v1(b"source",&doc)
+}
+
+pub fn describe(id: &mut Vec<u8>) -> bool uses alloc {
+    append(&mut id,b"\"kind\":\"sequence\",\"features\":[\"length\",\"first\",\"last\",\"min\",\"max\",\"nonzero\",\"sum\"],\"feature_min\":[0,0,0,0,0,0,0]")
+}

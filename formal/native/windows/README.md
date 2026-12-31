@@ -42,6 +42,13 @@ To replay the [PE loader checks](pe_reader/README.md) as well, run with
 `PE_LEAN=required` and the pinned Lean toolchain on PATH. These controls
 leave Windows execution, authentication and release qualification separate.
 
+On native Windows the snapshot's POSIX runtime is unavailable. Set
+`KAMOTSU` to the native producer executable before running the scheduler
+tests or [checker.sh](checker.sh). The producer builds the Makoto packages
+in temporary directories, together with the package that each one names.
+Run `sh formal/native/binding_controls/run.sh` to check the staged Core
+reader, rejected package requests and binding results.
+
 ## Reproduce locally
 
 From a native Windows checkout, use Clang and LLD 20.1.8 at the Windows

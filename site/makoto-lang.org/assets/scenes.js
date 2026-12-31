@@ -25,6 +25,7 @@
   const mix = (a, b, t) => a + (b - a) * t;
   const ease = (a, b, v) => { const t = clamp((v - a) / (b - a)); return t * t * (3 - 2 * t); };
   const NAV = 60;
+  const wait = (ms) => new Promise((done) => setTimeout(done, ms));
   const small = () => innerWidth < 760;
   // The same clouds on every visit
   const random = (seed) => () => {
@@ -179,23 +180,28 @@ void main(){
   if(g<=0.)discard;
   gl_FragColor=v*g;
 }`;
-  const painter = (canvas, def, data) => {
+  const painter = async (canvas, def, data) => {
     const gl = canvas.getContext('webgl', { alpha: true, antialias: false, depth: false, premultipliedAlpha: true, powerPreference: 'low-power' });
     if (!gl) return null;
     const shader = (type, src) => {
       const sh = gl.createShader(type);
       gl.shaderSource(sh, src);
       gl.compileShader(sh);
-      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS) && !gl.isContextLost()) console.error(gl.getShaderInfoLog(sh));
       return sh;
     };
     let U = {};
-    const setup = () => {
+    const compile = () => {
       const prog = gl.createProgram();
       gl.attachShader(prog, shader(gl.VERTEX_SHADER, VERT(def.glsl)));
       gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, FRAG));
       gl.linkProgram(prog);
-      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return false;
+      return prog;
+    };
+    const setup = (prog) => {
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        if (!gl.isContextLost()) for (const sh of gl.getAttachedShaders(prog)) console.error(gl.getShaderInfoLog(sh));
+        return false;
+      }
       gl.useProgram(prog);
       const put = (array, parts, stride) => {
         gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
@@ -214,9 +220,13 @@ void main(){
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       return true;
     };
-    if (!setup()) return null;
+    // Asking for the result too early would hold up the whole page while the driver compiles
+    const later = gl.getExtension('KHR_parallel_shader_compile');
+    const prog = compile();
+    for (let i = 0; later && i < 400 && !gl.getProgramParameter(prog, later.COMPLETION_STATUS_KHR); i++) await wait(25);
+    if (!setup(prog)) return null;
     canvas.addEventListener('webglcontextlost', (ev) => ev.preventDefault());
-    canvas.addEventListener('webglcontextrestored', setup);
+    canvas.addEventListener('webglcontextrestored', () => { if (setup(compile())) canvas.dispatchEvent(new Event('redraw')); });
     return (cam, frame, share, px, py) => {
       const [W, H] = [canvas.width, canvas.height];
       if (gl.isContextLost() || W < 2 || H < 2) return;
@@ -725,7 +735,8 @@ void main(){
         pinned = pin;
         if (!pin) for (const b of beats) { b.el.style.cssText = ''; b.el.classList.remove('off'); }
       }
-      if (pin) { fit(); kick(); } else shot();
+      if (!pin) shot();
+      else if (vis) { fit(); kick(); } else rest();
     };
 
     // Where the reader is: p along the flight, enter as the stage comes up the screen
@@ -770,14 +781,32 @@ void main(){
       enter += (w.enter - enter) * a;
       pointer.x += (pointer.tx - pointer.x) * a * 0.5;
       pointer.y += (pointer.ty - pointer.y) * a * 0.5;
+      paint();
+    };
+    const paint = () => {
       lit(p);
       if (!draw) return;
       const f = def.frame(p, enter, clock, box.clientWidth >= 760);
       draw(f.cam, { ...f, t: clock }, share, pointer.x, pointer.y);
       canvas.classList.add('drawn');
     };
+    // Off screen, hold the picture and words for the end the reader will come in by. The browser can
+    // scroll faster than the page redraws, and this is what shows until the page catches up.
+    const rest = () => {
+      if (!pinned) return;
+      p = where().p;
+      enter = 1;
+      fit();
+      paint();
+      p = -1;
+    };
     const kick = () => { if (!raf && vis && pinned) raf = requestAnimationFrame(loop); };
-    new IntersectionObserver(([ev]) => { vis = ev.isIntersecting; if (vis) kick(); }).observe(host);
+    // Several changes can arrive together, and only the last one is still true
+    new IntersectionObserver((seen) => {
+      vis = seen[seen.length - 1].isIntersecting;
+      if (vis) kick(); else rest();
+    }, { rootMargin: '25% 0px' }).observe(host);
+    canvas.addEventListener('redraw', place);
     document.addEventListener('visibilitychange', kick);
     // A link inside a beat that has not faded in yet: go to where it is shown
     for (const b of beats) {
@@ -795,10 +824,9 @@ void main(){
     }).observe(box);
     addEventListener('resize', place);
     place();
-    if (pinned) lit(where().p);
     return async () => {
       const data = await def.build(small());
-      draw = painter(canvas, def, data);
+      draw = await painter(canvas, def, data);
       if (!draw) throw new Error(`${host.id}: no WebGL program`);
       box.append(canvas);
       place();
@@ -820,20 +848,34 @@ void main(){
         const to = document.getElementById(decodeURIComponent(location.hash.slice(1)));
         if (to) to.scrollIntoView({ behavior: 'instant' });
       }
+      const started = new Map();
+      const load = (h) => {
+        // Without its cloud a flight keeps its words
+        if (!started.has(h)) started.set(h, loads.get(h)().catch((err) => console.error(err)));
+        return started.get(h);
+      };
       const near = new IntersectionObserver((entries) => {
         for (const ev of entries) {
           if (!ev.isIntersecting) continue;
           near.unobserve(ev.target);
-          // Without its cloud a flight keeps its words
-          loads.get(ev.target)().catch((err) => console.error(err));
+          load(ev.target);
         }
-      }, { rootMargin: '110% 0px' });
+      }, { rootMargin: '250% 0px' });
       // The first cloud waits for a scroll or a quiet moment, so it never competes with the hero's entrance
       let begun = false;
       const begin = () => {
         if (begun) return;
         begun = true;
         for (const h of flights) near.observe(h);
+        if (navigator.connection && navigator.connection.saveData) return;
+        // Then the rest, one at a time, so each is ready before the reader reaches it
+        (async () => {
+          await wait(400);
+          for (const h of flights) {
+            await load(h);
+            await new Promise((done) => (window.requestIdleCallback || setTimeout)(done, { timeout: 500 }));
+          }
+        })();
       };
       if (scrollY > 40 || location.hash) begin();
       else {
@@ -949,8 +991,8 @@ void main(){
       draw();
     };
     const kick = () => { if (moving && !raf && vis) raf = requestAnimationFrame(loop); };
-    new IntersectionObserver(([ev]) => {
-      vis = ev.isIntersecting;
+    new IntersectionObserver((seen) => {
+      vis = seen[seen.length - 1].isIntersecting;
       if (vis) { if (moving) kick(); else draw(); }
     }).observe(cv);
     document.addEventListener('visibilitychange', kick);

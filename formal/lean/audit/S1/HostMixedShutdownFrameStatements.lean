@@ -1,0 +1,98 @@
+import HostMixedShutdownFrameStack
+
+/-! Preserve the data phase when executing checked Core writes,
+    entering the selected branch or pushing the parser loop. -/
+namespace Makoto.S1.Raw.EchoBudget.Guards.FrameLoop
+open Schema Raw.Full Raw.Full.Goal
+open HostLive.StaticFlow.CellStep
+open Mutex.Accept
+open WorkerTurn (Mem)
+set_option autoImplicit false
+set_option maxHeartbeats 4200000
+set_option maxRecDepth 8192
+
+variable {p : Schema.Program} {g f : Func} {x y z : Tag}
+    {s t : Store} {m u : Mem} {a : Advice} {b : Budget}
+    {k : StmtKind} {i j n : Nat} {sp : Span} {d e : Full.Change}
+    {h r : Watch} {c v : Config Block} {xs ys body : Raw.Block}
+    {tail : Spine Block} {l : Loop}
+
+theorem plain (ok : linear k = true) :
+    localOp k = true ∧ locking ⟨k,i,sp⟩ = false ∧
+    ((act source b c (plan p a ⟨k,i,sp⟩)).status = .running → plan p a ⟨k,i,sp⟩ = .next) := by
+  cases k <;> try contradiction
+  all_goals refine ⟨rfl,rfl,?_⟩
+  all_goals simp only [plan,atom]
+  all_goals repeat' split
+  all_goals intro; first | contradiction | rfl
+
+theorem linearStep (move : Event p g b c m h a v u r)
+    (slot : p.fns[m.calls.live.fid]? = some f) (old : Below c)
+    (atOp : c.live.stack = .block (⟨k,i,sp⟩::xs)::tail)
+    (flat : linear k = true) (rule : Rule x k y)
+    (rest : Stack y (.block xs::tail)) (facts : Facts f h x m.calls.live.store) :
+    Future p f v u r := by
+  have ok := plain (p := p) (a := a) (i := i) (sp := sp) (b := b) (c := line c xs tail) flat
+  obtain ⟨op,go,state,seen⟩ := move.command atOp ok.2.1
+  obtain ⟨id,d,exec,same⟩ := localStep slot ok.1 op
+  rw [ok.2.2 go] at state seen
+  change line c xs tail = v at state
+  change r = h at seen
+  subst v r
+  refine arrive slot old id ?_ ?_ rest ?_
+  · rfl
+  · rfl
+  rw [same]
+  exact facts.step rule exec
+
+theorem choose (move : Event p g b c m h a v u r)
+    (slot : p.fns[m.calls.live.fid]? = some f) (old : Below c)
+    {yes no : Block} (atOp : c.live.stack = .block (⟨.If (.Copy j) yes no,i,sp⟩::xs)::tail)
+    (ok : stable x = true) (left : Flow x yes (joinTag x)) (right : Flow x no (joinTag x))
+    (rest : Stack (joinTag x) (.block xs::tail)) (facts : Facts f h x m.calls.live.store) :
+    Future p f v u r := by
+  obtain ⟨op,go,state,seen⟩ := move.command atOp rfl
+  obtain ⟨id,d,exec,same⟩ := localStep (kind := .If (.Copy j) yes no) slot rfl op
+  have far : quiet (.If (.Copy j) yes no) = true := by
+    simp [quiet,Calls.touched,Calls.moved]
+  have shape : Flow x (if a.condition then yes else no) (joinTag x) := by split <;> assumption
+  simp only [plan] at go state seen
+  split at go
+  · contradiction
+  rename_i pass
+  rw [if_neg pass] at state seen
+  change r = h at seen
+  subst r
+  rw [← state]
+  refine arrive slot old id ?_ ?_ (.next shape rest) ?_
+  · rfl
+  · rfl
+  rw [same]
+  exact facts.keep ok far exec
+
+theorem push (move : Event p g b c m h a v u r)
+    (slot : p.fns[m.calls.live.fid]? = some f) (old : Below c)
+    {head : Block} {inv : List Clause} {dec : List Schema.Spec} {unroll : Bool}
+    (atOp : c.live.stack =
+      .block (⟨.While head (.Copy 5) inv dec body unroll,1,sp⟩::xs)::tail)
+    (test : Flow .ready head .test) (iter : Flow .body body .ready)
+    (rest : Stack .done (.block xs::tail)) (facts : Facts f h .zero m.calls.live.store) :
+    Future p f v u r := by
+  obtain ⟨op,_,state,seen⟩ := move.command atOp rfl
+  obtain ⟨id,d,exec,same⟩ := localStep (kind := .While head (.Copy 5) inv dec body unroll) slot rfl op
+  let loop : Loop := ⟨1,head,.Copy 5,inv,dec,body⟩
+  have ok : LoopOK loop := ⟨rfl,rfl,test,iter⟩
+  rw [← state,seen]
+  refine arrive slot old id ?_ ?_ (.top (first := true) ok rest) ?_
+  · rfl
+  · rfl
+  rw [same]
+  cases facts with
+  | zero slots =>
+    exact .ready (slots.keep (by simp [quiet,Calls.touched]) exec)
+      ⟨.fresh 20 1,h.here,rfl,rfl⟩
+
+#print axioms linearStep
+#print axioms choose
+#print axioms push
+end Makoto.S1.Raw.EchoBudget.Guards.FrameLoop

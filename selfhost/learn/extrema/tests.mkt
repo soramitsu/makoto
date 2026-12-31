@@ -1,11 +1,19 @@
 mod recordings;
+mod real;
 mod draws;
+mod heap;
 mod search;
 mod bounded;
 mod chance;
 mod calibrate;
 mod scan;
-use search::Policy;
+mod recorded;
+mod cohort;
+mod score;
+mod region;
+mod lag;
+mod learned;
+mod staged;
 
 fn zeros(n: usize) -> Vec<usize> uses alloc {
     let mut out: Vec<usize> = vec_new();
@@ -52,8 +60,7 @@ fn searches_replay_a_prefix_then_follow_the_best_open_edge() uses alloc {
         let minimum = side == 1;
         for k in 0usize..3 {
             let mut order = zeros(len);
-            let all = Policy { minimum: minimum, uniform: len, budget: len,
-                threshold: search::NO_THRESHOLD, seed: seeds[k] };
+            let all = search::policy(minimum, len, len, seeds[k]);
             let full = search::run(&row, 0, len, all, &mut order);
             assert full.calls == len && full.stop == search::EXHAUSTED && full.gap == 0;
             for uniform in 1usize..len + 1 {
@@ -73,7 +80,7 @@ fn searches_replay_a_prefix_then_follow_the_best_open_edge() uses alloc {
                     p.budget = budget;
                     let c = search::run(&row, 0, len, p, &mut prefix);
                     for i in 0usize..budget { assert prefix[i] == trace[i]; }
-                    assert c.calls == budget && c.stop == search::BUDGET && c.gap == search::LIMIT + 1;
+                    assert c.calls == budget && c.stop == search::BUDGET && c.gap == search::NONE;
                     assert c.uniform == if budget < uniform { budget } else { uniform };
                     assert c.time == winner(&row, minimum, &trace, budget);
                     assert c.score == search::score(minimum, row[c.time]);
@@ -89,7 +96,8 @@ fn thresholds_and_the_physical_limit_stop_both_phases() uses alloc {
     for side in 0usize..2 {
         let minimum = side == 1;
         let mut row = [128u64; 20];
-        let p = Policy { minimum: minimum, uniform: 4, budget: 10, threshold: 150, seed: 22 };
+        let mut p = search::policy(minimum, 4, 10, 22);
+        p.threshold = 150;
         let mut trace = zeros(20);
         let miss = search::run(&row, 0, 20, p, &mut trace);
         assert miss.calls == 10 && miss.stop == search::BUDGET;
@@ -107,6 +115,31 @@ fn thresholds_and_the_physical_limit_stop_both_phases() uses alloc {
             row[at] = 128;
         }
     }
+}
+
+// Each block supplies one row, and a full budget reads every row in order.
+#[test]
+fn blocks_and_forward_reads_cover_the_recording() uses alloc {
+    let mut rows = [0u64; 23];
+    for t in 0usize..23 { rows[t] = ((t * 7) % 11 + 1) as u64; }
+    for len in 1usize..24 { for budget in 1usize..len + 1 { for seed in 0u64..4 {
+        let mut p = search::policy(seed % 2 == 1, budget, budget, seed);
+        p.limit = 12;
+        for order in 1u64..3 {
+            p.order = order;
+            let mut trace = zeros(len);
+            let r = search::run(&rows, 0, len, p, &mut trace);
+            assert r.calls == budget && r.uniform == 0;
+            assert r.stop == if budget == len { search::EXHAUSTED } else { search::BUDGET };
+            for i in 0usize..budget {
+                if order == search::FORWARD { assert trace[i] == i; }
+                assert order == search::FORWARD || (trace[i] * budget < len * (i + 1)
+                    && trace[i] >= len * i / budget);
+                let s = if p.minimum { 12 - rows[trace[i]] } else { rows[trace[i]] };
+                assert s < r.score || (s == r.score && trace[i] >= r.time);
+            }
+        }
+    } } }
 }
 
 // Every short recording over three counts, with the tightest valid bound.

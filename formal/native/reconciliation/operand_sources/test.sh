@@ -12,7 +12,8 @@ if [ "$#" = 0 ]; then
 else
     bin=$(CDPATH='' cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
 fi
-cd "$work"
+mkdir "$work/cases"
+cd "$work/cases"
 reject() {
     if "$bin" "$@" >out 2>err; then
         echo "accepted edited $1 inputs" >&2

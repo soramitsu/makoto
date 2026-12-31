@@ -65,6 +65,14 @@ sh selfhost/learn/build.sh target/selfhost/makoto-seed "$work/minimize"
 See the [regional study](../examples/learn-minimize/scaling/regions/README.md#reproduce)
 for both policies, the live callback comparison and archived results.
 
+The [calibration walkthrough](../examples/learn-minimize/README.md) uses
+the [arbitrary-precision search](learn/big/search.mkt) for seven linked
+objectives. The [layout tool](learn/big/layout.mkt) uses the compiler's
+declarations to generate typed calls for scalars, arrays and Copy records.
+The runner accepts inclusive bounds, numeric candidate lists and
+[resumable checkpoints](../docs/learn-minimize.md#save-inspect-and-resume-a-search).
+Run `sh examples/learn-minimize/scaling/big/check.sh` to check all seven.
+
 ## Standard modules and imported types
 
 A 0.2.0 toolchain manifest can import items from `std::bytes`,

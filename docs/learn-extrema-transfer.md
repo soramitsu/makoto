@@ -1,6 +1,6 @@
 # Do learned extrema searches generalize to new recordings?
 
-The [benchmark](../crates/makoto-learn/benches/extrema_transfer.rs)
+The [Makoto benchmark](../selfhost/learn/extrema/transfer.mkt)
 fits the [regional and lag models](learn-extrema.md#learning-time-offsets)
 and compares them with adaptive refinement at equal read budgets.
 It uses 663,689 observations from 53 recordings. The three recordings in
@@ -117,9 +117,11 @@ Every seed starts a fresh search.
 | `combined` | Spend 75% using the regional sampler, then apply the lag model. |
 | `tiebreak` | Start like `lag` and use learned regions to break ties between offset proposals. |
 
-The [benchmark adapter](../crates/makoto-learn/benches/extrema_transfer/search.rs)
-uses ranks because the learners take sensor counts and the physical
-scales differ across recordings. For each training row, let `r` be the
+The [benchmark adapter](../selfhost/learn/extrema/learned.mkt) joins the
+[region](../selfhost/learn/extrema/region.mkt) and
+[lag](../selfhost/learn/extrema/lag.mkt) models. It uses ranks because
+the learners take sensor counts and the physical scales differ across
+recordings. For each training row, let `r` be the
 integer part of 200 times the fraction of values strictly better than
 the current reading. The adapter passes `4 + r` for minima and `251 - r`
 for maxima. The two best codes cover the desired 1% including cutoff ties.
@@ -131,26 +133,36 @@ from its own paid first 75% of reads, even on training rows. It freezes
 this distribution, replays the cached measurements into the model in
 the same order and ranks subsequent reads against the frozen sample.
 Replaying the cache never rereads a recording. Region-only sampling needs
-just the index and length. Adaptive refinement uses the original values.
+just the index and length. Every comparison between readings uses their
+dense ranks, computed once as each recording loads. These order and tie
+exactly like the original values, so a search takes the same decisions.
 Rank resolution can affect which probes the learners choose. All methods
 score the full-precision best value including differences within a bin.
 
 ## Reproduce offline
 
-From the repository root with Rust and Python 3, run
+From the repository root with a
+[bootstrapped seed](../selfhost/README.md#start-without-rust) and Python 3, run
 
 ```sh
 for file in crates/makoto-learn/examples/extrema/data/*/cohort/refresh.py
 do
     python3 -B "$file" --check || exit 1
 done
-cargo test --locked --offline -p makoto-learn --test extrema_transfer
 mkdir -p target/extrema
-cargo bench --locked --offline -p makoto-learn --bench extrema_transfer > target/extrema/transfer.csv
+work=$(mktemp -d)
+sh selfhost/learn/extrema/build.sh target/selfhost/makoto-seed "$work/transfer" transfer
+"$work/transfer" crates/makoto-learn/examples/extrema/data > target/extrema/transfer.csv
+sh selfhost/learn/extrema/studies-check.sh target/selfhost/makoto-seed
 report=crates/makoto-learn/examples/extrema/transfer.py
 python3 -B "$report" < target/extrema/transfer.csv > target/extrema/transfer-summary.csv
 python3 -B "$report" --overview < target/extrema/transfer.csv > target/extrema/transfer-overview.csv
 ```
+
+Add `kepler`, `eeg` or `parkfield` after the data folder to run one domain.
+The [check](../selfhost/learn/extrema/studies-check.sh) compares both result
+tables on this page and refuses damaged recordings. It covers the earthquake,
+multiscale, cross-domain and stride studies too.
 
 The detailed CSV has 9,618 rows, each aggregating 101 searches.
 It includes the training IDs, chosen region feature, absolute gap in
@@ -158,8 +170,8 @@ native units, gap as a percentage of that recording's range, exact hit
 rate and 1% tail hit rate. A constant row has zero gap. Ties at the exact
 value or at the tail cutoff count as hits. The full-row scan supplies
 scoring data only. Median time in nanoseconds covers the instrumented
-search including cache replay and ranking, excluding fitting, parsing
-and reference scans.
+search including cache replay and coding, excluding fitting, parsing,
+ranking the recording and reference scans.
 
 The [report script](../crates/makoto-learn/examples/extrema/transfer.py)
 reconstructs the splits from the source IDs and rejects missing, duplicate

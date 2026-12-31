@@ -2,14 +2,35 @@
 // The caller owns the storage. Immutable objective inputs occupy its prefix.
 use domain::Axis;
 use score::Source;
+use journal::Journal;
+
+pub const ACTIVE: usize = 0;
+pub const BUDGET: usize = 1;
+pub const EXHAUSTED: usize = 2;
+pub const TARGET: usize = 3;
+pub const LOWER_BOUND: usize = 4;
+pub const FAILED: usize = 5;
+pub const INVALID: usize = 6;
+pub const DONE: usize = 7;
 
 pub struct Run {
     pub source: Source,
+    pub journal: Journal,
     pub d: usize,
     start: usize,
     pub calls: usize,
     pub best: usize,
     pub budget: usize,
+    pub stop: usize,
+    pub reused: usize,
+    waiting: usize,
+    target: Option<BigInt>,
+    floor: Option<BigInt>,
+    seen: Vec<usize>,
+    saved: Vec<usize>,
+    pub evaluations: usize,
+    pub proposals: usize,
+    pub improvements: usize,
     widest: usize,
     loudest: usize,
     pub grain: BigInt,
@@ -25,17 +46,21 @@ pub struct Run {
     pub oversized: bool,
 }
 
-pub fn new(s: Source, bounds: &[Axis], budget: usize, guide_limit: usize) -> Run {
+pub fn new(s: Source, bounds: &[Axis], budget: usize, guide_limit: usize) -> Run uses alloc {
+    let mut stop = if budget == 0 || bounds.len() == 0 { INVALID } else { ACTIVE };
     let mut widest = 64usize;
     for j in 0usize..bounds.len() {
         let a = bounds[j];
-        assert !a.lower || !a.upper || a.lo <= a.hi;
+        if a.lower && a.upper && a.lo > a.hi { stop = INVALID; }
         if a.lower && domain::bits(a.lo) > widest { widest = domain::bits(a.lo); }
         if a.upper && domain::bits(a.hi) > widest { widest = domain::bits(a.hi); }
     }
-    let guided = s.method >= 3 && guide_limit == 0;
+    let guided = score::guided(&s) && guide_limit == 0;
     let start = s.prefix;
-    Run { source: s, d: bounds.len(), start: start, budget: budget,
+    Run { source: s, journal: journal::empty(), d: bounds.len(), start: start, budget: budget,
+          stop: stop, reused: 0, waiting: 0, target: None, floor: None,
+          seen: vec_new(), saved: vec_new(), evaluations: 0, proposals: 0,
+          improvements: 0,
           calls: 0, best: 0, widest: widest, loudest: 0, grain: 1,
           ridge: 0, attempts: 0, doubtful: 0, gain: 0,
           rng: 0x6d616b6f746f, spare: 0x6d616b6f746f, guided: guided, doubt: 0,
@@ -94,52 +119,173 @@ pub fn admit(r: &Run, bounds: &[Axis], x: &mut [BigInt]) {
 }
 
 pub fn known(r: &Run, obs: &[BigInt], x: &[BigInt]) -> Option<usize> {
-    for i in 0usize..r.calls {
-        let mut same = true;
-        for j in 0usize..r.d {
-            if input(&r,&obs,i,j) != x[j] { same = false; break; }
-        }
-        if same { return Some(i); }
+    if x.len() != r.d { return None; }
+    index::find(&r.seen,&obs,r.start,&x)
+}
+
+pub fn threshold(target: Option<BigInt>, floor: Option<BigInt>, y: BigInt) -> usize {
+    match target {
+        Some(t) => { if y <= t { return TARGET; } },
+        None => {},
     }
-    None
+    if floor == Some(y) { return LOWER_BOUND; }
+    ACTIVE
 }
 
-pub fn consult(r: &Run, obs: &[BigInt], x: &[BigInt]) -> BigInt uses alloc {
-    let s = r.source;
-    score::predict(&s,&obs,&x)
+// Validate all saved rows before any objective call. Keep the saved
+// sequence immutable directly after the source data. Accepted rows follow
+// it in query order, so a changed domain can consume an arbitrary subset.
+pub fn resume(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>, prior: &[BigInt],
+              target: Option<BigInt>, floor: Option<BigInt>) -> bool uses alloc {
+    if r.stop != ACTIVE || r.calls != 0 || r.saved.len() != 0 { return false; }
+    r.stop = INVALID;
+    if r.d != bounds.len() || obs.len() != r.start || prior.len()%(r.d+1) != 0 { return false; }
+    let n = prior.len()/(r.d+1);
+    if n > usize::MAX-r.budget { return false; }
+    r.target = target;
+    r.floor = floor;
+    let mut reason = ACTIVE;
+    let mut best = 0usize;
+    for i in 0usize..n {
+        let start = i*(r.d+1);
+        for j in 0usize..r.d {
+            let a = bounds[j];
+            let x = prior[start+j];
+            if (a.lower && x < a.lo) || (a.upper && x > a.hi) { return false; }
+        }
+        if !index::insert(&mut r.saved,&prior,0,r.d,i) { return false; }
+        let y = prior[start+r.d];
+        if y < prior[best*(r.d+1)+r.d] { best = i; }
+        let stop = threshold(r.target,r.floor,y);
+        if stop == TARGET || reason == ACTIVE { reason = stop; }
+    }
+    if !vec_try_reserve(&mut obs,prior.len()) { return false; }
+    for i in 0usize..prior.len() { vec_push(&mut obs,prior[i]); }
+    r.stop = reason;
+    if reason != ACTIVE {
+        // A prior target or floor settles the search, but every row
+        // still belongs in the report, including later improvements.
+        r.best = best;
+        r.reused = n;
+        r.calls = n;
+        assert vec_try_reserve(&mut r.seen,n);
+        for i in 0usize..n { vec_push(&mut r.seen,r.saved[i]); }
+    } else {
+        r.start = obs.len();
+        r.waiting = n;
+    }
+    true
 }
 
-// None unwinds the active search immediately on budget, optimum or a
-// guide running beyond its allowed reach. Reuse a measured input for free.
-pub fn probe(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>,
-             x: &[BigInt]) -> Option<usize> uses alloc, time, io {
-    assert x.len() == r.d && bounds.len() == r.d;
-    let seen = known(&r,&obs,&x);
-    if seen != None { return seen; }
-    if r.calls >= r.budget { return None; }
+// Record a complete row. Index numbers and new-call budgets are distinct.
+fn accept(r: &mut Run, obs: &[BigInt]) -> Option<usize> uses alloc {
     let i = r.calls;
+    assert index::insert(&mut r.seen,&obs,r.start,r.d,i);
+    r.calls += 1;
+    let y = value(&r,&obs,i);
+    let width = domain::bits(y);
+    if width > r.loudest { r.loudest = width; }
+    if i == 0 || y < value(&r,&obs,r.best) {
+        r.best = i;
+        r.stop = threshold(r.target,r.floor,y);
+        if r.stop != ACTIVE { return None; }
+    }
+    Some(i)
+}
+
+fn widen(r: &mut Run, x: &[BigInt]) {
     for j in 0usize..r.d {
         let n = domain::bits(x[j]);
         if n > r.widest { r.widest = n; }
     }
+}
+
+fn reuse(r: &mut Run, obs: &mut Vec<BigInt>, pos: usize) -> Option<usize> uses alloc {
+    let end = pos+r.d;
+    widen(&mut r,&obs[pos..end]);
+    assert vec_try_reserve(&mut obs,r.d+1);
+    for j in 0usize..r.d+1 {
+        let z = obs[pos+j];
+        vec_push(&mut obs,z);
+    }
+    r.reused += 1;
+    accept(&mut r,&obs)
+}
+
+pub fn consult(r: &mut Run, obs: &[BigInt], x: &[BigInt]) -> Option<BigInt> uses alloc {
+    r.evaluations += 1;
     let mut s = r.source;
-    if r.guide_limit != 0 && r.widest > r.guide_limit { r.oversized = true; return None; }
-    let y = if r.guide_limit != 0 {
-        score::predict(&s,&obs,&x)
-    } else {
-        score::observe(&mut s,&bounds,&obs,&x,r.best)
-    };
-    let trial = s.trial;
+    let answer = score::predict(&mut s,&obs,&x);
     r.source = s;
-    let width = domain::bits(y);
-    if width > r.loudest { r.loudest = width; }
-    if i == 0 || y < value(&r,&obs,r.best) { r.best = i; }
+    answer
+}
+
+// A replay follows the original decisions until the first different
+// query. At that point admit every remaining prior in its original order.
+pub fn probe(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>,
+             x: &[BigInt]) -> Option<usize> uses alloc, time, io {
+    if r.stop != ACTIVE && r.stop != BUDGET { return None; }
+    assert x.len() == r.d && bounds.len() == r.d;
+    let seen = known(&r,&obs,&x);
+    if seen != None { return seen; }
+    if r.waiting > 0 {
+        let saved = r.start-r.saved.len()*(r.d+1);
+        match index::find(&r.saved,&obs[saved..r.start],0,&x) {
+            Some(i) => {
+                r.waiting -= 1;
+                let pos = saved+i*(r.d+1);
+                return reuse(&mut r,&mut obs,pos);
+            },
+            None => {},
+        }
+        r.waiting = 0;
+        for i in 0usize..r.saved.len() {
+            let pos = saved+i*(r.d+1);
+            if known(&r,&obs,&obs[pos..pos+r.d]) == None {
+                let added = reuse(&mut r,&mut obs,pos)?;
+            }
+        }
+    }
+    if r.calls-r.reused >= r.budget { r.stop = BUDGET; return None; }
+    widen(&mut r,&x);
+    if r.guide_limit != 0 && r.widest > r.guide_limit {
+        r.oversized = true;
+        r.stop = FAILED;
+        return None;
+    }
+    let answer = if r.guide_limit != 0 {
+        consult(&mut r,&obs,&x)
+    } else {
+        let mut s = r.source;
+        let y = score::observe(&mut s,&bounds,&obs,&x,r.start+r.best*(r.d+1));
+        r.source = s;
+        y
+    };
+    let y = match answer {
+        Some(v) => v,
+        None => { r.stop = FAILED; return None; },
+    };
+    if r.guide_limit == 0 && !journal::measured(&mut r.journal,&x,y) {
+        r.stop = FAILED;
+        return None;
+    }
     assert vec_try_reserve(&mut obs,r.d+1);
     for j in 0usize..r.d { vec_push(&mut obs,x[j]); }
     vec_push(&mut obs,y);
-    r.calls += 1;
-    if trial.exact != 0 && r.guide_limit == 0 { return None; }
-    Some(i)
+    let added = accept(&mut r,&obs)?;
+    let source = r.source;
+    if r.guide_limit == 0 && score::done(&source) { r.stop = DONE; return None; }
+    Some(added)
+}
+
+pub fn suggest(r: &mut Run, bounds: &[Axis], obs: &mut Vec<BigInt>,
+               x: &[BigInt]) -> Option<usize> uses alloc, time, io {
+    let before = r.best;
+    let count = r.calls;
+    let outcome = probe(&mut r,&bounds,&mut obs,&x);
+    if r.calls > count { r.proposals += 1; }
+    if r.best != before { r.improvements += 1; }
+    outcome
 }
 
 pub fn level(r: &Run, obs: &[BigInt]) -> BigInt {
@@ -149,116 +295,31 @@ pub fn level(r: &Run, obs: &[BigInt]) -> BigInt {
 
 // Report descent only on an open side whose best point has never been
 // exceeded in that direction and which has at least four doubling records.
-pub fn descent(r: &Run, bounds: &[Axis], obs: &[BigInt]) -> bool {
-    if r.calls == 0 { return false; }
-    for j in 0usize..r.d {
-        let a = bounds[j];
-        let start = domain::origin(&a);
-        let end = input(&r,&obs,r.best,j)-start;
-        if end == 0 || (end < 0 && a.lower) || (end > 0 && a.upper) { continue; }
-        let mut steps = 0usize;
-        let mut last: BigInt = 0;
-        let mut low: BigInt = 0;
-        for i in 0usize..r.calls {
-            let delta = input(&r,&obs,i,j)-start;
-            if (end > 0 && delta > end) || (end < 0 && delta < end) { steps = 0; break; }
-            let y = value(&r,&obs,i);
-            if i == 0 || y < low {
-                low = y;
-                let distance = domain::abs(delta);
-                if distance > last*2 { last = distance; steps += 1; }
-            }
+pub fn steps(r: &Run, bounds: &[Axis], obs: &[BigInt], j: usize) -> usize {
+    if r.calls == 0 || r.calls == r.reused { return 0; }
+    let a = bounds[j];
+    let start = domain::origin(&a);
+    let end = input(&r,&obs,r.best,j)-start;
+    if end == 0 || (end < 0 && a.lower) || (end > 0 && a.upper) { return 0; }
+    let mut n = 0usize;
+    let mut last: BigInt = 0;
+    let mut low: BigInt = 0;
+    for i in 0usize..r.calls {
+        let delta = input(&r,&obs,i,j)-start;
+        if (end > 0 && delta > end) || (end < 0 && delta < end) { return 0; }
+        let y = value(&r,&obs,i);
+        if i == 0 || y < low {
+            low = y;
+            let distance = domain::abs(delta);
+            if distance > last*2 { last = distance; n += 1; }
         }
-        if steps >= 4 { return true; }
+    }
+    if n >= 4 { n } else { 0usize }
+}
+
+pub fn descent(r: &Run, bounds: &[Axis], obs: &[BigInt]) -> bool {
+    for j in 0usize..r.d {
+        if steps(&r,&bounds,&obs,j) != 0 { return true; }
     }
     false
-}
-
-// One-dimensional quadratic with a known center. Keep the same
-// objective interface and data prefix that the trial worker uses.
-fn test_run(center: BigInt, budget: usize, guide_limit: usize, bounds: &mut Vec<Axis>,
-            obs: &mut Vec<BigInt>) -> Run uses alloc {
-    let inst = families::instance(17,0,64,1,3,&mut bounds,&mut obs);
-    bounds[0] = Axis { lo: 0, hi: 0, lower: false, upper: false };
-    obs[0] = center;
-    let mut x: Vec<BigInt> = vec_new();
-    assert vec_try_reserve(&mut x,1);
-    vec_push(&mut x,0);
-    let first = families::objective(&inst,&obs,&x);
-    let trial = score::new(first,inst.optimum,true,false);
-    let method = if guide_limit == 0 { 2usize } else { 5usize };
-    let s = Source { trial: trial, inst: inst, other: inst, method: method,
-                     inputs: 1, length: obs.len(), prefix: obs.len() };
-    new(s,&bounds,budget,guide_limit)
-}
-
-#[test]
-fn known_points_remain_free_at_budget() uses alloc, time, io {
-    let mut bounds: Vec<Axis> = vec_new();
-    let mut obs: Vec<BigInt> = vec_new();
-    let mut x: Vec<BigInt> = vec_new();
-    let offset = 1BigInt << 256;
-    let mut r = test_run(offset+1,1,0,&mut bounds,&mut obs);
-    assert vec_try_reserve(&mut x,1);
-    vec_push(&mut x,offset);
-    assert probe(&mut r,&bounds,&mut obs,&x) == Some(0usize);
-    let size = obs.len();
-    x[0] += 1;
-    assert known(&r,&obs,&x) == None;
-    assert probe(&mut r,&bounds,&mut obs,&x) == None;
-    x[0] -= 1;
-    assert probe(&mut r,&bounds,&mut obs,&x) == Some(0usize);
-    assert obs.len() == size && r.calls == 1 && r.best == 0;
-    assert r.source.trial.calls == 1 && r.source.trial.exact == 0;
-}
-
-#[test]
-fn descent_requires_four_strict_records_on_an_open_side() uses alloc, time, io {
-    for sign in 0usize..2 {
-        let step = if sign == 0 { 1BigInt << 240 } else { -(1BigInt << 240) };
-        let mut bounds: Vec<Axis> = vec_new();
-        let mut obs: Vec<BigInt> = vec_new();
-        let mut x: Vec<BigInt> = vec_new();
-        let mut r = test_run(step*16,8,0,&mut bounds,&mut obs);
-        assert vec_try_reserve(&mut x,1);
-        vec_push(&mut x,0);
-        let moves = [0i64,1,3,7,14,15,-100,17];
-        for i in 0usize..8 {
-            x[0] = step*(moves[i] as BigInt);
-            assert probe(&mut r,&bounds,&mut obs,&x) == Some(i);
-            // 14 only doubles 7. A farther point on the other side is
-            // harmless. At 17 the cost ties the old best but passes it.
-            assert descent(&r,&bounds,&obs) == (i == 5 || i == 6);
-            if i == 5 {
-                let open = bounds[0];
-                let limit = domain::abs(step)*100;
-                bounds[0] = Axis { lo: -limit, hi: limit, lower: true, upper: true };
-                assert !descent(&r,&bounds,&obs);
-                bounds[0] = open;
-            }
-        }
-        assert r.best == 5 && value(&r,&obs,5) == value(&r,&obs,7);
-    }
-}
-
-#[test]
-fn growth_limits_and_oversized_guide() uses alloc, time, io {
-    let mut bounds: Vec<Axis> = vec_new();
-    let mut obs: Vec<BigInt> = vec_new();
-    let mut x: Vec<BigInt> = vec_new();
-    let mut r = test_run(5,1,65536,&mut bounds,&mut obs);
-    assert reach(&r) == 128;
-    let prefix = obs.len();
-    assert vec_try_reserve(&mut x,1);
-    vec_push(&mut x,1BigInt << 65536);
-    assert probe(&mut r,&bounds,&mut obs,&x) == None;
-    assert r.oversized && r.calls == 0 && obs.len() == prefix;
-    assert r.source.trial.calls == 0;
-    assert reach(&r) == 65537+256;
-    r.widest = 65535;
-    assert reach(&r) == 65535+4096;
-    r.widest = 4095;
-    assert reach(&r) == 8190;
-    r.loudest = 70000;
-    assert reach(&r) == 65536;
 }

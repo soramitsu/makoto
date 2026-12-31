@@ -1,0 +1,97 @@
+// Find an extremum in three open recordings, then fit a threshold on the
+// first fifth and test it on the later rows. open DATA_DIRECTORY
+mod real;
+mod draws;
+mod heap;
+mod search;
+mod chance;
+mod recorded;
+
+const BUDGET: usize = 256;
+const TRIALS: usize = 101;
+
+fn number(label: &[u8], value: u64) uses io { print_bytes(&label); print_uint(value); }
+
+fn examine(title: &[u8], table: &[u64], source: usize, projection: usize, minimum: bool) uses alloc, io {
+    let values = recorded::project(&table, source, projection);
+    let ranks = recorded::ranks(&values);
+    let len = ranks.len();
+    let mut trace: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut trace, len);
+    for i in 0usize..len { vec_push(&mut trace, 0usize); }
+    // One above the highest rank, so no reading looks like a physical limit.
+    let limit = len as u64 + 1;
+    let mut p = search::policy(minimum, len, len, 0);
+    p.limit = limit;
+    p.order = search::FORWARD;
+    let full = search::run(&ranks, 0, len, p, &mut trace);
+    print_bytes(&title);
+    if minimum { print_str(" Min  "); } else { print_str(" Max  "); }
+    recorded::show(values[full.time]);
+    print_str(" at ");
+    recorded::show(table[full.time * recorded::columns(source)]);
+    number(b" (row ", full.time as u64);
+    print_str(")\n");
+
+    // Neither the full scan nor the future samples influence the threshold
+    // or the order of the test probes.
+    let past = len / 5;
+    let mut need = 1usize;
+    while !chance::hits(past, need, BUDGET, 95) { need += 1; }
+    let mut training: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut training, past);
+    for i in 0usize..past { vec_push(&mut training, ranks[i]); }
+    heap::sort(&mut training);
+    let place = if minimum { need - 1 } else { past - need };
+    let cutoff = training[place];
+    let mut row = 0usize;
+    while ranks[row] != cutoff { row += 1; }
+    print_str("  Training threshold ");
+    recorded::show(values[row]);
+    number(b" over ", past as u64);
+    number(b" rows, testing ", (len - past) as u64);
+    print_str(" later rows\n");
+    for kind in 0usize..3 {
+        let mut hits = 0u64;
+        let mut calls = 0usize;
+        for seed in 0usize..TRIALS {
+            let mut q = search::policy(minimum, if kind == 2 { 192 } else { BUDGET }, BUDGET, seed as u64);
+            q.limit = limit;
+            q.threshold = if minimum { limit - cutoff } else { cutoff };
+            if kind == 1 { q.order = search::BLOCKS; }
+            let r = search::run(&ranks, past, len - past, q, &mut trace);
+            if r.score >= q.threshold { hits += 1; }
+            calls += r.calls;
+        }
+        if kind == 0 { print_str("  Uniform"); }
+        else if kind == 1 { print_str("  Stratified"); }
+        else { print_str("  Refined after 192"); }
+        number(b"  ", hits);
+        number(b"/", TRIALS as u64);
+        print_str(" hits, ");
+        chance::decimal(chance::rounded(calls as u128, TRIALS as u128, 1), 1);
+        print_str(" mean reads\n");
+    }
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    let mut path = [0u8; 4096];
+    let n = os_arg(1, &mut path);
+    let mut more = [0u8; 1];
+    if n <= 0 || os_arg(2, &mut more) != -2 {
+        eprint_bytes(b"usage: open DATA_DIRECTORY\n");
+        return 2;
+    }
+    let kepler = recorded::load(&path[0..n as usize], recorded::KEPLER);
+    let parkfield = recorded::load(&path[0..n as usize], recorded::PARKFIELD);
+    let eeg = recorded::load(&path[0..n as usize], recorded::EEG);
+    if kepler.len() == 0 || parkfield.len() == 0 || eeg.len() == 0 {
+        eprint_bytes(b"missing or malformed recording\n");
+        return 1;
+    }
+    recorded::credit();
+    examine(b"Kepler flux (electrons/s, BKJD)", &kepler, recorded::KEPLER, recorded::CHANNEL, true);
+    examine(b"Parkfield acceleration norm (cm/s\xc2\xb2, seconds)", &parkfield, recorded::PARKFIELD, recorded::NORM, false);
+    examine(b"EEG C3 (\xc2\xb5V, sample)", &eeg, recorded::EEG, recorded::CHANNEL, false);
+    0
+}

@@ -6,8 +6,11 @@ mod line;
 mod pool;
 mod families;
 mod score;
+mod journal;
+mod index;
 mod legacy;
 mod run;
+mod candidates;
 mod solve;
 mod newton;
 mod planes;
@@ -31,7 +34,7 @@ fn random(r: &mut Random, a: &Axis) -> BigInt {
 
 // Candidate rows use the finite side wherever one is available. Draw
 // both the pool and the search from the same independently seeded stream.
-fn candidates(r: &mut Random, bounds: &[Axis], bits: usize, count: usize,
+fn draw_pool(r: &mut Random, bounds: &[Axis], bits: usize, count: usize,
               rows: &mut Vec<BigInt>) -> bool uses alloc {
     if count == 0 { return true; }
     if count > usize::MAX / bounds.len() || !vec_try_reserve(&mut rows,count*bounds.len()) {
@@ -91,7 +94,7 @@ fn execute() -> Option<u64> uses time, io, alloc, env {
     }
     let mut rng = Random { state: families::seed(!set,family,bits,d,case) };
     let mut rows: Vec<BigInt> = vec_new();
-    if !candidates(&mut rng,&bounds,bits,size,&mut rows) { return None; }
+    if !draw_pool(&mut rng,&bounds,bits,size,&mut rows) { return None; }
     let mut first = families::objective(&inst,&data,&center);
     let mut optimum = inst.optimum;
     for i in 0usize..size {
@@ -123,19 +126,29 @@ fn execute() -> Option<u64> uses time, io, alloc, env {
         }
     } else if size > 0 {
         let mut ids: Vec<usize> = vec_new();
-        let prev_len = if method == 1 { rows.len() } else { 0usize };
-        let mut prior_pool = legacy::new_pool(&rows[0..prev_len], d);
-        let mut current = pool::new(&rows[prev_len..rows.len()], d);
-        for i in 0usize..budget {
-            if i >= size { break; }
-            let j = if method == 1 { legacy::pool(&mut prior_pool,&rows,d,&ids,&costs,trial.best) }
-                    else { pool::next(&mut current,&rows,&ids,&costs,trial.best) };
-            if j >= size { return None; }
-            let y = score::measure(&mut trial,&inst,&bounds,&data,&rows[j*d..(j+1)*d],&mut center);
-            if trial.exact != 0 { break; }
-            if !vec_try_reserve(&mut ids,1) || !vec_try_reserve(&mut costs,1) { return None; }
-            vec_push(&mut ids,j);
-            vec_push(&mut costs,y);
+        if method == 1 {
+            let mut previous = legacy::new_pool(&rows,d);
+            for i in 0usize..budget {
+                if i >= size { break; }
+                let j = legacy::pool(&mut previous,&rows,d,&ids,&costs,trial.best);
+                if j >= size { return None; }
+                let y = score::measure(&mut trial,&inst,&bounds,&data,&rows[j*d..(j+1)*d],&mut center);
+                if trial.exact != 0 { break; }
+                if !vec_try_reserve(&mut ids,1) || !vec_try_reserve(&mut costs,1) { return None; }
+                vec_push(&mut ids,j);
+                vec_push(&mut costs,y);
+            }
+        } else {
+            // In the published pool study only the scorer knows the
+            // minimum. All current-search labels use the same policy.
+            let mut current = candidates::new(&rows,d,budget,None,None);
+            while current.stop == run::ACTIVE {
+                let j = candidates::next(&mut current,&rows,&ids,&costs)?;
+                let y = score::measure(&mut trial,&inst,&bounds,&data,&rows[j*d..(j+1)*d],&mut center);
+                if !candidates::record(&mut current,&mut ids,&mut costs,j,Some(y)) { return None; }
+                if trial.exact != 0 { break; }
+            }
+            assert trial.calls == current.calls && trial.best == current.best;
         }
     } else if method == 1 {
         let mut reference = legacy::new(&bounds);

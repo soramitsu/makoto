@@ -1,219 +1,141 @@
-// Exact measurements are requested by original row index. Multiple
-// indices may have identical features. Only the caller evaluates the
-// objective and only a completed run may publish a minimum.
-use domain::Axis;
+// Each observation is a pool index and an exact cost. The caller owns
+// the two append-only output vectors. A request never exposes saved rows
+// to the objective and there can be at most one outstanding measurement.
 use pool::Pool;
 
-pub const TARGET: usize = 1;
-pub const LOWER_BOUND: usize = 2;
-pub const BUDGET: usize = 3;
-pub const EXHAUSTED: usize = 4;
-
-#[derive(Copy)]
-pub struct Summary {
-    pub stop: usize,
-    pub best: usize,
-    pub index: usize,
-    pub value: BigInt,
-    pub fresh: usize,
-    pub reused: usize,
-    pub evaluations: usize,
-    pub start: Option<usize>,
-    pub proposals: usize,
-    pub improvements: usize,
-}
-
-pub struct Candidates {
-    model: Pool,
-    ids: Vec<usize>,
-    width: usize,
-    count: usize,
-    low: BigInt,
-    resumed: bool,
+pub struct Search {
+    choice: Pool,
+    size: usize,
     budget: usize,
     target: Option<BigInt>,
-    output: Axis,
+    floor: Option<BigInt>,
+    saved: usize,
+    settled: usize,
     pending: usize,
-    best: usize,
-    fresh: usize,
-    stop: usize,
-    failed: bool,
-    guide_start: Option<usize>,
-    evaluations: usize,
-    proposals: usize,
-    improvements: usize,
+    pub stop: usize,
+    pub calls: usize,
+    pub reused: usize,
+    pub best: usize,
+    pub evaluations: usize,
+    pub proposals: usize,
+    pub improvements: usize,
+    pub start: Option<usize>,
 }
 
-fn within(axis: &Axis, value: BigInt) -> bool {
-    return (!axis.lower || axis.lo <= value) && (!axis.upper || value <= axis.hi);
+// Rows have a fixed positive width. Identify a candidate by its original
+// index throughout, even when feature vectors or guide scores coincide.
+pub fn new(rows: &[BigInt], d: usize, budget: usize,
+           target: Option<BigInt>, floor: Option<BigInt>) -> Search uses alloc {
+    let size = if d == 0 { 0usize } else { rows.len()/d };
+    let invalid = size == 0 || rows.len()%d != 0 || budget == 0;
+    let stop = if invalid { run::INVALID } else { run::ACTIVE };
+    Search { choice: pool::new(&rows,d), size: size, budget: budget,
+             target: target, floor: floor, saved: 0, settled: run::ACTIVE,
+             pending: usize::MAX, stop: stop, calls: 0, reused: 0, best: 0,
+             evaluations: 0, proposals: 0, improvements: 0, start: None }
 }
 
-fn ordered(axis: &Axis) -> bool {
-    return !axis.lower || !axis.upper || axis.lo <= axis.hi;
-}
-
-pub fn valid_rows(rows: &[BigInt], axes: &[Axis]) -> bool {
-    let d = axes.len();
-    if d == 0 || rows.len() == 0 || rows.len() % d != 0 { return false; }
-    for j in 0usize..d { if !ordered(&axes[j]) { return false; } }
-    for i in 0usize..rows.len() {
-        if !within(&axes[i % d], rows[i]) { return false; }
+// Call once with the scores returned by a pass over the entire pool.
+// Omitted indices are guide refusals and count toward evaluations.
+pub fn guide(c: &mut Search, indices: &[usize], scores: &[BigInt]) -> bool uses alloc {
+    if c.stop != run::ACTIVE { return false; }
+    if c.evaluations != 0 || !pool::guide(&mut c.choice,&indices,&scores) {
+        c.stop = run::INVALID;
+        return false;
     }
-    return true;
+    c.evaluations = c.size;
+    c.start = pool::first_ranked(&c.choice);
+    true
 }
 
-pub fn new(rows: &[BigInt], axes: &[Axis], budget: usize, target: Option<BigInt>,
-           output: Axis) -> Candidates uses alloc {
-    let mut valid = budget > 0 && ordered(&output) && valid_rows(&rows, &axes);
-    match target {
-        Some(t) => { if !within(&output, t) { valid = false; } },
-        None => {},
+fn accept(c: &mut Search, ids: &mut Vec<usize>, costs: &mut Vec<BigInt>,
+          i: usize, y: BigInt, reused: bool) -> bool uses alloc {
+    if !vec_try_reserve(&mut ids,1) || !vec_try_reserve(&mut costs,1) {
+        c.stop = run::FAILED;
+        return false;
     }
-
-    let mut count = 0usize;
-    let mut width = 0usize;
-    if valid { width = axes.len(); count = rows.len() / width; }
-    return Candidates {
-        model:pool::new(&rows,width), ids:vec_new(),
-        width:width, count:count, low:0, resumed:false, budget:budget, target:target, output:output,
-        pending:usize::MAX, best:0, fresh:0, stop:0, failed:!valid,
-        guide_start:None, evaluations:0, proposals:0, improvements:0,
-    };
-}
-
-pub fn failed(c: &Candidates) -> bool { c.failed }
-
-// The caller owns one immutable row-major feature matrix and a cost
-// vector. Start with empty costs and pass the same two buffers throughout.
-// Only resume and record append costs. Never reuse them across runs.
-pub fn observations(c: &Candidates) -> usize { c.ids.len() }
-
-pub fn index(c: &Candidates, turn: usize) -> Option<usize> {
-    if c.failed || turn >= c.ids.len() { return None; }
-    return Some(c.ids[turn]);
-}
-
-pub fn summary(c: &Candidates) -> Option<Summary> {
-    if c.failed || c.stop == 0 || c.best >= c.ids.len() { return None; }
-    return Some(Summary {
-        stop:c.stop, best:c.best, index:c.ids[c.best], value:c.low,
-        fresh:c.fresh, reused:c.ids.len()-c.fresh, evaluations:c.evaluations,
-        start:c.guide_start, proposals:c.proposals, improvements:c.improvements,
-    });
-}
-
-fn refuse(c: &mut Candidates) -> bool {
-    c.failed = true;
-    return false;
-}
-
-// Supply one score per successful guide reply. The guide has inspected
-// all rows, but may have declined some or even all of them.
-pub fn guide(c: &mut Candidates, ids: &[usize], scores: &[BigInt]) -> bool uses alloc {
-    if c.failed || c.stop != 0 || c.resumed || c.pending != usize::MAX
-        || c.ids.len() != 0 || c.evaluations != 0 { return refuse(&mut c); }
-    if !pool::guide(&mut c.model, &ids, &scores) { return refuse(&mut c); }
-    c.evaluations = c.count;
-    if ids.len() > 0 {
-        let mut best = 0usize;
-        for i in 1usize..ids.len() {
-            if scores[i] < scores[best] || (scores[i] == scores[best] && ids[i] < ids[best]) {
-                best = i;
-            }
-        }
-        c.guide_start = Some(ids[best]);
-    }
-    return true;
-}
-
-fn threshold(c: &Candidates, value: BigInt) -> usize {
-    match c.target {
-        Some(t) => { if value <= t { return TARGET; } },
-        None => {},
-    }
-    if c.output.lower && value == c.output.lo { return LOWER_BOUND; }
-    return 0;
-}
-
-fn append(c: &mut Candidates, costs: &mut Vec<BigInt>, id: usize, value: BigInt,
-          reused: bool) -> bool uses alloc {
-    let turn = c.ids.len();
-    if turn != costs.len() || id >= c.count || !within(&c.output, value)
-        || !vec_try_reserve(&mut c.ids, 1) || !vec_try_reserve(&mut costs, 1) {
-        return refuse(&mut c);
-    }
-    if !reused {
-        c.fresh += 1;
-        if c.model.guided { c.proposals += 1; }
-    }
-    if turn == 0 || value < c.low {
+    let turn = c.calls;
+    let better = turn == 0 || y < costs[c.best];
+    vec_push(&mut ids,i);
+    vec_push(&mut costs,y);
+    c.calls += 1;
+    if reused { c.reused += 1; }
+    if better {
         c.best = turn;
-        c.low = value;
-        if turn != 0 && c.model.guided { c.improvements += 1; }
+        if turn > 0 && c.choice.guided { c.improvements += 1; }
+        if c.settled == run::ACTIVE { c.stop = run::threshold(c.target,c.floor,y); }
     }
-    vec_push(&mut c.ids, id);
-    vec_push(&mut costs, value);
-    c.pending = usize::MAX;
-    return true;
+    // A settled history still returns every saved measurement, with
+    // first-lowest tie breaking in its original order.
+    if c.stop == run::ACTIVE && c.reused == c.saved {
+        if c.settled != run::ACTIVE { c.stop = c.settled; }
+        else if c.calls == c.size { c.stop = run::EXHAUSTED; }
+        else if c.calls-c.reused == c.budget { c.stop = run::BUDGET; }
+    }
+    true
 }
 
-// Validate the entire saved trace before recording any of it. A saved
-// answer to a new target still replays every earlier observation.
-pub fn resume(c: &mut Candidates, rows: &[BigInt], costs: &mut Vec<BigInt>,
-              ids: &[usize], values: &[BigInt]) -> bool uses alloc {
-    if c.failed || c.resumed || c.pending != usize::MAX || c.ids.len() != 0
-        || costs.len() != 0 || ids.len() != values.len() || rows.len() != c.count*c.width {
-        return refuse(&mut c);
+// Replay all saved inputs before the first fresh call. The selector
+// follows the original path up to the first mismatch, then consumes
+// the rest in their stored order. No copy of the prior costs is needed.
+pub fn resume(c: &mut Search, rows: &[BigInt], prior: &[usize], values: &[BigInt],
+              ids: &mut Vec<usize>, costs: &mut Vec<BigInt>) -> bool uses alloc {
+    if c.stop != run::ACTIVE { return false; }
+    if c.calls != 0 || c.pending != usize::MAX || prior.len() != values.len()
+        || ids.len() != 0 || costs.len() != 0 || prior.len() > c.size {
+        c.stop = run::INVALID;
+        return false;
     }
-    let mut reason = 0usize;
-    for i in 0usize..values.len() {
-        if !within(&c.output, values[i]) { return refuse(&mut c); }
-        let stop = threshold(&c, values[i]);
-        if stop == TARGET || reason == 0 { reason = stop; }
+    for i in 0usize..prior.len() {
+        let reason = run::threshold(c.target,c.floor,values[i]);
+        if reason == run::TARGET || c.settled == run::ACTIVE { c.settled = reason; }
     }
-    if !pool::resume(&mut c.model, &ids, reason != 0) { return refuse(&mut c); }
-    c.resumed = true;
-    for turn in 0usize..ids.len() {
-        let id = pool::next(&mut c.model, &rows, &c.ids, &costs, c.best);
-        let slot = c.model.prior;
-        if slot >= ids.len() || id != ids[slot] { return refuse(&mut c); }
-        if !append(&mut c, &mut costs, id, values[slot], true) { return false; }
+    let done = c.settled != run::ACTIVE;
+    if !pool::resume(&mut c.choice,&prior,done) {
+        c.stop = run::INVALID;
+        return false;
     }
-    c.stop = reason;
-    if reason == 0 && c.ids.len() == c.count { c.stop = EXHAUSTED; }
-    return true;
+    c.saved = prior.len();
+    for j in 0usize..prior.len() {
+        let best = c.best;
+        let i = pool::next(&mut c.choice,&rows,&ids,&costs,best);
+        let slot = c.choice.prior;
+        if i >= c.size || slot >= prior.len() || prior[slot] != i {
+            c.stop = run::INVALID;
+            return false;
+        }
+        if !accept(&mut c,&mut ids,&mut costs,i,values[slot],true) { return false; }
+    }
+    true
 }
 
-// A second request before the first answer is a protocol error. The
-// caller can inspect failed() to distinguish a refusal from completion.
-pub fn next(c: &mut Candidates, rows: &[BigInt], costs: &[BigInt]) -> Option<usize> uses alloc {
-    if c.failed || c.stop != 0 { return None; }
-    if c.pending != usize::MAX || rows.len() != c.count*c.width || costs.len() != c.ids.len() {
-        c.failed = true;
+pub fn next(c: &mut Search, rows: &[BigInt], ids: &[usize],
+            costs: &[BigInt]) -> Option<usize> uses alloc {
+    if c.stop != run::ACTIVE { return None; }
+    if c.pending != usize::MAX || c.calls != ids.len() || c.calls != costs.len() {
+        c.stop = run::INVALID;
         return None;
     }
-    let id = pool::next(&mut c.model, &rows, &c.ids, &costs, c.best);
-    if id >= c.count { c.failed = true; return None; }
-    c.pending = id;
-    return Some(id);
+    let best = c.best;
+    let i = pool::next(&mut c.choice,&rows,&ids,&costs,best);
+    if i >= c.size { c.stop = run::INVALID; return None; }
+    c.pending = i;
+    if c.choice.guided { c.proposals += 1; }
+    Some(i)
 }
 
-// None signals a failed objective. Its caller retains the diagnostic.
-// An invalid measurement never becomes a partial minimum.
-pub fn record(c: &mut Candidates, costs: &mut Vec<BigInt>, id: usize,
-              measurement: Option<BigInt>) -> bool uses alloc {
-    if c.failed || c.stop != 0 || c.pending == usize::MAX || id != c.pending {
-        return refuse(&mut c);
+// A refused measurement unwinds without adding an observation. Only a
+// successful response for the outstanding index can advance the history.
+pub fn record(c: &mut Search, ids: &mut Vec<usize>, costs: &mut Vec<BigInt>,
+              i: usize, value: Option<BigInt>) -> bool uses alloc {
+    if c.stop != run::ACTIVE { return false; }
+    if i >= c.size || c.pending != i || c.calls != ids.len() || c.calls != costs.len() {
+        c.stop = run::INVALID;
+        return false;
     }
-    let value = match measurement {
-        Some(n) => n,
-        None => { return refuse(&mut c); },
-    };
-    if !append(&mut c, &mut costs, id, value, false) { return false; }
-    c.stop = threshold(&c, value);
-    if c.stop == 0 {
-        if c.ids.len() == c.count { c.stop = EXHAUSTED; }
-        else if c.fresh == c.budget { c.stop = BUDGET; }
+    c.pending = usize::MAX;
+    match value {
+        Some(y) => accept(&mut c,&mut ids,&mut costs,i,y,false),
+        None => { c.stop = run::FAILED; false },
     }
-    return true;
 }

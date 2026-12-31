@@ -9,14 +9,22 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-big-check.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 
-for mode in tests plan-tests candidate-tests inspect-tests; do
+sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/layout" layout
+sh "$here/layout/check.sh" "$tmp/layout"
+for mode in tests replay-tests plan-tests search-tests checked-tests trace-tests; do
     sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/$mode" "$mode"
     "$tmp/$mode"
 done
-
+sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/inspect" inspect
+sh "$here/inspect-check.sh" "$tmp/inspect"
+sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/search" search
+sh "$here/checkpoint-check.sh" "$tmp/search" "$tmp/inspect"
+sh "$here/typed-check.sh" "$tmp/search" "$tmp/inspect"
+sh "$here/aggregate-check.sh" "$tmp/search" "$tmp/inspect"
+sh "$here/sequence-check.sh" "$tmp/search" "$tmp/inspect"
 # Inspection reads a saved trace without loading the package or measuring
 # a point. Keep the exact report for an empty run, including the guide.
-sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/learn" inspect
+sh "$root/selfhost/learn/big/build.sh" "$seed" "$tmp/learn" trace
 cat > "$tmp/saved" <<'JSON'
 {"item":"cost::loss","guide":"cost::near","schema":"makoto.learn.observations.v1",
  "domain":{"kind":"box","min":["-3"],"max":[null]},"teacher_model":"m",

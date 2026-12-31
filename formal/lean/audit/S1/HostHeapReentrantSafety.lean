@@ -1,0 +1,87 @@
+import HostHeapReentrantProgress
+
+/-! Check all selected targets against decoded Core. Transfer the
+    resulting history to the requested depth, including zero. -/
+namespace Makoto.S1.HostReserve.StaticBox.Lap.Nested.Reentrant
+open Schema Raw Full HostLive HostBox
+open Across (point put path Cost)
+set_option autoImplicit false
+set_option maxHeartbeats 5000000
+set_option maxRecDepth 8192
+
+variable {obs : Obs} {p : Schema.Program} {f : Func} {input : VC.Input}
+    {bytes : List UInt8} {ids : List Nat} {fid patience depth : Nat}
+
+theorem anyDepth (index : p.fns[input.fid]? = some f)
+    (ok : Function obs p f input.fuel) (args : Static.Admissible p f input.args)
+    (decl : Bridge.declarations p = true) (hosts : GateRaw.Drive.bodyless p = true)
+    (pos : 0 < input.budget.depth) :
+    VC.conditions p input obs true post := by
+  let d := max input.budget.depth (1+input.fuel)
+  have stable : ∀ g, VC.Depth.respects (post p g) := fun _ _ _ _ _ => Iff.rfl
+  apply (VC.Depth.entry (obs := obs) (a := input) (d := d) decl hosts stable pos
+    (Nat.le_max_left _ _)).2
+  exact generated (input := VC.Depth.atDepth input d) index ok args (Nat.le_max_right _ _)
+
+def verify (bytes : List UInt8) (fid : Nat) (ids : List Nat) (patience depth : Nat) :
+    Option (Schema.Program × Func) := do
+  let p ← Raw.decodeAll bytes
+  guard (Bridge.declarations p && GateRaw.Drive.bodyless p)
+  let f ← p.fns[fid]?
+  guard (fid ∈ ids ∧ check p ids patience depth = true)
+  return (p,f)
+
+theorem certified (ok : verify bytes fid ids patience depth = some (p,f)) :
+    (∀ q, Raw.Represents bytes q ↔ q = p) ∧ p.fns[fid]? = some f ∧
+    ∀ input : VC.Input, input.fid = fid → Static.Admissible p f input.args →
+      0 < input.budget.depth → VC.satisfies p input obs true post := by
+  simp only [verify,Option.bind_eq_bind,Option.bind_eq_some_iff,Static.guarded,
+    Bool.and_eq_true,Option.pure_def,Option.some.injEq,Prod.mk.injEq] at ok
+  obtain ⟨_,read,_,⟨decl,hosts⟩,_,index,_,⟨memberOk,pass⟩,rfl,rfl⟩ := ok
+  refine ⟨Raw.uniqueAt read,index,?_⟩
+  intro req eq args positive
+  subst fid
+  exact VC.functionIff.mp (anyDepth index (checked obs pass req.fuel memberOk index) args decl hosts positive)
+
+theorem entry {req : HostBox.Request obs}
+    (ok : verify bytes req.fid ids patience depth = some (p,f))
+    (args : Static.Admissible p f req.args) :
+    match HostReserve.entry bytes req with
+    | .rejected why _ _ => why = .limit
+    | .success out =>
+      (∃ c t, Raw.beginAt machine p req.fid = some c ∧ Calls.prepare p f req.args = some t ∧
+        Raw.Full.Correct machine (HostReserve.engine obs req.oracle) p f req.budget c
+          (HostBox.start req f t) out) ∧ Static.Has p false f.ret out.value ∧
+      req.next ≤ out.memory.next ∧
+      (out.value.owners ++ Calls.engine.books out.memory.host.calls).Nodup ∧
+      ∃ issued, BoxOracle.grants req.oracle out.memory.next =
+          BoxOracle.grants req.oracle req.next + issued.length ∧
+        (out.value.owners ++ Calls.engine.books out.memory.host.calls).Perm
+          (Calls.seen (Calls.viewsOf f) 0 req.args ++ issued) := by
+  obtain ⟨_,index,safe⟩ := certified (obs := obs) ok
+  simp only [verify,Option.bind_eq_bind,Option.bind_eq_some_iff,
+    Option.pure_def,Option.some.injEq,Prod.mk.injEq] at ok
+  obtain ⟨q,read,_,_,_,_,_,_,eq,_⟩ := ok
+  subst q
+  simp only [HostReserve.entry,read]
+  by_cases zero : req.budget.depth = 0
+  · simp [HostReserve.enter,zero]
+  let x : VC.Input := ⟨req.fid,req.args,req.budget,req.fuel,req.next,req.world,req.input⟩
+  obtain ⟨_,g,c,t,slot,init,prep,run⟩ := safe x rfl args (Nat.pos_of_ne_zero zero)
+  cases Option.some.inj (index.symm.trans slot)
+  have result := run req.oracle req.tape
+  have same : VC.actual x req.oracle req.tape = req := rfl
+  simp only [same] at result
+  cases outcome : HostReserve.enter p req with
+  | rejected why site ticks =>
+    rw [outcome] at result
+    exact result.1
+  | success out =>
+    rw [outcome] at result
+    obtain ⟨correct,typed,number,unique,issued,_,count,owned⟩ := result
+    exact ⟨⟨c,t,init,prep,correct⟩,typed,number,unique,issued,count,owned⟩
+
+#print axioms anyDepth
+#print axioms certified
+#print axioms entry
+end Makoto.S1.HostReserve.StaticBox.Lap.Nested.Reentrant

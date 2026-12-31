@@ -15,7 +15,8 @@ if [ "$#" = 0 ]; then
 else
     bin=$(CDPATH='' cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
 fi
-cd "$work"
+mkdir "$work/cases"
+cd "$work/cases"
 cp "$here"/fixtures/* .
 count=0
 reject() {

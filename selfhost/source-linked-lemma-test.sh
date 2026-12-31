@@ -112,6 +112,12 @@ for action in build build-checked; do
     reject 1 source-payload-v2 "$pkg" "$work/pin" "$work/short" "--$action"
 done
 
+# The linked lemma pins predate find_sorted64. Recover the exact module
+# from the verified import and restore its original qualified path.
+sed '1,/^#file __std_word_search$/d; /^#file /,$d; s/^use __std_little_endian::/use std::little_endian::/' \
+    "$work/input" | sed '$d' > "$work/word_search.mkt"
+sed '1,/^#spec __std_word_search$/d; /^#spec /,$d' "$work/input" | sed '$d' > "$work/word_search.spec.mkt"
+
 # Explicit companion files let each mutation keep its own S0 identity.
 variant() {
     dir=$work/cases/$1
@@ -120,8 +126,10 @@ variant() {
     module=little_endian
     if test "$1" = owner; then module=words; fi
     printf '%s\n' 'mod word_search;' "mod $module;" 'use word_search::find_le32;' 'fn main() {}' > "$dir/src/main.mkt"
-    sed "s/std::little_endian::/$module::/" "$standard/word_search.mkt" > "$dir/src/word_search.mkt"
-    sed "$2" "$standard/word_search.spec.mkt" > "$dir/src/word_search.spec.mkt"
+    search=$work
+    if test "$1" = current; then search=$standard; fi
+    sed "s/std::little_endian::/$module::/" "$search/word_search.mkt" > "$dir/src/word_search.mkt"
+    sed "$2" "$search/word_search.spec.mkt" > "$dir/src/word_search.spec.mkt"
     sed "$3" "$standard/little_endian.mkt" > "$dir/src/$module.mkt"
     cp "$standard/little_endian.spec.mkt" "$dir/src/$module.spec.mkt"
     proof=$dir/src/$module.proof.mkt
@@ -130,8 +138,8 @@ variant() {
         wrong_owner) mv "$proof" "$dir/src/word_search.proof.mkt" ;;
         missing) rm "$proof" ;;
         shadow) cp "$proof" "$dir/src/word_search.proof.mkt" ;;
-        owner|baseline) ;;
-        *) if cmp -s "$dir/src/word_search.spec.mkt" "$standard/word_search.spec.mkt" &&
+        owner|baseline|current) ;;
+        *) if cmp -s "$dir/src/word_search.spec.mkt" "$search/word_search.spec.mkt" &&
                 cmp -s "$dir/src/$module.mkt" "$standard/little_endian.mkt" &&
                 cmp -s "$proof" "$standard/little_endian.proof.mkt"; then
                 echo "No mutation for $1" >&2
@@ -143,6 +151,8 @@ refuse() {
     variant "$@"
     reject 1 source-payload-candidate-v2 "$dir"
 }
+variant current '' '' ''
+sh "$(dirname "$0")/source-module-examples.sh" "$driver" "$dir" "$work" 57
 variant baseline '' '' ''
 variant owner '' '' ''
 variant rename '' 's/appended_size/appended_len/g' 's/appended_size/appended_len/g'
