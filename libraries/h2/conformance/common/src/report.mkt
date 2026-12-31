@@ -1,0 +1,180 @@
+// The checks made and their results.
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+
+pub const RFC: usize = 0;
+pub const DECODE: usize = 1;
+pub const DECODE_REJECTED: usize = 2;
+pub const MALFORMED: usize = 3;
+pub const MALFORMED_REJECTED: usize = 4;
+pub const ENCODE: usize = 5;
+pub const ENCODE_PLAIN: usize = 6;
+pub const HUFFMAN: usize = 7;
+pub const HUFFMAN_VALID: usize = 8;
+pub const HUFFMAN_INVALID: usize = 9;
+pub const FRAMES: usize = 10;
+pub const EXCHANGE: usize = 11;
+pub const CONTINUATION: usize = 12;
+pub const LIMITS: usize = 13;
+pub const PROTOCOL: usize = 14;
+pub const STREAM: usize = 15;
+pub const FLOW: usize = 16;
+pub const CONTROL: usize = 17;
+pub const PARTIAL: usize = 18;
+pub const SESSION: usize = 19;
+pub const SESSION_OUTPUT: usize = 20;
+pub const CURL_CAPTURE: usize = 21;
+pub const CURL_FRAMES: usize = 22;
+pub const CURL_BLOCKS: usize = 23;
+pub const CURL_VALUES: usize = 24;
+pub const CURL_COUNT: usize = 25;
+pub const NODE: usize = 26;
+pub const NODE_ECHO: usize = 27;
+pub const NODE_BIG: usize = 28;
+pub const NODE_SINK: usize = 29;
+pub const NODE_CANCEL: usize = 30;
+pub const NODE_PING: usize = 31;
+pub const NODE_SETTINGS: usize = 32;
+pub const NODE_LARGER: usize = 33;
+pub const NODE_PONG: usize = 34;
+pub const NODE_FAIL: usize = 35;
+pub const NODE_GOAWAY: usize = 36;
+pub const NODE_REQUESTS: usize = 37;
+pub const NODE_ERRORS: usize = 38;
+pub const NODE_CERTIFICATE: usize = 39;
+pub const NODE_OUTPUT: usize = 40;
+const KINDS: usize = 41;
+
+/// Failures to print.
+const SHOWN: u32 = 40;
+
+pub struct Report {
+    good: [u32; 41],
+    bad: [u32; 41],
+    failures: u32,
+    /// Write the calls of the library to standard output.
+    pub trace: bool,
+    /// The call whose answer is damaged, or 0.
+    pub fault: u64,
+    pub calls: u64,
+}
+
+pub fn report(trace: bool, fault: u64) -> Report {
+    Report { good: [0u32; 41], bad: [0u32; 41], failures: 0, trace: trace, fault: fault, calls: 0 }
+}
+
+fn title(kind: usize) uses io {
+    if kind == RFC { print_str("rfc7541-C"); }
+    else if kind == DECODE { print_str("hpack-decode-random"); }
+    else if kind == DECODE_REJECTED { print_str("hpack-decode-random-rejected"); }
+    else if kind == MALFORMED { print_str("hpack-malformed-accepted"); }
+    else if kind == MALFORMED_REJECTED { print_str("hpack-malformed-rejected"); }
+    else if kind == ENCODE { print_str("hpack-encode-roundtrip"); }
+    else if kind == ENCODE_PLAIN { print_str("hpack-encode-no-huffman"); }
+    else if kind == HUFFMAN { print_str("huffman-encode"); }
+    else if kind == HUFFMAN_VALID { print_str("huffman-decode-valid"); }
+    else if kind == HUFFMAN_INVALID { print_str("huffman-decode-invalid"); }
+    else if kind == FRAMES { print_str("frame-parse"); }
+    else if kind == EXCHANGE { print_str("engine-exchange"); }
+    else if kind == CONTINUATION { print_str("engine-continuation"); }
+    else if kind == LIMITS { print_str("engine-limits"); }
+    else if kind == PROTOCOL { print_str("engine-protocol-errors"); }
+    else if kind == STREAM { print_str("engine-stream-errors"); }
+    else if kind == FLOW { print_str("engine-flow"); }
+    else if kind == CONTROL { print_str("engine-control"); }
+    else if kind == PARTIAL { print_str("engine-partial"); }
+    else if kind == SESSION { print_str("engine-random-session"); }
+    else if kind == SESSION_OUTPUT { print_str("engine-random-session-output"); }
+    else if kind == CURL_CAPTURE { print_str("curl-capture"); }
+    else if kind == CURL_FRAMES { print_str("curl-frames"); }
+    else if kind == CURL_BLOCKS { print_str("curl-hpack"); }
+    else if kind == CURL_VALUES { print_str("curl-hpack-values"); }
+    else if kind == CURL_COUNT { print_str("curl-hpack-blocks"); }
+    else if kind == NODE { print_str("node"); }
+    else if kind == NODE_ECHO { print_str("node/echo"); }
+    else if kind == NODE_BIG { print_str("node/big"); }
+    else if kind == NODE_SINK { print_str("node/sink"); }
+    else if kind == NODE_CANCEL { print_str("node/cancel"); }
+    else if kind == NODE_PING { print_str("node/ping"); }
+    else if kind == NODE_SETTINGS { print_str("node/settings"); }
+    else if kind == NODE_LARGER { print_str("node/sink-after-settings"); }
+    else if kind == NODE_PONG { print_str("node/our-ping"); }
+    else if kind == NODE_FAIL { print_str("node/fail"); }
+    else if kind == NODE_GOAWAY { print_str("node/goaway"); }
+    else if kind == NODE_REQUESTS { print_str("node/request-headers"); }
+    else if kind == NODE_ERRORS { print_str("node/server-errors"); }
+    else if kind == NODE_CERTIFICATE { print_str("node/mtls"); }
+    else { print_str("node/client-output"); }
+}
+
+/// Count a check. Print the message of a failed one.
+pub fn check(r: &mut Report, kind: usize, passed: bool, message: &[u8]) uses io {
+    if passed {
+        r.good[kind] += 1;
+        return;
+    }
+    r.bad[kind] += 1;
+    r.failures += 1;
+    if r.trace || r.failures > SHOWN { return; }
+    print_str("FAIL ");
+    title(kind);
+    print_str(": ");
+    print_bytes(&message);
+    println();
+}
+
+/// Print the counts. Return true when every check passed.
+pub fn summary(r: &Report) -> bool uses io {
+    if r.trace { return true; }
+    for kind in 0usize..KINDS {
+        if r.good[kind] + r.bad[kind] > 0 {
+            title(kind);
+            print_str(": ");
+            print_uint(r.good[kind] as u64);
+            print_str(" pass, ");
+            print_uint(r.bad[kind] as u64);
+            print_str(" fail");
+            println();
+        }
+    }
+    r.failures == 0
+}
+
+/// Note a call of the library with the bytes given to it.
+pub fn call(r: &mut Report, name: &[u8], payload: &[u8]) uses io, alloc {
+    r.calls += 1;
+    if !r.trace { return; }
+    let mut out = std::byte_writer::writer();
+    put(&mut out, &name);
+    put(&mut out, b" ");
+    hex(&mut out, &payload);
+    put(&mut out, b"\n");
+    let line = lists::built(&mut out);
+    print_bytes(&line);
+}
+
+/// True for the call whose answer must be damaged.
+pub fn damaged(r: &Report) -> bool { r.calls == r.fault }
+
+/// Hexadecimal digits, or "-" for no bytes.
+pub fn hex(out: &mut Writer, data: &[u8]) uses alloc {
+    if data.len() == 0 {
+        put(&mut out, b"-");
+        return;
+    }
+    let digits = b"0123456789abcdef";
+    let mut text: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut text, 2 * data.len());
+    if !room { return; }
+    for i in 0usize..data.len() {
+        vec_push(&mut text, digits[(data[i] / 16) as usize]);
+        vec_push(&mut text, digits[(data[i] % 16) as usize]);
+    }
+    put(&mut out, &text);
+}
+
+pub fn count(out: &mut Writer, n: usize) uses alloc {
+    put(&mut out, b" ");
+    number(&mut out, n as u64);
+}

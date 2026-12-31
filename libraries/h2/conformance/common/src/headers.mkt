@@ -1,0 +1,240 @@
+// HPACK (RFC 7541), written from the specification and apart from the library.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use huffman_code::Code;
+use tables::Table;
+use tables::STATIC;
+use draws::Random;
+use draws::P50;
+use draws::P70;
+use lists::at;
+use lists::built;
+
+pub struct Coder {
+    pub code: Code,
+    pub statics: Vec<u8>,
+}
+
+/// An integer or a string, and the position after it.
+#[derive(Copy)]
+pub struct Number {
+    pub ok: bool,
+    pub value: u64,
+    pub next: usize,
+}
+
+/// How the encoder writes a field.
+const INCREMENTAL: usize = 0;
+const WITHOUT: usize = 1;
+const NEVER: usize = 2;
+const INDEXED: usize = 3;
+
+pub fn coder() -> Coder uses alloc {
+    let code = huffman_code::code();
+    let statics = tables::statics();
+    return Coder { code: code, statics: statics };
+}
+
+fn byte(out: &mut Writer, b: u64) uses alloc {
+    let one = [b as u8];
+    put(&mut out, &one);
+}
+
+/// Section 5.1. `first` holds the bits above the prefix.
+pub fn put_number(out: &mut Writer, value: u64, prefix: u32, first: u64) uses alloc {
+    let limit = (1u64 << prefix) - 1;
+    if value < limit {
+        byte(&mut out, first + value);
+        return;
+    }
+    byte(&mut out, first + limit);
+    let mut left = value - limit;
+    while left >= 128
+        decreases left
+    {
+        byte(&mut out, left % 128 + 128);
+        left = left / 128;
+    }
+    byte(&mut out, left);
+}
+
+pub fn number(data: &[u8], start: usize, prefix: u32) -> Number {
+    let bad = Number { ok: false, value: 0, next: start };
+    if start >= data.len() { return bad; }
+    let limit = (1u64 << prefix) - 1;
+    let mut value = data[start] as u64 % (limit + 1);
+    if value < limit { return Number { ok: true, value: value, next: start + 1 }; }
+    // Five more bytes hold any value that fits in 32 bits.
+    for i in 0u32..5 {
+        let place = start + 1 + i as usize;
+        if place >= data.len() { return bad; }
+        let b = data[place] as u64;
+        value += (b % 128) << (7 * i);
+        if b < 128 { return Number { ok: value <= 4294967295, value: value, next: place + 1 }; }
+    }
+    bad
+}
+
+/// Section 5.2.
+fn put_string(coder: &Coder, out: &mut Writer, data: &[u8], huffman: bool) uses alloc {
+    if huffman {
+        let packed = huffman_code::encode(&coder.code, &data);
+        put_number(&mut out, packed.len() as u64, 7, 128);
+        put(&mut out, &packed);
+    } else {
+        put_number(&mut out, data.len() as u64, 7, 0);
+        put(&mut out, &data);
+    }
+}
+
+/// Decode a string into `out`.
+fn string(coder: &Coder, data: &[u8], start: usize, out: &mut Writer) -> Number uses alloc {
+    let bad = Number { ok: false, value: 0, next: start };
+    let size = number(&data, start, 7);
+    if !size.ok || size.value > (data.len() - size.next) as u64 { return bad; }
+    let end = size.next + size.value as usize;
+    if data[start] < 128 {
+        put(&mut out, &data[size.next..end]);
+        return Number { ok: true, value: 0, next: end };
+    }
+    let plain = huffman_code::decode(&coder.code, &data[size.next..end]);
+    match plain {
+        Some(text) => { put(&mut out, &text); Number { ok: true, value: 0, next: end } },
+        None => bad,
+    }
+}
+
+/// Write the entry of the two tables at `index` as a list of one field.
+fn indexed(coder: &Coder, t: &Table, index: u64, out: &mut Writer) -> bool uses alloc {
+    if index == 0 { return false; }
+    if index <= STATIC as u64 {
+        let start = tables::entry(&coder.statics, index as usize - 1);
+        let f = at(&coder.statics, start);
+        put(&mut out, &coder.statics[start..f.end]);
+        return true;
+    }
+    let start = tables::entry(&t.entries, index as usize - 1 - STATIC);
+    if start >= t.entries.len() { return false; }
+    let f = at(&t.entries, start);
+    put(&mut out, &t.entries[start..f.end]);
+    true
+}
+
+/// A literal field (section 6.2). Append it to `out`.
+fn literal(coder: &Coder, t: &mut Table, data: &[u8], start: usize, out: &mut Writer) -> Number uses alloc {
+    let keep = data[start] >= 64;
+    let mut place = number(&data, start, if keep { 6 } else { 4 });
+    if !place.ok { return place; }
+    let mut part = writer();
+    if place.value == 0 {
+        place = string(&coder, &data, place.next, &mut part);
+        if !place.ok { return place; }
+    } else {
+        let mut whole = writer();
+        place.ok = indexed(&coder, &t, place.value, &mut whole);
+        if !place.ok { return place; }
+        let list = built(&mut whole);
+        let f = at(&list, 0);
+        put(&mut part, &list[f.name..f.value]);
+    }
+    let name = built(&mut part);
+    place = string(&coder, &data, place.next, &mut part);
+    if !place.ok { return place; }
+    let value = built(&mut part);
+    lists::add(&mut out, &name, &value);
+    if keep { tables::insert(&mut t, &name, &value); }
+    place
+}
+
+/// Decode a header block into a list of at most `most` bytes, counted as
+/// SETTINGS_MAX_HEADER_LIST_SIZE counts them.
+pub fn decode(coder: &Coder, t: &mut Table, most: usize, block: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut start: usize = 0;
+    let mut total: usize = 0;
+    while start < block.len()
+        decreases block.len() - start
+    {
+        let b = block[start];
+        let mut field = writer();
+        let mut place = Number { ok: false, value: 0, next: start };
+        if b >= 128 {
+            place = number(&block, start, 7);
+            if place.ok { place.ok = indexed(&coder, &t, place.value, &mut field); }
+        } else if b >= 64 || b < 32 {
+            place = literal(&coder, &mut t, &block, start, &mut field);
+        } else {
+            // A size update must come before the fields.
+            if total > 0 { return None; }
+            place = number(&block, start, 5);
+            if place.ok { place.ok = place.value <= 4294967295 && tables::resize(&mut t, place.value as usize); }
+        }
+        if !place.ok || place.next <= start { return None; }
+        let list = built(&mut field);
+        if list.len() > 0 { total += list.len() + 28; }
+        if total > most { return None; }
+        put(&mut out, &list);
+        start = place.next;
+    }
+    std::byte_writer::take(&mut out)
+}
+
+/// Encode a list as a server may: every representation, Huffman strings and
+/// table entries. Without `drawn` an entry is used when it is there, and
+/// nothing is added.
+pub fn encode(coder: &Coder, t: &mut Table, r: &mut Random, drawn: bool, list: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    let mut start: usize = 0;
+    while start < list.len()
+        decreases list.len() - start
+    {
+        let f = at(&list, start);
+        encode_field(&coder, &mut t, &mut r, drawn, &list[f.name..f.value], &list[f.value..f.end], &mut out);
+        start = f.end;
+    }
+    built(&mut out)
+}
+
+/// The index of an entry in both tables, or 0.
+fn index_of(coder: &Coder, t: &Table, name: &[u8], value: &[u8], whole: bool) -> u64 {
+    let first = tables::find(&coder.statics, &name, &value, whole);
+    if first > 0 { return first as u64; }
+    let second = tables::find(&t.entries, &name, &value, whole);
+    if second > 0 { (STATIC + second) as u64 } else { 0 }
+}
+
+fn encode_field(coder: &Coder, t: &mut Table, r: &mut Random, drawn: bool, name: &[u8], value: &[u8], out: &mut Writer)
+    uses alloc
+{
+    let full = index_of(&coder, &t, &name, &value, true);
+    let named = index_of(&coder, &t, &name, &value, false);
+    let mut kind = if full > 0 { INDEXED } else { WITHOUT };
+    let mut packed_name = false;
+    let mut packed_value = false;
+    if drawn {
+        kind = draws::below(&mut r, if full > 0 { 5 } else { 3 });
+        packed_name = draws::chance(&mut r, P50);
+        packed_value = draws::chance(&mut r, P50);
+    }
+    if kind >= INDEXED {
+        put_number(&mut out, full, 7, 128);
+        return;
+    }
+    let mut index = named;
+    if drawn && named > 0 {
+        let used = draws::chance(&mut r, P70);
+        if !used { index = 0; }
+    }
+    if kind == INCREMENTAL { put_number(&mut out, index, 6, 64); }
+    else { put_number(&mut out, index, 4, if kind == NEVER { 16 } else { 0 }); }
+    if index == 0 { put_string(&coder, &mut out, &name, packed_name); }
+    put_string(&coder, &mut out, &value, packed_value);
+    if kind == INCREMENTAL { tables::insert(&mut t, &name, &value); }
+}
+
+/// Change the size of the encoder's table and tell the decoder.
+pub fn update(t: &mut Table, most: usize, out: &mut Writer) uses alloc {
+    let done = tables::resize(&mut t, most);
+    if done { put_number(&mut out, most as u64, 5, 32); }
+}

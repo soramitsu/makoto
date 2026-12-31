@@ -1,0 +1,72 @@
+// Tests of the h2 library against a reference that shares no code with it.
+//
+//   h2_conformance codec SEED ROUNDS [FAULT]
+//   h2_conformance engine SEED SESSIONS [FAULT]
+//   h2_conformance trace codec|engine SEED COUNT
+//
+// FAULT is the number of a call whose answer is damaged, to show that the
+// checks notice. trace writes the calls of the library and the lines that the
+// codec must answer instead of the counts.
+mod vectors;
+mod codec;
+mod scenarios;
+mod errors;
+mod control;
+mod sessions;
+mod engine;
+use lists::equal;
+use std::decimal::argument;
+
+fn argument_is(index: usize, want: &[u8]) -> bool uses env {
+    let mut text = [0u8; 16];
+    let n = os_arg(index, &mut text);
+    n == want.len() as i64 && equal(&text[0..want.len()], &want)
+}
+
+fn missing(index: usize) -> bool uses env {
+    let mut text = [0u8; 1];
+    let n = os_arg(index, &mut text);
+    n == -2
+}
+
+fn fault() -> Option<u64> uses env, alloc {
+    let none = missing(4);
+    if none { return Some(0); }
+    let more = missing(5);
+    if !more { return None; }
+    argument(4, 1000000000)
+}
+
+/// Run the tests that the arguments name. None when they name nothing.
+fn run() -> Option<bool> uses io, alloc, env {
+    let trace = argument_is(1, b"trace");
+    let first: usize = if trace { 2 } else { 1 };
+    let codec = argument_is(first, b"codec");
+    let engine = argument_is(first, b"engine");
+    if !codec && !engine { return None; }
+    let seed = argument(first + 1, 4294967295)?;
+    let count = argument(first + 2, 1000000)?;
+    let mut damaged: u64 = 0;
+    if trace {
+        let ended = missing(5);
+        if !ended { return None; }
+    } else {
+        damaged = fault()?;
+    }
+    let mut out = report::report(trace, damaged);
+    if codec { codec::run(&mut out, seed as u32, count as usize); }
+    else { engine::run(&mut out, seed as u32, count as usize); }
+    let passed = report::summary(&out);
+    Some(passed)
+}
+
+fn main() -> u8 uses io, alloc, env {
+    let done = run();
+    match done {
+        Some(passed) => if passed { 0 } else { 1 },
+        None => {
+            eprint_bytes(b"usage: h2_conformance codec|engine SEED COUNT [FAULT]\n       h2_conformance trace codec|engine SEED COUNT\n");
+            2
+        }
+    }
+}

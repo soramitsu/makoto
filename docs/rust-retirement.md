@@ -170,7 +170,7 @@ compares them. The library suites require local source packages.
 ### Library test tools in other languages
 
 Python, C and JavaScript under `libraries/` outside `studies/`, `REVIEW/`
-and `kasumi_*`. The count was 95 files at `924fb0a69` and is 78 now.
+and `kasumi_*`. The count was 95 files at `924fb0a69` and is 72 now.
 
 | Library | Removed | Current implementation | Kept, with the reason |
 | --- | --- | --- | --- |
@@ -183,6 +183,7 @@ and `kasumi_*`. The count was 95 files at `924fb0a69` and is 78 now.
 | `uuid` | `compare.py` | [compare.sh](../libraries/uuid/conformance/compare.sh) with a [Makoto reference](../libraries/uuid/conformance/reference) that transcribes the parsers of the crate and of Python's `uuid.UUID`, and a [sampler](../libraries/conformance/sample) for sanitizer runs | |
 | `url` | `compare.py` | [compare.sh](../libraries/url/conformance/compare.sh) with a [Makoto reference](../libraries/url/conformance/reference) for the strict profile, the IPv6 parser, the encode sets and the forms | |
 | `conformance/itoa`, `conformance/num_bigint` | `check.py` in each | [Edit table](../libraries/conformance/itoa/controls.tsv) for [controls.sh](../libraries/studies/controls.sh) and [check.sh](../libraries/conformance/num_bigint/check.sh) | |
+| `h2` | `compare.py`, `engine.py`, `h2ref.py`, `rfc_vectors.py`, `interop/curl_capture.py`, `interop/node_interop.py` | [test.sh](../libraries/h2/conformance/test.sh) with a [Makoto reference](../libraries/h2/conformance/common) and [interop/test.sh](../libraries/h2/conformance/interop/test.sh) for curl and Node | `interop/node_server.js`, because Node's nghttp2 is the peer under test |
 
 ## Python tools in formal verification
 

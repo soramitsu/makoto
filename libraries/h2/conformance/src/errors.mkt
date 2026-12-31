@@ -1,0 +1,354 @@
+// Input that must end the connection or a stream, and floods that must stay
+// bounded.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use lists::equal;
+use report::Report;
+use report::check;
+use headers::Coder;
+use client::flush;
+use talk::Talk;
+use talk::answer;
+use talk::connection_error;
+use talk::events_of;
+use talk::expect;
+use talk::faultless;
+use talk::frame;
+use talk::fresh;
+use talk::open;
+use talk::repeated;
+use talk::respond;
+use talk::words;
+use talk::copies;
+use lists::add;
+use lists::built;
+
+/// The first byte of the response's header block, in an open HEADERS frame.
+fn first_byte(k: &Coder, t: &mut Talk, stream: u32) -> Vec<u8> uses alloc {
+    let fields = answer();
+    let block = talk::block(&k, &mut t, &fields);
+    frame(frames::HEADERS, 0, stream, &block[0..1])
+}
+
+fn joined(a: &[u8], b: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    put(&mut out, &a);
+    put(&mut out, &b);
+    built(&mut out)
+}
+
+fn block_limits(r: &mut Report, k: &Coder) uses io, alloc {
+    let mut flood = fresh(&mut r, &k, report::LIMITS);
+    let a = open(&mut r, &k, &mut flood, true);
+    let first = first_byte(&k, &mut flood, a);
+    let empty = repeated(65, frames::CONTINUATION, a, b"");
+    let many = joined(&first, &empty);
+    connection_error(&mut r, &k, &mut flood, &many, 11);
+    let mut large = fresh(&mut r, &k, report::LIMITS);
+    let b = open(&mut r, &k, &mut large, true);
+    let most = copies(0, 16000);
+    let more = copies(0, 1000);
+    let most_frame = frame(frames::HEADERS, 0, b, &most);
+    let more_frame = frame(frames::CONTINUATION, 0, b, &more);
+    let block = joined(&most_frame, &more_frame);
+    connection_error(&mut r, &k, &mut large, &block, 11);
+    let mut between = fresh(&mut r, &k, report::LIMITS);
+    let c = open(&mut r, &k, &mut between, true);
+    let start = first_byte(&k, &mut between, c);
+    let ping = frame(frames::PING, 0, 0, b"12345678");
+    let mixed = joined(&start, &ping);
+    connection_error(&mut r, &k, &mut between, &mixed, 1);
+    let mut whole = fresh(&mut r, &k, report::LIMITS);
+    let bytes = copies(0, 16385);
+    let over = frame(frames::DATA, 0, 1, &bytes);
+    connection_error(&mut r, &k, &mut whole, &over, 6);
+}
+
+/// Frames that report nothing are accepted 10000 times in a row.
+fn idle_floods(r: &mut Report, k: &Coder) uses io, alloc {
+    let mut t = fresh(&mut r, &k, report::LIMITS);
+    let many = repeated(4000, frames::PRIORITY, 1, b"\0\0\0\0\x10");
+    let first = events_of(&mut r, &k, &mut t, &many);
+    let second = events_of(&mut r, &k, &mut t, &many);
+    let mut wanted = writer();
+    events::quiet(&mut wanted, 4000);
+    let want = built(&mut wanted);
+    check(&mut r, t.kind, equal(&first, &want) && equal(&second, &want), b"8000 PRIORITY frames");
+    let rest = repeated(2001, frames::PRIORITY, 1, b"\0\0\0\0\x10");
+    connection_error(&mut r, &k, &mut t, &rest, 11);
+    let mut empty = fresh(&mut r, &k, report::LIMITS);
+    let stream = open(&mut r, &k, &mut empty, true);
+    let fields = answer();
+    let head = respond(&k, &mut empty, stream, &fields, false);
+    let started = events_of(&mut r, &k, &mut empty, &head);
+    let data = repeated(10001, frames::DATA, stream, b"");
+    connection_error(&mut r, &k, &mut empty, &data, 11);
+}
+
+/// Floods of PING and SETTINGS: the answers that wait are bounded, and all
+/// are written.
+fn answered_floods(r: &mut Report, k: &Coder) uses io, alloc {
+    let mut t = fresh(&mut r, &k, report::LIMITS);
+    let mut text = writer();
+    for i in 0u8..50 {
+        let payload = [0u8, 0, 0, 0, 0, 0, 0, i];
+        frames::write(&mut text, frames::PING, 0, 0, &payload);
+    }
+    let pings = built(&mut text);
+    let got = events_of(&mut r, &k, &mut t, &pings);
+    let mut wanted = writer();
+    events::quiet(&mut wanted, 50);
+    let want = built(&mut wanted);
+    check(&mut r, t.kind, equal(&got, &want) && t.client.input.len() == 0, b"50 PINGs");
+    flush(&mut r, &k, &mut t.client);
+    check(&mut r, t.kind, t.client.peer.pings.len() == 0 && t.client.peer.errors == 0, b"unanswered PINGs");
+    // The engine stops after four and asks for a flush.
+    let some = client::step(&mut r, &k, &mut t.client, &pings, false);
+    events::quiet(&mut wanted, 4);
+    let four = built(&mut wanted);
+    check(&mut r, t.kind, equal(&some, &four) && t.client.last == events::FLUSH && t.client.input.len() == 17 * 46,
+        b"PINGs without a flush");
+    let mut s = fresh(&mut r, &k, report::LIMITS);
+    let settings = repeated(40, frames::SETTINGS, 0, b"");
+    let got_settings = events_of(&mut r, &k, &mut s, &settings);
+    for i in 0usize..40 { events::note(&mut wanted, events::SETTINGS, 0, 0); }
+    let forty = built(&mut wanted);
+    expect(&mut r, &s, &got_settings, &forty, b"40 SETTINGS");
+    flush(&mut r, &k, &mut s.client);
+    check(&mut r, s.kind, s.client.peer.unanswered == 0 && s.client.peer.errors == 0, b"unanswered SETTINGS");
+}
+
+pub fn limits(r: &mut Report, k: &Coder) uses io, alloc {
+    block_limits(&mut r, &k);
+    idle_floods(&mut r, &k);
+    answered_floods(&mut r, &k);
+}
+
+/// One frame must end a new connection.
+fn refused(r: &mut Report, k: &Coder, kind: u8, flags: u8, stream: u32, payload: &[u8], code: u32) uses io, alloc {
+    let mut t = fresh(&mut r, &k, report::PROTOCOL);
+    let data = frame(kind, flags, stream, &payload);
+    connection_error(&mut r, &k, &mut t, &data, code);
+}
+
+/// The same with an open stream 1. An `owned` payload ends in the header
+/// block of the response.
+fn refused_open(r: &mut Report, k: &Coder, kind: u8, flags: u8, payload: &[u8], owned: bool, code: u32) uses io, alloc {
+    let mut t = fresh(&mut r, &k, report::PROTOCOL);
+    let stream = open(&mut r, &k, &mut t, false);
+    let mut text = writer();
+    put(&mut text, &payload);
+    if owned {
+        let fields = answer();
+        let block = talk::block(&k, &mut t, &fields);
+        put(&mut text, &block);
+    }
+    let bytes = built(&mut text);
+    let data = frame(kind, flags, 1, &bytes);
+    connection_error(&mut r, &k, &mut t, &data, code);
+}
+
+fn refused_setting(r: &mut Report, k: &Coder, key: u8, value: u32, code: u32) uses io, alloc {
+    let mut t = fresh(&mut r, &k, report::PROTOCOL);
+    let data = talk::set(key, value);
+    connection_error(&mut r, &k, &mut t, &data, code);
+}
+
+/// Responses for a stream that the client did not open.
+fn refused_response(r: &mut Report, k: &Coder, stream: u32) uses io, alloc {
+    let mut t = fresh(&mut r, &k, report::PROTOCOL);
+    let fields = answer();
+    let data = respond(&k, &mut t, stream, &fields, false);
+    connection_error(&mut r, &k, &mut t, &data, 1);
+}
+
+/// DATA above the window of the connection.
+fn refused_window(r: &mut Report, k: &Coder) uses io, alloc {
+    let mut t = fresh(&mut r, &k, report::PROTOCOL);
+    let stream = open(&mut r, &k, &mut t, false);
+    let fields = answer();
+    let head = respond(&k, &mut t, stream, &fields, false);
+    let started = events_of(&mut r, &k, &mut t, &head);
+    let whole = copies(0, 16384);
+    let four = repeated(4, frames::DATA, 1, &whole);
+    let last = frame(frames::DATA, 0, 1, b"\0\0\0\0");
+    let data = joined(&four, &last);
+    connection_error(&mut r, &k, &mut t, &data, 3);
+}
+
+/// Errors of the connection with their codes from RFC 9113.
+pub fn protocol(r: &mut Report, k: &Coder) uses io, alloc {
+    refused_open(&mut r, &k, frames::PUSH, 4, b"\0\0\0\x02", true, 1);
+    refused_setting(&mut r, &k, 2, 1, 1);
+    refused_setting(&mut r, &k, 4, 2147483648, 3);
+    refused_setting(&mut r, &k, 5, 16383, 1);
+    refused_setting(&mut r, &k, 5, 16777216, 1);
+    refused(&mut r, &k, frames::SETTINGS, 0, 0, b"\0\0\0\0\0", 6);
+    refused(&mut r, &k, frames::SETTINGS, 0, 1, b"", 1);
+    refused(&mut r, &k, frames::SETTINGS, 1, 0, b"\0\0\0\0\0\0", 6);
+    refused(&mut r, &k, frames::PING, 0, 0, b"1234567", 6);
+    refused(&mut r, &k, frames::PING, 0, 1, b"12345678", 1);
+    refused(&mut r, &k, frames::GOAWAY, 0, 1, b"\0\0\0\0\0\0\0\0", 1);
+    refused(&mut r, &k, frames::GOAWAY, 0, 0, b"\0\0\0\0\0\0\0", 6);
+    refused(&mut r, &k, frames::WINDOW, 0, 0, b"\0\0\0\0", 1);
+    refused(&mut r, &k, frames::WINDOW, 0, 0, b"\0\0\x01", 6);
+    // One more than 2^31 - 1 - 65535.
+    refused(&mut r, &k, frames::WINDOW, 0, 0, b"\x7f\xff\0\x01", 3);
+    refused_open(&mut r, &k, frames::RESET, 0, b"\0\0\x08", false, 6);
+    refused(&mut r, &k, frames::RESET, 0, 0, b"\0\0\0\x08", 1);
+    refused(&mut r, &k, frames::RESET, 0, 9, b"\0\0\0\x08", 1);
+    refused(&mut r, &k, frames::DATA, 0, 0, b"x", 1);
+    refused(&mut r, &k, frames::DATA, 0, 7, b"x", 1);
+    refused_response(&mut r, &k, 2);
+    refused_response(&mut r, &k, 5);
+    refused_open(&mut r, &k, frames::CONTINUATION, 4, b"", true, 1);
+    refused_open(&mut r, &k, frames::HEADERS, 4, b"\xff\xff\xff\xff\xff\xff\x7f", false, 9);
+    refused_open(&mut r, &k, frames::DATA, frames::PADDED, b"\x05abc", false, 1);
+    refused_window(&mut r, &k);
+    // The first frame must be SETTINGS.
+    let mut t = talk::talk(&mut r, report::PROTOCOL, talk::WINDOW, talk::WINDOW);
+    flush(&mut r, &k, &mut t.client);
+    let ping = frame(frames::PING, 0, 0, b"12345678");
+    connection_error(&mut r, &k, &mut t, &ping, 1);
+}
+
+/// A response that breaks the rules for fields must reset the stream.
+fn bad_response(r: &mut Report, k: &Coder, fields: &[u8]) uses io, alloc {
+    let mut t = fresh(&mut r, &k, report::STREAM);
+    let stream = open(&mut r, &k, &mut t, false);
+    let head = respond(&k, &mut t, stream, &fields, false);
+    let got = events_of(&mut r, &k, &mut t, &head);
+    let want = events::one(events::STREAM_ERROR, stream, 1);
+    expect(&mut r, &t, &got, &want, b"no stream error");
+    flush(&mut r, &k, &mut t.client);
+    was_reset(&mut r, &t, stream, 1);
+    // Frames on their way are ignored, and the table stays the same.
+    let late = frame(frames::DATA, 1, stream, b"late");
+    let good = answer();
+    let next = respond(&k, &mut t, stream, &good, false);
+    let data = joined(&late, &next);
+    let more = events_of(&mut r, &k, &mut t, &data);
+    let mut wanted = writer();
+    events::quiet(&mut wanted, 2);
+    let two = built(&mut wanted);
+    expect(&mut r, &t, &more, &two, b"frames after a reset");
+}
+
+fn was_reset(r: &mut Report, t: &Talk, stream: u32, code: u32) uses io {
+    check(&mut r, t.kind, t.client.peer.resets == 1 && t.client.peer.reset_stream == stream
+        && t.client.peer.reset_code == code, b"the RST_STREAM");
+}
+
+fn status() -> Vec<u8> uses alloc { talk::with(b"", b":status", b"200") }
+
+/// Status 200 and one more field.
+fn bad_field(r: &mut Report, k: &Coder, name: &[u8], value: &[u8]) uses io, alloc {
+    let base = status();
+    let fields = talk::with(&base, &name, &value);
+    bad_response(&mut r, &k, &fields);
+}
+
+fn bad_status(r: &mut Report, k: &Coder, value: &[u8]) uses io, alloc {
+    let fields = talk::with(b"", b":status", &value);
+    bad_response(&mut r, &k, &fields);
+}
+
+/// The events without those of good frames.
+fn faults(list: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    let mut start: usize = 0;
+    while start < list.len()
+        decreases list.len() - start
+    {
+        let e = events::at(&list, start);
+        if e.kind != events::NONE && e.kind != events::HEADERS && e.kind != events::DATA {
+            put(&mut out, &list[start..e.next]);
+        }
+        start = e.next;
+    }
+    built(&mut out)
+}
+
+/// The script must reset stream 1 with this code.
+fn stream_error(r: &mut Report, k: &Coder, script: usize, code: u32) uses io, alloc {
+    let mut t = fresh(&mut r, &k, report::STREAM);
+    let stream = open(&mut r, &k, &mut t, false);
+    let mut text = writer();
+    // Scripts 0, 1 and 2 start with a response.
+    if script < 3 {
+        let fields = answer();
+        let head = respond(&k, &mut t, stream, &fields, false);
+        put(&mut text, &head);
+    }
+    if script == 0 {
+        let trailer = talk::trailer();
+        let open_end = respond(&k, &mut t, stream, &trailer, false);
+        put(&mut text, &open_end);
+    } else if script == 1 {
+        let list = status();
+        let pseudo = respond(&k, &mut t, stream, &list, true);
+        put(&mut text, &pseudo);
+    } else if script == 2 {
+        frames::write(&mut text, frames::DATA, 1, stream, b"");
+        frames::write(&mut text, frames::DATA, 0, stream, b"x");
+    } else if script == 3 {
+        frames::write(&mut text, frames::DATA, 0, stream, b"x");
+    } else if script == 4 {
+        frames::write(&mut text, frames::WINDOW, 0, stream, b"\0\0\0\0");
+    } else if script == 5 {
+        frames::write(&mut text, frames::WINDOW, 0, stream, b"\x7f\xff\0\x01");
+    } else if script == 6 {
+        // The stream depends on itself.
+        let payload = words(stream, b"\x01");
+        frames::write(&mut text, frames::PRIORITY, 0, stream, &payload);
+    } else {
+        frames::write(&mut text, frames::PRIORITY, 0, stream, b"\0\0\0\0");
+    }
+    let data = built(&mut text);
+    let got = events_of(&mut r, &k, &mut t, &data);
+    let found = faults(&got);
+    let want = events::one(events::STREAM_ERROR, stream, code);
+    expect(&mut r, &t, &found, &want, b"no stream error");
+    flush(&mut r, &k, &mut t.client);
+    was_reset(&mut r, &t, stream, code);
+}
+
+/// DATA above the window of the stream, not of the connection.
+fn stream_window(r: &mut Report, k: &Coder) uses io, alloc {
+    let mut t = talk::talk(&mut r, report::STREAM, talk::WINDOW, 1048576);
+    talk::greet(&mut r, &k, &mut t, talk::WINDOW, b"");
+    let stream = open(&mut r, &k, &mut t, false);
+    let fields = answer();
+    let head = respond(&k, &mut t, stream, &fields, false);
+    let started = events_of(&mut r, &k, &mut t, &head);
+    let whole = copies(0, 16384);
+    let three = repeated(3, frames::DATA, stream, &whole);
+    let rest = frame(frames::DATA, 0, stream, &whole[0..16383]);
+    let most = joined(&three, &rest);
+    let over = frame(frames::DATA, 0, stream, b"\0\0");
+    let data = joined(&most, &over);
+    let got = events_of(&mut r, &k, &mut t, &data);
+    let last = events::last(&got);
+    check(&mut r, t.kind, last.kind == events::STREAM_ERROR && last.code == 3, b"DATA above the stream's window");
+}
+
+pub fn streams(r: &mut Report, k: &Coder) uses io, alloc {
+    bad_field(&mut r, &k, b"Content-Type", b"x");
+    let no_status = talk::with(b"", b"content-type", b"x");
+    bad_response(&mut r, &k, &no_status);
+    bad_field(&mut r, &k, b":status", b"200");
+    let field = talk::with(b"", b"a", b"b");
+    let late_status = talk::with(&field, b":status", b"200");
+    bad_response(&mut r, &k, &late_status);
+    bad_field(&mut r, &k, b":path", b"/");
+    bad_field(&mut r, &k, b"connection", b"close");
+    bad_field(&mut r, &k, b"te", b"gzip");
+    bad_status(&mut r, &k, b"101");
+    bad_status(&mut r, &k, b"2x0");
+    bad_field(&mut r, &k, b"a", b"b\nc");
+    bad_field(&mut r, &k, b"a", b" b");
+    let codes = [1u32, 1, 5, 1, 1, 3, 1, 6];
+    let order = [0usize, 1, 3, 2, 4, 5, 6, 7];
+    for i in 0usize..8 { stream_error(&mut r, &k, order[i], codes[order[i]]); }
+    stream_window(&mut r, &k);
+}

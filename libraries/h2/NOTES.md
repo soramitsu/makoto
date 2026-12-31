@@ -133,7 +133,7 @@ Beyond freedom from out-of-bounds access and overflow everywhere, the contracts 
 
 - `h2_frame::write_head` ensures the length, type and flags octets but not the four stream
   octets: the full set exceeded the checker's "sequence read facts" limit. The stream
-  octets are covered by the conformance harness (`frame-parse`, engine output checker).
+  octets are covered by the conformance tests (`frame-parse`, engine output checker).
 - `huffman::decode` ensures the output bound (`n <= lim - at`, `5n <= 8 len`) but not
   functional equality with the code table; RFC 7541 C.4/C.6, 400 random encodings and
   real nghttp2 output cover it.
@@ -178,37 +178,42 @@ Beyond freedom from out-of-bounds access and overflow everywhere, the contracts 
 
 ## Conformance and interop
 
-All commands from `libraries/h2` with
-`K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu` and
-`PY=/opt/homebrew/bin/python3.12`.
+Build the self-hosted tools, then run from the repository root:
 
-```
-$K --package . check                       # library, nothing open
-$K --package . test --native               # examples, interpreter vs native
-$K --package conformance/harness build     # harness binary (proves the library again)
-$PY -B conformance/compare.py              # HPACK, Huffman, frames vs h2ref.py
-$PY -B conformance/engine.py               # connection engine vs a scripted server
-$PY -B conformance/interop/curl_capture.py # curl (nghttp2) client frames and HPACK
-$PY -B conformance/interop/node_interop.py         # Node http2 server, h2c
-$PY -B conformance/interop/node_interop.py --tls   # same over TLS 1.3, ALPN h2, mTLS
+```sh
+sh libraries/h2/conformance/test.sh          # HPACK, Huffman, frames and the engine
+sh libraries/h2/conformance/interop/test.sh  # curl and Node on 127.0.0.1
+sh libraries/h2/conformance/test.sh engine 99 200  # other random sessions
 ```
 
-Results on 2026-12-18 (all exit status 0):
+`BIN` selects the directory of the tools and `SANITIZE=1` adds the address and undefined
+behaviour sanitizers. The library's contracts are checked while the tests run.
 
-| command | category | agree / pass | disagree / fail |
+The reference in `conformance/common` reads and writes HPACK, Huffman codes and frames, and
+the program in `conformance/src` plays the server. Neither shares code with the library.
+Interop keeps `node_server.js`, because Node's nghttp2 is the peer under test, and it needs
+curl, Node and OpenSSL.
+
+| command | category | pass | fail |
 |---|---|---|---|
-| compare.py (default, seed 7, 300 rounds) | rfc7541-C (C.2.1-C.6.3, every block) | 16 | 0 |
+| test.sh, `codec 7 300` | rfc7541-C (C.2.1-C.6.3, every block) | 16 | 0 |
 | | hpack-decode-random | 1063 | 0 |
 | | hpack-malformed-accepted / rejected | 184 / 716 | 0 |
 | | hpack-encode-roundtrip / no-huffman | 300 / 162 | 0 |
 | | huffman-encode / decode-valid / decode-invalid | 600 / 410 / 190 | 0 |
 | | frame-parse (padding, priority, partial frames) | 300 | 0 |
-| engine.py (seed 11, 200 sessions) | exchange, continuation, limits, protocol errors, stream errors, flow, control, partial | 473 | 0 |
+| test.sh, `engine 11 200` | exchange, continuation, limits, protocol errors, stream errors, flow, control, partial | 473 | 0 |
 | | random sessions (events) / client output checker | 1733 / 200 | 0 |
-| engine.py (seed 99, 200 sessions) | random sessions / client output checker | 1702 / 200 | 0 |
-| curl_capture.py (curl 8.7.1, nghttp2 1.69.0) | frames, 4 HPACK blocks with dynamic-table references, values | 27 | 0 |
-| node_interop.py (Node 26.14.0, nghttp2 1.71.0) | h2c | 65 | 0 |
-| node_interop.py --tls | TLS 1.3, ALPN h2, client certificate verified | 67 | 0 |
+| `test.sh engine 99 200` | random sessions / client output checker | 1702 / 200 | 0 |
+| interop/test.sh, curl 8.14.1 (nghttp2 1.69.0) | frames, 4 HPACK blocks with dynamic-table references, values | 27 | 0 |
+| interop/test.sh, Node 26.15.1 (nghttp2 1.71.0) | h2c | 65 | 0 |
+| | TLS 1.3, ALPN h2, client certificate verified | 67 | 0 |
+
+`test.sh` also checks that a damaged answer to a call of the library is noticed. It pins the
+SHA-256 of every call and expected answer of both default runs. The digests were taken from
+`conformance/compare.py`, `engine.py`, `h2ref.py` and `rfc_vectors.py` at revision `924fb0a69`,
+which this program replaced. It draws the same cases as Python's `random.Random` with the same
+seed.
 
 What the engine tests cover: preface and SETTINGS exchange with ACK; responses with
 headers, DATA (padded), gRPC trailers and trailers-only responses; interim 1xx; header
@@ -242,8 +247,7 @@ The Huffman code lengths were transcribed from the Rust `h2` crate's table and c
 independently: the code is canonical, its Kraft sum is exactly 1, the RFC 7541 C.4 and
 C.6 vectors decode, and real nghttp2 output decodes. The Makoto program in
 [`../generators/h2`](../generators/h2/README.md) writes the tables. On 2026-12-30 it
-replaced `conformance/gen_tables.py`, which read them from `h2ref.py`, after matching its
-output byte for byte. Its test pins the digests of that output.
+replaced a Python generator after matching its output byte for byte. Its test pins the digests of that output.
 
 ## Checker and compiler limits met (with minimal reproductions)
 
@@ -286,7 +290,7 @@ Profile `makoto-linear/4`, compiler `target/head-d5d61bd/kamotsu`.
    bind it with `let` first.
 9. **Loop exits.** A `while a && b` loop's exit condition is not available as a fact for
    a postcondition; `hpack::make_room` re-tests after the loop.
-10. **0.2 front-end rules met in the harness:** no string values (`if c { "a" } else
+10. **0.2 front-end rules met in the first test program:** no string values (`if c { "a" } else
     { "b" }` and `&str` parameters are refused with E0216; use statements and byte
     arrays) and no array longer than 65535 elements (E0403).
 11. **Examples are checked against the contract, not the body.** Two `hpack` examples
@@ -295,7 +299,7 @@ Profile `makoto-linear/4`, compiler `target/head-d5d61bd/kamotsu`.
     corrected; every example now states the observed outcome.
 12. **Interactive standard output.** `print_str("...\n")` does not flush; only
     `println()` does. A driver talking to another process line by line must end every
-    line with `println()` (the harness does).
+    line with `println()`.
 13. **Wall time.** All checks on the machine share the witness cache lock
     (`~/.cache/kamotsu/witnesses/v2`); with other lanes running, a library check that
     needs about 2.5 minutes of CPU took 25 minutes of wall time.
@@ -324,8 +328,8 @@ Profile `makoto-linear/4`, compiler `target/head-d5d61bd/kamotsu`.
    reset the stream with PROTOCOL_ERROR), as RFC 9113 §8.2 requires. Kasumi must comply.
 6. **GOAWAY** forgets streams above the last stream identifier without a per-stream
    event; the driver retries them using the identifier in `EV_GOAWAY`.
-7. **The harness is part of the evidence.** `conformance/harness` is a binary package
-   with `io` capability depending on the library; it is built, not shipped.
+7. **The test programs are part of the evidence.** `conformance` and `conformance/interop`
+   are binary packages depending on the library; they are built, not shipped.
 
 ## Manifest grant added by the coordinator (2026-12-18)
 

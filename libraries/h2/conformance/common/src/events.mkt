@@ -1,0 +1,100 @@
+// Events of the engine as bytes, so that lists of them can be compared: the
+// kind, the stream, the code, whether the stream ended, and the size and
+// bytes of the data or the header list.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+
+use frames::word;
+use lists::built;
+
+pub const NONE: u8 = 1;
+pub const HEADERS: u8 = 2;
+pub const TRAILERS: u8 = 3;
+pub const DATA: u8 = 4;
+pub const RESET: u8 = 5;
+pub const GOAWAY: u8 = 6;
+pub const SETTINGS: u8 = 7;
+pub const WINDOW: u8 = 8;
+pub const PONG: u8 = 9;
+pub const STREAM_ERROR: u8 = 10;
+pub const CONNECTION_ERROR: u8 = 11;
+pub const CLOSED: u8 = 12;
+pub const FLUSH: u8 = 13;
+
+/// An event and the range of its data.
+#[derive(Copy)]
+pub struct Event {
+    pub kind: u8,
+    pub stream: u32,
+    pub code: u32,
+    pub end: bool,
+    pub start: usize,
+    pub next: usize,
+}
+
+pub fn add(out: &mut Writer, kind: u8, stream: u32, code: u32, end: bool, data: &[u8]) uses alloc {
+    let mut head = [0u8; 13];
+    head[0] = kind;
+    frames::store_word(&mut head, 1, stream);
+    frames::store_word(&mut head, 5, code);
+    frames::store_word(&mut head, 9, data.len() as u32 * 2 + (if end { 1 } else { 0 }));
+    put(&mut out, &head);
+    if data.len() > 0 { put(&mut out, &data); }
+}
+
+/// An event without data.
+pub fn note(out: &mut Writer, kind: u8, stream: u32, code: u32) uses alloc {
+    add(&mut out, kind, stream, code, false, b"");
+}
+
+/// The frames that report nothing.
+pub fn quiet(out: &mut Writer, count: usize) uses alloc {
+    for i in 0usize..count { note(&mut out, NONE, 0, 0); }
+}
+
+/// A list of one event without data.
+pub fn one(kind: u8, stream: u32, code: u32) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    note(&mut out, kind, stream, code);
+    built(&mut out)
+}
+
+/// A list of one event with data.
+pub fn full(kind: u8, stream: u32, end: bool, data: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = writer();
+    add(&mut out, kind, stream, 0, end, &data);
+    built(&mut out)
+}
+
+pub fn at(list: &[u8], start: usize) -> Event {
+    let last = word(&list, start + 9);
+    Event {
+        kind: list[start], stream: word(&list, start + 1), code: word(&list, start + 5), end: last % 2 == 1,
+        start: start + 13, next: start + 13 + (last / 2) as usize,
+    }
+}
+
+/// The last event, or one of kind 0.
+pub fn last(list: &[u8]) -> Event {
+    let mut found = Event { kind: 0, stream: 0, code: 0, end: false, start: 0, next: 0 };
+    while found.next < list.len()
+        decreases list.len() - found.next
+    {
+        found = at(&list, found.next);
+    }
+    found
+}
+
+/// The first event of a kind from `start` on, or one of kind 0.
+pub fn find(list: &[u8], kind: u8, start: usize) -> Event {
+    let mut next = start;
+    while next < list.len()
+        decreases list.len() - next
+    {
+        let e = at(&list, next);
+        if e.kind == kind { return e; }
+        next = e.next;
+    }
+    Event { kind: 0, stream: 0, code: 0, end: false, start: 0, next: list.len() }
+}

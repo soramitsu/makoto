@@ -1,0 +1,88 @@
+// The h2 library against other implementations on 127.0.0.1.
+//
+//   h2_interop curl READY FIELDS
+//       listen, write the port to the new file READY, and serve one curl
+//       that sends the header fields in the file FIELDS
+//   h2_interop node PORT LOG [CA CERTIFICATE KEY]
+//       talk to node_server.js on PORT, which writes to the file LOG, over
+//       TLS when three PEM files are given
+mod link;
+mod capture;
+mod node;
+use report::Report;
+use report::check;
+use lists::equal;
+use std::decimal::argument;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+fn argument_is(index: usize, want: &[u8]) -> bool uses env {
+    let mut text = [0u8; 16];
+    let n = os_arg(index, &mut text);
+    n == want.len() as i64 && equal(&text[0..want.len()], &want)
+}
+
+/// The number of arguments, at most 9.
+fn arguments() -> usize uses env {
+    let mut text = [0u8; 1];
+    for i in 1usize..10 {
+        let n = os_arg(i, &mut text);
+        if n == -2 { return i - 1; }
+    }
+    9
+}
+
+fn curl(r: &mut Report) -> Option<()> uses io, env, fs, net, time, alloc {
+    let ready = path_argument(2)?;
+    let fields = read_argument(3, 65536)?;
+    let coder = headers::coder();
+    let served = capture::run(&mut r, &coder, &ready, &fields);
+    if !served { check(&mut r, report::CURL_CAPTURE, false, b"curl was not served"); }
+    Some(())
+}
+
+/// Start TLS with the certificate files of the arguments 4 to 6.
+fn secure(handle: i64) -> Option<bool> uses env, fs, net, time, alloc {
+    let ca = read_argument(4, 65536)?;
+    let certificate = read_argument(5, 65536)?;
+    let key = read_argument(6, 65536)?;
+    let until = link::after(20000);
+    let up = os_tls_client(handle, b"localhost", 9, &ca, &certificate, &key, b"\x02h2", until);
+    let mut name = [0u8; 16];
+    let size = os_tls_alpn(handle, &mut name);
+    Some(up == 0 && size == 2 && equal(&name[0..2], b"h2"))
+}
+
+fn node(r: &mut Report, tls: bool) -> Option<()> uses io, env, fs, net, time, alloc {
+    let port = argument(2, 65535)?;
+    let handle = os_connect(b"127.0.0.1", 9, port as u16, 20000);
+    let mut ready = handle > 0;
+    if tls && ready {
+        ready = secure(handle)?;
+        check(&mut r, report::NODE, ready, b"no TLS 1.3 connection with h2");
+    }
+    if !ready {
+        check(&mut r, report::NODE, false, b"no connection to Node");
+        return Some(());
+    }
+    let coder = headers::coder();
+    node::run(&mut r, &coder, handle, port, tls);
+    let closed = os_net_close(handle);
+    Some(())
+}
+
+fn main() -> u8 uses io, env, fs, net, time, alloc {
+    let mut r = report::report(false, 0);
+    let count = arguments();
+    let captured = argument_is(1, b"curl");
+    let talked = argument_is(1, b"node");
+    let mut done: Option<()> = None;
+    if captured && count == 3 { done = curl(&mut r); }
+    if talked && (count == 3 || count == 6) { done = node(&mut r, count == 6); }
+    if done == None {
+        eprint_bytes(b"usage: h2_interop curl READY FIELDS\n       h2_interop node PORT LOG [CA CERTIFICATE KEY]\n");
+        return 2;
+    }
+    let passed = report::summary(&r);
+    if passed { 0 } else { 1 }
+}
