@@ -126,7 +126,7 @@ comparison of source identities and observations. Check the packet
 digest separately to authenticate the report. Offline comparison
 does not execute C or establish its compilation history.
 
-The [paired projection](regenerated_projection.py) checks the old
+The [paired projection](regenerated_projection.sh) checks the old
 and new `v8_base.sail`, archived C and pinned fresh C. It requires the
 [binding ledger](helper_bindings/README.md) for renamed C helpers and
 their scratch lifetimes. The [proof replay](regenerated_replay.sh)

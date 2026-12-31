@@ -2,6 +2,8 @@
 # Read each request and compare the tree or refusal with the answer of the
 # retired Python reader.
 set -eu
+# bash clears set -e in command substitutions unless it runs in POSIX mode.
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 # sh can end with status 0 at an unset variable. Only a complete run

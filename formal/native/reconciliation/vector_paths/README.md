@@ -2,7 +2,8 @@
 
 Run `sh formal/native/reconciliation/vector_paths/test.sh` with Kamotsu
 from this checkout. Each [request](src/cases.mkt) names an observation
-for the Capstone and Z3 hosts. A successful replay checks the full
+for the [entry and step proof](../vector_proof/README.md) or for the
+scalar host with Capstone and Z3. A successful replay checks the full
 ordered response. Follow the [live commands](../grouped-arm64.md#reproduction)
 to regenerate those observations.
 

@@ -1,0 +1,786 @@
+use std::byte_writer::Writer;
+use access_state::State;
+use access_state::blank_state;
+use access_state::copied;
+use access_state::postpone;
+use access_state::resume;
+use access_state::pending;
+use access_state::refuse;
+use access_state::held;
+use access_state::hold;
+use access_state::present;
+use access_state::forget;
+use access_state::store;
+use access_state::load;
+use access_state::release;
+use access_state::untouched;
+use access_state::unconditional;
+use access_state::require;
+use access_state::feasible;
+use access_state::payload;
+use instruction_effects::Effect;
+use access_walk::Bindings;
+use access_walk::Place;
+use access_walk::walk;
+use access_walk::declare;
+use access_walk::offset;
+use access_walk::bind;
+use access_walk::known;
+use access_walk::evaluate;
+use access_walk::original;
+use access_walk::record;
+use access_walk::row;
+use access_walk::stride;
+use instruction_effects::change;
+use solver_session::simplify;
+use solver_terms::Terms;
+use solver_terms::literal;
+use solver_terms::variable;
+use solver_terms::apply;
+use solver_terms::pair;
+use solver_terms::unary;
+use solver_terms::extract;
+use solver_terms::argument;
+use solver_terms::constant;
+use solver_terms::width;
+use solver_terms::is;
+use std::little_endian::load32;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::byte_writer::finish;
+use std::bytes::append;
+
+const SP: usize = 31;
+const NZCV: usize = 64;
+const PC: usize = 65;
+const CLOSURE: u64 = 12416;
+const ADAPTER: u64 = 67980;
+const PANIC: u64 = 285560;
+const BATCH: u64 = 281040;
+const TOTAL: u64 = 1000000;
+const CHUNK: u64 = 65535;
+const SITE: usize = 65536;
+
+// One or two exits in the order of the branch term.
+#[derive(Copy)]
+struct Exits { count: usize, target: usize, taken: usize, other: usize, denied: usize }
+
+fn push(list: &mut Vec<usize>, value: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,value);
+    Some(())
+}
+
+fn fail(c: &mut Caller, text: &[u8]) -> Option<()> uses alloc {
+    let bad = refuse(&mut c.w.p,&text)?;
+    None
+}
+
+fn word(t: &mut Terms, value: u64) -> Option<usize> uses alloc { literal(&mut t,value,64) }
+
+fn plus(t: &mut Terms, a: usize, value: u64) -> Option<usize> uses alloc {
+    let b = word(&mut t,value)?;
+    pair(&mut t,b"bvadd",a,b)
+}
+
+fn equals(t: &mut Terms, list: &mut Vec<usize>, a: usize, b: usize) -> Option<()> uses alloc {
+    let same = pair(&mut t,b"=",a,b)?;
+    push(&mut list,same)
+}
+
+fn number_of(t: &mut Terms, list: &mut Vec<usize>, a: usize, value: u64) -> Option<()> uses alloc {
+    let b = word(&mut t,value)?;
+    equals(&mut t,&mut list,a,b)
+}
+
+// A register that holds a stack address.
+fn anchored(c: &mut Caller, list: &mut Vec<usize>, a: usize, at: u64) -> Option<()> uses alloc {
+    let place = plus(&mut c.w.p.s.terms,c.w.stack,at)?;
+    equals(&mut c.w.p.s.terms,&mut list,a,place)
+}
+
+fn claim(c: &mut Caller, s: &State, list: &[usize], reason: &[u8]) -> Option<()> uses alloc,io {
+    let all = apply(&mut c.w.p.s.terms,b"and",&list,0,0)?;
+    require(&mut c.w.p,&s.facts,all,&reason)
+}
+
+pub fn caller() -> Caller {
+    Caller { w:walk(), capture:0, header:0, output:0, lengths:vec_new(), ledger:vec_new(),
+        count:0, status:0, calls:0, failures:0, success:0, guards:0 }
+}
+
+fn prepare(c: &mut Caller) -> Option<()> uses alloc {
+    declare(&mut c.w)?;
+    c.capture = variable(&mut c.w.p.s.terms,b"capture",64)?;
+    c.header = variable(&mut c.w.p.s.terms,b"header",64)?;
+    c.output = variable(&mut c.w.p.s.terms,b"output",64)?;
+    let mut lengths: Vec<usize> = vec_new();
+    for i in 0usize..c.w.lengths.len() { push(&mut lengths,c.w.lengths[i])?; }
+    c.lengths = lengths;
+    Some(())
+}
+
+// Offsets have a bias to sort them as signed numbers.
+fn seen(c: &mut Caller, adapter: bool, kind: usize, at: i64, size: usize, writes: bool) -> Option<()> uses alloc {
+    if at < -1024 || at > 1024 || size > 64 || c.w.p.pc >= SITE { return None; }
+    let site = c.w.p.pc+(if adapter { 0 } else { SITE });
+    let place = (at+1048576) as usize;
+    let shape = 2*size+(if writes { 1usize } else { 0 });
+    let access = [site,kind,place,shape];
+    record(&mut c.w,access)
+}
+
+fn tuple(dest: usize) -> i64 {
+    let slots = [2i64,1,4,3,6,5,9,8,0,7,11,10];
+    if dest < 12 { slots[dest] } else { 0 }
+}
+
+fn outside(c: &mut Caller, adapter: bool, at: i64) -> Option<()> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"out of frame ('");
+    if adapter { put(&mut out,b"adapter"); } else { put(&mut out,b"closure"); }
+    put(&mut out,b"', ");
+    number(&mut out,c.w.p.pc as u64);
+    put(&mut out,b"): ");
+    integer(&mut out,at);
+    let text = finish(out)?;
+    fail(&mut c,&text)
+}
+
+fn publish(c: &mut Caller, s: &mut State, adapter: bool, address: usize, value: usize, size: usize) -> Option<()> uses alloc,io {
+    let output = c.output;
+    let at = offset(&mut c.w,address,output)?;
+    let aligned = !adapter && at.known && size == 8 && at.at >= 0 && at.at <= 88 && at.at % 8 == 0;
+    let dest = if aligned { (at.at/8) as usize } else { 0 };
+    let mask = 1usize <<% ((dest % 12) as u32);
+    if !aligned || dest >= 12 || s.written & mask != 0 { fail(&mut c,b"output escape or overlap")?; return None; }
+    let cell = load(&mut c.w.p,&s,160 +% 8 *% tuple(dest),8)?;
+    let same = pair(&mut c.w.p.s.terms,b"=",value,cell)?;
+    require(&mut c.w.p,&s.facts,same,b"tuple permutation")?;
+    s.written = s.written | mask;
+    seen(&mut c,adapter,2,8*(dest as i64),size,true)
+}
+
+fn fetch(c: &mut Caller, b: &mut Bindings, adapter: bool, address: usize, value: usize, size: usize) -> Option<()> uses alloc,io {
+    if !adapter {
+        let capture = c.capture;
+        let at = offset(&mut c.w,address,capture)?;
+        if at.known && at.at == 0 && size == 8 {
+            known(&mut b,value,c.header)?;
+            return seen(&mut c,adapter,0,0,size,false);
+        }
+    }
+    let header = c.header;
+    let at = offset(&mut c.w,address,header)?;
+    let fits = adapter && at.known && at.at >= 0 && at.at < 192 && size == 8;
+    let place = if fits { at.at as usize } else { 0 };
+    if !fits || (place%24 != 8 && place%24 != 16) {
+        fail(&mut c,b"unexpected vector header read")?;
+        return None;
+    }
+    let j = place/24;
+    if j >= c.lengths.len() || j >= c.w.columns.len() { return None; }
+    known(&mut b,value,if place%24 == 8 { c.w.columns[j] } else { c.lengths[j] })?;
+    seen(&mut c,adapter,1,at.at,size,false)
+}
+
+fn data(c: &mut Caller, s: &mut State, e: &Effect, b: &mut Bindings, level: i64, adapter: bool) -> Option<()> uses alloc,io {
+    for i in 0usize..e.writes.len() {
+        if i >= e.addresses.len() || i >= e.values.len() || i >= e.writes.len() { return None; }
+        let writes = e.writes[i] != 0;
+        let term = e.values[i];
+        let bits = width(&c.w.p.s.terms,term)?;
+        let size = bits/8;
+        if size == 0 || size > 64 { return None; }
+        let address = evaluate(&mut c.w,&b,e.addresses[i])?;
+        let stack = c.w.stack;
+        let at = offset(&mut c.w,address,stack)?;
+        if at.known {
+            let high = if adapter { 160i64 } else { 336 };
+            let wide = size as i64;
+            if level > at.at || at.at < -1024 || at.at > 1024 || at.at+wide > high || at.at % wide != 0 {
+                outside(&mut c,adapter,at.at)?;
+                return None;
+            }
+            if writes {
+                let value = evaluate(&mut c.w,&b,term)?;
+                store(&mut c.w.p,&mut s,at.at,value)?;
+            } else {
+                let value = load(&mut c.w.p,&s,at.at,size)?;
+                known(&mut b,term,value)?;
+            }
+            seen(&mut c,adapter,3,at.at,size,writes)?;
+        } else if writes {
+            let value = evaluate(&mut c.w,&b,term)?;
+            publish(&mut c,&mut s,adapter,address,value,size)?;
+        } else { fetch(&mut c,&mut b,adapter,address,term,size)?; }
+    }
+    Some(())
+}
+
+fn visit(c: &mut Caller, at: usize) -> Option<()> uses alloc {
+    if at >= 1048576 { return None; }
+    if c.w.visited.len() <= at {
+        for i in c.w.visited.len()..at+1 { push(&mut c.w.visited,0)?; }
+    }
+    if at >= c.w.visited.len() { return None; }
+    c.w.visited[at] = 1;
+    Some(())
+}
+
+fn instruction(c: &mut Caller, s: &mut State, raw: &[u8], pc: usize, adapter: bool) -> Option<Exits> uses alloc,io {
+    c.w.p.pc = pc;
+    if pc >= raw.len()/4 || pc >= 1024 { fail(&mut c,b"invalid caller PC")?; return None; }
+    visit(&mut c,2*pc+(if adapter { 1 } else { 0 }))?;
+    let e = access_walk::instruction(&mut c.w,&raw,if adapter { ADAPTER } else { CLOSURE },pc)?;
+    let mut b = bind(&mut c.w,&s,&e,b"dead caller register at ",false)?;
+    let stack = c.w.stack;
+    let top = held(&s,SP)?;
+    let start = offset(&mut c.w,top,stack)?;
+    if !start.known || start.at < -1024 || start.at > 1024 { return None; }
+    let mut fixed = true;
+    let mut lowered = start.at;
+    let after = match change(&e,SP) { Some(a) => a, None => usize::MAX, };
+    if after != usize::MAX {
+        let moved = evaluate(&mut c.w,&b,after)?;
+        let place = offset(&mut c.w,moved,stack)?;
+        fixed = place.known;
+        lowered = place.at;
+    }
+    let low = if adapter { 0i64 } else { 160 };
+    let high = if adapter { 160i64 } else { 336 };
+    if !fixed || lowered < low || lowered > high || lowered % 16 != 0 {
+        fail(&mut c,b"misaligned caller SP")?;
+        return None;
+    }
+    data(&mut c,&mut s,&e,&mut b,if lowered < start.at { lowered } else { start.at },adapter)?;
+    for i in 0usize..e.changes.len() {
+        if i >= e.changes.len() { return None; }
+        let key = e.changes[i];
+        if key != PC {
+            let expression = change(&e,key)?;
+            let value = evaluate(&mut c.w,&b,expression)?;
+            hold(&mut s,key,value)?;
+        }
+    }
+    if lowered > start.at {
+        let gone = release(&mut s,start.at,lowered);
+        if !gone { return None; }
+    }
+    let target = change(&e,PC)?;
+    exits(&mut c,&b,target,e.conditional)
+}
+
+fn exits(c: &mut Caller, b: &Bindings, target: usize, conditional: bool) -> Option<Exits> uses alloc,io {
+    if !conditional {
+        let to = evaluate(&mut c.w,&b,target)?;
+        let always = literal(&mut c.w.p.s.terms,1,0)?;
+        return Some(Exits { count:1, target:to, taken:always, other:to, denied:always });
+    }
+    if !is(&c.w.p.s.terms,target,b"ite") { fail(&mut c,b"unknown branch")?; return None; }
+    let guard = argument(&c.w.p.s.terms,target,0)?;
+    let yes = argument(&c.w.p.s.terms,target,1)?;
+    let no = argument(&c.w.p.s.terms,target,2)?;
+    let taken = evaluate(&mut c.w,&b,guard)?;
+    let denied = unary(&mut c.w.p.s.terms,b"not",taken)?;
+    let other = simplify(&mut c.w.p.s,denied)?;
+    Some(Exits { count:2, target:yes, taken:taken, other:no, denied:other })
+}
+
+fn position(c: &mut Caller, target: usize, base: u64) -> Option<i64> uses alloc,io {
+    let start = word(&mut c.w.p.s.terms,base)?;
+    let at = offset(&mut c.w,target,start)?;
+    if !at.known || at.at % 4 != 0 { fail(&mut c,b"non-local continuation")?; return None; }
+    Some(at.at/4)
+}
+
+fn possible(c: &mut Caller, s: &State, reason: &[u8]) -> Option<()> uses alloc,io {
+    let some = feasible(&mut c.w.p,&s.facts)?;
+    if !some { return fail(&mut c,&reason); }
+    Some(())
+}
+
+fn saved_key(i: usize) -> usize { if i < 13 { 18+i } else { 27 +% i } }
+
+fn started(c: &mut Caller, at: u64) -> Option<State> uses alloc {
+    let mut s = blank_state()?;
+    for i in 0usize..21 {
+        let a = original(&c.w,saved_key(i))?;
+        hold(&mut s,saved_key(i),a)?;
+    }
+    let top = plus(&mut c.w.p.s.terms,c.w.stack,at)?;
+    hold(&mut s,SP,top)?;
+    Some(s)
+}
+
+fn marked(history: &[u8], pc: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = std::bytes::copy(&history)?;
+    if pc >= out.len() { return None; }
+    out[pc] = 1;
+    Some(out)
+}
+
+fn unseen(count: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..count {
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,0);
+    }
+    Some(out)
+}
+
+// The guard refuses a target before the adapter in another way than one
+// after it.
+const BEFORE: usize = 1025;
+
+fn below(at: i64) -> usize { if at < 0 { BEFORE } else if at >= 1024 { 1024 } else { at as usize } }
+
+// The adapter rejects exactly the ranges outside the columns, before it
+// writes anything.
+fn guard(c: &mut Caller, code: &[u8]) -> Option<()> uses alloc,io {
+    let lo = variable(&mut c.w.p.s.terms,b"lo",64)?;
+    let hi = variable(&mut c.w.p.s.terms,b"hi",64)?;
+    if c.lengths.len() != 8 || c.w.lengths.len() != 8 { return None; }
+    let mut claims: Vec<usize> = vec_new();
+    let ordered = pair(&mut c.w.p.s.terms,b"bvule",lo,hi)?;
+    push(&mut claims,ordered)?;
+    let span = pair(&mut c.w.p.s.terms,b"bvsub",hi,lo)?;
+    let limit = word(&mut c.w.p.s.terms,CHUNK)?;
+    let small = pair(&mut c.w.p.s.terms,b"bvule",span,limit)?;
+    push(&mut claims,small)?;
+    if c.w.lengths.len() == 0 { return None; }
+    let rows = c.w.lengths[0];
+    let inside = pair(&mut c.w.p.s.terms,b"bvule",hi,rows)?;
+    push(&mut claims,inside)?;
+    for i in 1usize..8 {
+        if i >= c.lengths.len() { return None; }
+        let length = c.lengths[i];
+        equals(&mut c.w.p.s.terms,&mut claims,length,rows)?;
+    }
+    let valid = apply(&mut c.w.p.s.terms,b"and",&claims,0,0)?;
+    let mut first = started(&mut c,160)?;
+    let top = held(&first,SP)?;
+    hold(&mut first,0,top)?;
+    hold(&mut first,1,c.header)?;
+    hold(&mut first,2,lo)?;
+    hold(&mut first,3,hi)?;
+    let blank = unseen(1024)?;
+    let mut todo: Vec<usize> = vec_new();
+    let mut live = postpone(&mut todo,0,&first,&blank,0)?;
+    for fuel in 0usize..1048576 {
+        if live == 0 { return Some(()); }
+        let mut s = resume(&todo,live)?;
+        let job = pending(&todo,live)?;
+        live = job.depth;
+        let pc = job.pc;
+        let past = std::bytes::copy(&job.history)?;
+        if pc < past.len() { if past[pc] != 0 { fail(&mut c,b"guard loop")?; return None; } }
+        if pc == 34 {
+            let kept = present(&mut c.w.p,&s,9)?;
+            let mut list: Vec<usize> = vec_new();
+            push(&mut list,valid)?;
+            equals(&mut c.w.p.s.terms,&mut list,kept,span)?;
+            claim(&mut c,&s,&list,b"range validation")?;
+            possible(&mut c,&s,b"inconsistent guard success")?;
+            c.guards = c.guards +% 1;
+        } else {
+            if pc > 34 && pc != 75 && pc != 76 && pc != BEFORE { fail(&mut c,b"unknown guard exit")?; return None; }
+            let next = instruction(&mut c,&mut s,&code,pc,true)?;
+            let clean = untouched(&s);
+            if !clean { fail(&mut c,b"guard wrote memory")?; return None; }
+            if pc >= code.len()/4 { return None; }
+            let returns = load32(&code,4*pc) & 0xfffffc1f == 0xd65f0000;
+            for k in 0usize..next.count {
+                let to = if k == 0 { next.target } else { next.other };
+                if returns {
+                    let mut list: Vec<usize> = vec_new();
+                    let wrong = unary(&mut c.w.p.s.terms,b"not",valid)?;
+                    push(&mut list,wrong)?;
+                    let count = held(&s,0)?;
+                    number_of(&mut c.w.p.s.terms,&mut list,count,0)?;
+                    let status = held(&s,1)?;
+                    number_of(&mut c.w.p.s.terms,&mut list,status,7)?;
+                    let end = held(&s,SP)?;
+                    anchored(&mut c,&mut list,end,160)?;
+                    let back = original(&c.w,30)?;
+                    equals(&mut c.w.p.s.terms,&mut list,to,back)?;
+                    for i in 0usize..21 {
+                        let now = held(&s,saved_key(i))?;
+                        let then = original(&c.w,saved_key(i))?;
+                        equals(&mut c.w.p.s.terms,&mut list,now,then)?;
+                    }
+                    claim(&mut c,&s,&list,b"guard refusal")?;
+                    possible(&mut c,&s,b"inconsistent guard refusal")?;
+                    c.guards = c.guards +% 1;
+                } else {
+                    let at = position(&mut c,to,ADAPTER)?;
+                    let mut other = copied(&s)?;
+                    push(&mut other.facts,if k == 0 { next.taken } else { next.denied })?;
+                    let path = marked(&past,pc)?;
+                    live = postpone(&mut todo,live,&other,&path,below(at))?;
+                }
+            }
+        }
+    }
+    None
+}
+
+fn limits(call: usize) -> [u64;2] {
+    let lo = CHUNK *% (call as u64);
+    let hi = if lo +% CHUNK < TOTAL { lo +% CHUNK } else { TOTAL };
+    [lo,hi]
+}
+
+// Every requirement of the separate proof of the batch. Its results can
+// then be anything.
+fn batch(c: &mut Caller, s: &mut State) -> Option<()> uses alloc,io {
+    let range = limits(c.calls);
+    let lo = range[0];
+    let hi = range[1];
+    if lo >= hi { fail(&mut c,b"extra batch")?; return None; }
+    let mut list: Vec<usize> = vec_new();
+    let top = held(&s,SP)?;
+    equals(&mut c.w.p.s.terms,&mut list,top,c.w.stack)?;
+    let results = held(&s,0)?;
+    anchored(&mut c,&mut list,results,160)?;
+    let link = held(&s,30)?;
+    number_of(&mut c.w.p.s.terms,&mut list,link,ADAPTER+288)?;
+    claim(&mut c,&s,&list,b"batch entry")?;
+    for j in 0usize..8 {
+        let at = (16+16*j) as i64;
+        let mut row: Vec<usize> = vec_new();
+        let mut pointer = 0usize;
+        if j < 7 { pointer = present(&mut c.w.p,&s,1+j)?; } else { pointer = load(&mut c.w.p,&s,0,8)?; }
+        anchored(&mut c,&mut row,pointer,(16+16*j) as u64)?;
+        let base = load(&mut c.w.p,&s,at,8)?;
+        if j >= c.w.columns.len() { return None; }
+        let begin = plus(&mut c.w.p.s.terms,c.w.columns[j],lo *% (stride(j) as u64))?;
+        equals(&mut c.w.p.s.terms,&mut row,base,begin)?;
+        let length = load(&mut c.w.p,&s,at+8,8)?;
+        number_of(&mut c.w.p.s.terms,&mut row,length,hi-lo)?;
+        claim(&mut c,&s,&row,b"descriptor mismatch")?;
+    }
+    for k in 0usize..12 {
+        let cell = load(&mut c.w.p,&s,160+8*(k as i64),8)?;
+        let mut row: Vec<usize> = vec_new();
+        if lo == 0 {
+            number_of(&mut c.w.p.s.terms,&mut row,cell,0)?;
+            claim(&mut c,&s,&row,b"nonzero opening ledger")?;
+        } else {
+            if k >= c.ledger.len() { return None; }
+            let kept = c.ledger[k];
+            equals(&mut c.w.p.s.terms,&mut row,cell,kept)?;
+            claim(&mut c,&s,&row,b"lost ledger between calls")?;
+        }
+    }
+    c.calls = c.calls +% 1;
+    let mut ledger: Vec<usize> = vec_new();
+    for k in 0usize..12 {
+        let a = payload(&mut c.w.p,64)?;
+        push(&mut ledger,a)?;
+        store(&mut c.w.p,&mut s,160+8*(k as i64),a)?;
+    }
+    c.ledger = ledger;
+    for k in 0usize..18 { let gone = forget(&mut s,k); }
+    for k in 0usize..32 {
+        if k >= 8 && k < 16 {
+            let prior = held(&s,32+k)?;
+            let low = extract(&mut c.w.p.s.terms,63,0,prior)?;
+            let high = payload(&mut c.w.p,64)?;
+            let both = pair(&mut c.w.p.s.terms,b"concat",high,low)?;
+            hold(&mut s,32+k,both)?;
+        } else { let gone = forget(&mut s,32+k); }
+    }
+    let gone = forget(&mut s,NZCV);
+    let count = payload(&mut c.w.p,64)?;
+    let status = payload(&mut c.w.p,64)?;
+    c.count = count;
+    c.status = status;
+    hold(&mut s,0,count)?;
+    hold(&mut s,1,status)
+}
+
+fn invoke(c: &mut Caller, s: &mut State, code: &[u8], site: usize) -> Option<()> uses alloc,io {
+    let first = copied(&s)?;
+    let mut pc = 0usize;
+    let mut seen_at = unseen(1024)?;
+    let mut reached = false;
+    for fuel in 0usize..1025 {
+        if pc < seen_at.len() {
+            if seen_at[pc] != 0 { fail(&mut c,b"unexpected adapter loop")?; return None; }
+            seen_at[pc] = 1;
+        }
+        let next = instruction(&mut c,&mut s,&code,pc,true)?;
+        let mut taken = 0usize;
+        let mut to = 0usize;
+        let mut settled = true;
+        for k in 0usize..next.count {
+            let fact = if k == 0 { next.taken } else { next.denied };
+            if !is(&c.w.p.s.terms,fact,b"literal") { settled = false; }
+            else {
+                let value = constant(&c.w.p.s.terms,fact)?;
+                if value[0] == 1 { taken = taken +% 1; to = if k == 0 { next.target } else { next.other }; }
+            }
+        }
+        if taken != 1 || !settled { fail(&mut c,b"undetermined valid adapter branch")?; return None; }
+        if pc >= code.len()/4 { return None; }
+        let instruction_word = load32(&code,4*pc);
+        if instruction_word >> 26 == 37 {
+            let mut right = !reached;
+            if right {
+                let at = position(&mut c,to,BATCH)?;
+                right = at == 0;
+            }
+            if !right { fail(&mut c,b"wrong batch edge")?; return None; }
+            batch(&mut c,&mut s)?;
+            reached = true;
+            let link = held(&s,30)?;
+            let at = position(&mut c,link,ADAPTER)?;
+            pc = below(at);
+        } else if instruction_word & 0xfffffc1f == 0xd65f0000 {
+            let mut right = reached;
+            if right {
+                let at = position(&mut c,to,CLOSURE)?;
+                right = site < 1024 && at == (site as i64)+1;
+            }
+            if !right { fail(&mut c,b"wrong return PC")?; return None; }
+            let mut list: Vec<usize> = vec_new();
+            let top = held(&s,SP)?;
+            let prior = held(&first,SP)?;
+            equals(&mut c.w.p.s.terms,&mut list,top,prior)?;
+            for key in 18usize..31 {
+                let now = held(&s,key)?;
+                let then = held(&first,key)?;
+                equals(&mut c.w.p.s.terms,&mut list,now,then)?;
+            }
+            let count = held(&s,0)?;
+            equals(&mut c.w.p.s.terms,&mut list,count,c.count)?;
+            let status = held(&s,1)?;
+            equals(&mut c.w.p.s.terms,&mut list,status,c.status)?;
+            return claim(&mut c,&s,&list,b"adapter result");
+        } else {
+            let at = position(&mut c,to,ADAPTER)?;
+            pc = below(at);
+        }
+    }
+    None
+}
+
+fn stated(c: &mut Caller) -> Option<usize> uses alloc { extract(&mut c.w.p.s.terms,7,0,c.status) }
+
+// A result can be tested only after a call.
+fn tested(c: &mut Caller) -> Option<()> uses alloc {
+    if c.calls == 0 { return fail(&mut c,b"result before the first call"); }
+    Some(())
+}
+
+fn panicked(c: &mut Caller, s: &State, to: usize) -> Option<()> uses alloc,io {
+    tested(&mut c)?;
+    let mut right = s.written == 0;
+    if right {
+        let at = position(&mut c,to,PANIC)?;
+        right = at == 0;
+    }
+    if !right { fail(&mut c,b"assertion target or leaked result")?; return None; }
+    if c.calls == 0 { return None; }
+    let range = limits(c.calls-1);
+    let rows = range[1] -% range[0];
+    let mut list: Vec<usize> = vec_new();
+    let left = held(&s,0)?;
+    anchored(&mut c,&mut list,left,256)?;
+    let right_side = held(&s,1)?;
+    anchored(&mut c,&mut list,right_side,272)?;
+    let top = held(&s,SP)?;
+    anchored(&mut c,&mut list,top,160)?;
+    let link = held(&s,30)?;
+    number_of(&mut c.w.p.s.terms,&mut list,link,CLOSURE+1124)?;
+    let shown = load(&mut c.w.p,&s,256,8)?;
+    equals(&mut c.w.p.s.terms,&mut list,shown,c.count)?;
+    let code = load(&mut c.w.p,&s,264,1)?;
+    let status = stated(&mut c)?;
+    equals(&mut c.w.p.s.terms,&mut list,code,status)?;
+    let expected = load(&mut c.w.p,&s,272,8)?;
+    number_of(&mut c.w.p.s.terms,&mut list,expected,rows)?;
+    let good = load(&mut c.w.p,&s,280,1)?;
+    let zero = literal(&mut c.w.p.s.terms,0,8)?;
+    equals(&mut c.w.p.s.terms,&mut list,good,zero)?;
+    let full = word(&mut c.w.p.s.terms,rows)?;
+    let short = pair(&mut c.w.p.s.terms,b"distinct",c.count,full)?;
+    let failed = pair(&mut c.w.p.s.terms,b"distinct",status,zero)?;
+    let either = pair(&mut c.w.p.s.terms,b"or",short,failed)?;
+    push(&mut list,either)?;
+    for k in 0usize..12 {
+        let cell = load(&mut c.w.p,&s,160+8*(k as i64),8)?;
+        if k >= c.ledger.len() { return None; }
+        let kept = c.ledger[k];
+        equals(&mut c.w.p.s.terms,&mut list,cell,kept)?;
+    }
+    claim(&mut c,&s,&list,b"assertion arguments or stale ledger")?;
+    possible(&mut c,&s,b"inconsistent assertion edge")?;
+    c.failures = c.failures +% 1;
+    Some(())
+}
+
+fn accepted(c: &mut Caller, s: &State) -> Option<()> uses alloc,io {
+    tested(&mut c)?;
+    if c.calls == 0 { return None; }
+    let range = limits(c.calls-1);
+    let mut list: Vec<usize> = vec_new();
+    let count = c.count;
+    number_of(&mut c.w.p.s.terms,&mut list,count,range[1] -% range[0])?;
+    let status = stated(&mut c)?;
+    let zero = literal(&mut c.w.p.s.terms,0,8)?;
+    equals(&mut c.w.p.s.terms,&mut list,status,zero)?;
+    claim(&mut c,&s,&list,b"accepted bad result")?;
+    possible(&mut c,&s,b"inconsistent success edge")
+}
+
+fn returned(c: &mut Caller, s: &State, to: usize) -> Option<()> uses alloc,io {
+    accepted(&mut c,&s)?;
+    if s.written != 4095 || c.calls != 16 { fail(&mut c,b"incomplete success")?; return None; }
+    let mut list: Vec<usize> = vec_new();
+    let back = original(&c.w,30)?;
+    equals(&mut c.w.p.s.terms,&mut list,to,back)?;
+    let top = held(&s,SP)?;
+    anchored(&mut c,&mut list,top,336)?;
+    for i in 0usize..21 {
+        let now = held(&s,saved_key(i))?;
+        let then = original(&c.w,saved_key(i))?;
+        let a = extract(&mut c.w.p.s.terms,63,0,now)?;
+        let b = extract(&mut c.w.p.s.terms,63,0,then)?;
+        equals(&mut c.w.p.s.terms,&mut list,a,b)?;
+    }
+    claim(&mut c,&s,&list,b"closure return")?;
+    c.success = c.success +% 1;
+    Some(())
+}
+
+fn low_word(t: &Terms, a: usize) -> Option<u64> {
+    let value = constant(&t,a)?;
+    Some(value[0])
+}
+
+// A conditional exit goes to the shared assertion or to the next word.
+fn expected_exit(c: &Caller, next: Exits, pc: usize) -> bool {
+    if next.count == 1 { return true; }
+    if pc >= 1024 { return false; }
+    let stop = match low_word(&c.w.p.s.terms,next.target) { Some(n) => n, None => 0, };
+    let go = match low_word(&c.w.p.s.terms,next.other) { Some(n) => n, None => 0, };
+    stop == CLOSURE+1112 && go == CLOSURE+4*(pc as u64)+4
+}
+
+fn follow(c: &mut Caller, closure: &[u8], adapter: &[u8]) -> Option<()> uses alloc,io {
+    let mut fixed: Vec<usize> = vec_new();
+    let total = word(&mut c.w.p.s.terms,TOTAL)?;
+    for i in 0usize..8 { push(&mut fixed,total)?; }
+    c.lengths = fixed;
+    let mut first = started(&mut c,336)?;
+    hold(&mut first,0,c.capture)?;
+    hold(&mut first,8,c.output)?;
+    let blank = unseen(1024)?;
+    let mut todo: Vec<usize> = vec_new();
+    let mut live = postpone(&mut todo,0,&first,&blank,0)?;
+    for fuel in 0usize..1048576 {
+        if live == 0 { return Some(()); }
+        let mut s = resume(&todo,live)?;
+        let job = pending(&todo,live)?;
+        live = job.depth;
+        let pc = job.pc;
+        let past = std::bytes::copy(&job.history)?;
+        if pc < past.len() { if past[pc] != 0 { fail(&mut c,b"closure cycle")?; return None; } }
+        let next = instruction(&mut c,&mut s,&closure,pc,false)?;
+        if pc >= closure.len()/4 { return None; }
+        let instruction_word = load32(&closure,4*pc);
+        let to = next.target;
+        let path = marked(&past,pc)?;
+        if instruction_word >> 26 == 37 {
+            if pc == 280 { panicked(&mut c,&s,to)?; }
+            else {
+                let at = position(&mut c,to,ADAPTER)?;
+                if at != 0 { fail(&mut c,b"wrong adapter call")?; return None; }
+                if c.calls > 0 { accepted(&mut c,&s)?; }
+                invoke(&mut c,&mut s,&adapter,pc)?;
+                // A finished test does not constrain the next pair.
+                let freed = unconditional(&mut s);
+                live = postpone(&mut todo,live,&s,&path,pc+1)?;
+            }
+        } else if instruction_word & 0xfffffc1f == 0xd65f0000 { returned(&mut c,&s,to)?; }
+        else {
+            for step in 0usize..next.count {
+                let first_exit = step +% 1 == next.count;
+                let at = position(&mut c,if first_exit { next.target } else { next.other },CLOSURE)?;
+                if !expected_exit(&c,next,pc) { fail(&mut c,b"unexpected closure edge")?; return None; }
+                let mut other = copied(&s)?;
+                if next.count > 1 { push(&mut other.facts,if first_exit { next.taken } else { next.denied })?; }
+                live = postpone(&mut todo,live,&other,&path,below(at))?;
+            }
+        }
+    }
+    None
+}
+
+fn kind(out: &mut Writer, code: usize) uses alloc {
+    if code == 0 { put(&mut out,b"capture"); } else if code == 1 { put(&mut out,b"header"); }
+    else if code == 2 { put(&mut out,b"output"); } else { put(&mut out,b"stack"); }
+}
+
+fn listing(out: &mut Writer, rows: &[usize]) uses alloc {
+    put(&mut out,b"[");
+    for i in 0usize..rows.len()/4 {
+        let known = row(&rows,i);
+        if i > 0 { put(&mut out,b","); }
+        if known[0] < SITE { put(&mut out,b"[\"adapter\","); } else { put(&mut out,b"[\"closure\","); }
+        number(&mut out,(known[0] % SITE) as u64);
+        put(&mut out,b",\"");
+        kind(&mut out,known[1]);
+        put(&mut out,b"\",");
+        if known[2] < 2097153 { integer(&mut out,(known[2] as i64)-1048576); }
+        put(&mut out,b",");
+        number(&mut out,(known[3]/2) as u64);
+        if known[3] % 2 == 1 { put(&mut out,b",true]"); } else { put(&mut out,b",false]"); }
+    }
+    put(&mut out,b"]");
+}
+
+pub fn chain(c: &mut Caller, closure: &[u8], adapter: &[u8], report: &mut Vec<u8>) -> Option<()> {
+    prepare(&mut c)?;
+    for i in 0usize..closure.len()/4 { let e = access_walk::instruction(&mut c.w,&closure,CLOSURE,i)?; }
+    for i in 0usize..adapter.len()/4 { let e = access_walk::instruction(&mut c.w,&adapter,ADAPTER,i)?; }
+    guard(&mut c,&adapter)?;
+    follow(&mut c,&closure,&adapter)?;
+    let mut words = 0usize;
+    for i in 0usize..c.w.visited.len() { if c.w.visited[i] != 0 { words = words +% 1; } }
+    if words != 358 || c.success != 1 || c.failures != 32 {
+        fail(&mut c,b"missing caller instructions or branch outcomes")?;
+        return None;
+    }
+    let mut out = writer();
+    put(&mut out,b"{\"words\":358,\"calls\":[");
+    for i in 0usize..c.calls {
+        let range = limits(i);
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,range[0]);
+        put(&mut out,b",");
+        number(&mut out,range[1]);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"],\"success\":1,\"failure_edges\":32,\"guard_paths\":");
+    number(&mut out,c.guards as u64);
+    put(&mut out,b",\"obligations\":");
+    number(&mut out,c.w.p.obligations as u64);
+    put(&mut out,b",\"unsat\":");
+    number(&mut out,c.w.p.queries as u64);
+    put(&mut out,b",\"accesses\":");
+    listing(&mut out,&c.w.accesses);
+    put(&mut out,b"}");
+    let text = finish(out)?;
+    let ok = append(&mut report,&text);
+    if !ok { return None; }
+    if c.success != 1 || c.failures != 32 { return None; }
+    Some(())
+}

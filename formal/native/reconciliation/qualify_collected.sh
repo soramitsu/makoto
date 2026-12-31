@@ -1,0 +1,429 @@
+#!/bin/sh
+# Reproduce the pinned NiuePay chain qualification in a new directory.
+#
+# No supplied solver report or Lean object is accepted. The timing modes
+# replay retained trials without running the timed links. The complete
+# qualification builds with the frozen compiler pair in --tools. The two
+# benchmark readers are Python programs of the benchmark itself.
+set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
+usage() {
+    echo 'usage: qualify_collected.sh --controls'
+    echo '       qualify_collected.sh --consistency --evidence DIR [--output NEW]'
+    echo '       qualify_collected.sh --grouped --evidence DIR [--output NEW]'
+    echo '       qualify_collected.sh --replicas --evidence DIR --output NEW [--study DIR]'
+    echo '       qualify_collected.sh --evidence DIR --tools DIR --lean-bin DIR --output NEW'
+    echo '         --unicorn-sdk DIR [--sail FILE --engine DIR] [--z3 FILE]'
+}
+invalid() { usage >&2; if [ -n "${1:-}" ]; then echo "$1" >&2; fi; exit 2; }
+refuse() { echo "$1" >&2; exit 1; }
+absolute() { case $1 in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
+mode='' evidence='' output='' tools='' lean='' sail='' study=''
+sdk='' engine='' z3=''
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        --help|-h) usage; exit 0 ;;
+        --controls|--consistency|--grouped|--replicas) [ -z "$mode" ] || invalid; mode=${1#--}; shift; continue ;;
+        --*=*) flag=${1%%=*} value=${1#*=}; shift ;;
+        --*) [ "$#" -ge 2 ] || invalid
+            case $2 in -*) invalid ;; esac
+            flag=$1 value=$2; shift 2 ;;
+        *) invalid ;;
+    esac
+    [ -n "$value" ] || invalid
+    if [ "$flag" = --z3 ]; then z3=$value; continue; fi
+    value=$(absolute "$value")
+    case $flag in
+        --evidence) evidence=$value ;;
+        --output) output=$value ;;
+        --tools) tools=$value ;;
+        --lean-bin) lean=$value ;;
+        --sail) sail=$value ;;
+        --study) study=$value ;;
+        --unicorn-sdk) sdk=$value ;;
+        --engine) engine=$value ;;
+        *) invalid ;;
+    esac
+done
+[ -z "$study" ] || [ "$mode" = replicas ] || invalid '--study requires --replicas'
+case $mode in
+    controls) [ -z "$evidence$output$tools$lean$sail$sdk$engine$z3" ] || invalid ;;
+    consistency|grouped|replicas)
+        [ -n "$evidence" ] || invalid
+        [ -z "$tools$lean$sail$sdk$engine$z3" ] || invalid 'the timing checks need only the archives'
+        [ "$mode" != replicas ] || [ -n "$output" ] || invalid '--replicas requires --output' ;;
+    *)  mode=full
+        [ -n "$evidence" ] || invalid
+        { [ -n "$tools" ] && [ -n "$lean" ] && [ -n "$output" ]; } ||
+            invalid 'full qualification requires --tools, --lean-bin and --output'
+        sdk=${sdk:-${UNICORN_SDK:-}} engine=${engine:-${SLEIGH_ENGINE:-}} z3=${z3:-${Z3:-z3}}
+        [ -n "$sdk" ] || invalid 'full qualification requires --unicorn-sdk'
+        [ -z "$sail" ] || [ -n "$engine" ] || invalid '--sail requires --engine'
+        z3=$(command -v "$z3") || refuse 'Z3 is not installed' ;;
+esac
+here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
+bench=$(CDPATH='' cd -- "$here/../../../crates/makoto-cgen/benchmarks/reconciliation" && pwd)
+python=${PYTHON:-python3}
+plan=$here/study_reports/plan.json
+links=$here/image_fields/links.sha256
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/qualify-collected.XXXXXXXX")
+work=$(CDPATH='' cd -- "$work" && pwd -P)
+finished=
+trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
+trap 'exit 1' HUP INT TERM
+mkdir "$work/tools" "$work/trials"
+tool() {
+    sh "$here/../selfhost.sh" --ordinary "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
+        "$here/$1" "$work/tools/${1##*/}" >&2 || return 1
+    echo "$work/tools/${1##*/}"
+}
+# The self-hosted driver cannot read these packages yet.
+compiled() {
+    src=$here/$1
+    if [ "$1" = image ]; then src=$here/../image; fi
+    mkdir "$work/tools/$1.build" || return 1
+    cp -R "$src/src" "$src/Kamotsu.toml" "$work/tools/$1.build/" || return 1
+    "${KAMOTSU:-kamotsu}" --package "$work/tools/$1.build" build >&2 || return 1
+    echo "$work/tools/$1.build/target/debug/$1"
+}
+files=${SEGMENT_FILES:-$(tool segment_files)}
+joins=${COLLECTED_CHAIN:-$(tool collected_chain)}
+# The readers expect the plan with sorted keys.
+"$files" sorted "$plan" >"$work/plan"
+plan=$work/plan
+item() { "$joins" item "$1" "$2"; }
+# name DOCUMENT PATH ; print a plain text without its quotes.
+name() {
+    item "$1" "$2" >"$work/name" || return 1
+    sed 's/^"\([A-Za-z0-9_-]*\)"$/\1/' "$work/name"
+}
+# list FILE... and members NAME FILE... ; print one JSON array or object.
+list() {
+    sep='['
+    for one; do printf '%s' "$sep"; cat "$one" || return 1; sep=,; done
+    printf ']'
+}
+members() {
+    sep='{'
+    while [ "$#" -gt 0 ]; do
+        printf '%s"%s":' "$sep" "$1"
+        cat "$2" || return 1
+        sep=,
+        shift 2
+    done
+    printf '}'
+}
+# save FILE NAME ; write one report of the output directory.
+save() {
+    [ ! -e "$output/$2" ] || refuse "$output/$2 exists"
+    "$files" pretty "$1" >"$output/$2"
+}
+# asked MODE DOCUMENT OUT ; ask the reader of the timing studies.
+asked() {
+    "$files" sorted "$2" >"$work/request" || return 1
+    "$reports" "$1" "$work/request" "$plan" >"$3"
+}
+
+if [ "$mode" = controls ]; then
+    cases=${GROUPED_REPORTS:-$(compiled grouped_reports)}
+    reports=${STUDY_REPORTS:-$(compiled study_reports)}
+    "$cases" requests "$plan" >"$work/requests"
+    count=$(jq length "$work/requests")
+    [ "$count" -gt 0 ] || refuse 'missing timing cases'
+    : >"$work/identity"
+    i=0
+    while [ "$i" -lt "$count" ]; do
+        action=$(name "$work/requests" "[$i,0]")
+        item "$work/requests" "[$i,1]" >"$work/trial"
+        item "$work/requests" "[$i,1,\"blocks\"]" >"$work/blocks"
+        members blocks "$work/blocks" >"$work/only"
+        members trial "$work/only" >"$work/observed"
+        row=$work/row$i
+        case $action in
+            gate) "$joins" consistent "$work/trial" >"$row" ;;
+            failures)
+                asked failures "$work/observed" "$work/report"
+                jq length "$work/report" >"$row" ;;
+            changed)
+                asked failures "$work/observed" "$work/report"
+                "$files" sorted "$work/report" >"$work/failed"
+                "$joins" consistent "$work/trial" >"$work/gate"
+                list "$work/failed" "$work/gate" >"$row" ;;
+            *)
+                item "$work/requests" "[$i,2]" >"$work/images"
+                members trial "$work/trial" images "$work/images" >"$work/observed"
+                code=0
+                asked validate "$work/observed" "$work/report" 2>"$work/reason" || code=$?
+                if [ "$code" != 0 ]; then
+                    [ "$code" = 1 ] && [ -s "$work/reason" ] || refuse 'the study reader failed'
+                    jq -Rsc 'rtrimstr("\n")' "$work/reason" >"$row"
+                elif [ "$action" = orders ]; then
+                    item "$work/report" '["identity"]' >"$work/identity"
+                    item "$work/report" '["execution_order","wall","rust_first","passed"]' >"$work/wall"
+                    item "$work/report" '["execution_order","cpu","makoto_first","passed"]' >"$work/cpu"
+                    list "$work/wall" "$work/cpu" >"$row"
+                elif [ "$action" = identity ]; then
+                    item "$work/report" '["identity"]' >"$work/other"
+                    if [ ! -s "$work/identity" ] || cmp -s "$work/identity" "$work/other"; then echo false >"$row"
+                    else echo true >"$row"; fi
+                else
+                    item "$work/report" '["misses"]' >"$row"
+                fi ;;
+        esac
+        i=$((i+1))
+    done
+    set --
+    i=0
+    while [ "$i" -lt "$count" ]; do set -- "$@" "$work/row$i"; i=$((i+1)); done
+    list "$@" >"$work/rows"
+    "$files" sorted "$work/rows" >"$work/observed"
+    "$cases" check "$work/observed"
+    echo
+    finished=yes
+    exit 0
+fi
+
+fields=${IMAGE_FIELDS:-$(compiled image_fields)}
+image=${MACHO_IMAGE:-$(compiled image)}
+printf '["*_4main6corpus3ffi12record_batch","_makoto_23niue_fee_reconciliation_14reconciliation_record_batch"]' \
+    >"$work/selectors"
+# replayed FIRST SAMPLES OUT ; the benchmark reads both builds of one study.
+replayed() { "$python" -OB "$bench/order_gate.py" "$1" "$1-rebuild" --samples "$2" >"$3"; }
+# fresh TRIAL ROOT ; no window of 120 pairs may return in a later study.
+: >"$work/seen"
+fresh() {
+    group=0
+    for root in "$2" "$2-rebuild"; do
+        group=$((group+1))
+        for run in first repeat; do
+            for part in slices chain_first chain_repeat; do
+                key=$group/$run
+                case $part in chain_*) key=$key/$part ;; esac
+                "$joins" windows "$1" "$key" "$root/$run/$part/trials.csv" >>"$work/seen" || return 1
+            done
+        done
+    done
+    "$joins" unique "$work/seen" >"$work/unique"
+}
+if [ "$mode" != full ]; then
+    reports=${STUDY_REPORTS:-$(compiled study_reports)}
+    if [ -n "$output" ]; then mkdir "$output"; fi
+    set --
+    if [ "$mode" = consistency ]; then
+        "$fields" pins "$links" >"$work/pins"
+        jq -c '[range(0; length; 2) as $i | .[$i:$i+2]]' "$work/pins" >"$work/images"
+        i=0
+        count=$(jq '.standard | length' "$plan")
+        while [ "$i" -lt "$count" ]; do
+            label=$(name "$plan" "[\"standard\",$i]")
+            samples=120
+            if [ "$label" = collected-600 ]; then samples=600; fi
+            replayed "$evidence/niuepay-$label" "$samples" "$work/trials/$label"
+            fresh "$work/trials/$label" "$evidence/niuepay-$label"
+            set -- "$@" "$label" "$work/trials/$label"
+            i=$((i+1))
+        done
+        names=standard
+        members "$@" >"$work/studies"
+        members trials "$work/studies" images "$work/images" >"$work/observed"
+        asked history "$work/observed" "$work/report"
+        summary=consistency.json
+    else
+        # links BEFORE AFTER ; compare both links of two builds.
+        links() {
+            for link in slices chain; do
+                "$image" relink "$1/$link/measure" "$2/$link/measure" "$work/selectors" >"$work/$link" || return 1
+            done
+            members slices "$work/slices" chain "$work/chain"
+        }
+        count=$(jq '.history | length' "$plan")
+        i=0
+        while [ "$i" -lt "$count" ]; do
+            label=$(name "$plan" "[\"history\",$i]")
+            set -- "$@" "$evidence/niuepay-$label"
+            i=$((i+1))
+        done
+        kind=grouped names=history
+        printf '[]' >"$work/links"
+        if [ "$mode" = replicas ]; then
+            kind=replicas names=replica_labels
+            if [ -n "$study" ]; then kind=fresh; fi
+            study=${study:-$evidence/niuepay-continuous}
+            study=${study%/}
+            links "$evidence/niuepay-vector" "$study" >"$work/links0"
+            links "$evidence/niuepay-vector-rebuild" "$study-rebuild" >"$work/links1"
+            list "$work/links0" "$work/links1" >"$work/links"
+            set -- "$@" "$study" "$study-repeat"
+        fi
+        [ "$#" = "$(jq --arg names "$names" '.[$names] | length' "$plan")" ] || refuse 'incomplete study plan'
+        i=0
+        for root; do
+            code=0
+            "$python" -OB "$bench/blocked.py" --evidence "$evidence" --replay "$root" >"$work/trials/$i" || code=$?
+            case $code in 0) gate=true ;; 2) gate=false ;; *) exit 1 ;; esac
+            "$joins" consistent "$work/trials/$i" >"$work/check$i"
+            [ "$(cat "$work/check$i")" = "$gate" ] || refuse 'the benchmark gates differ'
+            fresh "$work/trials/$i" "$root"
+            i=$((i+1))
+        done
+        set --
+        j=0
+        while [ "$j" -lt "$i" ]; do set -- "$@" "$work/trials/$j"; j=$((j+1)); done
+        list "$@" >"$work/studies"
+        set --
+        j=0
+        while [ "$j" -lt "$i" ]; do set -- "$@" "$work/check$j"; j=$((j+1)); done
+        list "$@" >"$work/checks"
+        members trials "$work/studies" unique "$work/unique" links "$work/links" checks "$work/checks" >"$work/observed"
+        asked "$kind" "$work/observed" "$work/report"
+        summary=summary.json
+    fi
+    "$joins" shown "$work/report" >"$work/shown"
+    if [ -n "$output" ]; then
+        j=0
+        while [ "$j" -lt "$i" ]; do
+            label=$(name "$plan" "[\"$names\",$j]")
+            if [ "$mode" = consistency ]; then save "$work/trials/$label" "$label.json"
+            else save "$work/trials/$j" "$label.json"; fi
+            j=$((j+1))
+        done
+        save "$work/shown" "$summary"
+    fi
+    passed=$(item "$work/report" '["consistent"]')
+    cat "$work/shown"
+    [ "$passed" = true ] || exit 2
+    finished=yes
+    exit 0
+fi
+
+mkdir "$output"
+output=$(CDPATH='' cd -- "$output" && pwd)
+# The four studies of the chain, each with its rebuild.
+studies='collected collected-order collected-600 collected-arch'
+ISA_TOOLS=${ISA_TOOLS:-}
+if [ -z "$ISA_TOOLS" ]; then
+    ISA_TOOLS=$work/isa
+    sh "$here/isa_checks/tools.sh" "$ISA_TOOLS"
+fi
+PATH_CONTROLS=${PATH_CONTROLS:-$(compiled path_controls)}
+if [ -z "${PATH_ENTER:-}" ]; then
+    PATH_ENTER=$work/tools/enter
+    "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$here/path_controls/enter.c" -o "$PATH_ENTER"
+fi
+MAKOTO_RUP_CHECK=${MAKOTO_RUP_CHECK:-$(tool ../rup_check)}
+if [ -z "${MAKOTO_STREAM_RUP:-}" ]; then
+    MAKOTO_STREAM_RUP=$work/tools/stream
+    "${CXX:-c++}" -std=c++17 -O3 -Wall -Wextra -Werror "$here/../rup.cpp" -o "$MAKOTO_STREAM_RUP"
+fi
+export PATH_CONTROLS PATH_ENTER MAKOTO_RUP_CHECK MAKOTO_STREAM_RUP
+candidate=$evidence/niuepay-collected
+chain=$candidate/chain/measure
+proof=$output/proof
+isa=$here/isa_checks
+# observed LABEL COMMAND... ; run one checker and keep its report.
+observed() {
+    label=$1
+    shift
+    "$@" >"$work/$label" || return 1
+    save "$work/$label" "$label.json"
+}
+observed production bash "$here/payment_verify.sh" \
+    --collected "$evidence/niuepay-leading" --machine "$evidence/niuepay-machine" \
+    --study "$evidence/niuepay-range-checks" --previous "$evidence/niuepay-valid-first-rust" \
+    --candidate "$candidate" --repeat-archive "$candidate-rebuild" \
+    --delta-archive "$evidence/7f2d9dfc-delta-arm/validation" \
+    --tools "$tools" --lean-bin "$lean" --direct "$proof" --solver-timeout 600 --require-faster
+
+# measurements ; bind the clocks and all sixteen links to the proved image.
+measurements() {
+    for kind in chain slices; do
+        set --
+        for label in $studies; do
+            for suffix in '' -rebuild; do set -- "$@" "$evidence/niuepay-$label$suffix/$kind/measure"; done
+        done
+        if [ "$kind" = chain ]; then
+            "$fields" audit "$links" 6 1 "$proof/LinkedMachImage.lean" "$@" >"$work/integrity" || return 1
+        else
+            "$fields" slices "$links" "$@" >"$work/slices" || return 1
+        fi
+        i=0
+        for link; do
+            "$image" relink "$candidate/$kind/measure" "$link" "$work/selectors" >"$work/$kind.$i" || return 1
+            i=$((i+1))
+        done
+    done
+    i=0
+    while [ "$i" -lt 8 ]; do
+        members slices "$work/slices.$i" chain "$work/chain.$i" >"$work/link$i" || return 1
+        i=$((i+1))
+    done
+    list "$work/link0" "$work/link1" "$work/link2" "$work/link3" \
+        "$work/link4" "$work/link5" "$work/link6" "$work/link7" >"$work/linked" || return 1
+    set --
+    for label in $studies; do
+        samples=120
+        if [ "$label" = collected-600 ]; then samples=600; fi
+        replayed "$evidence/niuepay-$label" "$samples" "$work/trials/$label" || return 1
+        set -- "$@" "$label" "$work/trials/$label"
+    done
+    members "$@" >"$work/studies" || return 1
+    list "$work/integrity" "$work/slices" "$work/studies" "$work/linked" >"$work/parts" || return 1
+    "$joins" measurements "$work/parts" "$plan"
+}
+measurements >"$work/measurements"
+save "$work/measurements" measurements.json
+observed controls sh "$here/linked_controls.sh" --image "$chain" --proof "$proof" --lean-bin "$lean"
+observed steps sh "$isa/steps.sh" "$z3" "$ISA_TOOLS" "$sdk" "$chain" --mutations
+observed paths sh "$isa/paths.sh" "$z3" "$ISA_TOOLS" "$chain" "$output/isa-paths" --cadical "$lean/cadical"
+observed safety sh "$isa/access.sh" "$z3" "$ISA_TOOLS" "$chain" --mutations
+
+# Exercise the joins on the checked reports, including the last rebuild.
+list "$work/production" "$work/measurements" "$work/steps" "$work/paths" "$work/safety" "$work/controls" >"$work/reports"
+"$joins" summary "$work/reports" "$plan" >"$work/joined"
+printf '{}' >"$work/rejected"
+k=0
+while [ "$k" -lt 10 ]; do
+    "$joins" control "$k" >"$work/control"
+    "$joins" edited "$work/reports" "$k" >"$work/edited"
+    code=0
+    "$joins" summary "$work/edited" "$plan" >"$work/ignored" 2>"$work/reason" || code=$?
+    if [ "$code" = 0 ]; then
+        refuse "accepted inconsistent evidence $(jq -r 'keys[0]' "$work/control")"
+    fi
+    if [ "$code" != 1 ] || [ "$(cat "$work/reason")" != "$(jq -r '.[]' "$work/control")" ]; then
+        cat "$work/reason" >&2
+        exit 1
+    fi
+    "$files" merge "$work/rejected" "$work/control" >"$work/all"
+    mv "$work/all" "$work/rejected"
+    k=$((k+1))
+done
+members rejected_bindings "$work/rejected" >"$work/refusals"
+"$files" merge "$work/joined" "$work/refusals" >"$work/summary"
+
+if [ -n "$sail" ]; then
+    observed architecture sh "$isa/regions.sh" "$z3" "$ISA_TOOLS" "$engine" "$sail" "$chain" \
+        "$output/arch-proofs" --cadical "$lean/cadical" --mutations
+    "$ISA_TOOLS/relocation" plan >"$work/relocation"
+    pin=$(name "$work/relocation" '["sail"]')
+    list "$work/summary" "$work/measurements" "$work/safety" "$work/architecture" >"$work/reports"
+    "$joins" regions "$work/reports" "$pin" >"$work/ignored"
+    sh "$isa/layout.sh" "$z3" "$ISA_TOOLS" "$chain" "$work/safety" >"$work/layout"
+    "$joins" architecture "$work/reports" "$pin" "$work/layout" >"$work/attached"
+    save "$work/layout" layout.json
+    observed relocated sh "$isa/relocated.sh" "$z3" "$ISA_TOOLS" "$engine" "$sail" "$chain" \
+        "$output/counter-proof" "$output/relocation" "$lean" --cadical "$lean/cadical" --mutations
+    "$ISA_TOOLS/handler_checks" expected >"$work/handler"
+    list "$work/attached" "$work/architecture" "$work/relocated" >"$work/reports"
+    "$files" sorted "$work/reports" >"$work/request"
+    "$files" sorted "$work/handler" >"$work/inventory"
+    "$ISA_TOOLS/relocation" attach "$work/request" "$work/inventory" >"$work/summary"
+fi
+save "$work/summary" summary.json
+"$joins" shown "$work/summary" >"$work/shown"
+long=$(item "$work/summary" '["studies","collected-600","joint"]')
+short=$(item "$work/summary" '["studies","collected-arch","joint"]')
+cat "$work/shown"
+if [ "$long" != 36 ] || [ "$short" != 36 ]; then exit 2; fi
+finished=yes

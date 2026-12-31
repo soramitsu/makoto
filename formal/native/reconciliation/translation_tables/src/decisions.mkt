@@ -1,0 +1,334 @@
+// The record of the Arm security decisions and its Lean module.
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use tree::no;
+
+const LEVELS: usize = 25;
+
+// The value of a member, or the end of the text.
+fn value(doc: &[u8], at: usize, name: &[u8]) -> usize { std::json::field(&doc,at,&name) }
+
+// Does an object have exactly these names, given in order?
+fn named(doc: &[u8], at: usize, names: &[u8]) -> Option<bool> uses alloc {
+    if at >= doc.len() || doc[at] != 123 { return Some(false); }
+    let list = std::byte_fields::split_words(&names)?;
+    let rows = std::json_value::member_offsets(&doc,at)?;
+    if rows.len() != list.len() { return Some(false); }
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        if value(&doc,at,&list[i]) >= doc.len() { return Some(false); }
+    }
+    Some(true)
+}
+
+fn pair(out: &mut Writer, doc: &[u8], at: usize, limit: u64, why: &mut Reason) -> Option<()> uses alloc {
+    if at >= doc.len() || doc[at] != 91 { no(&mut why,b"bad field")?; }
+    let rows = std::json_value::array_offsets(&doc,at)?;
+    tree::arity(&mut why,2,rows.len())?;
+    if rows.len() != 2 { return None; }
+    let low = natural(&doc,rows[0]);
+    let width = natural(&doc,rows[1]);
+    if low >= limit || width == 0 || width > limit || low > limit-width { no(&mut why,b"bad field")?; }
+    put(&mut out,b"⟨");
+    number(&mut out,low);
+    put(&mut out,b",");
+    number(&mut out,width);
+    put(&mut out,b"⟩");
+    Some(())
+}
+
+// A JSON integer below 1000, or 1000.
+fn natural(doc: &[u8], at: usize) -> u64 {
+    match std::json_value::unsigned(&doc,at) { Some(n) => if n < 1000 { n } else { 1000 }, None => 1000, }
+}
+
+fn contains(words: &[u8], word: &[u8]) -> Option<bool> uses alloc {
+    let rows = std::byte_fields::split_words(&words)?;
+    for i in 0usize..rows.len() {
+        if i < rows.len() && equal(&rows[i],&word) { return Some(true); }
+    }
+    Some(false)
+}
+
+fn expression(out: &mut Writer, doc: &[u8], at: usize, left: usize, why: &mut Reason) -> Option<()> uses alloc
+    decreases left
+{
+    if left == 0 { no(&mut why,b"tree too deep")?; return None; }
+    if at >= doc.len() { return None; }
+    if doc[at] == 34 {
+        let leaf = std::json_value::string(&doc,at)?;
+        let known = contains(b"secure nonsecure realm root mode64 mode32 disabled invalidTag",&leaf)?;
+        if !known { no(&mut why,b"bad leaf")?; }
+        put(&mut out,b"(.done .");
+        put(&mut out,&leaf);
+        put(&mut out,b")");
+        return Some(());
+    }
+    if doc[at] != 91 { no(&mut why,b"empty tree")?; }
+    let rows = std::json_value::array_offsets(&doc,at)?;
+    if rows.len() == 0 { no(&mut why,b"empty tree")?; return None; }
+    if rows[0] >= doc.len() || doc[rows[0]] != 34 { no(&mut why,b"bad test")?; return None; }
+    let name = std::json_value::string(&doc,rows[0])?;
+    if equal(&name,b"pstate") {
+        if rows.len() != 5 { no(&mut why,b"need four levels")?; }
+        put(&mut out,b"(.level");
+    } else {
+        let known = contains(b"enabled generic rme sel2 ns nse legacy",&name)?;
+        if rows.len() != 3 || !known { no(&mut why,b"bad test")?; }
+        put(&mut out,b"(.test .");
+        put(&mut out,&name);
+    }
+    for i in 1usize..rows.len() {
+        if i >= rows.len() { return None; }
+        put(&mut out,b" ");
+        expression(&mut out,&doc,rows[i],left-1,&mut why)?;
+    }
+    put(&mut out,b")");
+    Some(())
+}
+
+// One side as a Lean structure.
+fn literal(out: &mut Writer, doc: &[u8], at: usize, why: &mut Reason) -> Option<()> uses alloc {
+    if at >= doc.len() { return None; }
+    let layout = value(&doc,at,b"layout");
+    let whole = named(&doc,at,b"current el2 el3 layout")?;
+    let fits = named(&doc,layout,b"legacy ns nse rme")?;
+    if !whole || !fits {
+        no(&mut why,b"bad security schema")?;
+    }
+    put(&mut out,b"⟨⟨");
+    pair(&mut out,&doc,value(&doc,layout,b"nse"),64,&mut why)?;
+    put(&mut out,b",");
+    pair(&mut out,&doc,value(&doc,layout,b"ns"),64,&mut why)?;
+    put(&mut out,b",");
+    pair(&mut out,&doc,value(&doc,layout,b"legacy"),32,&mut why)?;
+    let rme = natural(&doc,value(&doc,layout,b"rme"));
+    if rme >= 258 { no(&mut why,b"bad feature")?; }
+    put(&mut out,b",");
+    number(&mut out,rme);
+    put(&mut out,b"⟩,\n  ");
+    expression(&mut out,&doc,value(&doc,at,b"el2"),LEVELS,&mut why)?;
+    put(&mut out,b",\n  ");
+    expression(&mut out,&doc,value(&doc,at,b"el3"),LEVELS,&mut why)?;
+    put(&mut out,b",\n  ");
+    expression(&mut out,&doc,value(&doc,at,b"current"),LEVELS,&mut why)?;
+    put(&mut out,b"⟩");
+    Some(())
+}
+
+// The trees and the layout of one side as an object.
+fn side(trees: &[u8], known: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let at = value(&trees,0,&name);
+    let layout = std::json_value::encoded(&known,value(&known,value(&known,0,b"layout"),&name))?;
+    let mut out = writer();
+    put(&mut out,b"{\"layout\":");
+    put(&mut out,&layout);
+    member(&mut out,&trees,at,b"el2")?;
+    member(&mut out,&trees,at,b"el3")?;
+    member(&mut out,&trees,at,b"current")?;
+    put(&mut out,b"}");
+    let whole = finish(out)?;
+    tree::canonical(&whole)
+}
+
+fn member(out: &mut Writer, doc: &[u8], at: usize, name: &[u8]) -> Option<()> uses alloc {
+    let own = std::json_value::encoded(&doc,value(&doc,at,&name))?;
+    put(&mut out,b",\"");
+    put(&mut out,&name);
+    put(&mut out,b"\":");
+    put(&mut out,&own);
+    Some(())
+}
+
+// The digest of every part of a side.
+fn digests(out: &mut Writer, doc: &[u8], at: usize) -> Option<()> uses alloc {
+    let rows = std::json_value::member_offsets(&doc,at)?;
+    put(&mut out,b"{");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = std::json_value::encoded(&doc,rows[i].key)?;
+        let text = std::json_value::string(&doc,rows[i].value)?;
+        let hash = std::sha256::hex(&text);
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&name);
+        put(&mut out,b":\"");
+        put(&mut out,&hash);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+pub fn project(record: &[u8], facts: &[u8], why: &mut Reason) -> Option<Vec<u8>> {
+    let trees = paths::trees(&record,&mut why)?;
+    let known = std::json_order::sorted_ascii(&facts)?;
+    let doc = std::json_order::sorted_ascii(&record)?;
+    let first = side(&trees,&known,b"sail")?;
+    let second = side(&trees,&known,b"generated")?;
+    let mut ignored = writer();
+    literal(&mut ignored,&first,0,&mut why)?;
+    literal(&mut ignored,&second,0,&mut why)?;
+    if !equal(&first,&second) { no(&mut why,b"security trees or layouts disagree")?; }
+    let mut out = writer();
+    put(&mut out,b"{\"sail\":");
+    put(&mut out,&first);
+    put(&mut out,b",\"generated\":");
+    put(&mut out,&second);
+    member(&mut out,&trees,0,b"coverage")?;
+    member(&mut out,&known,0,b"sites")?;
+    member(&mut out,&known,0,b"fields")?;
+    member(&mut out,&doc,0,b"locations")?;
+    put(&mut out,b",\"source_sha256\":");
+    digests(&mut out,&doc,value(&doc,0,b"source"))?;
+    put(&mut out,b",\"generated_sha256\":");
+    digests(&mut out,&doc,value(&doc,0,b"code"))?;
+    put(&mut out,b"}");
+    let whole = finish(out)?;
+    if record.len() == 0 { return None; }
+    tree::canonical(&whole)
+}
+
+pub fn witness(record: &[u8], why: &mut Reason) -> Option<Vec<u8>> {
+    let doc = std::json_order::sorted_ascii(&record)?;
+    let mut out = writer();
+    put(&mut out,b"import ArmSecurityFlow
+namespace NiuePay.ArmSecurity
+open AddressFlow AddressInstances
+
+set_option autoImplicit false
+set_option maxHeartbeats 50000000
+set_option maxRecDepth 32768
+
+def sail : Inputs := ");
+    literal(&mut out,&doc,value(&doc,0,b"sail"),&mut why)?;
+    put(&mut out,b"
+def generated : Inputs := ");
+    literal(&mut out,&doc,value(&doc,0,b"generated"),&mut why)?;
+    put(&mut out,b"
+
+theorem fromSail : Valid sail := by decide +kernel
+theorem fromC : Valid generated := by decide +kernel
+theorem feature :
+    RegisterTables.sailFeatures.idxOf \"FEAT_RME\" = sail.layout.rme.val ∧
+    RegisterTables.cFeatures.idxOf \"FEAT_RME\" = generated.layout.rme.val := by decide +kernel
+
+theorem wrongNSE : ¬ Valid {generated with layout := { generated.layout with nse := ⟨61,1⟩ }} :=
+  by decide +kernel
+theorem missingRead : ¬ Valid {sail with el2 := .done .mode64} := by decide +kernel
+theorem wrongState : ¬ Valid {generated with current := .done .secure} := by decide +kernel
+
+variable {α : Type}
+
+theorem values (s : Machine) :
+    view false sail s = (if fault s = none then some (direct s) else none) ∧
+    view true generated s = (if fault s = none then some (direct s) else none) :=
+  ⟨readback fromSail false s,readback fromC true s⟩
+
+theorem monitored (s : Machine) (read : α → Fetch → Option α)
+    (f : α → Event → Option α) (x : α) (a : Query) :
+    start false sail s read f x a = start true generated s read f x a :=
+  paired fromSail fromC s read f x a
+
+/-- No callback or validity hypotheses on the physical reads. -/
+theorem closed (s : Machine) (f : α → Event → Option α) (x : α) (a : Query) :
+    start false sail s silent f x a = start true generated s silent f x a ∧
+    start true generated s silent f x a =
+      (if fault s = none then play f x snapshot a else none) :=
+  ⟨monitored s silent f x a,agreement fromC s f x a⟩
+
+/-- With the non-register events left visible, specialize the wrapper
+to the same FEAT_RME bit used by the security logic. -/
+theorem physicalRun (s : Machine) (f : α → Event → Option α) (x : α) (a : Scenario) :
+    start false sail s silent f x (query s a) = start true generated s silent f x (query s a) ∧
+    start true generated s silent f x (query s a) =
+      (if fault s = none then play f x snapshot (query s a) else none) :=
+  closed s f x (query s a)
+
+def result (s : Machine) : Option Unit := if fault s = none then some () else none
+
+/-- With the other events recorded as successes too, the sole source
+of a missing result is a security assertion at requested EL0. -/
+theorem outcome (s : Machine) (a : Scenario) :
+    start false sail s silent silent () (query s a) = result s ∧
+    start true generated s silent silent () (query s a) = result s := by
+  obtain ⟨same,target⟩ := physicalRun s silent () a
+  have old : play silent () snapshot (query s a) = some () := by
+    rw [play,complete snapshotOk]
+    exact idleFold _ _
+  rw [same,target,old]
+  exact ⟨rfl,rfl⟩
+
+def exampleState (level : Fin 4) (rme sel2 : Bool) : Machine :=
+  ⟨fun slot => if slot = .scr64 then 0x4000000000000000 else 0,
+    fun i => if i = 232 then rme else if i = 117 then sel2 else false,0,level,0⟩
+
+theorem negative :
+    fault (exampleState 2 false false) = some .disabled ∧
+    fault (exampleState 1 true true) = some .invalidTag := by decide +kernel
+
+theorem positive :
+    fault {exampleState 1 true true with requestedEL := 1} = none ∧
+    fault (exampleState 1 true false) = none ∧
+    (determined (exampleState 1 true false)).current.answer = .realm ∧
+    (determined (exampleState 3 true true)).current.answer = .root := by decide +kernel
+
+theorem counterexample (a : Query) :
+    start true generated (exampleState 1 true true) silent silent () a = none ∧
+    play silent () snapshot a = some () := by
+  rw [(closed _ _ _ _).2,negative.2,play,complete snapshotOk]
+  exact ⟨rfl,idleFold _ _⟩
+
+#print axioms fromSail
+#print axioms fromC
+#print axioms feature
+#print axioms wrongNSE
+#print axioms missingRead
+#print axioms wrongState
+#print axioms values
+#print axioms monitored
+#print axioms closed
+#print axioms physicalRun
+#print axioms outcome
+#print axioms negative
+#print axioms positive
+#print axioms counterexample
+end NiuePay.ArmSecurity
+");
+    let text = finish(out)?;
+    if text.len() == 0 || record.len() == 0 { return None; }
+    Some(text)
+}
+
+pub fn malformed(cases: &[u8], why: &mut Reason) -> Option<Vec<u8>> {
+    let doc = std::json_text::compact(&cases)?;
+    let rows = std::json_value::array_offsets(&doc,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = std::json_value::encoded(&doc,std::json::item(&doc,rows[i],0))?;
+        let label = std::json_value::encoded(&doc,std::json::item(&doc,rows[i],1))?;
+        let own = std::json_value::encoded(&doc,std::json::item(&doc,rows[i],2))?;
+        let mut reason = tree::reason();
+        let text = witness(&own,&mut reason);
+        let accepted = match text { Some(whole) => whole.len() > 0, None => false, };
+        if accepted { no(&mut why,b"accepted malformed security evidence")?; }
+        if reason.text.len() == 0 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put(&mut out,&key);
+        put(&mut out,b",");
+        put(&mut out,&label);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    let whole = finish(out)?;
+    if whole.len() == 0 || cases.len() == 0 { return None; }
+    Some(whole)
+}

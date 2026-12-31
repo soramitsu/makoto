@@ -1,0 +1,80 @@
+use access_state::State;
+use access_state::somewhere;
+use access_walk::Walk;
+use access_walk::unused;
+use access_walk::placed;
+use access_walk::stopped;
+use instruction_effects::Effect;
+use instruction_effects::nothing;
+
+/// The entry values of the runtime code around the batch. The stack
+/// pointer w.stack is any multiple of 16. All addresses in the image are
+/// those of the unslid primary chain.
+pub struct Frame {
+    pub w: Walk,
+    capture: usize,
+    header: usize,
+    output: usize,
+    /// The instructions of the last path in order.
+    pub sites: Vec<usize>,
+}
+
+pub spec fn unframed() -> Frame { Frame { w:unused(), capture:0, header:0, output:0, sites:[] } }
+spec fn stopped_frame() -> Frame { Frame { w:stopped(), capture:0, header:0, output:0, sites:[] } }
+spec fn placed_frame() -> Frame { Frame { w:placed(), capture:0, header:0, output:0, sites:[] } }
+
+pub fn frame() -> Frame uses alloc
+    ensures result.w.row == 0;
+example frame() admits unframed();
+example frame() forbids placed_frame();
+
+/// Declare the entry values.
+pub fn prepare(f: &mut Frame) -> Option<()> uses alloc
+    ensures match result { Some(_) => f.w.saved.len() == 66, None => true, };
+example prepare(unframed() => unframed()) admits None;
+example prepare(unframed() => unframed()) forbids Some(());
+
+/// The entry stack pointer plus a number of bytes.
+pub fn stack_at(f: &mut Frame, at: i64) -> Option<usize> uses alloc
+    ensures match result { Some(_) => at > -1048576 && at < 1048576, None => true, };
+example stack_at(unframed() => unframed(),1048576) admits None;
+example stack_at(unframed() => unframed(),1048576) forbids Some(0);
+
+/// An address in the image.
+pub fn image_at(f: &mut Frame, at: i64) -> Option<usize> uses alloc
+    ensures match result { Some(_) => at > -1048576 && at < 1048576, None => true, };
+example image_at(unframed() => unframed(),1048576) admits None;
+example image_at(unframed() => unframed(),1048576) forbids Some(0);
+
+/// Require that two terms simplify to the same value.
+pub fn same(f: &mut Frame, a: usize, b: usize, label: &[u8]) -> Option<()> uses alloc,io
+    ensures match result { Some(_) => f.w.p.problem.len() == f.w.p.skipped, None => true, };
+example same(unframed() => unframed(),0,0,b"") admits None;
+example same(unframed() => stopped_frame(),0,0,b"") forbids Some(());
+
+/// The effects of the instruction at a file offset in the linked text.
+pub fn fetch(f: &mut Frame, data: &[u8], pc: usize) -> Option<Effect> uses alloc
+    ensures match result { Some(e) => pc < data.len() && e.problem.len() == 0, None => true, };
+example fetch(unframed() => unframed(),b"",2104) admits None;
+example fetch(unframed() => unframed(),b"",2104) forbids Some(nothing());
+
+/// Execute one instruction on private stack from bottom upwards. The
+/// answer is the next address. With captured, the closure capture can be
+/// read and holds the column headers.
+pub fn advance(f: &mut Frame, s: &mut State, e: &Effect, bottom: i64, captured: bool) -> Option<usize> uses alloc,io
+    ensures match result { Some(_) => bottom >= -1024 && bottom <= 0, None => true, };
+example advance(unframed() => unframed(),access_state::nowhere() => access_state::nowhere(),nothing(),1,false) admits None;
+example advance(unframed() => unframed(),access_state::nowhere() => access_state::nowhere(),nothing(),1,false) forbids Some(0);
+
+/// Follow the ten instructions that call the closure and return.
+pub fn thunk(f: &mut Frame, data: &[u8]) -> Option<()> uses alloc,io
+    ensures match result { Some(_) => f.sites.len() == 10, None => true, };
+example thunk(unframed() => unframed(),b"") admits None;
+example thunk(unframed() => unframed(),b"") forbids Some(());
+
+/// Follow the assertion from its call to the shared panic counter, 91
+/// instructions, and check the pointers that it leaves on the stack.
+pub fn handler(f: &mut Frame, data: &[u8]) -> Option<State> uses alloc,io
+    ensures match result { Some(s) => f.sites.len() == 91 && s.written == 0, None => true, };
+example handler(unframed() => unframed(),b"") admits None;
+example handler(unframed() => unframed(),b"") forbids Some(somewhere());

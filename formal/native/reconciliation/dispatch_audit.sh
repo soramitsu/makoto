@@ -116,7 +116,7 @@ if [ -n "$packet" ]; then packet=$(dispatch_folder "$packet"); fi
 if [ -n "$archive" ]; then archive=$(dispatch_folder "$archive"); fi
 if [ -n "$lean_bin" ]; then lean_bin=$(dispatch_folder "$lean_bin"); fi
 if [ -n "$gmp" ]; then gmp=$(dispatch_folder "$gmp"); fi
-collect() { mkdir "$out" || exit 1; }
+collect() { dispatch_sound; mkdir "$out" || exit 1; }
 
 # Pinned decoders of both languages. $sail and $c are the directories.
 model_pin() { # PIN: copy the authenticated model
@@ -193,8 +193,8 @@ extract() {
     [ "$total" = 78 ] || proof_die 'unexpected module count'
     dispatch_digests "$work/modules" >"$work/digests.json"
     jq -c --slurpfile stats "$work/stats.json" --slurpfile modules "$work/digests.json" \
-        --slurpfile pins "$here/dispatch_pins.json" --arg corrected "$(proof_archive digest "$work/derived.c")" \
-        --arg patch "$(proof_archive digest "$work/correction.patch")" '{model: $pins[0].stock, corrected: $corrected,
+        --slurpfile pins "$here/dispatch_pins.json" --arg corrected "$(dispatch_sha "$work/derived.c")" \
+        --arg patch "$(dispatch_sha "$work/correction.patch")" '{model: $pins[0].stock, corrected: $corrected,
             patch: $patch, inputs: $pins[0].arm, dispatch: $stats[0], controls: map(.[1]), modules: $modules[0]}' \
         "$work/controls.json" >"$work/facts.json"
     rm "$work/derived.c"
@@ -209,8 +209,8 @@ streams() {
     proof_call "$work/dispatch.c" dispatch_trials harness "$work/tables.json" "$work/model.c" "$work/regions"
     proof_call "$work/streams" dispatch_trials expected "$work/source.json" "$work/c/checked.json"
     dispatch_split "$work/streams" "$work/requests" "$work/responses" "$work/expected.json"
-    jq -c --arg harness "$(proof_archive digest "$work/dispatch.c")" --arg requests "$(proof_archive digest "$work/requests")" \
-        --arg responses "$(proof_archive digest "$work/responses")" \
+    jq -c --arg harness "$(dispatch_sha "$work/dispatch.c")" --arg requests "$(dispatch_sha "$work/requests")" \
+        --arg responses "$(dispatch_sha "$work/responses")" \
         '. + {harness: $harness, requests: $requests, responses: $responses}' "$work/expected.json" >"$work/probe.json"
 }
 run_probe() {
@@ -286,7 +286,7 @@ finish() {
             cmp -s "$work/tmp/old" "$work/data/$name" || proof_die "changed signature audit $name"
         done
     fi
-    echo "$text $(proof_archive digest "$work/data/report.json")"
+    echo "$text $(dispatch_sha "$work/data/report.json")"
 }
 signatures() {
     model_pin fixed
@@ -384,8 +384,8 @@ execution() {
     # The number of parameters orders the histogram, not its spelling.
     jq -c --slurpfile audit "$work/audit.json" --slurpfile rejected "$work/rejected.json" \
         --slurpfile edits "$work/edits.json" --slurpfile arm "$work/arm.json" --slurpfile names "$work/six.json" \
-        --arg model "$(dispatch_pin fixed)" --arg signatures "$(proof_archive digest "$work/data/signatures.json")" \
-        --arg sites "$(proof_archive digest "$work/data/sites.json")" '
+        --arg model "$(dispatch_pin fixed)" --arg signatures "$(dispatch_sha "$work/data/signatures.json")" \
+        --arg sites "$(dispatch_sha "$work/data/sites.json")" '
         ($arm[0].inputs | map({key: .[0], value: .[1]}) | from_entries) as $all |
         . + {model: $model, inputs: ($names[0] | map({key: ., value: $all[.]}) | from_entries),
              enums: $audit[0].enums, erased: $audit[0].erased, controls: $rejected[0], boundary: $edits[0][1],
@@ -448,8 +448,8 @@ links() {
     else
         collect
         dispatch_pretty "$work/result.json" "$out/report.json"
-        if [ "$mode" = bindings ]; then echo "Completed 134 modules. $(proof_archive digest "$out/report.json")"
-        else echo "Cold replay passed. $(proof_archive digest "$out/report.json")"; fi
+        if [ "$mode" = bindings ]; then echo "Completed 134 modules. $(dispatch_sha "$out/report.json")"
+        else echo "Cold replay passed. $(dispatch_sha "$out/report.json")"; fi
     fi
 }
 
@@ -494,7 +494,7 @@ retail() {
             trusted=$(jq length "$work/parents.json")
             warm
         else
-            branch_replay "$work/all.json" "$work/lean" "$jobs" "$work/replayed.json"
+            branch_replay "$work/all.json" "$work/lean" "$jobs" "$work/replayed.json" >"$work/tmp/progress"
             branch_select "$work/replayed.json" "$work/extra.json" "$work/logs.json"
         fi
     else
@@ -563,6 +563,7 @@ fault_run() { # DIRECTORY SOURCE HEADER DRIVER
     mkdir "$folder"
     cp "$3" "$folder/thumb_abi.h"
     cp "$4" "$folder/$2.c"
+    dispatch_runtime "$folder"
     program_object=$object
     (
         cd "$folder"
@@ -583,25 +584,25 @@ fault_run() { # DIRECTORY SOURCE HEADER DRIVER
         # shellcheck disable=SC2086
         (cd "$folder" && ./machine $words) </dev/null >"$work/tmp/stdout" 2>"$work/tmp/stderr" || code=$?
         [ ! -s "$work/tmp/stderr" ] && [ "$code" = "$status" ] || proof_die "wrong exception status $name"
-        [ -z "$launch" ] || echo "$name $code $(tail -n 1 "$work/tmp/stdout" | tail -c 101)"
+        [ -z "$launch" ] || echo "$name $code b'$(tail -n 1 "$work/tmp/stdout" | tail -c 101)'"
         jq -Rsc --arg name "$name" '{key: $name, value: .}' "$work/tmp/stdout" >>"$work/traces"
     done <"$work/ram"
     jq -cs from_entries "$work/traces" >"$work/tmp/traces"
-    program=$(proof_archive digest "$folder/machine")
-    object_digest=$(proof_archive digest "$program_object")
+    program=$(dispatch_sha "$folder/machine")
+    object_digest=$(dispatch_sha "$program_object")
     if [ -n "$launch" ]; then
         jq -c --slurpfile out "$work/tmp/traces" 'with_entries(.key as $k | .value.stdout = $out[0][$k])' \
             "$work/cases.json" >"$work/tmp/rows"
         dispatch_pretty "$work/tmp/rows" "$folder/traces.json"
-        jq -c --arg model "$(proof_archive digest "$folder/armv9.c")" --arg object "$object_digest" \
+        jq -c --arg model "$(dispatch_sha "$folder/armv9.c")" --arg object "$object_digest" \
             --arg program "$program" --arg compiler "$("$clang" --version | head -n 1)" \
             '{model: $model, inputs: .runtime, compiler: $compiler, object: $object, program: $program}' \
             "$here/top_probes/abi.json" >"$work/tmp/rows"
         dispatch_pretty "$work/tmp/rows" "$folder/build.json"
     else
         dispatch_pretty "$work/tmp/traces" "$folder/exits.json"
-        jq -cn --arg model "$(proof_archive digest "$model")" --arg object "$object_digest" --arg program "$program" \
-            --arg header "$(proof_archive digest "$3")" --arg driver "$(proof_archive digest "$4")" \
+        jq -cn --arg model "$(dispatch_sha "$model")" --arg object "$object_digest" --arg program "$program" \
+            --arg header "$(dispatch_sha "$3")" --arg driver "$(dispatch_sha "$4")" \
             '{model: $model, object: $object, program: $program, header: $header, driver: $driver}' >"$work/tmp/rows"
         dispatch_pretty "$work/tmp/rows" "$folder/repaired.json"
     fi
@@ -635,7 +636,7 @@ reset_faults() {
     step_control abi "$model" >"$work/model.h" || exit 1
     proof_call "$work/tmp/packet" pending_faults fixed "$model" "$work/model.h" "$work/machine.c"
     dispatch_split "$work/tmp/packet" "$work/header" "$work/driver"
-    jq -c --arg marked "$(proof_archive digest "$work/stopped.c")" --arg model "$(proof_archive digest "$model")" \
+    jq -c --arg marked "$(dispatch_sha "$work/stopped.c")" --arg model "$(dispatch_sha "$model")" \
         --arg sites "$(dispatch_pin dispatch)" '{marked: $marked, runtime: .runtime, model: $model, sites: $sites}' \
         "$here/top_probes/abi.json" >"$work/inputs.json"
     before=$archive after=$archive
@@ -667,7 +668,7 @@ reset_faults() {
         cp "$before/traces.json" "$before/build.json" "$after/exits.json" "$after/repaired.json" "$out/"
         cp "$work/body" "$out/PendingCases.lean"
         dispatch_pretty "$work/result.json" "$out/report.json"
-        echo "$(jq .encodings "$work/result.json") $(jq .tags "$work/result.json") $(proof_archive digest "$out/report.json")"
+        echo "$(dispatch_shown .encodings "$work/result.json") $(dispatch_shown .tags "$work/result.json") $(dispatch_sha "$out/report.json")"
     fi
 }
 

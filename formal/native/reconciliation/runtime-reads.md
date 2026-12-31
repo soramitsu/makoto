@@ -90,16 +90,15 @@ Both translations use all 22 Arm inputs, an empty solver cache and
 the standard library from the original release. Only the stock control
 drops `-Oconstant_fold`. The first control run used a private copy of
 the driver with the same argument removed. The checked-in option now
-implements that change. The [execution driver](compiler_execution.py)
+implements that change. The [execution driver](compiler_execution.sh)
 uses the [Makoto checker](compiler_inputs/README.md) to compare the actual
 recipes and library inputs with the parent build.
 It checks tool hashes against the small experiment. Rebuilt tools can
 differ in their byte identities. The saved hashes identify the measured
 toolchains. Keep each compiler and all plugins fixed across both runs.
-[compiler_execution.sh](compiler_execution.sh) runs the recipe controls,
-`--select inventory` and, without `--dispatch` and `--evidence`, the
-local build with its reset cases, all with Makoto readers. It gives
-every other request to the Python driver.
+All comparisons run with Makoto readers. A continuous run needs the
+[Unicorn library and the other tools](regenerated-run.md#reproduction)
+of the retail comparison.
 
 Set `evidence` to the original local service evidence root containing
 `niuepay-machine` for full continuous runs. One build object per recipe
@@ -109,17 +108,17 @@ selectors and actual parameters and repeats the native probes.
 
 ```sh
 for mode in no-fold fixed; do
-  "$py" -OB "$d/compiler_execution.py" --packet "$prior" --base "$field" \
+  sh "$d/compiler_execution.sh" --packet "$prior" --base "$field" \
     --build "$work/$mode" --tests "$work/reads" --profile "$mode" \
     --dispatch "$packet/arm64/dispatch" --gmp "$gmp" --out "$work/checked-$mode"
 done
-"$py" -OB "$d/compiler_execution.py" --packet "$prior" --build "$work/no-fold" \
+sh "$d/compiler_execution.sh" --packet "$prior" --build "$work/no-fold" \
   --tests "$work/reads" --profile no-fold --gmp "$gmp" --out "$work/variant-no-fold" \
   --evidence "$evidence"
-"$py" -OB "$d/compiler_execution.py" --packet "$prior" --build "$work/fixed" \
+sh "$d/compiler_execution.sh" --packet "$prior" --build "$work/fixed" \
   --tests "$work/reads" --profile fixed --gmp "$gmp" --out "$work/variant-fixed" \
   --evidence "$evidence"
-"$py" -OB "$d/compiler_execution.py" --profile corrected --packet "$prior" --evidence "$evidence" \
+sh "$d/compiler_execution.sh" --profile corrected --packet "$prior" --evidence "$evidence" \
   --gmp "$gmp" --out "$work/corrected"
 ```
 
@@ -190,11 +189,11 @@ continues to reject the extra primitives.
   sh compiler_views/test.sh
   sh compiler_execution.sh --controls --packet "$MAKOTO_PRIOR" --tests "$MAKOTO_READS"
   sh pending_faults/test.sh
-  "$py" -OB dispatch_audit.py --reset-faults --controls --packet "$MAKOTO_PRIOR" \
+  sh dispatch_audit.sh --reset-faults --controls --packet "$MAKOTO_PRIOR" \
     --reference "$MAKOTO_REFERENCE" --archive "$MAKOTO_PENDING"
   sh reader_checks/test.sh
-  "$py" -OB decode_bodies.py --primitive-controls
-  "$py" -OB decode_bodies.py --reader-controls
+  sh decode_bodies.sh --primitive-controls
+  sh decode_bodies.sh --reader-controls
   sh branch_tables/test.sh
   sh branch_helpers.sh --portable
 )

@@ -1,5 +1,6 @@
 mod packets;
 mod observed;
+mod reports;
 
 use std::bytes::equal;
 use std::file_args::path_argument;
@@ -7,6 +8,56 @@ use std::file_args::read_argument;
 
 fn text(index: usize) -> Option<Vec<u8>> uses alloc,env,fs {
     read_argument(index,16777216)
+}
+
+fn document(index: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let data = text(index)?;
+    std::json_object::checked(&data)
+}
+
+fn joined(why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"reference") {
+        let prior = document(2)?;
+        let again = document(3)?;
+        return reports::reference(&prior,&again,&mut why);
+    }
+    if equal(&mode,b"visible") {
+        let kind = path_argument(2)?;
+        let continuous = equal(&kind,b"continuous");
+        if !continuous && !equal(&kind,b"segments") { return None; }
+        let index = std::decimal::argument(3,32)?;
+        let prior = document(4)?;
+        let record = document(5)?;
+        let response = document(6)?;
+        return reports::visible(&prior,index as usize,&record,&response,continuous,&mut why);
+    }
+    if equal(&mode,b"report") {
+        let profile = path_argument(2)?;
+        let recent = equal(&profile,b"regenerated");
+        if !recent && !equal(&profile,b"snapshot") { return None; }
+        let kind = path_argument(3)?;
+        if !equal(&kind,b"callers") && !equal(&kind,b"tail") && !equal(&kind,b"segments") &&
+           !equal(&kind,b"continuous") { return None; }
+        let profile_text = document(4)?;
+        let pins = packets::pins(&profile_text)?;
+        let versions = document(5)?;
+        let stream = std::bytes::copy(&pins.sha256)?;
+        let archived = text(6)?;
+        let visible = document(7)?;
+        let packets = document(8)?;
+        let observations = document(9)?;
+        return reports::report(&versions,&archived,&stream,&visible,&packets,&observations,&kind,recent,&mut why);
+    }
+    let profile = document(2)?;
+    let pins = packets::pins(&profile)?;
+    let report = document(3)?;
+    let module = text(4)?;
+    let plan = document(5)?;
+    let cuts = document(6)?;
+    let wire = read_argument(7,67108864)?;
+    let states = read_argument(8,134217728)?;
+    reports::splice(&report,&module,&plan,&cuts,&wire,&states,pins.steps,&mut why)
 }
 
 fn answer(why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs {
@@ -42,16 +93,22 @@ fn answer(why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs {
     }
     if equal(&mode,b"cuts") {
         let module = text(2)?;
-        let plan = text(3)?;
-        let rows = text(4)?;
+        let plan = document(3)?;
+        let rows = document(4)?;
         return observed::cuts(&module,&plan,&rows,&mut why);
     }
+    if equal(&mode,b"reference") || equal(&mode,b"visible") || equal(&mode,b"report") ||
+       equal(&mode,b"splice") { return joined(&mut why); }
     None
 }
 
-// The binary control record is the only output without a line end.
+// The two binary outputs have no line end.
 fn record() -> Option<Vec<u8>> uses alloc,env,fs {
     let mode = path_argument(1)?;
+    if equal(&mode,b"words") {
+        let list = text(2)?;
+        return reports::words(&list);
+    }
     if !equal(&mode,b"controls") { return None; }
     let samples = std::decimal::argument(2,134217728)?;
     observed::controls(samples)

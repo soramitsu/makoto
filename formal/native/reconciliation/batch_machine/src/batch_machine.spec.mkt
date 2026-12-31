@@ -1,0 +1,183 @@
+use solver_terms::Terms;
+use solver_terms::blank;
+
+/// A value of the machine. Space 0 is a 64-bit word, the term number at.
+/// Spaces 1 to 4 are pointers to the descriptors, the data columns, the
+/// stack and the totals, with an object number and a byte offset. Space 9
+/// has no value. The largest term number stands for no term.
+#[derive(Copy)]
+pub struct Value { pub space: u8, pub at: usize, pub offset: i64 }
+
+/// The parts of the state that execution never changes: descriptor
+/// lengths, opening ledger, the row at the symbolic index and the kinds.
+pub struct Fixed {
+    pub lengths: [usize;8],
+    pub opening: [usize;12],
+    pub row: [usize;8],
+    pub index: usize,
+    pub kinds: Vec<usize>,
+}
+
+/// One thread of the symbolic machine. Stack slot k is k words below the
+/// initial stack pointer. path and safety hold propositions in order.
+/// x, v, stack and out hold values as numbers, see stored.
+/// reads marks each selector byte. reason holds the first refusal and
+/// fault the word that caused it, or -1. An observer that continues
+/// after a refusal sets told to the length of the reason. at is the current word. sample
+/// is the count that the selector left in X8.
+pub struct Machine {
+    pub frame: i64,
+    pub sp: i64,
+    pub floor: i64,
+    pub x: Vec<usize>,
+    pub v: Vec<usize>,
+    pub stack: Vec<usize>,
+    pub out: Vec<usize>,
+    pub zero: usize,
+    pub carry: usize,
+    pub path: Vec<usize>,
+    pub safety: Vec<usize>,
+    pub reads: Vec<usize>,
+    pub reason: Vec<u8>,
+    pub told: usize,
+    pub at: i64,
+    pub fault: i64,
+    pub sample: usize,
+}
+
+/// Control flow after one instruction. Kind 0 continues with the next
+/// word, 1 always branches and 2 branches if test holds. Target -1 is a
+/// return.
+#[derive(Copy)]
+pub struct Jump { pub kind: u8, pub test: usize, pub target: i64 }
+
+/// One register transfer. general selects X registers. quad selects Q
+/// over D registers.
+#[derive(Copy)]
+pub struct Move { pub load: bool, pub general: bool, pub quad: bool, pub place: Value, pub offset: i64 }
+
+#[derive(Copy)]
+pub struct Sum { pub flags: bool, pub carry: bool }
+
+/// States for the examples here and in the modules that use a machine.
+pub spec fn empty() -> Machine {
+    Machine { frame:0, sp:0, floor:0, x:[], v:[], stack:[], out:[], zero:0, carry:0, path:[], safety:[],
+        reads:[], reason:[], told:0, at:0, fault:-1, sample:0 }
+}
+pub spec fn refused() -> Machine {
+    Machine { frame:0, sp:0, floor:0, x:[], v:[], stack:[], out:[], zero:0, carry:0, path:[], safety:[],
+        reads:[], reason:[120], told:0, at:0, fault:-1, sample:0 }
+}
+pub spec fn above() -> Machine {
+    Machine { frame:0, sp:16, floor:0, x:[], v:[], stack:[], out:[], zero:0, carry:0, path:[], safety:[],
+        reads:[], reason:[], told:0, at:0, fault:-1, sample:0 }
+}
+pub spec fn unknown() -> Fixed {
+    Fixed { lengths:[0,0,0,0,0,0,0,0], opening:[0,0,0,0,0,0,0,0,0,0,0,0], row:[0,0,0,0,0,0,0,0], index:0, kinds:[] }
+}
+
+pub fn term(at: usize) -> Value
+    ensures result.space == 0 && result.at == at && result.offset == 0;
+example term(4) admits Value { space:0, at:4, offset:0 };
+example term(4) forbids Value { space:0, at:5, offset:0 };
+
+pub fn pointer(space: u8, at: usize, offset: i64) -> Value
+    ensures result.space == space && result.at == at && result.offset == offset;
+example pointer(1,7,0) admits Value { space:1, at:7, offset:0 };
+example pointer(1,7,0) forbids Value { space:2, at:7, offset:0 };
+
+/// A value as one number and back. A value that does not fit is stored as
+/// a missing one, so that every later use is refused.
+pub fn stored(value: Value) -> usize
+    ensures value.space == 0 && value.at < 576460752303423488 ==> result == value.at;
+example stored(Value { space:0, at:7, offset:0 }) admits 7;
+example stored(Value { space:0, at:7, offset:0 }) forbids 8;
+pub fn loaded(code: usize) -> Value
+    ensures code < 576460752303423488 ==> result.space == 0 && result.at == code && result.offset == 0;
+example loaded(7) admits Value { space:0, at:7, offset:0 };
+example loaded(7) forbids Value { space:9, at:0, offset:0 };
+
+pub fn same_place(a: &Value, b: &Value) -> bool
+    ensures result == (a.space == b.space && a.at == b.at && a.offset == b.offset);
+example same_place(Value { space:1, at:7, offset:0 },Value { space:1, at:7, offset:0 }) admits true;
+example same_place(Value { space:1, at:7, offset:0 },Value { space:1, at:6, offset:0 }) forbids true;
+
+/// Record why execution stops.
+pub fn deny(m: &mut Machine, text: &[u8]) uses alloc
+    ensures m.reason.len() >= old(m).reason.len();
+example deny(empty() => refused(),b"x");
+example deny(refused() => empty(),b"x") forbids ();
+
+/// A machine with nothing defined. The frame is a multiple of 16 bytes.
+pub fn machine(frame: i64) -> Option<Machine> uses alloc
+    ensures match result { Some(m) => m.frame == frame && m.sp == 0 && m.floor == 0 && 0 <= frame && frame <= 65536, None => true, };
+example machine(8) admits None;
+example machine(-16) admits None;
+example machine(16) forbids Some(empty());
+
+/// An independent copy, with no refusal recorded.
+pub fn fork(m: &Machine) -> Option<Machine> uses alloc
+    ensures match result { Some(twin) => twin.sp == m.sp && twin.frame == m.frame && twin.floor == m.floor, None => true, };
+example fork(empty()) admits None;
+example fork(above()) forbids Some(empty());
+
+pub fn set_x(m: &mut Machine, r: usize, value: Value) -> Option<()>
+    ensures match result { Some(_) => r < old(m).x.len(), None => true, };
+example set_x(empty() => empty(),0,Value { space:9, at:0, offset:0 }) admits None;
+example set_x(empty() => empty(),0,Value { space:9, at:0, offset:0 }) forbids Some(());
+
+pub fn set_v(m: &mut Machine, r: usize, value: Value) -> Option<()>
+    ensures match result { Some(_) => r < old(m).v.len(), None => true, };
+example set_v(empty() => empty(),0,Value { space:9, at:0, offset:0 }) admits None;
+example set_v(empty() => empty(),0,Value { space:9, at:0, offset:0 }) forbids Some(());
+
+/// The value in the slot at a byte offset from the initial stack pointer.
+pub fn stacked(m: &Machine, at: i64) -> Option<Value>
+    ensures match result { Some(value) => at <= 0 && value.space != 9, None => true, };
+example stacked(empty(),0) admits None;
+example stacked(empty(),8) forbids Some(Value { space:0, at:0, offset:0 });
+
+pub fn set_stack(m: &mut Machine, at: i64, value: Value) -> Option<()>
+    ensures match result { Some(_) => at <= 0, None => true, };
+example set_stack(empty() => empty(),0,Value { space:9, at:0, offset:0 }) admits None;
+example set_stack(empty() => empty(),8,Value { space:9, at:0, offset:0 }) forbids Some(());
+
+/// Read register r. Register 31 is zero, and x18 is reserved.
+pub fn read(t: &mut Terms, m: &mut Machine, r: usize, bits: usize) -> Option<Value> uses alloc
+    ensures match result { Some(value) => r != 18 && (bits == 64 || value.space == 0), None => true, };
+example read(blank() => blank(),empty() => refused(),18,64) admits None;
+example read(blank() => blank(),empty() => empty(),18,64) forbids Some(Value { space:0, at:0, offset:0 });
+
+/// Write a register, extending a narrow word with zeros.
+pub fn write(t: &mut Terms, m: &mut Machine, r: usize, value: Value) -> Option<()> uses alloc
+    ensures match result { Some(_) => r != 18 && r != 31, None => true, };
+example write(blank() => blank(),empty() => refused(),31,Value { space:9, at:0, offset:0 }) admits None;
+example write(blank() => blank(),empty() => empty(),31,Value { space:9, at:0, offset:0 }) forbids Some(());
+
+/// Move the stack pointer within the frame. Freed slots lose their values.
+pub fn adjust(m: &mut Machine, delta: i64) -> Option<()> uses alloc
+    ensures match result { Some(_) => m.sp <= 0, None => true, };
+example adjust(empty() => refused(),16) admits None;
+example adjust(empty() => above(),16) forbids Some(());
+
+/// One naturally aligned eight-byte transfer.
+pub fn load(f: &Fixed, m: &mut Machine, place: Value, offset: i64) -> Option<Value> uses alloc
+    ensures match result { Some(_) => place.space == 1 || place.space == 3 || place.space == 4, None => true, };
+example load(unknown(),empty() => refused(),Value { space:9, at:0, offset:0 },0) admits None;
+example load(unknown(),empty() => empty(),Value { space:9, at:0, offset:0 },0) forbids Some(Value { space:9, at:0, offset:0 });
+pub fn store(t: &Terms, m: &mut Machine, place: Value, offset: i64, value: Value) -> Option<()> uses alloc
+    ensures match result { Some(_) => place.space == 3 || place.space == 4, None => true, };
+example store(blank(),empty() => refused(),Value { space:9, at:0, offset:0 },0,Value { space:9, at:0, offset:0 }) admits None;
+example store(blank(),empty() => empty(),Value { space:9, at:0, offset:0 },0,Value { space:9, at:0, offset:0 }) forbids Some(());
+
+/// Load a Q or D register from the stack, or a Q register from the kinds.
+pub fn load_vector(t: &mut Terms, f: &Fixed, m: &mut Machine, r: usize, move_at: Move) -> Option<()> uses alloc
+    ensures match result { Some(_) => move_at.place.space == 2 || move_at.place.space == 3, None => true, };
+example load_vector(blank() => blank(),unknown(),empty() => refused(),0,Move { load:true, general:false, quad:false, place:Value { space:9, at:0, offset:0 }, offset:0 }) admits None;
+example load_vector(blank() => blank(),unknown(),empty() => empty(),0,Move { load:true, general:false, quad:false, place:Value { space:9, at:0, offset:0 }, offset:0 }) forbids Some(());
+
+/// Execute one instruction word at index pc.
+pub fn step(t: &mut Terms, f: &Fixed, m: &mut Machine, pc: i64, w: u32) -> Option<Jump> uses alloc
+    ensures match result { Some(next) => next.kind <= 2 && next.target >= -1, None => true, };
+example step(blank() => blank(),unknown(),empty() => empty(),0,3596551104) admits Some(Jump { kind:1, test:18446744073709551615, target:-1 });
+example step(blank() => blank(),unknown(),empty() => empty(),0,0) forbids Some(Jump { kind:0, test:0, target:-2 });

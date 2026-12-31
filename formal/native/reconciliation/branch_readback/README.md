@@ -1,12 +1,12 @@
 # Branch token readback
 
 Use Kamotsu built from this checkout. The first command needs only the
-native compiler. The second uses the [ARM model environment](../regenerated-sail.md).
+native compiler. The second also needs jq.
 
 ```sh
 d=formal/native/reconciliation
 sh "$d/branch_readback/test.sh"
-"$py" -OB "$d/regenerated_tokens.py" --controls
+sh "$d/regenerated_controls.sh" --controls
 ```
 
 For the complete run, set `MAKOTO_TEST_SAIL_C` to the regenerated

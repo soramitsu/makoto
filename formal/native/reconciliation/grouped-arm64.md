@@ -30,8 +30,13 @@ the same toolchain.
 ```sh
 d=formal/native/reconciliation
 sh "$d/vector_trials/test.sh"
-"$py" -OB "$d/vector_isa.py" --controls
-"$py" -OB "$d/vector_caller.py" --controls
+engine=$(mktemp -d)/engine
+sh "$d/pcode_effects/engine.sh" SITE_PACKAGES/pypcode "$engine"
+sh "$d/grouped_isa/test.sh" "$Z3"
+sh "$d/grouped_steps/test.sh"
+sh "$d/vector_isa.sh" --controls --engine "$engine"
+sh "$d/linked_caller/test.sh" "$Z3"
+sh "$d/vector_caller.sh" --controls --engine "$engine"
 sh "$d/suffix_results/test.sh"
 "$py" -OB "$d/vector_scalar.py" --result --controls
 "$py" -OB "$d/vector_scalar.py" --selector --controls
@@ -39,13 +44,14 @@ sh "$d/suffix_results/test.sh"
 
 The [entry, step and scalar checks](vector_paths/README.md) replay 89
 observations and 51 instruction edits. Repeat the first 33 edits with
-Capstone and Z3 on the pinned subranges. The remaining 18 require the
-two full scalar links for a live run.
+Z3 on the pinned subranges. The remaining 18 use Capstone as well and
+require the two full scalar links for a live run.
 
 ```sh
 sh "$d/vector_paths/test.sh"
-"$py" -OB "$d/vector_entry.py" --controls
-"$py" -OB "$d/vector_step.py" --controls
+sh "$d/vector_proof/test.sh"
+sh "$d/vector_proof/run.sh" entry --controls
+sh "$d/vector_proof/run.sh" step --controls
 "$py" -OB "$d/vector_scalar.py" --controls
 # With the grouped timing archives installed
 "$py" -OB "$d/vector_scalar.py" --controls target/services-02/niuepay-vector
@@ -80,9 +86,10 @@ do
   curl -fL "https://raw.githubusercontent.com/rems-project/sail-arm/$commit/arm-v9.4-a/src/$file" -o "$work/$file"
 done
 sail="$work/instrs64.sail"
+export UNICORN_SDK="$sdk" SLEIGH_ENGINE="$engine"
 PYTHON="$py" sh "$d/vector_verify.sh" --evidence "$e" --output "$work/verify" \
   --sail "$sail" --proofs "$a/proofs" --lean-bin "$LEAN_BIN"
-"$py" -OB "$d/qualify_collected.py" --grouped --evidence "$e" --output "$work/studies"
+PYTHON="$py" sh "$d/qualify_collected.sh" --grouped --evidence "$e" --output "$work/studies"
 "$py" -OB "$d/qualify_collected.py" --relink --evidence "$e"
 ```
 
@@ -95,10 +102,17 @@ It recompiles the C and Rust sources without running the resulting program.
 It compares all 16 sections, entry addresses, dynamic fixups and the actual
 wrapper call against each measured build. File digests can differ because
 the linker records build-specific metadata.
+[The observation driver](grouped_observe.sh) supplies the inputs of the
+first command. It runs one checker for each requested report, in its own
+process.
 
 The [Sail execution check](#sail-execution) is separate. Use a local
 Clang, zlib and 64-bit GMP. The command below uses the Homebrew GMP
-prefix. Use the same Python, shell variables and evidence as above.
+prefix. Use the same shell variables and evidence as above. Set
+`MAKOTO_DRIVER` to the self-hosted package driver. Set `KAMOTSU` to a
+Kamotsu from this checkout for the packages that the driver cannot read yet.
+Set `sdk` to the Unicorn SDK that holds `include/unicorn` and
+`lib/libunicorn.a`.
 The [native source reader](sail_snapshot/src/main.mkt) checks the
 compressed snapshot, decompressed C and each
 runtime source and header against pinned SHA-256 digests before
@@ -111,12 +125,14 @@ git clone --filter=blob:none --no-checkout --depth=1 --branch 0.17.1 \
 git -C "$work/runtime" checkout 8217b279ef55b3c32e792b9683a75f2ce0cfad29 -- 'lib/*.c' 'lib/*.h'
 curl -fL "https://raw.githubusercontent.com/rems-project/sail-arm/$commit/arm-v9.4-a/snapshots/c/armv9.c.gz" \
   -o "$work/armv9.c.gz"
-"$py" -OB "$d/vector_sail.py" --snapshot "$work/armv9.c.gz" \
+sh "$d/vector_sail.sh" --snapshot "$work/armv9.c.gz" \
   --runtime "$work/runtime/lib" --gmp "$(brew --prefix gmp)" \
-  --evidence "$e" --extended-steps --retail > "$work/sail-retail.json"
+  --evidence "$e" --extended-steps --retail --unicorn-sdk "$sdk" > "$work/sail-retail.json"
 sh "$d/sail_results/test.sh"
 sh "$d/retail_link/test.sh"
-"$py" -OB "$d/vector_sail.py" --controls
+sh "$d/sail_trials/test.sh"
+sh "$d/sail_host/test.sh"
+sh "$d/vector_sail.sh" --controls --unicorn-sdk "$sdk"
 ```
 
 The mixed and Unicorn-only executions use the Unicorn C headers and static archive
@@ -129,7 +145,7 @@ To replay the grouped cases with that SDK, run
 for kind in chain slices; do
   sh "$d/vector_execution.sh" --image "$e/niuepay-vector/$kind/measure" \
      --kind "$kind" --sdk "$sdk"
-  PYTHON="$py" sh "$d/vector_fields.sh" --image "$e/niuepay-vector/$kind/measure" \
+  sh "$d/vector_fields.sh" --image "$e/niuepay-vector/$kind/measure" \
      --kind "$kind" --sail "$sail" --mutations
 done
 ```
@@ -152,15 +168,18 @@ raw outputs. Reduce `--jobs` to limit simultaneous model processes. The
 [standalone schedule replay](retail_schedule/fixtures/README.md) uses
 synthetic control words when `RETAIL_ARCHIVES` is unset. Supplying the
 archive root below checks the primary image and its rebuild when present.
+The segmented and uninterrupted runs read the Unicorn folder from
+`UNICORN_SDK`. `PYTHON` runs the [release reader](adaptive_rows.sh).
 
 ```sh
-"$py" -OB "$d/vector_segmented.py" --evidence "$e" --lean-bin "$LEAN_BIN" \
+export UNICORN_SDK="$sdk" PYTHON="$py"
+sh "$d/vector_segmented.sh" --evidence "$e" --lean-bin "$LEAN_BIN" \
   --output "$work/retail" --snapshot "$work/armv9.c.gz" \
   --runtime "$work/runtime/lib" --gmp "$(brew --prefix gmp)" --jobs 16
 segments="$work/retail/segments"
 RETAIL_ARCHIVES="$e" sh "$d/retail_schedule/test.sh"
 sh "$d/memory_footprint/test.sh"
-"$py" -OB "$d/vector_segmented.py" --controls --archive "$segments" --evidence "$e"
+sh "$d/vector_segmented.sh" --controls --archive "$segments" --evidence "$e"
 ```
 
 To recheck a retained run without compiling or running Sail, point
@@ -171,7 +190,7 @@ that the model produced the files.
 
 ```sh
 saved="$e/niuepay-machine/segmented"
-"$py" -OB "$d/vector_segmented.py" --evidence "$e" --lean-bin "$LEAN_BIN" \
+sh "$d/vector_segmented.sh" --evidence "$e" --lean-bin "$LEAN_BIN" \
   --archive "$saved/segments" --output "$work/rechecked"
 cmp "$saved/checked.json" "$work/rechecked/checked.json"
 ```
@@ -184,10 +203,10 @@ the exact PC sequence and the conditional noninterference theorem with
 Lean. Use fewer workers for the seed proof to reduce memory use.
 
 ```sh
-"$py" -OB "$d/vector_segmented.py" --continuous --evidence "$e" --lean-bin "$LEAN_BIN" \
+sh "$d/vector_segmented.sh" --continuous --evidence "$e" --lean-bin "$LEAN_BIN" \
   --snapshot "$work/armv9.c.gz" --sail-source "$sail" --runtime "$work/runtime/lib" \
   --gmp "$(brew --prefix gmp)" --output "$work/continuous"
-PYTHON="$py" sh "$d/retail_seed_audit.sh" --evidence "$e" --lean-bin "$LEAN_BIN" \
+sh "$d/retail_seed_audit.sh" --evidence "$e" --lean-bin "$LEAN_BIN" \
   --snapshot "$work/armv9.c.gz" --sail-source "$sail" --jobs 5 \
   --archive "$work/continuous/run" --output "$work/certified"
 cmp "$work/continuous/checked.json" "$work/certified/checked.json"
@@ -203,15 +222,15 @@ independently of the Sail files.
 ```sh
 whole="$e/niuepay-machine/continuous"
 (cd "$whole" && shasum -a 256 -c SHA256SUMS)
-"$py" -OB "$d/vector_segmented.py" --continuous --evidence "$e" --lean-bin "$LEAN_BIN" \
+sh "$d/vector_segmented.sh" --continuous --evidence "$e" --lean-bin "$LEAN_BIN" \
   --archive "$whole/run" --snapshot "$work/armv9.c.gz" --sail-source "$sail" \
   --output "$work/archive"
 cmp "$whole/checked.json" "$work/archive/checked.json"
-PYTHON="$py" sh "$d/retail_seed_audit.sh" --evidence "$e" --lean-bin "$LEAN_BIN" \
+sh "$d/retail_seed_audit.sh" --evidence "$e" --lean-bin "$LEAN_BIN" \
   --archive "$whole/run" --snapshot "$work/armv9.c.gz" --sail-source "$sail" \
   --jobs 5 --output "$work/certified"
 cmp "$whole/certified/report.json" "$work/certified/report.json"
-"$py" -OB "$d/qualify_collected.py" --replicas --evidence "$e" --output "$work/studies-all"
+PYTHON="$py" sh "$d/qualify_collected.sh" --replicas --evidence "$e" --output "$work/studies-all"
 cmp "$whole/timings/summary.json" "$work/studies-all/summary.json"
 ```
 
@@ -223,12 +242,13 @@ and a bounded proof copied to a private directory.
 mkdir "$work/proofs"
 for kind in slices chain
 do
-  "$py" -OB "$d/vector_isa.py" --image "$e/niuepay-vector/$kind/measure" \
+  sh "$d/vector_isa.sh" --image "$e/niuepay-vector/$kind/measure" \
     --kind "$kind" --proof "$work/proofs/$kind" --sail "$sail" \
+    --engine "$engine" --unicorn-sdk SITE_PACKAGES/unicorn \
     --cadical "$LEAN_BIN/cadical" > "$work/$kind.json"
 done
-"$py" -OB "$d/vector_caller.py" --isa --image "$e/niuepay-vector/chain/measure" \
-  --kind chain --proof "$work/proofs/caller" --sail "$sail" \
+sh "$d/vector_caller.sh" --isa --image "$e/niuepay-vector/chain/measure" \
+  --engine "$engine" --proof "$work/proofs/caller" --sail "$sail" \
   --cadical "$LEAN_BIN/cadical" > "$work/caller.json"
 ```
 
@@ -241,7 +261,7 @@ and the optional retained-report checks from the repository root.
 
 ```sh
 sh "$d/grouped_reports/test.sh"
-python3.12 -BS "$d/qualify_collected.py" --controls
+sh "$d/qualify_collected.sh" --controls
 GROUPED_ARCHIVE="$e/niuepay-machine/vector" sh "$d/grouped_reports/test.sh"
 ```
 
@@ -271,13 +291,13 @@ leave the previous totals and cursor available for the scalar call.
 
 | Linked region | Coverage | Invariants checked |
 | --- | ---: | --- |
-| [Entry and return](vector_entry.py) | 0–71 and 412–421 | Eight shape decisions, 96-byte ledger, short path, register restoration and return count |
-| [Vector step](vector_step.py) | 72–279 | 26 loaded values, 400 input bytes per step, 11 vector accumulators, loop bounds, masks and exits |
-| [Commit and suffix](vector_commit.py) | 280–411 | Seven guards, rollback, two 64-bit counts, five 128-bit sums and all eight suffix arguments |
+| [Entry and return](vector_proof/src/entry.mkt) | 0–71 and 412–421 | Eight shape decisions, 96-byte ledger, short path, register restoration and return count |
+| [Vector step](vector_proof/src/step.mkt) | 72–279 | 26 loaded values, 400 input bytes per step, 11 vector accumulators, loop bounds, masks and exits |
+| [Commit and suffix](vector_proof/src/commit.mkt) | 280–411 | Seven guards, rollback, two 64-bit counts, five 128-bit sums and all eight suffix arguments |
 | [Scalar access](vector_scalar.py) | 1,527 words | Twelve impossible edges exclude 472 words. All 1,055 remaining words have access, stack and progress checks |
 | [Scalar arithmetic](suffix_results/README.md) | Same scalar function | 55 paths, 64 arithmetic refutations and two carry identities for the checked and fast loops |
 | [Scalar selector](vector_checks/src/selector.mkt) | 577 of the scalar words | 256 adjacent changes across 257 bytes and the exact 1,024-row and 96-change thresholds |
-| [Chain caller](vector_caller.py) | 479 additional words | Thunk, closure, adapter, 16 ranges, 32 mismatch edges, assertion setup, atomic increment and both outgoing calls |
+| [Chain caller](linked_caller/README.md) | 479 additional words | Thunk, closure, adapter, 16 ranges, 32 mismatch edges, assertion setup, atomic increment and both outgoing calls |
 
 The grouped frame needs 448 bytes. The scalar frame adds 640 bytes.
 Peak depth is 1,456 bytes with the wrapper, closure and adapter. The
@@ -298,7 +318,7 @@ semantics and the exact byte identities checked by the harness.
 11,393 named fields across 68 Sail clauses per driver. The check includes
 199 direct edges, 400 memory operands, addressing modes, aliases and flag
 writes. It rejects twenty changes below the byte identity check.
-[Instruction comparison](vector_isa.py) and [caller comparison](vector_checks/src/caller_isa.mkt)
+[Instruction comparison](grouped_isa/README.md) and [caller comparison](vector_checks/src/caller_isa.mkt)
 compare independent effects to AArch64 SLEIGH p-code. The grouped code
 also has 31,184 Unicorn single steps per driver. In the CNF check a
 64-bit unsigned quotient is an arbitrary bit vector shared only by
@@ -375,7 +395,7 @@ tail, and two refusals returned accepted prefixes of 257 and 294.
 The comparison includes each ledger byte, the return pair, preserved
 registers, input columns, descriptors and stack guards.
 
-Two [relocated executions](vector_sail.py) begin at the chain thunk
+Two [relocated executions](sail_host/src/refusal.mkt) begin at the chain thunk
 with invalid first kind and zero amounts. The relocation places the
 counter in the writable region. Starting at zero took 6,116 instructions
 and stopped at the synthetic resolver address with counter one. Starting
@@ -416,10 +436,10 @@ checking the 17 published ledger snapshots.
 It predicts 3,891 complete groups of 256 and 3,904 scalar rows.
 The 15 full calls each handle 65,535 receipts. The last handles 16,975.
 
-[Unicorn](vector_segments.py) supplies proposed states at the thunk,
+[Unicorn](segment_trial/README.md) supplies proposed states at the thunk,
 each batch entry and return, and the final caller return in one
 uninterrupted execution. These proposals
-are checked by running each transition in a fresh [Sail process](vector_segmented.py).
+are checked by running each transition in a fresh [Sail process](vector_segmented.sh).
 An entry includes the measured image, capture, header, entire 4 KiB stack,
 96-byte result, 31 general registers, 32 Q registers, SP, PC and NZCV.
 Each batch also receives exactly its slices of the eight input buffers.
@@ -456,13 +476,13 @@ During each step the pinned runtime's byte primitives record read and
 write counts and a two-bit mask per byte. A write to an input or page
 table, a data access outside the supplied objects, or a trap aborts
 execution. The [Makoto memory check](memory_footprint/README.md) compares
-these records with [Unicorn observations](vector_segments.py) and
+these records with [Unicorn observations](segment_trial/README.md) and
 independently predicts the column byte sets. It derives
 the total transfer volume and number of descriptor reads from the linked
 load and store words, effective alignment and the snapshot's split rules.
 The observed masks and per-object totals do not establish the order of
 data accesses or the number of reads at each address. The
-[segment controls](vector_segmented.py) change 22 parts of the last
+[segment controls](segment_trial/controls.sh) change 22 parts of the last
 batch evidence individually, including a high Q bit, PC offsets,
 read and write counts, a page-table count and access masks. All failed
 verification. Moving one step to the next segment, changing either of
@@ -691,7 +711,7 @@ the 33 cumulative offsets to match the proposed schedule exactly.
 
 ```sh
 sh "$d/sail_packets/test.sh"
-"$py" -OB "$d/vector_segmented.py" --continuous --controls
+sh "$d/vector_segmented.sh" --continuous --controls
 ```
 
 For live transport checks, build a local adapter and point the recording
@@ -700,19 +720,16 @@ six observations individually in memory. Keep the executable outside the
 archive.
 
 ```sh
-"$py" -OB - "$d" "$work" "$(brew --prefix gmp)" <<'PY'
-from pathlib import Path
-import sys
-sys.path.insert(0, sys.argv[1])
-import vector_segmented as continuous
-root, gmp = map(Path, sys.argv[2:])
-adapter = root/"adapter"
-adapter.mkdir()
-continuous.prepare(adapter, root/"armv9.c.gz", root/"runtime/lib", continuous=True)
-continuous.sail.build(adapter, gmp, continuous=True)
-PY
+for name in sail_snapshot step_controls; do
+  cp -R "$d/$name" "$work/"
+  "$KAMOTSU" --package "$work/$name" build
+done
+SAIL_SNAPSHOT="$work/sail_snapshot/target/debug/sail_snapshot" \
+STEP_CONTROLS="$work/step_controls/target/debug/step_controls" \
+  sh "$d/sail_model.sh" "$work/armv9.c.gz" "$work/runtime/lib" "$(brew --prefix gmp)" \
+  "$work/adapter" continuous
 MAKOTO_TEST_SAIL_ADAPTER="$work/adapter/sail-steps" MAKOTO_SAIL_RUN="$whole/run" \
-  "$py" -OB "$d/vector_segmented.py" --continuous --controls
+  sh "$d/vector_segmented.sh" --continuous --controls
 ```
 
 ### Guarded instruction replay
@@ -727,10 +744,10 @@ mode runs the independent checks on private copies and never executes
 a program from the supplied directory.
 
 ```sh
-PYTHON="$py" sh "$d/step_replay.sh" --evidence "$e" --snapshot "$work/armv9.c.gz" \
+sh "$d/step_replay.sh" --evidence "$e" --snapshot "$work/armv9.c.gz" \
   --sail-source "$sail" --runtime "$work/runtime/lib" --gmp "$(brew --prefix gmp)" \
   --lean-bin "$LEAN_BIN" --jobs 5 --output "$work/steps"
-PYTHON="$py" sh "$d/step_replay.sh" --evidence "$e" --snapshot "$work/armv9.c.gz" \
+sh "$d/step_replay.sh" --evidence "$e" --snapshot "$work/armv9.c.gz" \
   --sail-source "$sail" --archive "$work/steps/run" --lean-bin "$LEAN_BIN" \
   --jobs 5 --output "$work/rechecked"
 cmp "$work/steps/retail/checked.json" "$work/rechecked/retail/checked.json"
@@ -956,15 +973,13 @@ the observed same-address resize. The following commands regenerate
 the request from the pinned fixture.
 
 ```sh
-"$py" -OB - "$d" "$e" "$work/request" <<'PY'
-from pathlib import Path
-import sys
-sys.path.insert(0, sys.argv[1])
-import vector_segmented as c
-live, columns, _ = c.seg.fixtures((Path(sys.argv[2])/"niuepay-vector/chain/measure").read_bytes())
-with Path(sys.argv[3]).open("xb") as f:
-    f.write(c.boot_image(live, columns)[0])
-PY
+for name in vector_trials sail_packets; do
+  cp -R "$d/$name" "$work/"
+  "$KAMOTSU" --package "$work/$name" build
+done
+"$work/vector_trials/target/debug/vector_trials" retail > "$work/wire"
+"$work/sail_packets/target/debug/sail_packets" retail-boot \
+  "$e/niuepay-vector/chain/measure" "$work/wire" > "$work/request"
 sh "$d/sail_heap_epoch.sh" --build "$work/steps/model" --request "$work/request" \
   --output "$work/epoch" --mutations
 sh "$d/heap_certificate.sh" --heap "$work/epoch/heap.bin" --samples 2 \

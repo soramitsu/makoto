@@ -3,6 +3,7 @@
 # fixtures are synthetic. With HELPER_ARCHIVE, HELPER_OLD_BASE and
 # HELPER_NEW_BASE, read the pinned C model and Sail sources as well.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 work=$(mktemp -d)
 # macOS sh can end early with status 0. Only a finished run may succeed.

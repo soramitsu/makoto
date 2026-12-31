@@ -2,6 +2,7 @@
 # The native archive reader owns the profile, pins, mutation plan and
 # receipts. Bind the existing symbolic projection and prior Lean observers.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() {
     echo 'usage: memory_calls.sh --controls --archive DIR --memory DIR'
@@ -25,7 +26,13 @@ else
     archive=$reader
 fi
 if ! "$archive" options "$@" >"$work/options"; then usage >&2; exit 2; fi
+[ -s "$work/options" ] || proof_die 'no answer from memory_archive'
 get() { jq -r --arg key "$1" '.[$key] // empty' "$work/options"; }
+# Read the switches here. A failed command in a condition looks like "no".
+controls=$(get controls)
+sources_only=$(get sources-only)
+objects=$(get objects)
+sail=$(get sail)
 
 # probe OPERATION ROW repeats one check on an edited input.
 probe() {
@@ -66,7 +73,8 @@ controls() {
         printf '%s\n' "$row" >"$work/row"
         operation=$(jq -r '.[0]' "$work/row")
         : >"$work/refusal"
-        if (probe "$operation" "$work/row") >/dev/null 2>"$work/refusal"; then : >"$work/refusal"
+        branch_attempt probe "$operation" "$work/row" >/dev/null 2>"$work/refusal"
+        if [ "$outcome" = 0 ]; then : >"$work/refusal"
         elif [ ! -s "$work/refusal" ]; then proof_die "failed memory probe $operation"; fi
         jq -ac --rawfile r "$work/refusal" '. + [$r | sub("^\\s+"; "") | sub("\\s+$"; "")]' "$work/facts" >"$work/next"
         mv "$work/next" "$work/facts"
@@ -78,23 +86,25 @@ controls() {
 
 # Bind the prior proof readers, the import graph and the Lean workers.
 observe() {
-    data=$(CDPATH='' cd -- "$(get out)" && pwd -P)
+    data=$(CDPATH='' cd -- "$out" && pwd -P)
     source=$(get extension)
     branch_file "$work/calls" "${source:-$work/generated}" 1048576 'bad memory extension'
     branch_memory "$work/calls" "$work/full" "$work/extension"
     cp "$work/calls" "$data/memory-calls.json"
     count=$(jq length "$work/full")
-    echo "Authenticated $count prior and $(jq length "$work/extension") extension modules."
-    [ -z "$(get sources-only)" ] || return 0
-    lean=$(CDPATH='' cd -- "$(get lean-bin)" && pwd -P)
+    added=$(jq length "$work/extension")
+    echo "Authenticated $count prior and $added extension modules."
+    [ -z "$sources_only" ] || return 0
+    lean=$(get lean-bin)
+    lean=$(CDPATH='' cd -- "$lean" && pwd -P)
     version=$("$lean/lean" --version)
     proof_call "$work/reply" memory_archive version "$version"
     printf '%s' "$version" >"$work/version"
     export LEAN_NUM_THREADS=1
-    if [ -n "$(get objects)" ]; then
-        cache=$(CDPATH='' cd -- "$(get objects)" && pwd -P)
+    if [ -n "$objects" ]; then
+        cache=$(CDPATH='' cd -- "$objects" && pwd -P)
         branch_cached "$work/full" "$cache"
-        branch_file "$work/logs" "$(get archive)/all-reports.json" 2097152 'missing prior reports'
+        branch_file "$work/logs" "$bundle/all-reports.json" 2097152 'missing prior reports'
         branch_names "$work/full" "$work/names"
         branch_names "$work/logs" "$work/others"
         proof_call "$work/reply" memory_archive cached "$work/names" "$work/others"
@@ -114,29 +124,32 @@ observe() {
     branch_canonical "$work/own" "$work/reports"
     proof_call "$work/count" memory_reports verify "$work/reports"
 }
-if [ -n "$(get controls)" ]; then
-    branch_dependencies "$(get archive)" "$work/base" "$work/full"
+bundle=$(get archive)
+if [ -n "$controls" ]; then
+    branch_dependencies "$bundle" "$work/base" "$work/full"
     controls
     finished=yes
     exit 0
 fi
 out=$(get out)
 mkdir -- "$out"
-if [ -n "$(get sail)" ]; then
-    "${PYTHON:-python3.12}" -OB "$here/memory_sources.py" --memory-projection "$work"
-    "$archive" source "$here" "$work/modules" >"$work/generated"
-    "$archive" metadata "$work/observations" "$work/terms" >"$work/inputs"
+if [ -n "$sail" ]; then
+    sh "$here/memory_sources.sh" --memory-projection "$work"
+    branch_answer "$work/generated" "$archive" source "$here" "$work/modules"
+    branch_answer "$work/inputs" "$archive" metadata "$work/observations" "$work/terms"
     cp "$work/inputs" "$out/inputs.json"
 fi
-branch_dependencies "$(get archive)" "$work/base" "$work/full"
+branch_dependencies "$bundle" "$work/base" "$work/full"
 observe
-if [ -n "$(get sources-only)" ]; then
+if [ -n "$sources_only" ]; then
     echo 'Skipped kernel replay (--sources-only).'
     finished=yes
     exit 0
 fi
-"$archive" reports "$work/reports" >/dev/null
-"$archive" summary "$work/options" "$(cat "$work/version")" "$(cat "$work/count")" >"$work/summary"
+branch_answer "$work/reply" "$archive" reports "$work/reports"
+version=$(cat "$work/version")
+count=$(cat "$work/count")
+branch_answer "$work/summary" "$archive" summary "$work/options" "$version" "$count"
 cp "$work/reports" "$out/memory-reports.json"
 head -n 1 "$work/summary" >"$out/summary.json"
 tail -n +2 "$work/summary"

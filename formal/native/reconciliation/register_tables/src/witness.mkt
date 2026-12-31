@@ -1,0 +1,468 @@
+// The Lean module over a register record, after a check of its shape.
+use catalog::paired;
+use catalog::roster;
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use words::held;
+use words::keep;
+use words::no;
+use words::no_name;
+
+// The names of an object, in order.
+fn keys(doc: &[u8], at: usize) -> Option<Vec<Vec<u8>>> uses alloc {
+    let list = std::json_value::member_offsets(&doc,at)?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let key = std::json_value::string(&doc,list[i].key)?;
+        keep(&mut out,key)?;
+    }
+    Some(out)
+}
+
+fn same_set(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() {
+        if !held(&b,&a[i]) { return false; }
+    }
+    for i in 0usize..b.len() {
+        if !held(&a,&b[i]) { return false; }
+    }
+    true
+}
+
+fn schema(record: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let doc = std::json_order::sorted_ascii(&record)?;
+    let names = keys(&doc,0)?;
+    let wanted = std::byte_fields::split_words(b"sail generated source_sha256 generated_sha256 controls scratch sites runtime")?;
+    if !same_set(&names,&wanted) { no(&mut why,b"register projection schema")?; }
+    Some(doc)
+}
+
+pub fn runtime(record: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let doc = schema(&record,&mut why)?;
+    let raw = std::json_value::encoded(&doc,std::json::field(&doc,0,b"runtime"))?;
+    if raw.len() == 0 { return None; }
+    Some(raw)
+}
+
+fn extend(out: &mut Vec<Vec<u8>>, kind: usize, head: &[u8], tail: &[u8], step: usize) -> Option<()> uses alloc {
+    let list = roster(kind)?;
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        if step == 2 && i % 2 == 1 { continue; }
+        let first = concat(&head,&list[i])?;
+        let name = concat(&first,&tail)?;
+        keep(&mut out,name)?;
+    }
+    Some(())
+}
+
+fn single_name(out: &mut Vec<Vec<u8>>, name: &[u8]) -> Option<()> uses alloc {
+    let own = copy(&name)?;
+    keep(&mut out,own)
+}
+
+fn sail_inventory() -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    single_name(&mut out,b"Feature")?;
+    single_name(&mut out,b"HaveEL")?;
+    single_name(&mut out,b"SCRType")?;
+    single_name(&mut out,b"register FeatureImpl")?;
+    extend(&mut out,catalog::SAIL_MODES,b"",b"",1)?;
+    extend(&mut out,catalog::CONSTANTS,b"",b"",2)?;
+    extend(&mut out,catalog::ENUMS,b"",b"",1)?;
+    extend(&mut out,catalog::ROUTINES,b"",b"",1)?;
+    extend(&mut out,catalog::SITES,b"",b"",1)?;
+    extend(&mut out,catalog::TYPES,b"",b"_Type",1)?;
+    extend(&mut out,catalog::REGISTERS,b"register ",b"",2)?;
+    Some(out)
+}
+
+fn labels(out: &mut Vec<Vec<u8>>, name: &[u8]) -> Option<()> uses alloc {
+    let first = concat(b"globals ",&name)?;
+    keep(&mut out,first)?;
+    let second = concat(b"startup ",&name)?;
+    keep(&mut out,second)?;
+    let third = concat(b"finish ",&name)?;
+    keep(&mut out,third)
+}
+
+fn target_inventory() -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    single_name(&mut out,b"Feature")?;
+    extend(&mut out,catalog::CONSTANTS,b"",b"",2)?;
+    extend(&mut out,catalog::ENUMS,b"",b"",1)?;
+    extend(&mut out,catalog::FUNCTIONS,b"",b"",1)?;
+    extend(&mut out,catalog::SITES,b"z",b"",1)?;
+    let helpers = catalog::auxiliary()?;
+    for i in 0usize..helpers.names.len() {
+        if i < helpers.names.len() { single_name(&mut out,&helpers.names[i])?; }
+    }
+    let managed = catalog::managed()?;
+    for i in 0usize..managed.names.len() {
+        if i < managed.names.len() { labels(&mut out,&managed.names[i])?; }
+    }
+    let callers = roster(catalog::SITES)?;
+    for i in 0usize..callers.len() {
+        if i >= callers.len() { return None; }
+        let name = concat(b"z",&callers[i])?;
+        labels(&mut out,&name)?;
+    }
+    Some(out)
+}
+
+// A string, or an empty text for another value.
+fn plain(doc: &[u8], at: usize) -> Option<Vec<u8>> uses alloc {
+    if at >= doc.len() || doc[at] != 34 { return Some(vec_new()); }
+    std::json_value::string(&doc,at)
+}
+
+fn lowercase_hash(word: &[u8]) -> bool {
+    if word.len() != 64 { return false; }
+    for i in 0usize..word.len() {
+        let c = word[i];
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return false; }
+    }
+    true
+}
+
+fn hashes(doc: &[u8], at: usize, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let list = std::json_value::member_offsets(&doc,at)?;
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let word = plain(&doc,list[i].value)?;
+        if !lowercase_hash(&word) { no(&mut why,b"bad body hash")?; }
+    }
+    Some(())
+}
+
+fn string_at(doc: &[u8], at: usize, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    std::json_value::string(&doc,std::json::field(&doc,at,&name))
+}
+
+// The number of scratch cells of each function.
+fn sizes(name: &[u8]) -> Option<usize> uses alloc {
+    if equal(&name,b"zAArch64_TLBContextEL10") { return Some(10); }
+    if equal(&name,b"zAArch64_TLBContextEL20") { return Some(8); }
+    if equal(&name,b"zAArch64_TLBContextEL2") { return Some(2); }
+    if equal(&name,b"zAArch64_TLBContextEL3") { return Some(1); }
+    let managed = catalog::managed()?;
+    let at = words::row(&managed,&name)?;
+    if at >= managed.texts.len() { return None; }
+    let list = std::byte_fields::split_words(&managed.texts[at])?;
+    Some(list.len())
+}
+
+fn cell(word: &[u8]) -> bool {
+    if word.len() < 6 || !starts_with(&word,b"zghz3") { return false; }
+    for i in 5usize..word.len() {
+        if word[i] < 48 || word[i] > 57 { return false; }
+    }
+    true
+}
+
+fn scratch(doc: &[u8], at: usize, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let list = std::json_value::member_offsets(&doc,at)?;
+    let mut all: Vec<Vec<u8>> = vec_new();
+    let mut bad = false;
+    if list.len() != 20 { no(&mut why,b"wrong scratch counts")?; }
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let name = std::json_value::string(&doc,list[i].key)?;
+        let size = match sizes(&name) { Some(n) => n, None => usize::MAX, };
+        let cells = std::json_value::array_offsets(&doc,list[i].value)?;
+        if cells.len() != size { no(&mut why,b"wrong scratch counts")?; }
+        for j in 0usize..cells.len() {
+            if j >= cells.len() { return None; }
+            let word = plain(&doc,cells[j])?;
+            if !cell(&word) || held(&all,&word) { bad = true; }
+            keep(&mut all,word)?;
+        }
+    }
+    if bad { no(&mut why,b"aliased scratch")?; }
+    Some(())
+}
+
+// The side and the label of each control in order.
+fn control_names() -> Option<Vec<Vec<u8>>> uses alloc {
+    let doc = controls::fixed()?;
+    let rows = std::json_value::array_offsets(&doc,0)?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let c = std::json_value::boolean(&doc,std::json::item(&doc,rows[i],0))?;
+        let label = std::json_value::string(&doc,std::json::item(&doc,rows[i],1))?;
+        let head = if c { concat(b"c ",&label)? } else { concat(b"sail ",&label)? };
+        keep(&mut out,head)?;
+    }
+    single_name(&mut out,b"c scratch capture")?;
+    single_name(&mut out,b"c return bypass")?;
+    Some(out)
+}
+
+// Is a text a side and a label with a space between them?
+fn named(whole: &[u8], side: &[u8], label: &[u8]) -> bool {
+    let at = std::bytes::find(&whole,b" ",0);
+    at < whole.len() && equal(&whole[0..at],&side) && equal(&whole[at+1..whole.len()],&label)
+}
+
+fn control(doc: &[u8], at: usize, wanted: &[u8]) -> Option<bool> uses alloc {
+    let n = match std::json::count(&doc,at) { Some(size) => size, None => 0, };
+    if n != 3 { return Some(false); }
+    let side = plain(&doc,std::json::item(&doc,at,0))?;
+    let label = plain(&doc,std::json::item(&doc,at,1))?;
+    let last = std::json::item(&doc,at,2);
+    if !named(&wanted,&side,&label) { return Some(false); }
+    let first = std::json::is_value(&doc,last,b"\"different\"");
+    let second = std::json::is_value(&doc,last,b"\"unsupported\"");
+    Some(first || second)
+}
+
+pub fn linked(doc: &[u8], context: &[u8], why: &mut Vec<u8>) -> Option<()> {
+    if doc.len() == 0 { return None; }
+    let own = catalog::fields()?;
+    if !std::json::is_value(&doc,std::json::field(&doc,0,b"sites"),&own) { no(&mut why,b"wrong register field site")?; }
+    let source = std::json::field(&doc,0,b"source_sha256");
+    let target = std::json::field(&doc,0,b"generated_sha256");
+    let first = keys(&doc,source)?;
+    let left = sail_inventory()?;
+    if !same_set(&first,&left) { no(&mut why,b"wrong Sail inventory")?; }
+    let second = keys(&doc,target)?;
+    let right = target_inventory()?;
+    if !same_set(&second,&right) { no(&mut why,b"wrong C inventory")?; }
+    hashes(&doc,source,&mut why)?;
+    hashes(&doc,target,&mut why)?;
+    let tables = std::json_order::sorted_ascii(&context)?;
+    let bodies = std::json::field(&tables,0,b"bodies");
+    let names = roster(catalog::SITES)?;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let generated = concat(b"z",&names[i])?;
+        let a = string_at(&doc,source,&names[i])?;
+        let b = string_at(&doc,target,&generated)?;
+        let at = std::json::field(&tables,bodies,&names[i]);
+        let mut pair = writer();
+        put(&mut pair,b"[\"");
+        put(&mut pair,&a);
+        put(&mut pair,b"\",\"");
+        put(&mut pair,&b);
+        put(&mut pair,b"\"]");
+        let wanted = finish(pair)?;
+        if !std::json::is_value(&tables,at,&wanted) { no_name(&mut why,b"context body mismatch ",&names[i])?; }
+    }
+    scratch(&doc,std::json::field(&doc,0,b"scratch"),&mut why)?;
+    let rows = std::json_value::array_offsets(&doc,std::json::field(&doc,0,b"controls"))?;
+    let order = control_names()?;
+    let mut fine = rows.len() == order.len();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= order.len() { fine = false; break; }
+        let good = control(&doc,rows[i],&order[i])?;
+        if !good { fine = false; }
+    }
+    if !fine { no(&mut why,b"missing register mutation control")?; }
+    let one = std::json_value::encoded(&doc,std::json::field(&doc,0,b"sail"))?;
+    if !std::json::is_value(&doc,std::json::field(&doc,0,b"generated"),&one) { no(&mut why,b"different register projections")?; }
+    Some(())
+}
+
+fn tag(out: &mut Writer, doc: &[u8], at: usize, kind: usize, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let word = plain(&doc,at)?;
+    let list = roster(kind)?;
+    let mut known = false;
+    for i in 0usize..list.len() {
+        if i % 2 == 1 && equal(&list[i],&word) { known = true; }
+    }
+    if !known { no(&mut why,b"unknown register tag")?; }
+    put(&mut out,b".");
+    put(&mut out,&word);
+    Some(())
+}
+
+fn index(out: &mut Writer, doc: &[u8], at: usize, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let n = match std::json_value::unsigned(&doc,at) { Some(k) => k, None => 1000, };
+    if n >= 259 { no(&mut why,b"bad register index")?; }
+    number(&mut out,n);
+    Some(())
+}
+
+fn size(doc: &[u8], at: usize, name: &[u8]) -> usize {
+    match std::json::count(&doc,std::json::field(&doc,at,&name)) { Some(n) => n, None => 0, }
+}
+
+fn literal(out: &mut Writer, doc: &[u8], name: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let at = std::json::field(&doc,0,&name);
+    let names = keys(&doc,at)?;
+    let wanted = std::byte_fields::split_words(b"banks loads getters rangeBit feature vmid16 sel2 vhe f0 f1 f2 f3 enumeration")?;
+    if !same_set(&names,&wanted) || size(&doc,at,b"banks") != 2 || size(&doc,at,b"loads") != 4 || size(&doc,at,b"getters") != 20 {
+        no(&mut why,b"bad program shape")?;
+    }
+    put(&mut out,b"⟨");
+    let banks = std::json_value::array_offsets(&doc,std::json::field(&doc,at,b"banks"))?;
+    for i in 0usize..banks.len() {
+        if i >= banks.len() { return None; }
+        if std::json::count(&doc,banks[i]) != Some(2) { return None; }
+        put(&mut out,b"⟨");
+        tag(&mut out,&doc,std::json::item(&doc,banks[i],0),catalog::TAGS,&mut why)?;
+        put(&mut out,b",");
+        tag(&mut out,&doc,std::json::item(&doc,banks[i],1),catalog::TAGS,&mut why)?;
+        put(&mut out,b"⟩, ");
+    }
+    let loads = std::json_value::array_offsets(&doc,std::json::field(&doc,at,b"loads"))?;
+    for i in 0usize..loads.len() {
+        if i >= loads.len() { return None; }
+        if std::json::count(&doc,loads[i]) != Some(6) { return None; }
+        put(&mut out,b"⟨");
+        tag(&mut out,&doc,std::json::item(&doc,loads[i],0),catalog::TAGS,&mut why)?;
+        put(&mut out,b",");
+        tag(&mut out,&doc,std::json::item(&doc,loads[i],1),catalog::FEEDS,&mut why)?;
+        put(&mut out,b",⟨");
+        index(&mut out,&doc,std::json::item(&doc,loads[i],2),&mut why)?;
+        put(&mut out,b",");
+        index(&mut out,&doc,std::json::item(&doc,loads[i],3),&mut why)?;
+        put(&mut out,b"⟩,");
+        index(&mut out,&doc,std::json::item(&doc,loads[i],4),&mut why)?;
+        put(&mut out,b",");
+        index(&mut out,&doc,std::json::item(&doc,loads[i],5),&mut why)?;
+        put(&mut out,b"⟩, ");
+    }
+    let getters = std::json_value::array_offsets(&doc,std::json::field(&doc,at,b"getters"))?;
+    for i in 0usize..getters.len() {
+        if i >= getters.len() { return None; }
+        if std::json::count(&doc,getters[i]) != Some(2) { return None; }
+        put(&mut out,b"⟨");
+        index(&mut out,&doc,std::json::item(&doc,getters[i],0),&mut why)?;
+        put(&mut out,b",");
+        index(&mut out,&doc,std::json::item(&doc,getters[i],1),&mut why)?;
+        put(&mut out,b"⟩, ");
+    }
+    let tail = std::byte_fields::split_words(b"rangeBit feature vmid16 sel2 vhe f0 f1 f2 f3")?;
+    for i in 0usize..tail.len() {
+        if i >= tail.len() { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        index(&mut out,&doc,std::json::field(&doc,at,&tail[i]),&mut why)?;
+    }
+    put(&mut out,b"⟩");
+    Some(())
+}
+
+fn feature(word: &[u8]) -> bool {
+    if word.len() < 6 || !starts_with(&word,b"FEAT_") { return false; }
+    for i in 0usize..word.len() {
+        let c = word[i];
+        if c != 95 && !(c >= 48 && c <= 57) && !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) { return false; }
+    }
+    true
+}
+
+fn features(out: &mut Writer, doc: &[u8], name: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let at = std::json::field(&doc,std::json::field(&doc,0,&name),b"enumeration");
+    let list = std::json_value::array_offsets(&doc,at)?;
+    let mut seen: Vec<Vec<u8>> = vec_new();
+    let mut fine = list.len() == 258;
+    put(&mut out,b"[");
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let word = plain(&doc,list[i])?;
+        if !feature(&word) || held(&seen,&word) { fine = false; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&word);
+        put(&mut out,b"\"");
+        keep(&mut seen,word)?;
+    }
+    if !fine { no(&mut why,b"bad feature enumeration")?; }
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn witness(record: &[u8], context: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let doc = schema(&record,&mut why)?;
+    linked(&doc,&context,&mut why)?;
+    let mut out = writer();
+    put(&mut out,b"import AddressRegisters
+import ContextTables
+namespace NiuePay.RegisterTables
+open AddressRegisters AddressContext AddressFlow AddressInstances EmulatorCallbacks EmulatorReadback
+set_option autoImplicit false
+set_option maxRecDepth 16384
+set_option maxHeartbeats 40000000
+
+def sailProgram : Program := ");
+    literal(&mut out,&doc,b"sail",&mut why)?;
+    put(&mut out,b"
+def cProgram : Program := ");
+    literal(&mut out,&doc,b"generated",&mut why)?;
+    put(&mut out,b"
+def sailFeatures : List String := ");
+    features(&mut out,&doc,b"sail",&mut why)?;
+    put(&mut out,b"
+def cFeatures : List String := ");
+    features(&mut out,&doc,b"generated",&mut why)?;
+    put(&mut out,b"
+
+theorem sourceOk : sailProgram = standard := by decide +kernel
+theorem targetOk : cProgram = standard := by decide +kernel
+theorem featureCode :
+    sailFeatures = cFeatures ∧ sailFeatures.length = 258 ∧
+    sailFeatures.idxOf \"FEAT_TTCNP\" = sailProgram.feature.val ∧
+    cFeatures.idxOf \"FEAT_TTCNP\" = cProgram.feature.val ∧
+    sailFeatures.idxOf \"FEAT_VMID16\" = sailProgram.vmid16.val ∧
+    cFeatures.idxOf \"FEAT_VMID16\" = cProgram.vmid16.val ∧
+    sailFeatures.idxOf \"FEAT_SEL2\" = sailProgram.sel2.val ∧
+    cFeatures.idxOf \"FEAT_SEL2\" = cProgram.sel2.val ∧
+    cFeatures.idxOf \"FEAT_VHE\" = cProgram.vhe.val ∧
+    cFeatures.idxOf \"FEAT_AA64EL0\" = cProgram.f0.val ∧
+    cFeatures.idxOf \"FEAT_AA64EL1\" = cProgram.f1.val ∧
+    cFeatures.idxOf \"FEAT_AA64EL2\" = cProgram.f2.val ∧
+    cFeatures.idxOf \"FEAT_AA64EL3\" = cProgram.f3.val := by decide +kernel
+
+theorem wrongOffset : { cProgram with load02 := { cProgram.load02 with low := 0 } } ≠ standard :=
+  by decide +kernel
+theorem wrongBank : { sailProgram with bank0 := sailProgram.bank1 } ≠ standard := by decide +kernel
+theorem wrongWidth : { cProgram with aid11 := ⟨48,8⟩ } ≠ standard := by decide +kernel
+
+theorem wrongVmid : { cProgram with vload := cProgram.load02 } ≠ standard := by decide +kernel
+
+theorem decoded (q : Config) (s : Snapshot) :
+    inspect false sailProgram ContextTables.source q s = some (expected q s) ∧
+    inspect true cProgram ContextTables.target q s = some (expected q s) :=
+  ⟨exactFields sourceOk ContextTables.sourceValid false q s,
+   exactFields targetOk ContextTables.targetValid true q s⟩
+
+variable {α : Type}
+
+theorem paired (q : Config) (s : Snapshot) (step : α → Action → Option α)
+    (f : α → Event → Option α) (x : α) (a : Query) :
+    drive false sailProgram ContextTables.source q s step f x a =
+    drive true cProgram ContextTables.target q s step f x a :=
+  AddressRegisters.trace sourceOk targetOk ContextTables.sourceValid ContextTables.targetValid q s step f x a
+
+theorem crossRevision (q : Config) (s : Snapshot) (dep : α → Dependency → Option α)
+    (idle : ∀ y d, dep y d = some y) (f : α → Event → Option α) (x : α) (a : Query) :
+    drive true cProgram ContextTables.target q s (effect dep) f x a = play f x snapshot a :=
+  AddressRegisters.historic targetOk ContextTables.targetValid q s dep idle f x a
+
+#print axioms sourceOk
+#print axioms targetOk
+#print axioms featureCode
+#print axioms wrongOffset
+#print axioms wrongBank
+#print axioms wrongWidth
+#print axioms wrongVmid
+#print axioms decoded
+#print axioms paired
+#print axioms crossRevision
+end NiuePay.RegisterTables
+");
+    let whole = finish(out)?;
+    if whole.len() == 0 { return None; }
+    Some(whole)
+}

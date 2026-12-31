@@ -7,9 +7,9 @@ test also compiles [trace.c](trace.c) against the actual
 [recorder](../vector_trace.h) and tests all eight accesses in fresh
 directories.
 
-The [Unicorn observer](../vector_segments.py) collects an independent
+The [Unicorn observer](../segment_trial/README.md) collects an independent
 set of byte masks and per-object read and write counts. The
-[segment driver](../vector_segmented.py) supplies the proposed states,
+[segment driver](../vector_segmented.sh) supplies the proposed states,
 linked image, PC stream and C runtime observations to Makoto.
 
 * `response` decodes the little-endian Sail packet. It checks the marker,
@@ -30,7 +30,7 @@ object count, followed by three little-endian 64-bit fields per object
 It makes no claim about memory ordering or hardware cache events.
 
 The [reproduction commands](../grouped-arm64.md) use
-`vector_segmented.py --controls` in the ARM64 qualification environment
+`vector_segmented.sh --controls` in the ARM64 qualification environment
 for file-role, hook and checkpoint checks. Add `--archive` and `--evidence`
 to alter 22 response, trace and log bytes, three prefix bytes and three
 checkpoint projections individually. Those controls read a retained run.

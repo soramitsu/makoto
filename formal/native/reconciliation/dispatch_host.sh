@@ -12,7 +12,13 @@ dispatch_start() {
     finished=
     trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 }
-dispatch_done() { finished=yes; }
+dispatch_done() { dispatch_sound; finished=yes; }
+
+# dispatch_sha FILE prints a digest. It usually runs inside an argument,
+# where the shell ignores its status. A failure therefore leaves a mark that
+# dispatch_sound refuses before a driver publishes its files or succeeds.
+dispatch_sha() { proof_archive digest "$1" || { : >"$work/unread"; exit 1; }; }
+dispatch_sound() { [ ! -e "$work/unread" ] || proof_die 'missing digest'; }
 
 dispatch_pin() { proof_value "$here/dispatch_pins.json" "/$1"; }
 
@@ -134,12 +140,23 @@ dispatch_verified() {
 }
 
 # dispatch_logs DIRECTORY prints the compiler output that proof_replay kept
-# as one JSON object.
+# as one JSON object in the order of its build plan.
 dispatch_logs() {
-    for dispatch_name in "$1"/logs/*.log; do
-        dispatch_file=${dispatch_name##*/}
-        jq -Rs --arg name "${dispatch_file%.log}" '{($name): .}' "$dispatch_name" || exit 1
-    done | jq -cs add
+    while read -r dispatch_level dispatch_name; do
+        jq -Rs --arg name "$dispatch_name" '{($name): .}' "$1/logs/$dispatch_name.log" || : >"$work/unread"
+    done <"$work/tmp/plan" | jq -cs add
+    dispatch_sound
+}
+
+# dispatch_shown FILTER FILE prints a value as the reports of the drivers
+# show it: names and text in single quotes, a space after each separator.
+dispatch_shown() {
+    jq -r "def shown: if type == \"object\" then \"{\" + ([to_entries[] | \"'\" + .key + \"': \" + (.value | shown)] |
+            join(\", \")) + \"}\"
+        elif type == \"array\" then \"[\" + (map(shown) | join(\", \")) + \"]\"
+        elif type == \"string\" then \"'\" + . + \"'\"
+        elif . == true then \"True\" elif . == false then \"False\" elif . == null then \"None\"
+        else tostring end; $1 | shown" "$2"
 }
 
 # dispatch_pretty VALUE.json OUTPUT writes a report.
@@ -162,7 +179,7 @@ dispatch_modules() {
 dispatch_digests() {
     for dispatch_name in "$1"/*.lean; do
         dispatch_file=${dispatch_name##*/}
-        printf '%s %s\n' "${dispatch_file%.lean}" "$(proof_archive digest "$dispatch_name")"
+        printf '%s %s\n' "${dispatch_file%.lean}" "$(dispatch_sha "$dispatch_name")"
     done | jq -Rcn '[inputs | split(" ") | {(.[0]): .[1]}] | add'
 }
 
@@ -204,17 +221,24 @@ dispatch_bindings() {
     dispatch_digests "$work/additional" >"$work/digests.json"
 }
 
+# dispatch_runtime DIRECTORY authenticates the runtime next to the sources
+# that are compiled with it. It unpacks lib/ from the packet when absent.
+dispatch_runtime() {
+    [ ! -e "$1/sail.c" ] || return 0
+    [ -d "$1/lib" ] || dispatch_library "$packet" "$1/lib"
+    jq -r '.runtime | to_entries[] | .value + " " + .key' "$here/top_probes/abi.json" >"$work/tmp/runtime"
+    while read -r dispatch_sum dispatch_name; do
+        dispatch_read "$1/$dispatch_name" "$1/lib/$dispatch_name" 16777216 "$dispatch_sum"
+    done <"$work/tmp/runtime"
+}
+
 # dispatch_machine DIRECTORY SOURCE PROGRAM OBJECT CLANG GMP [FLAG]
-# Authenticate the runtime of the packet and link the driver SOURCE.c in
-# DIRECTORY with it and with one compiled model.
+# Link the driver SOURCE.c in DIRECTORY with the runtime and with one
+# compiled model.
 dispatch_machine() {
     dispatch_dir=$1 dispatch_source_name=$2 dispatch_program=$3 dispatch_object=$4 dispatch_clang=$5 dispatch_gmp=$6
     shift 6
-    [ -d "$dispatch_dir/lib" ] || dispatch_library "$packet" "$dispatch_dir/lib"
-    jq -r '.runtime | to_entries[] | .value + " " + .key' "$here/top_probes/abi.json" >"$work/tmp/runtime"
-    while read -r dispatch_sum dispatch_name; do
-        dispatch_read "$dispatch_dir/$dispatch_name" "$dispatch_dir/lib/$dispatch_name" 16777216 "$dispatch_sum"
-    done <"$work/tmp/runtime"
+    dispatch_runtime "$dispatch_dir"
     (
         cd "$dispatch_dir"
         "$dispatch_clang" "$@" -O0 -DHAVE_SETCONFIG -I "$dispatch_gmp/include" "$dispatch_source_name.c" elf.c rts.c \

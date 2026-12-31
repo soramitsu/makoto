@@ -1,0 +1,67 @@
+mod packet;
+
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+fn absent(at: usize) -> bool uses env {
+    let mut word = [0u8;4096];
+    let n = os_arg(at,&mut word);
+    n == -2
+}
+
+// Each path stands for itself, so the caller starts in its directory.
+fn digests() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mut members: Vec<u8> = vec_new();
+    for i in 2usize..512 {
+        if absent(i) { break; }
+        let name = path_argument(i)?;
+        let data = read_argument(i,1048576)?;
+        packet::enter(&mut members,&name,&data)?;
+    }
+    if members.len() == 0 { return None; }
+    let whole = std::json_members::object(&members)?;
+    std::json_order::sorted_ascii(&whole)
+}
+
+fn run(why: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"digests") { return digests(); }
+    if equal(&mode,b"run") {
+        let status = path_argument(2)?;
+        let out = read_argument(3,1048576)?;
+        let errors = read_argument(4,1048576)?;
+        return packet::observation(&status,&out,&errors);
+    }
+    let first = read_argument(2,1048576)?;
+    if equal(&mode,b"names") {
+        let kind = path_argument(3)?;
+        return packet::names(&first,&kind);
+    }
+    let second = read_argument(3,1048576)?;
+    if equal(&mode,b"expected") {
+        let module = path_argument(4)?;
+        return packet::expected(&first,&second,&module);
+    }
+    let third = read_argument(4,1048576)?;
+    let fourth = read_argument(5,1048576)?;
+    let fifth = read_argument(6,1048576)?;
+    let sixth = read_argument(7,1048576)?;
+    if equal(&mode,b"summary") { return packet::summary(&first,&second,&third,&fourth,&fifth,&sixth); }
+    if equal(&mode,b"check") { return packet::check(&first,&second,&third,&fourth,&fifth,&sixth,&mut why); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mut why: Vec<u8> = vec_new();
+    let out = run(&mut why);
+    match out {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            if why.len() == 0 { eprint_bytes(b"unreadable security packet"); }
+            else { eprint_bytes(&why); }
+            eprint_bytes(b"\n");
+            1
+        },
+    }
+}

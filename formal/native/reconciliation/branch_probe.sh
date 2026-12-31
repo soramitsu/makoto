@@ -2,6 +2,7 @@
 # Check branch entry steps or the disabled profiling path of a pinned Arm
 # model. A fresh run compiles the model and never executes a stored binary.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 usage() {
     echo 'usage: branch_probe.sh --branch-probe --bundle DIR --model FILE --runtime DIR --gmp DIR --out FILE'
@@ -51,7 +52,7 @@ mkdir "$folder"
 
 # Create the report without replacing a file.
 save() {
-    proof_archive pretty "$1" >"$work/tmp/saved" || exit 1
+    branch_answer "$work/tmp/saved" proof_archive pretty "$1"
     (set -C; cat "$work/tmp/saved" >"$out") 2>/dev/null || proof_die "cannot create $out"
 }
 
@@ -66,7 +67,9 @@ if [ "$task" = probe ]; then
     probe_entry "$folder" "$work/armv9.c" "$work/requests" "$profile" "$gmp" "$work/report" "$object"
     save "$work/report"
     jq .observed "$work/report" >"$work/tmp/shown"
-    echo "$(jq -r .model "$work/report") $(probe_text "$work/tmp/observed")"
+    identity=$(jq -r .model "$work/report")
+    text=$(probe_text "$work/tmp/observed")
+    echo "$identity $text"
     finished=yes
     exit 0
 fi
@@ -83,16 +86,19 @@ for name in vector_sail.c branch_profile_probe.c; do
 done
 echo '{}' >"$work/sources"
 for path in "$folder"/*; do
-    jq -c --arg k "${path##*/}" --arg v "$(proof_archive digest "$path")" '.[$k] = $v' "$work/sources" >"$work/tmp/next"
+    pin=$(probe_digest "$path")
+    jq -c --arg k "${path##*/}" --arg v "$pin" '.[$k] = $v' "$work/sources" >"$work/tmp/next"
     mv "$work/tmp/next" "$work/sources"
 done
-jq -acS --arg model "$(proof_archive digest "$work/armv9.c")" '{model: $model, sources: .}' "$work/sources" \
+pin=$(probe_digest "$work/armv9.c")
+jq -acS --arg model "$pin" '{model: $model, sources: .}' "$work/sources" \
     >"$work/inputs"
 if [ -n "$report" ]; then
     branch_file "$work/report" "$report" 1048576 'bad report'
     proof_call "$work/tmp/reply" branch_trials "profile-$mode" "$work/inputs" "$work/report"
     jq .observed "$work/report" >"$work/tmp/shown"
-    echo "Checked $(probe_text "$work/tmp/shown")"
+    text=$(probe_text "$work/tmp/shown")
+    echo "Checked $text"
     finished=yes
     exit 0
 fi
@@ -102,9 +108,10 @@ probe_link "$folder" "$gmp" profile-probe branch_profile_probe.c
 proof_call "$work/tmp/shown" branch_trials "observed-$mode" "$work/tmp/observed"
 trusted=false
 [ -z "$object" ] || trusted=true
-jq --slurpfile observed "$work/tmp/shown" --argjson trusted "$trusted" \
-    --arg object "$(proof_archive digest "$folder/armv9.o")" \
+pin=$(probe_digest "$folder/armv9.o")
+jq --slurpfile observed "$work/tmp/shown" --argjson trusted "$trusted" --arg object "$pin" \
     '. + {observed: $observed[0], trusted_object: $trusted, object: $object}' "$work/inputs" >"$work/report"
 save "$work/report"
-echo "Observed $(probe_text "$work/tmp/shown")"
+text=$(probe_text "$work/tmp/shown")
+echo "Observed $text"
 finished=yes

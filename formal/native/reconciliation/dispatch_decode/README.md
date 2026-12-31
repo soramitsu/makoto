@@ -36,8 +36,8 @@ observation that reaches the table comparison.
 The C reader retains mask shifts and opcode shifts. The
 [comparison](../dispatch_tables/README.md) converts those fields and
 compares against the [independent Sail reader](../dispatch_clauses/README.md).
-The [packet host](../dispatch_audit.py) authenticates the model and
-uses [the lifetime checks](../regenerated_binding.py) for static
+The [packet host](../dispatch_audit.sh) authenticates the model and
+uses [the lifetime checks](../helper_bindings/README.md) for static
 declarations, exact startup and finish bodies and direct model hooks.
 It checks that both readers identify the same region bytes.
 

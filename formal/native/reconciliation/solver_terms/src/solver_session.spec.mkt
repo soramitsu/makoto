@@ -1,0 +1,73 @@
+use solver_terms::Terms;
+use solver_terms::blank;
+
+/// A conversation with an SMT-LIB solver. Requests go to standard output
+/// and the replies come back on standard input, so the program must run
+/// under run.sh or an equivalent pair of pipes. Results belong in a file.
+pub struct Session {
+    pub terms: Terms,
+    sent: Vec<usize>,
+    simple: Vec<usize>,
+    pub requests: usize,
+}
+
+pub spec fn idle() -> Session {
+    Session { terms:blank(), sent:[], simple:[], requests:0 }
+}
+spec fn busy() -> Session {
+    Session { terms:blank(), sent:[], simple:[], requests:1 }
+}
+
+pub fn session() -> Session uses alloc
+    ensures result.requests == 0;
+example session() admits idle();
+example session() forbids busy();
+
+/// The version string of the solver on the other end.
+pub fn solver_version(s: &mut Session) -> Option<Vec<u8>> uses alloc,io
+    ensures match result { Some(v) => v.len() > 0, None => true, };
+example solver_version(idle() => idle()) admits None;
+example solver_version(idle() => idle()) forbids Some([]);
+
+/// Rewrite one term with the solver's simplifier, as z3.simplify does.
+/// Repeated requests for one term are answered from a table.
+pub fn simplify(s: &mut Session, a: usize) -> Option<usize> uses alloc,io
+    ensures match result { Some(r) => a < s.simple.len() && r < s.simple.len(), None => true, };
+example simplify(idle() => idle(),0) admits None;
+example simplify(idle() => idle(),0) forbids Some(0);
+
+/// z3.simplify(a, flat=False). Sums keep their nesting, and equal terms
+/// of a sum stay separate.
+pub fn simplify_nested(s: &mut Session, a: usize) -> Option<usize> uses alloc,io
+    ensures match result { Some(r) => r != 18446744073709551615, None => true, };
+example simplify_nested(idle() => idle(),0) admits None;
+example simplify_nested(idle() => idle(),0) forbids Some(18446744073709551615);
+
+/// z3.simplify(z3.substitute(a, ...)).
+pub fn settle(s: &mut Session, a: usize, from: &[usize], to: &[usize]) -> Option<usize> uses alloc,io
+    ensures match result { Some(_) => from.len() == to.len(), None => true, };
+example settle(idle() => idle(),0,[0],[]) admits None;
+example settle(idle() => idle(),0,[0],[]) forbids Some(0);
+
+/// Decide a conjunction in QF_BV with a fresh context and a time limit
+/// in milliseconds. 0 is unsat, 1 is sat and 2 is unknown.
+pub fn decide(s: &mut Session, claims: &[usize], timeout: u64) -> Option<u8> uses alloc,io
+    ensures match result { Some(v) => v <= 2 && claims.len() > 0, None => true, };
+example decide(idle() => idle(),[],1) admits None;
+example decide(idle() => idle(),[],1) forbids Some(0);
+
+/// Whether the simplifier reduces a proposition to true.
+pub fn holds(s: &mut Session, a: usize) -> Option<bool> uses alloc,io
+    ensures match result { Some(_) => a < s.simple.len(), None => true, };
+example holds(idle() => idle(),0) admits None;
+example holds(idle() => idle(),0) forbids Some(true);
+
+/// A constant difference as a signed 64-bit number. known is false if
+/// the simplified difference is not a literal. value is 0 then.
+#[derive(Copy)]
+pub struct Gap { pub known: bool, pub value: i64 }
+
+pub fn distance(s: &mut Session, a: usize, b: usize) -> Option<Gap> uses alloc,io
+    ensures match result { Some(g) => g.known || g.value == 0, None => true, };
+example distance(idle() => idle(),0,0) admits None;
+example distance(idle() => idle(),0,0) forbids Some(Gap { known:false, value:1 });

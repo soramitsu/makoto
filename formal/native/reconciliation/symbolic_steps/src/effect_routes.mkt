@@ -1,0 +1,515 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::little_endian::load32;
+use solver_terms::literal;
+use solver_terms::apply;
+use solver_terms::pair;
+use solver_terms::unary;
+use solver_terms::choose;
+use solver_terms::extract;
+use solver_terms::resize;
+use solver_terms::substitute;
+use solver_terms::width;
+use solver_terms::is;
+use solver_terms::argument;
+use solver_terms::arity;
+use solver_terms::cone;
+use solver_terms::constant;
+use solver_session::distance;
+use solver_session::simplify_nested;
+use solver_session::decide;
+use instruction_operands::decode;
+use instruction_effects::effects;
+use instruction_effects::input;
+use instruction_effects::change;
+use batch_machine::Machine;
+use batch_machine::loaded;
+use batch_machine::pointer;
+use batch_machine::machine;
+use batch_machine::set_x;
+use batch_machine::set_v;
+use batch_machine::set_stack;
+use batch_machine::stored;
+use batch_machine::term;
+use batch_model::Route;
+use batch_model::layout;
+use batch_model::entry_machine;
+use batch_model::head_machine;
+use batch_model::invariant_at;
+use batch_model::obligations;
+use batch_words::MISSING;
+use batch_words::keep;
+use typed_steps::physical;
+use typed_steps::origin;
+
+const ENTRY: u64 = 4295248336;
+const COUNT: usize = 989;
+const GATE: usize = 749;
+const SP: usize = 31;
+const PC: usize = 65;
+const DESC: u8 = 1;
+const DATA: u8 = 2;
+const STACK: u8 = 3;
+const TOTALS: u8 = 4;
+const UNSET: usize = 5188146770730811392;
+
+// The value at i. An undefined one is outside the list.
+fn item(list: &[usize], i: usize) -> usize { if i < list.len() { list[i] } else { UNSET } }
+
+fn blanks(count: usize, value: usize) -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..count { keep(&mut out,value)?; }
+    Some(out)
+}
+
+fn head_state(t: &mut Terms, m: &Model, root: usize) -> Option<Machine> uses alloc {
+    let at = layout(COUNT);
+    if root == 0 { return entry_machine(&mut t,at.frame); }
+    head_machine(&mut t,&m,at,root as% i64)
+}
+
+pub fn start(t: &mut Terms, m: &Model, root: usize) -> Option<Run> {
+    let entry = root == 0;
+    let first = head_state(&mut t,&m,root)?;
+    let mut reg = blanks(66,MISSING)?;
+    let mut stack = blanks(first.stack.len(),MISSING)?;
+    let out = blanks(12,MISSING)?;
+    let reads = blanks(257,0)?;
+    if first.x.len() < 31 || first.v.len() < 32 || reg.len() != 66 { return None; }
+    let top = physical(&mut t,pointer(STACK,0,first.sp))?;
+    if SP >= reg.len() { return None; }
+    reg[SP] = top;
+    for r in 0usize..31 {
+        if loaded(item(&first.x,r)).space != 9 {
+            let a = physical(&mut t,loaded(item(&first.x,r)))?;
+            if r < reg.len() { reg[r] = a; }
+        }
+    }
+    for r in 0usize..32 {
+        if loaded(item(&first.v,r)).space != 9 {
+            let a = physical(&mut t,loaded(item(&first.v,r)))?;
+            let full = resize(&mut t,a,128)?;
+            if 32+r < reg.len() { reg[32+r] = full; }
+        }
+    }
+    for k in 0usize..first.stack.len() {
+        if loaded(item(&first.stack,k)).space != 9 {
+            let a = physical(&mut t,loaded(item(&first.stack,k)))?;
+            if k < stack.len() { stack[k] = a; }
+        }
+    }
+    Some(Run { reg:reg, stack:stack, out:out, reads:reads, path:vec_new(), safety:vec_new(),
+        reason:vec_new(), stored:0, entry:entry })
+}
+
+fn stop(r: &mut Run, text: &[u8]) uses alloc {
+    if r.reason.len() > 0 { return; }
+    let kept = std::bytes::append(&mut r.reason,&text);
+}
+
+fn away(s: &mut Session, address: usize, space: u8, at: usize) -> Option<i64> uses alloc,io {
+    let base = origin(&mut s.terms,space,at)?;
+    let gap = distance(&mut s,address,base)?;
+    if gap.known { Some(gap.value) } else { None }
+}
+
+// The value of a slot, or a new one if value is present.
+fn on_stack(s: &mut Session, r: &mut Run, at: i64, bytes: usize, value: usize, level: i64) -> Option<usize> uses alloc {
+    let n = bytes as% i64;
+    let limit = if value == MISSING { 8i64 } else { 0i64 };
+    if (bytes != 8 && bytes != 16) || at < -65536 || at > 65536 || at%n != 0 || at%8 != 0 || at < level || at +% n > limit {
+        stop(&mut r,b"stack bounds");
+        return None;
+    }
+    if at > 0 { return None; }
+    let k = ((0i64-at)/8) as usize;
+    if value != MISSING {
+        for j in 0usize..bytes/8 {
+            if j >= 2 || j > k { return None; }
+            let part = extract(&mut s.terms,64*j+63,64*j,value)?;
+            if k-j >= r.stack.len() { stop(&mut r,b"stack bounds"); return None; }
+            r.stack[k-j] = part;
+        }
+        return Some(value);
+    }
+    if k >= r.stack.len() { return None; }
+    let low = r.stack[k];
+    if low == MISSING { stop(&mut r,b"uninitialized stack slot"); return None; }
+    if bytes == 8 { return Some(low); }
+    if k < 1 { return None; }
+    let high = r.stack[k-1];
+    if high == MISSING { stop(&mut r,b"uninitialized stack slot"); return None; }
+    let both = pair(&mut s.terms,b"concat",high,low)?;
+    Some(both)
+}
+
+fn in_totals(m: &Model, r: &mut Run, at: i64, bytes: usize, value: usize) -> Option<usize> uses alloc {
+    if bytes != 8 || at < 0 || at >= 96 || at%8 != 0 { stop(&mut r,b"ledger bounds"); return None; }
+    let j = (at/8) as usize;
+    if j >= 12 || j >= r.out.len() { return None; }
+    if value != MISSING {
+        if j != r.stored { stop(&mut r,b"out of order publication"); return None; }
+        r.out[j] = value;
+        r.stored = j+1;
+        return Some(value);
+    }
+    if r.out[j] == MISSING { Some(m.opening[j]) } else { Some(r.out[j]) }
+}
+
+// One of the 257 bytes that the selector compares, or 16 of them.
+fn in_kinds(s: &mut Session, m: &Model, r: &mut Run, at: i64, bytes: usize) -> Option<usize> uses alloc {
+    if at < 0 || at > 257 || bytes == 0 || bytes > 16 || at + (bytes as% i64) > 257 {
+        stop(&mut r,b"SIMD bounds");
+        return None;
+    }
+    let lo = at as usize;
+    let end = literal(&mut s.terms,(lo+bytes) as u64,64)?;
+    let inside = pair(&mut s.terms,b"bvuge",m.lengths[0],end)?;
+    keep(&mut r.safety,inside)?;
+    if lo >= m.kinds.len() { return None; }
+    for j in lo..lo+bytes { if j < r.reads.len() { r.reads[j] = 1; } }
+    if bytes == 1 { return Some(m.kinds[lo]); }
+    let mut parts: Vec<usize> = vec_new();
+    for j in 0usize..bytes {
+        let i = lo + (bytes-1-j);
+        if i >= m.kinds.len() { return None; }
+        keep(&mut parts,m.kinds[i])?;
+    }
+    let mut joined = item(&parts,0);
+    for j in 0usize..parts.len() {
+        if j > 0 { let next = pair(&mut s.terms,b"concat",joined,item(&parts,j))?; joined = next; }
+    }
+    Some(joined)
+}
+
+fn transfer(s: &mut Session, m: &Model, r: &mut Run, address: usize, bytes: usize, value: usize, level: i64) -> Option<usize> uses alloc,io {
+    let below = away(&mut s,address,STACK,0);
+    match below { Some(at) => { return on_stack(&mut s,&mut r,at,bytes,value,level); }, None => {}, }
+    let above = away(&mut s,address,TOTALS,0);
+    match above { Some(at) => { return in_totals(&m,&mut r,at,bytes,value); }, None => {}, }
+    if value != MISSING { stop(&mut r,b"non-private write"); return None; }
+    for i in 0usize..8 {
+        let field = away(&mut s,address,DESC,i);
+        match field {
+            Some(at) => { return descriptor(&mut s,&m,&mut r,i,at,bytes); },
+            None => {},
+        }
+    }
+    let first = away(&mut s,address,DATA,0);
+    match first { Some(at) => { return in_kinds(&mut s,&m,&mut r,at,bytes); }, None => {}, }
+    column(&mut s,&m,&mut r,address,bytes)
+}
+
+fn descriptor(s: &mut Session, m: &Model, r: &mut Run, i: usize, at: i64, bytes: usize) -> Option<usize> uses alloc {
+    if bytes != 8 || (at != 0 && at != 8) || i >= 8 { stop(&mut r,b"descriptor bounds"); return None; }
+    if at == 8 { return Some(length_of(&m,&r,i)); }
+    let data = physical(&mut s.terms,pointer(DATA,i,0))?;
+    Some(data)
+}
+
+// The entry has eight lengths. The invariants know that they are equal.
+fn length_of(m: &Model, r: &Run, i: usize) -> usize {
+    if r.entry && i < 8 { return m.lengths[i]; }
+    m.lengths[0]
+}
+
+fn column(s: &mut Session, m: &Model, r: &mut Run, address: usize, bytes: usize) -> Option<usize> uses alloc,io {
+    for i in 0usize..8 {
+        let size = if i == 0 || i == 7 { 1usize } else { 8usize };
+        let shift = if size == 8 { 3u64 } else { 0u64 };
+        let amount = literal(&mut s.terms,shift,64)?;
+        let offset = pair(&mut s.terms,b"bvshl",m.index,amount)?;
+        let base = physical(&mut s.terms,pointer(DATA,i,0))?;
+        let place = pair(&mut s.terms,b"bvadd",base,offset)?;
+        let gap = distance(&mut s,address,place)?;
+        if gap.known && gap.value == 0 {
+            if bytes != size { stop(&mut r,b"wrong column width"); return None; }
+            let length = length_of(&m,&r,i);
+            let inside = pair(&mut s.terms,b"bvult",m.index,length)?;
+            keep(&mut r.safety,inside)?;
+            return Some(m.row[i]);
+        }
+    }
+    stop(&mut r,b"unaccounted read address");
+    None
+}
+
+struct Lift { from: Vec<usize>, to: Vec<usize> }
+
+fn lifted(t: &mut Terms, b: &Lift, a: usize) -> Option<usize> uses alloc {
+    if b.from.len() == 0 { return Some(a); }
+    let value = substitute(&mut t,a,&b.from,&b.to)?;
+    Some(value)
+}
+
+pub fn effect_at(t: &mut Terms, raw: &[u8], pc: usize) -> Option<Effect> {
+    if pc > 1048576 || raw.len() < 4 || 4*pc > raw.len()-4 { return None; }
+    let ins = decode(ENTRY +% 4*(pc as u64),load32(&raw,4*pc))?;
+    effects(&mut t,&ins,false)
+}
+
+// Execute one instruction and return its lifted destination.
+pub fn execute(s: &mut Session, m: &Model, r: &mut Run, e: &Effect) -> Option<usize> {
+    if e.problem.len() > 0 { stop(&mut r,&e.problem); return None; }
+    if r.reg.len() != 66 { return None; }
+    let mut b = Lift { from:vec_new(), to:vec_new() };
+    for i in 0usize..e.inputs.len() {
+        if i >= e.inputs.len() || e.inputs[i] >= r.reg.len() { return None; }
+        let name = input(&e,e.inputs[i])?;
+        if e.inputs[i] >= r.reg.len() { return None; }
+        let value = r.reg[e.inputs[i]];
+        if value == MISSING { stop(&mut r,b"uninitialized register"); return None; }
+        keep(&mut b.from,name)?;
+        keep(&mut b.to,value)?;
+    }
+    if SP >= r.reg.len() { return None; }
+    let above = away(&mut s,r.reg[SP],STACK,0);
+    let before = match above { Some(n) => n, None => 1i64, };
+    let moved = match change(&e,SP) { Some(a) => a, None => MISSING, };
+    let mut next = before;
+    if moved != MISSING {
+        let top = lifted(&mut s.terms,&b,moved)?;
+        let below = away(&mut s,top,STACK,0);
+        next = match below { Some(n) => n, None => 1i64, };
+    }
+    let frame = layout(COUNT).frame;
+    if next > 0 || next < 0i64 -% frame || next%16 != 0 { stop(&mut r,b"frame bounds"); return None; }
+    let level = if before < next { before } else { next };
+    for i in 0usize..e.writes.len() {
+        if i >= e.writes.len() || i >= e.addresses.len() || i >= e.values.len() { return None; }
+        let address = lifted(&mut s.terms,&b,e.addresses[i])?;
+        let bits = width(&s.terms,e.values[i])?;
+        let mut value = MISSING;
+        if e.writes[i] != 0 { let a = lifted(&mut s.terms,&b,e.values[i])?; value = a; }
+        let word = transfer(&mut s,&m,&mut r,address,bits/8,value,level)?;
+        if i >= e.writes.len() || i >= e.values.len() { return None; }
+        if e.writes[i] == 0 {
+            keep(&mut b.from,e.values[i])?;
+            keep(&mut b.to,word)?;
+        }
+    }
+    let mut results = blanks(66,MISSING)?;
+    for key in 0usize..PC {
+        let after = match change(&e,key) { Some(a) => a, None => MISSING, };
+        if after != MISSING && key < results.len() { let a = lifted(&mut s.terms,&b,after)?; if key < results.len() { results[key] = a; } }
+    }
+    for key in 0usize..PC { if key < results.len() && key < r.reg.len() && results[key] != MISSING { r.reg[key] = results[key]; } }
+    if before < next {
+        for k in 0usize..r.stack.len() {
+            if (k as% i64) *% (-8i64) < next && k < r.stack.len() { r.stack[k] = MISSING; }
+        }
+    }
+    let target = change(&e,PC)?;
+    lifted(&mut s.terms,&b,target)
+}
+
+struct Pile { items: Vec<usize>, used: usize }
+
+fn hold(p: &mut Pile, a: usize) -> Option<()> uses alloc {
+    let at = p.used;
+    if at >= p.items.len() { keep(&mut p.items,a)?; } else { p.items[at] = a; }
+    p.used = at +% 1;
+    Some(())
+}
+
+// Reassociate full 64-bit additions only.
+fn split(t: &Terms, list: &mut Vec<usize>, a: usize) -> Option<bool> uses alloc {
+    let mut p = Pile { items:vec_new(), used:0 };
+    hold(&mut p,a)?;
+    for turn in 0usize..4096 {
+        if p.used == 0 { return Some(true); }
+        p.used = p.used-1;
+        if p.used >= p.items.len() { return None; }
+        let top = p.items[p.used];
+        let bits = width(&t,top)?;
+        if bits != 64 { return Some(false); }
+        if is(&t,top,b"bvadd") {
+            let count = arity(&t,top);
+            for i in 0usize..count {
+                if i >= count { return None; }
+                let child = argument(&t,top,count-1-i)?;
+                hold(&mut p,child)?;
+            }
+        } else { keep(&mut list,top)?; }
+    }
+    None
+}
+
+// The terms of a selector sum, or nothing if a part is narrower.
+pub fn summands(s: &mut Session, a: usize) -> Option<Vec<usize>> {
+    if a == MISSING { return None; }
+    let plain = simplify_nested(&mut s,a)?;
+    let mut list: Vec<usize> = vec_new();
+    let good = split(&s.terms,&mut list,plain)?;
+    if !good { return Some(vec_new()); }
+    if list.len() > 4096 { return None; }
+    Some(list)
+}
+
+// The kinds that occur in every term. An index of 257 is another constant.
+pub fn occurrences(t: &mut Terms, kinds: &[usize], list: &[usize]) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        let roots = [list[i]];
+        let nodes = cone(&mut t,&roots)?;
+        let mut first = true;
+        for j in 0usize..nodes.len() {
+            if j >= nodes.len() { return None; }
+            if is(&t,nodes[j],b"input") {
+                let mut place = 257usize;
+                for k in 0usize..kinds.len() { if kinds[k] == nodes[j] { place = k; } }
+                if !first { put(&mut out,b","); }
+                first = false;
+                number(&mut out,place as u64);
+            }
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+// Prove the value and the width of every term, for the comparisons that
+// order names. The text is empty if all agree.
+pub fn contributions(s: &mut Session, kinds: &[usize], list: &[usize], order: &[usize]) -> Option<Vec<u8>> {
+    if order.len() != 256 || list.len() != 256 || kinds.len() != 257 { return std::bytes::copy(b"missing selector term"); }
+    let zero = literal(&mut s.terms,0,64)?;
+    let one = literal(&mut s.terms,1,64)?;
+    let mut claims: Vec<usize> = vec_new();
+    let mut used = blanks(256,0)?;
+    for i in 0usize..256 {
+        if i >= order.len() || i >= list.len() || order[i] >= 256 || order[i]+1 >= kinds.len() { return None; }
+        if order[i] >= used.len() { return None; }
+        if used[order[i]] != 0 { return std::bytes::copy(b"missing selector term"); }
+        used[order[i]] = 1;
+        let same = pair(&mut s.terms,b"=",kinds[order[i]],kinds[order[i]+1])?;
+        let wanted = choose(&mut s.terms,same,zero,one)?;
+        let claim = pair(&mut s.terms,b"=",list[i],wanted)?;
+        keep(&mut claims,claim)?;
+    }
+    let whole = apply(&mut s.terms,b"and",&claims,0,0)?;
+    let wrong = unary(&mut s.terms,b"not",whole)?;
+    let question = [wrong];
+    let answer = decide(&mut s,&question,10000)?;
+    if answer != 0 { return std::bytes::copy(b"wrong selector contribution"); }
+    Some(vec_new())
+}
+
+// The count that the selector leaves in X8 before instruction 749. Any
+// other count replaces it, because the scalar proof covers all of them.
+pub fn abstracted(s: &mut Session, m: &Model, r: &mut Run, order: &[usize]) -> Option<()> {
+    for i in 0usize..257 {
+        if i >= r.reads.len() || r.reads[i] == 0 { stop(&mut r,b"selector inputs"); return None; }
+    }
+    if r.reg.len() < 9 { return None; }
+    let list = summands(&mut s,r.reg[8])?;
+    let text = contributions(&mut s,&m.kinds,&list,&order)?;
+    if text.len() > 0 { stop(&mut r,&text); return None; }
+    if r.reg.len() < 9 { return None; }
+    r.reg[8] = m.sample;
+    Some(())
+}
+
+// Displacements of the destinations from the entry of the batch. The
+// target of a return is not listed.
+pub fn destinations(t: &Terms, e: &Effect, target: usize) -> Option<Vec<i64>> {
+    let mut out: Vec<i64> = vec_new();
+    if e.word == 3596551104 { return Some(out); }
+    let count = if e.conditional { 2usize } else { 1usize };
+    if e.conditional && !is(&t,target,b"ite") { return None; }
+    for i in 0usize..count {
+        let mut place = target;
+        if e.conditional { let a = argument(&t,target,i+1)?; place = a; }
+        let value = constant(&t,place)?;
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,(value[0] -% ENTRY) as% i64);
+    }
+    if out.len() > 2 { return None; }
+    Some(out)
+}
+
+// The source proof distinguishes pointer tags from integers. Check each
+// tag numerically against its own arbitrary base before retyping.
+fn project(s: &mut Session, m: &Model, r: &mut Run, end: i64) -> Option<Machine> uses alloc,io {
+    let frame = layout(COUNT).frame;
+    let mut out = machine(frame)?;
+    if r.reg.len() != 66 { return None; }
+    let sp = away(&mut s,r.reg[SP],STACK,0)?;
+    out.sp = sp;
+    out.floor = 0i64 -% frame;
+    for k in 0usize..31 {
+        if k < r.reg.len() && r.reg[k] != MISSING { set_x(&mut out,k,term(r.reg[k]))?; }
+    }
+    for k in 0usize..32 {
+        if 32+k < r.reg.len() && r.reg[32+k] != MISSING { set_v(&mut out,k,term(r.reg[32+k]))?; }
+    }
+    for k in 0usize..r.stack.len() {
+        if k < r.stack.len() && r.stack[k] != MISSING { set_stack(&mut out,(k as% i64) *% (-8i64),term(r.stack[k]))?; }
+    }
+    for j in 0usize..r.out.len() {
+        if j < r.out.len() && j < out.out.len() && r.out[j] != MISSING { out.out[j] = stored(term(r.out[j])); }
+    }
+    if end == -1 {
+        if r.stack.len() == 0 { return None; }
+        let gap = away(&mut s,r.stack[0],DESC,7);
+        if gap != Some(0) { stop(&mut r,b"different pointer at cut"); return None; }
+        set_stack(&mut out,0,pointer(DESC,7,0))?;
+        return Some(out);
+    }
+    let places = invariant_at(&mut s.terms,&m,end,m.live,m.index)?;
+    for i in 0usize..places.len() {
+        if i >= places.len() { return None; }
+        let place = places[i];
+        if place.value.space != 0 && place.value.space != 9 {
+            let mut actual = MISSING;
+            if place.stack {
+                if place.at > 0 || place.at < -65536 { return None; }
+                let k = ((0i64-place.at)/8) as usize;
+                if k < r.stack.len() { actual = r.stack[k]; }
+            } else if place.at >= 0 && place.at < 31 && (place.at as usize) < r.reg.len() { actual = r.reg[place.at as usize]; }
+            if actual == MISSING { stop(&mut r,b"different pointer at cut"); return None; }
+            let wanted = physical(&mut s.terms,place.value)?;
+            let gap = distance(&mut s,actual,wanted)?;
+            if !gap.known || gap.value != 0 { stop(&mut r,b"different pointer at cut"); return None; }
+            if place.stack { set_stack(&mut out,place.at,place.value)?; }
+            else {
+                if place.at < 0 || place.at > 30 { return None; }
+                set_x(&mut out,place.at as usize,place.value)?;
+            }
+        }
+    }
+    Some(out)
+}
+
+// The violation of a path between two cut points, as one proposition.
+pub fn violation(s: &mut Session, m: &Model, r: &mut Run, root: usize, end: i64) -> Option<usize> {
+    if r.reg.len() != 66 { return None; }
+    let mut state = project(&mut s,&m,&mut r,end)?;
+    let mut claims: Vec<usize> = vec_new();
+    for i in 0usize..r.safety.len() { if i < r.safety.len() { keep(&mut claims,r.safety[i])?; } }
+    let route = Route { layout:layout(COUNT), start:root as% i64, end:end };
+    let done = obligations(&mut s.terms,&m,&mut state,route,&mut claims);
+    if done == None {
+        if state.reason.len() == 0 { stop(&mut r,b"unsupported obligations"); } else { stop(&mut r,&state.reason); }
+        return None;
+    }
+    let mut parts: Vec<usize> = vec_new();
+    for i in 0usize..r.path.len() { if i < r.path.len() { keep(&mut parts,r.path[i])?; } }
+    if root != 0 {
+        let more = pair(&mut s.terms,b"bvult",m.index,m.lengths[0])?;
+        keep(&mut parts,more)?;
+    }
+    let whole = apply(&mut s.terms,b"and",&claims,0,0)?;
+    let wrong = unary(&mut s.terms,b"not",whole)?;
+    keep(&mut parts,wrong)?;
+    apply(&mut s.terms,b"and",&parts,0,0)
+}

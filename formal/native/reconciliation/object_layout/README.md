@@ -1,17 +1,17 @@
 # Linked object layout
 
-Run the fixture with a current Kamotsu, jq and gzip. For the last two
-commands use the [symbolic environment](../README.md).
+Run the fixture with a current Kamotsu, jq and gzip. The last two
+commands need the tools and the engine of [isa_checks](../isa_checks/README.md).
 
 ```sh
 d=formal/native/reconciliation
 sh "$d/object_layout/test.sh"
-"$py" -OB "$d/isa_crosscheck.py" --controls architecture
-"$py" -OB "$d/isa_crosscheck.py" --controls relocated
+sh "$d/isa_checks/controls.sh" architecture "$Z3" "$work/tools"
+sh "$d/isa_checks/controls.sh" relocated "$Z3" "$work/tools" "$work/engine"
 ```
 
-The [runtime adapter](../isa_runtime.py) independently decodes each
-instruction. The reader takes the runtime constants, the [safety
+The [runtime observer](../runtime_analysis/README.md) independently decodes
+each instruction. The reader takes the runtime constants, the [safety
 report](../isa_checks/README.md), a freshly computed image digest and a
 list of memory operands. Each operand records its body, instruction
 index, write flag and byte width. The [inventory comparison](src/inventory.mkt)

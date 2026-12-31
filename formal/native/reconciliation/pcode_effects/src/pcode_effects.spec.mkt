@@ -1,0 +1,60 @@
+use solver_terms::Terms;
+use solver_terms::blank;
+use solver_session::Session;
+use solver_session::idle;
+use instruction_effects::Effect;
+use instruction_effects::nothing;
+
+/// The byte ranges that SLEIGH assigns to the registers of the model.
+pub struct Model {
+    starts: Vec<usize>,
+    sizes: Vec<usize>,
+    keys: Vec<usize>,
+}
+
+spec fn unmapped() -> Model { Model { starts:[], sizes:[], keys:[] } }
+
+/// The register names in the order in which model expects their rows.
+pub fn register(k: usize) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(text) => k < 76 && text.len() > 0, None => true, };
+example register(76) admits None;
+example register(76) forbids Some([]);
+
+/// Bind the registers from 76 rows ["register",OFFSET,SIZE] of translate.
+/// The ranges must not overlap. The upper halves of SLEIGH's Z registers
+/// are kept apart, since AdvSIMD writes may only clear them.
+pub fn model(rows: &[u8]) -> Option<Model> uses alloc
+    ensures match result { Some(m) => m.keys.len() >= 76 && m.keys.len() == m.starts.len() && m.keys.len() == m.sizes.len(), None => true, };
+example model(b"") admits None;
+example model(b"") forbids Some(unmapped());
+
+/// The result of a comparison.
+pub struct Verdict {
+    /// Empty, or why the word is refused.
+    pub problem: Vec<u8>,
+    /// Whether some input gives different effects.
+    pub differs: bool,
+    /// Unsatisfiable if and only if all effects agree.
+    pub counterexample: usize,
+    pub operations: usize,
+    pub paths: usize,
+    pub extracts: usize,
+}
+
+spec fn unchecked() -> Verdict {
+    Verdict { problem:[], differs:false, counterexample:0, operations:0, paths:0, extracts:0 }
+}
+
+/// One p-code operation over terms, as arithmetic in isa_sleigh.py. size
+/// is the output width in bits. The outcome is a term or a refusal.
+pub fn operation(t: &mut Terms, problem: &mut Vec<u8>, name: &[u8], args: &[usize], size: usize) -> Option<usize> uses alloc
+    ensures match result { Some(_) => args.len() == 1 || args.len() == 2, None => true, };
+example operation(blank() => blank(),[] => [],b"COPY",[],8) admits None;
+example operation(blank() => blank(),[] => [],b"COPY",[],8) forbids Some(0);
+
+/// Execute one translated instruction symbolically and ask the solver
+/// for a state in which its effects differ from those of e.
+pub fn compare(s: &mut Session, m: &Model, row: &[u8], e: &Effect) -> Option<Verdict> uses alloc,io
+    ensures match result { Some(v) => v.problem.len() > 0 || v.operations > 0, None => true, };
+example compare(idle() => idle(),unmapped(),b"",nothing()) admits None;
+example compare(idle() => idle(),unmapped(),b"",nothing()) forbids Some(unchecked());

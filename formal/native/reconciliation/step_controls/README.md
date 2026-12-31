@@ -20,7 +20,7 @@ Run the file controls with Kamotsu and jq.
 sh "$d/step_replay.sh" --controls
 ```
 
-The [segment driver](../vector_segmented.py) supplies the authenticated
+The [segment driver](../vector_segmented.sh) supplies the authenticated
 Sail runtime to `segmented`, which verifies the original hash and adds two
 byte tracing hooks. The `instrument` mode verifies the three original
 observer files before emitting the updated header and runtime. Each

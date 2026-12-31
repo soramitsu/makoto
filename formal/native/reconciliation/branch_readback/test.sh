@@ -1,9 +1,12 @@
 #!/bin/sh
 # Check branch token encodings, Lean bytes and projected controls.
 set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 dir=$(mktemp -d)
-trap 'rm -rf "$dir"' EXIT
+# macOS sh can end early with status 0. Only a finished run may succeed.
+finished=
+trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$#" = 0 ]; then
     cp -R "$here/src" "$here/Kamotsu.toml" "$dir/"
@@ -96,3 +99,4 @@ sed 's/end_block_exception_146578: ;//' "$fixtures/fetch.c" >bad
 reject 'missing exception label' generated "$fixtures/hint.c" bad
 head -8 "$fixtures/hint.c" >bad
 reject 'unexpected hint size' generated bad "$fixtures/fetch.c"
+finished=yes

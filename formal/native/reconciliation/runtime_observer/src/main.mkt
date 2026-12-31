@@ -1,0 +1,1182 @@
+// Modes that print:
+//   words IMAGE PLAN | model REQUESTS | patch IMAGE [OFFSET,MASK]
+//   operands NAME BODY
+// Modes that write the new file OUTPUT, under solver_terms/run.sh:
+//   regions OUTPUT IMAGE | faults OUTPUT IMAGE
+//   assertion OUTPUT IMAGE STEPS EDITS
+//   decoded OUTPUT IMAGE PLAN
+//   extension OUTPUT IMAGE PLAN ROWS
+//   architecture OUTPUT REQUESTS GIVEN
+//   relocated OUTPUT REQUESTS PLAN ROWS GIVEN
+use access_state::State;
+use access_state::blank_state;
+use access_state::copied;
+use access_state::hold;
+use access_state::held;
+use access_state::occupied;
+use access_state::relabel;
+use access_state::refuse;
+use access_state::refusal;
+use access_state::reset;
+use access_walk::original;
+use runtime_paths::Frame;
+use runtime_paths::frame;
+use runtime_paths::prepare;
+use runtime_paths::stack_at;
+use runtime_paths::image_at;
+use runtime_paths::fetch;
+use runtime_paths::advance;
+use runtime_paths::thunk;
+use runtime_paths::handler;
+use runtime_counter::Plan;
+use runtime_counter::continuation;
+use runtime_replay::Schedule;
+use runtime_replay::Edit;
+use runtime_replay::handoff;
+use runtime_replay::replay;
+use instruction_operands::decode;
+use instruction_effects::Effect;
+use instruction_effects::effects;
+use instruction_effects::change;
+use instruction_effects::key_name;
+use pcode_effects::Model;
+use pcode_effects::model;
+use pcode_effects::register;
+use pcode_effects::compare;
+use solver_session::holds;
+use solver_session::decide;
+use solver_terms::literal;
+use solver_terms::variable;
+use solver_terms::pair;
+use solver_terms::extract;
+use solver_terms::width;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::signed;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::little_endian::load32;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::byte_writer::finish;
+
+const PC: usize = 65;
+const BASE: u64 = 4294967296;
+
+fn push(list: &mut Vec<usize>, value: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,value);
+    Some(())
+}
+
+fn push_signed(list: &mut Vec<usize>, value: i64) -> Option<()> uses alloc { push(&mut list,value as% usize) }
+
+fn small(doc: &[u8], at: usize) -> Option<usize> {
+    let n = unsigned(&doc,at)?;
+    if n > 1099511627776 { return None; }
+    Some(n as usize)
+}
+
+fn quoted(out: &mut Writer, text: &[u8]) uses alloc {
+    put(&mut out,b"\"");
+    put(&mut out,&text);
+    put(&mut out,b"\"");
+}
+
+fn boolean(out: &mut Writer, yes: bool) uses alloc { if yes { put(&mut out,b"true"); } else { put(&mut out,b"false"); } }
+
+fn hex(out: &mut Writer, value: usize) uses alloc {
+    let digits = b"0123456789abcdef";
+    put(&mut out,b"0x");
+    let mut begun = false;
+    for i in 0usize..8 {
+        let digit = (value >> ((28 - 4*i) as u32)) % 16;
+        if digit != 0 || i == 7 { begun = true; }
+        if begun && digit < digits.len() { put(&mut out,&digits[digit..digit+1]); }
+    }
+}
+
+// Print the refusal of the last analysis and forget it.
+fn refused(f: &mut Frame, out: &mut Writer) -> Option<()> uses alloc {
+    let text = refusal(&f.w.p)?;
+    quoted(&mut out,&text);
+    let ready = reset(&mut f.w.p);
+    if ready { Some(()) } else { None }
+}
+
+fn key_of(name: &[u8]) -> Option<usize> uses alloc {
+    for k in 0usize..66 {
+        let text = key_name(k)?;
+        if equal(&text,&name) { return Some(k); }
+    }
+    None
+}
+
+// The words that a mode decodes itself, in the order of the plan.
+fn flipped(data: &[u8], pc: usize, mask: u32) -> Option<Vec<u8>> uses alloc {
+    let mut out = std::bytes::copy(&data)?;
+    for k in 0usize..4 {
+        let at = pc +% k;
+        if at >= out.len() { return None; }
+        out[at] = out[at] ^ ((mask >> ((8*(k%4)) as u32)) as% u8);
+    }
+    Some(out)
+}
+
+// A copy with other words, given as pairs of an offset and a word.
+fn rewritten(data: &[u8], words: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let mut out = std::bytes::copy(&data)?;
+    for i in 0usize..words.len()/2 {
+        if 2*i >= words.len() || words.len()-2*i < 2 { return None; }
+        let pc = words[2*i];
+        let word = words[2*i+1] as% u32;
+        for k in 0usize..4 {
+            let at = pc +% k;
+            if at >= out.len() { return None; }
+            out[at] = (word >> ((8*(k%4)) as u32)) as% u8;
+        }
+    }
+    Some(out)
+}
+
+fn digits(out: &mut Writer, word: u32) uses alloc {
+    let digits = b"0123456789abcdef";
+    for k in 0usize..4 {
+        let byte = ((word >> ((8*(k%4)) as u32)) % 256) as usize;
+        let high = byte/16;
+        let low = byte%16;
+        if high < digits.len() && low < digits.len() {
+            put(&mut out,&digits[high..high+1]);
+            put(&mut out,&digits[low..low+1]);
+        }
+    }
+}
+
+// Address, bytes, mnemonic, direct target, conditional, link write.
+fn traced(f: &mut Frame, out: &mut Writer, data: &[u8], pc: usize) -> Option<()> uses alloc {
+    let e = fetch(&mut f,&data,pc)?;
+    let ins = decode(e.address,e.word)?;
+    put(&mut out,b"[");
+    number(&mut out,e.address);
+    put(&mut out,b",\"");
+    digits(&mut out,e.word);
+    put(&mut out,b"\",");
+    quoted(&mut out,&ins.mnemonic);
+    put(&mut out,b",");
+    let direct = equal(&ins.mnemonic,b"b") || equal(&ins.mnemonic,b"bl") || equal(&ins.mnemonic,b"tbnz") ||
+        equal(&ins.mnemonic,b"cbnz");
+    if direct && ins.count > 0 && ins.count <= 4 { number(&mut out,ins.value[ins.count-1]); } else { put(&mut out,b"null"); }
+    put(&mut out,b",");
+    boolean(&mut out,e.conditional);
+    put(&mut out,b",");
+    let links = match change(&e,30) { Some(_) => true, None => false, };
+    boolean(&mut out,links);
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn registers(list: &mut Vec<usize>, doc: &[u8], at: usize) -> Option<()> uses alloc {
+    for key in 0usize..66 {
+        let name = key_name(key)?;
+        let place = field(&doc,at,&name);
+        if place != usize::MAX && place < doc.len() {
+            let row = array_offsets(&doc,place)?;
+            if row.len() != 2 { return None; }
+            push_signed(&mut list,key as% i64)?;
+            let tag = signed(&doc,row[0])?;
+            push_signed(&mut list,tag)?;
+            let n = signed(&doc,row[1])?;
+            push_signed(&mut list,n)?;
+        }
+    }
+    Some(())
+}
+
+fn rows_of(list: &mut Vec<usize>, doc: &[u8], at: usize, loads: i64) -> Option<()> uses alloc {
+    let rows = array_offsets(&doc,at)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() < 4 || row.len() > 5 { return None; }
+        push_signed(&mut list,loads)?;
+        for j in 0usize..3 {
+            if j >= row.len() { return None; }
+            let n = signed(&doc,row[j])?;
+            push_signed(&mut list,n)?;
+        }
+        push_signed(&mut list,if row.len() == 5 { 2 } else { 1 })?;
+        for j in 3usize..5 {
+            let mut tag = 0i64;
+            let mut n = 0i64;
+            if j < row.len() {
+                let item = array_offsets(&doc,row[j])?;
+                if item.len() != 2 { return None; }
+                tag = signed(&doc,item[0])?;
+                n = signed(&doc,item[1])?;
+            }
+            push_signed(&mut list,tag)?;
+            push_signed(&mut list,n)?;
+        }
+    }
+    Some(())
+}
+
+fn steps_of(list: &mut Vec<usize>, doc: &[u8], at: usize) -> Option<()> uses alloc {
+    let rows = array_offsets(&doc,at)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 3 && row.len() != 5 { return None; }
+        for j in 0usize..3 {
+            if j >= row.len() { return None; }
+            let n = signed(&doc,row[j])?;
+            push_signed(&mut list,n)?;
+        }
+        let mut kind = 0i64;
+        let mut target = 0i64;
+        if row.len() == 5 {
+            let name = string(&doc,row[3])?;
+            if equal(&name,b"b") { kind = 1; }
+            else if equal(&name,b"bl") { kind = 2; }
+            else if equal(&name,b"tbnz") { kind = 3; }
+            else if equal(&name,b"cbnz") { kind = 4; }
+            else { return None; }
+            target = signed(&doc,row[4])?;
+        }
+        push_signed(&mut list,kind)?;
+        push_signed(&mut list,target)?;
+    }
+    Some(())
+}
+
+fn schedule(doc: &[u8]) -> Option<Schedule> uses alloc {
+    let mut steps: Vec<usize> = vec_new();
+    let mut transfers: Vec<usize> = vec_new();
+    let mut before: Vec<usize> = vec_new();
+    let mut after: Vec<usize> = vec_new();
+    steps_of(&mut steps,&doc,field(&doc,0,b"steps"))?;
+    let pair = array_offsets(&doc,field(&doc,0,b"transfers"))?;
+    if pair.len() != 2 { return None; }
+    rows_of(&mut transfers,&doc,pair[0],0)?;
+    rows_of(&mut transfers,&doc,pair[1],1)?;
+    registers(&mut before,&doc,field(&doc,0,b"entry"))?;
+    registers(&mut after,&doc,field(&doc,0,b"handoff"))?;
+    Some(Schedule { steps:steps, transfers:transfers, before:before, after:after })
+}
+
+fn trace(f: &mut Frame, out: &mut Writer, image: &[u8], count: usize, changed: usize, mask: u32) -> Option<()> uses alloc {
+    let mut other: Vec<u8> = vec_new();
+    if changed != usize::MAX { other = flipped(&image,changed,mask)?; }
+    put(&mut out,b"[136392,[");
+    for i in 0usize..count {
+        if i >= f.sites.len() { return None; }
+        let pc = f.sites[i];
+        if i > 0 { put(&mut out,b","); }
+        if pc == changed { traced(&mut f,&mut out,&other,pc)?; } else { traced(&mut f,&mut out,&image,pc)?; }
+    }
+    put(&mut out,b"]]");
+    Some(())
+}
+
+fn no_edit() -> Edit { Edit { kind:0, index:0, width:0 } }
+
+// The last registers and bytes with one register or lane replaced.
+fn altered(f: &mut Frame, image: &[u8], plan: &Schedule, reached: &State, name: &[u8], at: i64, value: u64) -> Option<()> uses alloc,io {
+    let mut s = copied(&reached)?;
+    if equal(&name,b"register") {
+        if at < 0 || at > 30 { return None; }
+        let a = literal(&mut f.w.p.s.terms,value,64)?;
+        hold(&mut s,at as usize,a)?;
+        return handoff(&mut f,&s,&plan.after);
+    }
+    if value > 1024 { return None; }
+    let done = relabel(&mut s,at,value as usize);
+    if !done { return None; }
+    let counts = replay(&mut f,&image,&plan,&s,no_edit())?;
+    Some(())
+}
+
+fn changed_step(f: &mut Frame, image: &[u8], plan: &Schedule, reached: &State, kind: usize, index: i64, value: u64) -> Option<()> uses alloc,io {
+    if index < 0 || index > 4096 || value > 128 { return None; }
+    let edit = Edit { kind:kind, index:index as usize, width:value as usize };
+    let counts = replay(&mut f,&image,&plan,&reached,edit)?;
+    Some(())
+}
+
+// The two edits of the trace give another trace for handler_checks bind.
+fn handler_edit(f: &mut Frame, out: &mut Writer, image: &[u8], plan: &Schedule, reached: &State, doc: &[u8], at: usize) -> Option<()> uses alloc,io {
+    let row = array_offsets(&doc,at)?;
+    if row.len() < 2 || row.len() > 3 { return None; }
+    let name = string(&doc,row[0])?;
+    let index = signed(&doc,row[1])?;
+    let mut value = 0u64;
+    if row.len() == 3 { value = unsigned(&doc,row[2])?; }
+    if equal(&name,b"drop") {
+        if index < 0 || index > 91 || f.sites.len() != 91 { return None; }
+        let count = 91-(index as usize);
+        return trace(&mut f,&mut out,&image,count,usize::MAX,0);
+    }
+    if equal(&name,b"target") {
+        if index < 0 || index > 1048576 { return None; }
+        let count = f.sites.len();
+        let mask = value as% u32;
+        return trace(&mut f,&mut out,&image,count,index as usize,mask);
+    }
+    let kind = if equal(&name,b"reverse") { 1usize } else if equal(&name,b"truncate") { 2 } else if equal(&name,b"spill") { 3 } else { 0 };
+    let mut done: Option<()> = None;
+    if kind != 0 { done = changed_step(&mut f,&image,&plan,&reached,kind,index,value); }
+    else if equal(&name,b"register") || equal(&name,b"lane") { done = altered(&mut f,&image,&plan,&reached,&name,index,value); }
+    else { return None; }
+    let good = match done { Some(_) => true, None => false, };
+    if good { put(&mut out,b"null"); return Some(()); }
+    refused(&mut f,&mut out)
+}
+
+// [TRACE, COUNTS, ANSWERS], or the refusal.
+fn handled(f: &mut Frame, out: &mut Writer, image: &[u8], plan: &Schedule, edits: &[u8]) -> Option<()> uses alloc,io {
+    prepare(&mut f)?;
+    let s = handler(&mut f,&image)?;
+    put(&mut out,b"[");
+    let count = f.sites.len();
+    trace(&mut f,&mut out,&image,count,usize::MAX,0)?;
+    let counts = replay(&mut f,&image,&plan,&s,no_edit())?;
+    put(&mut out,b",\n[");
+    number(&mut out,counts.loads as u64);
+    put(&mut out,b",");
+    number(&mut out,counts.stores as u64);
+    put(&mut out,b",");
+    number(&mut out,counts.depth as u64);
+    put(&mut out,b",");
+    number(&mut out,counts.bytes as u64);
+    put(&mut out,b"],\n[");
+    let doc = std::json_text::compact(&edits)?;
+    let rows = array_offsets(&doc,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b",\n"); }
+        handler_edit(&mut f,&mut out,&image,&plan,&s,&doc,rows[i])?;
+    }
+    put(&mut out,b"]]\n");
+    Some(())
+}
+
+fn assertion(image: &[u8], plan: &[u8], edits: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let doc = std::json_text::compact(&plan)?;
+    let rows = schedule(&doc)?;
+    let mut f = frame();
+    let mut out = writer();
+    let done = handled(&mut f,&mut out,&image,&rows,&edits);
+    let good = match done { Some(_) => true, None => false, };
+    if good { return finish(out); }
+    let mut other = writer();
+    refused(&mut f,&mut other)?;
+    finish(other)
+}
+
+fn listed(out: &mut Writer, sites: &[usize]) uses alloc {
+    put(&mut out,b"[");
+    for i in 0usize..sites.len() {
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,sites[i] as u64);
+    }
+    put(&mut out,b"]");
+}
+
+fn both(f: &mut Frame, out: &mut Writer, image: &[u8]) -> Option<()> uses alloc,io {
+    prepare(&mut f)?;
+    thunk(&mut f,&image)?;
+    put(&mut out,b"{\"thunk\":");
+    listed(&mut out,&f.sites);
+    let s = handler(&mut f,&image)?;
+    put(&mut out,b",\"handler\":");
+    listed(&mut out,&f.sites);
+    put(&mut out,b"}\n");
+    Some(())
+}
+
+fn regions(image: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let mut f = frame();
+    let mut out = writer();
+    let done = both(&mut f,&mut out,&image);
+    let good = match done { Some(_) => true, None => false, };
+    if good { return finish(out); }
+    let mut other = writer();
+    refused(&mut f,&mut other)?;
+    finish(other)
+}
+
+fn followed(f: &mut Frame, image: &[u8], outer: bool) -> Option<()> uses alloc,io {
+    if outer { return thunk(&mut f,&image); }
+    let s = handler(&mut f,&image)?;
+    Some(())
+}
+
+fn fault(f: &mut Frame, out: &mut Writer, image: &[u8], at: usize, mask: u32, outer: bool, expected: &[u8]) -> Option<()> uses alloc,io {
+    let other = flipped(&image,at,mask)?;
+    let done = followed(&mut f,&other,outer);
+    let good = match done { Some(_) => true, None => false, };
+    if good {
+        eprint_bytes(b"missed edit\n");
+        return None;
+    }
+    let text = refusal(&f.w.p)?;
+    if !equal(&text,&expected) {
+        eprint_bytes(b"wrong rejection: ");
+        eprint_bytes(&text);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    if at != 13884 { put(&mut out,b","); }
+    put(&mut out,b"\"");
+    hex(&mut out,at);
+    put(&mut out,b"\":");
+    refused(&mut f,&mut out)
+}
+
+// Change address calculations without relying on a file hash check.
+fn faults(image: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let mut f = frame();
+    prepare(&mut f)?;
+    let mut out = writer();
+    put(&mut out,b"{");
+    fault(&mut f,&mut out,&image,13884,1024,true,b"closure capture")?;
+    fault(&mut f,&mut out,&image,13888,1,true,b"closure call target")?;
+    fault(&mut f,&mut out,&image,13896,1024,true,b"invalid frame")?;
+    fault(&mut f,&mut out,&image,285560,1024,false,b"invalid frame")?;
+    fault(&mut f,&mut out,&image,285572,1,false,b"assertion object")?;
+    fault(&mut f,&mut out,&image,286872,23,false,b"runtime boundary x3")?;
+    fault(&mut f,&mut out,&image,136384,1024,false,b"runtime boundary x9")?;
+    fault(&mut f,&mut out,&image,136392,1,false,b"unexpected atomic boundary")?;
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+fn naturals(doc: &[u8], at: usize) -> Option<Vec<usize>> uses alloc {
+    let rows = array_offsets(&doc,at)?;
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let n = small(&doc,rows[i])?;
+        push(&mut out,n)?;
+    }
+    Some(out)
+}
+
+fn integers(doc: &[u8], at: usize) -> Option<Vec<usize>> uses alloc {
+    let rows = array_offsets(&doc,at)?;
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let n = signed(&doc,rows[i])?;
+        push_signed(&mut out,n)?;
+    }
+    Some(out)
+}
+
+fn counts_of(doc: &[u8], at: usize) -> Option<Vec<u64>> uses alloc {
+    let rows = array_offsets(&doc,at)?;
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let n = unsigned(&doc,rows[i])?;
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,n);
+    }
+    Some(out)
+}
+
+fn counter_plan(doc: &[u8]) -> Option<Plan> uses alloc {
+    let pcs = naturals(&doc,field(&doc,0,b"pcs"))?;
+    let counts = counts_of(&doc,field(&doc,0,b"old"))?;
+    let slots = integers(&doc,field(&doc,0,b"slots"))?;
+    let diagnostic = integers(&doc,field(&doc,0,b"diagnostic"))?;
+    let edge = field(&doc,0,b"boundaries");
+    let counter = signed(&doc,field(&doc,0,b"counter"))?;
+    let resolver = signed(&doc,field(&doc,0,b"resolver"))?;
+    let constant = signed(&doc,field(&doc,0,b"constant"))?;
+    let high = signed(&doc,field(&doc,edge,b"high"))?;
+    let depth = signed(&doc,field(&doc,edge,b"panic_frame"))?;
+    if depth < 0 || depth > 1024 || pcs.len() != 20 { return None; }
+    Some(Plan { pcs:pcs, counts:counts, slots:slots, diagnostic:diagnostic, counter:counter, resolver:resolver,
+        constant:constant, high:high, bottom:0-depth })
+}
+
+// Decode all counter instructions, so that a refused word comes first.
+fn readable(f: &mut Frame, image: &[u8], plan: &Plan) -> Option<()> uses alloc {
+    for i in 0usize..plan.pcs.len() {
+        if i >= plan.pcs.len() { return None; }
+        let e = fetch(&mut f,&image,plan.pcs[i])?;
+    }
+    Some(())
+}
+
+fn line_end(rows: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < rows.len() && rows[end] != 10 decreases rows.len()-end { end = end+1; }
+    end
+}
+
+fn after_registers(rows: &[u8]) -> Option<usize> {
+    let mut at = 0usize;
+    for k in 0usize..76 {
+        let end = line_end(&rows,at);
+        if end >= rows.len() { return None; }
+        at = end+1;
+    }
+    if at > rows.len() { return None; }
+    Some(at)
+}
+
+// The translation of one of the counter instructions, or of the
+// alternate first instruction after them.
+fn translation(rows: &[u8], k: usize) -> Option<Vec<u8>> uses alloc {
+    if k > 64 { return None; }
+    let mut at = after_registers(&rows)?;
+    for i in 0usize..k {
+        let end = line_end(&rows,at);
+        if end >= rows.len() { return None; }
+        at = end+1;
+    }
+    let end = line_end(&rows,at);
+    if end >= rows.len() || at > end { return None; }
+    std::bytes::copy(&rows[at..end])
+}
+
+// Compare the counter with SLEIGH. The costs are the operations, local
+// paths and extracts of each instruction.
+fn compared(f: &mut Frame, out: &mut Writer, pending: &mut Vec<usize>, image: &[u8], plan: &Plan, rows: &[u8]) -> Option<bool> uses alloc,io {
+    let from = after_registers(&rows)?;
+    if from > rows.len() { return None; }
+    let m = model(&rows[0..from])?;
+    put(&mut out,b"[");
+    for i in 0usize..plan.pcs.len() {
+        if i >= plan.pcs.len() { return None; }
+        let e = fetch(&mut f,&image,plan.pcs[i])?;
+        let row = translation(&rows,i)?;
+        let v = compare(&mut f.w.p.s,&m,&row,&e)?;
+        if v.problem.len() > 0 {
+            let bad = refuse(&mut f.w.p,&v.problem)?;
+            return None;
+        }
+        if v.differs { return Some(false); }
+        push(&mut pending,v.counterexample)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,v.operations as u64);
+        put(&mut out,b",");
+        number(&mut out,v.paths as u64);
+        put(&mut out,b",");
+        number(&mut out,v.extracts as u64);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    Some(true)
+}
+
+// Whether SLEIGH's alternate addend differs from the first instruction.
+fn alternate(f: &mut Frame, image: &[u8], plan: &Plan, rows: &[u8]) -> Option<bool> uses alloc,io {
+    let from = after_registers(&rows)?;
+    if from > rows.len() || plan.pcs.len() != 20 { return None; }
+    let m = model(&rows[0..from])?;
+    let e = fetch(&mut f,&image,plan.pcs[0])?;
+    let row = translation(&rows,20)?;
+    let v = compare(&mut f.w.p.s,&m,&row,&e)?;
+    if v.problem.len() > 0 {
+        let bad = refuse(&mut f.w.p,&v.problem)?;
+        return None;
+    }
+    Some(v.differs)
+}
+
+fn wholly(f: &mut Frame, before: &State, image: &[u8], plan: &Plan) -> Option<()> uses alloc,io {
+    readable(&mut f,&image,&plan)?;
+    let claim = continuation(&mut f,&before,&image,&plan.pcs,&plan)?;
+    Some(())
+}
+
+// The refusal of each edited counter instruction by address.
+fn counter_edits(f: &mut Frame, out: &mut Writer, before: &State, image: &[u8], plan: &Plan, doc: &[u8], rows: &[u8]) -> Option<()> uses alloc,io {
+    let edits = array_offsets(&doc,field(&doc,0,b"edits"))?;
+    put(&mut out,b"{");
+    for i in 0usize..edits.len() {
+        if i >= edits.len() { return None; }
+        let edit = naturals(&doc,edits[i])?;
+        if edit.len() != 2 || edit[1] > 4294967295 { return None; }
+        let other = flipped(&image,edit[0],edit[1] as% u32)?;
+        put(&mut out,b"\"");
+        hex(&mut out,edit[0]);
+        put(&mut out,b"\":");
+        let done = wholly(&mut f,&before,&other,&plan);
+        let good = match done { Some(_) => true, None => false, };
+        if good { put(&mut out,b"null"); } else { refused(&mut f,&mut out)?; }
+        put(&mut out,b",");
+    }
+    let differs = alternate(&mut f,&image,&plan,&rows)?;
+    if differs { put(&mut out,b"\"sleigh\":\"different addend\"}"); }
+    else { put(&mut out,b"\"sleigh\":null}"); }
+    Some(())
+}
+
+fn suffix(plan: &Plan, count: usize, backwards: bool) -> Option<Vec<usize>> uses alloc {
+    if count > plan.pcs.len() { return None; }
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..count {
+        let k = if backwards { count -% 1 -% i } else { i };
+        if k >= plan.pcs.len() { return None; }
+        push(&mut out,plan.pcs[k])?;
+    }
+    Some(out)
+}
+
+// std::bytes::repeat takes quadratic time in a self-hosted build.
+fn zeros(size: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..size {
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,0);
+    }
+    Some(out)
+}
+
+// The image and the state of the first request: the size of the image,
+// its words, two stack offsets, two numbers, an image offset and a number.
+fn modeled(doc: &[u8], row: &[usize]) -> Option<Vec<u8>> uses alloc {
+    if row.len() != 9 { return None; }
+    let size = small(&doc,row[1])?;
+    if size > 1048576 { return None; }
+    let blank = zeros(size)?;
+    let mut list: Vec<usize> = vec_new();
+    let words = array_offsets(&doc,row[2])?;
+    for i in 0usize..words.len() {
+        if i >= words.len() { return None; }
+        let item = naturals(&doc,words[i])?;
+        if item.len() != 2 || item[1] > 4294967295 { return None; }
+        push(&mut list,item[0])?;
+        push(&mut list,item[1])?;
+    }
+    rewritten(&blank,&list)
+}
+
+fn boundary(f: &mut Frame, doc: &[u8], row: &[usize]) -> Option<State> uses alloc {
+    if row.len() != 9 { return None; }
+    let mut s = blank_state()?;
+    for key in 18usize..48 {
+        if key < 31 || key >= 40 {
+            let a = original(&f.w,key)?;
+            hold(&mut s,key,a)?;
+        }
+    }
+    let keys = [31usize,0,3,4,9,10];
+    for i in 0usize..6 {
+        if i+3 >= row.len() { return None; }
+        let n = signed(&doc,row[i+3])?;
+        let mut a = 0usize;
+        if i < 2 { a = stack_at(&mut f,n)?; }
+        else if i == 4 { a = image_at(&mut f,n)?; }
+        else { a = literal(&mut f.w.p.s.terms,n as% u64,64)?; }
+        hold(&mut s,keys[i],a)?;
+    }
+    Some(s)
+}
+
+fn agree(f: &mut Frame, image: &[u8], plan: &Plan, rows: &[u8]) -> Option<bool> uses alloc,io {
+    let mut costs = writer();
+    let mut pending: Vec<usize> = vec_new();
+    compared(&mut f,&mut costs,&mut pending,&image,&plan,&rows)
+}
+
+fn sequence_of(f: &mut Frame, before: &State, image: &[u8], plan: &Plan, doc: &[u8], row: &[usize]) -> Option<()> uses alloc,io {
+    if row.len() != 3 { return None; }
+    let count = small(&doc,row[1])?;
+    let backwards = std::json_value::boolean(&doc,row[2])?;
+    let sequence = suffix(&plan,count,backwards)?;
+    let claim = continuation(&mut f,&before,&image,&sequence,&plan)?;
+    Some(())
+}
+
+fn verdict(f: &mut Frame, out: &mut Writer, good: bool) -> Option<()> uses alloc {
+    if good { put(&mut out,b"null"); return Some(()); }
+    refused(&mut f,&mut out)
+}
+
+fn set_register(f: &mut Frame, s: &mut State, doc: &[u8], row: &[usize]) -> Option<()> uses alloc {
+    if row.len() != 3 { return None; }
+    let name = string(&doc,row[1])?;
+    let key = key_of(&name)?;
+    let value = unsigned(&doc,row[2])?;
+    let a = literal(&mut f.w.p.s.terms,value,64)?;
+    hold(&mut s,key,a)
+}
+
+// The word of a request, eight hexadecimal digits.
+fn word_of(doc: &[u8], at: usize) -> Option<u32> uses alloc {
+    let text = string(&doc,at)?;
+    if text.len() != 8 { return None; }
+    let mut word = 0u32;
+    for i in 0usize..8 {
+        if i >= text.len() { return None; }
+        let c = text[i];
+        let mut digit = 16u32;
+        if c >= 48 && c < 58 { digit = (c - 48) as u32; }
+        if c >= 97 && c < 103 { digit = (c - 87) as u32; }
+        if digit > 15 { return None; }
+        word = word *% 16 +% digit;
+    }
+    Some(word)
+}
+
+fn copy_item(out: &mut Writer, doc: &[u8], at: usize) -> Option<()> uses alloc {
+    let text = std::json_value::encoded(&doc,at)?;
+    put(&mut out,&text);
+    Some(())
+}
+
+// Answer the requests of the suite "relocated". Answers that other
+// programs give are taken from the given list.
+fn relocated(requests: &[u8], plan: &[u8], rows: &[u8], given: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let doc = std::json_text::compact(&requests)?;
+    let notes = std::json_text::compact(&plan)?;
+    let others = std::json_text::compact(&given)?;
+    let asked = array_offsets(&doc,0)?;
+    let known = array_offsets(&others,0)?;
+    if asked.len() == 0 || asked.len() != known.len() { return None; }
+    let p = counter_plan(&notes)?;
+    let first = array_offsets(&doc,asked[0])?;
+    if first.len() == 0 { return None; }
+    let start = string(&doc,first[0])?;
+    if !equal(&start,b"init") { return None; }
+    let image = modeled(&doc,&first)?;
+    let mut changes: Vec<usize> = vec_new();
+    let mut f = frame();
+    prepare(&mut f)?;
+    let mut s = boundary(&mut f,&doc,&first)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..asked.len() {
+        if i >= asked.len() || i >= known.len() { return None; }
+        let row = array_offsets(&doc,asked[i])?;
+        if row.len() == 0 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let name = string(&doc,row[0])?;
+        if equal(&name,b"init") {
+            if i > 0 { return None; }
+            let done = readable(&mut f,&image,&p);
+            let good = match done { Some(_) => true, None => false, };
+            if good { put(&mut out,b"20"); } else { refused(&mut f,&mut out)?; }
+        } else if equal(&name,b"effects") {
+            let same = agree(&mut f,&image,&p,&rows)?;
+            if same { put(&mut out,b"null"); } else { put(&mut out,b"\"Difference: different effects\""); }
+        } else if equal(&name,b"continuation") {
+            let done = sequence_of(&mut f,&s,&image,&p,&doc,&row);
+            let good = match done { Some(_) => true, None => false, };
+            verdict(&mut f,&mut out,good)?;
+        } else if equal(&name,b"controls") {
+            let edited = rewritten(&image,&changes)?;
+            counter_edits(&mut f,&mut out,&s,&edited,&p,&notes,&rows)?;
+        } else if equal(&name,b"memory") {
+            if occupied(&s) != 0 { return None; }
+            put(&mut out,b"{}");
+        } else if equal(&name,b"register") {
+            set_register(&mut f,&mut s,&doc,&row)?;
+            put(&mut out,b"null");
+        } else if equal(&name,b"instruction") {
+            if row.len() != 3 { return None; }
+            let pc = small(&doc,row[1])?;
+            let word = word_of(&doc,row[2])?;
+            push(&mut changes,pc)?;
+            push(&mut changes,word as usize)?;
+            let edited = rewritten(&image,&changes)?;
+            let done = readable(&mut f,&edited,&p);
+            let good = match done { Some(_) => true, None => false, };
+            if good { put(&mut out,b"20"); } else { refused(&mut f,&mut out)?; }
+        } else { copy_item(&mut out,&others,known[i])?; }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Compare an EXT word with the byte order that Sail gives.
+fn extracted(f: &mut Frame, word: u32, doc: &[u8], at: usize) -> Option<()> uses alloc,io {
+    let item = array_offsets(&doc,at)?;
+    if item.len() != 2 { return None; }
+    let name = string(&doc,item[0])?;
+    let key = key_of(&name)?;
+    let ins = decode(4096,word)?;
+    let e = effects(&mut f.w.p.s.terms,&ins,false)?;
+    if e.problem.len() > 0 {
+        let bad = refuse(&mut f.w.p,&e.problem)?;
+        return None;
+    }
+    let mut right = e.writes.len() == 0 && e.changes.len() == 2;
+    for i in 0usize..e.changes.len() { if e.changes[i] != PC && e.changes[i] != key { right = false; } }
+    if !right {
+        let bad = refuse(&mut f.w.p,b"unexpected EXT state")?;
+        return None;
+    }
+    let lanes = array_offsets(&doc,item[1])?;
+    let mut whole = usize::MAX;
+    for i in 0usize..lanes.len() {
+        if i >= lanes.len() { return None; }
+        let lane = array_offsets(&doc,lanes[i])?;
+        if lane.len() != 2 { return None; }
+        let register = string(&doc,lane[0])?;
+        let low = small(&doc,lane[1])?;
+        if low > 120 { return None; }
+        let source = variable(&mut f.w.p.s.terms,&register,128)?;
+        let part = extract(&mut f.w.p.s.terms,low+7,low,source)?;
+        if whole == usize::MAX { whole = part; }
+        else { whole = pair(&mut f.w.p.s.terms,b"concat",whole,part)?; }
+    }
+    let value = change(&e,key)?;
+    let other = pair(&mut f.w.p.s.terms,b"distinct",whole,value)?;
+    let claims = [other];
+    let answer = decide(&mut f.w.p.s,&claims,30000)?;
+    if answer != 0 {
+        let bad = refuse(&mut f.w.p,b"wrong EXT byte order")?;
+        return None;
+    }
+    Some(())
+}
+
+fn loaded(f: &mut Frame, word: u32, at: i64, bottom: i64) -> Option<()> uses alloc,io {
+    let mut s = blank_state()?;
+    let place = stack_at(&mut f,at)?;
+    hold(&mut s,0,place)?;
+    let top = stack_at(&mut f,0)?;
+    hold(&mut s,31,top)?;
+    let ins = decode(4096,word)?;
+    let e = effects(&mut f.w.p.s.terms,&ins,false)?;
+    if e.problem.len() > 0 {
+        let bad = refuse(&mut f.w.p,&e.problem)?;
+        return None;
+    }
+    let next = advance(&mut f,&mut s,&e,bottom,false)?;
+    Some(())
+}
+
+// Answer "ext" and "load" of the suite "architecture". The given answer
+// to "ext" is the result of sail_masks ext.
+fn architecture(requests: &[u8], given: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let doc = std::json_text::compact(&requests)?;
+    let others = std::json_text::compact(&given)?;
+    let asked = array_offsets(&doc,0)?;
+    let known = array_offsets(&others,0)?;
+    if asked.len() == 0 || asked.len() != known.len() { return None; }
+    let mut f = frame();
+    prepare(&mut f)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..asked.len() {
+        if i >= asked.len() || i >= known.len() { return None; }
+        let row = array_offsets(&doc,asked[i])?;
+        if row.len() == 0 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let name = string(&doc,row[0])?;
+        let at = known[i];
+        let lanes = at < others.len() && others[at] == 91;
+        if equal(&name,b"ext") && lanes {
+            if row.len() != 7 { return None; }
+            let word = word_of(&doc,row[1])?;
+            let done = extracted(&mut f,word,&others,at);
+            let good = match done { Some(_) => true, None => false, };
+            verdict(&mut f,&mut out,good)?;
+        } else if equal(&name,b"load") {
+            if row.len() != 4 { return None; }
+            let word = word_of(&doc,row[1])?;
+            let offset = signed(&doc,row[2])?;
+            let bottom = signed(&doc,row[3])?;
+            let done = loaded(&mut f,word,offset,bottom);
+            let good = match done { Some(_) => true, None => false, };
+            verdict(&mut f,&mut out,good)?;
+        } else { copy_item(&mut out,&others,at)?; }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn save(report: &[u8]) -> Option<()> uses alloc,env,fs {
+    let path = path_argument(2)?;
+    match std::fs::write_new(&path,&report) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+// The rows of an image for relocation table and the Sail words.
+fn described(f: &mut Frame, out: &mut Writer, image: &[u8], pc: usize, runtime: bool) -> Option<()> uses alloc,io {
+    if image.len() < 4 || pc > image.len()-4 { return None; }
+    let address = BASE +% (pc as u64);
+    let word = load32(&image,pc);
+    let ins = decode(address,word)?;
+    let e = effects(&mut f.w.p.s.terms,&ins,runtime)?;
+    if e.problem.len() > 0 {
+        let bad = refuse(&mut f.w.p,&e.problem)?;
+        return None;
+    }
+    put(&mut out,b"[");
+    number(&mut out,pc as u64);
+    put(&mut out,b",");
+    number(&mut out,word as u64);
+    put(&mut out,b",");
+    quoted(&mut out,&ins.mnemonic);
+    put(&mut out,b",");
+    boolean(&mut out,e.conditional);
+    put(&mut out,b",");
+    let mut last = 0usize;
+    if ins.count > 0 && ins.count <= 4 { last = ins.count-1; }
+    if ins.count > 0 && ins.kind[last] == 2 { integer(&mut out,(ins.value[last] -% BASE) as% i64); }
+    else { put(&mut out,b"null"); }
+    put(&mut out,b",");
+    let target = change(&e,PC)?;
+    let next = literal(&mut f.w.p.s.terms,address +% 4,64)?;
+    let claim = pair(&mut f.w.p.s.terms,b"=",target,next)?;
+    let falls = holds(&mut f.w.p.s,claim)?;
+    boolean(&mut out,falls);
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn group(f: &mut Frame, out: &mut Writer, image: &[u8], sites: &[usize], runtime: bool) -> Option<()> uses alloc,io {
+    put(&mut out,b"[");
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        described(&mut f,&mut out,&image,sites[i],runtime)?;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn range(start: usize, count: usize) -> Option<Vec<usize>> uses alloc {
+    if start > 1048576 || count > 4096 { return None; }
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..count { push(&mut out,start+4*i)?; }
+    Some(out)
+}
+
+fn all_rows(f: &mut Frame, out: &mut Writer, image: &[u8], plan: &Plan) -> Option<()> uses alloc,io {
+    prepare(&mut f)?;
+    let closure = range(12416,281)?;
+    let adapter = range(67980,77)?;
+    let batch = range(281040,989)?;
+    put(&mut out,b"{\"closure\":");
+    group(&mut f,&mut out,&image,&closure,false)?;
+    put(&mut out,b",\n\"adapter\":");
+    group(&mut f,&mut out,&image,&adapter,false)?;
+    put(&mut out,b",\n\"batch\":");
+    group(&mut f,&mut out,&image,&batch,false)?;
+    put(&mut out,b",\n\"thunk\":");
+    thunk(&mut f,&image)?;
+    let outer = suffix_of(&f.sites)?;
+    group(&mut f,&mut out,&image,&outer,true)?;
+    put(&mut out,b",\n\"handler\":");
+    let s = handler(&mut f,&image)?;
+    let sites = suffix_of(&f.sites)?;
+    group(&mut f,&mut out,&image,&sites,true)?;
+    put(&mut out,b",\n\"counter\":");
+    group(&mut f,&mut out,&image,&plan.pcs,true)?;
+    put(&mut out,b"}\n");
+    Some(())
+}
+
+fn suffix_of(sites: &[usize]) -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..sites.len() { push(&mut out,sites[i])?; }
+    Some(out)
+}
+
+fn decoded(image: &[u8], plan: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let doc = std::json_text::compact(&plan)?;
+    let p = counter_plan(&doc)?;
+    let mut f = frame();
+    let mut out = writer();
+    let done = all_rows(&mut f,&mut out,&image,&p);
+    let good = match done { Some(_) => true, None => false, };
+    if good { return finish(out); }
+    let mut other = writer();
+    refused(&mut f,&mut other)?;
+    finish(other)
+}
+
+// The costs, the refused edits and the graph of all counterexamples.
+fn extension(f: &mut Frame, out: &mut Writer, image: &[u8], plan: &Plan, doc: &[u8], rows: &[u8]) -> Option<()> uses alloc,io {
+    prepare(&mut f)?;
+    let s = handler(&mut f,&image)?;
+    readable(&mut f,&image,&plan)?;
+    let mut pending: Vec<usize> = vec_new();
+    let claim = continuation(&mut f,&s,&image,&plan.pcs,&plan)?;
+    push(&mut pending,claim)?;
+    put(&mut out,b"{\"costs\":");
+    let same = compared(&mut f,&mut out,&mut pending,&image,&plan,&rows)?;
+    if !same {
+        let bad = refuse(&mut f.w.p,b"different effects")?;
+        return None;
+    }
+    put(&mut out,b",\n\"pending\":");
+    number(&mut out,pending.len() as u64);
+    put(&mut out,b",\n\"rejected\":");
+    counter_edits(&mut f,&mut out,&s,&image,&plan,&doc,&rows)?;
+    let any = solver_terms::apply(&mut f.w.p.s.terms,b"or",&pending,0,0)?;
+    let roots = [any];
+    let bounds = [1usize];
+    let text = solver_terms::graph(&mut f.w.p.s.terms,&roots,&bounds)?;
+    put(&mut out,b",\n\"graph\":");
+    put(&mut out,&text);
+    put(&mut out,b"}\n");
+    Some(())
+}
+
+fn extended(image: &[u8], plan: &[u8], rows: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let doc = std::json_text::compact(&plan)?;
+    let p = counter_plan(&doc)?;
+    let mut f = frame();
+    let mut out = writer();
+    let done = extension(&mut f,&mut out,&image,&p,&doc,&rows);
+    let good = match done { Some(_) => true, None => false, };
+    if good { return finish(out); }
+    let mut other = writer();
+    refused(&mut f,&mut other)?;
+    finish(other)
+}
+
+// Requests for translate: the registers, the counter instructions of the
+// image and the alternate first instruction.
+fn translations(image: &[u8], plan: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = std::json_text::compact(&plan)?;
+    let p = counter_plan(&doc)?;
+    let mut out = writer();
+    for k in 0usize..76 {
+        let name = register(k)?;
+        put(&mut out,b"R ");
+        put(&mut out,&name);
+        put(&mut out,b"\n");
+    }
+    for i in 0usize..p.pcs.len() {
+        if i >= p.pcs.len() || image.len() < 4 { return None; }
+        let pc = p.pcs[i];
+        if pc > image.len()-4 { return None; }
+        put(&mut out,b"I ");
+        number(&mut out,BASE +% (pc as u64));
+        put(&mut out,b" ");
+        number(&mut out,load32(&image,pc) as u64);
+        put(&mut out,b"\n");
+    }
+    let word = small(&doc,field(&doc,0,b"alternate"))?;
+    if p.pcs.len() == 0 || word > 4294967295 { return None; }
+    put(&mut out,b"I ");
+    number(&mut out,BASE +% (p.pcs[0] as u64));
+    put(&mut out,b" ");
+    number(&mut out,word as u64);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+// The data accesses of a body as rows of its name, the instruction, the
+// direction and the size.
+fn operands(name: &[u8], raw: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if raw.len()%4 != 0 { return None; }
+    let mut t = solver_terms::terms();
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut first = true;
+    for i in 0usize..raw.len()/4 {
+        if 4*i >= raw.len() || raw.len()-4*i < 4 { return None; }
+        let ins = decode(4096,load32(&raw,4*i))?;
+        let e = effects(&mut t,&ins,false)?;
+        if e.problem.len() > 0 {
+            let text = std::bytes::concat(&e.problem,b"\n")?;
+            eprint_bytes(&text);
+            return None;
+        }
+        for j in 0usize..e.writes.len() {
+            if j >= e.writes.len() || j >= e.values.len() { return None; }
+            if !first { put(&mut out,b","); }
+            first = false;
+            put(&mut out,b"[");
+            quoted(&mut out,&name);
+            put(&mut out,b",");
+            number(&mut out,i as u64);
+            put(&mut out,b",");
+            boolean(&mut out,e.writes[j] != 0);
+            put(&mut out,b",");
+            let bits = width(&t,e.values[j])?;
+            number(&mut out,(bits/8) as u64);
+            put(&mut out,b"]");
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn printed(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    if equal(&mode,b"words") {
+        let image = read_argument(2,1048576)?;
+        let plan = read_argument(3,65536)?;
+        return translations(&image,&plan);
+    }
+    if equal(&mode,b"model") {
+        let requests = read_argument(2,1048576)?;
+        let doc = std::json_text::compact(&requests)?;
+        let asked = array_offsets(&doc,0)?;
+        if asked.len() == 0 { return None; }
+        let row = array_offsets(&doc,asked[0])?;
+        return modeled(&doc,&row);
+    }
+    if equal(&mode,b"patch") {
+        let image = read_argument(2,1048576)?;
+        let edit = read_argument(3,4096)?;
+        let doc = std::json_text::compact(&edit)?;
+        let row = naturals(&doc,0)?;
+        if row.len() != 2 || row[1] > 4294967295 { return None; }
+        return flipped(&image,row[0],row[1] as% u32);
+    }
+    if equal(&mode,b"operands") {
+        let name = path_argument(2)?;
+        let raw = read_argument(3,1048576)?;
+        return operands(&name,&raw);
+    }
+    None
+}
+
+fn observed(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let first = read_argument(3,1048576)?;
+    if equal(&mode,b"regions") { return regions(&first); }
+    if equal(&mode,b"faults") { return faults(&first); }
+    let second = read_argument(4,16777216)?;
+    if equal(&mode,b"architecture") { return architecture(&first,&second); }
+    if equal(&mode,b"decoded") { return decoded(&first,&second); }
+    let third = read_argument(5,16777216)?;
+    if equal(&mode,b"assertion") { return assertion(&first,&second,&third); }
+    if equal(&mode,b"extension") { return extended(&first,&second,&third); }
+    if equal(&mode,b"relocated") {
+        let given = read_argument(6,1048576)?;
+        return relocated(&first,&second,&third,&given);
+    }
+    None
+}
+
+fn prints(mode: &[u8]) -> bool {
+    equal(&mode,b"words") || equal(&mode,b"model") || equal(&mode,b"patch") || equal(&mode,b"operands")
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if prints(&mode) {
+        let text = printed(&mode)?;
+        print_bytes(&text);
+        return Some(());
+    }
+    let report = observed(&mode)?;
+    if report.len() == 0 { return None; }
+    save(&report)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(_) => 0, None => { eprint_bytes(b"runtime observation failed\n"); 1 }, }
+}

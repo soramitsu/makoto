@@ -1,0 +1,402 @@
+use solver_session::simplify;
+use solver_session::holds;
+use solver_session::decide;
+use solver_terms::is;
+use solver_terms::width;
+use solver_terms::argument;
+use solver_terms::arity;
+use solver_terms::extract;
+use solver_terms::pair;
+use solver_terms::unary;
+use solver_terms::fresh;
+use solver_terms::name;
+use solver_terms::size;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::byte_writer::finish;
+use std::bytes::append;
+use instruction_effects::key_name;
+
+const REGISTERS: usize = 66;
+// Stack offsets are kept with a bias, since locals are below the anchor.
+const CELLS: usize = 2048;
+
+fn push(list: &mut Vec<usize>, value: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,value);
+    Some(())
+}
+
+fn zeros(count: usize) -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..count { push(&mut out,0)?; }
+    Some(out)
+}
+
+fn duplicate(list: &[usize]) -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..list.len() { push(&mut out,list[i])?; }
+    Some(out)
+}
+
+pub fn prover() -> Prover {
+    Prover { s:solver_session::session(), problem:vec_new(), skipped:0, pc:0, obligations:0, queries:0 }
+}
+
+pub fn blank_state() -> Option<State> {
+    let registers = zeros(REGISTERS)?;
+    let cells = zeros(CELLS)?;
+    let lanes = zeros(CELLS)?;
+    Some(State { registers:registers, cells:cells, lanes:lanes, facts:vec_new(), written:0 })
+}
+
+pub fn copied(s: &State) -> Option<State> {
+    let registers = duplicate(&s.registers)?;
+    let cells = duplicate(&s.cells)?;
+    let lanes = duplicate(&s.lanes)?;
+    let facts = duplicate(&s.facts)?;
+    Some(State { registers:registers, cells:cells, lanes:lanes, facts:facts, written:s.written })
+}
+
+fn put_top(list: &mut Vec<usize>, at: usize, value: usize) -> Option<()> uses alloc {
+    if at < list.len() { list[at] = value; return Some(()); }
+    if at != list.len() { return None; }
+    push(&mut list,value)
+}
+
+fn save(list: &mut Vec<usize>, start: usize, values: &[usize]) -> Option<usize> uses alloc {
+    for i in 0usize..values.len() { put_top(&mut list,start +% i,values[i])?; }
+    Some(start +% values.len())
+}
+
+pub fn postpone(list: &mut Vec<usize>, depth: usize, s: &State, history: &[u8], pc: usize) -> Option<usize> {
+    let mut at = save(&mut list,depth,&s.registers)?;
+    at = save(&mut list,at,&s.cells)?;
+    at = save(&mut list,at,&s.lanes)?;
+    at = save(&mut list,at,&s.facts)?;
+    for i in 0usize..history.len() {
+        put_top(&mut list,at,history[i] as usize)?;
+        at = at +% 1;
+    }
+    let mut sizes = [0usize;7];
+    sizes[0] = s.registers.len();
+    sizes[1] = s.cells.len();
+    sizes[2] = s.lanes.len();
+    sizes[3] = s.facts.len();
+    sizes[4] = history.len();
+    sizes[5] = s.written;
+    sizes[6] = pc;
+    at = save(&mut list,at,&sizes)?;
+    if at <= depth || at > list.len() { return None; }
+    Some(at)
+}
+
+fn slice_of(list: &[usize], start: usize, count: usize) -> Option<Vec<usize>> uses alloc {
+    if start > list.len() || count > list.len()-start { return None; }
+    duplicate(&list[start..start+count])
+}
+
+// The seven numbers on top of a path, after checking its size.
+fn header(list: &[usize], depth: usize) -> Option<Vec<usize>> uses alloc {
+    if depth < 7 || depth > list.len() { return None; }
+    let sizes = slice_of(&list,depth-7,7)?;
+    if sizes.len() != 7 { return None; }
+    let mut total = 7usize;
+    for i in 0usize..5 { if i < sizes.len() { total = total +% sizes[i]; } }
+    if total > depth { return None; }
+    let mut out = duplicate(&sizes)?;
+    push(&mut out,depth-total)?;
+    Some(out)
+}
+
+pub fn pending(list: &[usize], depth: usize) -> Option<Pending> {
+    let h = header(&list,depth)?;
+    if h.len() != 8 || depth > list.len() { return None; }
+    let from = h[7] +% h[0] +% h[1] +% h[2] +% h[3];
+    let marks = slice_of(&list,from,h[4])?;
+    let mut history: Vec<u8> = vec_new();
+    for i in 0usize..marks.len() {
+        if i >= marks.len() { return None; }
+        let room = vec_try_reserve(&mut history,1);
+        if !room { return None; }
+        vec_push(&mut history,marks[i] as% u8);
+    }
+    if h.len() != 8 { return None; }
+    if h[7] >= depth { return None; }
+    Some(Pending { pc:h[6], history:history, depth:h[7] })
+}
+
+pub fn resume(list: &[usize], depth: usize) -> Option<State> {
+    let h = header(&list,depth)?;
+    if h.len() != 8 || depth > list.len() { return None; }
+    let mut at = h[7];
+    let registers = slice_of(&list,at,h[0])?;
+    at = at +% registers.len();
+    let cells = slice_of(&list,at,h[1])?;
+    at = at +% cells.len();
+    let lanes = slice_of(&list,at,h[2])?;
+    at = at +% lanes.len();
+    let facts = slice_of(&list,at,h[3])?;
+    let written = h[5];
+    Some(State { registers:registers, cells:cells, lanes:lanes, facts:facts, written:written })
+}
+
+pub fn refusal(p: &Prover) -> Option<Vec<u8>> {
+    if p.skipped >= p.problem.len() { return None; }
+    let text = std::bytes::copy(&p.problem[p.skipped..p.problem.len()])?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+pub fn refuse(p: &mut Prover, text: &[u8]) -> Option<usize> {
+    if p.problem.len() == p.skipped {
+        let ok = append(&mut p.problem,&text);
+        if !ok { return None; }
+    }
+    None
+}
+
+pub fn reset(p: &mut Prover) -> bool {
+    p.skipped = p.problem.len();
+    p.skipped == p.problem.len()
+}
+
+pub fn held(s: &State, key: usize) -> Option<usize> {
+    if key >= s.registers.len() || s.registers[key] == 0 { return None; }
+    Some(s.registers[key]-1)
+}
+
+pub fn present(p: &mut Prover, s: &State, key: usize) -> Option<usize> {
+    if key >= s.registers.len() || s.registers[key] == 0 {
+        let mut out = writer();
+        put(&mut out,b"missing live register ");
+        let name = key_name(key)?;
+        put(&mut out,&name);
+        let text = finish(out)?;
+        let bad = refuse(&mut p,&text)?;
+        return None;
+    }
+    Some(s.registers[key]-1)
+}
+
+pub fn hold(s: &mut State, key: usize, a: usize) -> Option<()> {
+    if key >= s.registers.len() || a == usize::MAX { return None; }
+    s.registers[key] = a+1;
+    if key >= s.registers.len() { return None; }
+    Some(())
+}
+
+pub fn forget(s: &mut State, key: usize) -> bool {
+    if key >= s.registers.len() { return false; }
+    s.registers[key] = 0;
+    key < s.registers.len()
+}
+
+pub fn unconditional(s: &mut State) -> bool {
+    let none: Vec<usize> = vec_new();
+    s.facts = none;
+    s.facts.len() == 0
+}
+
+pub fn untouched(s: &State) -> bool {
+    for i in 0usize..s.cells.len() { if s.cells[i] != 0 { return false; } }
+    s.written == 0
+}
+
+fn slot(at: i64) -> usize {
+    if at < -1024 || at >= 1024 { return usize::MAX; }
+    (at+1024) as usize
+}
+
+pub fn live(s: &State, at: i64) -> bool {
+    if at < -1024 || at >= 1024 { return false; }
+    let i = slot(at);
+    if i >= s.cells.len() { return false; }
+    s.cells[i] != 0
+}
+
+pub fn occupied(s: &State) -> usize {
+    let mut count = 0usize;
+    for i in 0usize..s.cells.len()
+        invariant count <= i
+    { if s.cells[i] != 0 { count = count+1; } }
+    count
+}
+
+pub fn differing(a: &State, b: &State) -> usize {
+    if a.cells.len() != b.cells.len() || a.lanes.len() != b.lanes.len() || a.cells.len() != a.lanes.len() { return 1; }
+    for i in 0usize..a.cells.len() {
+        if i >= b.cells.len() { return 1; }
+        if (a.cells[i] == 0) != (b.cells[i] == 0) { return 1; }
+    }
+    for i in 0usize..a.cells.len() {
+        if i >= b.cells.len() || i >= a.lanes.len() || i >= b.lanes.len() { return 1; }
+        if a.cells[i] != b.cells[i] || (a.cells[i] != 0 && a.lanes[i] != b.lanes[i]) { return 2; }
+    }
+    0
+}
+
+pub fn relabel(s: &mut State, at: i64, lane: usize) -> bool {
+    if at < -1024 || at >= 1024 { return false; }
+    let i = slot(at);
+    if i >= s.lanes.len() { return false; }
+    s.lanes[i] = lane;
+    true
+}
+
+pub fn store(p: &mut Prover, s: &mut State, at: i64, a: usize) -> Option<()> {
+    if at < -1024 || at >= 1024 || a == usize::MAX { return None; }
+    let bits = width(&p.s.terms,a)?;
+    let start = slot(at);
+    for k in 0usize..bits/8 {
+        let i = start +% k;
+        if i >= s.cells.len() || i >= s.lanes.len() { return None; }
+        s.cells[i] = a+1;
+        s.lanes[i] = k;
+    }
+    Some(())
+}
+
+fn missing(p: &mut Prover, at: i64) -> Option<usize> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"uninitialized byte at ");
+    integer(&mut out,at);
+    let text = finish(out)?;
+    refuse(&mut p,&text)
+}
+
+pub fn load(p: &mut Prover, s: &State, at: i64, size: usize) -> Option<usize> {
+    if size == 0 || size > 64 || at < -1024 || at > 1024 { return None; }
+    let start = slot(at);
+    let mut whole = true;
+    let mut first = 0usize;
+    for k in 0usize..size {
+        let i = start +% k;
+        if i >= s.cells.len() || i >= s.lanes.len() || s.cells[i] == 0 { return missing(&mut p,at); }
+        if k == 0 { first = s.cells[i]; }
+        if s.cells[i] != first || s.lanes[i] != k { whole = false; }
+    }
+    if first == 0 { return None; }
+    let bits = width(&p.s.terms,first-1)?;
+    if whole && bits == 8*size { return Some(first-1); }
+    let mut joined = 0usize;
+    for step in 0usize..size {
+        let i = start +% (size-1-step);
+        if i >= s.cells.len() || i >= s.lanes.len() || s.cells[i] == 0 || s.lanes[i] > 64 { return None; }
+        let lane = 8*s.lanes[i];
+        let part = extract(&mut p.s.terms,lane+7,lane,s.cells[i]-1)?;
+        if step == 0 { joined = part; } else { joined = pair(&mut p.s.terms,b"concat",joined,part)?; }
+    }
+    if size == 1 { return Some(joined); }
+    let r = simplify(&mut p.s,joined)?;
+    Some(r)
+}
+
+pub fn release(s: &mut State, start: i64, end: i64) -> bool {
+    if start < -1024 || end > 1024 { return false; }
+    if start >= end { return true; }
+    let first = slot(start);
+    for k in 0usize..(end-start) as usize {
+        let i = first +% k;
+        if i >= s.cells.len() { return false; }
+        s.cells[i] = 0;
+    }
+    true
+}
+
+fn conjunction(p: &mut Prover, facts: &[usize], last: usize) -> Option<Vec<usize>> uses alloc {
+    let mut out = duplicate(&facts)?;
+    push(&mut out,last)?;
+    Some(out)
+}
+
+pub fn require(p: &mut Prover, facts: &[usize], claim: usize, reason: &[u8]) -> Option<()> {
+    if p.obligations >= 1073741824 || p.queries >= 1073741824 { return None; }
+    p.obligations = p.obligations+1;
+    let known = holds(&mut p.s,claim)?;
+    if known {
+        if p.obligations == 0 { return None; }
+        return Some(());
+    }
+    p.queries = p.queries+1;
+    let other = unary(&mut p.s.terms,b"not",claim)?;
+    let all = conjunction(&mut p,&facts,other)?;
+    let verdict = decide(&mut p.s,&all,15000)?;
+    if verdict != 0 {
+        let mut out = writer();
+        put(&mut out,&reason);
+        put(&mut out,b" at word ");
+        number(&mut out,p.pc as u64);
+        if verdict == 1 { put(&mut out,b" (sat)"); } else { put(&mut out,b" (unknown)"); }
+        let text = finish(out)?;
+        let bad = refuse(&mut p,&text)?;
+        return None;
+    }
+    if p.obligations == 0 { return None; }
+    Some(())
+}
+
+pub fn feasible(p: &mut Prover, facts: &[usize]) -> Option<bool> {
+    if facts.len() == 0 { return Some(true); }
+    let verdict = decide(&mut p.s,&facts,30000)?;
+    if verdict == 2 {
+        let bad = refuse(&mut p,b"undecided path feasibility")?;
+        return None;
+    }
+    Some(verdict == 1)
+}
+
+fn public(name: &[u8]) -> bool {
+    if std::bytes::equal(&name,b"row") { return true; }
+    if name.len() >= 5 && std::bytes::equal(&name[0..5],b"data!") { return true; }
+    name.len() >= 7 && std::bytes::equal(&name[0..7],b"length_")
+}
+
+// Visit a term once, the last operand first.
+pub fn scalar(p: &mut Prover, a: usize) -> Option<()> {
+    if p.problem.len() != p.skipped { return None; }
+    let count = size(&p.s.terms);
+    if a >= count { return None; }
+    let mut seen = zeros(count)?;
+    let mut stack: Vec<usize> = vec_new();
+    push(&mut stack,a)?;
+    let mut live = 1usize;
+    for fuel in 0usize..1073741824 {
+        if live == 0 { break; }
+        live = live-1;
+        if live >= stack.len() { return None; }
+        let b = stack[live];
+        if b >= seen.len() { return None; }
+        if seen[b] == 0 {
+            seen[b] = 1;
+            if is(&p.s.terms,b,b"input") {
+                let key = name(&p.s.terms,b)?;
+                if !public(&key) {
+                    let mut out = writer();
+                    put(&mut out,b"private state in scalar ");
+                    put(&mut out,&key);
+                    let text = finish(out)?;
+                    let bad = refuse(&mut p,&text)?;
+                    return None;
+                }
+            }
+            for k in 0usize..arity(&p.s.terms,b) {
+                let c = argument(&p.s.terms,b,k)?;
+                if live < stack.len() { stack[live] = c; } else { push(&mut stack,c)?; }
+                if live >= stack.len() { return None; }
+                live = live+1;
+            }
+        }
+    }
+    if live != 0 || p.problem.len() != p.skipped { return None; }
+    Some(())
+}
+
+pub fn payload(p: &mut Prover, bits: usize) -> Option<usize> {
+    if bits > 65536 { return None; }
+    let a = fresh(&mut p.s.terms,b"data",bits)?;
+    Some(a)
+}

@@ -13,10 +13,68 @@ ConditionTransfers ConditionCoverage'
 branch_local_modules='BranchHelper BranchObserved BranchChecked BranchExecution'
 branch_axioms='depends on axioms: [propext, Classical.choice, Quot.sound]'
 
-# branch_file OUTPUT FILE LIMIT REASON reads one regular file.
+# branch_attempt COMMAND... sets `outcome` to the status of a command that
+# may be refused. A function in a condition runs without `set -e`, so a
+# failed step in it would pass unnoticed. Here every failed step ends the
+# command. Do not call this function in a condition either.
+branch_attempt() {
+    set +e
+    (set -e; "$@")
+    outcome=$?
+    set -e
+}
+
+# branch_refused COMMAND... runs a control. `outcome` is 1 if a Makoto
+# reader refused its input and 0 if the command succeeded. Every other
+# failure ends the script. A missing reader, a failed copy or a killed
+# program says nothing about the input.
+branch_refused() {
+    rm -f "$work/tmp/refused"
+    set +e
+    (
+        set -e
+        proof_call() { branch_reader "$@"; }
+        "$@"
+    ) >"$work/tmp/attempt" 2>&1
+    outcome=$?
+    set -e
+    [ "$outcome" != 0 ] || return 0
+    if [ ! -e "$work/tmp/refused" ]; then cat "$work/tmp/attempt" >&2; proof_die 'a control did not run'; fi
+    outcome=1
+}
+
+# branch_reader OUTPUT PACKAGE ARGUMENT... takes the place of proof_call in
+# a control. A reader refuses with status 1 and prints no reply.
+branch_reader() {
+    reply=$1 package=$2
+    proof_reader "$2"
+    shift 2
+    : >"$reply"
+    code=0
+    "$reader" "$@" >"$reply" 2>"$work/reason" || code=$?
+    cat "$work/reason"
+    if [ "$code" = 1 ] && [ ! -s "$reply" ]; then
+        : >"$work/tmp/refused"
+        exit 1
+    fi
+    if [ "$code" != 0 ] || [ ! -s "$reply" ]; then proof_die "$package ended with status $code"; fi
+}
+
+# branch_answer OUTPUT COMMAND... keeps the answer of a reader that prints
+# its own refusal. Status 0 without an answer comes from a failed reader.
+branch_answer() {
+    answer_file=$1
+    shift
+    "$@" >"$answer_file" || exit 1
+    [ -s "$answer_file" ] || proof_die "no answer from ${1##*/}"
+}
+
+# branch_file OUTPUT FILE LIMIT REASON reads one regular file. No bytes are
+# the right answer only for an empty file.
 branch_file() {
     proof_reader path_controls
     "$reader" file "$2" "$3" >"$1" 2>/dev/null || proof_die "$4"
+    [ -s "$1" ] || [ ! -s "$2" ] || proof_die "$4"
 }
 
 # branch_pinned FILE SHA256 REASON
@@ -25,7 +83,7 @@ branch_pinned() {
 }
 
 # branch_canonical INPUT OUTPUT sorts the keys and escapes to ASCII.
-branch_canonical() { jq -acS . "$1" >"$2"; }
+branch_canonical() { jq -acS . "$1" >"$2" || exit 1; }
 
 # branch_names SET OUTPUT lists the module names in their given order.
 branch_names() { jq -ac 'keys_unsorted' "$1" >"$2"; }
@@ -139,7 +197,8 @@ branch_replay() {
     branch_canonical "$1" "$work/tmp/sources"
     proof_call "$work/tmp/plan" kernel_bundle plan "$work/tmp/sources" "$2"
     cp "$work/tmp/plan" "$2/plan"
-    sh "$here/kernel_bundle/collect.sh" "$2" "$lean" "$3" "${5:-262144}" "$(jq length "$1")" ||
+    total=$(jq length "$1") || exit 1
+    sh "$here/kernel_bundle/collect.sh" "$2" "$lean" "$3" "${5:-262144}" "$total" ||
         proof_die 'incomplete kernel replay'
     proof_call "$4" carry_audit reports "$2" "$work/tmp/sources" "$2/complete"
 }
@@ -188,7 +247,8 @@ branch_extension() {
     branch_canonical "$2" "$work/tmp/second"
     proof_call "$work/tmp/reply" branch_tables reports "$work/tmp/first"
     proof_call "$work/tmp/count" memory_reports verify "$work/tmp/second"
-    proof_call "$work/tmp/reply" memory_archive dependency "$(cat "$work/tmp/count")" "$work/tmp/second"
+    total=$(cat "$work/tmp/count") || exit 1
+    proof_call "$work/tmp/reply" memory_archive dependency "$total" "$work/tmp/second"
 }
 
 # branch_ledger REPORTS REASON
@@ -279,9 +339,10 @@ branch_warm() {
 branch_link() {
     objects=$(CDPATH='' cd -- "$3" && pwd -P) || exit 1
     branch_cached "$2" "$objects"
-    jq -r 'keys[]' "$2" | while IFS= read -r name; do
+    jq -r 'keys[]' "$2" >"$work/tmp/links"
+    while IFS= read -r name; do
         ln -s "$objects/$name.olean" "$1/$name.olean" || exit 1
-    done
+    done <"$work/tmp/links"
 }
 
 # branch_parse NAME c|sail TEXT OUTPUT
@@ -302,14 +363,16 @@ branch_parse() {
 branch_project() {
     [ -s "$work/manifest" ] || proof_call "$work/manifest" branch_routes manifest
     echo '[]' >"$work/tmp/rows"
-    for name in $(jq -r '.[1] | keys_unsorted[]' "$work/manifest"); do
+    helpers=$(jq -r '.[1] | keys_unsorted[]' "$work/manifest") || exit 1
+    for name in $helpers; do
         jq -ej --arg k "$name" '.[$k]' "$1" >"$work/tmp/helper" || proof_die "missing helper $name"
         branch_parse "$name" "$2" "$work/tmp/helper" "$work/tmp/parsed"
         jq -ac --arg k "$name" --slurpfile p "$work/tmp/parsed" '. + [[$k] + $p[0]]' "$work/tmp/rows" \
             >"$work/tmp/next"
         mv "$work/tmp/next" "$work/tmp/rows"
     done
-    proof_call "$4" branch_routes "$3" "$(jq -r .reset "$1")" "$work/tmp/rows"
+    reset=$(jq -r .reset "$1") || exit 1
+    proof_call "$4" branch_routes "$3" "$reset" "$work/tmp/rows"
 }
 
 # branch_snapshot FILE DIRECTORY unpacks the pinned model as armv9.c.
@@ -317,8 +380,11 @@ branch_snapshot() {
     mkdir "$work/tmp/snapshot"
     proof_reader sail_snapshot
     "$reader" snapshot "$1" "$work/tmp/snapshot" >/dev/null 2>&1 || proof_die 'wrong Arm emulator snapshot'
+    # The reader prints nothing. Its answer is the file.
+    [ -s "$work/tmp/snapshot/armv9.c.gz" ] || proof_die 'wrong Arm emulator snapshot'
     gzip -dc "$work/tmp/snapshot/armv9.c.gz" >"$work/tmp/snapshot/model" || exit 1
     "$reader" model "$work/tmp/snapshot/model" "$2" >/dev/null 2>&1 || proof_die 'wrong Arm model'
+    if [ ! -s "$2/armv9.c" ] || [ ! -s "$2/arm_snapshot.h" ]; then proof_die 'wrong Arm model'; fi
     rm -rf "$work/tmp/snapshot"
 }
 
