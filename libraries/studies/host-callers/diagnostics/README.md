@@ -496,7 +496,7 @@ python3 -B "$diag/row_compare.py" "$work/iroha" --makotoc "$bin/makotoc" \
     --kamotsu "$bin/kamotsu" --sanitize
 sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
     "$work/iroha/iroha" "$work/iroha/coverage.json" "$diag/controls/requests.tsv"
-python3 -B "$diag/wire_models.py" --controls
+sh "$diag/wire_models.sh" --controls
 ```
 
 * [Row selection](selection.mkt) checks 700 direct calls and 831 batch
@@ -605,7 +605,7 @@ They check the short diagnostic header and span, both short option
 lengths and the three peer formats at arbitrary offsets where applicable.
 The block model assumes the canonical reader for longer lengths. The
 version model allows arbitrary payload bytes. The Makoto copy loop has
-its own proof. Run `python3 -B "$diag/wire_models.py" --controls` with
+its own proof. Run `sh "$diag/wire_models.sh" --controls` with
 Lean 4.30.0 and `leanchecker` on the path. These independent theorems do
 not establish correspondence with the compiler or generated C.
 
@@ -638,16 +638,18 @@ missing option from a present zero for every byte sequence, length,
 offset and child span. It takes the span from the unchanged layout
 decoder as an input. Neither model establishes compiler correctness.
 
-Run the [model check](wire_models.py) with the pinned Lean tools on
-`PATH`. It rechecks the compiled modules and inspects the assumptions of
-11 theorems for these readers and ten for the
-[signer, membership and relay models](#signers-account-membership-and-row-selection).
-The [framing checks](#version-diagnostics-block-framing-and-peer-ids) add
-13 more theorems. The reader controls change the signature prefix, high-byte weight, child
+Run the [model check](wire_models.sh) with the pinned Lean tools on `PATH` and
+the Makoto tools in `BIN`. The theorems and false edits are in
+[wire_models.tsv](wire_models.tsv). It rechecks the compiled modules and
+inspects the assumptions of 11 theorems for these readers and ten for the
+[signer, membership and relay
+models](#signers-account-membership-and-row-selection). The [framing
+checks](#version-diagnostics-block-framing-and-peer-ids) add 13 more theorems.
+The reader controls change the signature prefix, high-byte weight, child
 extent and handling of a present zero.
 
 ```sh
-python3 -B "$diag/wire_models.py" --controls
+sh "$diag/wire_models.sh" --controls
 ```
 
 The [compiled comparison](wire_compare.py) takes the old readers from
@@ -994,7 +996,7 @@ The linked probes check the contract verdicts and actual return values.
   short input. The two assertions about the provider's nonzero decision
   remain open.
 
-With the pinned Lean tools, run `python3 -B "$diag/wire_models.py" --controls`.
+With the pinned Lean tools, run `sh "$diag/wire_models.sh" --controls`.
 The [signer model](SignerBitmap.lean) relates the byte count and spare
 bit check to a count over in-range seats. The [membership model](AccountSelection.lean)
 characterizes the two recursive predicates by an in-bounds matching slot.

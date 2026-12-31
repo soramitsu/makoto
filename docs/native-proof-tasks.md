@@ -27653,7 +27653,7 @@ python3 -B "$diag/block_compare.py" "$work/iroha_p2p" --makotoc "$bin/makotoc"
 python3 -B "$diag/peer_compare.py" "$work/iroha_p2p" --makotoc "$bin/makotoc"
 python3 -B "$diag/version_compare.py" "$work/iroha" \
     --makotoc "$bin/makotoc" --kamotsu "$bin/kamotsu" --sanitize
-python3 -B "$diag/wire_models.py" --controls
+sh "$diag/wire_models.sh" --controls
 ```
 
 ### Committee signers, lookup ranges and relay copies on 2026-12-16
@@ -27722,7 +27722,7 @@ python3 -B "$diag/shared.py" "$work/iroha_p2p"
 sh "$study/check_records.sh" "$bin/kamotsu" "$work/proofs" "$work/iroha" --sanitize
 python3 -B "$diag/signer_compare.py" "$work/iroha" \
     --makotoc "$bin/makotoc" --kamotsu "$bin/kamotsu" --sanitize
-python3 -B "$diag/wire_models.py" --controls
+sh "$diag/wire_models.sh" --controls
 ```
 
 **Independent checks.** The [linked probes](../libraries/studies/host-callers/diagnostics/README.md#signers-account-membership-and-row-selection)
@@ -27811,7 +27811,7 @@ sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
     "$work/iroha_p2p/iroha_p2p" "$work/iroha_p2p/coverage.json" "$diag/controls/shared.tsv"
 python3 -B "$diag/wire_compare.py" "$work/iroha" --makotoc "$bin/makotoc" \
     --kamotsu "$bin/kamotsu" --sanitize
-python3 -B "$diag/wire_models.py" --controls
+sh "$diag/wire_models.sh" --controls
 ```
 
 **Execution and verification.** The interpreter compared 67 contiguous
