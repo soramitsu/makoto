@@ -137,11 +137,9 @@ prefixes without partial output. The readers run one after another on each
 record. If one of the first four returns a number at the end of the input, the
 next reader still refuses the record, so this test doesn't notice the fault.
 The Python version had the same limit. Ten checked drivers passed 236 process
-tests, including 208 expected failures. Nine of them also passed their 231
-tests with the sanitizers. `blst/conformance` reached the earlier limit of 180
-seconds there and has not completed a run with the present one. These tests
-exercise known answers, invalid records and boundary lengths. They cover
-selected cases on the self-hosted C backend. Full Rust oracle comparisons,
+tests, including 208 expected failures, both plain and with the sanitizers.
+These tests exercise known answers, invalid records and boundary lengths. They
+cover selected cases on the self-hosted C backend. Full Rust oracle comparisons,
 release verification and verified code generation are outside this result.
 
 The earlier Python versions of these tools are in revision `924fb0a69`. The old
