@@ -199,7 +199,16 @@ lean_build() {
 }
 
 # Stop with a heading and the start of the last transcript.
-failed() { proof_die "$(printf '%s\n%s' "$1" "$(head -c "$2" "$proof/run.log")")"; }
+failed() {
+    { printf '%s\n' "$1"; clip "$proof/run.log" "$2"; echo; } >&2
+    exit 1
+}
+
+# The first characters of a file.
+clip() { jq -jRs --argjson count "$2" '.[0:$count]' "$1"; }
+
+# An exit code as text. A signal gives a negative number.
+exit_code() { if [ "$1" -gt 128 ]; then echo "-$(($1 - 128))"; else echo "$1"; fi; }
 
 # Compile without a warning, then replay the module in the kernel. Keep the
 # transcript of the compiler.
@@ -235,8 +244,10 @@ interpret() {
         cd "$proof" || exit 2
         LEAN_PATH="$proof" LEAN_NUM_THREADS=2 PATH="$lean:/usr/bin:/bin" "$lean/lean" --run Cases.lean
     ) <"$trial/inputs" >"$trial/lean.out" 2>"$trial/lean.err" || code=$?
-    [ "$code" = 0 ] || proof_die "$(printf 'interpreter\n%s%s' "$(head -c 1000 "$trial/lean.err")" \
-        "$(head -c "$2" "$trial/lean.out")")"
+    if [ "$code" != 0 ]; then
+        { echo interpreter; clip "$trial/lean.err" 1000; clip "$trial/lean.out" "$2"; echo; } >&2
+        exit 1
+    fi
 }
 
 # The digests of the files that the record lists for this driver.

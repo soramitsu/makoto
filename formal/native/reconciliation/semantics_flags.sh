@@ -183,7 +183,7 @@ code=0
 # A stopped child would move the shared offset of a regular file back.
 # shellcheck disable=SC2002
 cat "$trial/inputs" | MallocScribble=1 "$trial/native" >"$trial/native.out" 2>"$trial/native.err" || code=$?
-[ "$code" = 0 ] || proof_die "native decoders $code"
+[ "$code" = 0 ] || proof_die "native decoders $(exit_code "$code")"
 "$semantics_states" stops flags "$trial/native.out" "$trial/native.err" "$work/small/armv9.ll"
 interpret flags 600
 "$semantics_states" results flags "$trial/inputs" "$trial/native.out" "$trial/lean.out" >"$work/native.json"
@@ -202,8 +202,7 @@ jq -r '[.flags.proofs[], .flags.changes[] | .[-2:]] | reduce .[] as $x ([]; if i
 while read -r goal theorem; do
     "$semantics_controls" until "$work/new/$goal.lean" "$theorem" >"$work/$goal.$theorem.lean"
     lean_build Changed "$work/$goal.$theorem.lean"
-    [ "$status" = 0 ] ||
-        proof_die "$(printf 'shortened module for %s\n%s' "$theorem" "$(head -c 600 "$proof/run.log")")"
+    [ "$status" = 0 ] || failed "shortened module for $theorem" 600
 done <"$work/goals"
 echo "Accepted $(($(wc -l <"$work/goals"))) shortened modules."
 total=$(rows flags proofs)
@@ -220,7 +219,7 @@ while [ "$i" -lt "$total" ]; do
     else
         cp "$proof/$name.olean" "$work/before"
         lean_build "$name" "$work/changed.lean"
-        [ "$status" = 0 ] || proof_die "$(printf 'changed definition\n%s' "$(head -c 600 "$proof/run.log")")"
+        [ "$status" = 0 ] || failed 'changed definition' 600
         fails "$work/$goal.$theorem.lean" "$theorem"
         cp "$work/before" "$proof/$name.olean"
     fi
@@ -241,7 +240,7 @@ while [ "$i" -lt "$total" ]; do
     proof_value "$work/packet" /source >"$work/changed.lean"
     "$semantics_controls" table "$work/new/$image.lean" "$work/changed.lean"
     lean_build "$image" "$work/changed.lean"
-    [ "$status" = 0 ] || proof_die "$(printf 'changed image\n%s' "$(head -c 600 "$proof/run.log")")"
+    [ "$status" = 0 ] || failed 'changed image' 600
     fails "$work/$goal.$theorem.lean" "$theorem"
     echo "Rejected altered $function in $theorem"
     i=$((i+1))

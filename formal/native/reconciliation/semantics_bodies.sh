@@ -117,7 +117,7 @@ code=0
 # A stopped child would move the shared offset of a regular file back.
 # shellcheck disable=SC2002
 cat "$trial/inputs" | "$trial/native" >"$trial/native.out" 2>"$trial/native.err" || code=$?
-[ "$code" = 0 ] || proof_die "native bodies $code"
+[ "$code" = 0 ] || proof_die "native bodies $(exit_code "$code")"
 # Each stop prints the source span that the Sail path model gives it.
 "$semantics_states" stops bodies "$trial/native.out" "$trial/native.err"
 interpret bodies 300
