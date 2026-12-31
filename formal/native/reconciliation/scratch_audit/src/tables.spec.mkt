@@ -1,0 +1,80 @@
+/// The rows of all decoder tables in the order of their document. The
+/// fields of row i end before entry stops[i] of lows and sizes. They start
+/// where those of the row before end.
+pub struct Tables {
+    pub tags: Vec<u64>,
+    pub masks: Vec<u64>,
+    pub values: Vec<u64>,
+    pub stops: Vec<usize>,
+    pub lows: Vec<u64>,
+    pub sizes: Vec<u64>,
+}
+
+/// Read the tables that sail_correspondence.sh recovers from the Sail
+/// source, [_,[{NAME:[[TAG,MASK,VALUE,[[LOW,SIZE],...]],...],...},_,_],_].
+pub fn tables(found: &[u8]) -> Option<Tables>
+    uses alloc
+    ensures match result {
+        Some(t) => t.masks.len() == t.tags.len() && t.values.len() == t.tags.len()
+            && t.stops.len() == t.tags.len() && t.sizes.len() == t.lows.len(),
+        None => true,
+    };
+example tables(b"[]") admits None;
+example tables(b"[]") forbids Some(Tables { tags:[7], masks:[], values:[], stops:[], lows:[], sizes:[] });
+
+/// None of the first n rows matches the word.
+pub spec fn missed(masks: Seq<u64>, values: Seq<u64>, word: u64, n: int) -> bool
+    decreases n
+{
+    if n <= 0 { true }
+    else if n > masks.len() || n > values.len() { false }
+    else { missed(masks,values,word,n-1) && (word & masks[n-1]) != values[n-1] }
+}
+
+/// None of the rows before i matches the word.
+pub spec fn passed(t: Tables, word: u64, i: int) -> bool {
+    missed(t.masks@,t.values@,word,i)
+}
+
+/// The first row that matches a word.
+pub fn decoder(t: &Tables, word: u64) -> Option<usize>
+    ensures match result {
+        Some(i) => i < t.tags.len() && i < t.masks.len() && i < t.values.len()
+            && (word & t.masks[i]) == t.values[i]
+            && passed(t,word,i as int),
+        None => true,
+    };
+example decoder(Tables { tags:[7,8], masks:[1,1], values:[1,0], stops:[0,0], lows:[], sizes:[] },4) admits Some(1);
+example decoder(Tables { tags:[7,8], masks:[1,1], values:[1,0], stops:[0,0], lows:[], sizes:[] },5) forbids Some(1);
+
+/// The bits of a word from low upwards.
+pub fn field(word: u64, low: u64, size: u64) -> u64
+    ensures (low > 63 || size == 0 || size > 64) ==> result == 0;
+example field(1088,5,5) admits 2;
+example field(1088,64,5) forbids 1;
+
+/// The arguments of a word as a JSON list, by the fields of row i.
+pub fn arguments(t: &Tables, i: usize, word: u64) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(text) => i < t.stops.len() && text.len() > 0, None => true, };
+example arguments(Tables { tags:[7], masks:[0], values:[0], stops:[1], lows:[5], sizes:[5] },0,1088) admits Some([91,50,93]);
+example arguments(Tables { tags:[], masks:[], values:[], stops:[], lows:[], sizes:[] },0,1088) forbids Some([91,93]);
+
+/// The fields of row i as [[LOW,SIZE],...].
+pub fn positions(t: &Tables, i: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(text) => i < t.stops.len() && text.len() > 0, None => true, };
+example positions(Tables { tags:[7], masks:[0], values:[0], stops:[0], lows:[], sizes:[] },0) admits Some([91,93]);
+example positions(Tables { tags:[], masks:[], values:[], stops:[], lows:[], sizes:[] },0) forbids Some([91,93]);
+
+/// Decode a word again. Refuse a request whose tag or arguments are not
+/// those of the first matching row, and return this row.
+pub fn agreed(t: &Tables, word: u64, tag: u64, args: &[u8]) -> Option<usize>
+    uses alloc,io
+    ensures match result {
+        Some(i) => i < t.tags.len() && t.tags[i] == tag && i < t.masks.len() && i < t.values.len()
+            && (word & t.masks[i]) == t.values[i],
+        None => true,
+    };
+example agreed(Tables { tags:[7], masks:[0], values:[0], stops:[1], lows:[5], sizes:[5] },1088,7,[91,50,93]) admits Some(0);
+example agreed(Tables { tags:[7], masks:[0], values:[0], stops:[1], lows:[5], sizes:[5] },1088,8,[91,50,93]) forbids Some(0);

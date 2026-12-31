@@ -10,8 +10,17 @@ use execution::Side;
 use execution::enter;
 use execution::execute;
 use execution::prepare;
+use execution::library;
 use execution::program;
 use execution::side;
+use helpers::helper;
+use parts::accessor;
+use parts::constructor;
+use parts::controls;
+use parts::retail;
+use parts::transfer;
+use parts::transfers;
+use paths::project;
 use solver::Solver;
 use solver::forget;
 use solver::solver;
@@ -33,10 +42,11 @@ use std::json::is_value;
 use std::json_string::encode_ascii;
 use std::json_text::compact;
 use std::json_value::array_offsets;
-use std::json_value::signed128;
+use std::json_value::encoded;
 use std::json_value::string;
 use std::json_value::unsigned;
 use std::signed_decimal::format_integer;
+use std::signed_decimal::parse_integer;
 use terms::Terms;
 use terms::apply;
 use terms::arithmetic;
@@ -58,6 +68,12 @@ use terms::value;
 use terms::variable;
 use terms::whole;
 use terms::width;
+
+// A decoded immediate can have all 128 bits set.
+fn integer(doc: &[u8], pos: usize) -> Option<BigInt> uses alloc {
+    let text = encoded(&doc,pos)?;
+    parse_integer(&text)
+}
 
 fn flag(doc: &[u8], pos: usize) -> Option<bool> {
     let yes = is_value(&doc,pos,b"true");
@@ -91,8 +107,8 @@ fn values(t: &mut Terms, doc: &[u8], pos: usize) -> Option<Vec<usize>> uses allo
         let mut id = 0usize;
         if yes || no { id = truth(&mut t,yes)?; }
         else {
-            let n = signed128(&doc,rows[i])?;
-            id = whole(&mut t,n as BigInt)?;
+            let n = integer(&doc,rows[i])?;
+            id = whole(&mut t,n)?;
         }
         let room = vec_try_reserve(&mut out,1);
         if !room { return None; }
@@ -403,7 +419,9 @@ fn source(t: &mut Terms, doc: &[u8], pos: usize, c: bool, routine: &[u8], enums:
     if texts.len() != 2 { return None; }
     let at = if c { texts[1] } else { texts[0] };
     let text = string(&doc,at)?;
-    program(&mut t,&text,c,&routine,&enums)
+    let mut q = library(c,&enums)?;
+    program(&mut t,&mut q,&text,&routine)?;
+    Some(q)
 }
 
 fn integers(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
@@ -818,8 +836,8 @@ fn expression(t: &mut Terms, doc: &[u8], pos: usize, depth: usize) -> Option<usi
         if yes || no { return truth(&mut t,yes); }
         let none = is_value(&doc,pos,b"null");
         if none { return nothing(&mut t); }
-        let n = signed128(&doc,pos)?;
-        return whole(&mut t,n as BigInt);
+        let n = integer(&doc,pos)?;
+        return whole(&mut t,n);
     }
     let row = array_offsets(&doc,pos)?;
     if row.len() < 2 || row.len() > 3 { return None; }
@@ -836,10 +854,10 @@ fn expression(t: &mut Terms, doc: &[u8], pos: usize, depth: usize) -> Option<usi
         return variable(&mut t,&key,w as usize+16);
     }
     if equal(&op,b"val") {
-        let n = signed128(&doc,row[1])?;
+        let n = integer(&doc,row[1])?;
         let w = unsigned(&doc,row[2])?;
         if w == 0 || w > 65536 { return None; }
-        return literal(&mut t,n as BigInt,w as usize);
+        return literal(&mut t,n,w as usize);
     }
     if equal(&op,b"bit") {
         let i = unsigned(&doc,row[1])?;
@@ -918,15 +936,438 @@ fn expressions(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
     finish(out)
 }
 
+// The refusal of a finished run, as the answer to one request.
+fn declined(t: &Terms, out: &mut Writer) -> Option<()> uses alloc {
+    if t.stop != 1 { return None; }
+    quoted(&mut out,&t.reason)
+}
+
+fn start(z: &mut Solver) -> Option<Terms> uses alloc {
+    let mut t = terms();
+    prepare(&mut t)?;
+    forget(&mut z);
+    Some(t)
+}
+
+fn operations(enums: &[Vec<u8>]) -> Option<[usize;2]> {
+    let mut load = 0usize;
+    let mut store = 0usize;
+    for i in 0usize..enums.len() {
+        if i > 65536 { return None; }
+        if equal(&enums[i],b"MemOp_LOAD") { load = 128+i; }
+        if equal(&enums[i],b"MemOp_STORE") { store = 128+i; }
+    }
+    if load == 0 || store == 0 { return None; }
+    Some([load,store])
+}
+
+// One pair of memory bodies with several requests. If the pair has been
+// edited together, the ordinary comparison must still accept it.
+fn projected(z: &mut Solver, out: &mut Writer, doc: &[u8], pos: usize, routines: &[Vec<u8>],
+             enums: &[Vec<u8>], ops: [usize;2]) -> Option<()> uses alloc,io
+{
+    let row = array_offsets(&doc,pos)?;
+    if row.len() != 4 { return None; }
+    let tag = unsigned(&doc,row[0])? as usize;
+    if tag == 0 || tag > routines.len() { return None; }
+    let coordinated = flag(&doc,row[3])?;
+    let list = array_offsets(&doc,row[2])?;
+    let mut keys = terms();
+    let sides = array_offsets(&doc,row[1])?;
+    if sides.len() != 2 { return None; }
+    let mut sail = library(false,&enums)?;
+    let mut c = library(true,&enums)?;
+    let left = string(&doc,sides[0])?;
+    let right = string(&doc,sides[1])?;
+    let mut read = program(&mut keys,&mut sail,&left,&routines[tag-1]);
+    if read != None { read = program(&mut keys,&mut c,&right,&routines[tag-1]); }
+    if read == None { return unread(&keys,&mut out,list.len(),coordinated); }
+    put(&mut out,b"[");
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        let mut t = start(&mut z)?;
+        let args = values(&mut t,&doc,list[i])?;
+        if coordinated {
+            let mut r = record();
+            let mut m = tally();
+            let same = compared(&mut t,&mut z,&mut r,&mut m,&sail,&c,&args,false,false);
+            match same { Some(_) => {}, None => { failed(&t); return None; }, }
+        }
+        let mut part = writer();
+        let ran = one_projection(&mut t,&mut z,&mut part,&sail,&c,tag,&args,ops);
+        match ran {
+            Some(_) => { let text = finish(part)?; put(&mut out,&text); },
+            None => { declined(&t,&mut out)?; },
+        }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+// Every request of a pair whose text is refused gets the same answer.
+fn unread(t: &Terms, out: &mut Writer, count: usize, coordinated: bool) -> Option<()> uses alloc,io {
+    if coordinated { failed(&t); return None; }
+    put(&mut out,b"[");
+    for i in 0usize..count {
+        if i != 0 { put(&mut out,b","); }
+        declined(&t,&mut out)?;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn one_projection(t: &mut Terms, z: &mut Solver, out: &mut Writer, sail: &Code, c: &Code, tag: usize,
+                  args: &[usize], ops: [usize;2]) -> Option<()> uses alloc,io
+{
+    let p = project(&mut t,&mut z,&sail,&c,tag,&args,ops[0],ops[1])?;
+    put(&mut out,b"[");
+    quoted_text(&mut out,&p.text)?;
+    put(&mut out,b",");
+    let mut m = tally();
+    counted(&mut m,&p.calls)?;
+    m.paths = p.paths;
+    summary(&mut out,&m)?;
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn quoted_text(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let bytes = std::json_string::encode(&text)?;
+    put(&mut out,&bytes);
+    Some(())
+}
+
+fn projections(z: &mut Solver, doc: &[u8], routines: &[Vec<u8>], enums: &[Vec<u8>]) -> Option<Vec<u8>>
+    uses alloc,io
+{
+    let ops = operations(&enums)?;
+    let rows = array_offsets(&doc,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        projected(&mut z,&mut out,&doc,rows[i],&routines,&enums,ops)?;
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+// The sources of the memory helpers with one of them replaced. Sources is
+// an object of [Sail, C] pairs, and an edit has a name, a side and a text.
+struct Sources { doc: Vec<u8>, pos: usize, name: Vec<u8>, c: bool, text: Vec<u8> }
+
+fn edited(doc: &[u8], sources: usize, edit: usize) -> Option<Sources> uses alloc {
+    let own = copy(&doc)?;
+    let mut name: Vec<u8> = vec_new();
+    let mut text: Vec<u8> = vec_new();
+    let mut c = false;
+    let none = is_value(&doc,edit,b"null");
+    if !none {
+        let row = array_offsets(&doc,edit)?;
+        if row.len() != 3 { return None; }
+        name = string(&doc,row[0])?;
+        c = flag(&doc,row[1])?;
+        text = string(&doc,row[2])?;
+    }
+    let made = Sources { doc: own, pos: sources, name: name, c: c, text: text };
+    Some(made)
+}
+
+fn helper_text(s: &Sources, name: &[u8], c: bool) -> Option<Vec<u8>> uses alloc {
+    if c == s.c && equal(&name,&s.name) { return copy(&s.text); }
+    let pair = std::json::field(&s.doc,s.pos,&name);
+    if pair >= s.doc.len() { return None; }
+    let row = array_offsets(&s.doc,pair)?;
+    if row.len() != 2 { return None; }
+    string(&s.doc,if c { row[1] } else { row[0] })
+}
+
+fn listed(profile: bool, i: usize) -> Option<Vec<u8>> uses alloc {
+    if profile { return controls(i); }
+    transfers(i)
+}
+
+// The transfer helpers, or those of the profile.
+fn helpers_of(s: &Sources, c: bool, profile: bool, enums: &[Vec<u8>]) -> Option<Code> uses alloc {
+    let mut q = library(c,&enums)?;
+    let count = if !profile { 8usize } else if c { 7usize } else { 6usize };
+    for i in 0usize..count {
+        let key = listed(profile,i)?;
+        let text = helper_text(&s,&key,c)?;
+        helper(&mut q,&text,&key)?;
+    }
+    Some(q)
+}
+
+fn small(doc: &[u8], pos: usize) -> Option<usize> uses alloc {
+    let n = unsigned(&doc,pos)?;
+    if n > 1000 { return None; }
+    Some(n as usize)
+}
+
+fn one(on: bool) -> usize
+    ensures result <= 1
+{
+    if on { 1 } else { 0 }
+}
+
+// One transfer. A case has side, store, size, SIMD, joint, residue, LSE2,
+// DEVPAGE2, LRCPC3 and enforcement.
+fn partition(t: &mut Terms, z: &mut Solver, out: &mut Writer, lib: &Code, doc: &[u8], row: &[usize])
+    -> Option<()> uses alloc,io
+{
+    if row.len() != 10 { return None; }
+    let store = flag(&doc,row[1])?;
+    let size = small(&doc,row[2])?;
+    let simd = flag(&doc,row[3])?;
+    let joint = flag(&doc,row[4])?;
+    let residue = small(&doc,row[5])?;
+    let lse = flag(&doc,row[6])?;
+    let dev = flag(&doc,row[7])?;
+    let rcpc = flag(&doc,row[8])?;
+    let enforced = flag(&doc,row[9])?;
+    let form = one(store)+2*one(simd)+4*one(joint)+8*one(lse)+16*one(dev)+32*one(rcpc)+64*one(enforced);
+    let found = transfer(&mut t,&mut z,&lib,form,size,residue)?;
+    if found.aborted { put(&mut out,b"null"); return Some(()); }
+    let n = found.parts.len();
+    put(&mut out,b"[");
+    let mut i = 0usize;
+    while i < n
+        decreases n-i
+    {
+        if n > found.parts.len() || n-i < 4 { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,found.parts[i] as u64);
+        put(&mut out,b",");
+        number(&mut out,found.parts[i+1] as u64);
+        put(&mut out,b",");
+        truth_text(&mut out,found.parts[i+2] == 1);
+        put(&mut out,b",");
+        truth_text(&mut out,found.parts[i+3] == 1);
+        put(&mut out,b"]");
+        i = i+4;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn truth_text(out: &mut Writer, on: bool) uses alloc {
+    if on { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+}
+
+fn partitions(z: &mut Solver, out: &mut Writer, s: &Sources, cases: usize, doc: &[u8], enums: &[Vec<u8>])
+    -> Option<()> uses alloc,io
+{
+    let sail = helpers_of(&s,false,false,&enums)?;
+    let c = helpers_of(&s,true,false,&enums)?;
+    let rows = array_offsets(&doc,cases)?;
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 10 { return None; }
+        let generated = flag(&doc,row[0])?;
+        let mut t = start(&mut z)?;
+        let mut part = writer();
+        let mut ran: Option<()> = None;
+        if generated { ran = partition(&mut t,&mut z,&mut part,&c,&doc,&row); }
+        else { ran = partition(&mut t,&mut z,&mut part,&sail,&doc,&row); }
+        match ran {
+            Some(_) => { let text = finish(part)?; put(&mut out,&text); },
+            None => { declined(&t,&mut out)?; },
+        }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+// The controls of the retail run, then the descriptor and alignment
+// profile on both sides.
+fn profiled(t: &mut Terms, z: &mut Solver, s: &Sources, enums: &[Vec<u8>], ops: [usize;2],
+            doc: &[u8], initial: usize) -> Option<()> uses alloc,io
+{
+    let word = retail(&mut t,&doc,initial)?;
+    let c = helpers_of(&s,true,true,&enums)?;
+    accessor(&mut t,&mut z,&c)?;
+    let sail = helpers_of(&s,false,true,&enums)?;
+    for i in 0usize..32 { constructor(&mut t,&mut z,&sail,i,ops[0],ops[1],word)?; }
+    for i in 0usize..32 { constructor(&mut t,&mut z,&c,i,ops[0],ops[1],word)?; }
+    Some(())
+}
+
+// The jobs of the memory helpers. The document has the sources and rows
+// of an edit or null. For partitions every row also has its cases. The
+// profile needs the initial controls of the retail run as well.
+fn memory_jobs(z: &mut Solver, doc: &[u8], enums: &[Vec<u8>], profile: bool) -> Option<Vec<u8>> uses alloc,io {
+    let ops = operations(&enums)?;
+    let top = array_offsets(&doc,0)?;
+    let count = if profile { 3usize } else { 2usize };
+    if top.len() != count { return None; }
+    let last = top[count-1];
+    let sources = top[0];
+    let rows = array_offsets(&doc,top[1])?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        if profile {
+            let s = edited(&doc,sources,rows[i])?;
+            let mut t = start(&mut z)?;
+            let ran = profiled(&mut t,&mut z,&s,&enums,ops,&doc,last);
+            match ran { Some(_) => { put(&mut out,b"\"\""); }, None => { declined(&t,&mut out)?; }, }
+        } else {
+            let row = array_offsets(&doc,rows[i])?;
+            if row.len() != 2 { return None; }
+            let s = edited(&doc,sources,row[0])?;
+            partitions(&mut z,&mut out,&s,row[1],&doc,&enums)?;
+        }
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+// The trees of helper definitions, for the reader of the offset and
+// alignment helpers. A side that is null stays null.
+fn definitions(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let rows = array_offsets(&doc,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 2 { return None; }
+        let name = string(&doc,row[0])?;
+        let sides = array_offsets(&doc,row[1])?;
+        if sides.len() != 2 { return None; }
+        put(&mut out,b"[");
+        quoted(&mut out,&name)?;
+        for c in 0usize..2 {
+            put(&mut out,b",");
+            if c >= sides.len() { return None; }
+            let none = is_value(&doc,sides[c],b"null");
+            if none { put(&mut out,b"null"); continue; }
+            let text = string(&doc,sides[c])?;
+            let mut t = terms();
+            let ran = helpers::printed(&mut t,&text,c == 1,&name);
+            match ran {
+                Some(tree) => { put(&mut out,&tree); },
+                None => { failed(&t); return None; },
+            }
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+// The positions of the statements that one execution has fetched.
+fn fetched(out: &mut Writer, more: bool, bits: &[u8], whole_: bool, trace: &[usize]) uses alloc {
+    if more { put(&mut out,b","); }
+    put(&mut out,b"[");
+    if whole_ { decisions(&mut out,&bits); } else { put(&mut out,b"null"); }
+    put(&mut out,b",[");
+    for i in 0usize..trace.len() {
+        if i != 0 { put(&mut out,b","); }
+        number(&mut out,trace[i] as u64);
+    }
+    put(&mut out,b"]]");
+}
+
+// Every path of a C body alone, the branch not taken first. An execution
+// that reads a value without a definition also keeps what it had fetched.
+fn traced(t: &mut Terms, z: &mut Solver, out: &mut Writer, q: &Code, args: &[usize], nofold: bool)
+    -> Option<()> uses alloc,io
+{
+    let mut w = walk();
+    let mut more = false;
+    for step in 0usize..131072 {
+        if w.over { return Some(()); }
+        let bits = copy(&w.bits)?;
+        let mut s = side(b"1",nofold,&bits)?;
+        enter(&mut t,&mut s,&q,&args)?;
+        let ran = execute(&mut t,&mut z,&mut s,&q);
+        let mut good = false;
+        match ran { Some(returned) => { good = returned && s.guards.len() == bits.len(); }, None => {}, }
+        if t.stop == 0 {
+            if !good { let stopped = refuse(&mut t,b"incomplete C execution"); return None; }
+            fetched(&mut out,more,&bits,true,&s.trace);
+            more = true;
+            onward(&mut w)?;
+        } else {
+            if t.stop != 2 {
+                let open = std::bytes::find(&t.reason,b"uninitialized",0) < t.reason.len();
+                if t.stop == 1 && open { fetched(&mut out,more,&bits,false,&s.trace); }
+                return None;
+            }
+            if w.bits.len() >= 16 {
+                terms::resume(&mut t);
+                let stopped = refuse(&mut t,b"unexpected branch depth");
+                return None;
+            }
+            deeper(&mut t,&mut w)?;
+        }
+    }
+    None
+}
+
+fn trace_job(t: &mut Terms, z: &mut Solver, out: &mut Writer, doc: &[u8], pos: usize, routines: &[Vec<u8>],
+             enums: &[Vec<u8>], nofold: bool) -> Option<()> uses alloc,io
+{
+    let row = array_offsets(&doc,pos)?;
+    if row.len() != 3 { return None; }
+    let tag = unsigned(&doc,row[0])? as usize;
+    if tag == 0 || tag > routines.len() { return None; }
+    let args = values(&mut t,&doc,row[1])?;
+    let text = string(&doc,row[2])?;
+    let mut q = library(true,&enums)?;
+    program(&mut t,&mut q,&text,&routines[tag-1])?;
+    traced(&mut t,&mut z,&mut out,&q,&args,nofold)
+}
+
+fn traces(z: &mut Solver, doc: &[u8], routines: &[Vec<u8>], enums: &[Vec<u8>], nofold: bool) -> Option<Vec<u8>>
+    uses alloc,io
+{
+    let mut out = writer();
+    put(&mut out,b"[");
+    let rows = array_offsets(&doc,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        let mut t = start(&mut z)?;
+        put(&mut out,b"[[");
+        let ran = trace_job(&mut t,&mut z,&mut out,&doc,rows[i],&routines,&enums,nofold);
+        put(&mut out,b"],");
+        match ran {
+            Some(_) => { put(&mut out,b"null"); },
+            None => { declined(&t,&mut out)?; },
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
 pub fn answer(mode: &[u8], enums: &[u8], routines: &[u8], jobs: &[u8]) -> Option<Vec<u8>> {
     let doc = compact(&jobs)?;
     if equal(&mode,b"expressions") { return expressions(&doc); }
+    if equal(&mode,b"definitions") { return definitions(&doc); }
     let enumerations = names(&enums)?;
     let bindings = names(&routines)?;
     let mut z = solver();
     if equal(&mode,b"states") { return states(&mut z,&doc,&bindings,&enumerations,false); }
     if equal(&mode,b"states-nofold") { return states(&mut z,&doc,&bindings,&enumerations,true); }
+    if equal(&mode,b"traces") { return traces(&mut z,&doc,&bindings,&enumerations,false); }
+    if equal(&mode,b"traces-nofold") { return traces(&mut z,&doc,&bindings,&enumerations,true); }
     if equal(&mode,b"effects") { return all_requests(&mut z,&doc,&bindings,&enumerations,false); }
+    if equal(&mode,b"projections") { return projections(&mut z,&doc,&bindings,&enumerations); }
+    if equal(&mode,b"partitions") { return memory_jobs(&mut z,&doc,&enumerations,false); }
+    if equal(&mode,b"profiles") { return memory_jobs(&mut z,&doc,&enumerations,true); }
     if equal(&mode,b"effects-nofold") { return all_requests(&mut z,&doc,&bindings,&enumerations,true); }
     None
 }

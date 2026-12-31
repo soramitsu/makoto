@@ -189,8 +189,8 @@ continues to reject the extra primitives.
   "$py" -OB dispatch_audit.py --reset-faults --controls --packet "$MAKOTO_PRIOR" \
     --reference "$MAKOTO_REFERENCE" --archive "$MAKOTO_PENDING"
   sh reader_checks/test.sh
-  "$py" -OB decode_bodies.py --primitive-controls
-  "$py" -OB decode_bodies.py --reader-controls
+  sh decode_bodies.sh --primitive-controls
+  sh decode_bodies.sh --reader-controls
   sh branch_tables/test.sh
   "$py" -OB branch_helpers.py --portable
 )

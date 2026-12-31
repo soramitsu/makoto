@@ -1,13 +1,25 @@
+use cases::Case;
+use cases::blank_case;
 use solver::Solver;
 use solver::blank_solver;
 use std::byte_pool::Pool;
 use std::byte_pool::empty_pool;
+use std::json_pool::empty_table;
+use std::sail_syntax::Reader;
+use std::sail_syntax::sample;
 use terms::Terms;
 use terms::blank_terms;
 
 /// One parsed routine. Params and body are numbers of tree nodes. Node i
 /// has counts[i]-1 children in items from starts[i] on, or is a scalar with
 /// a text if counts[i] is 0.
+///
+/// A library holds helpers beside the routine or instead of it. The row of
+/// a helper has the nodes of its name, of the pointer that takes the value
+/// of a generated function, of its parameters and of its body. The pointer
+/// is empty for other functions. A Sail helper that must not run has the
+/// reason there. A helper whose text was refused has the reason there too,
+/// and the largest number for the last two.
 pub struct Code {
     pub c: bool,
     pub name: Vec<u8>,
@@ -18,6 +30,7 @@ pub struct Code {
     pub items: Vec<usize>,
     pub texts: Vec<Vec<u8>>,
     pub enums: Pool,
+    pub helpers: Vec<[usize;4]>,
 }
 
 /// Calls of helpers outside the body, and writes to the system state. The
@@ -92,6 +105,9 @@ pub struct Side {
     pub trace: Vec<usize>,
     fuel: usize,
     undefined: usize,
+    returned: usize,
+    wrapper: bool,
+    test: bool,
 }
 
 /// A list without calls, for examples.
@@ -103,12 +119,12 @@ pub spec fn blank_events() -> Events {
 pub spec fn blank_side(p: Pool, e: Events, v: Vec<usize>, b: Vec<u8>, nofold: bool, decisions: Vec<u8>) -> Side {
     Side { label:b, nofold:nofold, feature:false, have:false, enabled:false, fault:false, exception:false,
            names:p, values:v, flags:b, decisions:decisions, guards:v, events:e, probes:e, checks:v, answers:b,
-           trace:v, fuel:10000, undefined:0 }
+           trace:v, fuel:10000, undefined:0, returned:0, wrapper:false, test:false }
 }
 
-/// A routine without nodes, for examples.
-pub spec fn blank_code(p: Pool, c: bool, name: Vec<u8>) -> Code {
-    Code { c:c, name:name, params:[], body:0, starts:[], counts:[], items:[], texts:[], enums:p }
+/// A routine without nodes and its kinds of empty lists, for examples.
+pub spec fn blank_code(p: Pool, c: bool, name: Vec<u8>, v: Vec<usize>, b: Vec<Vec<u8>>, h: Vec<[usize;4]>) -> Code {
+    Code { c:c, name:name, params:v, body:0, starts:v, counts:v, items:v, texts:b, enums:p, helpers:h }
 }
 
 /// The name that the Sail compiler gives a function in C.
@@ -125,12 +141,38 @@ pub fn prepare(t: &mut Terms) -> Option<()>
 example prepare(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[])) admits None;
 example prepare(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[])) forbids Some(());
 
-/// Parse one definition of a routine and check its name.
-pub fn program(t: &mut Terms, text: &[u8], c: bool, routine: &[u8], enums: &[Vec<u8>]) -> Option<Code>
+/// A table without a routine, for helpers.
+pub fn library(c: bool, enums: &[Vec<u8>]) -> Option<Code>
     uses alloc
-    ensures match result { Some(q) => q.c == c && q.name@ == routine@, None => true, };
-example program(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),b"",true,b"f",[]) admits None;
-example program(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),b"",true,b"f",[]) forbids Some(blank_code(empty_pool(),false,[102]));
+    ensures match result { Some(q) => q.c == c && q.helpers.len() == 0, None => true, };
+example library(true,[]) admits Some(blank_code(empty_pool(),true,[],[],[],[]));
+example library(true,[]) forbids Some(blank_code(empty_pool(),false,[],[],[],[]));
+
+/// Parse the definition of the routine and check its name.
+pub fn program(t: &mut Terms, q: &mut Code, text: &[u8], routine: &[u8]) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => q.name@ == routine@, None => true, };
+example program(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),
+                blank_code(empty_pool(),true,[],[],[],[]) => blank_code(empty_pool(),true,[],[],[],[]),b"",b"f") admits None;
+example program(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),
+                blank_code(empty_pool(),true,[],[],[],[]) => blank_code(empty_pool(),true,[],[],[],[]),b"",b"f") forbids Some(());
+
+/// Add one helper that has been read. Formals and body are terms of p.
+pub fn include(q: &mut Code, p: &Reader, name: &[u8], formals: usize, body: usize, to: &[u8]) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => q.helpers.len() > 0, None => true, };
+example include(blank_code(empty_pool(),true,[],[],[],[]) => blank_code(empty_pool(),true,[],[],[],[]),
+                sample(true,[],0,[],empty_table()),b"f",0,0,b"") admits None;
+example include(blank_code(empty_pool(),true,[],[],[],[]) => blank_code(empty_pool(),true,[],[],[],[]),
+                sample(true,[],0,[],empty_table()),b"f",0,0,b"") forbids Some(());
+
+/// Add a helper whose text was refused. Only its execution fails, with the
+/// given reason.
+pub fn omit(q: &mut Code, name: &[u8], reason: &[u8]) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => q.helpers.len() > 0, None => true, };
+example omit(blank_code(empty_pool(),true,[],[],[],[]) => blank_code(empty_pool(),true,[],[],[],[]),b"f",b"x") admits None;
+example omit(blank_code(empty_pool(),true,[],[],[],[]) => blank_code(empty_pool(),true,[],[],[],[]),b"f",b"x") forbids Some(());
 
 pub fn side(label: &[u8], nofold: bool, decisions: &[u8]) -> Option<Side>
     uses alloc
@@ -146,17 +188,25 @@ example side(b"",true,[1]) forbids Some(blank_side(empty_pool(),blank_events(),[
 pub fn enter(t: &mut Terms, s: &mut Side, q: &Code, values: &[usize]) -> Option<()>
     uses alloc
     ensures match result { Some(_) => q.params.len() <= values.len()+2, None => true, };
-example enter(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),blank_side(empty_pool(),blank_events(),[],[],false,[]) => blank_side(empty_pool(),blank_events(),[],[],false,[]),blank_code(empty_pool(),true,[]),[])
+example enter(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),blank_side(empty_pool(),blank_events(),[],[],false,[]) => blank_side(empty_pool(),blank_events(),[],[],false,[]),blank_code(empty_pool(),true,[],[],[],[]),[])
     admits Some(());
 example enter(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),blank_side(empty_pool(),blank_events(),[],[],false,[]) => blank_side(empty_pool(),blank_events(),[],[],false,[]),
               Code { c:true, name:[], params:[1,2,3], body:0, starts:[], counts:[], items:[], texts:[],
-                     enums:empty_pool() },[]) forbids Some(());
+                     enums:empty_pool(), helpers:[] },[]) forbids Some(());
 
 /// Run the body. The result tells whether it ended with a return.
 pub fn execute(t: &mut Terms, z: &mut Solver, s: &mut Side, q: &Code) -> Option<bool>
     uses alloc,io
     ensures match result { Some(_) => q.body < q.counts.len(), None => true, };
 example execute(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),blank_solver(0) => blank_solver(0),blank_side(empty_pool(),blank_events(),[],[],false,[]) => blank_side(empty_pool(),blank_events(),[],[],false,[]),
-                blank_code(empty_pool(),true,[])) admits None;
+                blank_code(empty_pool(),true,[],[],[],[])) admits None;
 example execute(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),blank_solver(0) => blank_solver(0),blank_side(empty_pool(),blank_events(),[],[],false,[]) => blank_side(empty_pool(),blank_events(),[],[],false,[]),
-                blank_code(empty_pool(),true,[])) forbids Some(true);
+                blank_code(empty_pool(),true,[],[],[],[])) forbids Some(true);
+
+/// Run one memory helper of the library with its arguments. Helpers call
+/// each other through the library, and x follows their transfers.
+pub fn answer(t: &mut Terms, z: &mut Solver, x: &mut Case, q: &Code, key: &[u8], args: &[usize]) -> Option<usize>
+    uses alloc,io
+    ensures match result { Some(_) => q.helpers.len() > 0, None => true, };
+example answer(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),blank_solver(0) => blank_solver(0),blank_case(empty_pool(),[],[]) => blank_case(empty_pool(),[],[]),blank_code(empty_pool(),true,[],[],[],[]),b"f",[]) admits None;
+example answer(blank_terms(empty_pool(),0,[]) => blank_terms(empty_pool(),0,[]),blank_solver(0) => blank_solver(0),blank_case(empty_pool(),[],[]) => blank_case(empty_pool(),[],[]),blank_code(empty_pool(),true,[],[],[],[]),b"f",[]) forbids Some(0);

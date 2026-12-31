@@ -1,0 +1,95 @@
+use std::byte_writer::put;
+use std::byte_writer::take;
+use std::byte_writer::writer;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json_string::encode_ascii;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::sail_syntax::Reader;
+use std::sail_syntax::definition;
+use std::sail_syntax::flatten;
+use std::sail_syntax::reader;
+
+pub fn refused(reason: &[u8], detail: &[u8]) -> Option<()> {
+    eprint_bytes(&reason);
+    eprint_bytes(&detail);
+    eprint_bytes(b"\n");
+    None
+}
+
+pub fn fields(doc: &[u8], pos: usize, n: usize) -> Option<Vec<usize>> {
+    let row = array_offsets(&doc,pos)?;
+    if row.len() != n { return None; }
+    Some(row)
+}
+
+pub fn distinct(doc: &[u8], count: usize) -> Option<bool> {
+    if doc.len() == 0 { return None; }
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != count { return Some(false); }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&doc,rows[i])?;
+        for j in 0usize..i {
+            if j >= rows.len() { return None; }
+            let other = string(&doc,rows[j])?;
+            if equal(&name,&other) { return Some(false); }
+        }
+    }
+    Some(rows.len() == count)
+}
+
+lemma pushed(xs: Seq<usize>, x: usize)
+    ensures xs.push(x).len() == xs.len()+1
+{
+}
+
+pub fn keep(list: &mut Vec<usize>, n: usize) -> Option<()> {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    proof { pushed(list@,n); }
+    vec_push(&mut list,n);
+    Some(())
+}
+
+pub fn symbol(name: &[u8]) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"z");
+    for i in 0usize..name.len() {
+        if name[i] == 122 { put(&mut out,b"zz"); } else { put(&mut out,&name[i..i+1]); }
+    }
+    let text = take(&mut out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+fn quoted(p: &Reader) -> Option<Vec<u8>> uses alloc {
+    let mut words = writer();
+    put(&mut words,b"[");
+    for i in 0usize..p.words.len() {
+        if i != 0 { put(&mut words,b","); }
+        let own = copy(&p.words[i])?;
+        let word = encode_ascii(&own)?;
+        put(&mut words,&word);
+    }
+    put(&mut words,b"]");
+    take(&mut words)
+}
+
+pub fn parsed(text: &[u8]) -> Option<Parsed> {
+    let mut p = reader(&text,true);
+    let read = definition(&mut p);
+    let id = match read { Some(id) => id, None => { refused(&p.error,b"")?; return None; }, };
+    let body = std::json_pool::get(&p.terms,id,2)?;
+    let flat = flatten(&mut p,body);
+    let steps = match flat { Some(id) => id, None => { refused(&p.error,b"")?; return None; }, };
+    let first = std::json_pool::get(&p.terms,id,0)?;
+    let second = std::json_pool::get(&p.terms,id,1)?;
+    let name = std::json_pool::encoded(&p.terms,first)?;
+    let params = std::json_pool::encoded(&p.terms,second)?;
+    let code = std::json_pool::encoded(&p.terms,steps)?;
+    let tokens = quoted(&p)?;
+    if name.len() == 0 { return None; }
+    Some(Parsed { name:name, params:params, words:tokens, code:code })
+}

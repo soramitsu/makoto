@@ -23,7 +23,7 @@ all twelve edits for the [report reader](../memory_reports/README.md),
 checks the pinned report bytes and emits the original sorted JSON
 receipts and indented console output.
 
-[The symbolic observer](../memory_sources.py) supplies definitions,
+[The symbolic observer](../memory_sources.sh) supplies definitions,
 projected terms and path counts using Z3. The [branch observer](../branch_helpers.py)
 binds the prior trajectory readers, closure checks, Lean workers and
 rejection observations. A cold replay checks 823 modules. A warm replay
