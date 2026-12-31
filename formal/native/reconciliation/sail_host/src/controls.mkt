@@ -1,0 +1,241 @@
+use packet::accepted;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::words64_le;
+use std::byte_writer::number;
+use std::byte_writer::number128;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::equal;
+use std::decimal::canonical_u64;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::unsigned128;
+use std::little_endian::load64;
+use std::little_endian::load_uint;
+use std::little_endian::store_uint;
+
+fn refused(text: &[u8]) -> Option<Vec<u8>> uses io ensures result == None {
+    eprint_bytes(&text);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn whole(out: &mut Writer) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(row) => row.len() > 0, None => true, } {
+    let text = take(&mut out)?;
+    if text.len() == 0 { None } else { Some(text) }
+}
+
+// X0 through X30, SP and NZCV, then Q0 through Q31.
+fn numbered(name: &[u8]) -> usize uses alloc {
+    if name.len() < 2 || name.len() > 3 { return 99; }
+    let value = match canonical_u64(&name[1..name.len()]) { Some(n) => n, None => { return 99; }, };
+    if name[0] == 120 && value < 31 { return value as usize; }
+    if name[0] == 113 && value < 32 { return 33+(value as usize); }
+    99
+}
+
+fn register(name: &[u8]) -> usize uses alloc ensures result <= 99 {
+    if equal(&name,b"sp") { return 31; }
+    if equal(&name,b"nzcv") { return 32; }
+    let r = numbered(&name);
+    if r > 99 { 99 } else { r }
+}
+
+fn width(r: usize) -> usize { if r < 33 { 8 } else { 16 } }
+
+fn place(r: usize) -> usize ensures result <= 1320 {
+    if r < 33 { 8*r } else if r < 65 { 264+16*(r-33) } else { 1320 }
+}
+
+// The flags have four bits. A PC among the registers must be the first PC.
+fn allowed(name: &[u8], value: u128, pc: u64) -> bool uses alloc {
+    if equal(&name,b"pc") { return value == (pc as u128); }
+    let r = register(&name);
+    if r > 64 { return false; }
+    if r == 32 { return value <= 0xf0000000 && value%0x10000000 == 0; }
+    r >= 33 || value <= 0xffffffffffffffff
+}
+
+fn bank(doc: &[u8], at: usize, pc: u64) -> Option<[u8;776]> uses alloc {
+    let mut out = [0u8;776];
+    let rows = member_offsets(&doc,at)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&doc,rows[i].key)?;
+        if i >= rows.len() { return None; }
+        let value = unsigned128(&doc,rows[i].value)?;
+        if !allowed(&name,value,pc) { return None; }
+        let r = register(&name);
+        if r < 65 {
+            let stored = store_uint(&mut out,place(r),width(r),value);
+            if !stored { return None; }
+        }
+    }
+    Some(out)
+}
+
+fn requested(pc: u64, at: u64, regs: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let head = [pc,0,1,1,1];
+    words64_le(&mut out,&head);
+    put(&mut out,&regs);
+    let spans = [at,3,at,3];
+    words64_le(&mut out,&spans);
+    put(&mut out,b"xyz");
+    finish(out)
+}
+
+fn returned(out: &mut Writer, doc: &[u8], at: usize, reply: &[u8]) -> Option<()> uses alloc {
+    let rows = member_offsets(&doc,at)?;
+    put(&mut out,b"{");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&doc,rows[i].key)?;
+        let r = register(&name);
+        if r > 64 { return None; }
+        let value = load_uint(&reply,24+place(r),width(r))?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&name);
+        put(&mut out,b"\":");
+        number128(&mut out,value);
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+// One span of three bytes goes out and comes back with these registers.
+fn exchanged(doc: &[u8], rows: &[usize]) -> Option<Vec<u8>> uses alloc,io
+    ensures match result { Some(row) => row.len() > 0, None => true, } {
+    if rows.len() != 5 { return None; }
+    let pc = unsigned(&doc,rows[1])?;
+    let at = unsigned(&doc,rows[2])?;
+    let digits = string(&doc,rows[3])?;
+    let reply = std::hex::decode(&digits)?;
+    let regs = match bank(&doc,rows[4],pc) { Some(data) => data, None => { return refused(b"invalid Sail register inputs"); }, };
+    let request = requested(pc,at,&regs)?;
+    if !accepted(&reply,pc,1,3) { return None; }
+    if reply.len() != 803 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    number(&mut out,load64(&reply,8));
+    put(&mut out,b",");
+    number(&mut out,load64(&reply,16));
+    put(&mut out,b",");
+    returned(&mut out,&doc,rows[4],&reply)?;
+    put(&mut out,b",\"");
+    hex_bytes(&mut out,&reply[800..803],false);
+    put(&mut out,b"\",\"");
+    let digest = std::sha256::hex(&request);
+    put(&mut out,&digest);
+    put(&mut out,b"\"]");
+    whole(&mut out)
+}
+
+fn answered(doc: &[u8], at: usize) -> Option<Vec<u8>> uses alloc,io
+    ensures match result { Some(row) => row.len() > 0, None => true, } {
+    let words = array_offsets(&doc,at)?;
+    let mut out = writer();
+    for i in 0usize..words.len() {
+        if i >= words.len() { return None; }
+        let next = unsigned(&doc,words[i])?;
+        let value = [next];
+        words64_le(&mut out,&value);
+    }
+    let reply = finish(out)?;
+    if accepted(&reply,4,1,0) && reply.len() > 0 { return Some(reply); }
+    None
+}
+
+pub fn observe(doc: &[u8]) -> Option<Vec<u8>> {
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() == 0 { return None; }
+    let action = string(&doc,rows[0])?;
+    if equal(&action,b"packet") { return exchanged(&doc,&rows); }
+    if rows.len() != 2 { return None; }
+    if equal(&action,b"reply") { return answered(&doc,rows[1]); }
+    if !equal(&action,b"register") { return None; }
+    let checked = bank(&doc,rows[1],4);
+    if checked == None { return refused(b"invalid Sail register inputs"); }
+    None
+}
+
+// ADD X0, X0, #1 and a branch back to it, on a page of their own. Each
+// frame starts one instruction and stops at the other.
+fn frame(out: &mut Writer, first: bool, start: u64, stop: u64, limit: u64) uses alloc {
+    if first { put(&mut out,b"896\n"); } else { put(&mut out,b"848\n"); }
+    let kind = [3u64,if first { 1 } else { 0 }];
+    words64_le(&mut out,&kind);
+    if first {
+        let map = [0x1000u64,4096,7];
+        words64_le(&mut out,&map);
+    }
+    let head = [start,stop,limit,if first { 1 } else { 0 },0];
+    words64_le(&mut out,&head);
+    let registers = [0u8;792];
+    put(&mut out,&registers);
+    if first {
+        let code = [0x1000u64,8,0x17ffffff91000400];
+        words64_le(&mut out,&code);
+    }
+    put(&mut out,b"\n");
+}
+
+fn bounds(doc: &[u8]) -> Option<[u64;3]> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 4 { return None; }
+    let action = string(&doc,rows[0])?;
+    if !equal(&action,b"stops") { return None; }
+    let mut out = [0u64;3];
+    let count = unsigned(&doc,rows[1])?;
+    let stop = unsigned(&doc,rows[2])?;
+    let limit = unsigned(&doc,rows[3])?;
+    if count == 0 || count > 16 { return None; }
+    out[0] = count;
+    out[1] = stop;
+    out[2] = limit;
+    Some(out)
+}
+
+pub fn frames(doc: &[u8]) -> Option<Vec<u8>> {
+    let b = bounds(&doc)?;
+    let mut out = writer();
+    let count = if b[0] > 16 { 16usize } else { b[0] as usize };
+    for i in 0usize..count {
+        frame(&mut out,i == 0,0x1000,0x1004,8);
+        frame(&mut out,false,0x1004,0x1000,8);
+    }
+    frame(&mut out,false,0x1000,b[1],b[2]);
+    put(&mut out,b"0\n");
+    whole(&mut out)
+}
+
+pub fn values(doc: &[u8], replies: &[u8]) -> Option<Vec<u8>> {
+    let b = bounds(&doc)?;
+    let count = if b[0] > 16 { 16usize } else { b[0] as usize };
+    if replies.len() != 784*(2*count+1) { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..count {
+        if load64(&replies,1568*i) != 0x1004 || load64(&replies,1568*i+784) != 0x1000 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,load64(&replies,1568*i+8));
+    }
+    put(&mut out,b"]");
+    whole(&mut out)
+}
+
+pub fn reached(doc: &[u8], replies: &[u8]) -> Option<Vec<u8>> {
+    let b = bounds(&doc)?;
+    if replies.len() < 784 { return None; }
+    let mut out = writer();
+    let pair = [load64(&replies,replies.len()-784),b[1]];
+    words64_le(&mut out,&pair);
+    whole(&mut out)
+}

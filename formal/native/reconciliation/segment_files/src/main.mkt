@@ -1,0 +1,193 @@
+// The JSON files around a segmented replay: the prediction, the proof
+// inventory, the register support and the report. The programs that check
+// the replay read and write these documents. This one only selects, joins
+// and formats them, and compares the order of two inventories.
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::decimal::argument;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::words64_le;
+use std::byte_writer::finish;
+use std::json_object::checked;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_edit::overlay;
+use std::json_edit::remove_member;
+use std::json_members::add;
+use std::json_members::add_unsigned;
+use std::json_members::ordered_object;
+use std::json_order::sorted_ascii;
+use std::json_order::compact_ascii;
+use std::json_text::indented;
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn lines(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let text = indented(&doc,2)?;
+    concat(&text,b"\n")
+}
+
+fn pretty(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = sorted_ascii(&raw)?;
+    lines(&doc)
+}
+
+// The complete archive binds the two generated modules separately.
+fn support(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = checked(&raw)?;
+    let first = remove_member(&doc,0,b"lean_sha256")?;
+    let both = remove_member(&first,0,b"graph_sha256")?;
+    pretty(&both)
+}
+
+// Two inventories agree if they have the same names in the same order.
+fn inventory(left: &[u8], right: &[u8], reason: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let a = checked(&left)?;
+    let b = checked(&right)?;
+    let names = member_offsets(&a,0)?;
+    let found = member_offsets(&b,0)?;
+    if names.len() != found.len() { return fail(&reason); }
+    for i in 0usize..names.len() {
+        if i >= names.len() || i >= found.len() { return None; }
+        let one = string(&a,names[i].key)?;
+        let two = string(&b,found[i].key)?;
+        if !equal(&one,&two) { return fail(&reason); }
+    }
+    copy(b"ok\n")
+}
+
+// The version of Lean, the module reports and the number of theorems.
+fn receipt(version: &[u8], modules: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = checked(&modules)?;
+    let rows = member_offsets(&doc,0)?;
+    let mut total = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let part = index(&doc,rows[i].value)?;
+        let reports = array_offsets(&doc,get(&part,b"theorems")?)?;
+        if reports.len() > 1000000 || total > 1000000000 { return None; }
+        total += reports.len() as u64;
+    }
+    let mut end = version.len();
+    for i in 0usize..version.len()
+        invariant end <= version.len()
+    {
+        if end > 0 && (version[end-1] == 10 || version[end-1] == 32) { end -= 1; }
+    }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"version",&version[0..end],true)?;
+    add(&mut fields,b"modules",&doc,false)?;
+    add_unsigned(&mut fields,b"reports",total)?;
+    ordered_object(&fields)
+}
+
+fn origin(mode: &[u8], source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = checked(&source)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"mode",&mode,true)?;
+    add(&mut fields,b"source",&doc,false)?;
+    ordered_object(&fields)
+}
+
+// The length of each segment and the address of its end.
+fn stops(plan: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = checked(&plan)?;
+    let head = index(&doc,0)?;
+    let parts = array_offsets(&doc,get(&head,b"segments")?)?;
+    let mut out = writer();
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let part = index(&doc,parts[i])?;
+        let steps = unsigned(&doc,get(&part,b"steps")?)?;
+        let stop = unsigned(&doc,get(&part,b"stop")?)?;
+        let pair = [steps,stop];
+        words64_le(&mut out,&pair);
+    }
+    finish(out)
+}
+
+// segment_replay writes three files and a summary with a zero byte between
+// them. A zero byte cannot appear in JSON.
+fn part(report: &[u8], n: usize) -> Option<Vec<u8>> uses alloc,io {
+    let mut out = writer();
+    let mut at = 0usize;
+    let mut start = 0usize;
+    let mut found = false;
+    for i in 0usize..report.len()
+        invariant start <= i && at <= i
+    {
+        if report[i] == 0 {
+            if at == n { put(&mut out,&report[start..i]); found = true; }
+            at += 1;
+            start = i+1;
+        }
+    }
+    if at != 3 { return fail(b"wrong segment reports"); }
+    if at == n && start <= report.len() { put(&mut out,&report[start..report.len()]); found = true; }
+    if !found { return None; }
+    let text = finish(out)?;
+    if n < 3 { Some(text) } else { shown(&text) }
+}
+
+fn shown(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = compact_ascii(&raw)?;
+    lines(&doc)
+}
+
+fn named(doc: &[u8], text: bool) -> Option<Vec<u8>> uses alloc,env {
+    let name = path_argument(2)?;
+    let head = index(&doc,0)?;
+    let at = get(&head,&name)?;
+    if text { string(&doc,at) } else { encoded(&doc,at) }
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"text") || equal(&mode,b"member") {
+        let raw = read_argument(3,67108864)?;
+        let doc = checked(&raw)?;
+        return named(&doc,equal(&mode,b"text"));
+    }
+    if equal(&mode,b"part") {
+        let n = argument(2,3)?;
+        let report = read_argument(3,67108864)?;
+        return part(&report,n as usize);
+    }
+    if equal(&mode,b"origin") {
+        let label = path_argument(2)?;
+        let source = read_argument(3,1048576)?;
+        return origin(&label,&source);
+    }
+    let first = read_argument(2,67108864)?;
+    if equal(&mode,b"sorted") { return sorted_ascii(&first); }
+    if equal(&mode,b"ordered") { return compact_ascii(&first); }
+    if equal(&mode,b"pretty") { return pretty(&first); }
+    if equal(&mode,b"shown") { return shown(&first); }
+    if equal(&mode,b"support") { return support(&first); }
+    if equal(&mode,b"stops") { return stops(&first); }
+    let second = read_argument(3,67108864)?;
+    if equal(&mode,b"merge") { return overlay(&first,&second); }
+    if equal(&mode,b"proof") { return receipt(&first,&second); }
+    if equal(&mode,b"inventory") { return inventory(&first,&second,b"incomplete proof inventory"); }
+    if equal(&mode,b"proved") { return inventory(&first,&second,b"missing continuous proof"); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(output) => { print_bytes(&output); 0 }, None => 1, }
+}

@@ -1,0 +1,367 @@
+// usage: requests PROGRAM PLAN | verdict PROGRAM PLAN EFFECTS REPLIES
+// PROGRAM and EFFECTS have the format of instruction_trials and PLAN is
+// its plan for sixteen trials of every word. step.c executes the requests
+// one instruction at a time on Unicorn. The verdict compares its replies
+// with the effects: every access byte in order, the data page and all
+// registers. It counts the words of each region.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::words64_le;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::little_endian::load32;
+use std::little_endian::load64;
+
+const DATA: u64 = 0x230000000;
+const CODE: u64 = 0x100000000;
+const SPAN: u64 = 0x50000;
+const STOP: u64 = 0x100049000;
+const STATE: usize = 784;
+const PAGE: usize = 4096;
+const TRIALS: usize = 16;
+
+// One instruction of a program: its offset, its accesses, whether it has
+// two successors, its name and the offset of the next one.
+struct Step { at: usize, accesses: usize, conditional: bool, name: Vec<u8>, next: usize }
+
+fn say(text: &[u8]) -> Option<()> uses io {
+    eprint_bytes(&text);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn step_at(meta: &[u8], at: usize) -> Option<Step> uses alloc {
+    if at > meta.len() || meta.len()-at < 18 { return None; }
+    let length = meta[at+17] as usize;
+    if length > meta.len()-at-18 || meta[at+12] > 1 || meta[at+16] > 64 { return None; }
+    let name = std::bytes::copy(&meta[at+18..at+18+length])?;
+    Some(Step { at:at, accesses:meta[at+16] as usize, conditional:meta[at+12] == 1, name:name, next:at+18+length })
+}
+
+// The name of a region and the number of its words.
+struct Region { name: Vec<u8>, words: usize, next: usize }
+
+fn region_at(meta: &[u8], at: usize) -> Option<Region> uses alloc {
+    if at >= meta.len() { return None; }
+    let length = meta[at] as usize;
+    if length > meta.len()-at-1 { return None; }
+    let end = at+1+length;
+    if meta.len()-end < 4 { return None; }
+    let name = std::bytes::copy(&meta[at+1..end])?;
+    let words = load32(&meta,end) as usize;
+    if words > 65536 { return None; }
+    Some(Region { name:name, words:words, next:end+4 })
+}
+
+fn head(meta: &[u8]) -> Option<usize> {
+    if meta.len() < 2 { return None; }
+    if meta[0] != 1 || meta[1] == 0 { return None; }
+    Some(meta[1] as usize)
+}
+
+fn extent(s: &Step) -> usize
+    ensures result == (if s.accesses > 0 { 4880 } else { 784 })
+{ if s.accesses > 0 { 4880 } else { 784 } }
+
+// The registers as the plan has them, except that the emulator wants the
+// flags at the top of their word.
+fn request(meta: &[u8], s: &Step, plan: &[u8], used: usize) -> Option<Vec<u8>> uses alloc {
+    if s.at > meta.len() || meta.len()-s.at < 12 { return None; }
+    if used > plan.len() || plan.len()-used < extent(&s) { return None; }
+    let mut out = writer();
+    let pc = load64(&meta,s.at);
+    if load64(&plan,used) != pc || pc < CODE || pc > CODE+SPAN-4 { return None; }
+    let first = [load32(&meta,s.at+8) as u64,if s.accesses > 0 { 1u64 } else { 0u64 }];
+    words64_le(&mut out,&first);
+    put(&mut out,&plan[used..used+264]);
+    let flags = load64(&plan,used+264);
+    if flags > 15 { return None; }
+    let raised = [flags << 28];
+    words64_le(&mut out,&raised);
+    put(&mut out,&plan[used+272..used+STATE]);
+    if s.accesses > 0 { put(&mut out,&plan[used+STATE..used+STATE+PAGE]); }
+    finish(out)
+}
+
+fn requests(meta: &[u8], plan: &[u8]) -> Option<()> uses alloc,io {
+    let regions = head(&meta)?;
+    let mut first = writer();
+    let maps = [DATA,PAGE as u64,CODE,SPAN,STOP];
+    words64_le(&mut first,&maps);
+    let text = finish(first)?;
+    print_bytes(&text);
+    let mut at = 2usize;
+    let mut used = 0usize;
+    for i in 0usize..regions {
+        let r = region_at(&meta,at)?;
+        at = r.next;
+        for j in 0usize..r.words {
+            let s = step_at(&meta,at)?;
+            for trial in 0usize..TRIALS {
+                let row = request(&meta,&s,&plan,used)?;
+                print_bytes(&row);
+                if used > plan.len() || plan.len()-used < extent(&s) { return None; }
+                used = used+extent(&s);
+            }
+            at = s.next;
+        }
+    }
+    if at != meta.len() || used != plan.len() { return None; }
+    Some(())
+}
+
+// The place of a register number in the plan, in words.
+fn place(id: usize) -> usize {
+    if id < 31 { return 1+id; }
+    if id < 63 { return 34+2*(id-31); }
+    if id == 63 { return 32; }
+    if id == 64 { return 33; }
+    0
+}
+
+// What one trial must leave: the registers in the order of the plan. The
+// accesses with their values are read again where they are compared. The
+// result is the offset after the effects of the trial.
+fn wanted(bank: &mut [u64;98], plan: &[u8], used: usize, s: &Step, effects: &[u8], from: usize) -> Option<usize> {
+    if used > plan.len() || plan.len()-used < extent(&s) || from > effects.len() { return None; }
+    if s.accesses > 64 { return None; }
+    if effects.len()-from < 26*s.accesses+1 { return None; }
+    for i in 0usize..98 { bank[i] = load64(&plan,used+8*i); }
+    let mut at = from+26*s.accesses;
+    let count = effects[at] as usize;
+    at = at+1;
+    for i in 0usize..count {
+        if at > effects.len() || effects.len()-at < 17 { return None; }
+        let id = effects[at] as usize;
+        if id > 65 { return None; }
+        let k = place(id);
+        let low = load64(&effects,at+1);
+        let high = load64(&effects,at+9);
+        if k > 96 { return None; }
+        bank[k] = low;
+        if id >= 31 && id < 63 { bank[k+1] = high; } else { if high != 0 { return None; } }
+        at = at+17;
+    }
+    Some(at)
+}
+
+// One access of the effects: its place in the page, its length and 1 for
+// a write.
+fn access(effects: &[u8], at: usize) -> Option<[usize;3]> {
+    if at > effects.len() || effects.len()-at < 26 { return None; }
+    let address = load64(&effects,at);
+    let length = effects[at+8] as usize;
+    let write = effects[at+9] as usize;
+    if address < DATA || length == 0 || length > 16 || write > 1 { return None; }
+    if address-DATA > 4096 { return None; }
+    let start = (address-DATA) as usize;
+    if start+length > PAGE { return None; }
+    Some([start,length,write])
+}
+
+// One reply: the registers, the accesses and the page.
+struct Reply { bank: usize, events: usize, count: usize, page: usize, next: usize }
+
+fn reply(raw: &[u8], at: usize, s: &Step) -> Option<Reply> {
+    if at > raw.len() || raw.len()-at < 792 { return None; }
+    let count = load64(&raw,at+STATE);
+    if count > 64 { return None; }
+    let n = count as usize;
+    let events = at+792;
+    let left = raw.len()-events;
+    if n > 64 || left < 24*n { return None; }
+    let page = events+24*n;
+    let room = extent(&s)-STATE;
+    if raw.len()-page < room { return None; }
+    let end = page+room;
+    Some(Reply { bank:at, events:events, count:n, page:page, next:end })
+}
+
+// Whether the accesses are the wanted ones, byte for byte and in order.
+fn same_accesses(raw: &[u8], r: &Reply, effects: &[u8], from: usize, count: usize) -> Option<bool> {
+    let mut event = 0usize;
+    let mut byte = 0u64;
+    for i in 0usize..count {
+        let a = access(&effects,from +% 26 *% i)?;
+        for j in 0usize..a[1] {
+            if event >= r.count { return Some(false); }
+            let at = r.events +% 24 *% event;
+            if at > raw.len() || raw.len()-at < 24 { return None; }
+            let address = load64(&raw,at) +% byte;
+            if address != DATA +% ((a[0] +% j) as u64) || load64(&raw,at+16) != a[2] as u64 { return Some(false); }
+            byte = byte +% 1;
+            if byte >= load64(&raw,at+8) { event = event+1; byte = 0; }
+        }
+    }
+    Some(event == r.count)
+}
+
+// Whether the page is that of the plan after the stores.
+fn same_page(plan: &[u8], used: usize, raw: &[u8], r: &Reply, effects: &[u8], from: usize, count: usize) -> Option<bool> {
+    if used > plan.len() || plan.len()-used < 4880 || r.page > raw.len() || raw.len()-r.page < PAGE { return None; }
+    let mut page = [0u8;4096];
+    for i in 0usize..4096 { page[i] = plan[used+784+i]; }
+    for i in 0usize..count {
+        let at = from +% 26 *% i;
+        let a = access(&effects,at)?;
+        if at > effects.len() || effects.len()-at < 26 { return None; }
+        for j in 0usize..a[1] {
+            if a[0] > 4096 || j > 15 { return None; }
+            if a[2] == 1 && a[0]+j < 4096 { page[a[0]+j] = effects[at+10+j]; }
+        }
+    }
+    let mut same = true;
+    for i in 0usize..4096 { if page[i] != raw[r.page+i] { same = false; } }
+    Some(same)
+}
+
+// The plan position of the first register that differs, or 98. Registers
+// are looked at in the order x0 to x30, Q0 to Q31, SP, the flags and PC.
+fn first_change(raw: &[u8], r: &Reply, bank: &[u64;98]) -> usize {
+    for id in 0usize..66 {
+        let k = place(id);
+        if k >= 98 { return id; }
+        let words = if id >= 31 && id < 63 { 2usize } else { 1usize };
+        for i in 0usize..words {
+            let at = r.bank +% 8 *% (k+i);
+            if at > raw.len() || raw.len()-at < 8 || k+i >= 98 { return id; }
+            let after = load64(&raw,at);
+            let value = if id == 64 { after >> 28 } else { after };
+            if value != bank[k+i] { return id; }
+        }
+    }
+    98
+}
+
+fn register(out: &mut Writer, id: usize) uses alloc {
+    if id < 31 { put(&mut out,b"x"); number(&mut out,id as u64); }
+    else if id < 63 { put(&mut out,b"q"); number(&mut out,(id-31) as u64); }
+    else if id == 63 { put(&mut out,b"sp"); }
+    else if id == 64 { put(&mut out,b"nzcv"); }
+    else { put(&mut out,b"pc"); }
+}
+
+fn labeled(out: &mut Writer, region: &Region, j: usize, s: &Step) uses alloc {
+    put(&mut out,&region.name);
+    put(&mut out,b"[");
+    number(&mut out,j as u64);
+    put(&mut out,b"] ");
+    put(&mut out,&s.name);
+}
+
+fn mismatch(region: &Region, j: usize, s: &Step, trial: usize, what: &[u8], id: usize) -> Option<Vec<u8>> uses alloc,io {
+    let mut out = writer();
+    labeled(&mut out,&region,j,&s);
+    put(&mut out,b" trial ");
+    number(&mut out,trial as u64);
+    put(&mut out,b": ");
+    if what.len() > 0 { put(&mut out,&what); } else { register(&mut out,id); }
+    put(&mut out,b" mismatch");
+    let text = finish(out)?;
+    let bad = say(&text)?;
+    None
+}
+
+fn untested(region: &Region, j: usize, s: &Step) -> Option<Vec<u8>> uses alloc,io {
+    let mut out = writer();
+    labeled(&mut out,&region,j,&s);
+    put(&mut out,b": untested conditional edge");
+    let text = finish(out)?;
+    let bad = say(&text)?;
+    None
+}
+
+// The number of different successors that the sixteen trials reached.
+fn distinct(list: &[u64;16]) -> usize {
+    let mut count = 0usize;
+    for i in 0usize..16 {
+        let mut fresh = true;
+        for j in 0usize..i { if list[j] == list[i] { fresh = false; } }
+        if fresh && count < 16 { count = count+1; }
+    }
+    count
+}
+
+fn verdict(meta: &[u8], plan: &[u8], effects: &[u8], raw: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let regions = head(&meta)?;
+    let mut out = writer();
+    put(&mut out,b"{");
+    let mut at = 2usize;
+    let mut used = 0usize;
+    let mut taken = 0usize;
+    let mut seen = 0usize;
+    for i in 0usize..regions {
+        let region = region_at(&meta,at)?;
+        at = region.next;
+        let mut branches = 0usize;
+        let mut accesses = 0usize;
+        for j in 0usize..region.words {
+            let s = step_at(&meta,at)?;
+            let mut targets = [0u64;16];
+            let mut bank = [0u64;98];
+            for trial in 0usize..16 {
+                let next = wanted(&mut bank,&plan,used,&s,&effects,taken)?;
+                let r = reply(&raw,seen,&s)?;
+                let traced = same_accesses(&raw,&r,&effects,taken,s.accesses)?;
+                if !traced { return mismatch(&region,j,&s,trial,b"access trace",0); }
+                if s.accesses > 0 {
+                    let kept = same_page(&plan,used,&raw,&r,&effects,taken,s.accesses)?;
+                    if !kept { return mismatch(&region,j,&s,trial,b"data memory",0); }
+                }
+                let id = first_change(&raw,&r,&bank);
+                if id < 98 { return mismatch(&region,j,&s,trial,b"",id); }
+                if r.bank > raw.len() || raw.len()-r.bank < 8 { return None; }
+                targets[trial] = load64(&raw,r.bank);
+                if used > plan.len() || plan.len()-used < extent(&s) { return None; }
+                used = used+extent(&s);
+                taken = next;
+                seen = r.next;
+            }
+            if s.conditional {
+                if distinct(&targets) != 2 { return untested(&region,j,&s); }
+                if branches < 65536 { branches = branches+1; }
+            }
+            if s.accesses > 0 && accesses < 65536 { accesses = accesses+1; }
+            at = s.next;
+        }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&region.name);
+        put(&mut out,b"\":{\"words\":");
+        number(&mut out,region.words as u64);
+        put(&mut out,b",\"steps\":");
+        number(&mut out,(16 *% region.words) as u64);
+        put(&mut out,b",\"conditional_branches\":");
+        number(&mut out,branches as u64);
+        put(&mut out,b",\"memory_instructions\":");
+        number(&mut out,accesses as u64);
+        put(&mut out,b"}");
+    }
+    if at != meta.len() || used != plan.len() || taken != effects.len() || seen != raw.len() {
+        let bad = say(b"trailing step data")?;
+        return None;
+    }
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    let meta = read_argument(2,16777216)?;
+    let plan = read_argument(3,167772160)?;
+    if equal(&mode,b"requests") { return requests(&meta,&plan); }
+    if !equal(&mode,b"verdict") { return None; }
+    let effects = read_argument(4,167772160)?;
+    let raw = read_argument(5,167772160)?;
+    let text = verdict(&meta,&plan,&effects,&raw)?;
+    print_bytes(&text);
+    Some(())
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(_) => 0, None => 1, }
+}

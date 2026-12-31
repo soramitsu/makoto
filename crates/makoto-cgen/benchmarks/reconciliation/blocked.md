@@ -163,8 +163,10 @@ b=crates/makoto-cgen/benchmarks/reconciliation
 d=formal/native/reconciliation
 e=target/services-02
 work=$(mktemp -d)
-"$py" -OB "$d/qualify_collected.py" --grouped --evidence "$e" --output "$work/retained"
-"$py" -OB "$d/qualify_collected.py" --replicas --evidence "$e" --output "$work/all-four"
+sh formal/native/selfhost.sh --prepare snapshot "$work/driver"
+export MAKOTO_DRIVER="$work/driver"
+PYTHON="$py" sh "$d/qualify_collected.sh" --grouped --evidence "$e" --output "$work/retained"
+PYTHON="$py" sh "$d/qualify_collected.sh" --replicas --evidence "$e" --output "$work/all-four"
 "$py" -OB "$b/blocked.py" --evidence "$e" --sanitize
 "$py" -OB "$b/blocked.py" --evidence "$e" --emit "$work/kernel.c"
 ```
@@ -184,5 +186,5 @@ the new runs against the original pair of studies.
 ```sh
 "$py" -OB "$b/blocked.py" --evidence "$e" --measure "$work/trial" --repeat
 "$py" -OB "$b/blocked.py" --evidence "$e" --replay "$work/trial" --repeat
-"$py" -OB "$d/qualify_collected.py" --replicas --evidence "$e" --study "$work/trial" --output "$work/new-comparison"
+PYTHON="$py" sh "$d/qualify_collected.sh" --replicas --evidence "$e" --study "$work/trial" --output "$work/new-comparison"
 ```

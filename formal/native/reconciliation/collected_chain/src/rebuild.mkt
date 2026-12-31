@@ -1,0 +1,121 @@
+// The two grouped links compiled again. The pins name the authenticated
+// inputs and the code of a correct link. No program of a link is started.
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::writer;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json_members::add;
+use std::json_members::ordered_object;
+use std::json_order::compact_ascii;
+use std::json_text::compact;
+use std::json_text::spaced;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+
+fn require(test: bool, reason: &[u8]) -> Option<()> uses io {
+    if test { return Some(()); }
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn is_chain(kind: &[u8]) -> Option<bool> uses io {
+    let chain = equal(&kind,b"chain");
+    require(chain || equal(&kind,b"slices"),b"unknown link")?;
+    Some(chain)
+}
+
+pub fn inputs(kind: &[u8]) -> Option<Vec<u8>> {
+    let chain = is_chain(&kind)?;
+    let driver = if chain { b"efd58cf6c62a1c7958d48506e005e1a535462fc51cf2ba24a41792c6837ecd45" }
+        else { b"558543d5244f7b1804a7f2ad04bbc61366b630e91acc33246a056436497edb9d" };
+    // The published ledger keeps this order.
+    let mut files: Vec<u8> = vec_new();
+    add(&mut files,b"kernel.c",b"c72aab979864ca77757d742c94b8b2e78ddc5f9be32acc59b18bfb97ab4a4c29",true)?;
+    add(&mut files,b"oracles.rs",b"9e5ed0892610d08f1a4675a9a7662d32065998cd4ee962cd79e9ad45e9aa5e96",true)?;
+    add(&mut files,b"selfcheck.rs",b"f603fdbc75e29f8aee87b1c8f0a1b75d2d1ae51803971ccd1769c54d4ef1b2cd",true)?;
+    add(&mut files,b"timing.rs",b"b04d064a35269e89ef6a2b6c0290e2bfe4ef26ece08e13077ab42f2ea1c6681e",true)?;
+    add(&mut files,b"main.rs",&driver,true)?;
+    add(&mut files,b"kernel.o",b"1e3c0a8aebb40489160e4dd2378d9af81560c05340c88843e95dd9a56ca0e96d",true)?;
+    let table = ordered_object(&files)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"kind",&kind,true)?;
+    add(&mut fields,b"inputs",&table,false)?;
+    ordered_object(&fields)
+}
+
+pub fn body(code: &[u8], k: usize) -> Option<Vec<u8>> {
+    let doc = compact(&code)?;
+    let rows = array_offsets(&doc,0)?;
+    if k >= rows.len() { return None; }
+    let text = string(&doc,item(&doc,rows[k],1))?;
+    let raw = std::hex::decode(&text)?;
+    if raw.len() == 0 { return None; }
+    Some(raw)
+}
+
+fn same_code(code: &[u8], k: usize, pin: &[u8], reason: &[u8]) -> Option<()> uses alloc,io {
+    let raw = body(&code,k)?;
+    let digest = hex(&raw);
+    require(equal(&digest,&pin),&reason)
+}
+
+pub fn harness(adapter: &[u8], lifted: &[u8]) -> Option<Vec<u8>> {
+    let caller = compact(&adapter)?;
+    let model = compact(&lifted)?;
+    let report = field(&model,0,b"report");
+    let start = string(&caller,field(&caller,0,b"start"))?;
+    let wrapper = string(&model,field(&model,report,b"wrapper"))?;
+    require(equal(&start,&wrapper),b"timing closure calls a different adapter")?;
+    let calls = field(&model,report,b"calls");
+    let sites = array_offsets(&model,calls)?;
+    require(sites.len() == 16,b"expected sixteen calls")?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put_json(&mut out,&caller,field(&caller,0,b"expression"))?;
+    put(&mut out,b",");
+    put_json(&mut out,&model,field(&model,0,b"source"))?;
+    put(&mut out,b",");
+    put_json(&mut out,&model,calls)?;
+    put(&mut out,b"]");
+    let doc = finish(out)?;
+    // The pin is the digest of the text that Python's json module writes.
+    let ascii = compact_ascii(&doc)?;
+    let text = spaced(&ascii)?;
+    let digest = hex(&text);
+    std::bytes::copy(&digest)
+}
+
+pub fn linked(kind: &[u8], image: &[u8], index: &[u8], code: &[u8], timed: &[u8]) -> Option<Vec<u8>> {
+    let chain = is_chain(&kind)?;
+    let doc = compact(&index)?;
+    let sections = array_offsets(&doc,field(&doc,0,b"sections"))?;
+    let which = unsigned(&doc,field(&doc,0,b"text"))? as usize;
+    if which >= sections.len() { return None; }
+    // Segment, name, address, size and file offset.
+    let row = sections[which];
+    let size = unsigned(&doc,item(&doc,row,3))? as usize;
+    let start = unsigned(&doc,item(&doc,row,4))? as usize;
+    if start > image.len() || size > image.len()-start || size == 0 { return None; }
+    let text = hex(&image[start..start+size]);
+    let pin = if chain { b"927d787cb1d3115c8d1b633e31535abbf69246fc3b69884a05d69211a24ad9cd" }
+        else { b"95ab82ffdddcbb24ea1e43c5c05578cd04afb07a7a061ef382edad4377c48d44" };
+    require(equal(&text,&pin),b"different linked instructions")?;
+    let batch = if chain { b"f64bd79044fdaa23181b7fc7f4b5566fda343d8e1c47e4facb594387354c872d" }
+        else { b"22376febd1da629fd9247640c5f3591c03f9e3c8e35d24a6d197c6f4cef23814" };
+    same_code(&code,0,&batch,b"different Makoto batch")?;
+    let rust = if chain { b"8f3aec809a6cbe9f0454a175dae93fc1f0e8af638d24f00248f7881762a1aba8" }
+        else { b"33e8f46e22dae499a1fcae832635998f09d51731ded88809836bae92f71cf550" };
+    same_code(&code,1,&rust,b"different Rust control")?;
+    if chain {
+        require(equal(&timed,b"170fab9ad6d8ee93d3ba95ae72dbfbfad8afca3bdedf199b16d14288daa95cf9"),
+                b"different timed call sites")?;
+    }
+    // The digest of the batch, for the comparison with the retained links.
+    std::bytes::copy(&batch)
+}

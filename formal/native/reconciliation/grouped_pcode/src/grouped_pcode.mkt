@@ -1,0 +1,801 @@
+use solver_session::decide;
+use solver_session::holds;
+use solver_terms::literal;
+use solver_terms::variable;
+use solver_terms::unary;
+use solver_terms::pair;
+use solver_terms::choose;
+use solver_terms::extract;
+use solver_terms::apply;
+use solver_terms::resize;
+use solver_terms::width;
+use solver_terms::constant;
+use solver_terms::is;
+use solver_terms::arity;
+use solver_terms::argument;
+use solver_terms::parameter;
+use solver_terms::cone;
+use solver_terms::size;
+use instruction_effects::change;
+use instruction_effects::key_name;
+use instruction_effects::key_width;
+use pcode_effects::operation;
+use pcode_rows::items;
+use pcode_rows::word;
+use pcode_rows::natural;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::append;
+use std::bytes::equal;
+
+// Keys 0 to 63 are those of instruction_effects. Scratch vectors and unique
+// space hold bytes that are local to one instruction.
+const NZCV: usize = 64;
+const PC: usize = 65;
+const FIRST: usize = 64;
+const SECOND: usize = 65;
+const UNIQUE: usize = 66;
+const UPPER: usize = 67;
+const ROWS: usize = 78;
+
+// One path through an instruction. Local bytes are stored in the order
+// of the writes, each with its source term and the byte number in it.
+struct Path {
+    condition: usize,
+    registers: Vec<usize>,
+    owners: Vec<usize>,
+    offsets: Vec<usize>,
+    terms: Vec<usize>,
+    lanes: Vec<usize>,
+    serials: Vec<usize>,
+    serial: usize,
+}
+
+// The condition and the claims of every finished path, and the registers
+// that the first of them has written.
+struct Ends { conditions: Vec<usize>, claims: Vec<usize>, written: Vec<usize> }
+
+fn push(list: &mut Vec<usize>, value: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    vec_push(&mut list,value);
+    Some(())
+}
+
+fn copied(list: &[usize]) -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..list.len() { push(&mut out,list[i])?; }
+    Some(out)
+}
+
+fn part(list: &[usize], at: usize) -> usize { if at < list.len() { list[at] } else { usize::MAX } }
+
+fn refuse(problem: &mut Vec<u8>, text: &[u8]) -> Option<usize> uses alloc {
+    if problem.len() == 0 {
+        let ok = append(&mut problem,&text);
+        if !ok { return None; }
+    }
+    None
+}
+
+fn bounded(doc: &[u8], at: usize) -> Option<usize> {
+    let n = natural(&doc,at)?;
+    if n > 9223372036854775807 { return None; }
+    Some(n as usize)
+}
+
+// The bytes that row k covers. A vector register has as many upper ones.
+fn extent(k: usize) -> usize {
+    if k >= 44 && k < 76 { return 32; }
+    if k >= 76 { return 16; }
+    if k == 1 || (k >= 13 && k < 44) { return 8; }
+    0
+}
+
+pub fn bank(rows: &[u8]) -> Option<Bank> {
+    let mut starts: Vec<usize> = vec_new();
+    let mut start = 0usize;
+    for k in 0usize..ROWS {
+        let mut end = start;
+        while end < rows.len() && rows[end] != 10
+            invariant end >= start
+            decreases rows.len()-end
+        { end = end+1; }
+        if end >= rows.len() { return None; }
+        let doc = std::bytes::copy(&rows[start..end])?;
+        start = end+1;
+        let fields = items(&doc,0)?;
+        if fields.len() != 3 { return None; }
+        let space = word(&doc,fields[0])?;
+        let offset = bounded(&doc,fields[1])?;
+        let length = bounded(&doc,fields[2])?;
+        let wanted = if k >= 44 { 16usize } else if k == 1 || k >= 12 { 8usize } else { length };
+        if !equal(&space,b"register") || length != wanted || offset > 1048576 { return None; }
+        push(&mut starts,offset)?;
+    }
+    if starts.len() != 78 { return None; }
+    if starts[12] != starts[76] { return None; }
+    for i in 0usize..78 {
+        for j in 76usize..78 {
+            if i >= starts.len() || j >= starts.len() { return None; }
+            let a = starts[i];
+            let c = starts[j];
+            let room = extent(i);
+            if a > 1048576 || c > 1048576 || room > 32 { return None; }
+            if i != j && room > 0 && a < c+16 && c < a+room { return None; }
+        }
+    }
+    if starts.len() != 78 { return None; }
+    Some(Bank { starts:starts })
+}
+
+// A register varnode as its key and the byte offset in it, or the total
+// number of keys if no known register holds all of its bytes.
+fn place(b: &Bank, offset: usize, length: usize) -> [usize;2] {
+    for k in 0usize..ROWS {
+        let from = part(&b.starts,k);
+        let room = extent(k);
+        if room > 0 && from <= offset && offset-from < room && length <= room-(offset-from) {
+            let at = offset-from;
+            if k == 1 { return [31,at]; }
+            if k < 44 && k >= 13 { return [k-13,at]; }
+            if k == 76 { return [FIRST,at]; }
+            if k == 77 { return [SECOND,at]; }
+            if k < 76 && k >= 44 {
+                if at >= 16 { return [UPPER,at]; }
+                if length > 16-at { return [ROWS,0]; }
+                return [32+(k-44),at];
+            }
+        }
+    }
+    [ROWS,0]
+}
+
+fn extended(name: &[u8]) -> bool {
+    equal(&name,b"INT_DIV") || equal(&name,b"INT_XOR") || equal(&name,b"INT_LESS")
+}
+
+pub fn special(b: &Bank, row: &[u8]) -> Option<bool> {
+    if b.starts.len() != 78 { return None; }
+    let ops = items(&row,0)?;
+    if ops.len() == 0 { return None; }
+    for i in 1usize..ops.len() {
+        if i >= ops.len() { return None; }
+        let op = items(&row,ops[i])?;
+        if op.len() < 2 { return None; }
+        let name = word(&row,op[0])?;
+        if extended(&name) { return Some(true); }
+        let mut first = 1usize;
+        let output = op[1];
+        // Transfers have no output.
+        if output < row.len() { if row[output] == 110 { first = 2; } }
+        for k in first..op.len() {
+            if k >= op.len() { return None; }
+            let fields = items(&row,op[k])?;
+            if fields.len() != 3 { return None; }
+            let space = word(&row,fields[0])?;
+            if equal(&space,b"NEON_uaddlv") || equal(&space,b"NEON_umaxv") { return Some(true); }
+            if equal(&space,b"register") {
+                let offset = bounded(&row,fields[1])?;
+                let length = bounded(&row,fields[2])?;
+                let at = place(&b,offset,length);
+                if at[0] == SECOND || (at[0] == FIRST && (at[1] > 0 || length > 8)) { return Some(true); }
+            }
+        }
+    }
+    if b.starts.len() != 78 { return None; }
+    Some(false)
+}
+
+fn small(t: &mut Terms, value: usize, bits: usize) -> Option<usize> uses alloc {
+    literal(&mut t,value as u64,bits)
+}
+
+fn with(t: &mut Terms, name: &[u8], a: usize, value: usize) -> Option<usize> uses alloc {
+    let w = width(&t,a)?;
+    let b = small(&mut t,value,w)?;
+    pair(&mut t,&name,a,b)
+}
+
+fn lane(t: &mut Terms, a: usize, i: usize) -> Option<usize> uses alloc {
+    if i > 64 { return None; }
+    extract(&mut t,8*i+7,8*i,a)
+}
+
+pub fn reduction(t: &mut Terms, problem: &mut Vec<u8>, name: &[u8], args: &[usize]) -> Option<usize> {
+    if args.len() != 2 { return None; }
+    let a = args[0];
+    let bits = width(&t,a)?;
+    let mut one = false;
+    if is(&t,args[1],b"literal") {
+        let stride = constant(&t,args[1])?;
+        one = stride[0] == 1 && stride[1] == 0;
+    }
+    if (bits != 64 && bits != 128) || !one { return refuse(&mut problem,b"unexpected byte reduction"); }
+    let sum = equal(&name,b"NEON_uaddlv");
+    if sum && bits != 64 { return refuse(&mut problem,b"unexpected UADDLV"); }
+    if !sum && !equal(&name,b"NEON_umaxv") { return refuse(&mut problem,b"unexpected AdvSIMD helper"); }
+    let mut total = if sum { small(&mut t,0,16)? } else { lane(&mut t,a,0)? };
+    let first = if sum { 0usize } else { 1usize };
+    for i in first..bits/8 {
+        let item = lane(&mut t,a,i)?;
+        if sum {
+            let wide = resize(&mut t,item,16)?;
+            total = pair(&mut t,b"bvadd",total,wide)?;
+        } else {
+            let less = pair(&mut t,b"bvult",total,item)?;
+            total = choose(&mut t,less,item,total)?;
+        }
+    }
+    Some(total)
+}
+
+fn initial(t: &mut Terms, key: usize) -> Option<usize> uses alloc {
+    let name = key_name(key)?;
+    let mut text: Vec<u8> = vec_new();
+    let first = append(&mut text,b"pre_");
+    if !first { return None; }
+    let second = append(&mut text,&name);
+    if !second { return None; }
+    variable(&mut t,&text,key_width(key))
+}
+
+// The position of the last write to a local byte.
+fn last(p: &Path, key: usize, offset: usize) -> usize {
+    let mut i = p.owners.len();
+    while i > 0 decreases i {
+        i = i-1;
+        if part(&p.owners,i) == key && part(&p.offsets,i) == offset { return i; }
+    }
+    usize::MAX
+}
+
+fn local(t: &mut Terms, p: &Path, problem: &mut Vec<u8>, key: usize, offset: usize, length: usize) -> Option<usize> uses alloc {
+    if length == 0 || length > 64 { return None; }
+    let first = last(&p,key,offset);
+    if first >= p.terms.len() { return refuse(&mut problem,b"undefined local value"); }
+    let mut whole = true;
+    let mut joined = usize::MAX;
+    for step in 0usize..length {
+        let j = length-1-step;
+        let at = last(&p,key,offset +% j);
+        if at >= p.terms.len() { return refuse(&mut problem,b"undefined local value"); }
+        if part(&p.lanes,at) != j || part(&p.serials,at) != part(&p.serials,first) { whole = false; }
+    }
+    if whole { return extract(&mut t,8*length-1,0,part(&p.terms,first)); }
+    for step in 0usize..length {
+        let j = length-1-step;
+        let at = last(&p,key,offset +% j);
+        let byte = lane(&mut t,part(&p.terms,at),part(&p.lanes,at))?;
+        if step == 0 { joined = byte; } else { joined = pair(&mut t,b"concat",joined,byte)?; }
+    }
+    Some(joined)
+}
+
+// A varnode as its key, byte offset and size.
+fn locate(b: &Bank, problem: &mut Vec<u8>, doc: &[u8], at: usize) -> Option<[usize;3]> uses alloc {
+    let fields = items(&doc,at)?;
+    if fields.len() != 3 { return None; }
+    let space = word(&doc,fields[0])?;
+    let offset = bounded(&doc,fields[1])?;
+    let length = bounded(&doc,fields[2])?;
+    if length == 0 || length > 64 { return None; }
+    if equal(&space,b"unique") { return Some([UNIQUE,offset,length]); }
+    if equal(&space,b"register") {
+        let found = place(&b,offset,length);
+        if found[0] < ROWS { return Some([found[0],found[1],length]); }
+    }
+    let unknown = refuse(&mut problem,b"unknown register")?;
+    None
+}
+
+fn read(t: &mut Terms, b: &Bank, p: &Path, problem: &mut Vec<u8>, doc: &[u8], at: usize) -> Option<usize> uses alloc {
+    let fields = items(&doc,at)?;
+    if fields.len() != 3 { return None; }
+    let space = word(&doc,fields[0])?;
+    if equal(&space,b"const") {
+        let value = natural(&doc,fields[1])?;
+        let bytes = bounded(&doc,fields[2])?;
+        if bytes == 0 || bytes > 64 { return None; }
+        return literal(&mut t,value,8*bytes);
+    }
+    let found = locate(&b,&mut problem,&doc,at)?;
+    let key = found[0];
+    let offset = found[1];
+    let length = found[2];
+    if key == UPPER { return refuse(&mut problem,b"SVE read"); }
+    if key >= 64 { return local(&mut t,&p,&mut problem,key,offset,length); }
+    if offset > 64 || length > 64 || length == 0 { return None; }
+    let known = part(&p.registers,key);
+    let value = if known != 0 && known != usize::MAX { known-1 } else { initial(&mut t,key)? };
+    extract(&mut t,8*(offset+length)-1,8*offset,value)
+}
+
+fn write(s: &mut Session, b: &Bank, p: &mut Path, problem: &mut Vec<u8>, doc: &[u8], at: usize, a: usize) -> Option<usize> uses alloc,io {
+    let found = locate(&b,&mut problem,&doc,at)?;
+    let key = found[0];
+    let offset = found[1];
+    let length = found[2];
+    let w = width(&s.terms,a)?;
+    if length > 64 || length == 0 || offset > 9223372036854775807 { return None; }
+    if w != 8*length { return refuse(&mut problem,b"wrong output size"); }
+    if key == UPPER {
+        let zero = with(&mut s.terms,b"=",a,0)?;
+        let clear = holds(&mut s,zero)?;
+        if !clear { return refuse(&mut problem,b"SVE write"); }
+        return Some(a);
+    }
+    if key >= 64 {
+        if p.serial == usize::MAX { return None; }
+        p.serial = p.serial+1;
+        for i in 0usize..length {
+            push(&mut p.owners,key)?;
+            push(&mut p.offsets,offset+i)?;
+            push(&mut p.terms,a)?;
+            push(&mut p.lanes,i)?;
+            push(&mut p.serials,p.serial)?;
+        }
+        return Some(a);
+    }
+    if offset > 64 { return None; }
+    let full = key_width(key);
+    let start = 8*offset;
+    let end = 8*(offset+length);
+    let mut x = a;
+    if start != 0 || end != full {
+        let known = part(&p.registers,key);
+        let before = if known != 0 && known != usize::MAX { known-1 } else { initial(&mut s.terms,key)? };
+        if start > 0 {
+            let low = extract(&mut s.terms,start-1,0,before)?;
+            x = pair(&mut s.terms,b"concat",x,low)?;
+        }
+        if end < full {
+            let high = extract(&mut s.terms,full-1,end,before)?;
+            x = pair(&mut s.terms,b"concat",high,x)?;
+        }
+    }
+    if key >= p.registers.len() || x == usize::MAX { return None; }
+    p.registers[key] = x+1;
+    Some(x)
+}
+
+fn fork(p: &Path, condition: usize) -> Option<Path> uses alloc {
+    let registers = copied(&p.registers)?;
+    let owners = copied(&p.owners)?;
+    let offsets = copied(&p.offsets)?;
+    let terms = copied(&p.terms)?;
+    let lanes = copied(&p.lanes)?;
+    let serials = copied(&p.serials)?;
+    Some(Path { condition:condition, registers:registers, owners:owners, offsets:offsets, terms:terms,
+        lanes:lanes, serials:serials, serial:p.serial })
+}
+
+fn boolean(t: &mut Terms, a: usize) -> Option<usize> uses alloc {
+    let one = small(&mut t,1,8)?;
+    let zero = small(&mut t,0,8)?;
+    choose(&mut t,a,one,zero)
+}
+
+fn result_of(t: &mut Terms, problem: &mut Vec<u8>, name: &[u8], args: &[usize], bits: usize, division: &[usize]) -> Option<usize> uses alloc {
+    if !extended(&name) || args.len() != 2 { return operation(&mut t,&mut problem,&name,&args,bits); }
+    let wa = width(&t,args[0])?;
+    let wb = width(&t,args[1])?;
+    if wa != wb { return refuse(&mut problem,b"different argument widths"); }
+    if equal(&name,b"INT_XOR") { return pair(&mut t,b"bvxor",args[0],args[1]); }
+    if equal(&name,b"INT_LESS") {
+        let less = pair(&mut t,b"bvult",args[0],args[1])?;
+        return boolean(&mut t,less);
+    }
+    // The effects name one quotient. The operands are whole registers here
+    // too, once an extract of all bits is dropped.
+    let x = trimmed(&t,args[0]);
+    let y = trimmed(&t,args[1]);
+    if division.len() != 2 || bits != 64 { return refuse(&mut problem,b"unmodeled p-code operation INT_DIV"); }
+    if x != division[0] || y != division[1] { return refuse(&mut problem,b"different division"); }
+    variable(&mut t,b"quotient",64)
+}
+
+fn trimmed(t: &Terms, a: usize) -> usize {
+    if !is(&t,a,b"extract") { return a; }
+    let inner = match argument(&t,a,0) { Some(x) => x, None => a, };
+    let w = match width(&t,a) { Some(n) => n, None => 0, };
+    let other = match width(&t,inner) { Some(n) => n, None => 1, };
+    if w == other { inner } else { a }
+}
+
+fn relation(t: &mut Terms, a: usize, b: usize) -> Option<usize> uses alloc {
+    if is(&t,b,b"literal") && !is(&t,a,b"literal") { return pair(&mut t,b"=",b,a); }
+    pair(&mut t,b"=",a,b)
+}
+
+fn add_claim(t: &mut Terms, claims: &mut Vec<usize>, a: usize, b: usize) -> Option<()> uses alloc {
+    let same = relation(&mut t,a,b)?;
+    push(&mut claims,same)
+}
+
+// Keys in the order of their names: q0, q1, q10, ..., sp, x0, x1, x10.
+fn named_order() -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for bank in 0usize..2 {
+        let count = if bank == 0 { 32usize } else { 31usize };
+        let base = if bank == 0 { 32usize } else { 0usize };
+        if bank == 1 { push(&mut out,31)?; }
+        for tens in 0usize..10 {
+            push(&mut out,base+tens)?;
+            if tens > 0 {
+                for ones in 0usize..10 { if 10*tens+ones < count { push(&mut out,base+10*tens+ones)?; } }
+            }
+        }
+    }
+    Some(out)
+}
+
+fn flag(t: &mut Terms, i: usize, state: usize) -> Option<usize> uses alloc {
+    if i > 3 { return None; }
+    let one = extract(&mut t,3-i,3-i,state)?;
+    let args = [one];
+    apply(&mut t,b"zero_extend",&args,7,0)
+}
+
+// Everything that must agree at the end of one path.
+fn claims(t: &mut Terms, p: &Path, e: &Effect, key: usize, clear: usize) -> Option<usize> uses alloc {
+    let mut list: Vec<usize> = vec_new();
+    let state = initial(&mut t,NZCV)?;
+    let written = match change(&e,NZCV) { Some(a) => a, None => state, };
+    for i in 0usize..4 {
+        let value = flag(&mut t,i,state)?;
+        let expected = flag(&mut t,i,written)?;
+        add_claim(&mut t,&mut list,value,expected)?;
+    }
+    let next = literal(&mut t,e.address +% 4,64)?;
+    let target = change(&e,PC)?;
+    add_claim(&mut t,&mut list,next,target)?;
+    let order = named_order()?;
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let at = order[i];
+        let after = match change(&e,at) { Some(a) => a, None => usize::MAX, };
+        let known = part(&p.registers,at);
+        if known == usize::MAX { return None; }
+        if known != 0 || after != usize::MAX {
+            let before = initial(&mut t,at)?;
+            let mut actual = if known != 0 { known-1 } else { before };
+            if clear > 0 && at == key {
+                let low = resize(&mut t,actual,clear)?;
+                actual = resize(&mut t,low,128)?;
+            }
+            let expected = if after != usize::MAX { after } else { before };
+            add_claim(&mut t,&mut list,actual,expected)?;
+        }
+    }
+    if e.writes.len() > 0 {
+        let no = literal(&mut t,0,0)?;
+        push(&mut list,no)?;
+    }
+    apply(&mut t,b"and",&list,0,0)
+}
+
+fn close(t: &mut Terms, p: &Path, e: &Effect, key: usize, clear: usize, ends: &mut Ends) -> Option<()> uses alloc {
+    let all = claims(&mut t,&p,&e,key,clear)?;
+    push(&mut ends.conditions,p.condition)?;
+    push(&mut ends.claims,all)?;
+    if ends.written.len() == 0 {
+        for i in 0usize..p.registers.len() { push(&mut ends.written,p.registers[i])?; }
+    }
+    Some(())
+}
+
+// Run to the end of every local path. A taken local branch is finished
+// before its fallthrough. Each end adds its condition and its claims.
+fn execute(s: &mut Session, b: &Bank, p: &mut Path, problem: &mut Vec<u8>, doc: &[u8], ops: &[usize], start: usize,
+        e: &Effect, division: &[usize], key: usize, clear: usize, ends: &mut Ends, depth: usize) -> Option<()> uses alloc,io
+    decreases depth
+{
+    if depth == 0 || start > ops.len() { return None; }
+    for pos in start..ops.len() {
+        if pos >= ops.len() { return None; }
+        let op = items(&doc,ops[pos])?;
+        if op.len() < 3 { return None; }
+        let output = op[1];
+        let second = op[2];
+        let name = word(&doc,op[0])?;
+        if equal(&name,b"CBRANCH") {
+            if op.len() != 4 { return None; }
+            let dest = items(&doc,second)?;
+            if dest.len() != 3 { return None; }
+            let space = word(&doc,dest[0])?;
+            let offset = bounded(&doc,dest[1])?;
+            let flagged = read(&mut s.terms,&b,&p,&mut problem,&doc,op[3])?;
+            let taken = with(&mut s.terms,b"distinct",flagged,0)?;
+            let both = pair(&mut s.terms,b"and",p.condition,taken)?;
+            let mut branch = fork(&p,both)?;
+            if !equal(&space,b"const") || offset == 0 || offset > ops.len()-pos {
+                let bad = refuse(&mut problem,b"backward or escaping local branch")?;
+                return None;
+            }
+            execute(&mut s,&b,&mut branch,&mut problem,&doc,&ops,pos+offset,&e,&division,key,clear,&mut ends,depth-1)?;
+            let other = unary(&mut s.terms,b"not",taken)?;
+            let rest = pair(&mut s.terms,b"and",p.condition,other)?;
+            p.condition = rest;
+        } else {
+            let user = equal(&name,b"CALLOTHER");
+            let transfer = equal(&name,b"LOAD") || equal(&name,b"STORE") || equal(&name,b"RETURN")
+                || equal(&name,b"CALLIND") || equal(&name,b"CALL") || equal(&name,b"BRANCH");
+            if transfer { let bad = refuse(&mut problem,b"unexpected transfer")?; return None; }
+            let first = if user { 3usize } else { 2usize };
+            let mut args: Vec<usize> = vec_new();
+            if op.len() < first { return None; }
+            for k in first..op.len() {
+                if k >= op.len() { return None; }
+                let a = read(&mut s.terms,&b,&p,&mut problem,&doc,op[k])?;
+                push(&mut args,a)?;
+            }
+            let out = items(&doc,output)?;
+            if out.len() != 3 { return None; }
+            let bytes = bounded(&doc,out[2])?;
+            if bytes == 0 || bytes > 64 { return None; }
+            let mut value = 0usize;
+            if user {
+                let head = items(&doc,second)?;
+                if head.len() == 0 { return None; }
+                let called = word(&doc,head[0])?;
+                if args.len() != 2 { let bad = refuse(&mut problem,b"unexpected AdvSIMD helper")?; return None; }
+                value = reduction(&mut s.terms,&mut problem,&called,&args)?;
+            } else { value = result_of(&mut s.terms,&mut problem,&name,&args,8*bytes,&division)?; }
+            let done = write(&mut s,&b,&mut p,&mut problem,&doc,output,value)?;
+        }
+    }
+    close(&mut s.terms,&p,&e,key,clear,&mut ends)
+}
+
+fn begin(t: &mut Terms) -> Option<Path> uses alloc {
+    let mut registers: Vec<usize> = vec_new();
+    for i in 0usize..64 { push(&mut registers,0)?; }
+    let always = literal(&mut t,1,0)?;
+    Some(Path { condition:always, registers:registers, owners:vec_new(), offsets:vec_new(),
+        terms:vec_new(), lanes:vec_new(), serials:vec_new(), serial:0 })
+}
+
+// Every input takes exactly one path, and each path has the same effects.
+fn counterexample(t: &mut Terms, ends: &Ends) -> Option<usize> uses alloc {
+    let mut list: Vec<usize> = vec_new();
+    let some = apply(&mut t,b"or",&ends.conditions,0,0)?;
+    push(&mut list,some)?;
+    for i in 0usize..ends.conditions.len() {
+        for j in 0usize..i {
+            let both = pair(&mut t,b"and",part(&ends.conditions,i),part(&ends.conditions,j))?;
+            let never = unary(&mut t,b"not",both)?;
+            push(&mut list,never)?;
+        }
+        let claim = pair(&mut t,b"=>",part(&ends.conditions,i),part(&ends.claims,i))?;
+        push(&mut list,claim)?;
+    }
+    let all = apply(&mut t,b"and",&list,0,0)?;
+    unary(&mut t,b"not",all)
+}
+
+fn translated(doc: &[u8], ops: &[usize], fetch: u64, problem: &mut Vec<u8>) -> Option<()> uses alloc {
+    if ops.len() < 2 || ops.len() >= 200 { let bad = refuse(&mut problem,b"missing instruction")?; return None; }
+    let marker = items(&doc,ops[0])?;
+    if marker.len() != 3 { return None; }
+    let space = word(&doc,marker[0])?;
+    let at = natural(&doc,marker[1])?;
+    let length = natural(&doc,marker[2])?;
+    if !equal(&space,b"ram") || at != fetch || length != 4 {
+        let bad = refuse(&mut problem,b"wrong fetch")?;
+        return None;
+    }
+    Some(())
+}
+
+fn helpers(doc: &[u8], ops: &[usize]) -> Option<usize> uses alloc {
+    let mut count = 0usize;
+    if ops.len() == 0 { return None; }
+    for i in 1usize..ops.len() {
+        if i >= ops.len() { return None; }
+        let op = items(&doc,ops[i])?;
+        if op.len() == 0 { return None; }
+        let name = word(&doc,op[0])?;
+        if equal(&name,b"CALLOTHER") { if count == usize::MAX { return None; } count = count+1; }
+    }
+    Some(count)
+}
+
+fn judged(s: &mut Session, b: &Bank, doc: &[u8], e: &Effect, division: &[usize], key: usize, clear: usize,
+        v: &mut Verdict, ends: &mut Ends) -> Option<()> uses alloc,io {
+    if b.starts.len() != 78 { return None; }
+    if equal(&doc,b"null") { let bad = refuse(&mut v.problem,b"missing instruction")?; return None; }
+    if e.problem.len() > 0 { let bad = refuse(&mut v.problem,&e.problem)?; return None; }
+    if clear > 128 { return None; }
+    let ops = items(&doc,0)?;
+    translated(&doc,&ops,e.address,&mut v.problem)?;
+    let mut p = begin(&mut s.terms)?;
+    execute(&mut s,&b,&mut p,&mut v.problem,&doc,&ops,1,&e,&division,key,clear,&mut ends,200)?;
+    let bad = counterexample(&mut s.terms,&ends)?;
+    let wrong = [bad];
+    let verdict = decide(&mut s,&wrong,60000)?;
+    if verdict == 2 { let open = refuse(&mut v.problem,b"undecided instruction")?; return None; }
+    v.differs = verdict == 1;
+    v.counterexample = bad;
+    if ops.len() == 0 { return None; }
+    v.operations = ops.len()-1;
+    v.paths = ends.conditions.len();
+    let count = helpers(&doc,&ops)?;
+    v.extracts = count;
+    Some(())
+}
+
+fn unjudged() -> Verdict {
+    Verdict { problem:vec_new(), differs:false, counterexample:0, operations:0, paths:0, extracts:0 }
+}
+
+fn open_ends() -> Ends { Ends { conditions:vec_new(), claims:vec_new(), written:vec_new() } }
+
+pub fn compare(s: &mut Session, b: &Bank, row: &[u8], e: &Effect, division: &[usize], key: usize, clear: usize) -> Option<Verdict> {
+    let mut v = unjudged();
+    let mut ends = open_ends();
+    let ended = judged(&mut s,&b,&row,&e,&division,key,clear,&mut v,&mut ends);
+    let ok = match ended { Some(_) => true, None => false, };
+    if !ok && v.problem.len() == 0 { return None; }
+    if v.problem.len() == 0 && v.operations == 0 { return None; }
+    Some(v)
+}
+
+// Only the register key is written, and its bits from clear on are those
+// from before the instruction.
+fn isolates(s: &mut Session, ends: &Ends, key: usize, clear: usize, problem: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    let mut right = ends.conditions.len() == 1 && key >= 32 && key < 64;
+    for i in 0usize..ends.written.len() { if (ends.written[i] != 0) != (i == key) { right = false; } }
+    if !right { let bad = refuse(&mut problem,b"unexpected partial write")?; return None; }
+    let known = part(&ends.written,key);
+    if known == 0 || known == usize::MAX || clear > 127 { return None; }
+    let after = extract(&mut s.terms,127,clear,known-1)?;
+    let entry = initial(&mut s.terms,key)?;
+    let before = extract(&mut s.terms,127,clear,entry)?;
+    let same = relation(&mut s.terms,after,before)?;
+    let kept = holds(&mut s,same)?;
+    if !kept { let bad = refuse(&mut problem,b"different p-code upper bits")?; return None; }
+    Some(())
+}
+
+pub fn corrected(s: &mut Session, b: &Bank, row: &[u8], e: &Effect, key: usize, clear: usize) -> Option<Verdict> {
+    let mut v = unjudged();
+    let mut ends = open_ends();
+    let none: Vec<usize> = vec_new();
+    let ended = judged(&mut s,&b,&row,&e,&none,key,0,&mut v,&mut ends);
+    let ok = match ended { Some(_) => true, None => false, };
+    if !ok {
+        if v.problem.len() == 0 { return None; }
+        return Some(v);
+    }
+    let kept = isolates(&mut s,&ends,key,clear,&mut v.problem);
+    let isolated = match kept { Some(_) => true, None => false, };
+    if isolated {
+        if v.differs { return compare(&mut s,&b,&row,&e,&none,key,clear); }
+        let ok = append(&mut v.problem,b"expected an incomplete upper write");
+        if !ok { return None; }
+    }
+    if v.problem.len() == 0 { return None; }
+    Some(v)
+}
+
+// The operator of a term, or nothing for a leaf.
+fn operator(t: &Terms, a: usize) -> Option<Vec<u8>> uses alloc {
+    if is(&t,a,b"zero_extend") { return std::bytes::copy(b"zero_extend"); }
+    if is(&t,a,b"sign_extend") { return std::bytes::copy(b"sign_extend"); }
+    let names = b"not     and     or      xor     =>      ite     =       distinctbvult   bvule   bvugt   bvuge   bvslt   bvsle   bvsgt   bvsge   bvadd   bvsub   bvmul   bvand   bvor    bvxor   bvnot   bvneg   bvshl   bvlshr  bvashr  concat  extract repeat  ";
+    for k in 0usize..30 {
+        let mut n = 0usize;
+        for i in 0usize..8 { if names[8*k+i] != 32 { n = i+1; } }
+        if n > 8 { return None; }
+        let name = std::bytes::copy(&names[8*k..8*k+n])?;
+        if is(&t,a,&name) { return Some(name); }
+    }
+    None
+}
+
+fn bits(out: &mut Writer, value: [u64;2], count: usize) uses alloc {
+    for i in 0usize..count {
+        let half = if i < 64 { value[0] } else { value[1] };
+        if i < 128 && (half >> ((i%64) as u32)) & 1 == 1 { put(&mut out,b"1"); } else { put(&mut out,b"0"); }
+    }
+}
+
+// One row. Every argument must have its position already.
+fn row_of(t: &Terms, out: &mut Writer, a: usize, positions: &[usize], quotient: usize, division: &[usize]) -> Option<()> uses alloc {
+    let w = width(&t,a)?;
+    if is(&t,a,b"literal") {
+        put(&mut out,b"[\"literal\",");
+        number(&mut out,w as u64);
+        put(&mut out,b",\"");
+        let value = constant(&t,a)?;
+        bits(&mut out,value,if w == 0 { 1usize } else { w });
+        put(&mut out,b"\"]");
+        return Some(());
+    }
+    if a == quotient && division.len() == 2 {
+        put(&mut out,b"[\"bvudiv\",64,");
+        let x = part(&positions,division[0]);
+        let y = part(&positions,division[1]);
+        if x == usize::MAX || y == usize::MAX { return None; }
+        number(&mut out,x as u64);
+        put(&mut out,b",");
+        number(&mut out,y as u64);
+        put(&mut out,b"]");
+        return Some(());
+    }
+    if is(&t,a,b"input") {
+        put(&mut out,b"[\"input\",");
+        number(&mut out,w as u64);
+        put(&mut out,b"]");
+        return Some(());
+    }
+    let name = operator(&t,a)?;
+    put(&mut out,b"[\"");
+    put(&mut out,&name);
+    put(&mut out,b"\",");
+    number(&mut out,w as u64);
+    for k in 0usize..arity(&t,a) {
+        let c = argument(&t,a,k)?;
+        let at = part(&positions,c);
+        if at == usize::MAX { return None; }
+        put(&mut out,b",");
+        number(&mut out,at as u64);
+    }
+    let taken = equal(&name,b"extract");
+    if taken || equal(&name,b"zero_extend") || equal(&name,b"sign_extend") || equal(&name,b"repeat") {
+        let high = parameter(&t,a,0)?;
+        put(&mut out,b",");
+        number(&mut out,high as u64);
+        if taken {
+            let low = parameter(&t,a,1)?;
+            put(&mut out,b",");
+            number(&mut out,low as u64);
+        }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+// The quotient has no arguments of its own, so its operands go before it.
+pub fn graph(t: &mut Terms, root: usize, division: &[usize]) -> Option<Vec<u8>> {
+    let mut quotient = usize::MAX;
+    if division.len() == 2 {
+        let found = variable(&mut t,b"quotient",64)?;
+        quotient = found;
+    }
+    let roots = [root];
+    let order = cone(&mut t,&roots)?;
+    let mut positions: Vec<usize> = vec_new();
+    for i in 0usize..size(&t) { push(&mut positions,usize::MAX)?; }
+    let mut out = writer();
+    put(&mut out,b"[[");
+    let mut next = 0usize;
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let a = order[i];
+        for k in 0usize..3 {
+            let mut c = a;
+            if k < 2 { if a == quotient { c = part(&division,k); } else { c = usize::MAX; } }
+            if c != usize::MAX {
+                if c >= positions.len() || next == usize::MAX { return None; }
+                if positions[c] == usize::MAX {
+                    if next > 0 { put(&mut out,b","); }
+                    row_of(&t,&mut out,c,&positions,quotient,&division)?;
+                    if c >= positions.len() { return None; }
+                    positions[c] = next;
+                    next = next+1;
+                }
+            }
+        }
+    }
+    // The proposition must be the last row.
+    if next == 0 || part(&positions,root) != next-1 { return None; }
+    put(&mut out,b"]]\n");
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}

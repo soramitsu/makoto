@@ -33,7 +33,7 @@ The section below concerns the earlier collected-first executable.
 
 ## Independent ARM64 qualification
 
-This [replay](qualify_collected.py) checks the retained Darwin chain
+This [replay](qualify_collected.sh) checks the retained Darwin chain
 and the same batch body in the slice links. Lean follows the measured
 closure through its return or entry into Rust's assertion handler.
 The external instruction check follows the calling wrapper, the private
@@ -93,6 +93,8 @@ work=$(mktemp -d)
 python3.12 -m venv "$work/solver"
 py="$work/solver/bin/python"
 "$py" -m pip install z3-solver==5.5.0.0 capstone==5.0.9 unicorn==2.1.4 pypcode==4.1.0
+sh formal/native/selfhost.sh --prepare snapshot "$work/driver"
+export MAKOTO_DRIVER="$work/driver"
 site=$("$py" -c 'import os, unicorn; print(os.path.dirname(os.path.dirname(unicorn.__file__)))')
 sh "$d/isa_checks/tools.sh" "$work/tools"
 sh "$d/pcode_effects/engine.sh" "$site/pypcode" "$work/engine"
@@ -104,8 +106,9 @@ sh "$d/isa_checks/handler.sh" "$Z3" "$work/tools"
 commit=329d5009fe33afcf6fa2cda0e52c1c1ed3d8a1d8
 sail="$work/instrs64.sail"
 curl -fL "https://raw.githubusercontent.com/rems-project/sail-arm/$commit/arm-v9.4-a/src/instrs64.sail" -o "$sail"
-"$py" -OB "$d/qualify_collected.py" --evidence "$e" \
-  --tools "$TOOLS" --lean-bin "$LEAN_BIN" --output "$work/run" --sail "$sail"
+PYTHON="$py" ISA_TOOLS="$work/tools" sh "$d/qualify_collected.sh" --evidence "$e" \
+  --tools "$TOOLS" --lean-bin "$LEAN_BIN" --output "$work/run" --z3 "$Z3" \
+  --unicorn-sdk "$site/unicorn" --sail "$sail" --engine "$work/engine"
 ```
 
 `summary.json` identifies the receipt, chain file, batch and four
