@@ -1,0 +1,532 @@
+mod note;
+mod listing;
+mod cells;
+mod links;
+mod summary;
+mod blocks;
+mod flow;
+mod runtime;
+mod pointers;
+mod calls;
+
+// Read the LLVM listings of the model and of the runtime in one folder.
+//
+//   semantics_extract flow pinned|extracted FOLDER OUTPUT
+//   semantics_extract bits pinned|extracted FOLDER OUTPUT
+//   semantics_extract symbols pinned|extracted FOLDER OUTPUT
+//
+// The first form writes the control flow certificate that SemanticsCheck.lean
+// reads and prints what it covers. The second writes the calls of the bit
+// primitives and prints where result descriptors go. The third writes the
+// symbols in the order of the certificate and prints their summaries. Pinned
+// listings must have the digests of the qualified build.
+use std::byte_pool::Pool;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::ordered;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use blocks::blocks;
+use cells::Cells;
+use calls::sites;
+use cells::lifetimes;
+use flow::Stats;
+use flow::certificate;
+use flow::count;
+use flow::no_stats;
+use listing::Listing;
+use listing::call_count;
+use listing::index;
+use note::filled;
+use note::refuse;
+use pointers::Counts;
+use pointers::combined;
+use pointers::forwarded;
+use pointers::receivers;
+use pointers::vectors;
+use runtime::Reach;
+use runtime::reach;
+use summary::Summary;
+use summary::summaries;
+
+// The listing of the model and those of the runtime, with the digests of
+// the qualified build.
+fn file(i: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if i == 0 { put(&mut out,b"armv9.ll"); }
+    if i == 1 { put(&mut out,b"cJSON.c.ll"); }
+    if i == 2 { put(&mut out,b"elf.c.ll"); }
+    if i == 3 { put(&mut out,b"rts.c.ll"); }
+    if i == 4 { put(&mut out,b"sail.c.ll"); }
+    if i == 5 { put(&mut out,b"sail_config.c.ll"); }
+    if i == 6 { put(&mut out,b"sail_failure.c.ll"); }
+    finish(out)
+}
+
+fn pin(i: usize) -> [u8;64] {
+    if i == 0 { b"8d91f21c8503f47c95eb1362e513fc6ac81464ada3f5f2ee127107d496e8ef9d" }
+    else if i == 1 { b"eeb9ec750c3bb35b526d2342062a66eb161260c7149daca4c11e2edb048ad716" }
+    else if i == 2 { b"cf014076c8b184f0a5ed9a201e1357643cacd2eedb2909932f5add2565c34daf" }
+    else if i == 3 { b"c86595f6137124cf887496ef7ab4103f9336797d96f67967c30358792ff132d8" }
+    else if i == 4 { b"92ccf522b662353e4a76f6dd53cddb674454dc2c145aae916bafb2173ca19a81" }
+    else if i == 5 { b"40a91ab8a460ecde2c10f7522c801346ca62d1336e0f82c7865aedce132d8b9f" }
+    else { b"8ee184d2d2c54af090e5e169541e734c1f63b08024a6b5734e454256953a7024" }
+}
+
+fn load(folder: &[u8], i: usize, check: bool) -> Option<Vec<u8>> uses alloc,fs,io {
+    let name = file(i)?;
+    let path = match std::path::join(&folder,&name) { Ok(x) => x, Err(_) => { return None; }, };
+    match std::fs::read(&path,367001600) {
+        Ok(text) => {
+            let stamp = std::sha256::hex(&text);
+            let want = pin(i);
+            if check && !equal(&stamp,&want) {
+                eprint_bytes(b"different intermediate code ");
+                eprint_bytes(&name);
+                eprint_bytes(b"\n");
+                return None;
+            }
+            Some(text)
+        },
+        Err(_) => {
+            eprint_bytes(b"cannot read ");
+            eprint_bytes(&name);
+            eprint_bytes(b"\n");
+            None
+        },
+    }
+}
+
+fn word(out: &mut Writer, n: usize) uses alloc {
+    let bytes = [(n & 255) as u8,((n >> 8) & 255) as u8,((n >> 16) & 255) as u8,((n >> 24) & 255) as u8];
+    put(&mut out,&bytes);
+}
+
+fn symbols_digest(s: &Summary) -> Option<[u8;64]> uses alloc {
+    let mut out = writer();
+    for i in 0usize..s.order.len() {
+        if i > 0 { put(&mut out,b"\n"); }
+        let name = entry(&s.names,s.order[i])?;
+        put(&mut out,&name);
+    }
+    let text = finish(out)?;
+    let stamp = std::sha256::hex(&text);
+    Some(stamp)
+}
+
+// The rows of the summary, then a certificate or a zero for each symbol.
+fn flow_file(text: &[u8], funcs: &Listing, cells: &Cells, s: &Summary, stats: &mut Stats) -> Option<Vec<u8>>
+    uses alloc,io
+{
+    let mut out = writer();
+    word(&mut out,s.rows.len());
+    for i in 0usize..s.rows.len() {
+        let r = s.rows[i];
+        word(&mut out,r[0]);
+        word(&mut out,r[1]);
+        let flags = [(r[2] & 1) as u8,(r[3] & 1) as u8,(r[4] & 1) as u8];
+        put(&mut out,&flags);
+    }
+    for i in 0usize..s.order.len() {
+        let id = s.order[i];
+        if id >= s.role.len() { return None; }
+        if s.role[id] != 1 { word(&mut out,0); continue; }
+        if id >= funcs.bodies.len() { return None; }
+        let span = funcs.bodies[id];
+        if span[0] > span[1] || span[1] > text.len() { return None; }
+        let name = entry(&s.names,id)?;
+        let calls = call_count(&text[span[0]..span[1]]);
+        if calls != direct(&text[span[0]..span[1]]) || !plain(&text[span[0]..span[1]]) {
+            refuse(b"indirect call ",&name);
+            return None;
+        }
+        let b = blocks(&text[span[0]..span[1]],&cells,&s,id)?;
+        let part = certificate(&mut stats,&b,&name,&s.rows,i)?;
+        put(&mut out,&part);
+        count(&mut stats,11,calls)?;
+    }
+    finish(out)
+}
+
+// Calls with a plain target.
+fn direct(body: &[u8]) -> usize {
+    let mut n = 0usize;
+    let mut p = 0usize;
+    while p < body.len()
+        invariant n <= p
+        decreases body.len()-p
+    {
+        match listing::called(&body,p) {
+            Some(key) => {
+                if key.next <= p { break; }
+                n += 1;
+                p = key.next;
+            },
+            None => { break; },
+        }
+    }
+    n
+}
+
+fn plain(body: &[u8]) -> bool {
+    std::bytes::find(&body,b"invoke ",0) >= body.len() && std::bytes::find(&body,b"callbr ",0) >= body.len() &&
+        std::bytes::find(&body,b"indirectbr ",0) >= body.len()
+}
+
+// Rows of a sorted JSON object with a number for each name.
+struct Rows { names: Pool, values: Vec<usize> }
+
+fn add(rows: &mut Rows, name: &[u8], value: usize) -> Option<()> uses alloc {
+    let id = intern(&mut rows.names,&name)?;
+    if id != rows.values.len() { return None; }
+    note::push(&mut rows.values,value)
+}
+
+// Python leaves out a counter that never moved.
+fn optional(rows: &mut Rows, name: &[u8], value: usize) -> Option<()> uses alloc {
+    if value == 0 { return Some(()); }
+    add(&mut rows,&name,value)
+}
+
+fn put_name(out: &mut Writer, name: &[u8]) uses alloc {
+    put(&mut out,b"\"");
+    put(&mut out,&name);
+    put(&mut out,b"\"");
+}
+
+fn put_rows(out: &mut Writer, rows: &Rows) -> Option<()> uses alloc {
+    let order = ordered(&rows.names)?;
+    put(&mut out,b"{");
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let id = order[i];
+        if id >= rows.values.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let name = entry(&rows.names,id)?;
+        put_name(&mut out,&name);
+        put(&mut out,b":");
+        number(&mut out,rows.values[id] as u64);
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn put_names(out: &mut Writer, names: &[Vec<u8>]) uses alloc {
+    put(&mut out,b"[");
+    for i in 0usize..names.len() {
+        if i > 0 { put(&mut out,b","); }
+        put_name(&mut out,&names[i]);
+    }
+    put(&mut out,b"]");
+}
+
+fn total(rows: &[[usize;5]], k: usize) -> Option<usize> {
+    if k >= 5 { return None; }
+    let mut n = 0usize;
+    for i in 0usize..rows.len() {
+        if n > 1099511627776 || rows[i][k] > 1 { return None; }
+        n = n+rows[i][k];
+    }
+    Some(n)
+}
+
+fn numbers(stats: &Stats, funcs: &Listing, cells: &Cells, s: &Summary) -> Option<Rows> uses alloc {
+    let mut rows = Rows { names: pool(), values: vec_new() };
+    let c = stats.counts;
+    let mut functions = 0usize;
+    let mut external = 0usize;
+    for i in 0usize..s.role.len() {
+        if functions > 1099511627776 || external > 1099511627776 { return None; }
+        if s.role[i] == 1 { functions += 1; }
+        if s.role[i] == 2 { external += 1; }
+    }
+    let mut pairs = 0usize;
+    let mut owners = 0usize;
+    let mut most = 0usize;
+    for i in 0usize..cells.owned.len() {
+        let n = cells.owned[i];
+        if pairs > 1099511627776 || owners > 1099511627776 { return None; }
+        if n > 0 { pairs += 1; }
+        if n > 1 {
+            owners += 1;
+            if n-1 > most { most = n-1; }
+        }
+    }
+    let mut decoders = 0usize;
+    for i in 0usize..s.decoder.len() {
+        if decoders > 1099511627776 { return None; }
+        if s.decoder[i] { decoders += 1; }
+    }
+    let mut rank = 0usize;
+    for i in 0usize..s.rows.len() { if s.rows[i][0] > rank { rank = s.rows[i][0]; } }
+    if functions > 0 {
+        add(&mut rows,b"blocks",c[0])?;
+        add(&mut rows,b"edges",c[1])?;
+        add(&mut rows,b"guards",c[2])?;
+        add(&mut rows,b"events",c[3])?;
+        add(&mut rows,b"calls",c[11])?;
+        add(&mut rows,b"maxUnwind",c[12])?;
+    }
+    optional(&mut rows,b"resets",c[4])?;
+    optional(&mut rows,b"operands",c[5])?;
+    optional(&mut rows,b"raises",c[6])?;
+    optional(&mut rows,b"callsMayThrow",c[7])?;
+    optional(&mut rows,b"catches",c[8])?;
+    optional(&mut rows,b"cleanupCalls",c[9])?;
+    optional(&mut rows,b"pendingBlocks",c[10])?;
+    add(&mut rows,b"definitions",funcs.bodies.len())?;
+    add(&mut rows,b"functions",functions)?;
+    add(&mut rows,b"external",external)?;
+    add(&mut rows,b"decoders",decoders)?;
+    add(&mut rows,b"startupPairs",pairs)?;
+    add(&mut rows,b"owners",owners)?;
+    add(&mut rows,b"maxCells",most)?;
+    add(&mut rows,b"rank",rank)?;
+    add(&mut rows,b"throws",total(&s.rows,2)?)?;
+    add(&mut rows,b"cleanup",total(&s.rows,3)?)?;
+    Some(rows)
+}
+
+fn types(cells: &Cells) -> Option<Rows> uses alloc {
+    let mut counts = filled(size(&cells.kinds),0)?;
+    for i in 0usize..cells.kind.len() {
+        let k = cells.kind[i];
+        if k >= counts.len() || counts[k] > 1099511627776 { return None; }
+        counts[k] = counts[k]+1;
+    }
+    let mut rows = Rows { names: pool(), values: vec_new() };
+    for k in 0usize..counts.len() {
+        if k >= counts.len() { return None; }
+        let name = entry(&cells.kinds,k)?;
+        optional(&mut rows,&name,counts[k])?;
+    }
+    Some(rows)
+}
+
+fn report(stats: &Stats, funcs: &Listing, cells: &Cells, s: &Summary, r: &Reach, flow: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out = writer();
+    let stamp = std::sha256::hex(&flow);
+    let known = symbols_digest(&s)?;
+    let kinds = types(&cells)?;
+    let values = numbers(&stats,&funcs,&cells,&s)?;
+    put(&mut out,b"{\"cells\":");
+    put_rows(&mut out,&kinds)?;
+    put(&mut out,b",\"flow\":\"");
+    put(&mut out,&stamp);
+    put(&mut out,b"\",\"runtime\":{\"indirect\":");
+    put_names(&mut out,&r.indirect);
+    put(&mut out,b",\"leaves\":");
+    put_names(&mut out,&r.leaves);
+    put(&mut out,b",\"reachable\":");
+    number(&mut out,r.count as u64);
+    put(&mut out,b"},\"stats\":");
+    put_rows(&mut out,&values)?;
+    put(&mut out,b",\"symbols\":\"");
+    put(&mut out,&known);
+    put(&mut out,b"\"}\n");
+    finish(out)
+}
+
+// The functions without a body here that a decoder reaches.
+fn entries(s: &Summary) -> Option<Pool> uses alloc {
+    let mut out = pool();
+    for i in 0usize..s.role.len() {
+        if s.role[i] == 2 && i < s.decoder.len() && s.decoder[i] {
+            let name = entry(&s.names,i)?;
+            intern(&mut out,&name)?;
+        }
+    }
+    Some(out)
+}
+
+fn push_text(rows: &mut Vec<Vec<u8>>, text: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,text);
+    Some(())
+}
+
+fn put_counts(out: &mut Writer, c: &Counts) -> Option<()> uses alloc {
+    let order = ordered(&c.names)?;
+    put(&mut out,b"{");
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let id = order[i];
+        if id >= c.values.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let name = entry(&c.names,id)?;
+        put_name(&mut out,&name);
+        put(&mut out,b":");
+        number(&mut out,c.values[id] as u64);
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+// The names of the closure in order. A name with two bodies is refused.
+fn put_closure(out: &mut Writer, names: &Pool, twice: &[bool], closure: &[usize]) -> Option<()> uses alloc,io {
+    let mut inside = pool();
+    for i in 0usize..closure.len() {
+        if closure[i] >= twice.len() { return None; }
+        if twice[closure[i]] { refuse(b"ambiguous definition",b""); return None; }
+        let name = entry(&names,closure[i])?;
+        intern(&mut inside,&name)?;
+    }
+    let order = ordered(&inside)?;
+    put(&mut out,b"[");
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let name = entry(&inside,order[i])?;
+        put_name(&mut out,&name);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn put_fields(out: &mut Writer, fields: [usize;2]) uses alloc {
+    put(&mut out,b"{");
+    if fields[0] > 0 {
+        put(&mut out,b"\"length\":");
+        number(&mut out,fields[0] as u64);
+        if fields[1] > 0 { put(&mut out,b","); }
+    }
+    if fields[1] > 0 {
+        put(&mut out,b"\"payloadReads\":");
+        number(&mut out,fields[1] as u64);
+    }
+    put(&mut out,b"}");
+}
+
+fn write(target: &[u8], data: &[u8]) -> Option<()> uses fs,io {
+    match std::fs::write_new(&target,&data) {
+        Ok(_) => Some(()),
+        Err(_) => { eprint_bytes(b"cannot write the table\n"); None },
+    }
+}
+
+// The certificate of the control flow in one file and its statistics.
+fn control(texts: &[Vec<u8>], target: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    if texts.len() < 1 { return None; }
+    let funcs = index(&texts[0])?;
+    let cells = lifetimes(&texts[0],&funcs)?;
+    let s = summaries(&texts[0],&funcs,&cells)?;
+    let known = entries(&s)?;
+    let r = reach(&texts[1..texts.len()],&known)?;
+    let mut stats = no_stats();
+    let data = flow_file(&texts[0],&funcs,&cells,&s,&mut stats)?;
+    if stats.counts[4] != cells.owner.len() { refuse(b"incomplete reset projection",b""); return None; }
+    let doc = report(&stats,&funcs,&cells,&s,&r,&data)?;
+    write(&target,&data)?;
+    Some(doc)
+}
+
+// The symbols of the model in order, one per line without a final newline,
+// and a row for each with its rank, cells and three flags.
+fn symbols(text: &[u8], target: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let funcs = index(&text)?;
+    let cells = lifetimes(&text,&funcs)?;
+    let s = summaries(&text,&funcs,&cells)?;
+    let mut names = writer();
+    for i in 0usize..s.order.len() {
+        if i >= s.order.len() { return None; }
+        if i > 0 { put(&mut names,b"\n"); }
+        let name = entry(&s.names,s.order[i])?;
+        put(&mut names,&name);
+    }
+    let table = finish(names)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..s.rows.len() {
+        if i >= s.rows.len() { return None; }
+        let row = s.rows[i];
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        for k in 0usize..5usize {
+            if k > 0 { put(&mut out,b","); }
+            number(&mut out,row[k] as u64);
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]\n");
+    let doc = finish(out)?;
+    write(&target,&table)?;
+    Some(doc)
+}
+
+fn push_listing(rows: &mut Vec<Listing>, row: Listing) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,row);
+    Some(())
+}
+
+// The calls of the bit primitives in one file, and where the scratch cells
+// and the result descriptors go.
+fn bits(texts: &[Vec<u8>], target: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let mut lists: Vec<Listing> = vec_new();
+    for i in 0usize..texts.len() {
+        let one = index(&texts[i])?;
+        push_listing(&mut lists,one)?;
+    }
+    if lists.len() < 1 || texts.len() < 1 { return None; }
+    let cells = vectors(&texts[0],&lists[0])?;
+    let first = receivers(&texts[0],&lists[0],&cells)?;
+    let all = combined(&lists)?;
+    let graph = forwarded(&texts,&all,&first.calls.names)?;
+    let mut out = writer();
+    put(&mut out,b"{\"calls\":");
+    put_counts(&mut out,&first.calls)?;
+    put(&mut out,b",\"forwarding\":{\"calls\":");
+    put_counts(&mut out,&graph.calls)?;
+    put(&mut out,b",\"closure\":");
+    put_closure(&mut out,&all.names,&all.twice,&graph.closure)?;
+    put(&mut out,b",\"fields\":");
+    put_fields(&mut out,graph.fields);
+    let table = sites(&texts[0],&lists[0],&cells)?;
+    put(&mut out,b"},\"loads\":");
+    number(&mut out,first.loads as u64);
+    put(&mut out,b",\"scratch\":");
+    number(&mut out,size(&cells) as u64);
+    put(&mut out,b",\"uses\":");
+    put_counts(&mut out,&table.used)?;
+    put(&mut out,b"}\n");
+    let doc = finish(out)?;
+    let rows = std::bytes::concat(&table.rows,b"\n")?;
+    write(&target,&rows)?;
+    Some(doc)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let what = path_argument(1)?;
+    let mode = path_argument(2)?;
+    let check = equal(&mode,b"pinned");
+    if !check && !equal(&mode,b"extracted") { return None; }
+    let folder = path_argument(3)?;
+    let target = path_argument(4)?;
+    if equal(&what,b"symbols") {
+        let model = load(&folder,0,check)?;
+        return symbols(&model,&target);
+    }
+    let mut texts: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..7usize {
+        let text = load(&folder,i,check)?;
+        push_text(&mut texts,text)?;
+    }
+    if equal(&what,b"flow") { return control(&texts,&target); }
+    if equal(&what,b"bits") { return bits(&texts,&target); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

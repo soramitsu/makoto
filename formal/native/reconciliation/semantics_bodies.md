@@ -104,7 +104,7 @@ listed as open.
 
 ```sh
 e=target/services-02
-python3.12 -OBS formal/native/reconciliation/semantics_bodies.py \
+sh formal/native/reconciliation/semantics_bodies.sh \
   --semantics "$e/qualification-semantics-20261222" \
   --model "$e/armv9-policy-20261222/armv9.c" \
   --sail "$e/qualification-sail-20261221/inputs/new/arm-v9.4-a/src" \
@@ -115,5 +115,5 @@ The driver builds its Makoto readers with `KAMOTSU`, which has to come from
 this checkout. Replace `--lean` and `--out` by `--archive FOLDER` to check a
 recorded run without Lean. The driver rejects 10 malformed inputs, 9 changed bodies and 9
 changed statements, each at a named place. The decoder modules are compiled
-by [semantics_threaded.py](semantics_threaded.py), because they use the
+by [semantics_threaded.sh](semantics_threaded.sh), because they use the
 earlier 293-module closure.

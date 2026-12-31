@@ -1,0 +1,112 @@
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+
+pub fn refuse(message: &[u8], name: &[u8]) {
+    eprint_bytes(&message);
+    if name.len() > 0 {
+        eprint_bytes(b"b'");
+        eprint_bytes(&name);
+        eprint_bytes(b"'");
+    }
+    eprint_bytes(b"\n");
+}
+
+pub fn push(rows: &mut Vec<usize>, n: usize) -> Option<()> {
+    let before = rows.len();
+    if before == usize::MAX { return None; }
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,n);
+    if rows.len() != before+1 { return None; }
+    Some(())
+}
+
+pub fn push_pair(rows: &mut Vec<[usize;2]>, row: [usize;2]) -> Option<()> {
+    let before = rows.len();
+    if before == usize::MAX { return None; }
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,row);
+    if rows.len() != before+1 { return None; }
+    Some(())
+}
+
+pub fn push_mark(rows: &mut Vec<bool>, value: bool) -> Option<()> {
+    let before = rows.len();
+    if before == usize::MAX { return None; }
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,value);
+    if rows.len() != before+1 { return None; }
+    Some(())
+}
+
+pub fn filled(n: usize, value: usize) -> Option<Vec<usize>> {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..n { push(&mut out,value)?; }
+    if out.len() != n { return None; }
+    Some(out)
+}
+
+pub fn marks(n: usize) -> Option<Vec<bool>> {
+    let mut out: Vec<bool> = vec_new();
+    for i in 0usize..n { push_mark(&mut out,false)?; }
+    if out.len() != n { return None; }
+    Some(out)
+}
+
+pub fn decimal(text: &[u8]) -> Option<usize> {
+    if text.len() == 0 || text.len() > 18 { return None; }
+    let mut n = 0usize;
+    for i in 0usize..text.len() {
+        let c = text[i];
+        if c < 48 || c > 57 || n > 100000000000000000 { return None; }
+        n = n*10+(c-48) as usize;
+    }
+    Some(n)
+}
+
+pub fn literal(text: &[u8]) -> Option<Vec<u8>> {
+    let mut single = false;
+    let mut double = false;
+    for i in 0usize..text.len() {
+        if text[i] == 39 { single = true; }
+        if text[i] == 34 { double = true; }
+    }
+    let quote = if single && !double { 34u8 } else { 39u8 };
+    let hex = b"0123456789abcdef";
+    let mut out = writer();
+    let mark = [quote];
+    put(&mut out,&mark);
+    for i in 0usize..text.len() {
+        let c = text[i];
+        if c == quote || c == 92 {
+            let pair = [92u8,c];
+            put(&mut out,&pair);
+        } else if c >= 32 && c < 127 {
+            let one = [c];
+            put(&mut out,&one);
+        } else if c == 9 {
+            put(&mut out,b"\\t");
+        } else if c == 10 {
+            put(&mut out,b"\\n");
+        } else if c == 13 {
+            put(&mut out,b"\\r");
+        } else {
+            let code = [92u8,120,hex[(c >> 4) as usize],hex[(c & 15) as usize]];
+            put(&mut out,&code);
+        }
+    }
+    put(&mut out,&mark);
+    let done = finish(out)?;
+    if done.len() < 2 { return None; }
+    Some(done)
+}
+
+pub fn refuse_line(message: &[u8], text: &[u8]) {
+    eprint_bytes(&message);
+    eprint_bytes(b"b");
+    match literal(&text) { Some(out) => { eprint_bytes(&out); }, None => (), }
+    eprint_bytes(b"\n");
+}
