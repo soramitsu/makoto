@@ -184,7 +184,8 @@ Other replays can source the [model functions](model_probe.sh). The file only
 defines functions. Its first comment lists the variables to set. The functions
 are `probe_model`, `probe_runtime`, `probe_instrument`, `probe_adapter`,
 `probe_object` and `probe_steps`. Each one stops at its first failed step, also in a
-condition. The [failure test](model_probe_test.sh) breaks every step in turn.
+condition. The [failure test](model_probe_test.sh) breaks every step in turn
+and replaces each program by one that prints nothing and ends with status 0.
 
 The [segment functions](segment_host.sh) compute the inputs, the schedule and
 the predicted states of every run. [The run functions](retail_host.sh) execute

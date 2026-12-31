@@ -126,7 +126,8 @@ build_observer() {
     folder=$2
     proof_reader sail_library
     SAIL_LIBRARY=$reader sh "$here/sail_library/stage.sh" "$packet/inputs/releases/sail-0.19.tbz" "$folder/lib" \
-        >/dev/null || proof_die 'different bytes for sail-0.19.tbz or staging failure'
+        >"$work/reply" || proof_die 'different bytes for sail-0.19.tbz or staging failure'
+    [ -s "$work/reply" ] || proof_die 'no answer from sail_library'
     cp "$1" "$folder/armv9.c"
     probe_observer "$folder" "$folder/lib" regenerated continuous
     probe_digests "$folder" "$work/files"

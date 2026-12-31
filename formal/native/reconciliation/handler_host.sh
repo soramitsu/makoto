@@ -41,8 +41,9 @@ handler_scope() {
     export SAIL_LIBRARY
     mkdir "$work/tmp/runtime"
     [ ! -L "$1" ] || proof_die 'linked Sail archive'
-    sh "$here/sail_library/stage.sh" "$1" "$work/tmp/runtime/lib" >/dev/null ||
+    sh "$here/sail_library/stage.sh" "$1" "$work/tmp/runtime/lib" >"$work/tmp/reply" ||
         proof_die 'different bytes for sail-0.19.tbz or staging failure'
+    [ -s "$work/tmp/reply" ] || proof_die 'no answer from sail_library'
     for i in 0 1; do
         name=$(jq -r ".helpers[$i]" "$work/tmp/scope")
         jq -ej ".[$i]" "$work/tmp/references" >"$work/tmp/reference" || proof_die 'missing runtime reference'
