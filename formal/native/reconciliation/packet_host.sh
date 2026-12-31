@@ -34,7 +34,7 @@ packet_record() {
     packet_text=$(mktemp "$work/refusal.XXXXXXXX")
     packet_said=$(mktemp "$work/answer.XXXXXXXX")
     "$@" >"$packet_said" 2>"$packet_text" || packet_code=$?
-    cat "$packet_said"
+    cat "$packet_said" || exit 1
     cat "$packet_text" >&2
     if [ "$packet_code" != 0 ]; then
         [ -s "$packet_text" ] || printf 'malformed record for %s %s\n' "${1##*/}" "$2" >&2
