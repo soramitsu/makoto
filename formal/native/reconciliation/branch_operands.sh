@@ -46,7 +46,8 @@ observe() {
     branch_canonical "$work/options" "$work/notice"
     proof_call "$work/reply" branch_archive notice "$work/notice"
     cat "$work/reply"
-    lean=$(CDPATH='' cd -- "$(get lean-bin)" && pwd -P)
+    lean=$(get lean-bin)
+    lean=$(CDPATH='' cd -- "$lean" && pwd -P)
     cache=$(get trusted-objects)
     if [ -n "$cache" ]; then
         mkdir "$work/warm"
@@ -141,18 +142,22 @@ fi
 
 out=$(get out)
 if [ -e "$out" ] || [ -L "$out" ]; then echo '--out must be a new directory' >&2; exit 2; fi
-version=$("$(get lean-bin)/lean" --version)
+tools=$(get lean-bin)
+version=$("$tools/lean" --version)
 "$archive" version "$version" >/dev/null
 if [ -n "$sail" ]; then
-    "$archive" observations "$(get bundle)/arm64/observations.json" >"$work/observations"
+    folder=$(get bundle)
+    "$archive" observations "$folder/arm64/observations.json" >"$work/observations"
     terms=${BRANCH_TERMS:-$(build branch_terms)}
-    project "$sail" "$(get snapshot)" fresh project >"$work/projection"
+    model=$(get snapshot)
+    project "$sail" "$model" fresh project >"$work/projection"
     jq -acS '.[0]' "$work/projection" >"$work/generated"
     jq -acS '.[1]' "$work/projection" >"$work/metadata"
     "$archive" source "$here" "$work/generated" >"$source"
     "$archive" metadata "$work/metadata" >"$work/data/inputs.json"
 else
-    "$archive" extension "$here" "$(get extension)" >"$source"
+    calls=$(get extension)
+    "$archive" extension "$here" "$calls" >"$source"
 fi
 "$archive" modules "$here" "$work/options" "$source" >"$work/modules"
 observe

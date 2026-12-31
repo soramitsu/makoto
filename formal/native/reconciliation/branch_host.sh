@@ -150,7 +150,8 @@ branch_replay() {
     branch_canonical "$1" "$work/tmp/sources"
     proof_call "$work/tmp/plan" kernel_bundle plan "$work/tmp/sources" "$2"
     cp "$work/tmp/plan" "$2/plan"
-    sh "$here/kernel_bundle/collect.sh" "$2" "$lean" "$3" "${5:-262144}" "$(jq length "$1")" ||
+    total=$(jq length "$1") || exit 1
+    sh "$here/kernel_bundle/collect.sh" "$2" "$lean" "$3" "${5:-262144}" "$total" ||
         proof_die 'incomplete kernel replay'
     proof_call "$4" carry_audit reports "$2" "$work/tmp/sources" "$2/complete"
 }
@@ -199,7 +200,8 @@ branch_extension() {
     branch_canonical "$2" "$work/tmp/second"
     proof_call "$work/tmp/reply" branch_tables reports "$work/tmp/first"
     proof_call "$work/tmp/count" memory_reports verify "$work/tmp/second"
-    proof_call "$work/tmp/reply" memory_archive dependency "$(cat "$work/tmp/count")" "$work/tmp/second"
+    total=$(cat "$work/tmp/count") || exit 1
+    proof_call "$work/tmp/reply" memory_archive dependency "$total" "$work/tmp/second"
 }
 
 # branch_ledger REPORTS REASON
@@ -314,7 +316,7 @@ branch_parse() {
 branch_project() {
     [ -s "$work/manifest" ] || proof_call "$work/manifest" branch_routes manifest
     echo '[]' >"$work/tmp/rows"
-    helpers=$(jq -r '.[1] | keys_unsorted[]' "$work/manifest")
+    helpers=$(jq -r '.[1] | keys_unsorted[]' "$work/manifest") || exit 1
     for name in $helpers; do
         jq -ej --arg k "$name" '.[$k]' "$1" >"$work/tmp/helper" || proof_die "missing helper $name"
         branch_parse "$name" "$2" "$work/tmp/helper" "$work/tmp/parsed"
@@ -322,7 +324,8 @@ branch_project() {
             >"$work/tmp/next"
         mv "$work/tmp/next" "$work/tmp/rows"
     done
-    proof_call "$4" branch_routes "$3" "$(jq -r .reset "$1")" "$work/tmp/rows"
+    reset=$(jq -r .reset "$1") || exit 1
+    proof_call "$4" branch_routes "$3" "$reset" "$work/tmp/rows"
 }
 
 # branch_snapshot FILE DIRECTORY unpacks the pinned model as armv9.c.

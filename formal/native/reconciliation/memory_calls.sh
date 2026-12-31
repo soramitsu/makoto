@@ -85,15 +85,17 @@ controls() {
 
 # Bind the prior proof readers, the import graph and the Lean workers.
 observe() {
-    data=$(CDPATH='' cd -- "$(get out)" && pwd -P)
+    data=$(CDPATH='' cd -- "$out" && pwd -P)
     source=$(get extension)
     branch_file "$work/calls" "${source:-$work/generated}" 1048576 'bad memory extension'
     branch_memory "$work/calls" "$work/full" "$work/extension"
     cp "$work/calls" "$data/memory-calls.json"
     count=$(jq length "$work/full")
-    echo "Authenticated $count prior and $(jq length "$work/extension") extension modules."
+    added=$(jq length "$work/extension")
+    echo "Authenticated $count prior and $added extension modules."
     [ -z "$sources_only" ] || return 0
-    lean=$(CDPATH='' cd -- "$(get lean-bin)" && pwd -P)
+    lean=$(get lean-bin)
+    lean=$(CDPATH='' cd -- "$lean" && pwd -P)
     version=$("$lean/lean" --version)
     proof_call "$work/reply" memory_archive version "$version"
     printf '%s' "$version" >"$work/version"
@@ -101,7 +103,7 @@ observe() {
     if [ -n "$objects" ]; then
         cache=$(CDPATH='' cd -- "$objects" && pwd -P)
         branch_cached "$work/full" "$cache"
-        branch_file "$work/logs" "$(get archive)/all-reports.json" 2097152 'missing prior reports'
+        branch_file "$work/logs" "$bundle/all-reports.json" 2097152 'missing prior reports'
         branch_names "$work/full" "$work/names"
         branch_names "$work/logs" "$work/others"
         proof_call "$work/reply" memory_archive cached "$work/names" "$work/others"
@@ -121,8 +123,9 @@ observe() {
     branch_canonical "$work/own" "$work/reports"
     proof_call "$work/count" memory_reports verify "$work/reports"
 }
+bundle=$(get archive)
 if [ -n "$controls" ]; then
-    branch_dependencies "$(get archive)" "$work/base" "$work/full"
+    branch_dependencies "$bundle" "$work/base" "$work/full"
     controls
     finished=yes
     exit 0
@@ -135,7 +138,7 @@ if [ -n "$sail" ]; then
     "$archive" metadata "$work/observations" "$work/terms" >"$work/inputs"
     cp "$work/inputs" "$out/inputs.json"
 fi
-branch_dependencies "$(get archive)" "$work/base" "$work/full"
+branch_dependencies "$bundle" "$work/base" "$work/full"
 observe
 if [ -n "$sources_only" ]; then
     echo 'Skipped kernel replay (--sources-only).'
@@ -143,7 +146,9 @@ if [ -n "$sources_only" ]; then
     exit 0
 fi
 "$archive" reports "$work/reports" >/dev/null
-"$archive" summary "$work/options" "$(cat "$work/version")" "$(cat "$work/count")" >"$work/summary"
+version=$(cat "$work/version")
+count=$(cat "$work/count")
+"$archive" summary "$work/options" "$version" "$count" >"$work/summary"
 cp "$work/reports" "$out/memory-reports.json"
 head -n 1 "$work/summary" >"$out/summary.json"
 tail -n +2 "$work/summary"

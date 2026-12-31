@@ -35,8 +35,10 @@ if [ -n "$cache" ]; then
     echo 'Trusting 827 source-matched objects.'
     trusted=827
 fi
-projection_file "$work/observations" "$(get observations)" 2097152 "$projection_report"
-projection_prior "$(get bundle)"
+source=$(get observations)
+bundle=$(get bundle)
+projection_file "$work/observations" "$source" 2097152 "$projection_report"
+projection_prior "$bundle"
 projection_witnesses "$work/observations" "$work/witnesses"
 projection_sources "$work/witnesses" "$work/sources"
 if [ -n "$cache" ]; then

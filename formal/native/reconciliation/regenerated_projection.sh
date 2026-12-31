@@ -48,10 +48,12 @@ projection_extract "$old" "$new" "$snapshot" "$model" "$library" "$bundle" "$ste
 branch_pinned "$work/record" "$projection_report" 'changed projection'
 mkdir -- "$out"
 cp "$work/record" "$out/observations.json"
-echo "$projection_report $(probe_text "$work/compared")"
+text=$(probe_text "$work/compared")
+echo "$projection_report $text"
 if [ -z "$complete" ]; then finished=yes; exit 0; fi
 projection_complete 'changed inventory'
 cp "$work/inventory" "$out/inventory.json"
 jq -c .totals "$work/tmp/complete" >"$work/tmp/totals"
-echo "$projection_inventory $(probe_text "$work/tmp/totals")"
+text=$(probe_text "$work/tmp/totals")
+echo "$projection_inventory $text"
 finished=yes

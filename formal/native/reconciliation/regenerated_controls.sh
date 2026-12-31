@@ -88,7 +88,8 @@ portable() {
     # Compare the first family member with itself, the comment and the rest.
     input "$data/a" '.family[0]'
     input "$data/b" '.family[1]'
-    for i in 0 2 1 $(jq '.family | range(3; length)' "$work/probes"); do
+    others=$(jq '.family | range(3; length)' "$work/probes")
+    for i in 0 2 1 $others; do
         input "$data/other" ".family[$i]"
         compare "$data/a" "$data/other"
         kind
@@ -114,7 +115,8 @@ portable() {
     input "$data/newer" '.definitions[2] + .definitions[0]'
     proof_call "$work/inventory" compiler_views complete "$data/subset" "$data/older" "$data/newer"
     fact "$(jq -ac '[.added, .removed, .totals]' "$work/inventory")"
-    for i in $(jq '.definitions | range(3; length)' "$work/probes") 1; do
+    others=$(jq '.definitions | range(3; length)' "$work/probes")
+    for i in $others 1; do
         input "$data/other" ".definitions[$i]"
         verdict selected "$data/a" "$data/other"
     done
@@ -148,22 +150,26 @@ portable() {
     done
     i=0
     while [ "$i" -lt "$(count labels)" ]; do
-        verdict token suffix "$(jq -ac "[.labels[$i], \"cleanup_\"]" "$work/probes")"
+        value=$(jq -ac "[.labels[$i], \"cleanup_\"]" "$work/probes")
+        verdict token suffix "$value"
         i=$((i+1))
     done
     i=0
     while [ "$i" -lt "$(count unsafe)" ]; do
-        verdict token strings "$(jq -ac "[.unsafe[$i]]" "$work/probes")"
+        value=$(jq -ac "[.unsafe[$i]]" "$work/probes")
+        verdict token strings "$value"
         jq -ac "[[.unsafe[$i]], [\".done (.lit .unit)\"]]" "$work/probes" >"$data/trees"
         verdict render "$data/trees"
         i=$((i+1))
     done
     i=0
     while [ "$i" -lt "$(count routes)" ]; do
-        verdict token routes "$(jq -ac ".routes[$i] as \$r | [range(64) | \$r]" "$work/probes")"
+        value=$(jq -ac ".routes[$i] as \$r | [range(64) | \$r]" "$work/probes")
+        verdict token routes "$value"
         i=$((i+1))
     done
-    verdict token declare "$(jq -nac '["old", [[], []], [[], []], [range(10) | true], true]')"
+    value=$(jq -nac '["old", [[], []], [[], []], [range(10) | true], true]')
+    verdict token declare "$value"
     answer controls
 }
 
@@ -192,7 +198,8 @@ guard() {
     clause=$(grep -oE '&zSEE, INT64_C\([0-9]+\)' "$work/tmp/row" | sed -n '1s/.*(\([0-9]*\)).*/\1/p')
     [ -n "$clause" ] || proof_die 'missing first dispatch clause'
     jq -ej '.[0][0] | split("CONVERT_OF(sail_int, mach_int)(&zSEE,")[0]' "$work/tmp/cases" >"$work/tmp/head"
-    proof_call "$work/tmp/packet" sail_arguments guard "$work/tmp/head" "$clause" "$(jq -r '.[0][1]' "$work/tmp/cases")"
+    branch=$(jq -r '.[0][1]' "$work/tmp/cases") || exit 1
+    proof_call "$work/tmp/packet" sail_arguments guard "$work/tmp/head" "$clause" "$branch"
     { printf '['; cat "$work/tmp/packet"; printf ']'; } >"$work/tmp/guards"
     proof_call "$work/tmp/reply" hidden_graph guards "$work/tmp/guards"
 }
@@ -229,9 +236,11 @@ emission() {
     { cat "$model"; printf '\nvoid unexpected(void) { KILL(sail_int)(&%s); }\n' "$a"; } >"$work/changed"
     slots "$work/changed"
     rm -f "$work/changed"
-    for group in $(jq -r 'keys_unsorted[]' "$work/groups"); do
-        slice "$model" "$(jq -e --arg k "z__DecodeA64_$group" '.[$k][0]' "$work/index")" \
-            "$(jq -e --arg k "z__DecodeA64_$group" '.[$k][1]' "$work/index")" >"$data/original"
+    groups=$(jq -r 'keys_unsorted[]' "$work/groups")
+    for group in $groups; do
+        first=$(jq -e --arg k "z__DecodeA64_$group" '.[$k][0]' "$work/index")
+        last=$(jq -e --arg k "z__DecodeA64_$group" '.[$k][1]' "$work/index")
+        slice "$model" "$first" "$last" >"$data/original"
         layout "$data/rows" "$data/original" "$group" 1
         jq -ac --slurpfile r "$data/rows" '. + [$r[0] | length]' "$work/sizes" >"$work/next"
         mv "$work/next" "$work/sizes"
@@ -294,9 +303,11 @@ retained() {
     jq -ac '.address as $a | .context as $c |
         [.old[1] != .fresh[1], .sail == .generated, .sail != .prior, $a.current == $a.output,
          $a.current != $a.snapshot, $c.sail == $c.generated, ($c.controls | length)]' "$work/record" >"$work/facts"
-    for key in $(jq -r '.keys[]' "$work/probes"); do
+    keys=$(jq -r '.keys[]' "$work/probes")
+    for key in $keys; do
         jq -acS --arg k "$key" 'del(.[$k])' "$work/record" >"$data/changed"
-        if [ "$(proof_archive digest "$data/changed")" = "$projection_report" ]; then fact false; else fact true; fi
+        pin=$(proof_archive digest "$data/changed")
+        if [ "$pin" = "$projection_report" ]; then fact false; else fact true; fi
     done
     jq -ac --slurpfile r "$work/reports" --slurpfile n "$work/tally" --slurpfile s "$1/summary.json" \
         '[($r[0] | length), $n[0], $s[0].conclusions, .]' "$work/facts" >"$work/next"
