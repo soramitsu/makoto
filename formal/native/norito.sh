@@ -113,6 +113,7 @@ if [ -n "$log" ]; then cp string.log "$stage/"; fi
 "$driver" receipt "$stage" >"$stage/coverage.json"
 mv verification-sources.json "$stage/"
 states=$("$driver" states)
+sh "$native/proof_store.sh" pack "$stage"
 pending=$(mktemp "$out/.coverage.XXXXXXXX")
 cp "$stage/coverage.json" "$pending"
 mv "$pending" "$out/coverage.json"

@@ -66,6 +66,7 @@ if [ -n "$archive" ]; then set -- "$@" "$archive"; fi
 "${PYTHON:-python3}" -IB "$worker" --public-replay "$@"
 "$checker" report "$stage" "$work" "$jobs" > "$tmp/qualification.json"
 cp "$tmp/qualification.json" "$stage/qualification.json"
+sh "$here/../proof_store.sh" pack "$stage"
 [ ! -e "$out/${stage##*/}" ] || exit 1
 mv "$stage" "$out/"
 mv -f "$tmp/qualification.json" "$out/qualification.json"

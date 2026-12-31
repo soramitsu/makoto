@@ -192,6 +192,7 @@ if [[ $portable = 0 ]]; then
     [[ ! -e $base/$generation ]] || exit 1
     "$checker" publish "$stage/normal-effects.json" "$generation" >"$work/receipt"
     count=$(jq -er .core_entries "$work/receipt")
+    sh "$native/proof_store.sh" pack "$stage"
     mv "$stage" "$base/$generation"
     mv "$work/receipt" "$base/normal-effects.json"
     echo "Checked native return and effect obligations for $count Core entries."

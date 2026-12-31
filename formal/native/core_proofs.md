@@ -50,4 +50,15 @@ and extra tokens after the terminator. The previous Python reader
 accepted some malformed deletions. Run `sh formal/native/rup_check/test.sh`
 to compare both implementations and check archive selection.
 
+A new archive stores each proof of about 64 KiB or more as
+`refutation.lrat.gz`. The [storage script](proof_store.sh) compares the
+unpacked bytes with the original before removing it. A replay unpacks
+at most 4 GiB and then runs the same checks. Reports still record the
+digest of the uncompressed proof. Older archives replay unchanged. The
+frame contract, composition and imported frame drivers read each other's
+raw proofs and do not compress them. On APFS and other filesystems with
+cloning, a replayed proof shares disk blocks with the archive. `du` counts
+each clone in full, so it can overstate the space used by `target`.
+To test storage and refusals, run `sh formal/native/proof_store_tests.sh`.
+
 The verifier publishes a new report only after every selected entry passes. A package-wide native claim also needs proofs for all other entries, any reachable runtime helpers and the composition of those results.

@@ -63,6 +63,30 @@ mkdir "$temp/existing"
 ln -s "$second" "$temp/existing/$key"
 MAKOTO_EFFECT_GROUPS=$bin bash "$here/witnesses.sh" "$archive" "$temp/existing"
 test "$(readlink "$temp/existing/$key")" = "$second"
+
+# A finished archive holds large proofs compressed. Index a folder with no
+# raw copy, then replay it through the SAT adapter.
+packed=$temp/packed/proofs-a/Entry
+mkdir -p "$packed" "$temp/packed/unpaired" "$temp/packed/misnamed" "$temp/replayed"
+printf packed >"$packed/problem.cnf"
+printf packed >"$temp/packed/misnamed/problem.cnf"
+: >"$temp/packed/misnamed/refutation.lrat.gz.1"
+awk 'BEGIN { for (i = 9; i < 9009; i++) print i, i - 1, 0, i - 1, i - 5, 0 }' >"$temp/proof"
+cp "$temp/proof" "$packed/refutation.lrat"
+sh "$here/../../proof_store.sh" pack "$temp/packed"
+test ! -e "$packed/refutation.lrat"
+cp "$packed/refutation.lrat.gz" "$temp/packed/unpaired/"
+MAKOTO_EFFECT_GROUPS=$bin bash "$here/witnesses.sh" "$temp/packed" "$temp/compressed"
+test "$(find "$temp/compressed" -type l | wc -l)" -eq 1
+set -- "$temp/compressed"/*
+test "$(readlink "$1")" = "$(cd "$packed" && pwd -P)"
+status=0
+env -u MAKOTO_CORE_REPLAY_DIR MAKOTO_CORE_WITNESS_INDEX="$temp/compressed" MAKOTO_CORE_LRAT_DIR="$temp/replayed" \
+    sh "$here/../../core_lrat.sh" "$packed/problem.cnf" "$temp/result" >/dev/null || status=$?
+test "$status" -eq 20
+cmp "$temp/proof" "$temp/result"
+cmp "$temp/proof" "$temp/replayed/refutation.lrat"
+
 printf '/partial/problem.cnf' >"$temp/fragment"
 if "$bin" witness-paths "$temp/fragment" >"$temp/actual" 2>"$temp/errors"; then exit 1; fi
 test ! -s "$temp/actual"

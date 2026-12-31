@@ -133,9 +133,10 @@ bash formal/native/release/effect_groups/witnesses.sh "$archive" "$witness_index
 
 The [witness adapter](witnesses.sh) lists regular files without following
 directory links. `witness-paths` pairs each retained problem with its LRAT
-in the same directory and sorts by path component, preserving spaces and
-line breaks. The `witnesses` command indexes sorted files by the SHA-256
-digest of the complete DIMACS stream. Only the first retained directory
-for a digest is selected. This is an advisory lookup. The
-[solver adapter](../../core_lrat.sh) compares the regenerated problem bytes,
-and Lean and the independent RUP checker replay the chosen proof.
+in the same directory, raw or [compressed](../../proof_store.sh), and sorts
+by path component, preserving spaces and line breaks. The `witnesses`
+command indexes sorted files by the SHA-256 digest of the complete DIMACS
+stream. Only the first retained directory for a digest is selected. This is
+an advisory lookup. The [solver adapter](../../core_lrat.sh) compares the
+regenerated problem bytes, and Lean and the independent RUP checker replay
+the chosen proof.

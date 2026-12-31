@@ -129,6 +129,7 @@ sh "$here/benchmark_core.sh" "$binary" "$library" "$program" --no-log "$tmp/enco
 sh "$here/encoder_contracts.sh" "$stage" "$tmp/machine.json" --image "$binary" --core "$library" >/dev/null
 "$adapter" report "$stage" "$tmp" "$compiler" "$verifier" > "$tmp/prepared-library.json"
 cp "$tmp/prepared-library.json" "$stage/prepared-library.json"
+sh "$native/proof_store.sh" pack "$stage"
 [ ! -d "$out/prepared-library.json" ] || exit 1
 mv -f "$tmp/prepared-library.json" "$out/prepared-library.json"
 echo "Verified $(jq -r .image_sha256 "$stage/prepared-library.json") in $stage"
