@@ -27,7 +27,7 @@ cat "$4" >"$dir/image"
 cd "$dir"
 emulator "$sdk"
 bodies image
-"$tools/relocation" plan >plan.json
+reader plan.json relocation plan
 session runtime_observer decoded decoded.json image plan.json
 accepted decoded.json
 
@@ -58,12 +58,16 @@ jq -c '.selectors[]' symbolic.json >selectors
 test -s selectors
 while read -r row; do
     printf '%s\n' "$row" >selector.json
-    "$tools/symbolic_circuit" selector base selector.json >/dev/null
+    reader selected symbolic_circuit selector base selector.json
 done <selectors
 solver_version
 unicorn=$(./step --version)
-closure=$(digest closure) adapter=$(digest adapter) batch=$(digest batch)
-jq --arg image "$(digest image)" --arg z3 "$version" --arg unicorn "$unicorn" \
+number unicorn "$unicorn"
+image=$(digest image)
+closure=$(digest closure)
+adapter=$(digest adapter)
+batch=$(digest batch)
+jq --arg image "$image" --arg z3 "$version" --arg unicorn "$unicorn" \
     --arg closure "$closure" --arg adapter "$adapter" --arg batch "$batch" \
     --slurpfile cases cases.json --slurpfile failures failures.json --slurpfile symbolic symbolic.json '
     . as $rows | $cases[0] as $cases |

@@ -30,13 +30,15 @@ trap 'exit 1' HUP INT TERM
 cd "$dir"
 case $suite in external|relocated) model ;; esac
 if [ "$suite" = relocated ]; then set -- "$suite" "$here/summary.json"; else set -- "$suite"; fi
-"$tools/isa_checks" requests "$@" >requests.json
+reader requests.json isa_checks requests "$@"
 
 # Keep an answer, or the refusal on standard error in quotes.
 answer() {
     code=0
     "$@" >answer 2>refusal || code=$?
-    if [ "$code" = 0 ] && [ -s answer ]; then jq -c . answer >>given
+    if [ "$code" = 0 ]; then
+        wrote answer || return
+        jq -c . answer >>given
     else jq -Rsc 'rtrimstr("\n")' refusal >>given
     fi
 }
@@ -70,14 +72,14 @@ given() {
                 [3, 2, 1, 0 | 16*$d[2*.] + $d[2*.+1] |
                  "\\\(. / 64 | floor)\(. / 8 % 8 | floor)\(. % 8)"] | add' request.json >escapes
             printf "$(cat escapes)" >word
-            "$tools/runtime_observer" operands batch word >operands.json
+            reader operands.json runtime_observer operands batch word
             jq -c --slurpfile ops operands.json \
                 '[{image_sha256:"test",batch:{accesses:.[1]},caller:{accesses:[]}},"test",$ops[0]]' \
                 request.json >inventory.json
             answer "$tools/object_layout" inventory inventory.json ;;
         summary)
             jq -c '.[0]' request.json >summary.json
-            "$tools/handler_checks" expected >handler.json
+            reader handler.json handler_checks expected
             answer attached ;;
         *)
             case $suite:$(jq -r '.[0]' row.json) in
@@ -116,9 +118,9 @@ stepped() {
             jq -c '.[:1]' row >graph.json
             rm -rf evidence
             mkdir evidence
-            "$tools/symbolic_circuit" expression paths false.json >evidence/problem.cnf
+            reader evidence/problem.cnf symbolic_circuit expression paths false.json
             jq -j '.[1]' request.json >evidence/refutation.lrat
-            "$tools/symbolic_circuit" expression paths graph.json >problem.cnf
+            reader problem.cnf symbolic_circuit expression paths graph.json
             answer sh "$here/../path_evidence.sh" --problem problem.cnf --replay evidence ;;
         symbolic|unrecorded|selector) echo null >>given ;;
         *) echo 'unknown step request' >&2; return 1 ;;
@@ -126,9 +128,9 @@ stepped() {
     count=$((count+1))
 }
 
-circuit() { "$tools/symbolic_circuit" words paths graph.json >bits.json && jq '.[0]' bits.json; }
+circuit() { reader bits.json symbolic_circuit words paths graph.json && jq '.[0]' bits.json; }
 
-attached() { "$tools/relocation" attach summary.json handler.json >attached.json && jq .relocated.reports attached.json; }
+attached() { reader attached.json relocation attach summary.json handler.json && jq .relocated.reports attached.json; }
 
 collect() {
     : >given
@@ -143,9 +145,9 @@ collect() {
 case $suite in
     steps)
         emulator "$sdk"
-        "$tools/symbolic_batch" graphs requests.json >graphs
+        reader graphs symbolic_batch graphs requests.json
         echo '[["proof",false]]' >false.requests
-        "$tools/symbolic_batch" graphs false.requests >row
+        reader row symbolic_batch graphs false.requests
         jq -c '.[:1]' row >false.json
         count=0
         collect stepped
@@ -161,37 +163,38 @@ case $suite in
         jq -cj --slurpfile direct direct.json 'to_entries | map(.value // $direct[0][.key])' answers.json >observed.json ;;
     safety)
         spans
-        "$tools/isa_checks" span-result spans.json >names.json
+        reader names.json isa_checks span-result spans.json
         session access_observer safety observed.json requests.json names.json ;;
     architecture)
         collect given
         session runtime_observer architecture raw.json requests.json given.json
         jq -Scj . raw.json >observed.json ;;
     external)
-        "$tools/pcode_checks" translations requests.json >words
+        reader words pcode_checks translations requests.json
         sleigh words pcode
-        "$tools/pcode_checks" graphs requests.json >graphs.json
+        reader graphs.json pcode_checks graphs requests.json
         jq -c '.[]' graphs.json >graphs
         : >circuits
         while read -r row; do
             printf '%s\n' "$row" >graph.json
-            "$tools/symbolic_circuit" words sleigh graph.json >circuit.json
+            reader circuit.json symbolic_circuit words sleigh graph.json
             jq -c . circuit.json >>circuits
         done <graphs
         jq -cs . circuits >bits.json
         session pcode_checks external requests.json pcode bits.json observed.json ;;
     relocated)
         collect given
-        "$tools/relocation" plan >plan.json
-        "$tools/runtime_observer" model requests.json >image
-        "$tools/runtime_observer" words image plan.json >words
+        reader plan.json relocation plan
+        reader image runtime_observer model requests.json
+        reader words runtime_observer words image plan.json
         sleigh words pcode
         session runtime_observer relocated raw.json requests.json plan.json pcode given.json
         # The third answer lists the refused edits, which relocation checks.
         jq -c '.[3]' raw.json >edits.json
-        "$tools/relocation" controls edits.json >rejected.json
+        reader rejected.json relocation controls edits.json
         jq -cj --slurpfile edits rejected.json '.[3] = $edits[0]' raw.json >observed.json ;;
 esac
-"$tools/isa_checks" check "$suite" observed.json
+reader verdict isa_checks check "$suite" observed.json
+cat verdict
 echo
 finished=yes
