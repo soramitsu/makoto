@@ -123,16 +123,17 @@ vector_proof() {
         checker=decoder-proof
     fi
     proof_call "$stage/plan" vector_elements plan "$phase"
-    names=$(jq -r '.modules[]' "$stage/plan")
+    names=$(listed '.modules[]' "$stage/plan")
     set --
     for name in $names; do set -- "$@" "$here/$name.lean"; done
     texts_json "$stage/files" "$@"
     members='"bindings":$1,"tags":$2,"forms":$3,"rejected":$4,"policy":#5,"files":$6'
     set -- "$stage/bindings" "$stage/tags" "$stage/forms" "$stage/rejected" "$policy" "$stage/files"
-    for key in $(jq -r '.parents|keys[]' "$stage/plan"); do
+    parents=$(listed '.parents|keys[]' "$stage/plan")
+    for key in $parents; do
         case $key in vector) archive=$opt_vector ;; bits) archive=$opt_bits ;; *) proof_die 'unknown vector parent' ;; esac
         proof_pinned "$key" "$archive" "$(proof_value "$stage/plan" "/parents/$key")"
-        names=$(jq -r --arg key "$key" '.read[$key][]' "$stage/plan")
+        names=$(listed --arg key "$key" '.read[$key][]' "$stage/plan")
         parent_texts "$stage/parent.$key" "$parent/$key"
         set -- "$@" "$stage/parent.$key"
         members="$members,\"$key\":\$$#"
@@ -150,11 +151,14 @@ vector_proof() {
     definitions "$stage/first" "$stage/wanted" "$spans" "$combined"
     definitions "$stage/second" "$stage/wanted" "$stage/policy.spans" "$policy"
     set -- "$stage/metadata" "$stage/first" "$stage/second" "$stage/lib/sail.c"
-    for name in $(jq -r '.templates[]' "$stage/plan"); do set -- "$@" "$here/vector_elements/$name"; done
-    for name in $(jq -r '.sources[]' "$stage/plan"); do set -- "$@" "$(source_file "src/$name")"; done
+    names=$(listed '.templates[]' "$stage/plan")
+    for name in $names; do set -- "$@" "$here/vector_elements/$name"; done
+    names=$(listed '.sources[]' "$stage/plan")
+    for name in $names; do set -- "$@" "$(source_file "src/$name")"; done
     proof_call "$stage/result" vector_elements "$checker" "$@"
     proof_json "$stage/result" /files >"$stage/modules.json"
-    for name in $(jq -r 'keys[]' "$stage/modules.json"); do
+    names=$(listed 'keys[]' "$stage/modules.json")
+    for name in $names; do
         proof_call "$data/$name.lean" json_packets text "$stage/modules.json" "/$name"
     done
     proof_json "$stage/result" /tables >"$stage/tables"
@@ -195,18 +199,19 @@ fixed_trials() {
     definitions "$stage/first" "$stage/wanted" "$spans" "$combined"
     definitions "$stage/second" "$stage/wanted" "$stage/policy.spans" "$policy"
     set -- "$stage/first" "$stage/second" "$stage/lib/sail.c"
-    for name in $(jq -r '.source[]' "$fixed"); do set -- "$@" "$(source_file "src/$name.sail")"; done
+    names=$(listed '.source[]' "$fixed")
+    for name in $names; do set -- "$@" "$(source_file "src/$name.sail")"; done
     proof_call "$stage/primitives" vector_fixed bind "$@"
     fixed_references "$stage/changed" "$stage/policy.spans" "$policy"
     cmp -s "$stage/callers" "$stage/changed" || proof_die 'policy changed caller'
     json "$stage/forms" '$1/0' "$stage/callers"
     collect_fixed
     proof_json "$stage/facts" /2 >"$stage/totals"
-    sites=$(proof_archive count "$stage/callers" /1)
-    forms=$(proof_archive count "$stage/forms")
+    sites=$(answer count "$stage/callers" /1)
+    forms=$(answer count "$stage/forms")
     echo "FPToFixed $sites sites $forms forms per build $(show "$stage/totals")"
     recorded_oracles "$stage/oracles"
-    printf '[%s,%s,%s]\n' "$sites" "$forms" "$(proof_archive count "$stage/primitives" /controls)" >"$stage/sizes"
+    printf '[%s,%s,%s]\n' "$sites" "$forms" "$(answer count "$stage/primitives" /controls)" >"$stage/sizes"
     builds_json "$stage/builds"
     json "$stage/report" '{"models":[$1/combined,$1/policy],"links":$2/links,
         "parents":[$3/vector,$3/vector-bits,$3/vector-decode,$2/report],"totals":$4/2,"counts":$4/0,
@@ -215,7 +220,8 @@ fixed_trials() {
     json "$stage/tables" '{"primitives":$1,"sites":$2/1,"traces":$3/1}' "$stage/primitives" "$stage/callers" \
         "$stage/facts"
     spread "$stage/tables" "$data"
-    for name in $(jq -r '.modules[]' "$fixed"); do proof_place "$here/$name.lean" "$name.lean"; done
+    modules=$(listed '.modules[]' "$fixed")
+    for name in $modules; do proof_place "$here/$name.lean" "$name.lean"; done
     seal_report "$(proof_value "$fixed" /report)" "$stage/report" "$fixed" 1 ''
 }
 
@@ -248,7 +254,7 @@ conversion_probe() {
     cp "$stage/observer.c" "$folder/armv9.c"
     cp "$here/conversion_decoder/main.c" "$folder/main.c"
     gmp=$(CDPATH='' cd -- "$opt_gmp" && pwd -P)
-    sources=$(jq -r '.sources|join(" ")' "$here/joint_build/profile.json")
+    sources=$(listed '.sources|join(" ")' "$here/joint_build/profile.json")
     # The source names contain no spaces.
     # shellcheck disable=SC2086
     (cd "$folder" && /usr/bin/clang -I "$gmp/include" -DHAVE_SETCONFIG -O0 -Dmain=armv9main -w -c armv9.c &&
@@ -279,7 +285,7 @@ decoders() {
     proof_split "$stage/reply" "$stage/head" "$data/FloatRows.lean"
     json "$stage/report" '$1/1' "$stage/head"
     proof_json "$stage/head" /1/coverage >"$stage/coverage"
-    echo "$(show "$stage/coverage") $(proof_archive count "$stage/head" /0) reached static calls"
+    echo "$(show "$stage/coverage") $(answer count "$stage/head" /0) reached static calls"
     json "$stage/tables" '{"masks":$1,"reached":$2/0}' "$stage/masks" "$stage/head"
     spread "$stage/tables" "$data"
     proof_place "$here/IntegratedFloat.lean" IntegratedFloat.lean

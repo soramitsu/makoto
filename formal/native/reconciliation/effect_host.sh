@@ -33,7 +33,7 @@ show() {
 # spread FILE DIR writes each member of an object to DIR/NAME.json.
 spread() {
     { printf '[' && cat "$1" && printf ']'; } >"$work/tables" || exit 1
-    proof_archive tables "$work/tables" /0 "$2" >/dev/null || proof_die 'invalid tables'
+    answer tables "$work/tables" /0 "$2" >/dev/null || proof_die 'invalid tables'
     rm "$work/tables" || exit 1
 }
 
@@ -91,7 +91,7 @@ effect_trees() {
             code=0
             "$0" mode "$name" >"$name.tree" 2>"$name.log" || code=$?
             if [ "$code" != 0 ] || [ ! -s "$name.tree" ]; then
-                [ "$code" -gt 1 ] || : >refused
+                [ "$code" != 1 ] || : >refused
                 if [ -s "$name.log" ]; then cat "$name.log" >&2; else echo "invalid Core inputs" >&2; fi
                 exit 255
             fi
@@ -150,7 +150,7 @@ effect_terms() {
     if [ "$1" = sail ]; then effect_mode=terms-s; else effect_mode=terms-c; fi
     proof_call "$5.reply" effect_flow "$effect_mode" "$5.packet"
     proof_call "$5" json_packets lines "$5.reply"
-    [ "$(($(wc -l <"$5")))" = "$(proof_archive count "$3")" ] || proof_die 'missing value projection'
+    [ "$(($(wc -l <"$5")))" = "$(answer count "$3")" ] || proof_die 'missing value projection'
     rm "$5.rows" "$5.packet" || exit 1
 }
 
@@ -230,7 +230,8 @@ control_call() {
     cat "$work/reason" >&2 || exit 1
     case $control_reader:$control_code in
         json_packets:*) exit 1 ;;
-        *:0 | *:1) [ -s "$work/reason" ] || echo 'invalid Core inputs' >&2 ;;
+        *:0) proof_die "$control_reader gave no answer" ;;
+        *:1) [ -s "$work/reason" ] || echo 'invalid Core inputs' >&2 ;;
         *) proof_die "$control_reader ended with status $control_code" ;;
     esac
     exit "${refusal_status:-1}"
@@ -267,7 +268,7 @@ boot_library() {
     mkdir "$2" || exit 1
     sh "$here/sail_library/stage.sh" "$1/inputs/releases/sail-0.19.tbz" "$2/release" >/dev/null ||
         proof_die 'different bytes for sail-0.19.tbz or staging failure'
-    jq -r '.runtime|to_entries[]|"\(.value) \(.key)"' "$(joint_profile policy)" >"$2/runtime" || exit 1
+    listed '.runtime|to_entries[]|"\(.value) \(.key)"' "$(joint_profile policy)" >"$2/runtime"
     while read -r expect part; do
         if [ "$part" = sail.c ]; then expect=$(joint_pin combined originalRuntime) || exit 1; fi
         take "$2/release/$part" "$2/$part" 2097152 "$expect"
@@ -276,7 +277,7 @@ boot_library() {
 }
 boot_link() {
     boot=$(mktemp -d "$work/tmp/boot.XXXXXX") || exit 1
-    same "$(proof_archive digest "$2")" "$(proof_value "$effect_plan" /object)" || proof_die 'wrong Arm object'
+    same "$(answer digest "$2")" "$(proof_value "$effect_plan" /object)" || proof_die 'wrong Arm object'
     boot_object=$(CDPATH='' cd -- "$(dirname "$2")" && pwd -P) || exit 1
     boot_object=$boot_object/${2##*/}
     boot_library "$1" "$boot/lib"
@@ -291,7 +292,7 @@ boot_link() {
         -L "$boot_gmp/lib" -lgmp -lz -o "$boot/lib/$5") >&2 || proof_die 'trial link failed'
     feed "$7" "$boot/lib" 120 "./$5" >"$8" 2>"$boot/errors" || proof_die 'native trial failed'
     [ ! -s "$boot/errors" ] || proof_die 'unexpected native diagnostics'
-    linked=$(proof_archive digest "$boot/lib/$5") || exit 1
+    linked=$(answer digest "$boot/lib/$5") || exit 1
     rm -rf "$boot" || exit 1
 }
 
@@ -325,7 +326,7 @@ trial_records() {
     proof_call "$3/records" predicate_trials "$1" "$2"
     parts "$3/records" "$3/labels" "$3/body"
     [ "$(($(wc -c <"$3/body")))" = "$(($4*($5+$6)))" ] || proof_die 'trial framing'
-    [ "$1" = search ] || [ "$(proof_archive count "$3/labels")" = "$4" ] || proof_die 'trial count'
+    [ "$1" = search ] || [ "$(answer count "$3/labels")" = "$4" ] || proof_die 'trial count'
     head -c "$(($4*$5))" "$3/body" >"$3/inputs" || exit 1
     tail -c "+$(($4*$5+1))" "$3/body" >"$3/expected" || exit 1
     rm "$3/records" "$3/body" || exit 1
@@ -350,7 +351,7 @@ a32_cases() {
     parts "$3/cases" "$3/header" "$3/body"
     proof_json "$3/header" /0 >"$3/metadata" || exit 1
     proof_json "$3/header" /1 >"$3/labels" || exit 1
-    a32_size=$(proof_archive count "$3/labels") || exit 1
+    a32_size=$(answer count "$3/labels") || exit 1
     a32_size=$((108*a32_size))
     [ "$a32_size" -lt "$(wc -c <"$3/body")" ] || proof_die 'incomplete A32 request or answer stream'
     head -c "$a32_size" "$3/body" >"$3/inputs" || exit 1
@@ -408,12 +409,12 @@ helper_program() {
     mkdir "$helpers/text" "$helpers/tree" || exit 1
     proof_call "$helpers/list" json_packets texts "$helpers/texts" "$helpers/text"
     set -- "$helpers"/text/*
-    helper_list=$(jq -r '.[]' "$helper_names") || exit 1
+    helper_list=$(listed '.[]' "$helper_names") || exit 1
     for helper_name in $helper_list; do
         helper_tree "$helpers/tree/${1##*/}" "$helper_name" "$1" "$helper_compiled"
         shift
     done
-    proof_archive array "$helpers"/tree/* >"$helper_output" || exit 1
+    answer array "$helpers"/tree/* >"$helper_output" || exit 1
     rm -rf "$helpers" || exit 1
 }
 

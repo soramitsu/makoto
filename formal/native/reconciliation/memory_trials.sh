@@ -69,7 +69,7 @@ memory_tables() {
 
 memory_setup() {
     proof_json "$choices" /targets >"$stage/names" || exit 1
-    [ "$(proof_archive count "$stage/names")" = 4 ] || proof_die 'expected four MOPS handlers'
+    [ "$(answer count "$stage/names")" = 4 ] || proof_die 'expected four MOPS handlers'
     proof_call "$stage/handlers" joint_build bodies "$stage/names" "$spans" "$model"
     mkdir "$stage/setup" || exit 1
     i=0
@@ -87,8 +87,8 @@ memory_setup() {
         proof_call "$row.gate" json_packets merge "$row.evaluate" "$row.second"
         i=$((i+1))
     done
-    proof_archive array "$stage"/setup/*.effect >"$stage/effects" || exit 1
-    proof_archive array "$stage"/setup/*.gate >"$stage/resume" || exit 1
+    answer array "$stage"/setup/*.effect >"$stage/effects" || exit 1
+    answer array "$stage"/setup/*.gate >"$stage/resume" || exit 1
 }
 
 # memory_equations DIR renders the setup and continuation modules.
@@ -141,7 +141,7 @@ memory_link() {
 # Run each planned request against its pair of links. A failed launch is
 # reported only when no earlier reply differs.
 memory_replies() {
-    jq -r '.[]|"\(.[0]) \(.[1]) \(.[2])"' "$stage/jobs" >"$stage/schedule.jobs" || exit 1
+    listed '.[]|"\(.[0]) \(.[1]) \(.[2])"' "$stage/jobs" >"$stage/schedule.jobs"
     awk '{printf "%05d %s\n",NR-1,$0}' "$stage/schedule.jobs" >"$stage/schedule" || exit 1
     rm -rf "$work/replies" || exit 1
     mkdir "$work/replies" || exit 1
@@ -178,7 +178,12 @@ memory_replies() {
 # earlier message, so name the trial in the same form.
 memory_compare() {
     proof_reader memory_receipt
-    if "$reader" compare "$memory" "$stage/packet" "$stage/replies" >/dev/null 2>"$stage/refusal"; then return; fi
+    code=0
+    "$reader" compare "$memory" "$stage/packet" "$stage/replies" >"$stage/same" 2>"$stage/refusal" || code=$?
+    if [ "$code" = 0 ]; then
+        [ -s "$stage/same" ] || proof_die 'invalid Core inputs'
+        return 0
+    fi
     message=$(sed -n 1p "$stage/refusal")
     label=$(printf '%s\n' "$message" |
         sed -nE 's/^(combined|policy) (clean state|monitored state|access) trial [0-9]+ record .*$/\2/p')
@@ -194,7 +199,7 @@ memory_compare() {
 
 # memory_blobs DIR cuts the recorded files out of the packet.
 memory_blobs() {
-    jq -r '.[0]|to_entries[]|"\(.key) \(.value[0]) \(.value[1])"' "$stage/header" >"$stage/ranges" || exit 1
+    listed '.[0]|to_entries[]|"\(.key) \(.value[0]) \(.value[1])"' "$stage/header" >"$stage/ranges"
     while read -r name first last; do
         absent "$1/$name" || proof_die 'duplicate filename'
         span "$stage/packet" "$first" "$last" >"$1/$name" || exit 1

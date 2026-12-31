@@ -157,6 +157,12 @@ cmp source copy
 lost() { (take source other 100 "$(false)"); }
 refused lost
 refused same '' ''
+# An empty list has lost its rows.
+echo '{"names":["a","b"],"none":[]}' >lists
+[ "$(listed '.names[]' lists | tr '\n' ' ')" = 'a b ' ]
+missing() { (listed "$1" lists); }
+refused missing '.none[]'
+refused missing '.names['
 refused same a b
 same a a
 finished=yes
@@ -172,12 +178,12 @@ mkdir "$tmp/controls"
 cat >"$tmp/controls/helper_syntax" <<'READER'
 #!/bin/sh
 for request do :; done
-[ "$1" != mode ] || request=$(cat "$2")
+[ ! -f "$request" ] || request=$(cat "$request")
 case $request in
 accept) echo tree ;;
-empty) ;;
+silent) ;;
 refuse) echo 'wrong tree' >&2; exit 1 ;;
-silent) exit 1 ;;
+wordless) exit 1 ;;
 usage) echo 'usage' >&2; exit 2 ;;
 crash) kill -SEGV $$ ;;
 loop) ulimit -t 1; while :; do :; done ;;
@@ -242,14 +248,54 @@ judgments=0
 for command in refuses body; do
     judged true "$command" accept
     judged false "$command" refuse
-    judged false "$command" silent
-    judged false "$command" empty
-    for behavior in usage crash loop; do judged '' "$command" "$behavior"; done
+    judged false "$command" wordless
+    for behavior in silent usage crash loop; do judged '' "$command" "$behavior"; done
 done
 judged false wrong_name accept
 for behavior in accept refuse; do
     for command in missing unread unwritten copied packet absent_tool; do judged '' "$command" "$behavior"; done
 done
+
+# A reader that prints nothing has failed, also when it ends with 0. Only
+# the copy of an empty file is empty.
+mkdir "$tmp/silent"
+printf '#!/bin/sh\n' >"$tmp/silent/proof_archive"
+chmod +x "$tmp/silent/proof_archive"
+for name in json_packets operand_audit arm_sources helper_syntax; do
+    cp "$tmp/silent/proof_archive" "$tmp/silent/$name"
+done
+cat >"$tmp/silent.sh" <<'TRIAL'
+set -eu
+[ -z "${BASH_VERSION:-}" ] || set -o posix
+here=$1
+. "$here/effect_host.sh"
+code=0
+: >"$work/void"
+echo '{"a":[1]}' >"$work/data/report.json"
+opt_out='' opt_archive=$work/data
+stopped() {
+    ("$@") >"$work/shown" 2>"$work/reason" || code=$?
+    if [ "$code" = 0 ] || [ ! -s "$work/reason" ]; then echo "$* has status $code" >&2; exit 1; fi
+    code=0
+}
+report=$work/data/report.json
+stopped answer digest "$report"
+stopped sha "$report"
+stopped proof_value "$report" /a
+stopped proof_json "$report" /a
+stopped proof_pinned key "$work/data" 0
+stopped deliver 0
+stopped take "$report" "$work/copy" 100
+stopped take "$report" "$work/copy" 100 0
+stopped take "$work/void" "$work/copy" 100 0
+stopped json "$work/copy" '[$1]' "$report"
+stopped effect_trees sail "$report" "$work/copy"
+take "$work/void" "$work/copy" 100
+proof_reject() { echo 1 1 >"$work/tmp/lines"; : >"$work/tmp/false.log"; }
+stopped rejected "$work" '' "$report"
+finished=yes
+TRIAL
+KAMOTSU=/nonexistent PROOF_READERS=$tmp/silent "$shell" "$tmp/silent.sh" "$here"
 
 # The policy profile must have its pinned digest, name the joint build as
 # its parent and repeat the released runtime files. The stand-in passes

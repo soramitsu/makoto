@@ -96,7 +96,7 @@ conversion_masks() {
     float_dispatch
     conversion "$stage/reply" clauses "$parent/formals/sites.json" "$(source_file src/instrs64.sail)" \
         "$stage/source.sail" "$here/conversion_decoder/Clause.sail.in" "$stage/rows"
-    proof_archive compact "$stage/reply" >"$stage/masks" || exit 1
+    answer compact "$stage/reply" >"$stage/masks" || exit 1
 }
 
 # float_forms reads the checked conversions and lists their legal forms.
@@ -291,13 +291,13 @@ compare_host() {
     parts "$stage/reply" "$stage/head" "$stage/payload.traps"
     json "$stage/selectors" '$1/0' "$stage/head"
     json "$stage/valid" '$1/1' "$stage/head"
-    tags=$(proof_archive count "$stage/tags") || exit 1
+    tags=$(answer count "$stage/tags") || exit 1
     proof_call "$stage/coverage" vector_selectors coverage "$stage/bindings" "$stage/valid" "$tags"
     proof_json "$stage/coverage" /1 >"$stage/covered" || exit 1
     cp "$stage/forms" "$stage/payload.forms" || exit 1
     proof_json "$stage/head" /2 >"$stage/ranges" || exit 1
     number=0
-    jq -r '.[]|"\(.[0]) \(.[1])"' "$stage/ranges" >"$stage/cuts" || exit 1
+    listed '.[]|"\(.[0]) \(.[1])"' "$stage/ranges" >"$stage/cuts"
     while read -r from to; do
         span "$stage/groups" "$from" "$to" >"$stage/payload.$number" || exit 1
         number=$((number+1))
@@ -329,7 +329,7 @@ vector_traces() {
 # $stage/facts holds the report and the trace index.
 collect_vectors() {
     start_records 'Vector programs'
-    jq -r '.schedule[]|map(tostring)|join(" ")' "$vectors" >"$stage/schedule" || exit 1
+    listed '.schedule[]|map(tostring)|join(" ")' "$vectors" >"$stage/schedule"
     while read -r mode key options; do
         # The options are at most one number.
         # shellcheck disable=SC2086
@@ -375,10 +375,10 @@ fixed_parents() {
         "$vectors" "$stage/elements" "$stage/decoders"
     for key in vector vector-bits vector-decode; do
         proof_pinned "$key" "$opt_concrete/$key" "$(proof_value "$stage/pins" "/$key")"
-        names=$(jq -r --arg key "$key" '.parents[$key][]' "$fixed") || exit 1
+        names=$(listed --arg key "$key" '.parents[$key][]' "$fixed") || exit 1
         parent_texts "$stage/parent.$key" "$parent/$key"
     done
-    names=$(jq -r '.modules[]' "$fixed") || exit 1
+    names=$(listed '.modules[]' "$fixed") || exit 1
     set --
     for name in $names; do set -- "$@" "$here/$name.lean"; done
     texts_json "$stage/files" "$@"
@@ -399,7 +399,7 @@ fixed_references() {
 # $stage/facts is [counts, trace index, totals].
 collect_fixed() {
     start_records 'Vector programs'
-    modes=$(jq -r '.schedule[]' "$fixed") || exit 1
+    modes=$(listed '.schedule[]' "$fixed") || exit 1
     for mode in $modes; do vector_traces lanes "$mode" "$stage/forms"; done
     proof_call "$stage/reply" fixed_closure traces "$fixed" "$stage/records" "$stage/forms"
     parts "$stage/reply" "$stage/facts" "$data/programs.bin"

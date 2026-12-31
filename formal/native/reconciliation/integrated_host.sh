@@ -27,7 +27,32 @@ parent=$work/parent
 # $( ), where the shell ignores `set -e`. Each step therefore stops the
 # (sub)shell itself. joint_library, absent and feed return their failure.
 
-sha() { proof_archive digest "$1"; }
+# answer COMMAND ARGUMENT... is proof_archive for every command but `read`.
+# These commands always print something. A reader that prints nothing has
+# failed, whatever its status.
+answer() {
+    proof_archive "$@" >"$work/tmp/answer" || return $?
+    if [ ! -s "$work/tmp/answer" ]; then
+        echo "no answer to $1" >&2
+        return 1
+    fi
+    cat "$work/tmp/answer"
+}
+proof_value() { answer text "$1" "$2"; }
+proof_json() { answer get "$1" "$2"; }
+
+# proof_pinned KEY DIRECTORY DIGEST and proof_reject as in proof_host.sh,
+# with an answer of the reader that decides.
+proof_pinned() {
+    mkdir -p "$work/parent" || exit 1
+    answer pinned "$2" "$3" "$work/parent/$1" >/dev/null || exit 1
+}
+rejected() {
+    proof_reject "$@"
+    proof_call "$work/tmp/rejected" operand_audit diagnostics "$work/tmp/lines" "$work/tmp/false.log"
+}
+
+sha() { answer digest "$1"; }
 
 # same TEXT TEXT: equal, and not both lost by a failed lookup.
 same() { [ -n "$1" ] && [ "$1" = "$2" ]; }
@@ -37,6 +62,14 @@ json() {
     packet_output=$1
     shift
     proof_call "$packet_output" json_packets build "$@"
+}
+
+# listed FILTER FILE prints the strings that a document lists. An empty list
+# is a failure. `for` ignores a failed $( ), so assign the result first.
+listed() {
+    listed_rows=$(jq -r "$@") || exit 1
+    [ -n "$listed_rows" ] || proof_die 'missing rows'
+    printf '%s\n' "$listed_rows"
 }
 
 # parts FILE HEAD TAIL: proof_split, stopping also when the header is lost.
@@ -53,11 +86,14 @@ source_file() {
 }
 
 # take SOURCE COPY LIMIT [SHA256]: read a regular file once and check it.
+nothing=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 take() {
     # An empty digest is a failed lookup, not a request to skip the check.
     if [ $# -gt 3 ]; then proof_archive read "$1" "$3" "$4" >"$2" || exit 1
     else proof_archive read "$1" "$3" >"$2" || exit 1
     fi
+    # Only an empty file has an empty copy.
+    [ -s "$2" ] || { [ ! -s "$1" ] && [ "${4:-$nothing}" = "$nothing" ]; } || proof_die 'invalid Core inputs'
 }
 
 # span FILE FROM TO prints a byte range. head -c refuses a zero count.
@@ -90,7 +126,7 @@ joint_runtime() {
     sh "$here/sail_library/stage.sh" "$1/inputs/releases/sail-0.19.tbz" "$2/release" >/dev/null ||
         proof_die 'different bytes for sail-0.19.tbz or staging failure'
     mkdir "$2/lib" || exit 1
-    jq -r '.runtime|to_entries[]|"\(.value) \(.key)"' "$(joint_profile policy)" >"$2/runtime" || exit 1
+    listed '.runtime|to_entries[]|"\(.value) \(.key)"' "$(joint_profile policy)" >"$2/runtime"
     while read -r expect part; do
         if [ "$part" = sail.c ]; then expect=$(joint_pin combined originalRuntime) || exit 1; fi
         take "$2/release/$part" "$2/lib/$part" 2097152 "$expect"
@@ -113,7 +149,7 @@ joint_library() {
 arm_sources() {
     proof_call "$2/arm.json" arm_sources inspect new "$1/inputs/new/arm-v9.4-a"
     jq -c '[.inputs[][0]]' "$2/arm.json" >"$2/names.json" || exit 1
-    jq -r '.inputs[]|"\(.[1]) \(.[0])"' "$2/arm.json" >"$2/pins" || exit 1
+    listed '.inputs[]|"\(.[1]) \(.[0])"' "$2/arm.json" >"$2/pins"
     mkdir "$2/arm" || exit 1
     arm_count=0
     while read -r expect part; do
@@ -235,7 +271,7 @@ joint_link_trial() {
     joint_gmp=$(CDPATH='' cd -- "$2" && pwd -P) || exit 1
     joint_output=$3
     shift 3
-    joint_sources=$(jq -r '.sources|join(" ")' "$here/joint_build/profile.json") || exit 1
+    joint_sources=$(listed '.sources|join(" ")' "$here/joint_build/profile.json") || exit 1
     # The source names contain no spaces.
     # shellcheck disable=SC2086
     (cd "$joint_folder" && /usr/bin/clang -Wl,-reproducible -O0 -DHAVE_SETCONFIG -I "$joint_gmp/include" "$@" \
@@ -323,20 +359,20 @@ seal_report() {
         proof_lean "$opt_lean_bin"
         proof_replay "$data" "$work/proof" "$seal_jobs"
         seal_imports=$(proof_value "$seal_plan" /imports) || exit 1
-        proof_reject "$work/proof" "$seal_imports" "$work/tmp/negative.json"
+        rejected "$work/proof" "$seal_imports" "$work/tmp/negative.json"
         mv "$work/proof/logs" "$work/logs" || exit 1
     else
         [ -z "$opt_lean_bin" ] || proof_die 'use --lean-bin with --out'
         proof_recorded "$opt_archive" "$seal_pin"
         proof_logs "$work/tmp/recorded" "$data" "$work/logs"
     fi
-    proof_archive modules "$work/logs" .log >"$work/logs.json" || exit 1
+    answer modules "$work/logs" .log >"$work/logs.json" || exit 1
     proof_validate "$data" "$work/logs"
     if [ -n "${blobs:-}" ]; then
         for seal_blob in "$blobs"/*; do proof_place "$seal_blob" "${seal_blob##*/}"; done
     fi
     printf '%s' "$audited" >"$work/tmp/audited.json" || exit 1
-    seal_identity=$(proof_archive seal compact "$data" "$seal_file" logs "$work/logs.json" \
+    seal_identity=$(answer seal compact "$data" "$seal_file" logs "$work/logs.json" \
         audited "$work/tmp/audited.json" negative "$work/tmp/negative.json") || exit 1
     if [ -n "$seal_label" ]; then
         seal_modules=$(find "$data" -name '*.lean' | wc -l) || exit 1
@@ -349,7 +385,7 @@ seal_report() {
 
 # deliver PIN: compare $work/data with the archive or write the output.
 deliver() {
-    if [ -n "$opt_out" ]; then proof_archive publish out "$opt_out" "$work/data" "$1" >/dev/null || exit 1
-    else proof_archive publish archive "$opt_archive" "$work/data" "$1" >/dev/null || exit 1
+    if [ -n "$opt_out" ]; then answer publish out "$opt_out" "$work/data" "$1" >/dev/null || exit 1
+    else answer publish archive "$opt_archive" "$work/data" "$1" >/dev/null || exit 1
     fi
 }

@@ -105,7 +105,7 @@ values() {
 value_controls() {
     edits=$here/effect_scope/edits.json
     rejects=$here/effect_scope/rejects.json
-    [ "$(proof_archive count "$edits") $(proof_archive count "$rejects")" = '9 4' ] || proof_die 'value controls'
+    [ "$(answer count "$edits") $(answer count "$rejects")" = '9 4' ] || proof_die 'value controls'
     mkdir "$stage/control"
     control=$stage/control/current
     set --
@@ -139,7 +139,7 @@ value_controls() {
             proof_die "accepted $(proof_value "$stage/control/reject$i" /0)"
         set -- "$@" "$stage/control/reject$i"
     done
-    proof_archive array "$@" >"$stage/controls"
+    answer array "$@" >"$stage/controls"
 }
 
 # Check the fixed-width evidence of the value projection.
@@ -162,8 +162,8 @@ words() {
         json "$stage/packet" '[$1,$2,$3]' "$stage/widths" "$parent/values/actions.json" "$stage/rows"
         printf '["zCPYSizzeChoice","zSETSizzeChoice"]' >"$stage/names"
         proof_call "$stage/bodies" joint_build bodies "$stage/names" "$stage/original.spans" "$stage/original.c"
-        stubs=$(jq -r 'index("src/stubs.sail")+1' "$stage/names.json")
-        json "$stage/choices" '[%1,$2]' "$stage/arm/$(printf %03d "$stubs")" "$stage/bodies"
+        stubs=$(source_file src/stubs.sail)
+        json "$stage/choices" '[%1,$2]' "$stubs" "$stage/bodies"
         set -- Runtime "$stage/choices"
     else
         proof_call "$stage/rows" json_packets rows "$stage/compared" - "$stage/c.json"
@@ -205,7 +205,7 @@ ranges() {
     parents runtime values
     effect_inputs "$opt_packet" "$opt_arm" "$opt_inner" "$stage"
     proof_call "$stage/compared" json_packets keys "$parent/values/targets.json"
-    proof_archive strings "$stage"/arm/* >"$stage/source"
+    answer strings "$stage"/arm/* >"$stage/source"
     proof_call "$stage/bodies" json_packets column "$stage/compared" "$stage/c.json"
     json "$stage/packet" '[$1,$2]' "$stage/source" "$stage/bodies"
     proof_call "$stage/total" effect_bounds inventory "$stage/packet"
@@ -265,7 +265,7 @@ conversion() {
             "$data/trial.c" "$data/inputs.txt" "$stage/observed"
         cmp -s "$stage/observed" "$data/results.txt" || proof_die 'native conversion mismatch'
     else
-        proof_archive read "$opt_archive/report.json" 65536 "$pin" >"$stage/recorded" || exit 1
+        take "$opt_archive/report.json" "$stage/recorded" 65536 "$pin"
         linked=$(proof_value "$stage/recorded" /exe)
     fi
     printf '["%s","%s","%s","%s"]\n' "$(proof_value "$effect_plan" /object)" "$linked" \
@@ -287,7 +287,7 @@ joint() {
         "$(joint_pin policy model)"
     proof_split "$stage/reply" "$data/definitions.json" "$stage/partition"
     rm -rf "$stage/joint" "$stage/reply"
-    echo "Identical C definitions $(proof_archive count "$data/definitions.json")"
+    echo "Identical C definitions $(answer count "$data/definitions.json")"
     proof_json "$stage/partition" /0 >"$stage/c.json"
     proof_json "$stage/partition" /2 >"$stage/compared"
     effect_parse "$stage"
@@ -335,7 +335,7 @@ joint_counts() {
         proof_call "$stage/count$#" count_sites target "$stage/request"
         set -- "$@" "$stage/count$#"
     done <"$stage/prior"
-    if [ "$#" = 0 ]; then echo '[]' >"$stage/earlier"; else proof_archive array "$@" >"$stage/earlier"; fi
+    if [ "$#" = 0 ]; then echo '[]' >"$stage/earlier"; else answer array "$@" >"$stage/earlier"; fi
 }
 
 case ${1:-} in
