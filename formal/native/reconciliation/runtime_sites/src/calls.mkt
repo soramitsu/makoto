@@ -1,0 +1,495 @@
+// Two properties of the calls that the bounds do not cover: update_fbits
+// always writes a single bit into a zero word, and undefined_sbits stands
+// only for the result of a function that raised an exception.
+use std::bytes::append;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::ordered;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_fields::Span;
+use program::body;
+use program::count;
+use program::definition;
+use program::name;
+use words::get;
+use text::seek;
+use text::strip;
+use text::word_end;
+use text::word_at;
+use trace::visit;
+
+fn blank(c: u8) -> bool {
+    c == 32 || c == 10 || c == 9
+}
+
+fn skip(s: &[u8], at: usize) -> usize
+    ensures result >= at
+    ensures at <= s.len() ==> result <= s.len()
+{
+    let mut p = at;
+    while p < s.len() && blank(s[p])
+        invariant p >= at
+        invariant p == at || p <= s.len()
+        decreases s.len()-p
+    {
+        p += 1;
+    }
+    p
+}
+
+// The position after text, if text is next.
+fn eat(s: &[u8], at: usize, text: &[u8]) -> Option<usize>
+    ensures match result { Some(q) => q == at + text.len() && q <= s.len(), None => true, }
+{
+    if at > s.len() || text.len() > s.len()-at || !equal(&s[at..at+text.len()],&text) { return None; }
+    Some(at+text.len())
+}
+
+fn digits(s: &[u8], at: usize) -> usize
+    ensures result >= at
+    ensures at <= s.len() ==> result <= s.len()
+{
+    let mut p = at;
+    while p < s.len() && s[p] >= 48 && s[p] <= 57
+        invariant p >= at
+        invariant p == at || p <= s.len()
+        decreases s.len()-p
+    {
+        p += 1;
+    }
+    p
+}
+
+// name = update_fbits(name, INT64_C(0), bit); The result is the range of
+// the bit, and the length of the name after the indentation.
+#[derive(Copy)]
+struct Update {
+    start: usize,
+    name_end: usize,
+    from: usize,
+    to: usize,
+}
+
+fn update(t: &[u8]) -> Option<Update>
+    ensures match result { Some(u) => u.start <= u.name_end && u.name_end <= t.len() && u.from <= u.to && u.to <= t.len(), None => true, }
+{
+    let start = skip(&t,0);
+    let end = word_end(&t,start);
+    if end <= start || end > t.len() { return None; }
+    let p = eat(&t,end,b" = update_fbits(")?;
+    let p = eat(&t,p,&t[start..end])?;
+    let from = eat(&t,p,b", INT64_C(0), ")?;
+    let mut to = word_end(&t,from);
+    if to <= from { return None; }
+    if equal(&t[from..to],b"UINT64_C") && t.len()-to > 3 && t[to] == 40 && (t[to+1] == 48 || t[to+1] == 49) && t[to+2] == 41 {
+        to = to+3;
+    }
+    let p = eat(&t,to,b");")?;
+    if p != t.len() { return None; }
+    Some(Update { start: start, name_end: end, from: from, to: to })
+}
+
+// (UINT64_C(1) & (zword >> index)) with a literal or a variable index.
+fn masked(e: &[u8]) -> bool {
+    match masked_end(&e) { Some(p) => p == e.len(), None => false, }
+}
+
+fn masked_end(e: &[u8]) -> Option<usize> {
+    let p = eat(&e,0,b"(UINT64_C(1) & (z")?;
+    let mut q = p;
+    while q < e.len() && (text::wordy(e[q]) || e[q] == 46)
+        invariant q >= p
+        invariant q <= e.len()
+        decreases e.len()-q
+    {
+        q += 1;
+    }
+    if q == p { return None; }
+    let r = eat(&e,q,b" >> ")?;
+    let first = eat(&e,r,b"INT64_C(");
+    let after = match first {
+        Some(n) => {
+            let d = digits(&e,n);
+            if d == n || d >= e.len() || e[d] != 41 { return None; }
+            d+1
+        },
+        None => {
+            let d = word_end(&e,r);
+            if d <= r || d-r < 2 || r >= e.len() || e[r] != 122 { return None; }
+            d
+        },
+    };
+    eat(&e,after,b"))")
+}
+
+// The access function in name(zx, zy): one for bitvector_access, two for
+// zinteger_access, or zero.
+fn access(e: &[u8]) -> usize {
+    match pair(&e,b"bitvector_access(") { Some(p) => { if p == e.len() { return 1; } }, None => {}, }
+    match pair(&e,b"zinteger_access(") { Some(p) => { if p == e.len() { return 2; } }, None => {}, }
+    0
+}
+
+fn pair(e: &[u8], head: &[u8]) -> Option<usize> {
+    let p = eat(&e,0,&head)?;
+    let q = word_end(&e,p);
+    if q <= p || q-p < 2 || p >= e.len() || e[p] != 122 { return None; }
+    let r = eat(&e,q,b", ")?;
+    let t = word_end(&e,r);
+    if t <= r || t-r < 2 || r >= e.len() || e[r] != 122 { return None; }
+    eat(&e,t,b")")
+}
+
+fn refuse(note: &mut Vec<u8>, text: &[u8], what: &[u8]) uses alloc {
+    let ok = append(&mut note,&text);
+    let ok = append(&mut note,&what);
+}
+
+// The start of the line that ends at a line feed, or zero.
+fn line_start(s: &[u8], end: usize) -> usize
+    requires end <= s.len()
+    ensures result <= end
+{
+    let mut p = end;
+    while p > 0 && s[p-1] != 10
+        invariant p <= end
+        decreases p
+    {
+        p -= 1;
+    }
+    p
+}
+
+// The right side of the closest assignment to name in the 59 lines before
+// the one at a position.
+fn assigned(src: &[u8], line: usize, name: &[u8]) -> Option<Span>
+    ensures match result { Some(x) => x.start <= x.end && x.end <= src.len(), None => true, }
+{
+    let mut end = line;
+    for step in 0usize..59usize {
+        if end == 0 || end > src.len() { return None; }
+        let stop = end-1;
+        let start = line_start(&src,stop);
+        let p = skip(&src,start);
+        if p <= stop && name.len() < stop-p && equal(&src[p..p+name.len()],&name) {
+            let q = p+name.len();
+            if stop-q >= 4 && src[q] == 32 && src[q+1] == 61 && src[q+2] == 32 {
+                // The text ends at the last semicolon of the line.
+                let mut last = stop;
+                while last > q+3 && src[last-1] != 59
+                    invariant last <= stop
+                    decreases last
+                {
+                    last -= 1;
+                }
+                if last > q+3 { return Some(Span { start: q+3, end: last-1, next: last-1 }); }
+            }
+        }
+        end = start;
+    }
+    None
+}
+
+// The result of zinteger_access is one masked bit.
+fn checked_access(src: &[u8]) -> bool uses alloc {
+    let at = seek(&src,b"\nfbits zinteger_access(sail_int zi, sail_int zn)\n{",0);
+    if at >= src.len() { return false; }
+    match definition(&src,at) {
+        None => false,
+        Some(d) => {
+            if !equal(&src[d.name..d.name_end],b"zinteger_access") { return false; }
+            single(&src[d.body..d.body_end])
+        },
+    }
+}
+
+fn single(b: &[u8]) -> bool {
+    // One line before a label end_function assigns the bit.
+    let mut assigns = 0usize;
+    let mut at = 0usize;
+    while at < b.len()
+        decreases b.len()-at
+    {
+        let i = seek(&b,b";\nend_function",at);
+        if i < at || i >= b.len() { break; }
+        at = i+1;
+        let start = line_start(&b,i);
+        let eq = seek(&b[start..i],b"= ",0);
+        if eq < i-start && i-start-eq >= 2 {
+            if !equal(&b[start+eq+2..i],b"(UINT64_C(1) & (zgaz3111.bits >> INT64_C(0)))") { return false; }
+            if assigns > 0 { return false; }
+            assigns = 1;
+        }
+    }
+    let mut returns = 0usize;
+    at = 0;
+    while at < b.len()
+        decreases b.len()-at
+    {
+        let i = seek(&b,b"return ",at);
+        if i < at || i >= b.len() || b.len()-i < 7 { break; }
+        at = i+1;
+        let q = word_end(&b,i+7);
+        if q > i+7 && q < b.len() && b[q] == 59 {
+            if returns > 0 || !equal(&b[i+7..q],b"zcbz360") { return false; }
+            returns = 1;
+        }
+    }
+    assigns == 1 && returns == 1
+}
+
+fn entry(out: &mut Writer, some: bool, key: &[u8], n: u64) -> bool uses alloc {
+    if n == 0 { return some; }
+    if some { put(&mut out,b","); }
+    put(&mut out,b"\"");
+    put(&mut out,&key);
+    put(&mut out,b"\":");
+    number(&mut out,n);
+    true
+}
+
+pub fn updates(src: &[u8], note: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mut kinds = [0u64;4];
+    let mut at = 0usize;
+    while at < src.len()
+        decreases src.len()-at
+    {
+        let i = seek(&src,b"update_fbits(",at);
+        if i < at || i >= src.len() { break; }
+        let start = line_start(&src,i);
+        let end = seek(&src,b"\n",i);
+        if end <= i || end > src.len() { return None; }
+        at = end;
+        let found = update(&src[start..end]);
+        let u = match found { Some(x) => x, None => Update { start: 1, name_end: 0, from: 0, to: 0 }, };
+        if u.start > u.name_end || u.name_end > end-start || u.from > u.to || u.to > end-start {
+            refuse(&mut note,b"update operand or index ",&src[start..end]);
+            return None;
+        }
+        let zero = std::bytes::concat(&src[start+u.start..start+u.name_end],b" = UINT64_C(0b0);")?;
+        let mut same = false;
+        if start > 0 {
+            let before = line_start(&src,start-1);
+            let cut = strip(&src,before,start-1);
+            same = equal(&src[cut.start..cut.end],&zero);
+        }
+        if !same { refuse(&mut note,b"update operand or index ",&src[start..end]); return None; }
+        if kinds[0] > 1000000000 || kinds[1] > 1000000000 || kinds[2] > 1000000000 || kinds[3] > 1000000000 { return None; }
+        if starts_with(&src[start+u.from..start+u.to],b"UINT64_C") { kinds[1] += 1; continue; }
+        let e = assigned(&src,start,&src[start+u.from..start+u.to])?;
+        if masked(&src[e.start..e.end]) { kinds[2] += 1; continue; }
+        let k = access(&src[e.start..e.end]);
+        if k == 0 { refuse(&mut note,b"update bit is not normalised ",&src[e.start..e.end]); return None; }
+        if k == 1 { kinds[0] += 1; } else { kinds[3] += 1; }
+    }
+    if !checked_access(&src) { refuse(&mut note,b"integer_access result",b""); return None; }
+    let mut out = writer();
+    put(&mut out,b"{");
+    let some = entry(&mut out,false,b"bitvector_access",kinds[0]);
+    let some = entry(&mut out,some,b"literal",kinds[1]);
+    let some = entry(&mut out,some,b"masked",kinds[2]);
+    let some = entry(&mut out,some,b"zinteger_access",kinds[3]);
+    put(&mut out,b"}");
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+// The end of `end_block_exception_N` at a position, or the position.
+fn mark(s: &[u8], at: usize) -> usize
+    ensures result >= at
+    ensures at <= s.len() ==> result <= s.len()
+{
+    match eat(&s,at,b"end_block_exception_") {
+        None => at,
+        Some(p) => { let q = digits(&s,p); if q > p { q } else { at } },
+    }
+}
+
+// The text after the only line that is an exception label. The body must
+// have exactly one such line, with line feeds on both sides.
+fn tail(b: &[u8]) -> Option<usize>
+    ensures match result { Some(p) => p <= b.len(), None => true, }
+{
+    let mut found = 0usize;
+    let mut met = false;
+    let mut at = 0usize;
+    while at < b.len()
+        invariant found <= b.len()
+        decreases b.len()-at
+    {
+        let i = seek(&b,b"\nend_block_exception_",at);
+        if i < at || i >= b.len() { break; }
+        at = i+1;
+        let q = mark(&b,i+1);
+        match eat(&b,q,b": ;\n") {
+            None => {},
+            Some(p) => {
+                if q > i+1 && p <= b.len() {
+                    if met { return None; }
+                    met = true;
+                    found = p;
+                    // The next label needs its own line feed.
+                    if p > at { at = p; }
+                }
+            },
+        }
+    }
+    if !met { return None; }
+    Some(found)
+}
+
+// return undefined_sbits(); or a structure of fields that is returned.
+fn plain_tail(t: &[u8]) -> bool {
+    match tail_end(&t) { Some(p) => skip(&t,p) == t.len(), None => false, }
+}
+
+fn tail_end(t: &[u8]) -> Option<usize> {
+    let p = skip(&t,0);
+    let direct = eat(&t,p,b"return undefined_sbits();");
+    match direct { Some(q) => { return Some(q); }, None => {}, }
+    let p = eat(&t,p,b"struct ")?;
+    let q = word_end(&t,p);
+    if q <= p { return None; }
+    let v = eat(&t,q,b" ")?;
+    let w = word_end(&t,v);
+    if w <= v { return None; }
+    let open = eat(&t,w,b" = {")?;
+    let mut shut = open;
+    while shut < t.len() && t[shut] != 125
+        invariant shut >= open && shut <= t.len()
+        decreases t.len()-shut
+    {
+        if t[shut] == 123 { return None; }
+        shut += 1;
+    }
+    let p = eat(&t,shut,b"};\n")?;
+    let p = eat(&t,skip(&t,p),b"return ")?;
+    let p = eat(&t,p,&t[v..w])?;
+    eat(&t,p,b";")
+}
+
+// Whether some jump leads to an exception label.
+fn raises(b: &[u8]) -> bool {
+    let mut at = 0usize;
+    while at < b.len()
+        decreases b.len()-at
+    {
+        let i = seek(&b,b"goto end_block_exception_",at);
+        if i < at || i >= b.len() || b.len()-i < 25 { return false; }
+        at = i+1;
+        let q = digits(&b,i+25);
+        if q > i+25 && q < b.len() && b[q] == 59 { return true; }
+    }
+    false
+}
+
+// Whether the statement after the line of a call tests for an exception,
+// possibly after closing braces.
+fn tested(b: &[u8], at: usize) -> Option<bool> {
+    let line = seek(&b,b"\n",at);
+    if line < at || line >= b.len() { return None; }
+    let mut p = skip(&b,line+1);
+    while p < b.len() && b[p] == 125
+        decreases b.len()-p
+    {
+        p = skip(&b,p+1);
+    }
+    let test = eat(&b,p,b"if (have_exception) {");
+    let ok = match test { Some(q) => true, None => false, };
+    Some(ok)
+}
+
+fn producing(s: &[u8]) -> usize {
+    let mut n = 0usize;
+    let mut at = 0usize;
+    while at < s.len()
+        invariant n <= at
+        decreases s.len()-at
+    {
+        let i = seek(&s,b"undefined_sbits()",at);
+        if i < at || i >= s.len() { return n; }
+        n += 1;
+        at = i+1;
+    }
+    n
+}
+
+pub fn exceptional(p: &Program, src: &[u8], s: &mut State, note: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mut total = 0usize;
+    let mut producers = pool();
+    let mut ids: Vec<usize> = vec_new();
+    for f in 0usize..count(&p) {
+        if f >= p.functions.len()/6 { return None; }
+        let from = p.functions[6*f+4];
+        let to = p.functions[6*f+5];
+        if from > to || to > p.bodies.len() { return None; }
+        let n = producing(&p.bodies[from..to]);
+        if n == 0 { continue; }
+        let who = name(&p,f)?;
+        let whole = body(&p,f)?;
+        let at = match tail(&whole) { Some(q) => q, None => usize::MAX, };
+        if at > whole.len() || producing(&whole[at..whole.len()]) != n {
+            refuse(&mut note,b"ordinary undefined result ",&who);
+            return None;
+        }
+        if !plain_tail(&whole[at..whole.len()]) { refuse(&mut note,b"exception tail ",&who); return None; }
+        if total > src.len() || n > src.len()-total { refuse(&mut note,b"uncounted undefined result",b""); return None; }
+        total += n;
+        let id = intern(&mut producers,&who)?;
+        let ready = vec_try_reserve(&mut ids,1);
+        if !ready { return None; }
+        vec_push(&mut ids,f);
+    }
+    if total != producing(&src) { refuse(&mut note,b"uncounted undefined result",b""); return None; }
+    let sorted = ordered(&producers)?;
+    let mut checked = 0u64;
+    let mut silent = 0u64;
+    for i in 0usize..sorted.len() {
+        let f = get(&ids,get(&sorted,i));
+        visit(&p,&mut s,f)?;
+        if f >= p.first.len() || f >= s.live.len()/5 { return None; }
+        let from = s.live[5*f+1];
+        let to = s.live[5*f+2];
+        if from > to || to > s.lives.len() { return None; }
+        let risky = raises(&s.lives[from..to]);
+        let mut c = p.first[f];
+        for step in 0usize..p.calls.len()/3 {
+            if c == 0 { break; }
+            if c > p.calls.len()/3 { return None; }
+            let g = p.calls[3*c-3];
+            if g >= p.functions.len()/6 { return None; }
+            let end = p.functions[6*g+5];
+            if end > p.bodies.len() { return None; }
+            let follows = tested(&p.bodies[0..end],p.calls[3*c-2])?;
+            if !follows && risky {
+                let who = name(&p,f)?;
+                let caller = name(&p,g)?;
+                refuse(&mut note,b"unchecked exceptional result ",&who);
+                refuse(&mut note,b" in ",&caller);
+                return None;
+            }
+            if checked > 1000000000 || silent > 1000000000 { return None; }
+            if follows { checked += 1; } else { silent += 1; }
+            c = p.calls[3*c-1];
+        }
+    }
+    let mut out = writer();
+    put(&mut out,b"{\"calls\":{");
+    let some = entry(&mut out,false,b"cannotRaise",silent);
+    let some = entry(&mut out,some,b"checked",checked);
+    put(&mut out,b"},\"count\":");
+    number(&mut out,total as u64);
+    put(&mut out,b",\"producers\":");
+    number(&mut out,ids.len() as u64);
+    put(&mut out,b"}");
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}

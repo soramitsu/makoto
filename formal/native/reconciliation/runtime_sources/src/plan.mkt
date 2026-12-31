@@ -1,0 +1,73 @@
+// Tables of the two plans. A table is an array of arrays.
+use std::bytes::equal;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json_text::compact;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+pub fn open(data: &[u8]) -> Option<Vec<u8>> {
+    let plan = compact(&data)?;
+    if plan.len() == 0 { return None; }
+    Some(plan)
+}
+
+pub fn rows(plan: &[u8], key: &[u8]) -> usize {
+    if plan.len() == 0 { return 0; }
+    let at = field(&plan,0,&key);
+    if at >= plan.len() { return 0; }
+    let n = count(&plan,at);
+    let found = match n { Some(k) => k, None => 0usize, };
+    if found <= plan.len() { found } else { 0 }
+}
+
+fn place(plan: &[u8], key: &[u8], row: usize, column: usize) -> Option<usize>
+    ensures match result { Some(at) => at < plan.len() && row < plan.len() && column < plan.len(), None => true, }
+{
+    if row >= plan.len() || column >= plan.len() { return None; }
+    let table = field(&plan,0,&key);
+    if table >= plan.len() { return None; }
+    let line = item(&plan,table,row);
+    if line >= plan.len() { return None; }
+    let at = item(&plan,line,column);
+    if at >= plan.len() { return None; }
+    Some(at)
+}
+
+pub fn cell(plan: &[u8], key: &[u8], row: usize, column: usize) -> Option<Vec<u8>> {
+    let at = place(&plan,&key,row,column)?;
+    string(&plan,at)
+}
+
+pub fn quantity(plan: &[u8], key: &[u8], row: usize, column: usize) -> Option<usize> {
+    let at = place(&plan,&key,row,column)?;
+    let n = unsigned(&plan,at)?;
+    Some(n as usize)
+}
+
+pub fn text(plan: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+    if plan.len() == 0 { return None; }
+    let at = field(&plan,0,&key);
+    if at >= plan.len() { return None; }
+    string(&plan,at)
+}
+
+pub fn entry(plan: &[u8], key: &[u8], row: usize) -> Option<Vec<u8>> {
+    if row >= plan.len() { return None; }
+    let list = field(&plan,0,&key);
+    if list >= plan.len() { return None; }
+    let at = item(&plan,list,row);
+    if at >= plan.len() { return None; }
+    string(&plan,at)
+}
+
+pub fn find(plan: &[u8], key: &[u8], name: &[u8]) -> Option<usize> {
+    if plan.len() == 0 { return None; }
+    let n = rows(&plan,&key);
+    for i in 0usize..n {
+        let first = cell(&plan,&key,i,0)?;
+        if equal(&first,&name) { return Some(i); }
+    }
+    Some(n)
+}

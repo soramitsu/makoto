@@ -1,0 +1,249 @@
+// Text steps on the runtime sources, the Lean modules that quote them and
+// the clang listings. PLAN is mixed.json or repair.json.
+//
+//   transcribed PLAN MODULE SOURCE       quoted C with its digests
+//   repaired ORIGINAL CANDIDATE PROPOSAL MODULE...
+//   contracts PLAN MODULE                GMP functions in the quoted C
+//   apply PLAN KEY SOURCE                a table of edits
+//   names PLAN KEY                       first column of a table
+//   probe PLAN PROBE                     the probe for these helpers
+//   instrument PLAN SOURCE PROBE         the runtime with the probe
+//   program HARNESS TEMPLATE PROBE       the program with the probe
+//   counted PLAN WORDS OUTPUT            the counts of the probe
+//   wrong PLAN NAME SOURCE               one wrong runtime body
+//   edited PLAN INDEX MODULE             one changed Lean module
+//   rejected PLAN INDEX MODULE TARGET LOG STATUS
+//   place SOURCE NOTE                    function of a shift diagnostic
+//   observed PLAN TEMPLATE OUTPUT        compiled rows for Lean
+//   calls PLAN LISTING                   calls of each helper
+//   settled PLAN COUNTS SITES            the same counts from the C text
+//   compared BEFORE AFTER ORIGINAL CANDIDATE   changed functions
+//   dependencies PLAN DRIVERS MODEL TRIAL RUNTIME...
+mod text;
+mod words;
+mod plan;
+mod cbody;
+mod quotes;
+mod probes;
+mod controls;
+mod listing;
+mod links;
+mod reach;
+mod rows;
+
+use controls::edited;
+use controls::place;
+use controls::rejected;
+use controls::wrong;
+use links::graph;
+use links::include;
+use listing::calls;
+use listing::compared;
+use listing::settled;
+use plan::cell;
+use probes::counted;
+use probes::expanded;
+use probes::instrumented;
+use probes::program;
+use quotes::contracts;
+use quotes::repaired;
+use quotes::transcribed;
+use reach::dependencies;
+use rows::applied;
+use rows::observed;
+use std::bytes::append;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::parse_u64;
+use std::file_args::path_argument;
+use text::extend;
+
+fn read(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let data = match std::file_snapshot::read(&path,2147483647) { Ok(text) => text, Err(_) => { return None; }, };
+    Some(data)
+}
+
+fn load(index: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let path = path_argument(index)?;
+    read(&path)
+}
+
+fn plan_file(index: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let data = load(index)?;
+    plan::open(&data)
+}
+
+fn present(i: usize) -> bool uses alloc,env {
+    match path_argument(i) { Some(path) => true, None => false, }
+}
+
+fn quantity(index: usize) -> Option<u64> uses alloc,env {
+    let word = path_argument(index)?;
+    parse_u64(&word)
+}
+
+fn feeds(s: &[u8]) -> u64 {
+    let mut n = 0u64;
+    for i in 0usize..s.len() {
+        if s[i] == 10 && n < 1000000000 { n += 1; }
+    }
+    n
+}
+
+fn names(plan: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let count = plan::rows(&plan,&key);
+    for i in 0usize..count {
+        let name = cell(&plan,&key,i,0)?;
+        let ok = append(&mut out,&name);
+        let ok = append(&mut out,b"\n");
+        if !ok { return None; }
+    }
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+fn modules(first: usize) -> Option<Vec<Vec<u8>>> uses alloc,env,fs
+    requires first < 1000
+{
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in first..first+8 {
+        if !present(i) { break; }
+        let text = load(i)?;
+        let ready = vec_try_reserve(&mut out,1);
+        if !ready { return None; }
+        vec_push(&mut out,text);
+    }
+    Some(out)
+}
+
+fn linked(note: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs {
+    let plan = plan_file(2)?;
+    let folder = path_argument(3)?;
+    let base = concat(&folder,b"/")?;
+    let mut drivers: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..plan::rows(&plan,b"recorded") {
+        let module = cell(&plan,b"recorded",i,1)?;
+        let path = concat(&base,&module)?;
+        let text = read(&path)?;
+        let ready = vec_try_reserve(&mut drivers,1);
+        if !ready { return None; }
+        vec_push(&mut drivers,text);
+    }
+    let last = concat(&base,b"static")?;
+    let static_text = read(&last)?;
+    let mut g = graph();
+    let model = load(4)?;
+    let n = include(&mut g,&model,1,&mut note)?;
+    let trial = load(5)?;
+    let n = include(&mut g,&trial,4,&mut note)?;
+    for i in 6usize..14 {
+        if !present(i) { break; }
+        let runtime = load(i)?;
+        let n = include(&mut g,&runtime,2,&mut note)?;
+    }
+    dependencies(&plan,&g,&drivers,&static_text,&mut note)
+}
+
+fn lean(mode: &[u8], note: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs {
+    let plan = plan_file(2)?;
+    let index = quantity(3)?;
+    let module = load(4)?;
+    if equal(&mode,b"edited") { return edited(&plan,index as usize,&module,&mut note); }
+    let target = path_argument(5)?;
+    let log = load(6)?;
+    let status = quantity(7)?;
+    rejected(&plan,index as usize,&module,&target,&log,status != 0,&mut note)?;
+    let kind = cell(&plan,b"edits",index as usize,4)?;
+    let name = cell(&plan,b"edits",index as usize,1)?;
+    let half = concat(b"control ",&kind)?;
+    let more = concat(&half,b" ")?;
+    let line = concat(&more,&name)?;
+    concat(&line,b"\n")
+}
+
+fn planned(mode: &[u8], note: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs {
+    let plan = plan_file(2)?;
+    if equal(&mode,b"names") { let key = path_argument(3)?; return names(&plan,&key); }
+    if equal(&mode,b"apply") {
+        let key = path_argument(3)?;
+        let source = load(4)?;
+        return applied(&plan,&key,&source,&mut note);
+    }
+    if equal(&mode,b"wrong") {
+        let name = path_argument(3)?;
+        let source = load(4)?;
+        return wrong(&plan,&source,&name,&mut note);
+    }
+    if equal(&mode,b"counted") {
+        let words = quantity(3)?;
+        let output = load(4)?;
+        return counted(&plan,&output,words,&mut note);
+    }
+    let one = load(3)?;
+    if equal(&mode,b"contracts") { return contracts(&plan,&one,&mut note); }
+    if equal(&mode,b"probe") { return expanded(&plan,&one); }
+    if equal(&mode,b"calls") { return calls(&plan,&one,&mut note); }
+    let two = load(4)?;
+    if equal(&mode,b"transcribed") { return transcribed(&plan,&one,&two,&mut note); }
+    if equal(&mode,b"instrument") { return instrumented(&plan,&one,&two,&mut note); }
+    if equal(&mode,b"observed") { return observed(&plan,&one,&two,&mut note); }
+    if equal(&mode,b"settled") {
+        settled(&plan,&one,&two,&mut note)?;
+        return copy(b"settled\n");
+    }
+    None
+}
+
+fn work(note: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"dependencies") { return linked(&mut note); }
+    if equal(&mode,b"edited") || equal(&mode,b"rejected") { return lean(&mode,&mut note); }
+    if equal(&mode,b"repaired") {
+        let original = load(2)?;
+        let candidate = load(3)?;
+        let proposal = load(4)?;
+        let list = modules(5)?;
+        return repaired(&list,&original,&candidate,&proposal,&mut note);
+    }
+    if equal(&mode,b"program") {
+        let harness = load(2)?;
+        let template = load(3)?;
+        let probe = load(4)?;
+        return program(&harness,&template,&probe,&mut note);
+    }
+    if equal(&mode,b"place") {
+        let source = load(2)?;
+        let line = path_argument(3)?;
+        let name = place(&source,&line,&mut note)?;
+        return concat(&name,b"\n");
+    }
+    if equal(&mode,b"compared") {
+        let before = load(2)?;
+        let after = load(3)?;
+        let original = load(4)?;
+        let candidate = load(5)?;
+        let a = feeds(&original);
+        let b = feeds(&candidate);
+        return compared(&before,&after,if a > b { a-b } else { 0 },&mut note);
+    }
+    planned(&mode,&mut note)
+}
+
+fn publish(note: &mut Vec<u8>) -> Option<()> uses alloc,env,fs,io {
+    let text = work(&mut note)?;
+    print_bytes(&text);
+    Some(())
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mut note: Vec<u8> = vec_new();
+    let done = publish(&mut note);
+    let ok = match done { Some(_) => true, None => false, };
+    if ok { return 0; }
+    if note.len() == 0 { let ok = append(&mut note,b"unsupported input"); }
+    eprint_bytes(&note);
+    eprint_bytes(b"\n");
+    1
+}

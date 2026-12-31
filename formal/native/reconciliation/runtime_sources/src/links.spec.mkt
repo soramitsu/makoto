@@ -1,0 +1,75 @@
+use std::byte_pool::empty_pool;
+use std::byte_pool::Pool;
+
+/// Symbols of the listings and the functions whose bodies name them.
+/// edges has 3 numbers for each mention: the function, the symbol and
+/// the next mention plus one of the same function. back chains the same
+/// mentions by symbol. defined marks the symbols that have a body.
+pub struct Graph {
+    names: Pool,
+    edges: Vec<usize>,
+    back: Vec<usize>,
+    first: Vec<usize>,
+    users: Vec<usize>,
+    defined: Vec<usize>,
+    stamp: Vec<usize>,
+    turns: usize,
+}
+
+pub spec fn empty_graph() -> Graph {
+    Graph { names:empty_pool(), edges:[], back:[], first:[], users:[], defined:[], stamp:[], turns:0 }
+}
+
+pub fn graph() -> Graph
+    uses alloc
+    ensures result.edges.len() == 0;
+example graph() admits empty_graph();
+example graph() forbids Graph { names:empty_pool(), edges:[1], back:[], first:[], users:[], defined:[], stamp:[], turns:0 };
+
+/// Add the bodies of one listing. mark is kept with every definition: 1
+/// for the model, 2 for the runtime and 4 for a trial. The result is the
+/// number of definitions.
+pub fn include(g: &mut Graph, listing: &[u8], mark: usize, note: &mut Vec<u8>) -> Option<usize>
+    uses alloc
+    ensures match result { Some(n) => n <= listing.len(), None => true, };
+example include(empty_graph() => empty_graph(),b"",1,[] => []) admits Some(0);
+example include(empty_graph() => empty_graph(),b"",1,[] => []) forbids Some(1);
+
+/// Whether a symbol is defined with one of these marks.
+pub fn marked(g: &Graph, symbol: usize, mark: usize) -> bool
+    ensures symbol >= g.defined.len() ==> !result;
+example marked(empty_graph(),0,1) == false;
+example marked(empty_graph(),0,1) != true;
+
+/// The numbers of the symbols that a start reaches, or that reach it in
+/// the other direction. Only mentions by functions with a mark count.
+pub fn reached(g: &Graph, start: &[usize], backward: bool, mark: usize) -> Option<Vec<usize>>
+    uses alloc
+    ensures match result { Some(list) => list.len() <= g.defined.len(), None => true, };
+example reached(empty_graph(),[],false,1) admits Some([]);
+example reached(empty_graph(),[],false,1) forbids Some([0]);
+
+/// The name of a symbol, or None for another number.
+pub fn label(g: &Graph, k: usize) -> Option<Vec<u8>> uses alloc
+    ensures k == usize::MAX ==> result == None;
+example label(empty_graph(),18446744073709551615) admits None;
+example label(empty_graph(),18446744073709551615) forbids Some([]);
+
+/// The number of a symbol. None if no listing names it.
+pub fn symbol(g: &Graph, name: &[u8]) -> Option<usize>
+    ensures match result { Some(i) => i < g.defined.len(), None => true, };
+example symbol(empty_graph(),b"a") admits None;
+example symbol(empty_graph(),b"a") forbids Some(0);
+
+/// The functions with a mark that name a symbol, each one once.
+pub fn users(g: &Graph, name: usize, mark: usize) -> Option<Vec<usize>>
+    uses alloc
+    ensures match result { Some(list) => name >= g.defined.len() ==> list.len() == 0, None => true, };
+example users(empty_graph(),0,1) admits Some([]);
+example users(empty_graph(),0,1) forbids Some([0]);
+
+/// The number of functions that are defined with one of these marks.
+pub fn total(g: &Graph, mark: usize) -> usize
+    ensures result <= g.defined.len();
+example total(empty_graph(),1) == 0;
+example total(empty_graph(),1) != 1;

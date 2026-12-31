@@ -181,7 +181,7 @@ sh formal/native/reconciliation/assurance_packet.sh PACKET
 **Reproduce:** [runtime_repair.md](../formal/native/reconciliation/runtime_repair.md), [runtime_replay.md](../formal/native/reconciliation/runtime_replay.md)
 
 ```sh
-python3.12 -OBS formal/native/reconciliation/runtime_replay_packet.py --evidence EVIDENCE --archive target/services-02/runtime-replay-20261222
+sh formal/native/reconciliation/runtime_replay_packet.sh --evidence EVIDENCE --archive target/services-02/runtime-replay-20261222
 ```
 
 ### ARM-09 LLVM reader, optimizer, ARM64 backend, linker and loader

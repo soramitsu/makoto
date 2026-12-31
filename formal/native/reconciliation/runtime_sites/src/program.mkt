@@ -1,0 +1,630 @@
+// The functions of the generated listing. A definition is a line that
+// ends with its parameter list, followed by a line with one brace. It
+// extends to the next line that starts with a closing brace.
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use words::get;
+use words::note;
+use words::row;
+use words::set;
+use stack::Stack;
+use stack::stack;
+use stack::push;
+use stack::pop;
+use text::extend;
+use text::seek;
+use text::split;
+use text::strip;
+use text::word_end;
+use text::wordy;
+
+pub fn helpers() -> Option<Vec<Vec<u8>>> {
+    let list = split(b"append_ss,append_fs,append_sf,not_sbits,add_sbits,sub_sbits,xor_sbits,or_sbits,and_sbits,eq_sbits,neq_sbits,shl_mach_int,shr_mach_int,CONVERT_OF(sbits, fbits),CONVERT_OF(lbits, fbits),CONVERT_OF(lbits, sbits)")?;
+    if list.len() != HELPERS { return None; }
+    Some(list)
+}
+
+fn region(a: usize, b: usize) -> Span
+    ensures result.start == a && result.end == b && result.next == b
+{
+    Span { start: a, end: b, next: b }
+}
+
+// The name in one head line: the first word after its first character
+// that an opening parenthesis follows, with no semicolon before it.
+fn head(s: &[u8], from: usize, to: usize) -> Option<Span>
+    requires from <= to && to <= s.len()
+    ensures match result { Some(x) => from <= x.start && x.start < x.end && x.end < to, None => true, }
+{
+    if from == to || !wordy(s[from]) { return None; }
+    let mut p = from+1;
+    while p < to
+        invariant from < p
+        decreases to-p
+    {
+        if s[p-1] == 59 { return None; }
+        if wordy(s[p]) && !wordy(s[p-1]) {
+            let q = word_end(&s,p);
+            if q >= to || q <= p { return None; }
+            if s[q] == 40 { return Some(region(p,q)); }
+            p = q;
+        } else {
+            p += 1;
+        }
+    }
+    None
+}
+
+// The definition whose parameter list ends at brace, if its line has a
+// head and a closing brace follows.
+fn defined(s: &[u8], start: usize, brace: usize) -> Option<Definition>
+    requires start <= brace && brace < s.len() && s.len()-brace >= 4
+    ensures match result {
+        Some(d) => start <= d.name && d.name < d.name_end && d.name_end <= s.len()
+            && d.params <= d.params_end && d.params_end <= s.len()
+            && d.body <= d.body_end && d.body_end < s.len()
+            && d.params_end < d.body && start < d.body_end,
+        None => true,
+    }
+{
+    let name = head(&s,start,brace)?;
+    let first = brace+4;
+    // A body may be empty: its first line can hold the brace.
+    let mut end = first;
+    if first >= s.len() || s[first] != 125 {
+        let last = seek(&s,b"\n}",first);
+        if last < first || last >= s.len() { return None; }
+        end = last+1;
+    }
+    if end >= s.len() || name.end >= brace { return None; }
+    Some(Definition { name: name.start, name_end: name.end, params: name.end+1, params_end: brace,
+                      body: first, body_end: end })
+}
+
+pub fn definition(s: &[u8], at: usize) -> Option<Definition> {
+    let mut from = at;
+    while from < s.len()
+        invariant from >= at
+        decreases s.len()-from
+    {
+        let brace = seek(&s,b")\n{\n",from);
+        if brace < from || brace >= s.len() || s.len()-brace < 4 { return None; }
+        // The start of the line with the parameter list.
+        let mut start = brace;
+        while start > from && s[start-1] != 10
+            invariant from <= start && start <= brace
+            decreases start
+        {
+            start -= 1;
+        }
+        if start == 0 || s[start-1] == 10 {
+            let found = defined(&s,start,brace);
+            match found {
+                None => {},
+                Some(d) => { return Some(d); },
+            }
+        }
+        from = brace+3;
+    }
+    None
+}
+
+// (*(&x)) becomes &x.
+fn dereferences(out: &mut Vec<u8>, s: &[u8]) -> bool uses alloc {
+    let mut from = 0usize;
+    while from < s.len()
+        decreases s.len()-from
+    {
+        let i = seek(&s,b"(*(&",from);
+        if i < from || i > s.len() { return false; }
+        let ok = extend(&mut out,&s[from..i]);
+        if !ok { return false; }
+        if i == s.len() { return true; }
+        if s.len()-i < 4 { return false; }
+        let end = word_end(&s,i+4);
+        if end > i+4 && end < s.len() && s.len()-end >= 2 && s[end] == 41 && s[end+1] == 41 {
+            let ok = extend(&mut out,&s[i+3..end]);
+            if !ok { return false; }
+            from = end+2;
+        } else {
+            let ok = extend(&mut out,&s[i..i+1]);
+            if !ok { return false; }
+            from = i+1;
+        }
+    }
+    true
+}
+
+// &((&x)->y) becomes &x.y.
+fn arrows(out: &mut Vec<u8>, s: &[u8]) -> bool uses alloc {
+    let mut from = 0usize;
+    while from < s.len()
+        decreases s.len()-from
+    {
+        let i = seek(&s,b"&((&",from);
+        if i < from || i > s.len() { return false; }
+        let ok = extend(&mut out,&s[from..i]);
+        if !ok { return false; }
+        if i == s.len() { return true; }
+        if s.len()-i < 4 { return false; }
+        let end = word_end(&s,i+4);
+        let mut next = i+1;
+        if end > i+4 && end < s.len() && s.len()-end > 3 && s[end] == 41 && s[end+1] == 45 && s[end+2] == 62 {
+            let last = word_end(&s,end+3);
+            if last > end+3 && last < s.len() && s[last] == 41 {
+                let ok = extend(&mut out,&s[i+3..end]);
+                if !ok { return false; }
+                let ok = extend(&mut out,b".");
+                if !ok { return false; }
+                let ok = extend(&mut out,&s[end+3..last]);
+                if !ok { return false; }
+                next = last+1;
+            }
+        }
+        if next == i+1 {
+            let ok = extend(&mut out,&s[i..i+1]);
+            if !ok { return false; }
+        }
+        if next <= from || next > s.len() { return false; }
+        from = next;
+    }
+    true
+}
+
+// Append one parameter: whether it is a pointer, and its name as a range
+// of the collected names.
+fn parameter(params: &mut Vec<usize>, words: &mut Vec<u8>, part: &[u8]) -> bool uses alloc {
+    let mut end = part.len();
+    if end > 2 && part[end-2] == 91 && part[end-1] == 93 { end -= 2; }
+    let mut start = end;
+    while start > 0 && wordy(part[start-1])
+        invariant start <= end && end <= part.len()
+        decreases start
+    {
+        start -= 1;
+    }
+    if start == end { return false; }
+    let kind = strip(&part,0,start);
+    let from = words.len();
+    let ok = extend(&mut words,&part[start..end]);
+    if !ok { return false; }
+    let to = words.len();
+    let star = if ends_with(&part[kind.start..kind.end],b"*") { 1usize } else { 0usize };
+    let ok = row(&mut params,star,from,to);
+    ok
+}
+
+fn parameters(params: &mut Vec<usize>, words: &mut Vec<u8>, s: &[u8]) -> Option<usize> uses alloc {
+    let parts = split(&s)?;
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        if equal(&parts[i],b"void") { continue; }
+        let ok = parameter(&mut params,&mut words,&parts[i]);
+        if !ok { return None; }
+    }
+    Some(params.len())
+}
+
+fn spelled(list: &[Vec<u8>], s: &[u8], at: usize) -> usize {
+    if at >= s.len() { return HELPERS; }
+    let c = s[at];
+    // The first letters of the helpers.
+    if c != 97 && c != 110 && c != 115 && c != 120 && c != 111 && c != 101 && c != 67 { return HELPERS; }
+    for i in 0usize..list.len() {
+        let n = list[i].len();
+        if n > 0 && s.len()-at > n && s[at+n] == 40 && starts_with(&s[at..s.len()],&list[i]) { return i; }
+    }
+    HELPERS
+}
+
+// Calls and helper uses in one body, in the order of the text. A callee
+// is any word with the prefix of a generated name. Unknown ones go away
+// once all definitions are known.
+fn mentions(list: &[Vec<u8>], helped: &mut Vec<usize>, found: &mut Vec<usize>, s: &[u8], from: usize, to: usize, f: usize) -> bool uses alloc {
+    if from > to || to > s.len() { return false; }
+    let mut p = from;
+    while p < to
+        invariant from <= p
+        decreases to-p
+    {
+        let q = word_end(&s,p);
+        if q > p && q < to && s[p] == 122 && q-p > 1 && s[q] == 40 {
+            let ok = row(&mut found,p,f,q+1);
+            if !ok { return false; }
+        } else if q > p {
+            let k = spelled(&list,&s,p);
+            if k < list.len() && p < to && list[k].len() < to-p {
+                let ok = row(&mut helped,k,f,p+list[k].len()+1);
+                if !ok { return false; }
+            }
+        }
+        p = if q > p { q } else { p+1 };
+    }
+    true
+}
+
+// Keep the calls of known functions and chain those of each one.
+fn link(calls: &mut Vec<usize>, first: &mut Vec<usize>, names: &Pool, bodies: &[u8], found: &[usize], count: usize) -> bool uses alloc {
+    let mut last: Vec<usize> = vec_new();
+    for i in 0usize..count {
+        let ready = vec_try_reserve(&mut first,1);
+        if !ready { return false; }
+        vec_push(&mut first,0);
+        let ready = vec_try_reserve(&mut last,1);
+        if !ready { return false; }
+        vec_push(&mut last,0);
+    }
+    for i in 0usize..found.len()/3 {
+        if 3*i+2 >= found.len() { return false; }
+        let from = found[3*i];
+        let at = found[3*i+2];
+        if at == 0 || from > at-1 || at-1 > bodies.len() { return false; }
+        let known = locate(&names,&bodies[from..at-1]);
+        match known {
+            None => {},
+            Some(g) => {
+                if g >= first.len() || g >= last.len() { return false; }
+                let before = last[g];
+                let ok = row(&mut calls,found[3*i+1],at,0);
+                if !ok { return false; }
+                let id = calls.len()/3;
+                if before == 0 { first[g] = id; }
+                else if before < 4611686018427387904usize && 3*before <= calls.len() { calls[3*before-1] = id; }
+                else { return false; }
+                last[g] = id;
+            },
+        }
+    }
+    true
+}
+
+// Record the definition at or after a position. The result is the
+// position after it, or the length of the source after the last one.
+fn define(names: &mut Pool, functions: &mut Vec<usize>, src: &[u8], at: usize) -> Option<usize> uses alloc
+    ensures match result { Some(next) => next > at, None => true, }
+{
+    let found = definition(&src,at);
+    match found {
+        None => if src.len() > at { Some(src.len()) } else { None },
+        Some(d) => {
+            let f = intern(&mut names,&src[d.name..d.name_end])?;
+            // A repeated name keeps its place and takes the later text.
+            if f == functions.len()/6 {
+                let ok = row(&mut functions,d.params,d.params_end,d.body);
+                if !ok { return None; }
+                let ok = row(&mut functions,d.body_end,0,0);
+                if !ok { return None; }
+            } else {
+                if f >= functions.len()/6 { return None; }
+                let base = 6*f;
+                let ok = set(&mut functions,base,d.params);
+                let ok = set(&mut functions,base+1,d.params_end);
+                let ok = set(&mut functions,base+2,d.body);
+                let ok = set(&mut functions,base+3,d.body_end);
+            }
+            Some(d.body_end+1)
+        },
+    }
+}
+
+pub fn program(src: &[u8]) -> Option<Program> {
+    let mut names = pool();
+    let mut functions: Vec<usize> = vec_new();
+    let mut at = 0usize;
+    while at < src.len()
+        decreases src.len()-at
+    {
+        at = define(&mut names,&mut functions,&src,at)?;
+    }
+    let count = size(&names);
+    let mut params: Vec<usize> = vec_new();
+    let mut spelling: Vec<u8> = vec_new();
+    let mut bodies: Vec<u8> = vec_new();
+    let list = helpers()?;
+    let mut helped: Vec<usize> = vec_new();
+    let mut found: Vec<usize> = vec_new();
+    for f in 0usize..count {
+        if f >= functions.len()/6 { return None; }
+        let base = 6*f;
+        let head = get(&functions,base);
+        let head_end = get(&functions,base+1);
+        let raw = get(&functions,base+2);
+        let raw_end = get(&functions,base+3);
+        if head > head_end || head_end > src.len() || raw > raw_end || raw_end > src.len() { return None; }
+        let ok = set(&mut functions,base,params.len());
+        let after = parameters(&mut params,&mut spelling,&src[head..head_end])?;
+        let ok = set(&mut functions,base+1,after);
+        let mut half: Vec<u8> = vec_new();
+        let ok = dereferences(&mut half,&src[raw..raw_end]);
+        if !ok { return None; }
+        let start = bodies.len();
+        let ok = arrows(&mut bodies,&half);
+        if !ok { return None; }
+        let end = bodies.len();
+        let ok = set(&mut functions,base+4,start);
+        let ok = set(&mut functions,base+5,end);
+        let ok = mentions(&list,&mut helped,&mut found,&bodies,start,end,f);
+        if !ok { return None; }
+    }
+    let mut calls: Vec<usize> = vec_new();
+    let mut first: Vec<usize> = vec_new();
+    let ok = link(&mut calls,&mut first,&names,&bodies,&found,count);
+    if !ok || functions.len()/6 != first.len() || functions.len()%6 != 0 { return None; }
+    let whole = Program { names: names, functions: functions, params: params, parameters: spelling, bodies: bodies,
+                          calls: calls, first: first, helped: helped };
+    Some(whole)
+}
+
+pub fn count(p: &Program) -> usize {
+    p.first.len()
+}
+
+pub fn body(p: &Program, f: usize) -> Option<Vec<u8>> {
+    if f >= p.functions.len()/6 { return None; }
+    let from = p.functions[6*f+4];
+    let to = p.functions[6*f+5];
+    if from > to || to > p.bodies.len() { return None; }
+    let text = copy(&p.bodies[from..to])?;
+    if text.len() > p.bodies.len() { return None; }
+    Some(text)
+}
+
+pub fn name(p: &Program, f: usize) -> Option<Vec<u8>> {
+    if f >= p.first.len() { return None; }
+    entry(&p.names,f)
+}
+
+pub fn function(p: &Program, name: &[u8]) -> Option<usize> {
+    let f = locate(&p.names,&name)?;
+    if f >= p.first.len() { return None; }
+    Some(f)
+}
+
+// The line that starts at a position.
+fn text_line(s: &[u8], at: usize) -> Option<Span>
+    ensures match result { Some(x) => x.start == at && x.start <= x.end && x.end <= s.len(), None => true, }
+{
+    if at > s.len() { return None; }
+    let end = seek(&s,b"\n",at);
+    if end < at || end > s.len() { return None; }
+    Some(region(at,end))
+}
+
+// The target of `goto label;` at a position, as a span.
+fn target(s: &[u8], at: usize) -> Option<Span>
+    ensures match result { Some(x) => at <= x.start && x.start < x.end && x.end < s.len(), None => true, }
+{
+    if at >= s.len() || s.len()-at < 6 || !starts_with(&s[at..s.len()],b"goto ") { return None; }
+    let end = word_end(&s,at+5);
+    if end <= at+5 || end >= s.len() || s[end] != 59 { return None; }
+    Some(region(at+5,end))
+}
+
+// A line that holds only a label, after any indentation.
+fn label(s: &[u8], from: usize, to: usize) -> Option<Span>
+    requires from <= to && to <= s.len()
+    ensures match result { Some(x) => x.start < x.end && x.end <= s.len(), None => true, }
+{
+    let mut p = from;
+    while p < to && (s[p] == 32 || s[p] == 9)
+        invariant from <= p && p <= to
+        decreases to-p
+    {
+        p += 1;
+    }
+    let end = word_end(&s,p);
+    if end <= p || end >= to || to-end < 3 || s[end] != 58 || s[end+1] != 32 || s[end+2] != 59 { return None; }
+    Some(region(p,end))
+}
+
+fn visit(todo: &mut Stack, seen: &mut [u8], line: usize) -> bool uses alloc {
+    if line >= seen.len() || seen[line] == 1 { return true; }
+    seen[line] = 1;
+    let ok = push(&mut todo,line);
+    ok
+}
+
+// Record the braces of one line. Text between quotation marks does not
+// count when the second mark is on the same line. The entry of a line in
+// after is one more than the first later line that closes a brace of it.
+fn braces(after: &mut [usize], open: &mut Stack, t: &[u8], line: usize) -> Option<usize> uses alloc {
+    let mut p = 0usize;
+    while p < t.len()
+        decreases t.len()-p
+    {
+        let c = t[p];
+        if c == 34 {
+            let q = seek(&t,b"\"",p+1);
+            if q > p && q < t.len() { p = q; }
+        } else if c == 123 {
+            let ok = push(&mut open,line);
+            if !ok { return None; }
+        } else if c == 125 {
+            let first = pop(&mut open)?;
+            if first >= after.len() || line >= after.len() { return None; }
+            if after[first] == 0 && first < line { after[first] = line+1; }
+        }
+        p += 1;
+    }
+    Some(open.depth)
+}
+
+// Whether a statement is one jump and nothing else.
+fn jumps(t: &[u8]) -> bool {
+    match target(&t,0) { Some(x) => x.end+1 == t.len(), None => false, }
+}
+
+fn labelled(labels: &Pool, t: &[u8]) -> bool {
+    if starts_with(&t,b"return") || (starts_with(&t,b"} else {") && !jumps(&t)) { return true; }
+    let mut at = 0usize;
+    while at < t.len()
+        decreases t.len()-at
+    {
+        let g = seek(&t,b"goto ",at);
+        if g < at || g >= t.len() { return true; }
+        if g == 0 || !wordy(t[g-1]) {
+            match target(&t,g) {
+                None => {},
+                Some(x) => {
+                    let known = match locate(&labels,&t[x.start..x.end]) { Some(_) => true, None => false, };
+                    if !known { return false; }
+                },
+            }
+        }
+        at = g+1;
+    }
+    true
+}
+
+// Visit the lines that can follow line i, which holds the statement t.
+fn follow(todo: &mut Stack, seen: &mut [u8], labels: &Pool, places: &[usize], t: &[u8], i: usize, after: usize) -> bool uses alloc {
+    if starts_with(&t,b"return") || i >= 4611686018427387904usize { return true; }
+    let whole = jumps(&t);
+    if starts_with(&t,b"} else {") && !whole {
+        let ok = visit(&mut todo,&mut seen,if after > 0 { after-1 } else { i+1 });
+        return ok;
+    }
+    if !whole {
+        let ok = visit(&mut todo,&mut seen,i+1);
+        if !ok { return false; }
+        if after > 0 && !equal(&t,b"{") {
+            let ok = visit(&mut todo,&mut seen,after-1);
+            if !ok { return false; }
+            let ok = visit(&mut todo,&mut seen,after);
+            if !ok { return false; }
+        }
+    }
+    let mut at = 0usize;
+    while at < t.len()
+        decreases t.len()-at
+    {
+        let g = seek(&t,b"goto ",at);
+        if g < at || g >= t.len() { return true; }
+        if g == 0 || !wordy(t[g-1]) {
+            match target(&t,g) {
+                None => {},
+                Some(x) => {
+                    match locate(&labels,&t[x.start..x.end]) {
+                        None => { return false; },
+                        Some(id) => {
+                            if id >= places.len() { return false; }
+                            let ok = visit(&mut todo,&mut seen,places[id]);
+                            if !ok { return false; }
+                        },
+                    }
+                },
+            }
+        }
+        at = g+1;
+    }
+    true
+}
+
+fn open_braces(text: &[u8]) -> Option<usize> uses alloc {
+    let mut after: Vec<usize> = vec_new();
+    let mut open = stack();
+    let mut from = 0usize;
+    while from <= text.len()
+        decreases text.len()+1-from
+    {
+        let end = seek(&text,b"\n",from);
+        if end < from || end > text.len() { return None; }
+        let line = after.len();
+        let ok = note(&mut after,0);
+        if !ok { return None; }
+        let deep = braces(&mut after,&mut open,&text[from..end],line)?;
+        if end >= text.len() { break; }
+        from = end+1;
+    }
+    Some(open.depth)
+}
+
+pub fn unbalanced(text: &[u8]) -> bool {
+    if text.len() == 0 { return false; }
+    match open_braces(&text) { Some(n) => n > 0, None => false, }
+}
+
+pub fn live(text: &[u8]) -> Option<Vec<u8>> {
+    let mut starts: Vec<usize> = vec_new();
+    let mut after: Vec<usize> = vec_new();
+    let mut seen: Vec<u8> = vec_new();
+    let mut labels = pool();
+    let mut places: Vec<usize> = vec_new();
+    let mut from = 0usize;
+    while from <= text.len()
+        decreases text.len()+1-from
+    {
+        let end = seek(&text,b"\n",from);
+        if end < from || end > text.len() { return None; }
+        match label(&text,from,end) {
+            None => {},
+            Some(x) => {
+                let id = intern(&mut labels,&text[x.start..x.end])?;
+                if id < places.len() { places[id] = starts.len(); }
+                else {
+                    let ok = note(&mut places,starts.len());
+                    if !ok { return None; }
+                }
+            },
+        }
+        let ok = note(&mut starts,from);
+        if !ok { return None; }
+        let ok = note(&mut after,0);
+        if !ok { return None; }
+        let ready = vec_try_reserve(&mut seen,1);
+        if !ready { return None; }
+        vec_push(&mut seen,0);
+        if end >= text.len() { break; }
+        from = end+1;
+    }
+    let mut open = stack();
+    for i in 0usize..starts.len() {
+        let line = text_line(&text,get(&starts,i))?;
+        let deep = braces(&mut after,&mut open,&text[line.start..line.end],i)?;
+    }
+    if open.depth > 0 { return None; }
+    // A label must exist even where the walk does not come.
+    for i in 0usize..starts.len() {
+        let line = text_line(&text,get(&starts,i))?;
+        let cut = strip(&text,line.start,line.end);
+        let ok = labelled(&labels,&text[cut.start..cut.end]);
+        if !ok { return None; }
+    }
+    let mut todo = stack();
+    let ok = visit(&mut todo,&mut seen,0);
+    if !ok { return None; }
+    // Each line enters the list at most once.
+    for step in 0usize..starts.len() {
+        if todo.depth > 0 {
+            let i = pop(&mut todo)?;
+            if i >= starts.len() || i >= after.len() { return None; }
+            let line = text_line(&text,get(&starts,i))?;
+            let cut = strip(&text,line.start,line.end);
+            let ok = follow(&mut todo,&mut seen,&labels,&places,&text[cut.start..cut.end],i,get(&after,i));
+            if !ok { return None; }
+        }
+    }
+    let mut out: Vec<u8> = vec_new();
+    let mut some = false;
+    for i in 0usize..starts.len() {
+        if i < seen.len() && seen[i] == 1 {
+            let line = text_line(&text,get(&starts,i))?;
+            if some {
+                let ok = extend(&mut out,b"\n");
+                if !ok { return None; }
+            }
+            let ok = extend(&mut out,&text[line.start..line.end]);
+            if !ok { return None; }
+            some = true;
+        }
+    }
+    if out.len() > text.len() { return None; }
+    Some(out)
+}

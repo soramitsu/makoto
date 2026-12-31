@@ -1,0 +1,78 @@
+import RuntimeMixedMore
+
+/-! Generated from the output of the linked helper test on the candidate runtime. This compares
+    the Lean definitions with compiled code on @0@ operand rows. It does not extend past them. -/
+namespace NiuePay.RuntimeMixedRows
+open NiuePay.RuntimeMixed NiuePay.RuntimeMixedMore
+set_option autoImplicit false
+
+/-- cells and the end of out are the result, both operands and two integers. -/
+structure Row where
+  f : Nat
+  alias : Nat
+  word : U64
+  lr : U64
+  la : U64
+  lb : U64
+  cells : List Int
+  out : List Int
+
+def seen (h : Heap) : List Int := [h 1,h 2,h 3,h 4,h 5]
+def len (x : Row) : U64 := if x.alias = 1 then x.la else if x.alias = 2 then x.lb else x.lr
+def out (o : Out) : Option (List Int) := some ((o.len.toNat : Int) :: 0 :: seen o.heap)
+def heap (x : Row) (h : Heap) : Option (List Int) := some (((len x).toNat : Int) :: 0 :: seen h)
+def start (x : Row) : Heap := fun p => if p = 0 then 0 else x.cells.getD (p-1) 0
+def scalar (x : Row) (v : U64) : Option (List Int) :=
+  some (((len x).toNat : Int) :: (v.toNat : Int) :: seen (start x))
+
+/-- Cell 0 is sail_lib_tmp1. The result shares cell 2 or 3 with an operand when alias is 1 or 2. -/
+def run (x : Row) : Option (List Int) :=
+  let h := start x
+  let r := x.alias+1
+  let a : LBits := ⟨x.la,2⟩
+  let b : LBits := ⟨x.lb,3⟩
+  let w := x.word
+  match x.f with
+  | 0 => scalar x (sailIntGetUi h 4)
+  | 1 => (machOfInt h 4).bind (scalar x)
+  | 2 => heap x (intOfMach h r w)
+  | 3 => scalar x (fbitsOfLbits h a)
+  | 4 => if (sbitsOfLbits h a).1 = a.len then scalar x (sbitsOfLbits h a).2 else none
+  | 5 => out (lbitsOfFbits h r w b.len)
+  | 6 => out (lbitsOfSbits h r (b.len,w))
+  | 7 => out (copyLbits h r a)
+  | 8 => heap x (sailUnsigned h r a)
+  | 9 => heap x (sailSigned h r 0 a)
+  | 10 => heap x (lengthLbits h r a)
+  | 11 => out (addBits h r 0 a b)
+  | 12 => (subBits h r 0 a b).bind out
+  | 13 => out (addBitsInt h r 0 a 4)
+  | 14 => out (subBitsInt h r 0 a 4)
+  | 15 => (andBits h r a b).bind out
+  | 16 => (orBits h r a b).bind out
+  | 17 => (xorBits h r a b).bind out
+  | 18 => (notBits h r a).bind out
+  | 19 => (eqBits h a b).bind fun t => scalar x (if t then 1 else 0)
+  | 20 => out (zeros h r 4)
+  | 21 => (zeroExtend h r a 4).bind out
+  | 22 => (signExtend h r a 4).bind out
+  | 23 => (truncate h r 0 a 4).bind out
+  | 24 => out (append h r a b)
+  | 25 => out (append64 h ⟨len x,r⟩ a w)
+  | 26 => scalar x (access h a 4)
+  | 27 => out (updateLbits h r a 4 w)
+  | 28 => out (subrange h r 0 a 4 5)
+  | 29 => (slice h r a 4 5).bind out
+  | 30 => (setSlice h r a 4 b).bind out
+  | 31 => (updateSubrange h r a 4 5 b).bind out
+  | 32 => out (shiftl h r 0 a 4)
+  | 33 => out (shiftr h r a 4)
+  | 34 => (neqBits h a b).bind fun t => scalar x (if t then 1 else 0)
+  | 35 => out (undefinedLbits h r 4)
+  | 36 => (arithShiftr h r a 4).bind out
+  | 37 => (replicateBits h r a 4).bind out
+  | 38 => (getSliceInt h r 4 3 5).bind out
+  | 39 => (setSliceInt h r 5 4 a).bind (heap x)
+  | _ => none
+
+@1@end NiuePay.RuntimeMixedRows

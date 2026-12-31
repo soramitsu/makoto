@@ -69,8 +69,8 @@ examples. The locked build reproduced the executable, Ofuda and evidence.
 
 The two implementations produced the same 14,981-byte OCaml plugin
 and 19,918-byte C observer. Clang checked the observer with the Sail
-and GMP headers. The [host](../closure_execution.py) launch checks used
-stand-ins for the links and process output. Register generation has
+and GMP headers. The [host](../closure_execution.sh) was compared with its
+predecessor on stand-ins for the model, the Sail tools and most readers. Register generation has
 its own [fixture and model limitations](../initial_bank/README.md).
 Replaying the measured [full execution](../closure_state.md#reproduction)
 still requires the authenticated model, policy object, original direct
