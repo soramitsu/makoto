@@ -271,7 +271,11 @@ chmod +x "$dir/model"
     # A reader that ends by its time limit has not refused the edit.
     export ENDING=ALRM
     silent 'sh bash' . "$host" --sample-graph "$dir/payment" "$dir/request" --mutations
-    grep -q '^a reader ended with status 142 and no refusal$' "$dir/reason"
+    for shell in sh bash; do
+        calls "$shell" 'BATCH_PATHS sample-circuit 2' "$host" --sample-graph "$dir/payment" "$dir/request" --mutations
+        grep -q '^a reader ended with status 142 and no refusal$' "$dir/reason" ||
+            { echo "$shell does not name the stopped reader:" >&2; cat "$dir/reason" >&2; exit 1; }
+    done
     unset ENDING
     silent 'sh bash' ' 1$' "$host" --circuit-controls
     silent 'sh bash' '( 1|path_evidence .* 2)$' "$linked/batch_paths.sh" --image "$dir/payment" --replay "$dir/evidence" --mutations
