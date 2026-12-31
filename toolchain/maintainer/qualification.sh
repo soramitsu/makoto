@@ -41,7 +41,8 @@ if [ "$#" = 4 ]; then cmp "$4" "$statements" >&2; fi
 # One NUL follows the definitions and two follow each id-statement pair.
 fields=$(tr -cd '\000' < "$statements" | wc -c)
 [ "$fields" -gt 1 ] && [ "$((fields % 2))" -eq 1 ] || exit 1
-printf 'makoto-qualified-statements/1\ninput %s\nstatements %s\ncount %s\n' \
+# The default inventory and complete receipt replay use statement profile 2.
+printf 'makoto-qualified-statements/2\ninput %s\nstatements %s\ncount %s\n' \
     "$(digest "$work/input")" "$(digest "$statements")" "$(((fields - 1) / 2))" > "$work/candidate"
 "$bin/makoto-derive" qualified "$work/input" "$work/candidate" >&2
 cat "$work/candidate"

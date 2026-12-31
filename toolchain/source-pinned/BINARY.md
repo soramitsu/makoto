@@ -46,14 +46,21 @@ zero is permitted in the count. Exit 0 means every statement was established.
 Exit 1 means rejection of the input, identity or translation, 2 means usage
 error and 3 means proof failure.
 
-The supplied pins refer to the exact toolchain source trees. The compiler
-archive contains 9,577 claims in 136,736,195 bytes. The package driver
-archive contains 11,193 claims in 152,091,340 bytes. The ordered ID and
-rules-2 goal digest for every claim was compared against the matching native
-release. Changing source versions requires independent qualification and a
-different trusted pin.
+The supplied pins refer to the exact toolchain source trees.
 
-The other three pins authenticate the claims, examples and audit
+| Package | Claims | Statement archive bytes |
+| --- | ---: | ---: |
+| [Compiler](compiler.binary) | 10,273 | 143,097,523 |
+| [Package driver](package.binary) | 11,889 | 158,452,668 |
+| [Rule selector](share.binary) | 1,075 | 4,478,528 |
+
+For each archive, `makoto-claims verify` checks the definitions and
+every ordered ID and rules-2 goal digest against the independently
+verified native release. A source change requires a new qualification
+and pin. The selector check also compares the verified C against the
+ordinary build before using it to assemble the proof producer.
+
+Three more pins authenticate the claims, examples and audit
 tools assembled by `tools.sh`. Their source directories are
 `tool-build/claims`, `tool-build/regenerate` and `tool-build/audit`.
 The release observer uses separate package names. Its source files,
