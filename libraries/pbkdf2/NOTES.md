@@ -12,7 +12,7 @@ in `niue-core/src/bin/derive_key_material.rs` (BIP-39 seeds: 2048 iterations,
 | --- | --- | --- |
 | Proofs | `target/head-d5d61bd/kamotsu --package libraries/pbkdf2 check` | 1302 of 1302 obligations (makoto-linear/3, including the `hmac` and `sha2` dependencies), check passed |
 | Native | `target/head-d5d61bd/kamotsu --package libraries/pbkdf2 test --native` | 81 agree, 0 disagree (the package's examples and test plus its dependencies') |
-| Conformance | `python3.12 conformance/lengths.py --kamotsu …` | native: 303 of 303 lines (303 items, including both 2048-iteration BIP-39 seeds) match `hashlib.pbkdf2_hmac`; interpreter: 301 of 303 items match, the two 2048-iteration items exceed the step limit |
+| Conformance | `sh libraries/pbkdf2/conformance/compare.sh` | 303 of 303 records, including both 2048-iteration BIP-39 seeds, match `hashlib.pbkdf2_hmac` in the plain build and with contracts checked |
 | 0.2 root | `target/head-d5d61bd/kamotsu --package libraries/pbkdf2/conformance/lengths check` | 1343 of 1343 obligations (makoto-linear/4) |
 
 ## Public API
@@ -66,14 +66,25 @@ password lengths 0 through 300 (crossing the 128-byte block), salt lengths
 `n mod 40`, 1 to 4 iterations and output lengths `(7 n) mod 200` (crossing
 64-byte block boundaries), then two BIP-39 seeds at 2048 iterations: the
 published TREZOR vector (twelve words, checked against its known seed) and a
-148-byte twenty-four-word mnemonic. `conformance/lengths.py` compares every
-line with Python 3.12 `hashlib.pbkdf2_hmac("sha512", …)`.
+148-byte twenty-four-word mnemonic. [compare.sh](conformance/compare.sh)
+compares every record with archived output of Python 3.12
+`hashlib.pbkdf2_hmac("sha512", …)`, for the plain build and for the build with
+contracts checked. It needs the self-hosted tools, a C11 compiler, and the
+`hmac`, `sha1` and `sha2` packages next to this one. `hmac` must have the
+`hmac_sha512` module from [its port patch](../patches/hmac-5c73f551-port.patch).
 
 ```sh
-target/head-d5d61bd/kamotsu --package libraries/pbkdf2/conformance/lengths check
-/opt/homebrew/bin/python3.12 libraries/pbkdf2/conformance/lengths.py \
-    --kamotsu target/head-d5d61bd/kamotsu
+sh libraries/pbkdf2/conformance/compare.sh
 ```
+
+An argument names another directory with the three packages. `BIN` selects
+the Makoto tools, by default `target/toolchain`. `SANITIZE=1` adds
+AddressSanitizer and UndefinedBehaviorSanitizer.
+
+[cases/lengths.gz](conformance/cases/lengths.gz) holds the 303 expected
+records. `expected` in `conformance/lengths.py` at revision `924fb0a69` wrote
+them with Python 3.12.16 and OpenSSL 3.5.10. It also checked the published
+TREZOR seed. The script pins the SHA-256 of the uncompressed records.
 
 ## Checker limits hit
 

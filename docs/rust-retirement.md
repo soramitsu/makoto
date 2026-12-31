@@ -167,13 +167,14 @@ compares them. The library suites require local source packages.
 ### Library test tools in other languages
 
 Python, C and JavaScript under `libraries/` outside `studies/`, `REVIEW/`
-and `kasumi_*`. The count was 95 files at `924fb0a69` and is 87 now.
+and `kasumi_*`. The count was 95 files at `924fb0a69` and is 86 now.
 
 | Library | Removed | Current implementation | Kept, with the reason |
 | --- | --- | --- | --- |
 | `prost` | `compare.py`, `std_utf8_drift.py` | [compare.sh](../libraries/prost/conformance/compare.sh), a [Makoto reference](../libraries/prost/conformance/reference) and archived answers of the C++ parser | `pbref.py`, which `kasumi_proto` imports |
 | `http1` | `corpus.py`, `fuzz.py`, `harness.py`, `reference.py` | [test.sh](../libraries/http1/conformance/test.sh) and a [Makoto reference](../libraries/http1/conformance/reference) with the calls and answers of the Python one | |
 | `conformance/codecs`, `conformance/hashes` | `compare.py` in each | [codecs](../libraries/conformance/codecs/compare.sh) and [hashes](../libraries/conformance/hashes/compare.sh) scripts with the earlier Makoto references | |
+| `pbkdf2` | `lengths.py` | [compare.sh](../libraries/pbkdf2/conformance/compare.sh) with archived records of Python's `hashlib` | |
 
 ## Python tools in formal verification
 
