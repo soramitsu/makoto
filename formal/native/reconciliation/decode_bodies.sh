@@ -76,21 +76,51 @@ join=${BODY_OBSERVATIONS:-$(tool body_observations)}
 programs=${DECODE_PROGRAMS:-$(tool decode_programs)}
 names=$here/decode_programs
 
-# Run a reader whose refusal can be silent.
+# Run a reader. Its refusal can be silent, and an answer without a byte is a
+# failure as well.
 ask() {
-    if ! "$@" 2>"$work/error"; then
+    if ! "$@" >"$work/reply" 2>"$work/error" || ! test -s "$work/reply"; then
         if test -s "$work/error"; then cat "$work/error" >&2
         else echo "invalid input of $(basename "$1") $2" >&2
         fi
         exit 1
     fi
+    cat "$work/reply"
 }
 # The tags are places in these two lists.
 ask "$join" lists "$names/targets.json" "$names/enums.json" >/dev/null
+# Does a check refuse its changed input? A reader refuses with status 1 and
+# a reason. A missing reader, a signal, a file that cannot be written and a
+# silent failure are errors of this run and stop the driver.
+refuses() {
+    for file in accepted refusal; do
+        true >"$work/$file" || fail "cannot write $file"
+    done
+    status=0
+    "$@" >"$work/accepted" 2>"$work/refusal" || status=$?
+    if test "$status" = 0; then return 1; fi
+    if test "$status" = 1 && test -s "$work/refusal"; then return 0; fi
+    cat "$work/refusal" >&2
+    fail "failed run of $(basename "$1") (status $status)"
+}
+# One step of such a check keeps its answer in a file, which cannot stay
+# empty. The next reader would refuse a text that was cut short, so a step
+# with a JSON answer has to leave complete values.
+keep() {
+    file=$work/$1
+    shift
+    true >"$file" || return 3
+    "$@" >"$file" || return $?
+    test -s "$file" || return 3
+}
+step() {
+    keep "$@" || return $?
+    jq -e true "$file" >/dev/null || return 3
+}
 # The refusal of a command as a JSON string, or an empty one.
 reason() {
-    if "$@" >"$work/accepted" 2>"$work/error"; then printf '""'
-    else "$join" explained "$work/error"
+    if refuses "$@"; then ask "$join" explained "$work/refusal"
+    else printf '""'
     fi
 }
 execution() {
@@ -98,9 +128,9 @@ execution() {
 }
 replay() {
     mkdir "$2"
-    "$kernel" plan "$1" "$2" >"$2/plan"
+    ask "$kernel" plan "$1" "$2" >"$2/plan"
     sh "$here/kernel_bundle/collect.sh" "$2" "$tools" "$3" "$4" "$5" || fail 'incomplete kernel replay'
-    "$carry" reports "$2" "$1" "$2/complete" >"$work/reports"
+    ask "$carry" reports "$2" "$1" "$2/complete" >"$work/reports"
 }
 
 # shellcheck source=body_observations/observe.sh
@@ -133,7 +163,7 @@ if test -n "$sail"; then
     set +C
     echo 'Reproduced 62 pairs of decoders and compared normal helper traces in 35 pairs of routines.'
 fi
-count=$("$carry" count "$work/files")
+count=$(ask "$carry" count "$work/files")
 echo "Authenticated $count modules including extension 03a122631f4273a3f264a54cc119448675d3a88a915f05695dab22e4e3425be8"
 if test "$replay" = no; then
     echo 'Skipped kernel replay (--sources-only).'
@@ -142,11 +172,11 @@ if test "$replay" = no; then
 fi
 tools=$(CDPATH='' cd -- "$tools" && pwd -P)
 "$tools/lean" --version >"$work/version"
-"$carry" version "$work" >/dev/null || fail 'requires Lean 4.30.0'
+"$carry" version "$work" >"$work/reply" && test -s "$work/reply" || fail 'requires Lean 4.30.0'
 kernel=${KERNEL_BUNDLE:-$(tool kernel_bundle)}
 replay "$work/files" "$work/proof" "$jobs" 262144 "$count"
 ask "$join" base-reports "$work/reports" "$work/base" >"$work/direct"
-"$check" verify direct "$work/direct" >/dev/null
+ask "$check" verify direct "$work/direct" >/dev/null
 ask "$join" conclusions "$work/reports" "$work/base" >/dev/null
 echo 'Checked the two guarded projections at all 971 sites and all 20,069,979 steps.'
 finished=yes

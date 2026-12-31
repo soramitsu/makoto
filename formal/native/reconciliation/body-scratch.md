@@ -67,11 +67,14 @@ statements below, along with 199 layout, 382 program and 343 path variants.
 The complete driver was compared with the Python driver on a
 synthetic inventory with the shape of the pinned one. It has 971 sites,
 62 decoders, 35 routines and 808 distinct requests whose words were chosen
-from the pinned model. Both drivers followed 1,104 execution paths and
+from the pinned model. Both drivers followed 4,142 execution paths and
 wrote the same report, with and without the eleven changes and the prior
-observations. Starting from a bundle with these sites also gave that report. That inventory has 1,234 `sail_int` cells and 499 `lbits`
-cells, so the comparison ran a copy of the driver with those two counts and
-a path checker without the coverage thresholds of the pinned inventory. The
+observations. Starting from a bundle with these sites also gave that
+report, together with the digest of the observations. The words avoid nine
+vector comparisons with 16 lanes, which have 65,536 paths each. The
+inventory has 1,234 `sail_int` cells and 499 `lbits` cells, so the
+comparison ran a copy of the driver with those two counts and a path
+checker without the coverage thresholds of the pinned inventory. The
 driver as committed refuses it with `different managed cell counts`.
 
 Reproducing the published digest still requires the authenticated 971-site

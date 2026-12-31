@@ -11,7 +11,7 @@ body_controls() {
     i=0
     while read -r kind; do
         if test "$kind" = decoder; then
-            if edited_decoder "$i" 2>"$work/refusal"; then
+            if ! refuses edited_decoder "$i"; then
                 fail "accepted edit $(jq -r ".[$i][0]" "$work/controls")"
             fi
             ask "$join" refused "$work/controls" "$i" "$work/refusal"
@@ -23,24 +23,24 @@ body_controls() {
     ask "$join" outcomes "$work/controls" "$work/states"
 }
 edited_decoder() {
-    "$join" trial "$names/enums.json" "$work/controls" "$1" >"$work/request" || return 1
-    "$programs" paths "$work/request" >/dev/null || return 1
+    step request "$join" trial "$names/enums.json" "$work/controls" "$1" || return $?
+    "$programs" paths "$work/request" || return $?
 }
 
 changed_decoder() {
-    "$join" damaged "$names/enums.json" "$work/plan" "$1" >"$work/request" || return 1
-    "$programs" paths "$work/request" || return 1
+    step request "$join" damaged "$names/enums.json" "$work/plan" "$1" || return $?
+    "$programs" paths "$work/request" || return $?
 }
 changed_binding() {
-    "$join" bindings "$work/plan" "$work/left" "$work/right" "$1" >"$work/request" || return 1
-    "$programs" verify "$work/request" || return 1
+    step request "$join" bindings "$work/plan" "$work/left" "$work/right" "$1" || return $?
+    "$programs" verify "$work/request" || return $?
 }
 # A file that cannot be read is refused without a word about its digest.
 unreadable() {
-    if "$join" with-bodies "$here" "$work/empty" "$1" >/dev/null 2>"$work/error"; then printf false
-    elif test -s "$work/error"; then printf false
-    else printf true
-    fi
+    status=0
+    text=$("$join" with-bodies "$here" "$work/empty" "$1" 2>&1) || status=$?
+    test "$status" -le 1 || fail "failed run of $(basename "$join") (status $status)"
+    if test "$status" = 1 && test -z "$text"; then printf true; else printf false; fi
 }
 kernel_example() {
     kernel=${KERNEL_BUNDLE:-$(tool kernel_bundle)}
@@ -72,7 +72,7 @@ archived() {
     folder=$MAKOTO_TEST_CORRESPONDENCE
     direct_sources "$folder/trajectory.json" "$work/base"
     assemble "$work/base" "$folder/bodies.json" "$folder/effects.json" "$work/files"
-    count=$("$carry" count "$work/files")
+    count=$(ask "$carry" count "$work/files")
     printf '[%s,[' "$count"
     n=$(jq '.[8]|length' "$work/plan")
     i=0
@@ -81,6 +81,9 @@ archived() {
         side=$(jq --argjson i "$i" '.[8][$i][0]' "$work/plan")
         if test "$side" = 0; then file=bodies; else file=effects; fi
         ask "$join" marked "$folder/$file.json" "$marker" >"$work/changed"
+        # A copy that was cut short would be refused as well.
+        size=$(wc -c <"$folder/$file.json")
+        test "$(wc -c <"$work/changed")" -eq "$size" || fail "incomplete copy of $file.json"
         test "$i" = 0 || printf ,
         reason "$join" "with-$file" "$here" "$work/empty" "$work/changed"
         i=$((i+1))
@@ -154,28 +157,28 @@ reader_controls() {
 
 # The runtime helpers of the no-fold experiment.
 probe() {
-    "$join" "probe$1" "$names/enums.json" "$work/plan" "$2" >"$work/request" || return 1
-    "$programs" paths "$work/request" >"$work/answer" || return 1
+    step request "$join" "probe$1" "$names/enums.json" "$work/plan" "$2" || return $?
+    step answer "$programs" paths "$work/request" || return $?
 }
 primitive() {
-    if probe "$1" "$2" 2>/dev/null; then
+    if refuses probe "$1" "$2"; then printf '[false]'
+    else
         printf '[true,'
         jq -jc '.[0][1][2][0]' "$work/answer"
         printf ']'
-    else printf '[false]'
     fi
 }
 # The answer of the first probe tells whether the helpers are admitted.
 admitted() {
-    if probe "$1" 0 2>/dev/null; then printf true; else printf false; fi
+    if refuses probe "$1" 0; then printf false; else printf true; fi
 }
 helpers() {
-    "$views" mapping "$work/reference0" "$1" >/dev/null || return 1
-    "$views" mapping "$work/reference1" "$2" >/dev/null || return 1
-    "$reader" runtime "$3" "$4" >/dev/null || return 1
+    keep mapped "$views" mapping "$work/reference0" "$1" || return $?
+    keep mapped "$views" mapping "$work/reference1" "$2" || return $?
+    keep runtime "$reader" runtime "$3" "$4" || return $?
 }
 helped() {
-    if helpers "$@" 2>/dev/null; then printf '[true,null]'; else printf '[false]'; fi
+    if refuses helpers "$@"; then printf '[false]'; else printf '[true,null]'; fi
 }
 # The four sources as given, then every edit of one of them.
 helper_edits() {
@@ -218,7 +221,7 @@ primitive_controls() {
         primitive '' 0
         printf ,
         primitive '' 1
-        if "$reader" nofold "$work/other" >/dev/null 2>&1; then printf ',[true],'; else printf ',[false],'; fi
+        if refuses "$reader" nofold "$work/other"; then printf ',[false],'; else printf ',[true],'; fi
         helped "$work/none" "$work/none" "$work/none" "$work/none"
         printf '],'
         helper_edits "$work/reference0" "$work/reference1" "$work/reference2" "$work/reference3"
@@ -261,7 +264,7 @@ emulator() {
     printf ,
     admitted -nofold
     printf ,
-    if probe -nofold 2 2>/dev/null; then printf false; else printf true; fi
+    if refuses probe -nofold 2; then printf true; else printf false; fi
     printf ,
     admitted ''
     printf ']]'
