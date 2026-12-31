@@ -8,7 +8,8 @@ reservation_init() {
     work=$(mktemp -d "${TMPDIR:-/tmp}/reservation.XXXXXXXX")
     work=$(cd "$work" && pwd -P)
     trap 'rm -rf "$work"' EXIT
-    trap 'exit 1' INT TERM HUP
+    # A host that is stopped has not refused anything. Status 1 would say so.
+    trap 'echo "stopped by a signal" >&2; exit 143' HUP INT TERM
     : >"$work/empty"
 }
 

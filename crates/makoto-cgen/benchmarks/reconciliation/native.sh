@@ -26,7 +26,7 @@ readers=$here/../../../../formal/native/reconciliation
 work=$(mktemp -d "${TMPDIR:-/tmp}/benchmark-reader.XXXXXXXX")
 finished=
 trap 'status=$?; rm -rf "$work"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
-trap 'exit 1' HUP INT TERM
+trap 'echo "stopped by a signal" >&2; exit 143' HUP INT TERM
 tools=${BENCHMARK_TOOLS:-$work}
 
 # reader PACKAGE ; set tool to its executable, which is built at most once.

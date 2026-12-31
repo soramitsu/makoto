@@ -42,14 +42,20 @@ solved() {
     stop 'incomplete scalar check'
 }
 
+# Print the refusal of a reader that ended with status $1. A time limit, a
+# signal or a missing program has not refused anything.
+refusal() {
+    if test "$1" = 1 && head -n 1 "$dir/said" | grep .; then return; fi
+    echo "a reader ended with status $1 and no refusal" >&2
+    return 1
+}
 # The refusal of the sum in fragment N, or nothing.
 summed() {
     judged=$(cat "$1.state") || return 1
     if test "$judged" = partial; then echo 'partial selector sum'; return; fi
-    if ! "$schedule" pairs "$1.pairs" >"$dir/order" 2>"$dir/said"; then
-        head -n 1 "$dir/said" | grep . || echo 'invalid Core inputs'
-        return
-    fi
+    code=0
+    "$schedule" pairs "$1.pairs" >"$dir/order" 2>"$dir/said" || code=$?
+    if test "$code" != 0; then refusal "$code" || return 1; return; fi
     answered "$dir/order" || return 1
     if ! cmp -s "$1.order" "$dir/order" || test "$judged" = pairs; then echo 'different selector order'; return; fi
     if test "$judged" != whole; then echo 'wrong selector contribution'; fi

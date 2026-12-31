@@ -10,7 +10,7 @@ dir=$(mktemp -d)
 # Only a run that reaches its end may report success.
 finished=
 trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
-trap 'exit 1' HUP INT TERM
+trap 'echo "stopped by a signal" >&2; exit 143' HUP INT TERM
 if [ "$#" = 0 ]; then
     cp -R "$here/src" "$here/Kamotsu.toml" "$dir/"
     "${KAMOTSU:-kamotsu}" --package "$dir" build >&2

@@ -8,7 +8,7 @@ here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 dir=$(mktemp -d "${TMPDIR:-/tmp}/benchmark-native.XXXXXXXX")
 finished=
 trap 'status=$?; rm -rf "$dir"; [ "$status" = 0 ] || exit "$status"; [ "$finished" = yes ] || exit 1' EXIT
-trap 'exit 1' HUP INT TERM
+trap 'echo "stopped by a signal" >&2; exit 143' HUP INT TERM
 bench=$dir/tree/crates/makoto-cgen/benchmarks/reconciliation
 readers=$dir/tree/formal/native/reconciliation
 mkdir -p "$bench" "$readers/timed_closure/src" "$readers/replay/src" "$readers/../image/src"
