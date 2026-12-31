@@ -1,0 +1,363 @@
+// Prepare the reset programs and the T16 branch condition packet.
+use classes::forward;
+use files::checked;
+use files::joined;
+use files::plain;
+use files::save;
+use model::body;
+use model::definitions;
+use model::enumerations;
+use model::source;
+use render::dag;
+use render::intern;
+use render::rendered;
+use scan::halt;
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_pool::encoded;
+use std::json_string::encode_ascii;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::sail_syntax::control;
+use std::sha256::hex;
+use terms::lookup;
+use wrappers::field;
+use wrappers::lower_text;
+use wrappers::replaced;
+use wrappers::text_field;
+
+fn line(out: &mut Writer, given: &[u8]) uses alloc {
+    put(&mut out,&given);
+    put(&mut out,b"\n");
+}
+
+fn layout(out: &mut Writer, code: &[u8], tag: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let head = concat(b"\n",&tag)?;
+    let mark = concat(&head,b" {")?;
+    let at = find(&code,&mark,0);
+    if at >= code.len() { halt(&mut why,b"missing layout ",&tag)?; }
+    if at >= code.len() { return None; }
+    let end = find(&code,b"};",at);
+    if end <= at || end >= code.len() || code.len()-end < 2 { halt(&mut why,b"subsection not found",b"")?; }
+    if end <= at || end >= code.len() || code.len()-end < 2 { return None; }
+    let own = copy(&code[at+1..end+2])?;
+    let first = find(&own,b"{",0);
+    if first >= own.len() || find(&own,b"{",first+1) < own.len() { halt(&mut why,b"nested layout ",&tag)?; }
+    line(&mut out,&own);
+    Some(())
+}
+
+fn external(out: &mut Writer, code: &[u8], given: &[u8], why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let mut own = copy(&given)?;
+    if equal(&given,b"void model_init(void);") || equal(&given,b"void model_fini(void);") { own = copy(&given[0..given.len()-1])?; }
+    if equal(&given,b"bool have_exception;") { own = copy(b"bool have_exception = false;")?; }
+    let head = concat(b"\n",&own)?;
+    let mark = concat(&head,b"\n")?;
+    if find(&code,&mark,0) >= code.len() { halt(&mut why,b"missing declaration ",&given)?; }
+    put(&mut out,b"extern ");
+    line(&mut out,&given);
+    Some(())
+}
+
+// Apply one step to every line of a table.
+fn each(out: &mut Writer, code: &[u8], table: &[u8], head: &[u8], tail: &[u8], layouts: bool, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let mut i = 0usize;
+    while i < table.len()
+        decreases table.len()-i
+    {
+        let end = find(&table,b"\n",i);
+        if end <= i || end > table.len() { return None; }
+        let first = concat(&head,&table[i..end])?;
+        let full = concat(&first,&tail)?;
+        if layouts { layout(&mut out,&code,&full,&mut why)?; } else { external(&mut out,&code,&full,&mut why)?; }
+        if end == table.len() { break; }
+        i = end+1;
+    }
+    Some(())
+}
+
+pub fn abi(code: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mut out = writer();
+    let structs = b"struct zProcState\nstruct zSPSR_EL1_Type\nstruct zSPSR_EL3_Type\nstruct zESR_EL1_Type\nstruct zESR_EL2_Type\nstruct zESR_EL3_Type\nstruct zSCR_EL3_Type\nstruct zHCR_EL2_Type\nstruct zSCTLR_EL1_Type\nenum z__InstrEnc\nenum zBranchType";
+    each(&mut out,&code,&structs,b"",b"",true,&mut why)?;
+    let first = b"void model_init(void)\nvoid model_fini(void)\nunit z__InitSystem(unit)\nunit zstep_model(unit)\nbool have_exception\nsail_int zSEE\nenum z__InstrEnc z__ThisInstrEnc\nenum zBranchType zBranchtypetaken\nbool z__BranchTaken\nstruct zProcState zPSTATE";
+    each(&mut out,&code,&first,b"",b";",false,&mut why)?;
+    let registers = b"_PC\nR0\nR1\n__ThisInstr\n__currentCond\nELR_EL1\nELR_EL3\nFAR_EL1\nFAR_EL2\nFAR_EL3\nVBAR_EL1";
+    each(&mut out,&code,&registers,b"uint64_t z",b";",false,&mut why)?;
+    let second = b"struct zSPSR_EL1_Type zSPSR_EL1\nstruct zSPSR_EL3_Type zSPSR_EL3\nstruct zESR_EL1_Type zESR_EL1\nstruct zESR_EL2_Type zESR_EL2\nstruct zESR_EL3_Type zESR_EL3\nstruct zSCR_EL3_Type zSCR_EL3\nstruct zHCR_EL2_Type zHCR_EL2\nstruct zSCTLR_EL1_Type zSCTLR_EL1";
+    each(&mut out,&code,&second,b"",b";",false,&mut why)?;
+    let made = finish(out)?;
+    if made.len() == 0 { return None; }
+    Some(made)
+}
+
+pub fn wrapper_range(code: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mark = b"\nunit z__InstructionExecute(unit ";
+    if std::bytes::occurrences(&code,&mark) != 1 { halt(&mut why,b"expected one instruction wrapper",b"")?; }
+    let at = find(&code,&mark,0);
+    let stop = find(&code,b"\n}\n",at);
+    if at >= code.len() || stop <= at || stop >= code.len() { halt(&mut why,b"subsection not found",b"")?; return None; }
+    let first = std::decimal::digits(at as u64+1)?;
+    let second = std::decimal::digits(stop as u64+2)?;
+    let head = concat(&first,b" ")?;
+    let made = concat(&head,&second)?;
+    if made.len() == 0 { return None; }
+    Some(made)
+}
+
+fn stored(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let path = joined(&root,&name)?;
+    plain(&path,1073741824)
+}
+
+fn quote(out: &mut Writer, given: &[u8]) -> Option<()> uses alloc {
+    let own = encode_ascii(&given)?;
+    put(&mut out,&own);
+    Some(())
+}
+
+
+// The nine generated functions of the packet, in the order of its record.
+fn function_name(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"__DefaultCond"); }
+    if i == 1 { return copy(b"__SetThisInstrDetails"); }
+    if i == 2 { return copy(b"__InstructionExecute"); }
+    if i == 3 { return copy(b"__DecodeT16"); }
+    if i == 4 { return copy(b"ConditionHolds"); }
+    if i == 5 { return copy(b"ConditionPassed"); }
+    if i == 6 { return copy(b"InITBlock"); }
+    if i == 7 { return copy(b"decode_aarch32_instrs_B_T1enc_A_txt"); }
+    if i == 8 { return copy(b"execute_aarch32_instrs_B_Op_A_txt"); }
+    None
+}
+
+fn pinned(plan: &[u8], arm: &[u8], work: &[u8], name: &[u8], why: &mut Vec<u8>) -> Option<()> uses fs,alloc {
+    let pins = field(&plan,b"sources")?;
+    let pin = text_field(&pins,&name)?;
+    let path = joined(&arm,&name)?;
+    let raw = checked(&path,&name,&pin,&mut why)?;
+    save(&work,&name,&raw)
+}
+
+pub fn prepare_gate(plan: &[u8], arm: &[u8], model: &[u8], work: &[u8], why: &mut Vec<u8>) -> Option<()> {
+    pinned(&plan,&arm,&work,b"fetch.sail",&mut why)?;
+    pinned(&plan,&arm,&work,b"v8_base.sail",&mut why)?;
+    pinned(&plan,&arm,&work,b"instrs32.sail",&mut why)?;
+    let pin = text_field(&plan,b"model")?;
+    let label = std::path::file_name(&model)?;
+    let code = checked(&model,&label,&pin,&mut why)?;
+    let ix = definitions(&code,&mut why)?;
+    let mut members: Vec<u8> = vec_new();
+    for i in 0usize..9 {
+        let name = function_name(i)?;
+        let own = concat(b"z",&name)?;
+        let raw = body(&code,&ix,&own,&mut why)?;
+        save(&work,&name,&raw)?;
+        let digest = hex(&raw);
+        add(&mut members,&name,&digest,true)?;
+    }
+    if !enumerations(&code,false) { halt(&mut why,b"enum values",b"")?; }
+    let digests = object(&members)?;
+    save(&work,b"functions.json",&digests)?;
+    let header = abi(&code,&mut why)?;
+    if find(&code,b"\nbool zConditionPassed(unit);\n",0) >= code.len() || find(&code,b"\nbool zConditionHolds(uint64_t);\n",0) >= code.len() {
+        halt(&mut why,b"condition prototype",b"")?;
+    }
+    save(&work,b"thumb_abi.h",&header)
+}
+
+// The six Sail definitions that select and test a condition.
+pub fn definitions_of(work: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let base = stored(&work,b"v8_base.sail")?;
+    let fetch = stored(&work,b"fetch.sail")?;
+    let instr = stored(&work,b"instrs32.sail")?;
+    let a = source(&fetch,b"AArch32_CurrentCond",&mut why)?;
+    let b = source(&base,b"ConditionPassed",&mut why)?;
+    let c = source(&base,b"InITBlock",&mut why)?;
+    let d = source(&instr,b"decode_aarch32_instrs_B_T1enc_A_txt",&mut why)?;
+    let e = source(&instr,b"execute_aarch32_instrs_B_Op_A_txt",&mut why)?;
+    let f = source(&base,b"ConditionHolds",&mut why)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    quote(&mut out,&a)?;
+    put(&mut out,b",");
+    quote(&mut out,&b)?;
+    put(&mut out,b",");
+    quote(&mut out,&c)?;
+    put(&mut out,b",");
+    quote(&mut out,&d)?;
+    put(&mut out,b",");
+    quote(&mut out,&e)?;
+    put(&mut out,b",");
+    quote(&mut out,&f)?;
+    put(&mut out,b"]");
+    let made = finish(out)?;
+    if made.len() < 2 { return None; }
+    Some(made)
+}
+
+// The five generated procedures that test the condition and take the branch.
+pub fn procedures_of(work: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 4usize..9 {
+        let name = function_name(i)?;
+        let raw = stored(&work,&name)?;
+        let steps = forward(&raw,true,b"forward procedure",&mut why)?;
+        if i > 4 { put(&mut out,b","); }
+        put(&mut out,&steps);
+    }
+    put(&mut out,b"]");
+    let made = finish(out)?;
+    if made.len() < 2 { return None; }
+    Some(made)
+}
+
+// Both setup wrappers as numbered terms for each language, and the trees
+// of the instruction wrapper whose fetches are linked.
+pub fn setup(work: &[u8], out: &[u8], why: &mut Vec<u8>) -> Option<()> {
+    if out.len() == 0 { return None; }
+    let fetch = stored(&work,b"fetch.sail")?;
+    let table = names::procedures()?;
+    let mut all = writer();
+    put(&mut all,b"[");
+    for side in 0usize..2 {
+        let emitted = side == 1;
+        let mut p = control(b"",true);
+        let mut d = dag();
+        if side > 0 { put(&mut all,b","); }
+        let mut roots = writer();
+        for i in 0usize..3 {
+            let name = function_name(i)?;
+            let raw = if emitted { stored(&work,&name)? } else { source(&fetch,&name,&mut why)? };
+            let kind = if emitted { copy(b"c")? } else { copy(b"sail")? };
+            let read = lower_text(&mut p,&kind,&name,&raw,&mut why)?;
+            if i == 2 {
+                let tree = encoded(&p.terms,read.root)?;
+                let file = if emitted { copy(b"fromC.json")? } else { copy(b"fromSail.json")? };
+                save(&out,&file,&tree)?;
+            } else {
+                let at = intern(&mut p,&mut d,read.root,65536)?;
+                let label = lookup(&table,&name)?;
+                if i > 0 { put(&mut roots,b","); }
+                put(&mut roots,b"[");
+                quote(&mut roots,&label)?;
+                put(&mut roots,b",");
+                std::byte_writer::number(&mut roots,at as u64);
+                put(&mut roots,b"]");
+            }
+        }
+        let nodes = rendered(&mut p,&d,false)?;
+        put(&mut all,b"[");
+        put(&mut all,&nodes);
+        put(&mut all,b",[");
+        let own = finish(roots)?;
+        put(&mut all,&own);
+        put(&mut all,b"]]");
+    }
+    put(&mut all,b"]");
+    let doc = finish(all)?;
+    save(&out,b"programs.json",&doc)
+}
+
+// Edit number i as the changed file and its name.
+pub fn edit(plan: &[u8], i: usize, work: &[u8], why: &mut Vec<u8>) -> Option<Edit> {
+    let edits = field(&plan,b"controls")?;
+    let rows = array_offsets(&edits,0)?;
+    if i >= rows.len() { return None; }
+    let cells = array_offsets(&edits,rows[i])?;
+    if cells.len() != 5 { return None; }
+    let title = string(&edits,cells[0])?;
+    let name = string(&edits,cells[1])?;
+    let first = string(&edits,cells[2])?;
+    let before = string(&edits,cells[3])?;
+    let after = string(&edits,cells[4])?;
+    let raw = stored(&work,&name)?;
+    let start = if first.len() == 0 { 0usize } else { find(&raw,&first,0) };
+    if start > raw.len() || (first.len() > 0 && start == raw.len()) { halt(&mut why,b"substring not found",b"")?; return None; }
+    match replaced(&raw[start..raw.len()],&before,&after) {
+        Some(tail) => {
+            let changed = concat(&raw[0..start],&tail)?;
+            let mut out = Edit { title: vec_new(), name: vec_new(), text: vec_new() };
+            out.title = title;
+            out.name = name;
+            out.text = changed;
+            if out.title.len() == 0 { return None; }
+            Some(out)
+        },
+        None => { halt(&mut why,b"inactive edit ",&title)?; None },
+    }
+}
+
+// Copy a line of numbers as a list after checking its length.
+fn numbers(out: &mut Writer, raw: &[u8], wanted: usize, why: &mut Vec<u8>) -> Option<()> uses alloc {
+    let mut i = 0usize;
+    let mut n = 0usize;
+    put(&mut out,b"[");
+    while i < raw.len()
+        invariant n <= i
+        decreases raw.len()-i
+    {
+        let end = find(&raw,b" ",i);
+        if end <= i || end > raw.len() || !std::decimal::is_canonical_integer(&raw[i..end]) { halt(&mut why,b"reset table dimensions",b"")?; return None; }
+        if n > 0 { put(&mut out,b", "); }
+        put(&mut out,&raw[i..end]);
+        n += 1;
+        if end == raw.len() { break; }
+        i = end+1;
+    }
+    if n != wanted { halt(&mut why,b"reset table dimensions",b"")?; }
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn certificate(tables: &[u8], raw: &[u8], why: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"import ThumbCondition\nnamespace NiuePay.TopControl.ThumbGate\nset_option maxHeartbeats 4000000\nset_option maxRecDepth 4096\n\n");
+    let doc = std::json_text::compact(&tables)?;
+    let members = member_offsets(&doc,0)?;
+    for i in 0usize..members.len() {
+        if i >= members.len() { return None; }
+        let name = string(&doc,members[i].key)?;
+        let value = std::json_value::encoded(&doc,members[i].value)?;
+        let shown = std::json_text::spaced(&value)?;
+        put(&mut out,b"theorem ");
+        put(&mut out,&name);
+        put(&mut out,b"_conditions : matrix = ");
+        put(&mut out,&shown);
+        put(&mut out,b" := by rfl\n\n");
+    }
+    let mut i = 0usize;
+    let mut row = 0usize;
+    while i < raw.len() && row < 224
+        decreases raw.len()-i
+    {
+        let end = find(&raw,b"\n",i);
+        if end < i || end > raw.len() { return None; }
+        if row%16 == 0 {
+            put(&mut out,b"theorem native");
+            std::byte_writer::number(&mut out,(row/16) as u64);
+            put(&mut out,b" : (List.range 16).map (predict ");
+            std::byte_writer::number(&mut out,(row/16) as u64);
+            put(&mut out,b") =\n  [");
+        } else { put(&mut out,b",\n   "); }
+        numbers(&mut out,&raw[i..end],14,&mut why)?;
+        if row%16 == 15 { put(&mut out,b"] := by rfl\n\n"); }
+        row += 1;
+        if end == raw.len() { i = end; } else { i = end+1; }
+    }
+    if row != 224 || i < raw.len() { halt(&mut why,b"reset table dimensions",b"")?; }
+    put(&mut out,b"end NiuePay.TopControl.ThumbGate\n");
+    let made = finish(out)?;
+    if made.len() == 0 { return None; }
+    Some(made)
+}
