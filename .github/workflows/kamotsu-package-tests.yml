@@ -1775,7 +1775,6 @@ jobs:
     needs: programs
     if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    # Allow the control packages to build after the Core proofs.
     timeout-minutes: 300
     env: *proof_environment
     steps:
@@ -1803,18 +1802,42 @@ jobs:
         run: bash formal/lean/audit/S1/core_vc.sh --loop --release --jobs 2 --kamotsu target/makoto/bin/kamotsu
       - name: Replay typed nested loan histories and check the five Core inventories
         run: bash formal/lean/audit/S1/nested_loans.sh --program --release --jobs 2 --kamotsu target/makoto/bin/kamotsu
+
+  # Give the linked controls their own time budget. They build their own
+  # observers and consume no output from the Core replay job.
+  s1-linked-controls:
+    needs: programs
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    # The linked checks alone ran for over 272 minutes in run 271.
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [packages, reconciliation]
+    timeout-minutes: 300
+    env: *proof_environment
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - *take_programs
+      - *unpack_programs
+      - *native_linux_tools
+      - *pinned_lean
+      - *observer_driver
       # Each driver needs a resolved native compiler. The macOS package
       # job can legitimately finish its recipe check without one.
-      - name: Check linked image controls and refutation replay
-        env:
+      - name: Check linked image controls
+        env: &linked_environment
           # Two workers reuse their own candidate witnesses for shared
           # libraries. Each build still checks every witness locally.
           KAMOTSU_EVIDENCE_CACHE: ${{ runner.temp }}/driver-evidence
+          MAKOTOC: ${{ github.workspace }}/target/makoto/bin/makotoc
+          CONTROL_GROUP: ${{ matrix.group }}
         run: |
-          # The standalone observer controls use a separate unoptimized build.
-          unset S1_PRODUCTION_OBSERVER
-          export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
-          export MAKOTOC="$PWD/target/makoto/bin/makotoc"
           for package in binding_controls compression initial_effects update_effects sha_wrappers padding_effects copy_loop core_controls crc64_machine ccitt_machine utf8_machine inventory image_controls proof_sources checked_replay checked_workers \
                          s1_calls s1_contracts s1_echo_rows s1_goals s1_sites s1_package s1_comparison s1_validator s1_erased s1_transfer \
                          s1_host s1_archive s1_scalar cooperative raw_runs release/encoder release/revision release/call_rank \
@@ -1896,12 +1919,21 @@ jobs:
                          reconciliation/vector_elements reconciliation/vector_fixed reconciliation/fixed_closure reconciliation/callback_checks reconciliation/emulator_readback \
                          kvstore/listing kvstore/read_controls kvstore/history_audit \
                          kvstore/simulator kvstore/ownership kvstore/store_audit; do
+            case "$package" in
+              reconciliation/*) group=reconciliation ;;
+              *) group=packages ;;
+            esac
+            [ "$group" = "$CONTROL_GROUP" ] || continue
             printf '%s\0' "$package"
           done | xargs -0 -n 1 -P 2 --process-slot-var=CONTROL_SLOT sh -ec '
             export KAMOTSU_EVIDENCE_CACHE="$KAMOTSU_EVIDENCE_CACHE-$CONTROL_SLOT"
             echo "Checking formal/native/$1"
             sh "formal/native/$1/test.sh"
           ' check-package
+      - name: Check refutation replay and standalone controls
+        if: matrix.group == 'packages'
+        env: *linked_environment
+        run: |
           bash formal/native/release/string_evidence/test.sh
           bash formal/native/release/progress_index/test.sh
           bash formal/native/s1_counter/test.sh
