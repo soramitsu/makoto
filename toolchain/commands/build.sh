@@ -57,27 +57,28 @@ add learn/exact '' sampler options features models ratio interval linear minimax
     planes planes_tree search lex_request lex_formula lex_division lex_result lex_render lex_columns \
     lex_miss lex_partition lex_observed lex_samples lex_examples lex_select lex_coverage lex_probe \
     lex_heads lex_empirical lex_summary lex_report lex_verify lex_package lex_plan lex_publish lex_driver lex_standalone
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/kamotsu-build.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
 . toolchain/learn/training/modules.sh
 add learn/exact '' lex_decl refine lex_draw lex_collect lex_queries lex_adaptive
 add learn/exact_command lexisting_ tree draft samples proof trial report command
 add learn/wide_command lwide_ layout
 add learn/training ltrain_ route dispatch
-add learn '' point history pool bit_tree/forest
+add learn '' point history pool
 add learn/benchmark_command lbench_ abi bands paired tune
 add learn/refine_command lref_ neighbors search native payload plain paths guards pairs shared slots schedules \
-    fit repairs refine command
+    repairs refine command
+training_module bit_tree/forest bit_forest
+training_module refine_command/lref_fit lref_fit forest=bit_forest
 add learn/compare_command lcmp_ command
 add driver dr_ main
-
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/kamotsu-build.XXXXXXXX")
-trap 'rm -rf "$tmp"' EXIT
-trap 'exit 1' HUP INT TERM
 
 # Every program names its own sources to the same script that builds it.
 export MAKOTO_TOOL_SOURCES="$tmp/sources"
 # The module paths have no spaces.
 # shellcheck disable=SC2086
-sh toolchain/build-tool.sh "$compiler" toolchain/commands/main.mkt "$tmp/none" --host --std "$std" -- $modules
+training_build "$compiler" toolchain/commands/main.mkt "$tmp/none" --host --std "$std" -- $modules
 for part in prove cgen interp lint harness; do
     sh "toolchain/$part/build.sh" "$compiler" "$tmp/none"
     echo "toolchain/$part/build.sh"
@@ -90,7 +91,8 @@ echo toolchain/driver/dr_compat_build.sh >> "$tmp/scripts"
 sh toolchain/learn/minimize_command/build.sh "$compiler" "$tmp/none"
 unset MAKOTO_TOOL_SOURCES
 {
-    cat "$tmp/sources" "$tmp/scripts"
+    training_sources "$tmp/sources"
+    cat "$tmp/scripts"
     echo toolchain/learn/training/modules.sh
     for path in toolchain/src/*.mkt toolchain/seed.c.gz toolchain/input.sh toolchain/build-tool.sh \
         toolchain/commands/build.sh toolchain/driver/build.sh toolchain/recipe/archive.sh toolchain/host/host.h toolchain/host/host_windows.h \
@@ -110,4 +112,4 @@ while read -r path; do set -- "$@" "$path"; done < "$tmp/all"
 sh toolchain/recipe/archive.sh "$tmp/archive" "$@"
 # The module paths have no spaces.
 # shellcheck disable=SC2086
-sh toolchain/build-tool.sh "$compiler" toolchain/commands/main.mkt "$out" --std "$std" --embed "$tmp/archive" -- $modules
+training_build "$compiler" toolchain/commands/main.mkt "$out" --std "$std" --embed "$tmp/archive" -- $modules
