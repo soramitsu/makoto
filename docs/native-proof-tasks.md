@@ -28817,7 +28817,7 @@ cold locked rebuilds. Six false edits reopened the intended goals.
 Changing a witness and recomputing its address in each release reached
 arithmetic rejection. The Rust and Lean [certificate readers](../formal/lean/audit/NativeProof/evidence_read.sh)
 agreed on 616 controls and accepted all 555 new certificate encodings.
-Together with the 18,082 earlier encodings, the [catalog runner](../libraries/studies/qualification.py)
+Together with the 18,082 earlier encodings, the [catalog runner](../libraries/studies/qualify.sh)
 matched **18,637** certificates to the coverage reports and receipts
 of 22 exports. Dependencies count once per export.
 
@@ -28902,7 +28902,7 @@ do
 done
 ```
 
-The [catalog runner](../libraries/studies/qualification.py) now compares
+The [catalog runner](../libraries/studies/qualify.sh) now compares
 each reported proof rule with the certificate at the address in the
 verified receipt. The proof base, ID, goal digest, translation and
 rule-specific profile must match. A separate comparison of the saved
@@ -29072,7 +29072,7 @@ python3 -B libraries/test_checkout.py
 python3 -B "$study/test_report.py"
 ```
 
-For each of the six releases the [negative check](../libraries/studies/qualification.py)
+For each of the six releases the [negative check](../libraries/studies/zero.sh)
 replaced one bounds proof's first row of weights with zeros in a copy.
 It recomputed the evidence digest and updated the corresponding Ofuda
 reference. All six reached the embedded checker and failed with
@@ -30016,7 +30016,7 @@ To repeat it with Lean hidden, run
 ```bash
 sh libraries/studies/proofs.sh target/proofs
 sh libraries/studies/configuration/check.sh prove target/makoto/bin/kamotsu target/proofs
-python3 -B libraries/studies/configuration/vectors.py --kamotsu target/makoto/bin/kamotsu
+sh libraries/studies/configuration/vectors.sh --kamotsu target/makoto/bin/kamotsu
 bash libraries/studies/configuration/diagnostics.sh
 sh scripts/check-services-libraries.sh --package toml --sanitize
 sh scripts/check-services-libraries.sh --package iroha_config_base --sanitize
@@ -30061,7 +30061,7 @@ checked both parsers against their own path limits. Makoto accepted
 were the expected differences between the 512-byte decoded path
 boundary and the pinned Rust parser's 80-component boundary.
 All 2,016 queries were distinct. The
-[vector runner](../libraries/studies/configuration/vectors.py) built
+[vector runner](../libraries/studies/configuration/vectors.sh) built
 that parser at the time. It now compares with recorded answers.
 The source graph conformance executable replayed 6,684/6,684 and
 agreed with Iroha's Rust reader on 17 path orders and 17 refusals.
