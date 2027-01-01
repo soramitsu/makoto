@@ -35,7 +35,7 @@ const SYSTEM: [u8; 51] = b"native selection requires macOS or Linux with Clang";
 fn fail(problem: &mut Vec<u8>, words: &[u8]) -> bool uses alloc { put(&mut problem,&words); false }
 
 fn admitted(p: &Image, f: usize, g: usize, rows: usize, problem: &mut Vec<u8>) -> bool uses alloc,env {
-    if !lbench_native::supported() { return fail(&mut problem,&SYSTEM); }
+    if !lbench_native::supported() && !rc_target::is_windows(rc_target::native()) { return fail(&mut problem,&SYSTEM); }
     if rows < 1 || rows > lbench_times::MAX_ROWS {
         put(&mut problem,b"expected 1..=");
         cert_text::number(&mut problem,lbench_times::MAX_ROWS as u64);
@@ -47,9 +47,29 @@ fn admitted(p: &Image, f: usize, g: usize, rows: usize, problem: &mut Vec<u8>) -
     true
 }
 
+// The Windows host calls the entry with arguments. Reuse that signature
+// from the shared-library runner. The host enforces the same 30 s limit in
+// run_with_limit because there is no alarm on Windows.
+pub fn windows_runner(out: &mut Vec<u8>) uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    lbench_runner::put_runner(&mut text);
+    let entry = std::bytes::find(&text,b"\nint main(",0);
+    let entry_end = std::bytes::find_byte(&text,10,entry+1);
+    let plain = std::bytes::find(&text,b"\nint main(",entry_end);
+    let plain_end = std::bytes::find_byte(&text,10,plain+1);
+    let alarm = std::bytes::find(&text,b"\n    alarm(30);",plain_end);
+    let alarm_end = std::bytes::find_byte(&text,10,alarm+1);
+    assert alarm_end < text.len();
+    put(&mut out,&text[0..plain]);
+    put(&mut out,&text[entry..entry_end]);
+    put(&mut out,&text[plain_end..alarm]);
+    put(&mut out,&text[alarm_end..text.len()]);
+}
+
 // The program around the table of a benchmark.
-pub fn finish(out: &mut Vec<u8>, alone: bool) uses alloc {
+pub fn finish(out: &mut Vec<u8>, alone: bool) uses alloc,env {
     if alone { put(&mut out,b"\n#define LEARN_PER_INPUT\n"); }
+    if host::windows() { windows_runner(&mut out); return; }
     lbench_runner::put_runner(&mut out);
 }
 

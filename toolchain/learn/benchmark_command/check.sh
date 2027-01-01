@@ -545,7 +545,7 @@ wide() {
         altered '/row %zu/,/exit(3)/s/LEARN_RELEASE();//' 'signal: 6' \
             each values - $m::$1 $m::$1 2 $m::$2 $m::$3 $m::$4 - "$tmp/calloc.c"
     done
-    altered 's/learn_index < LEARN_ROWS; /learn_index < 1; /' 'invalid native' \
+    altered 's/learn_index < LEARN_ROWS; /learn_index < 1; /' 'invalid per-input native benchmark result' \
         each values - $m::more $m::more 2 $m::large_edge $m::above_edge $m::above_edge -
     refuses 'does not match native benchmark type' table values - $m::more $m::more 1 $m::negative $m::above_edge $m::above_edge - retype0
 }
