@@ -137,7 +137,10 @@ cp -R target/release/word.evidence copy.evidence
 json verify --unreviewed copy.ofuda copy
 printf '[specification]\npositive_examples = 3\n' > strict.toml
 json verify --unreviewed copy.ofuda copy --policy strict.toml
-for path in copy.evidence/*; do break; done
+# The postcondition already appeared in proof.json. Damage a distinct
+# example by ID, since the order of evidence digests varies by build.
+path=$(grep -Fl '"id":"word::@example1#d.example.1"' copy.evidence/*)
+test -f "$path"
 mv "$path" ../witness
 json verify --unreviewed copy.ofuda copy
 echo 'unrelated bytes' > "$path"
