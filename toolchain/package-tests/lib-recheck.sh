@@ -1,7 +1,7 @@
 # A command with --expect-plan measures the Lean installation again after its
 # proof run, and refuses if a file of the approved kernel is another one. The
-# installation is a private copy, which changes as soon as the tool reports
-# its approval. RECEIPTS is the directory where the tool keeps the receipts of
+# installation is a private copy. Change it either at approval or after the
+# proof stage has authenticated it. RECEIPTS is where the tool keeps receipts of
 # the compiled modules that it trusts later. An installed tool has it beside
 # itself. Another directory would make every check for no receipt pass.
 # shellcheck shell=sh
@@ -45,8 +45,8 @@ approve() { # PACKAGE COMMAND ARGUMENT ...
     must test ${#approved} = 71
 }
 add() { must test ! -e "$added"; printf added > "$added"; }
-keep_it() { :; }
-# Run a command, and do ACTION when it says that the plan is the approved one.
+# A release authenticates Lean for its goals before starting the proof run.
+# Wait for the proof stage itself when testing the check after that run.
 watch() { # ACTION PACKAGE ARGUMENT ...
     action=$1 watched=$2
     shift 2
@@ -54,17 +54,24 @@ watch() { # ACTION PACKAGE ARGUMENT ...
     mkfifo stream
     "$tool" --message-format json --package "$watched" "$@" > stream 2> errors &
     child=$!
-    gates=0
+    gates=0 starts=0
     : > said
     while IFS= read -r text; do
         printf '%s\n' "$text" >> said
         case $text in
-        *'"kind":"status"'*'matches --expect-plan'*) gates=$((gates+1)); $action ;;
+        *'"kind":"status"'*'matches --expect-plan'*)
+            gates=$((gates+1))
+            if [ "$action" = add ]; then add; fi ;;
+        *'"kind":"status"'*'proof stage authenticated the approved Lean kernel'*)
+            must test "$gates" = 1
+            starts=$((starts+1))
+            if [ "$action" = later ]; then add; fi ;;
         esac
     done < stream
     status=0
     wait "$child" || status=$?
     must test $gates = 1
+    if [ "$action" = add ]; then must test "$starts" = 0; else must test "$starts" = 1; fi
 }
 messages() { grep '"kind":"diagnostic"' said | grep -v '"severity":"note"'; }
 says() { for text do must grep -qF -- "$text" said; done; }
@@ -73,6 +80,16 @@ none_held='this run issued no receipt for its replay base and kept no copy of it
 withdrawn='this run issued no receipt for its replay base and kept no copy of it; a receipt held for a base with the same contents, such as a copy cached by a run without approval, is withdrawn'
 rechecked() { sed -n 's/.*"kind":"kernel-recheck".*/&/p' said; }
 field() { rechecked | sed -n "s/.*\"$1\":\"\\([^\"]*\\)\".*/\\1/p"; }
+early() {
+    watch add "$@"
+    must test "$status" = 1
+    grep '"kind":"plan-approval"' said | must grep -q '"matched":true'
+    must test "$(messages | sed -n 's/.*"code":"\([^"]*\)".*/\1/p')" = K0007
+    says 'refused before the proof run' 'Lean distribution does not match'
+    silent '"kind":"kernel-recheck"' '"kind":"check"' '"kind":"release"'
+    issued_none
+    rm "$added"
+}
 late() { # WHAT_IT_SAYS_OF_RECEIPTS
     must test "$status" = 1
     grep '"kind":"plan-approval"' said | must grep -q '"matched":true'

@@ -746,7 +746,18 @@ fn stage(r: &mut Reporter, o: &mut Options) -> i32 uses alloc,env,fs,io,time {
             if words.len() > 0 { diag::error(&mut native,&NATIVE,diag::generated(),&words); }
         }
         if diag::count(&native) > 0 && !alone {
-            if o.lean.len() > 0 && o.part.of == 0 { let none = pv_lean::results(); return second(&mut r,&o,&mut w,&x,&files,&native,FAILURE,&none); }
+            if o.lean.len() > 0 && o.part.of == 0 {
+                let none = pv_lean::results();
+                let code = second(&mut r,&o,&mut w,&x,&files,&native,FAILURE,&none);
+                if code != 0 || o.output.len() == 0 { return code; }
+                // Native replay never started. The driver still checks the
+                // specification policy against the goals of the Lean base.
+                let mut d = cert_value::new();
+                let g = listed(&w,&x,&files,&mut d);
+                let goals = cert_value::canonical(&d,g);
+                if !opened(&mut r,&o.output) || !kept(&mut r,&o.output,b"goals.json",&goals) { return INFRASTRUCTURE; }
+                return 0;
+            }
             refuse(&mut r,&o,&native,&files);
             return closed(&mut r,&o,FAILURE);
         }
@@ -963,7 +974,7 @@ fn completed(failed: &mut Diagnostics, r: &mut Reporter, o: &Options, w: &mut Wo
     // A script that an earlier revision left behind is only a hint here.
     let p = pv_scripts::plans(&w,&x.list,&x.bound.goals,&at.list,&o.roots,true,&mut failed)?;
     let carried = carrier();
-    let t = ln_toolchain::required(&carried,&mut failed);
+    let t = pv_kernel::authenticated(&r,&carried,&at.approved,true,&mut failed);
     if !t.good { return None; }
     let known = refusal(&mut r,&o.lean_refused,&mut failed);
     if !known || diag::count(&failed) > 0 { return None; }
@@ -1127,7 +1138,7 @@ fn leaned(r: &mut Reporter, o: &Options, w: &mut World, x: &Whole, files: &Sourc
         if o.told { let words = amount(&x); cmd_report::status(&r,b"Ukehi",&words); }
     }
     let carried = carrier();
-    let t = ln_toolchain::required(&carried,&mut failed);
+    let t = pv_kernel::authenticated(&r,&carried,&at.approved,o.mode != GOALS,&mut failed);
     if !t.good { return reported(&mut r,&o,&failed,&files); }
     let identity = pv_kernel::identity(&t,&carried);
     let plans = plan_list(&p);

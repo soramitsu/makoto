@@ -41,7 +41,9 @@ note 'refused'
 contents() { find "${kept%/*}" -type f | LC_ALL=C sort | tr '\n' '\0' | xargs -0 openssl dgst -sha256; }
 contents > before
 held held
-watch add app check --expect-plan "$approved"
+early app check --expect-plan "$approved"
+must test -f "$receipt"
+watch later app check --expect-plan "$approved"
 late "$withdrawn"
 must test ! -e "$receipt"
 must test "$(bases app)" = "$kept"

@@ -149,6 +149,30 @@ fn joined(list: &Diagnostics) -> Vec<u8> uses alloc {
     out
 }
 
+// The approval is a constraint on this stage's measurement. It never
+// replaces authentication. A release asks once for goals and again for
+// proofs. Only the second call starts a run that will check for drift.
+pub fn authenticated(r: &Reporter, carried: &Object, approved: &[u8], proofs: bool, out: &mut Diagnostics)
+        -> Toolchain uses alloc,env,fs,io,time {
+    if approved.len() == 0 { return ln_toolchain::required(&carried,&mut out); }
+    let mut why = diag::diagnostics();
+    let mut t = ln_toolchain::required(&carried,&mut why);
+    if !is(&t.kernel,&approved) {
+        let words = fill(b"refused before the proof run: cannot authenticate the Lean kernel {} approved by --expect-plan",&approved,b"",b"");
+        diag::error(&mut out,b"K0007",diag::generated(),&words);
+        if t.good {
+            let actual = fill(b"the proof stage measured {}",&t.kernel,b"",b"");
+            diag::note(&mut out,&actual);
+        } else {
+            let reason = joined(&why);
+            diag::note(&mut out,&reason);
+        }
+        t.good = false;
+    } else if !t.good { diag::extend(&mut out,&why); }
+    else if proofs { cmd_report::status(&r,b"Saniwa",b"proof stage authenticated the approved Lean kernel"); }
+    t
+}
+
 // Why the kernel is not the approved one, or nothing. `run` is what the proof
 // run recorded and `now` a new measurement, empty if it failed for `why`.
 fn difference(run: &[u8], approved: &[u8], now: &[u8], why: &[u8]) -> Vec<u8> uses alloc {
@@ -174,9 +198,8 @@ fn drift(r: &Reporter, t: &Toolchain, approved: &[u8]) -> Vec<u8> uses alloc,env
     reason
 }
 
-// The gate and the run share one measurement, so a file that changed in
-// between shows only in a new one. It comes after the last use of Lean and
-// before anything is admitted or written.
+// Measure again after the last use of Lean and before anything is
+// admitted or written, even when the stage authenticated the same kernel.
 pub fn unchanged(r: &Reporter, t: &Toolchain, b: &Base, approved: &[u8], out: &mut Diagnostics) -> bool uses alloc,env,fs,io,time {
     if approved.len() == 0 { return true; }
     let reason = drift(&r,&t,&approved);
