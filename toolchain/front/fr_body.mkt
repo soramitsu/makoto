@@ -599,6 +599,23 @@ pub fn may_write(e: &Env, n: usize) -> bool {
     writes(&e.tree, n)
 }
 
+// The same for a place that an argument lends. Lending writes nothing, but
+// the indices and bounds of the place are evaluated in their turn.
+pub fn loan_may_write(e: &Env, n: usize) -> bool {
+    lends(&e.tree, n)
+}
+
+fn lends(a: &syn_ast::Ast, n: usize) -> bool {
+    let k = syn_ast::kind(&a, n);
+    if k == syn_ast::PAREN || k == syn_ast::DEREF { return lends(&a, syn_ast::get(&a, n, syn_ast::OPERAND)); }
+    if k == syn_ast::FIELD || k == syn_ast::TUPLE_FIELD { return lends(&a, syn_ast::get(&a, n, syn_ast::BASE)); }
+    if k == syn_ast::INDEX { return lends(&a, syn_ast::get(&a, n, syn_ast::BASE)) || child(&a, n, syn_ast::INDEX_VALUE); }
+    if k == syn_ast::SUBSLICE {
+        return lends(&a, syn_ast::get(&a, n, syn_ast::BASE)) || child(&a, n, syn_ast::SUBSLICE_LO) || child(&a, n, syn_ast::SUBSLICE_HI);
+    }
+    writes(&a, n)
+}
+
 fn any(a: &syn_ast::Ast, list: usize) -> bool {
     let mut i = 0usize;
     while i < syn_ast::len(&a, list) {
@@ -641,12 +658,19 @@ fn writes(a: &syn_ast::Ast, n: usize) -> bool {
     if k == syn_ast::CHAIN_LINK { return child(&a, n, syn_ast::CHAIN_LINK_OPERAND); }
     if k == syn_ast::CAST { return child(&a, n, syn_ast::CAST_EXPR); }
     if k == syn_ast::QUANT { return child(&a, n, syn_ast::QUANT_BODY); }
-    // Statements. The others, such as a loop of 0.2, count as harmless in
-    // the reference.
+    // Statements. What is not listed here writes nothing that runs: a name, a
+    // literal, `break`, `continue` and everything that only a proof sees. The
+    // Rust front end also left out LOOP, FOR and LET_PATTERN. An earlier
+    // operand was then read after the write.
     if k == syn_ast::ASSIGN { return true; }
     if k == syn_ast::LET { return child(&a, n, syn_ast::LET_VALUE); }
     if k == syn_ast::EXPR_STATEMENT { return child(&a, n, syn_ast::EXPR_STATEMENT_EXPR); }
     if k == syn_ast::WHILE { return child(&a, n, syn_ast::WHILE_COND) || child(&a, n, syn_ast::LOOP_BODY); }
+    if k == syn_ast::LOOP { return child(&a, n, syn_ast::LOOP_BODY); }
+    if k == syn_ast::FOR { return child(&a, n, syn_ast::FOR_ITER) || child(&a, n, syn_ast::LOOP_BODY); }
+    if k == syn_ast::RANGE_ITER { return child(&a, n, syn_ast::RANGE_ITER_LO) || child(&a, n, syn_ast::RANGE_ITER_HI); }
+    if k == syn_ast::BORROW_ITER { return syn_ast::get(&a, n, syn_ast::BORROW_ITER_MUTABLE) != 0 || child(&a, n, syn_ast::BORROW_ITER_PLACE); }
+    if k == syn_ast::LET_PATTERN { return child(&a, n, syn_ast::LET_PATTERN_VALUE) || child(&a, n, syn_ast::LET_PATTERN_ELSE); }
     if k == syn_ast::RETURN { return child(&a, n, syn_ast::RETURN_VALUE); }
     false
 }

@@ -129,7 +129,7 @@ core sha256:2888421f9921e83db3d65de06ed9f51aabf5a6d4d182e148a323d7076a1857e7
     # The pattern of the first loop does not notice a file that is gone.
     absent=
     for name in cases cases_aliases cases_consts cases_data cases_exec cases_facts cases_fnvalues cases_graphs cases_items \
-        cases_lapsed cases_modules cases_packages cases_recursion cases_review cases_spec cases_tests; do
+        cases_lapsed cases_modules cases_order cases_packages cases_recursion cases_review cases_spec cases_tests; do
         [ -s "$here/$name.txt" ] || absent="$absent $name.txt"
     done
     [ -z "$absent" ] || fail "missing:$absent"
