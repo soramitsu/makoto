@@ -24760,6 +24760,26 @@ matched 198 encodings, the wire tests checked 635 controls and both
 typed readers agreed on 1,405 controls. No archived releases were supplied
 to this run. Rechecking a particular release still requires its Ofuda.
 
+The [native proof fixtures](../toolchain/nativeproof/check.sh) distinguish
+coverage from admission. With `seed=target/toolchain/makoto-seed`, run
+`sh toolchain/nativeproof/check.sh "$seed" programs changed store search`.
+The changed-input check replayed 166 programs and rejected 125 changed
+obligations and 742 changed proofs. For `totals`, `goals_chain1`,
+`goals_recursive` and `goals_recursive1` the unsupported recursive measure
+prevents admission. The checker must refuse each program. Coverage alone
+replayed 2/3, 0/1, 1/2 and 1/2 goals respectively. The test checks the ID
+and digest of every goal and the exact open IDs against `programs/goals.txt`.
+
+For `goals_proof` and `goals_proof1` the original blank rows remain negative
+controls. The `.s0.txt` files contain the archived S0 build fingerprint and
+its serialized witnesses in goal order. To reproduce them, use the
+[archived compiler](../toolchain/package-tests/check.sh) with the package
+created by `package_core`, a fresh `KAMOTSU_EVIDENCE_CACHE` per package and
+`prove --native-proofs`. Keep an empty line for the open well-formedness
+goal of `goals_proof1`. All nine stored witnesses matched the self-hosted
+proof stage byte for byte. All six programs retained the ordered goal
+digests of the independent reference.
+
 ### Pinned library survey on 2026-12-27
 
 The [167-package survey](../libraries/conformance/driver-proofs/survey.csv)
