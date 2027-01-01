@@ -105,7 +105,7 @@ reject groups job stages
 
 "$bin" vm "$model/observations.json" >vm-entries
 "$bin" labels "$model/observations.json" >vm-labels
-[[ $(wc -l <vm-labels) == 6 ]]
+[[ $(wc -l <vm-labels) -eq 6 ]]
 cut -d' ' -f2 vm-entries >actual
 cmp vm-labels actual
 jq 'del(.ofuda[0])' "$model/observations.json" >short
